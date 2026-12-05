@@ -30,8 +30,14 @@ mod window;
 pub use block_device::{BlockDevice, Failed, FlushStats, Options, PinnedRuns};
 pub use window::{Contents, Extents, Run, Window};
 
-/// Decodes a persisted `CLADEBLK` root header and returns the logical image size in bytes,
-/// or `Ok(None)` when `bytes` is empty (an unformatted cell).
-pub fn root_size(bytes: &[u8]) -> anyhow::Result<Option<u64>> {
-    Ok(format::Root::decode(bytes)?.map(|root| root.tree.size))
+/// Decodes and validates a persisted `CLADEBLK` root header against `block_size` (checking both
+/// wire bounds and radix-tree/journal geometry via `Pages::open`) and returns the logical image
+/// size in bytes, or `Ok(None)` when `bytes` is empty (an unformatted cell).
+pub fn root_size(bytes: &[u8], block_size: usize) -> anyhow::Result<Option<u64>> {
+    format::check_block_size(block_size)?;
+    let Some(root) = format::Root::decode(bytes)? else {
+        return Ok(None);
+    };
+    let pages = pages::Pages::open(block_size, &root.tree, &root.journal)?;
+    Ok(Some(pages.size()))
 }

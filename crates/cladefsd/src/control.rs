@@ -2823,7 +2823,7 @@ mod tests {
                 fsync: FsyncLevel::Ordered as i32,
                 upload_interval_ms: None,
                 fast_wal: None,
-                ephemeral: false,
+                ephemeral: true,
             }),
         )
         .await
@@ -2868,7 +2868,17 @@ mod tests {
             "Daemon::cell_capacity must return logical BlockDevice size, not CoW headroom"
         );
 
-        // 3. Kind::Memory cell reports its exact capacity.
+        // 3. Raw non-CLADEBLK root on a Kind::Disk cell preserves quota capacity without EIO
+        // (hotbed review 511 #3242).
+        let pool = Arc::clone(daemon.disk_pool().unwrap());
+        let raw_dir =
+            cells::blocking(move || pool.find_cell(unformatted_id)).await.unwrap().unwrap();
+        let raw_open = cladefs_core::OpenCell::open(&raw_dir).await.unwrap();
+        raw_open.commit(Some(b"solo-root")).await.unwrap();
+        raw_open.close().await;
+        assert_eq!(daemon.cell_capacity(unformatted_id).await.unwrap(), unformatted_cap);
+
+        // 4. Kind::Memory cell reports its exact capacity.
         let mem_cap: u64 = 4 << 20;
         let mem_id = daemon.create_ephemeral_memory_cell(0, mem_cap).await.unwrap();
         assert_eq!(daemon.cell_capacity(mem_id).await.unwrap(), mem_cap);

@@ -1668,6 +1668,13 @@ impl OpenCell {
         self.local.root().map_err(errno)
     }
 
+    /// Returns the committed root bytes and durable quota capacity from a single locked state
+    /// snapshot (hotbed review 511 #3241).
+    pub fn root_and_capacity(&self) -> Result<(Vec<u8>, u64)> {
+        self.halt.check()?;
+        self.local.root_and_capacity().map_err(errno)
+    }
+
     /// Creates the DAX window of `size` bytes that [`map`](Self::map) maps extents into, each
     /// change to whose mappings is made in `second_stage`, if given, rather than in this process's
     /// memory: the extent daemon's connection to the VM process (`crate::cladefsd`), which makes it

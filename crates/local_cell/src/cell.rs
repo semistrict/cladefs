@@ -6060,6 +6060,14 @@ impl<D: Dir> LocalCell<D> {
         Ok(self.state()?.info())
     }
 
+    /// Returns the committed root bytes and durable quota capacity from one locked state snapshot
+    /// so readers never observe a root from before a capacity-growing commit paired with the
+    /// expanded quota after it (hotbed review 511 #3241).
+    pub fn root_and_capacity(&self) -> Result<(Vec<u8>, u64), Error> {
+        let state = self.state()?;
+        Ok((state.root.clone(), state.info().capacity))
+    }
+
     /// cladefs: the cell's own segments in the bucket that are sparse, but those `pinned` says a
     /// kept state reads, most dead bytes first: what its writer relocates out of (doc-27,
     /// Choosing what to relocate).

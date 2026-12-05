@@ -3547,31 +3547,39 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
 
 /// Returns the logical capacity (in bytes) of `open_cell`.
 ///
-/// For `Kind::Disk` cells that already hold a `CLADEBLK` block-device root, decodes the logical
-/// `BlockDevice` image size from `open_cell.root()` rather than returning
+/// For `Kind::Disk` and legacy untyped (`None`) cells that hold a `CLADEBLK` block-device root,
+/// decodes and validates the logical `BlockDevice` image size from `root` rather than returning
 /// `OpenCell::info().capacity` (which carries ~9x CoW headroom via
-/// [`cladefs_core::memory::disk_cell_capacity`], board 15833 / board 15961). For unformatted
-/// `Kind::Disk` cells (empty root) and all other cell kinds, returns `open_cell.info()?.capacity`.
+/// [`cladefs_core::memory::disk_cell_capacity`], board 15833 / board 15961). Reads `root` and
+/// `capacity` from a single locked state snapshot so a concurrent first attach never pairs a
+/// zero-size initialization root with the post-attach expanded quota (review 511 #3241).
+/// Preserves `capacity` for unformatted cells, non-`CLADEBLK` raw extent-store roots, and
+/// non-disk cell kinds (review 511 #3242, #3244).
 fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
-    if open_cell.kind() == Some(Kind::Disk) {
-        let root = open_cell.root().map_err(|err| {
-            log::error!("cladefsd: reading disk cell {}'s root: {err}", open_cell.cell());
+    if matches!(open_cell.kind(), Some(Kind::Disk) | None) {
+        let (root, capacity) = open_cell.root_and_capacity().map_err(|err| {
+            log::error!(
+                "cladefsd: reading disk cell {}'s root and capacity: {err}",
+                open_cell.cell()
+            );
             err
         })?;
-        if !root.is_empty() {
-            let size = block_device::root_size(&root).map_err(|err| {
-                log::error!(
-                    "cladefsd: decoding disk cell {}'s root for logical capacity: {err:#}",
-                    open_cell.cell()
-                );
-                Errno::EIO
-            })?;
+        if root.starts_with(b"CLADEBLK") {
+            let size =
+                block_device::root_size(&root, OpenCell::BLOCK_SIZE as usize).map_err(|err| {
+                    log::error!(
+                        "cladefsd: decoding disk cell {}'s root for logical capacity: {err:#}",
+                        open_cell.cell()
+                    );
+                    Errno::EIO
+                })?;
             if let Some(disk_size) = size
                 && disk_size > 0
             {
                 return Ok(disk_size);
             }
         }
+        return Ok(capacity);
     }
     Ok(open_cell.info()?.capacity)
 }

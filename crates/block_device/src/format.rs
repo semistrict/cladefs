@@ -1266,4 +1266,28 @@ mod tests {
             Root::decode,
         );
     }
+
+    /// Hotbed review 511 #3243: `block_device::root_size` validates tree geometry via
+    /// `Pages::open` (not just wire decode), rejecting a `CLADEBLK` root whose `size` and
+    /// `height` disagree while accepting valid empty and populated roots.
+    #[test]
+    fn root_size_validates_tree_geometry() {
+        assert_eq!(crate::root_size(&[], 4096).unwrap(), None);
+
+        let bad_height = Root {
+            minted: 1,
+            dying: vec![],
+            dying_list: None,
+            tree: TreeRoot { size: 8 << 20, height: 0, top: None, sparse: vec![] },
+            journal: vec![],
+        }
+        .encode();
+        assert!(
+            crate::root_size(&bad_height, 4096).is_err(),
+            "inconsistent tree height for 8 MiB root must be rejected"
+        );
+
+        let valid_empty = Root::default().encode();
+        assert_eq!(crate::root_size(&valid_empty, 4096).unwrap(), Some(0));
+    }
 }
