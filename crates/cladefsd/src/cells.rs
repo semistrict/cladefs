@@ -3545,6 +3545,56 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
     finish_here(here, state).await
 }
 
+/// Returns the logical capacity (in bytes) of `open_cell`.
+///
+/// For `Kind::Disk` cells that already hold a `CLADEBLK` block-device root, decodes the logical
+/// `BlockDevice` image size from `open_cell.root()` rather than returning
+/// `OpenCell::info().capacity` (which carries ~9x CoW headroom via
+/// [`cladefs_core::memory::disk_cell_capacity`], board 15833 / board 15961). For unformatted
+/// `Kind::Disk` cells (empty root) and all other cell kinds, returns `open_cell.info()?.capacity`.
+fn logical_capacity_of(open_cell: &OpenCell) -> Result<u64, Errno> {
+    if open_cell.kind() == Some(Kind::Disk) {
+        let root = open_cell.root().map_err(|err| {
+            log::error!("cladefsd: reading disk cell {}'s root: {err}", open_cell.cell());
+            err
+        })?;
+        if !root.is_empty() {
+            let size = block_device::root_size(&root).map_err(|err| {
+                log::error!(
+                    "cladefsd: decoding disk cell {}'s root for logical capacity: {err:#}",
+                    open_cell.cell()
+                );
+                Errno::EIO
+            })?;
+            if let Some(disk_size) = size
+                && disk_size > 0
+            {
+                return Ok(disk_size);
+            }
+        }
+    }
+    Ok(open_cell.info()?.capacity)
+}
+
+/// Returns the logical capacity (in bytes) of the cell at `path` on `daemon` (board 15961).
+pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Result<u64, Errno> {
+    if let Some(open_cell) = open_by_connection(daemon, &path) {
+        return inspect(daemon, open_cell, logical_capacity_of);
+    }
+    let held = hold(daemon, &path).await?;
+    if let Some(open_cell) = held.instance() {
+        let here = Here::of(daemon, open_cell, Some(held));
+        let cap = logical_capacity_of(&here.held().open_cell);
+        return finish_here(here, cap).await;
+    }
+    if !local_cell::upload::blocking(|| exists(&path))? {
+        return Err(Errno::ENOENT);
+    }
+    let here = Here::open(daemon, &path, held).await?;
+    let cap = logical_capacity_of(&here.held().open_cell);
+    finish_here(here, cap).await
+}
+
 /// How many cells connections have open on `daemon`, to write (`metrics`).
 pub(super) fn open_count(daemon: &Daemon) -> usize {
     daemon.table.writers()

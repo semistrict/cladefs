@@ -29,3 +29,9 @@ mod window;
 
 pub use block_device::{BlockDevice, Failed, FlushStats, Options, PinnedRuns};
 pub use window::{Contents, Extents, Run, Window};
+
+/// Decodes a persisted `CLADEBLK` root header and returns the logical image size in bytes,
+/// or `Ok(None)` when `bytes` is empty (an unformatted cell).
+pub fn root_size(bytes: &[u8]) -> anyhow::Result<Option<u64>> {
+    Ok(format::Root::decode(bytes)?.map(|root| root.tree.size))
+}

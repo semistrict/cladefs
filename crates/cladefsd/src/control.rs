@@ -1127,14 +1127,16 @@ impl Daemon {
     }
 
     /// Returns the logical capacity (in bytes) of the existing managed cell `cell`.
+    ///
+    /// For initialized `Kind::Disk` cells, returns the logical `BlockDevice` size rather than the
+    /// CoW-headroom `OpenCell::capacity` (board 15961, hotbed #15938).
     pub async fn cell_capacity(self: &Arc<Self>, cell: cladefs_core::CellId) -> Result<u64, Errno> {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
         let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
         let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
-        let state = cells::stat(self, cell_dir).await?;
-        Ok(state.info.capacity)
+        cells::logical_capacity(self, cell_dir).await
     }
 
     /// Creates a host-local standalone ephemeral `Kind::Memory` cell of `capacity` bytes under
@@ -2779,5 +2781,96 @@ mod tests {
             weak.upgrade().is_none(),
             "control health reporter must not retain a strong Arc<Daemon> after routes drop"
         );
+    }
+
+    /// Board 15961 / hotbed #15938: `Daemon::cell_capacity` must return the logical `BlockDevice`
+    /// size for initialized `Kind::Disk` cells instead of `OpenCell::info().capacity` (which
+    /// includes ~9x CoW headroom via `disk_cell_capacity`, board 15833), while preserving
+    /// `info.capacity` for unformatted `Kind::Disk` and non-`Kind::Disk` cells.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cell_capacity_returns_logical_disk_size_not_cow_headroom() {
+        // SAFETY: Nextest runs each test in its own process; matches `crate::tests` setup.
+        unsafe {
+            std::env::set_var("CLADEFSD_TOKEN", "1");
+            std::env::set_var("CLADEFSD_BUCKET", "memory:///cell-cap-logical");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new();
+        let disk_root = dir.path().join("disk0");
+        local_cell::upload::blocking(|| daemon.configure_disks(&[disk_root])).unwrap();
+        let bucket = Arc::new(
+            bucket_cell::object_bucket::ObjectBucket::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                "cell-cap-logical",
+            )
+            .unrouted(),
+        );
+        crate::storage::use_bucket_on(&daemon, bucket);
+        let grants = Arc::new(Grants::new(Arc::clone(&daemon), dir.path().join("grants")));
+        let control = Control { daemon: Arc::clone(&daemon), grants };
+
+        // 1. Unformatted Kind::Disk cell reports its requested capacity.
+        let unformatted_cap: u64 = 8 << 20;
+        let unformatted = Cladefsd::create_cell(
+            &control,
+            Request::new(CreateCellRequest {
+                capacity: unformatted_cap,
+                token: None,
+                tenant: 0,
+                cell: 0,
+                kind: CellKind::Disk as i32,
+                fsync: FsyncLevel::Ordered as i32,
+                upload_interval_ms: None,
+                fast_wal: None,
+                ephemeral: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let unformatted_id =
+            cladefs_core::CellId { tenant: unformatted.tenant, id: unformatted.cell };
+        assert_eq!(daemon.cell_capacity(unformatted_id).await.unwrap(), unformatted_cap);
+
+        // 2. Imported Kind::Disk cell stores disk_cell_capacity (~9x + 320 MiB) in
+        // OpenCell::info().capacity, yet Daemon::cell_capacity must return logical disk_size.
+        let disk_size: u64 = 8 << 20;
+        let raw_img = dir.path().join("root.raw");
+        let f = std::fs::File::create(&raw_img).unwrap();
+        f.set_len(disk_size).unwrap();
+        let (imported_id, _) = daemon
+            .import_disk(
+                0,
+                disk_size,
+                raw_img,
+                None,
+                cladefs_fs::import::DiskImportOptions {
+                    fs: cladefs_fs::import::DiskFs::Raw,
+                    make_version: false,
+                    ephemeral: true,
+                },
+            )
+            .await
+            .unwrap();
+        let pool = Arc::clone(daemon.disk_pool().unwrap());
+        let imported_dir =
+            cells::blocking(move || pool.find_cell(imported_id)).await.unwrap().unwrap();
+        let stat = cells::stat(&daemon, imported_dir).await.unwrap();
+        assert_eq!(
+            stat.info.capacity,
+            cladefs_core::memory::disk_cell_capacity(disk_size),
+            "imported Kind::Disk cell should carry CoW headroom in OpenCell::capacity"
+        );
+        assert_eq!(
+            daemon.cell_capacity(imported_id).await.unwrap(),
+            disk_size,
+            "Daemon::cell_capacity must return logical BlockDevice size, not CoW headroom"
+        );
+
+        // 3. Kind::Memory cell reports its exact capacity.
+        let mem_cap: u64 = 4 << 20;
+        let mem_id = daemon.create_ephemeral_memory_cell(0, mem_cap).await.unwrap();
+        assert_eq!(daemon.cell_capacity(mem_id).await.unwrap(), mem_cap);
     }
 }
