@@ -1135,9 +1135,20 @@ async fn compared_on(
     let after = host_fs::walk_disk(shadow.id());
     for (cell, open, _) in &opened {
         let known = decided.get(cell);
-        // A cell not durable yet is a fresh daemon's to drop (board 7420): one the workload has
-        // open says whether it is; one it closed, its close settling it, may not be yet.
-        if let (Err(Errno::ENOENT), None | Some(Decided { cell: false, .. })) = (open, known) {
+        // A cell not durable yet is a fresh daemon's to drop (`ENOENT`, board 7420) or find given
+        // up (`EROFS`, a local fork whose parent version or cell went before its head landed,
+        // board 16816): one the workload has open says whether it is; one it closed, its close
+        // settling it, may not be yet (or may have been deleted since).
+        if let (Err(Errno::ENOENT | Errno::EROFS), None | Some(Decided { cell: false, .. })) =
+            (open, known)
+        {
+            continue;
+        }
+        // If the live cell's uploader already failed permanently with the same error (e.g.
+        // `EROFS` from a fence or given-up fork), the fresh daemon agrees with the live daemon.
+        if let Err(errno) = open
+            && held.cells.get(cell).and_then(|c| c.upload_failed) == Some(*errno)
+        {
             continue;
         }
         if let Err(errno) = open {

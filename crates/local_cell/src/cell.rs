@@ -5570,9 +5570,13 @@ impl<D: Dir> LocalCell<D> {
     /// waiting behind the host's disk enough (TASK-310). A log the cell wants as a spare is
     /// renamed one, rather than removed ([`spare_path`], TASK-301): the log of a segment to come,
     /// written in place, its blocks there.
-    fn remove_raw(&self, raw: Vec<SegmentId>) {
-        self.remove(raw.iter().map(|segment| open_segment_path(*segment)));
-        for segment in raw {
+    fn remove_raw(&self, raw: Vec<(SegmentId, Option<Arc<RawFile<D::File>>>)>) {
+        // Unlink each raw segment before dropping its cached handle so `Shared::closed` marks it
+        // unlinked (unless still hard-linked by an in-place framed segment) and neither discards
+        // needed dirty pages early nor wastes writeback I/O on a retired raw file (board 16815).
+        self.remove(raw.iter().map(|(segment, _)| open_segment_path(*segment)));
+        for (segment, handle) in raw {
+            drop(handle);
             self.recycle_or_remove_log(segment);
         }
     }

@@ -4159,11 +4159,11 @@ async fn large_flushes_use_runs_synced_without_reading_raw_segments_back() {
 }
 
 /// Backing directory wrapper over [`local_cell::MemDisk`] that injects a transient `StorageFull`
-/// error on `write_at` for one configured path while `fail_write` is armed.
+/// error on `write_at` for configured paths while `fail_write` is armed.
 #[derive(Clone)]
 struct FailPathWriteDir {
     disk: local_cell::MemDisk,
-    target: Arc<String>,
+    targets: Arc<Vec<String>>,
     fail_write: Arc<std::sync::atomic::AtomicBool>,
     failed_writes: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -4177,9 +4177,13 @@ struct FailPathWriteFile {
 
 impl FailPathWriteDir {
     fn new(target: String) -> Self {
+        Self::new_many(vec![target])
+    }
+
+    fn new_many(targets: Vec<String>) -> Self {
         Self {
             disk: local_cell::MemDisk::new(),
-            target: Arc::new(target),
+            targets: Arc::new(targets),
             fail_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             failed_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -4188,7 +4192,7 @@ impl FailPathWriteDir {
     fn wrap(&self, path: &str, file: local_cell::MemDiskFile) -> FailPathWriteFile {
         FailPathWriteFile {
             file,
-            fail: path == self.target.as_str(),
+            fail: self.targets.iter().any(|target| target == path),
             fail_write: Arc::clone(&self.fail_write),
             failed_writes: Arc::clone(&self.failed_writes),
         }
@@ -4577,4 +4581,59 @@ async fn reopened_ephemeral_cell_does_not_regress_next_sequence_into_spent() {
         .expect("writing at reopened info().next_sequence must not fail with SpentExtent");
     reopened.commit(None).await.unwrap();
     assert_eq!(read(&reopened, own(next), 0, BLOCK), [3; BLOCK]);
+}
+
+/// Board 16815: a small commit with `hold = true` keeps its raw segment's dirty pages in
+/// `PageCache` without syncing `raw_0` to disk. When segment 0 closes and frames out-of-place
+/// during a transient `ENOSPC` window, `Phase::Framing` must keep `raw_0`'s cached handle alive
+/// until the raw file retires; otherwise dropping `Unframed` after `frame_as` closes `raw_0`,
+/// `Shared::closed()` discards its dirty pages on `ENOSPC`, and reads while stuck in
+/// `Phase::Framing` reopen the empty backing file and silently return zeros.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_commit_survives_enospc_during_out_of_place_framing() {
+    let seg0_path = format!("{}/0000000000000", of("open-segments", CELL.id));
+    let framing0_path = format!("{}/framing-0000000000000", of("segments", CELL.id));
+    let backing = FailPathWriteDir::new_many(vec![seg0_path, framing0_path]);
+    let cache =
+        local_cell::pages::PageCache::without_flusher(local_cell::pages::Options::default());
+    let dir = local_cell::CachedDir::over(backing.clone(), cache);
+    let description = Description { block_size: BLOCK as u32, capacity: 64 << 20, cell: CELL };
+    let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+
+    // Compressible 4 KiB block: `hold = true` skips syncing `raw_0`, and closing segment 0 frames
+    // it out-of-place into `framing-0000000000000`.
+    let expected = vec![0x5Au8; BLOCK];
+    cell.write(extent(1), 0, &expected).await.unwrap();
+    cell.commit(None).await.unwrap();
+
+    // Arm transient ENOSPC on both `raw_0` and `framing-0000000000000`, then close segment 0 so
+    // background framing writes `framing-0000000000000` into PageCache, drops `Unframed`, and
+    // stalls in `make_durable` retrying ENOSPC.
+    backing.fail_write.store(true, std::sync::atomic::Ordering::Release);
+    cell.commit_version(extent_frame::segment::NewVersion { id: 1, keep_last: None }, false)
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while backing.failed_writes.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background framing never hit injected ENOSPC on framing-0000000000000"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    assert_eq!(
+        read(&cell, extent(1), 0, BLOCK),
+        expected,
+        "board 16815: held extent read back zeros while segment 0 was stuck in Phase::Framing"
+    );
+
+    // Clear ENOSPC, finish framing cleanly, and verify data survives close and reopen.
+    backing.fail_write.store(false, std::sync::atomic::Ordering::Release);
+    cell.close().await.unwrap();
+    drop(cell);
+    let reopened = LocalCell::open(dir, OPTIONS).unwrap();
+    assert_eq!(read(&reopened, extent(1), 0, BLOCK), expected);
+    reopened.close().await.unwrap();
 }

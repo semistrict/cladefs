@@ -16,7 +16,7 @@
 
 use crate::Daemon;
 use bucket_cell::cell::Kind;
-use cladefs_core::{CellId, ExtentId};
+use cladefs_core::{CellId, Errno, ExtentId};
 use extent_keys::Secret;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -60,6 +60,9 @@ pub struct Cell {
     pub inherited: u64,
     /// The IDs of its versions, uploaded or not; none if its writer's head was busy.
     pub versions: Option<BTreeSet<u64>>,
+    /// If the open cell's uploader has stopped permanently, the errno it refuses further mutations
+    /// with (e.g. `EROFS` for a fenced or given-up local fork, board 16816).
+    pub upload_failed: Option<Errno>,
 }
 
 impl Daemon {
@@ -102,13 +105,16 @@ impl Daemon {
             own: holding.bytes.own,
             inherited: holding.bytes.inherited,
             versions: open.try_versions(),
+            upload_failed: open.uploading().err(),
             path,
         })
     }
 
     /// cladefs: KEK generation `generation` of `cell`, unwrapped afresh from its head in the
     /// daemon's bucket, as a host that never held it unwraps it: what a KEK another host keeps of
-    /// it must be ([`Held::keks`]). None if the bucket holds no head of the cell.
+    /// it must be ([`Held::keks`]). None if the bucket holds no head of the cell or only a
+    /// never-born tombstone (a cell deleted or a fork given up before its head ever landed,
+    /// board 16816).
     pub async fn head_kek(
         self: &Arc<Self>,
         cell: CellId,
@@ -117,8 +123,61 @@ impl Daemon {
         let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
         let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
         let Some(head) = head else { return Ok(None) };
+        if !head.shredded
+            && head.deleted()
+            && head.keks.is_empty()
+            && head.end == 0
+            && head.checkpoint.is_none()
+            && head.versions.is_empty()
+        {
+            return Ok(None);
+        }
         let kms = cladefs_core::bucket::kms_on(&self.host).map_err(|err| format!("{err:?}"))?;
         let keys = bucket_cell::keys::CellKeys::fresh(cell, &head, kms);
         keys.kek(generation).await.map(Some).map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bucket_cell::object_bucket::ObjectBucket;
+
+    /// Board 16816: a cell deleted or local fork given up before its head ever landed leaves a
+    /// `Head::FINAL` tombstone with empty `keks`. `Daemon::head_kek` must treat that tombstone
+    /// like a missing head (`Ok(None)`), while still rejecting a live head missing generation 1.
+    #[tokio::test]
+    async fn head_kek_treats_never_born_tombstone_as_absent_but_rejects_corrupt_live_head() {
+        let daemon = Daemon::new();
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let bucket = Arc::new(ObjectBucket::new(memory, "").unrouted());
+        crate::storage::install_daemon_bucket_on(&daemon, Arc::clone(&bucket));
+        cladefs_core::bucket::set_kms_on(&daemon.host, Arc::new(extent_keys::kms::Memory::new()))
+            .unwrap();
+
+        let unborn = CellId { tenant: 1, id: 100 };
+        assert!(
+            bucket_cell::lifecycle::give_up_fork(&*bucket, unborn, 0x42, 1, (1, 0)).await.unwrap(),
+            "give_up_fork on absent head writes a never-born tombstone"
+        );
+        assert!(
+            daemon.head_kek(unborn, 1).await.unwrap().is_none(),
+            "never-born tombstone must be treated as absent"
+        );
+
+        let deleted_unborn = CellId { tenant: 1, id: 101 };
+        bucket_cell::lifecycle::delete(&*bucket, deleted_unborn, (1, 0)).await.unwrap();
+        assert!(
+            daemon.head_kek(deleted_unborn, 1).await.unwrap().is_none(),
+            "deleted never-born tombstone must be treated as absent"
+        );
+
+        let live_without_kek = CellId { tenant: 1, id: 102 };
+        bucket_cell::lifecycle::create(&*bucket, live_without_kek, 1).await.unwrap();
+        let err = daemon
+            .head_kek(live_without_kek, 1)
+            .await
+            .expect_err("live head missing KEK generation 1 must still error");
+        assert!(err.contains("has no KEK of generation 1"), "unexpected error: {err}");
     }
 }
