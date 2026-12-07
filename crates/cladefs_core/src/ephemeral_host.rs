@@ -162,12 +162,13 @@ pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Er
             incarnation
         }
     };
-    // Reap any stale staging files (e.g. `incarnation.new.*`) left in the host root by a
-    // cancelled or crashed `open_on` (review #954 #5477).
+    // Reap any stale `incarnation` staging files (`incarnation.new` or
+    // `incarnation.new.<16 hex>`) left in the host root by a cancelled or crashed `open_on`,
+    // without touching unrelated neighboring files (review #954 #5477, review #957 #5481).
     let mut root_dir = aio::read_dir(dir).await?;
     while let Some(found) = root_dir.next_entry().await? {
         let entry_path = found.path();
-        if is_staged(&entry_path)
+        if is_staged_incarnation(&entry_path)
             && let Err(err) = aio::remove_file(&entry_path).await
             && err.kind() != std::io::ErrorKind::NotFound
         {
@@ -1616,6 +1617,21 @@ fn is_staged(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".new") || name.contains(".new."))
 }
 
+/// Whether `path` is a staged temp file specifically for [`INCARNATION`] (`incarnation.new` or
+/// `incarnation.new.<16 lowercase hex digits>`), matching [`staged_path`] without deleting
+/// unrelated files in the host root directory (review #957 #5481).
+fn is_staged_incarnation(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if name == "incarnation.new" {
+        return true;
+    }
+    name.strip_prefix("incarnation.new.").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// Builds a unique sibling staging path for `path` by appending `.new.<rand>` to the full
 /// filename instead of calling `Path::with_extension` (which stripped `.<cell_id>` from
 /// `<tenant>.<cell_id>` and collided every concurrent writer of the same tenant on `<tenant>.new`,
@@ -2112,13 +2128,26 @@ mod tests {
             "abandoned staging file must be drained on next durable write"
         );
 
-        // Review #954 #5477: stale `incarnation.new.*` left in the host root is reaped on open.
+        // Review #954 #5477 & review #957 #5481: stale `incarnation.new.<16 hex>` in the host
+        // root is reaped on open, while unrelated neighboring files are preserved.
         let stale_inc = dir.path().join("incarnation.new.0000000000000003");
+        let backup_inc = dir.path().join("incarnation.new.backup");
+        let neighbor = dir.path().join("other.new.0000000000000003");
         aio::write(&stale_inc, b"stale").await.unwrap();
+        aio::write(&backup_inc, b"keep").await.unwrap();
+        aio::write(&neighbor, b"keep").await.unwrap();
         let _reopened = open(dir.path()).await.unwrap();
         assert!(
             !aio::exists(&stale_inc).await.unwrap(),
             "stale incarnation staging file in host root must be reaped by open_on"
+        );
+        assert!(
+            aio::exists(&backup_inc).await.unwrap(),
+            "incarnation.new.backup must not be deleted by open_on"
+        );
+        assert!(
+            aio::exists(&neighbor).await.unwrap(),
+            "unrelated *.new.<hex> file in host root must not be deleted by open_on"
         );
     }
 }
