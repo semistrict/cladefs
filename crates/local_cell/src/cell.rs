@@ -1041,13 +1041,37 @@ impl<D: Dir> Framer<D> {
                 continue;
             }
             Self::made_durable(&mut state, written, &entries, &durable);
-            self.idle.notify(usize::MAX);
-            // Notify on both success and failure so an uploader awaiting local framing durability
-            // for `acknowledge_pending` wakes promptly without blocking its poll loop
-            // (review 255 #1391).
+            let excess_raw = state.segments.excess_raw_handles();
+            // Notify uploader on both success and failure so `acknowledge_pending` wakes promptly
+            // without blocking its poll loop (review 255 #1391).
             if let Some(wake) = self.segment_written.get() {
                 wake.notify_one();
             }
+            if !excess_raw.is_empty() {
+                drop(state);
+                let mut flushed = Vec::new();
+                for (number, handle) in excess_raw {
+                    match handle.file().write_back(0, u64::MAX) {
+                        Ok(()) => flushed.push((number, handle)),
+                        Err(err) => {
+                            log::warn!(
+                                "extent store: keeping framed segment {number:?} raw handle open \
+                                 after write-back error: {err}"
+                            );
+                            drop(handle);
+                        }
+                    }
+                }
+                state = self.lock();
+                for (number, _) in &flushed {
+                    state.segments.release_raw_handle(*number);
+                }
+                // Drop handles after releasing the lock so `Cached::drop` never runs under lock.
+                drop(state);
+                drop(flushed);
+                state = self.lock();
+            }
+            self.idle.notify(usize::MAX);
         }
         state.framing.syncing = false;
         self.idle.notify(usize::MAX);
@@ -1168,6 +1192,7 @@ impl<D: Dir> Framer<D> {
             }
             durable => {
                 Self::made_durable(state, written, &entries, &durable);
+                state.segments.evict_excess_raw_inline();
                 if let Some(wake) = self.segment_written.get() {
                     wake.notify_one();
                 }

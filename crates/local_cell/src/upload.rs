@@ -3517,18 +3517,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             };
                             // A checkpoint every so many acknowledged segments, after the commits
                             // it covers returned, running concurrently with subsequent
-                            // acknowledgements (board 16813).
+                            // acknowledgements (board 16813). Require a positive delta so
+                            // `checkpoint_every == 0` never spins on an idle cell (review 947
+                            // #5455).
                             // cladefs: BUGGIFY (doc-24, board 14567): one after any segment, as a
                             // knob drawn low would have it, so that what versions alone keep, their
                             // segments before the cell's checkpoint, is the collector's once they
                             // are dropped (`forks_check_versions`).
-                            let due = match bucket_cell::buggify!(0.3) {
-                                true => acknowledged_segments > checkpointed,
-                                false => {
-                                    acknowledged_segments - checkpointed
-                                        >= self.options.checkpoint_every
-                                }
-                            };
+                            let due = acknowledged_segments > checkpointed
+                                && (bucket_cell::buggify!(0.3)
+                                    || acknowledged_segments - checkpointed
+                                        >= self.options.checkpoint_every);
                             if due && checkpoint_work.is_none() && !stop {
                                 checkpointed = acknowledged_segments;
                                 checkpoint_work = Some(Self::checkpointing(writer.clone()));
@@ -3556,13 +3555,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     relocate_wanted = true;
                     // cladefs: if enough segments were acknowledged while this checkpoint was in
                     // flight, start the next checkpoint now instead of waiting for another
-                    // acknowledgement (board 16813).
-                    let due = match bucket_cell::buggify!(0.3) {
-                        true => acknowledged_segments > checkpointed,
-                        false => {
-                            acknowledged_segments - checkpointed >= self.options.checkpoint_every
-                        }
-                    };
+                    // acknowledgement (board 16813). Require `acknowledged_segments > checkpointed`
+                    // so `checkpoint_every == 0` never re-schedules with no fresh acknowledgements
+                    // (review 947 #5455).
+                    let due = acknowledged_segments > checkpointed
+                        && (bucket_cell::buggify!(0.3)
+                            || acknowledged_segments - checkpointed
+                                >= self.options.checkpoint_every);
                     if due && !stop {
                         checkpointed = acknowledged_segments;
                         checkpoint_work = Some(Self::checkpointing(writer.clone()));

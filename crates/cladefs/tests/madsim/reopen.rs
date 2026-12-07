@@ -117,6 +117,52 @@ async fn reopened_daemons_compute_what_live_ones_hold() {
     }
 }
 
+/// Board 16816 + review 947 #5456: a cell deleted or local fork given up before its head ever
+/// landed leaves a `Head::FINAL` tombstone with empty `keks`. `Daemon::head_kek` must treat that
+/// tombstone like a missing head (`Ok(None)`), while still rejecting a live head lacking
+/// generation 1.
+#[madsim::test]
+async fn head_kek_treats_never_born_tombstone_as_absent_but_rejects_corrupt_live_head() {
+    let (bucket, _) = crate::world();
+    let (nodes, _) = crate::hosts_keeping(1, &bucket, KEPT);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let host = nodes[0].id();
+    let daemon = served(host, crate::STARTED_WITHIN).await.unwrap();
+    let handle = madsim::runtime::Handle::current();
+    let node = handle.get_node(host).unwrap();
+    let check_bucket = bucket.clone();
+    node.spawn(async move {
+        let unborn = CellId { tenant: 1, id: 100 };
+        assert!(
+            bucket_cell::lifecycle::give_up_fork(&*check_bucket, unborn, 0x42, 1, (1, 0))
+                .await
+                .unwrap(),
+            "give_up_fork on absent head writes a never-born tombstone"
+        );
+        assert!(
+            daemon.head_kek(unborn, 1).await.unwrap().is_none(),
+            "never-born tombstone must be treated as absent"
+        );
+
+        let deleted_unborn = CellId { tenant: 1, id: 101 };
+        bucket_cell::lifecycle::delete(&*check_bucket, deleted_unborn, 1, 0).await.unwrap();
+        assert!(
+            daemon.head_kek(deleted_unborn, 1).await.unwrap().is_none(),
+            "deleted never-born tombstone must be treated as absent"
+        );
+
+        let live_without_kek = CellId { tenant: 1, id: 102 };
+        bucket_cell::lifecycle::create(&*check_bucket, live_without_kek, 1).await.unwrap();
+        let err = daemon
+            .head_kek(live_without_kek, 1)
+            .await
+            .expect_err("live head missing KEK generation 1 must still error");
+        assert!(err.contains("has no KEK of generation 1"), "unexpected error: {err}");
+    })
+    .await
+    .unwrap();
+}
+
 /// Board 15027: a host whose part cache disk died serves on, that shard offline, and boots again,
 /// the shard offline from the start: one disk of a JBOD dying, and a restart, take no host down;
 /// once the disk returns, probes initialize the shard and bring it back online.
@@ -1144,9 +1190,11 @@ async fn compared_on(
         {
             continue;
         }
-        // If the live cell's uploader already failed permanently with the same error (e.g.
-        // `EROFS` from a fence or given-up fork), the fresh daemon agrees with the live daemon.
-        if let Err(errno) = open
+        // If the live cell's uploader already failed permanently with `EROFS` or `ESTALE`
+        // (fenced, deleted, given-up fork, or stale/diverged), the fresh daemon's matching refusal
+        // agrees with the live daemon. Never excuse `EIO` or other errors that could hide recovery
+        // bugs (review 947 #5457).
+        if let Err(errno @ (Errno::EROFS | Errno::ESTALE)) = open
             && held.cells.get(cell).and_then(|c| c.upload_failed) == Some(*errno)
         {
             continue;

@@ -397,9 +397,11 @@ async fn crashed(
     let seen_checkpoint = Arc::new(std::sync::Mutex::new(None::<(u64, u64)>));
     let bucket_for_ack = host.bucket();
     let (durable, _) = {
+        let dir = dir.clone();
         let acknowledge = |epoch, burst_segments: std::ops::RangeInclusive<u64>| {
             let uploaded = uploader.uploaded(epoch);
             let uploader = Arc::clone(&uploader);
+            let dir = dir.clone();
             let waiter = waiter.clone();
             let seen_checkpoint = seen_checkpoint.clone();
             let bucket = bucket_for_ack.clone();
@@ -420,9 +422,15 @@ async fn crashed(
                     // Since board 16616, `uploader.uploaded(epoch)` wakes on bucket-head
                     // acknowledgement before local WAL acknowledgement runs: an injected disk
                     // failure during `acknowledge_pending` stops the uploader before its periodic
-                    // checkpoint runs (board 16813). Treat uploader failure as an injected disk
-                    // failure just like `uploaded.await?` does.
+                    // checkpoint runs (board 16813). Only treat uploader failure as an injected
+                    // disk failure when `dir.has_failed()` confirms the budget tripped; any other
+                    // failure panics immediately (review 947 #5458).
                     if let Some(err) = uploader.failed() {
+                        assert!(
+                            dir.has_failed(),
+                            "round {round}: uploader failed before checkpoint without injected \
+                             disk fault: {err}"
+                        );
                         return Err(err.into());
                     }
                     // `InMemory` bucket head reads never fail; panic directly instead of returning

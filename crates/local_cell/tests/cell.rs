@@ -4637,3 +4637,135 @@ async fn held_commit_survives_enospc_during_out_of_place_framing() {
     assert_eq!(read(&reopened, extent(1), 0, BLOCK), expected);
     reopened.close().await.unwrap();
 }
+
+/// Review 947 #5454: repeating `write + close_segment + commit_ordered + wait_framed` before
+/// calling `flush()` must bound the open raw-segment handles retained in `Segments::raw` (by
+/// writing back and releasing excess handles) while keeping every committed extent intact across
+/// the delayed `flush()` and reopen.
+#[tokio::test(flavor = "multi_thread")]
+async fn framed_segments_before_flush_bound_open_raw_handles_and_preserve_data() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct CountingOpenRawDir {
+        disk: local_cell::MemDisk,
+        open_raw: Arc<AtomicUsize>,
+        peak_open_raw: Arc<AtomicUsize>,
+    }
+
+    struct CountingFile {
+        file: local_cell::MemDiskFile,
+        open_raw: Option<Arc<AtomicUsize>>,
+    }
+
+    impl Drop for CountingFile {
+        fn drop(&mut self) {
+            if let Some(open_raw) = &self.open_raw {
+                open_raw.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    impl local_cell::File for CountingFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.file.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            self.file.write_at(buf, offset)
+        }
+        fn size(&self) -> std::io::Result<u64> {
+            self.file.size()
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.file.sync()
+        }
+    }
+
+    impl CountingOpenRawDir {
+        fn wrap(&self, path: &str, file: local_cell::MemDiskFile) -> CountingFile {
+            let open_raw = if path.starts_with("open-segments/") {
+                let now = self.open_raw.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak_open_raw.fetch_max(now, Ordering::AcqRel);
+                Some(Arc::clone(&self.open_raw))
+            } else {
+                None
+            };
+            CountingFile { file, open_raw }
+        }
+    }
+
+    impl Dir for CountingOpenRawDir {
+        type File = CountingFile;
+        fn create(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+            Ok(self.wrap(path, self.disk.create(path, data)?))
+        }
+        fn open(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+            Ok(self.wrap(path, self.disk.open(path, data)?))
+        }
+        fn remove(&self, path: &str) -> std::io::Result<()> {
+            self.disk.remove(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+            self.disk.link(from, to)
+        }
+        fn replace(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+            self.disk.replace(path, bytes)
+        }
+        fn create_dir(&self, path: &str) -> std::io::Result<()> {
+            self.disk.create_dir(path)
+        }
+        fn list(&self, path: &str) -> std::io::Result<Vec<String>> {
+            self.disk.list(path)
+        }
+        fn sync_dir(&self, path: &str) -> std::io::Result<()> {
+            self.disk.sync_dir(path)
+        }
+        fn barrier(&self) -> std::io::Result<()> {
+            self.disk.barrier()
+        }
+    }
+
+    let backing = CountingOpenRawDir {
+        disk: local_cell::MemDisk::new(),
+        open_raw: Arc::new(AtomicUsize::new(0)),
+        peak_open_raw: Arc::new(AtomicUsize::new(0)),
+    };
+    let cache =
+        local_cell::pages::PageCache::without_flusher(local_cell::pages::Options::default());
+    let dir = local_cell::CachedDir::over(backing.clone(), cache);
+    let description = Description { block_size: BLOCK as u32, capacity: 64 << 20, cell: CELL };
+    let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+
+    const ROUNDS: u64 = 16;
+    for seq in 1..=ROUNDS {
+        let data = vec![seq as u8; BLOCK];
+        cell.write(extent(seq), 0, &data).await.unwrap();
+        cell.close_segment().unwrap();
+        cell.commit_ordered(None).await.unwrap();
+        cell.wait_framed().await.unwrap();
+    }
+
+    // Open raw handles must remain bounded (1 open segment + at most FULL_OPEN_LIMIT=2 retained
+    // in `Segments::raw`, plus at most 1 transient handle during framing), never growing with
+    // ROUNDS.
+    let peak = backing.peak_open_raw.load(Ordering::Acquire);
+    assert!(
+        peak <= 6,
+        "review 947 #5454: open raw handles grew unboundedly before flush (peak={peak}, rounds={ROUNDS})"
+    );
+
+    cell.flush().await.unwrap();
+    for seq in 1..=ROUNDS {
+        assert_eq!(read(&cell, extent(seq), 0, BLOCK), vec![seq as u8; BLOCK]);
+    }
+    cell.close().await.unwrap();
+    drop(cell);
+    let reopened = LocalCell::open(dir, OPTIONS).unwrap();
+    for seq in 1..=ROUNDS {
+        assert_eq!(read(&reopened, extent(seq), 0, BLOCK), vec![seq as u8; BLOCK]);
+    }
+    reopened.close().await.unwrap();
+}

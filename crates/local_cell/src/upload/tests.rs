@@ -3471,3 +3471,43 @@ async fn failed_local_fork_preserves_deleted_bucket_error() {
     parent_uploader.close().await;
     parent_cell.close().await.unwrap();
 }
+
+/// Review 947 #5455: `checkpoint_every: 0` must not spin an idle uploader re-scheduling
+/// checkpoints when no fresh segments have been acknowledged since the previous checkpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_every_zero_does_not_spin_idle_uploader() {
+    let options = Options {
+        interval: Duration::from_secs(3600),
+        checkpoint_every: 0,
+        relocate: false,
+        ..Options::default()
+    };
+    let cell = Doc27::open(options).await;
+
+    cell.segment(0..1, &[]).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cell.checkpoint().await == Some((0, 1)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "first checkpoint never landed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Idle briefly, then verify a subsequent upload is not starved and lands the next checkpoint.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), cell.segment(1..2, &[]))
+        .await
+        .expect("review 947 #5455: uploader starved subsequent upload under checkpoint_every=0");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cell.checkpoint().await == Some((1, 1)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "second checkpoint never landed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    cell.uploader.close().await;
+    cell.cell.close().await.unwrap();
+}

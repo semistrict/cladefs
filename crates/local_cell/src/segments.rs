@@ -1245,18 +1245,19 @@ impl<F: File> Segments<F> {
         // write-back fails (e.g. transient ENOSPC/EIO), keep the handle open so `Shared::closed`
         // cannot silently discard dirty pages before `Syncs::sync_files` (board 15159).
         if self.full.len() > FULL_OPEN_LIMIT {
-            let evict = self.full[self.full.len() - FULL_OPEN_LIMIT - 1];
-            if let Some(Phase::Full { raw, .. }) =
-                self.tracked.get_mut(&evict).map(|s| &mut s.phase)
-                && let Some(handle) = raw.as_ref()
-            {
-                match handle.file().write_back(0, u64::MAX) {
-                    Ok(()) => *raw = None,
-                    Err(err) => {
-                        log::warn!(
-                            "extent store: keeping full segment {evict:?} raw handle open after \
-                             write-back error: {err}"
-                        );
+            for &evict in &self.full[..self.full.len() - FULL_OPEN_LIMIT] {
+                if let Some(Phase::Full { raw, .. }) =
+                    self.tracked.get_mut(&evict).map(|s| &mut s.phase)
+                    && let Some(handle) = raw.as_ref()
+                {
+                    match handle.file().write_back(0, u64::MAX) {
+                        Ok(()) => *raw = None,
+                        Err(err) => {
+                            log::warn!(
+                                "extent store: keeping full segment {evict:?} raw handle open \
+                                 after write-back error: {err}"
+                            );
+                        }
                     }
                 }
             }
@@ -1424,6 +1425,59 @@ impl<F: File> Segments<F> {
             }
         }
         retired
+    }
+
+    /// cladefs: oldest framed-but-unflushed raw handles past [`FULL_OPEN_LIMIT`] to write back
+    /// off-lock and release via [`Self::release_raw_handle`], bounding open raw descriptors even
+    /// when framing outpaces `flush()` (board 16815, review 947 #5454).
+    pub fn excess_raw_handles(&self) -> Vec<(SegmentId, Arc<RawFile<F>>)> {
+        let open = self.raw.iter().filter(|(_, _, raw)| raw.is_some()).count();
+        let excess = open.saturating_sub(FULL_OPEN_LIMIT);
+        if excess == 0 {
+            return Vec::new();
+        }
+        self.raw
+            .iter()
+            .filter_map(|(_, number, raw)| raw.as_ref().map(|h| (*number, Arc::clone(h))))
+            .take(excess)
+            .collect()
+    }
+
+    /// cladefs: drops the cached raw handle for framed segment `number` after its dirty pages
+    /// were written back cleanly (`Self::excess_raw_handles`, review 947 #5454).
+    pub fn release_raw_handle(&mut self, number: SegmentId) {
+        if let Some((_, _, raw)) = self.raw.iter_mut().find(|(_, seg, _)| *seg == number) {
+            *raw = None;
+        }
+    }
+
+    /// cladefs: inline version of raw-handle eviction for the synchronous caller-thread framing
+    /// fallback (`make_written_durable_here`, review 947 #5454).
+    pub fn evict_excess_raw_inline(&mut self) {
+        let open = self.raw.iter().filter(|(_, _, raw)| raw.is_some()).count();
+        let mut excess = open.saturating_sub(FULL_OPEN_LIMIT);
+        if excess == 0 {
+            return;
+        }
+        for (_, number, raw) in &mut self.raw {
+            if excess == 0 {
+                break;
+            }
+            if let Some(handle) = raw.as_ref() {
+                match handle.file().write_back(0, u64::MAX) {
+                    Ok(()) => {
+                        *raw = None;
+                        excess -= 1;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "extent store: keeping framed segment {number:?} raw handle open \
+                             after write-back error: {err}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// cladefs: whether `segment` still has a live log slot: open, full, being framed, failed, or
