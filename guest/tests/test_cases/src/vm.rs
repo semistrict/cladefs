@@ -1176,6 +1176,12 @@ impl Firecracker {
         if socket_inode(&self.api)? != Some(owned) {
             return Ok(());
         }
+        // `self.child` has already exited, so any live listener at `self.api` belongs to another
+        // process (even if the original socket was unlinked and its inode recycled; board 16810,
+        // review 959 #5486).
+        if std::os::unix::net::UnixStream::connect(&self.api).is_ok() {
+            return Ok(());
+        }
         match std::fs::remove_file(&self.api) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1990,16 +1996,16 @@ mod tests {
         assert!(!wait_api.exists(), "Firecracker::wait must remove its owned API socket");
 
         // Review 437 #2769, board 16810: if the socket path is replaced by another socket
-        // (different inode) before teardown, or if the handle never owned a socket, teardown must
-        // NOT unlink it. Bind the replacement at a sibling path while `replaced_api` still exists
-        // and rename it over `replaced_api` so Linux ext4/tmpfs cannot recycle the freed inode.
+        // (different inode, even if not listening) before teardown, teardown must NOT unlink it.
+        // Bind the replacement at a sibling path while `replaced_api` still exists and rename it
+        // over `replaced_api` so Linux ext4/tmpfs cannot recycle the freed inode.
         let mut replaced = firecracker(dir.path(), &["true"]);
         let replaced_api = dir.path().join("replaced.api");
         drop(UnixListener::bind(&replaced_api).unwrap());
         replaced.api = replaced_api.clone();
         replaced.api_inode = socket_inode(&replaced_api).unwrap();
         let replacement_stage = dir.path().join("replaced.api.new");
-        let replacement_listener = UnixListener::bind(&replacement_stage).unwrap();
+        drop(UnixListener::bind(&replacement_stage).unwrap());
         let replacement_inode = socket_inode(&replacement_stage).unwrap();
         assert_ne!(
             replacement_inode, replaced.api_inode,
@@ -2011,8 +2017,25 @@ mod tests {
             replaced_api.exists(),
             "teardown must not unlink a replacement socket with a different inode"
         );
-        drop(replacement_listener);
         let _ = std::fs::remove_file(&replaced_api);
+
+        // Board 16810 / review 959 #5486: even if the original socket is unlinked and a live
+        // replacement listener is bound in place (potentially recycling the same inode), teardown
+        // after child exit must NOT unlink the active replacement listener.
+        let mut recycled = firecracker(dir.path(), &["true"]);
+        let recycled_api = dir.path().join("recycled.api");
+        drop(UnixListener::bind(&recycled_api).unwrap());
+        recycled.api = recycled_api.clone();
+        recycled.api_inode = socket_inode(&recycled_api).unwrap();
+        std::fs::remove_file(&recycled_api).unwrap();
+        let recycled_listener = UnixListener::bind(&recycled_api).unwrap();
+        let _ = recycled.wait().unwrap();
+        assert!(
+            recycled_api.exists(),
+            "teardown must not unlink a live replacement listener even if its inode was recycled"
+        );
+        drop(recycled_listener);
+        let _ = std::fs::remove_file(&recycled_api);
     }
     /// cladefs: the kernel's lines that came out in the midst of the agent's output go, the output
     /// whole again around them; brackets of the output's own stay.
