@@ -1206,12 +1206,19 @@ impl Control {
         let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
         let path = if let Some(found) = found {
             found
-        } else if let Ok(ephemeral) = cladefs_core::ephemeral_host::host_on(&host)
-            && let Ok(Some(entry)) = ephemeral.entry(id).await
-        {
-            entry.path
         } else {
-            return Err(status(Errno::ENOENT));
+            match cladefs_core::ephemeral_host::host_on(&host) {
+                Ok(ephemeral) => match ephemeral.entry(id).await {
+                    Ok(Some(entry)) => entry.path,
+                    Ok(None) => return Err(status(Errno::ENOENT)),
+                    Err(err) => {
+                        log::warn!("cladefsd: reading ephemeral journal for {id}: {err:#}");
+                        return Err(status(Errno::EIO));
+                    }
+                },
+                Err(Errno::ENOTSUP) => return Err(status(Errno::ENOENT)),
+                Err(err) => return Err(status(err)),
+            }
         };
         Ok((id, path))
     }

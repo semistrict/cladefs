@@ -848,6 +848,7 @@ impl DirEntry {
 }
 
 /// The entries of a directory of a disk, as they were when it was read.
+#[derive(Debug)]
 pub struct ReadDir(std::vec::IntoIter<DirEntry>);
 
 impl Iterator for ReadDir {

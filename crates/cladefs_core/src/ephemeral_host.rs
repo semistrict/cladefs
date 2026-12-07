@@ -57,8 +57,13 @@ pub struct Host {
     local: Arc<local_cell::Host>,
     host_cells: Arc<crate::host_cell::State>,
     /// Temp filenames currently being staged by concurrent `write_durably` calls, so live
-    /// `entries()` scans skip them rather than unlinking in-flight staged notes (board 11556).
+    /// `entries()` and `accepted_cells()` scans skip them rather than unlinking in-flight staged
+    /// files (board 11556).
     staging: Mutex<std::collections::HashSet<std::ffi::OsString>>,
+    /// Temp file paths abandoned by abruptly cancelled `write_durably` calls (recorded in `Drop`
+    /// without synchronous disk I/O and unlinked asynchronously by the next `write_durably`,
+    /// review #950 #5468).
+    abandoned: Mutex<Vec<PathBuf>>,
     /// Number of full `verify_held` invocations on this host, for unit tests verifying retry
     /// deduplication (review 402 #2456).
     #[cfg(any(test, feature = "testing"))]
@@ -164,6 +169,7 @@ pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Er
         local: host_ctx.local().clone(),
         host_cells: host_ctx.host_cells().clone(),
         staging: Mutex::new(std::collections::HashSet::new()),
+        abandoned: Mutex::new(Vec::new()),
         #[cfg(any(test, feature = "testing"))]
         verify_calls: std::sync::atomic::AtomicU64::new(0),
     });
@@ -268,11 +274,13 @@ impl Host {
     }
 
     /// Forgets, durably, that it accepted migration `migration`: its source let the cell go, and
-    /// asks no more (board 5734).
+    /// asks no more (board 5734). As with [`Self::forget`], releasing an acceptance already gone
+    /// still syncs `accepted/` so retrying after a failed or cancelled directory sync finishes
+    /// making the removal durable (review #950 #5471).
     pub async fn release(&self, migration: u64) -> Result<(), Error> {
         match aio::remove_file(self.accepted_path(migration)).await {
             Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
         aio::sync_dir(self.dir.join(ACCEPTED)).await?;
@@ -312,24 +320,41 @@ impl Host {
         Ok(Some(entry))
     }
 
+    /// Unlinks a staged temp file if it is not currently in flight in `self.staging`.
+    async fn reap_stale_staged(&self, path: &Path) -> Result<(), Error> {
+        let in_flight =
+            path.file_name().is_some_and(|name| self.staging.lock().unwrap().contains(name));
+        if !in_flight
+            && let Err(err) = aio::remove_file(path).await
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Best-effort async unlink of any staged temp files abandoned by abruptly cancelled
+    /// `write_durably` calls (review #950 #5468).
+    async fn drain_abandoned(&self) {
+        let paths = std::mem::take(&mut *self.abandoned.lock().unwrap());
+        for staged in paths {
+            // Best-effort cleanup of an uncommitted temp file from a cancelled write;
+            // `entries()` / `accepted_cells()` also reap any leftovers on scan or restart.
+            let _ = aio::remove_file(&staged).await;
+        }
+    }
+
     /// Its journal's entries. A note staged (`.new`), which a crash in [`write_durably`] may
     /// leave, goes; one there but unread, not whole, of another format, or whose filename does not
     /// match its decoded `child` fails it, removed never (boards 5536, 5748, 8461): removed, its
     /// cell's entry went, the cell noted on no host, its reference never retired.
     pub async fn entries(&self) -> Result<Vec<Entry>, Error> {
         let mut entries = Vec::new();
-        for found in aio::read_dir(self.dir.join(CELLS)).await? {
+        let mut dir = aio::read_dir(self.dir.join(CELLS)).await?;
+        while let Some(found) = dir.next_entry().await? {
             let path = found.path();
             if is_staged(&path) {
-                let in_flight = path
-                    .file_name()
-                    .is_some_and(|name| self.staging.lock().unwrap().contains(name));
-                if !in_flight
-                    && let Err(err) = aio::remove_file(&path).await
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(err.into());
-                }
+                self.reap_stale_staged(&path).await?;
                 continue;
             }
             // Listed, then gone: forgotten meanwhile, no entry.
@@ -351,30 +376,50 @@ impl Host {
 
     /// Writes `bytes` to a file at `path`, whole, durably, over any there, using a unique sibling
     /// temp name registered in `self.staging` so concurrent writers for the same tenant (or live
-    /// `entries()` scans) never collide on or unlink each other's temp file (board 11556).
+    /// `entries()`/`accepted_cells()` scans) never collide on or unlink each other's temp file
+    /// (board 11556). If this future is dropped mid-write, `Drop` queues the temp path in
+    /// `self.abandoned` without synchronous disk I/O so the next `write_durably` unlinks it
+    /// asynchronously (review #950 #5468).
     async fn write_durably(&self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
+        const MAX_ABANDONED_STAGING: usize = 256;
         struct StagingGuard<'a> {
             staging: &'a Mutex<std::collections::HashSet<std::ffi::OsString>>,
+            abandoned: &'a Mutex<Vec<PathBuf>>,
             name: std::ffi::OsString,
+            staged: Option<PathBuf>,
         }
         impl Drop for StagingGuard<'_> {
             fn drop(&mut self) {
                 self.staging.lock().unwrap().remove(&self.name);
+                if let Some(staged) = self.staged.take() {
+                    let mut abandoned = self.abandoned.lock().unwrap();
+                    if abandoned.len() < MAX_ABANDONED_STAGING {
+                        abandoned.push(staged);
+                    }
+                }
             }
         }
+        self.drain_abandoned().await;
         let staged = staged_path(path)?;
         let name = staged
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("{} has no filename", staged.display()))?
             .to_os_string();
         self.staging.lock().unwrap().insert(name.clone());
-        let _guard = StagingGuard { staging: &self.staging, name };
+        let mut guard = StagingGuard {
+            staging: &self.staging,
+            abandoned: &self.abandoned,
+            name,
+            staged: Some(staged.clone()),
+        };
         let res = write_staged_durably(&staged, path, bytes).await;
         if res.is_err() {
             // Best-effort cleanup of an uncommitted temp file on error (stale files after abrupt
-            // cancellation are also reaped by `entries()`).
+            // cancellation are also drained by `drain_abandoned()` and reaped by directory scans).
             let _ = aio::remove_file(&staged).await;
         }
+        // Either committed or explicitly unlinked above; no need for `Drop` to queue it.
+        guard.staged = None;
         res
     }
 
@@ -386,12 +431,16 @@ impl Host {
 
     /// Returns the set of cell IDs currently named by non-staged acceptance records under
     /// `accepted/`. Unreadable, oversized, non-regular, or corrupt acceptance records fail cleanly
-    /// (board 8461, review 394 #2398).
+    /// (board 8461, review 394 #2398). Stale staged temp files left by crashes or cancelled
+    /// `accept()` calls are reaped incrementally while streaming directory entries (review #950
+    /// #5468, #5469).
     async fn accepted_cells(&self) -> Result<std::collections::HashSet<CellId>, Error> {
         let mut cells = std::collections::HashSet::new();
-        for found in aio::read_dir(self.dir.join(ACCEPTED)).await? {
+        let mut dir = aio::read_dir(self.dir.join(ACCEPTED)).await?;
+        while let Some(found) = dir.next_entry().await? {
             let path = found.path();
             if is_staged(&path) {
+                self.reap_stale_staged(&path).await?;
                 continue;
             }
             if let Some(child) = read_bounded::<CellId>(&path, MAX_FIXED_RECORD_BYTES).await? {
@@ -1615,7 +1664,12 @@ mod tests {
         host.note(&entry).await.unwrap();
         aio::write(dir.path().join(CELLS).join("staged.new"), b"{}").await.unwrap();
         assert_eq!(host.entries().await.unwrap(), vec![entry.clone()]);
-        assert_eq!(aio::read_dir(dir.path().join(CELLS)).await.unwrap().len(), 1);
+        let mut count = 0usize;
+        let mut dir_entries = aio::read_dir(dir.path().join(CELLS)).await.unwrap();
+        while dir_entries.next_entry().await.unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 1);
         assert_eq!(host.entry(child).await.unwrap(), Some(entry));
         host.forget(child).await.unwrap();
         assert_eq!(host.entries().await.unwrap(), vec![]);
@@ -2003,5 +2057,40 @@ mod tests {
             host.entry(child_a).await.expect_err("entry() must reject filename/child mismatch");
         assert!(format!("{err:#}").contains("expected"), "unexpected error: {err:#}");
         assert!(wrong_path.exists(), "mismatched note must not be silently deleted");
+    }
+
+    /// Review #950 #5468: stale staged files in `accepted/` are reaped by `accepted_cells()`
+    /// while preserving in-flight staged files, and abandoned staging files queued on drop are
+    /// unlinked asynchronously on the next `write_durably`.
+    #[tokio::test]
+    async fn accepted_staged_files_are_reaped_and_abandoned_drained() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = open(dir.path()).await.unwrap();
+        let child = CellId { tenant: 7, id: 42 };
+        host.accept(0x10, child).await.unwrap();
+
+        let stale = dir.path().join(ACCEPTED).join("000000000000g.new.0000000000000001");
+        let in_flight = dir.path().join(ACCEPTED).join("000000000000h.new.0000000000000002");
+        aio::write(&stale, b"stale").await.unwrap();
+        aio::write(&in_flight, b"in-flight").await.unwrap();
+        host.staging.lock().unwrap().insert(in_flight.file_name().unwrap().to_os_string());
+
+        let cells = host.accepted_cells().await.unwrap();
+        assert!(cells.contains(&child));
+        assert!(!aio::exists(&stale).await.unwrap(), "stale accepted staging file must be reaped");
+        assert!(
+            aio::exists(&in_flight).await.unwrap(),
+            "in-flight accepted staging file must not be unlinked"
+        );
+        host.staging.lock().unwrap().remove(in_flight.file_name().unwrap());
+
+        // Queued abandoned temp path (as pushed by `StagingGuard::drop` on abrupt cancellation)
+        // must be unlinked asynchronously on the next `write_durably`.
+        host.abandoned.lock().unwrap().push(in_flight.clone());
+        host.accept(0x11, child).await.unwrap();
+        assert!(
+            !aio::exists(&in_flight).await.unwrap(),
+            "abandoned staging file must be drained on next durable write"
+        );
     }
 }

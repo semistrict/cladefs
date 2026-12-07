@@ -310,23 +310,30 @@ pub async fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 
 /// Creates `path` and any missing parent directories, syncing each parent directory durably
 /// after each `create_dir` step so MadSim can interleave or crash between directory creation
-/// and parent sync.
+/// and parent sync. Also syncs the deepest already-existing directory's parent before creating
+/// children (or returning when `path` already exists) so retries after a cancelled or failed
+/// parent sync still make the directory durable.
 pub async fn create_dir_all_durably(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref();
-    if is_dir(path).await? {
-        return Ok(());
-    }
     let mut missing = Vec::new();
     let mut cur = path;
+    let mut existing = None;
     loop {
+        if is_dir(cur).await? {
+            existing = Some(cur);
+            break;
+        }
         missing.push(cur);
         let Some(parent) = cur.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
             break;
         };
-        if is_dir(parent).await? {
-            break;
-        }
         cur = parent;
+    }
+    if let Some(anchor) = existing
+        && let Some(parent) = anchor.parent()
+    {
+        let sync_parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        sync_dir(sync_parent).await?;
     }
     for dir in missing.into_iter().rev() {
         match create_dir(dir).await {
@@ -375,20 +382,25 @@ pub async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u6
     crate::blocking_async(|| crate::copy(from, to)).await
 }
 
-/// Lists all entries of directory `path`.
+/// Streaming async iterator over directory entries returned by [`read_dir`].
+#[derive(Debug)]
+pub struct ReadDir(crate::ReadDir);
+
+impl ReadDir {
+    /// Returns the next entry in the directory, or `Ok(None)` at the end.
+    pub async fn next_entry(&mut self) -> io::Result<Option<DirEntry>> {
+        crate::blocking_async(|| self.0.next().transpose()).await.map(|entry| entry.map(DirEntry))
+    }
+}
+
+/// Opens a streaming async reader over the entries of directory `path`.
 ///
-/// Entries are collected inside the blocking scope so callers can iterate freely across `.await`
-/// points without triggering `ReadDir::next` outside `may_block`.
-pub async fn read_dir(path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
+/// Each entry is fetched inside `blocking_async` via [`ReadDir::next_entry`] so callers can
+/// process or remove entries incrementally across `.await` points without buffering the whole
+/// directory in memory or calling `ReadDir::next` outside `may_block`.
+pub async fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     let path = path.as_ref();
-    crate::blocking_async(|| {
-        let mut entries = Vec::new();
-        for entry in crate::read_dir(path)? {
-            entries.push(DirEntry(entry?));
-        }
-        Ok(entries)
-    })
-    .await
+    crate::blocking_async(|| crate::read_dir(path)).await.map(ReadDir)
 }
 
 /// Syncs directory `path`'s entries durably (`open` followed by `sync_all`).

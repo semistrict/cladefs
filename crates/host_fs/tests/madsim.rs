@@ -653,12 +653,57 @@ fn aio_protocol_interleaves_and_crashes_between_syscalls() {
     runtime.handle().restart(node_id);
     let recovered = runtime
         .block_on(runtime.handle().get_node(node_id).unwrap().spawn(async move {
-            let entries = aio::read_dir("/j/cells").await.unwrap();
-            assert!(!entries.is_empty());
+            let mut entries = aio::read_dir("/j/cells").await.unwrap();
+            assert!(entries.next_entry().await.unwrap().is_some());
             aio::read("/j/cells/rec").await.unwrap()
         }))
         .unwrap();
     assert_eq!(recovered, b"version-2");
+
+    drop(runtime);
+    host_fs::clear_thread_state();
+}
+
+/// Regression for review #950 finding #5467: if a prior `create_dir_all_durably` created a
+/// directory (either the leaf or a partial ancestor) and was cancelled/failed before syncing its
+/// parent, retrying `create_dir_all_durably` must still sync the parent so a crash keeps it.
+#[test]
+fn aio_create_dir_all_durably_retry_syncs_parent_after_cancel() {
+    use host_fs::aio;
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(42, Default::default());
+    let node =
+        runtime.create_node().name("dir-retry").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+    let node_id = node.id();
+
+    runtime
+        .block_on(node.spawn(async move {
+            host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+            // Establish durable `/root`.
+            aio::create_dir_all_durably("/root").await.unwrap();
+            // Case 1: partial ancestor `/root/a` exists without `/root` synced.
+            aio::create_dir("/root/a").await.unwrap();
+            // Retry must sync `/root` before creating `/root/a/b` and syncing `/root/a`.
+            aio::create_dir_all_durably("/root/a/b").await.unwrap();
+            // Case 2: leaf `/root/a/b/c` exists without `/root/a/b` synced.
+            aio::create_dir("/root/a/b/c").await.unwrap();
+            // Retry sees `is_dir("/root/a/b/c") == true`, yet must still sync `/root/a/b`.
+            aio::create_dir_all_durably("/root/a/b/c").await.unwrap();
+        }))
+        .unwrap();
+
+    runtime.handle().kill(node_id);
+    runtime.handle().restart(node_id);
+
+    let survived = runtime
+        .block_on(
+            runtime
+                .handle()
+                .get_node(node_id)
+                .unwrap()
+                .spawn(async move { aio::is_dir("/root/a/b/c").await.unwrap() }),
+        )
+        .unwrap();
+    assert!(survived, "retried create_dir_all_durably must survive crash recovery");
 
     drop(runtime);
     host_fs::clear_thread_state();

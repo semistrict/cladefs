@@ -203,6 +203,27 @@ class AsyncHostFs(unittest.TestCase):
             [],
         )
 
+    def test_grouped_aliased_and_glob_host_fs_imports_are_flagged(self):
+        self.assertEqual(self.matches("""\
+            use host_fs::{File, read};
+            use host_fs::{
+                aio,
+                write,
+            };
+            use host_fs::*;
+            use host_fs as hfs;
+            use host_fs::{self, aio};
+            // sync host_fs: justified legacy import.
+            use host_fs::File as SyncFile;
+            use host_fs::{aio::{self, File as AioFile}, Metadata};
+            """), [
+                (1, "async-host-fs"),
+                (2, "async-host-fs"),
+                (6, "async-host-fs"),
+                (7, "async-host-fs"),
+                (8, "async-host-fs"),
+            ])
+
 
 class SilentFallback(unittest.TestCase):
     """cladefs: an error dropped says why, or fails (board 6908)."""
