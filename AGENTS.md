@@ -141,10 +141,9 @@ The user's rule (2026-12-07): every change reaches main through a pull request o
 2. Push the branch and open a PR against `main`.
 3. Review the PR's exact range in hotbed (Agents check agents, below): `hotbed review request
    --base <merge-base with origin/main> --head <the pushed PR head's SHA>`, so no uncommitted
-   edit slips in, and a reviewer of another vendor (`gpt-6.2-astra`) through T3's `delegate_task`,
-   at most four rounds. Triage
-   every finding, push the fixes to the PR's branch, and review again until the reviewed head is
-   the PR's head. Link the reviews in the PR's description.
+   edit slips in, and a reviewer (`gpt-6.2-astra` by default) through T3's `delegate_task`, at
+   most four rounds. Triage every finding, push the fixes to the PR's branch, and review again
+   until the reviewed head is the PR's head. Link the reviews in the PR's description.
 4. Read the PR's CI. A check red from main's own breakage gets a board task, named in the PR, and
    is not fixed in an unrelated PR.
 5. The user merges, or says to. Squash is the repository's only merge method, its commit the PR's
