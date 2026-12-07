@@ -657,31 +657,17 @@ impl CasConfig {
     }
 }
 
-/// Byte count deserialized from either an integer (`1073741824`) or a suffixed string
-/// (`"500GiB"`, `"1.5TiB"`, `"256MiB"`, `"64KiB"`, `"100GB"`).
 /// Shared `unkernel` Wasm/Linux runtime paths used by in-process remote filesystem exports
 /// (`[serve_9p]` and `[serve_nfs]`; boards 16073, 16074, 16258).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnkernelRuntimeConfig {
-    /// Legacy/unused: previously pointed to a Node.js binary before in-process V8 (board 16258).
-    #[serde(default)]
-    pub node_bin: Option<PathBuf>,
-    /// Legacy/unused: previously pointed to an `unkernel` JS checkout before in-process Rust host.
-    #[serde(default)]
-    pub unkernel_dir: Option<PathBuf>,
     /// Path to the `arch/wasm` memory64 Linux `vmlinux` / `unkernel.wasm` image.
     #[serde(default)]
     pub kernel: Option<PathBuf>,
     /// Optional path to the `unkernel` guest `initrd` (`base.cpio`).
     #[serde(default)]
     pub initrd: Option<PathBuf>,
-    /// Legacy/unused: previously pointed to `serve-export-worker.mjs` before in-process Rust host.
-    #[serde(default)]
-    pub worker_script: Option<PathBuf>,
-    /// Legacy/unused: previously pointed to `cladefs_node_dax.node` before in-process V8.
-    #[serde(default)]
-    pub addon_path: Option<PathBuf>,
     /// Guest RAM per export VM in MiB (default 512).
     #[serde(default)]
     pub memory_mib: Option<u32>,
@@ -1605,11 +1591,8 @@ listen = "127.0.0.1:2049"
 threads = 8
 max_connections = 32
 guest_nfsd_bin = "/opt/cladefs-nfsd"
-node_bin = "/opt/node"
-unkernel_dir = "/opt/unkernel"
 kernel = "/opt/vmlinux"
 initrd = "/opt/base.cpio"
-worker_script = "/opt/serve-export-worker.mjs"
 memory_mib = 512
 "#,
         )
