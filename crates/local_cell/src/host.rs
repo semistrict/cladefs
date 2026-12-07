@@ -698,12 +698,14 @@ pub fn left_unmade_with_ownership_on(
         if let Some(entry) = entry {
             let key = crate::deferral::key(path);
             let mut left = host.left_unmade.lock().unwrap();
-            // Never downgrade an existing verified (`Generation`/`Pinned`) entry for the same
-            // `(dev, ino)` to `Unverified` on a transient open failure (review 960 #5488).
+            // Only an open pinned descriptor proves `(dev, ino)` could not have been recycled by
+            // a replacement directory; preserve `Pinned` on transient open failure, but replace
+            // `Generation` with `Unverified` so a recycled-inode replacement's failure is not
+            // hidden behind the old generation (review 960 #5488, review 961 #5494).
             let keep_existing = matches!(entry.guard, LeftUnmadeGuard::Unverified)
                 && left.get(&key).is_some_and(|cur| {
                     (cur.dev, cur.ino) == (entry.dev, entry.ino)
-                        && !matches!(cur.guard, LeftUnmadeGuard::Unverified)
+                        && matches!(cur.guard, LeftUnmadeGuard::Pinned(_))
                 });
             if !keep_existing {
                 left.insert(key, Arc::new(entry));
@@ -760,15 +762,22 @@ pub fn left_unmade(path: &Path) {
 /// TASK-196, board 10506). A `stat` that fails says neither: its error, which a caller removing
 /// what is unmade must not take for "unmade", a whole cell's description unread (board 14795).
 pub fn unmade_host_on(host: &Host, path: &Path) -> std::io::Result<bool> {
-    if left_unmade_matches(host, path)? {
+    let left_unmade = left_unmade_matches(host, path);
+    if matches!(left_unmade, Ok(true)) {
         return Ok(true);
     }
     // cladefs: whole here, its durability deferred (board 7420).
     if crate::deferral::made_here_on(host, path) {
-        return Ok(false);
+        return left_unmade;
     }
-    Ok(host_fs::is_dir(path)?
-        && (!host_fs::exists(path.join(DESCRIPTION))? || host_fs::exists(path.join(UNMADE))?))
+    // Independent on-disk evidence (`UNMADE` marker or missing `DESCRIPTION`) still classifies
+    // the directory as unmade even if `left_unmade_matches` was indeterminate (review 961 #5493).
+    if host_fs::is_dir(path)?
+        && (!host_fs::exists(path.join(DESCRIPTION))? || host_fs::exists(path.join(UNMADE))?)
+    {
+        return Ok(true);
+    }
+    left_unmade
 }
 
 /// cladefs: whether `path` is a directory explicitly marked as an unfinished cell creation on
@@ -779,13 +788,19 @@ pub fn unmade_marked_host_on(host: &Host, path: &Path) -> std::io::Result<bool> 
     if deleting_host(path)? {
         return Ok(false);
     }
-    if left_unmade_matches(host, path)? {
+    let left_unmade = left_unmade_matches(host, path);
+    if matches!(left_unmade, Ok(true)) {
         return Ok(true);
     }
     if crate::deferral::made_here_on(host, path) {
-        return Ok(false);
+        return left_unmade;
     }
-    Ok(host_fs::is_dir(path)? && host_fs::exists(path.join(UNMADE))?)
+    // Independent on-disk `UNMADE` marker still classifies the directory as unmade even if
+    // `left_unmade_matches` was indeterminate (review 961 #5493).
+    if host_fs::is_dir(path)? && host_fs::exists(path.join(UNMADE))? {
+        return Ok(true);
+    }
+    left_unmade
 }
 
 /// [`unmade_host_on`] on the process's default host outside `madsim`.
@@ -2765,39 +2780,42 @@ impl TombstonedDir {
             // 959 #5482).
             let key = crate::deferral::key(&self.path);
             let want = host.left_unmade.lock().unwrap().get(&key).cloned();
-            if let Some(want) = want
-                && (want.dev, want.ino) == self.id
-            {
-                let matched = match &want.guard {
+            let left_unmade: std::io::Result<bool> = match want {
+                Some(want) if (want.dev, want.ino) == self.id => match &want.guard {
                     LeftUnmadeGuard::Generation(want_gen) => {
-                        let Some(got_gen) = dir_inode_generation(self.raw_fd())? else {
-                            return Err(std::io::Error::new(
+                        match dir_inode_generation(self.raw_fd()) {
+                            Ok(Some(got_gen)) => Ok(got_gen == *want_gen),
+                            Ok(None) => Err(std::io::Error::new(
                                 std::io::ErrorKind::Unsupported,
                                 format!(
                                     "inode generation unavailable while validating {}",
                                     self.path.display()
                                 ),
-                            ));
-                        };
-                        got_gen == *want_gen
+                            )),
+                            Err(err) => Err(err),
+                        }
                     }
-                    LeftUnmadeGuard::Pinned(_) => true,
-                    LeftUnmadeGuard::Unverified => {
-                        return Err(std::io::Error::other(format!(
-                            "unmade directory identity for {} could not be verified without \
-                             generation or pinned descriptor",
-                            self.path.display()
-                        )));
-                    }
-                };
-                if matched {
-                    return Ok(true);
-                }
+                    LeftUnmadeGuard::Pinned(_) => Ok(true),
+                    LeftUnmadeGuard::Unverified => Err(std::io::Error::other(format!(
+                        "unmade directory identity for {} could not be verified without \
+                         generation or pinned descriptor",
+                        self.path.display()
+                    ))),
+                },
+                _ => Ok(false),
+            };
+            if matches!(left_unmade, Ok(true)) {
+                return Ok(true);
             }
             if crate::deferral::made_here_on(host, &self.path) {
-                return Ok(false);
+                return left_unmade;
             }
-            fstatat_exists(self.raw_fd(), c"unmade")
+            // Independent on-disk `UNMADE` marker still classifies this locked directory as unmade
+            // even if `left_unmade` was indeterminate (review 961 #5493).
+            if fstatat_exists(self.raw_fd(), c"unmade")? {
+                return Ok(true);
+            }
+            left_unmade
         }
         #[cfg(not(all(unix, not(madsim))))]
         {
@@ -4387,9 +4405,11 @@ mod tests {
         );
         drop(locked_orig);
 
-        // Board 16814 / review 960 #5488: an `Unverified` entry for the same `(dev, ino)` must
-        // report an indeterminate-identity error rather than accepting a potentially recycled
-        // inode, while a different `(dev, ino)` still returns `Ok(false)` and evicts it.
+        // Board 16814 / review 960 #5488 / review 961 #5493: an `Unverified` entry for the same
+        // `(dev, ino)` with no on-disk `unmade` marker must report an indeterminate-identity error
+        // rather than accepting a potentially recycled inode; when an on-disk `unmade` marker
+        // exists, independent on-disk evidence still returns `Ok(true)` so cleanup is not blocked;
+        // and a different `(dev, ino)` still returns `Ok(false)` and evicts the entry.
         let unverified_path = temp.path().join("unverified-unmade");
         create_cell_dir(&unverified_path).unwrap();
         let (unv_dev, unv_ino) = host_dir_inode(&unverified_path).unwrap().unwrap();
@@ -4403,12 +4423,23 @@ mod tests {
         );
         assert!(
             unmade_marked_host_on(&host, &unverified_path).is_err(),
-            "Unverified entry matching (dev, ino) must return an error rather than assuming unmade"
+            "Unverified entry matching (dev, ino) without marker must return an error"
         );
         assert!(
             host.left_unmade.lock().unwrap().contains_key(&crate::deferral::key(&unverified_path)),
             "indeterminate Unverified lookup must retain entry"
         );
+        host_fs::write(unverified_path.join(UNMADE), b"").unwrap();
+        assert!(
+            unmade_marked_host_on(&host, &unverified_path).unwrap(),
+            "on-disk unmade marker must classify as unmade even with Unverified entry"
+        );
+        let locked_unv = TombstonedDir::lock_on(&host, &unverified_path).unwrap().unwrap();
+        assert!(
+            locked_unv.unmade_marked(&host).unwrap(),
+            "TombstonedDir::unmade_marked must honor on-disk marker even with Unverified entry"
+        );
+        drop(locked_unv);
         let unv_replacement = temp.path().join("unverified-unmade.new");
         create_cell_dir(&unv_replacement).unwrap();
         host_fs::remove_dir_all(&unverified_path).unwrap();
