@@ -6174,8 +6174,8 @@ fn local_forks_failing_as_their_children_open_leave_none() {
     let failing = fail::FailGuard::new("open_cell::assembling", "1*return").unwrap();
     assert!(fork().is_err(), "the fork whose child failed to open answered made");
     drop(failing);
-    assert_eq!(cells(), before, "the failed fork left its child's directory");
     assert_eq!(live(), heads, "the failed fork left its child's head live");
+    assert_eq!(cells(), before, "the failed fork left its child's directory");
     drop(made);
 }
 
@@ -6237,8 +6237,8 @@ fn live_local_forks_failing_as_their_children_open_leave_none() {
         control(crate::cells::fork_live_local(daemon, from_path.clone(), (&disk, 1), None));
     drop(failing);
     assert!(failed.is_err(), "live fork whose child failed to open must return an error");
-    assert_eq!(cells(), before, "failed live fork must leave no child directory");
     assert_eq!(live(), heads, "failed live fork must leave no live child head");
+    assert_eq!(cells(), before, "failed live fork must leave no child directory");
     drop(made);
 
     // Review 897 #5264: forking a closed source cell (opened on demand as sole owner) drops
