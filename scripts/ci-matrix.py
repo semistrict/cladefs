@@ -17,8 +17,9 @@ On `pull_request`, PR feedback stays under 10 minutes wall-clock across all PR-t
 - `soak`, `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped
   on PRs and run on `push: main` / nightly (`hunt.yml` already runs soak 30m/night).
 - Rust PRs run the fast `[profile.unit]` suite (~90% of workspace tests) split by package group
-  (`unit (core)` + `unit (daemon)`) so each shard compiles and runs only its half of the workspace;
-  slow fault/crash/density/stress integration tests run in full `workspace` on `push: main`.
+  (`unit (core)` + `unit (daemon)` + `unit (cladefs)`) so each shard compiles and runs only its
+  slice of the workspace in ~5-7 minutes; slow fault/crash/density/stress integration tests run in
+  full `workspace` on `push: main`.
 - `clippy` runs in two parallel shards (`clippy (core)` and `clippy (extra)`) with full lint
   coverage.
 - `test (madsim)` runs all regression seeds + 20 fresh seeds + `cold_base` sharded 2-way
@@ -40,11 +41,18 @@ import sys
 COMMON_PACKAGES = "clang elfutils sqlite3 libseccomp-dev"
 
 # Crate groups that disjointly partition `--workspace` for PR `unit` sharding:
-# `unit (core)` excludes these five top-level daemon/facade/adapter crates (so every newly added
-# crate is automatically covered by `unit (core)`), and `unit (daemon)` builds and tests them alone.
-DAEMON_UNIT_CRATES = ("cladefs", "cladefsd", "libcladefs", "sqlite_cladefs", "virtio_extent")
-UNIT_CORE_PACKAGES = "--workspace " + " ".join(f"--exclude {c}" for c in DAEMON_UNIT_CRATES)
+# `unit (core)` excludes the five top-level daemon/facade/adapter crates (so every newly added
+# crate is automatically covered by `unit (core)`), `unit (daemon)` builds and tests the daemon
+# and adapter crates, and `unit (cladefs)` builds and tests the `cladefs` integration suite alone
+# (splitting `cladefs`'s ~28 integration binaries from `cladefsd`'s unit test binary keeps every
+# shard well under 10 minutes).
+DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "virtio_extent")
+CLADEFS_UNIT_CRATES = ("cladefs",)
+UNIT_CORE_PACKAGES = "--workspace " + " ".join(
+    f"--exclude {c}" for c in (*CLADEFS_UNIT_CRATES, *DAEMON_UNIT_CRATES)
+)
 UNIT_DAEMON_PACKAGES = " ".join(f"-p {c}" for c in DAEMON_UNIT_CRATES)
+UNIT_CLADEFS_PACKAGES = " ".join(f"-p {c}" for c in CLADEFS_UNIT_CRATES)
 
 # Files under crates/ that do not affect Cargo builds or Rust/subsystem test runs:
 # Bazel build files, Markdown docs, and hand-mutant patches/runners (which `scripts` checks).
@@ -159,6 +167,14 @@ def compute(event, files):
                 free_disk=True,
                 skip_fuse=True,
                 unit_packages=UNIT_DAEMON_PACKAGES,
+            ))
+            linux.append(linux_entry(
+                "unit (cladefs)",
+                "unit",
+                cache_key="workspace",
+                free_disk=True,
+                skip_fuse=True,
+                unit_packages=UNIT_CLADEFS_PACKAGES,
             ))
         linux.append(linux_entry(
             "clippy (core)",

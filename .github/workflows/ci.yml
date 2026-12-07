@@ -8,7 +8,7 @@
 # with KVM (scripts/test-e2e.sh).
 #
 # Pull requests run a fast, path-filtered matrix (scripts/ci-matrix.py) targeting <10m wall-clock:
-# package-sharded unit (core/daemon, FUSE excluded), 2-way clippy (core/extra), 2-way slim madsim
+# package-sharded unit (core/daemon/cladefs, FUSE excluded), 2-way clippy (core/extra), 2-way slim madsim
 # (regression seeds + 20 fresh, cold_base once, no rule searches), shuttle, fast parallel scripts
 # (no rustup, no redundant firecracker-lock, Coccinelle only when guest/cocci changed), and
 # path-filtered guest/go/firecracker/worker. macOS is skipped on PRs. Heavy/post-merge checks

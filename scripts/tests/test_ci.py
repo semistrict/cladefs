@@ -105,12 +105,16 @@ class Ci(unittest.TestCase):
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
         self.assertIn("unit (core)", linux_by_name)
         self.assertIn("unit (daemon)", linux_by_name)
+        self.assertIn("unit (cladefs)", linux_by_name)
         self.assertEqual(linux_by_name["unit (core)"]["parts"], "unit")
         self.assertEqual(linux_by_name["unit (daemon)"]["parts"], "unit")
+        self.assertEqual(linux_by_name["unit (cladefs)"]["parts"], "unit")
         self.assertTrue(linux_by_name["unit (core)"]["skip_fuse"])
         self.assertTrue(linux_by_name["unit (daemon)"]["skip_fuse"])
+        self.assertTrue(linux_by_name["unit (cladefs)"]["skip_fuse"])
         self.assertIn("--workspace --exclude ", linux_by_name["unit (core)"]["unit_packages"])
-        self.assertIn("-p cladefs ", linux_by_name["unit (daemon)"]["unit_packages"])
+        self.assertIn("-p cladefsd ", linux_by_name["unit (daemon)"]["unit_packages"])
+        self.assertEqual(linux_by_name["unit (cladefs)"]["unit_packages"], "-p cladefs")
         self.assertNotIn("workspace (1/2)", linux_by_name)
         self.assertNotIn("workspace (2/2)", linux_by_name)
         self.assertIn("clippy (core)", linux_by_name)
@@ -168,6 +172,49 @@ class Ci(unittest.TestCase):
         self.assertNotIn("fuse3", test_job)
         self.assertIn("if: matrix.parts != 'scripts'\n        run: rustup toolchain install", test_job)
         self.assertIn("if (( avail_gb >= 50 )); then", test_job)
+
+    def test_unit_skip_fuse_intersects_caller_filtersets(self):
+        """Hotbed review #951 finding 5474: CLADEFS_SKIP_FUSE=1 must intersect caller-supplied
+        nextest -E/--filterset/--filter-expr filters with the FUSE exclusion instead of letting
+        nextest union multiple -E flags."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        log = tmp / "args.txt"
+        fake_cargo = bin_dir / "cargo"
+        fake_cargo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$FAKE_CARGO_LOG"\n')
+        fake_cargo.chmod(0o755)
+
+        def run_unit(*args):
+            log.unlink(missing_ok=True)
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "FAKE_CARGO_LOG": str(log),
+                "CLADEFS_TEST_PARTS": "unit",
+                "CLADEFS_SKIP_FUSE": "1",
+                "CLADEFS_UNIT_PACKAGES": "-p cladefs -p cladefsd",
+            }
+            done = subprocess.run(["/bin/bash", str(TEST_SH), *args], env=env,
+                                  capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return log.read_text().splitlines()
+
+        no_filter = run_unit("--no-fail-fast")
+        self.assertEqual(no_filter.count("-E"), 1)
+        self.assertEqual(
+            no_filter[no_filter.index("-E") + 1],
+            "default() & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
+        )
+        self.assertIn("--no-fail-fast", no_filter)
+
+        with_filters = run_unit("--no-fail-fast", "-E", "test(/^fuse::/)", "--filterset=package(cladefsd)")
+        self.assertEqual(with_filters.count("-E"), 1)
+        self.assertEqual(
+            with_filters[with_filters.index("-E") + 1],
+            "((test(/^fuse::/)) | (package(cladefsd))) & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
+        )
+        self.assertIn("--no-fail-fast", with_filters)
 
     def test_no_build_needs_protoc_or_libclang(self):
         """What lets the job install neither but in the firecracker part: the gRPC API compiled by

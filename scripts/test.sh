@@ -136,12 +136,60 @@ if part unit; then
     if [[ -n ${CLADEFS_UNIT_PACKAGES:-} ]]; then
         read -ra unit_scope <<< "$CLADEFS_UNIT_PACKAGES"
     fi
-    unit_filter=()
+    unit_args=()
     if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
-        unit_filter=(-E 'default() & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))')
+        fuse_excl='not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))'
+        caller_filters=()
+        while (( $# > 0 )); do
+            case "$1" in
+                --)
+                    unit_args+=("$@")
+                    break
+                    ;;
+                -E|--filterset|--filter-expr)
+                    if (( $# < 2 )); then
+                        echo "scripts/test.sh: $1 requires a filterset argument" >&2
+                        exit 2
+                    fi
+                    caller_filters+=("($2)")
+                    shift 2
+                    ;;
+                -E=*)
+                    caller_filters+=("(${1#-E=})")
+                    shift
+                    ;;
+                -E*)
+                    caller_filters+=("(${1#-E})")
+                    shift
+                    ;;
+                --filterset=*)
+                    caller_filters+=("(${1#--filterset=})")
+                    shift
+                    ;;
+                --filter-expr=*)
+                    caller_filters+=("(${1#--filter-expr=})")
+                    shift
+                    ;;
+                *)
+                    unit_args+=("$1")
+                    shift
+                    ;;
+            esac
+        done
+        if (( ${#caller_filters[@]} == 0 )); then
+            unit_args=(-E "default() & $fuse_excl" "${unit_args[@]}")
+        else
+            joined="${caller_filters[0]}"
+            for expr in "${caller_filters[@]:1}"; do
+                joined="$joined | $expr"
+            done
+            unit_args=(-E "($joined) & $fuse_excl" "${unit_args[@]}")
+        fi
+    else
+        unit_args=("$@")
     fi
     cargo nextest run --locked --manifest-path "$root/Cargo.toml" "${unit_scope[@]}" \
-        --profile unit ${unit_filter[@]+"${unit_filter[@]}"} "$@"
+        --profile unit ${unit_args[@]+"${unit_args[@]}"}
 fi
 if part sim; then
     cargo nextest run --locked --manifest-path "$root/Cargo.toml" --cargo-profile sim \
