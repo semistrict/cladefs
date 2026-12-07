@@ -834,9 +834,16 @@ pub struct WalConfig {
     /// Number of recycled/pre-allocated spare segments to keep ready (default 2, max 64).
     #[serde(default)]
     pub preallocate_segments: Option<usize>,
+    /// Optional soft cap on total bytes retained in the host-shared POSIX WAL before new WAL
+    /// commits pause and proactively nudge pinning cells' cold uploads to flush (`>= segment_bytes`;
+    /// unset = uncapped, bounded only by the WAL filesystem).
+    #[serde(default)]
+    pub max_bytes: Option<ByteSize>,
 }
 
 impl WalConfig {
+    /// Default WAL segment size (64 MiB).
+    pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
     /// Minimum allowed WAL segment size (64 KiB).
     pub const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
     /// Maximum allowed WAL segment size (1 GiB).
@@ -853,6 +860,8 @@ impl WalConfig {
         {
             return Err("wal.dir must not be empty when set".to_owned());
         }
+        let effective_segment_bytes =
+            self.segment_bytes.map(|size| size.bytes()).unwrap_or(Self::DEFAULT_SEGMENT_BYTES);
         if let Some(size) = self.segment_bytes {
             let bytes = size.bytes();
             if !(Self::MIN_SEGMENT_BYTES..=Self::MAX_SEGMENT_BYTES).contains(&bytes)
@@ -871,6 +880,14 @@ impl WalConfig {
             return Err(format!(
                 "wal.preallocate_segments must be <= {}, got {n}",
                 Self::MAX_PREALLOCATE_SEGMENTS
+            ));
+        }
+        if let Some(max) = self.max_bytes
+            && max.bytes() < effective_segment_bytes
+        {
+            return Err(format!(
+                "wal.max_bytes must be >= wal.segment_bytes ({effective_segment_bytes}), got {}",
+                max.bytes()
             ));
         }
         Ok(())
@@ -1734,12 +1751,14 @@ memory_mib = 512
 dir = "/var/lib/cladefsd/wal"
 segment_bytes = "64MiB"
 preallocate_segments = 4
+max_bytes = "512MiB"
 "#,
         )
         .unwrap();
         assert_eq!(cfg.wal.dir.as_deref(), Some(Path::new("/var/lib/cladefsd/wal")));
         assert_eq!(cfg.wal.segment_bytes, Some(ByteSize(64 << 20)));
         assert_eq!(cfg.wal.preallocate_segments, Some(4));
+        assert_eq!(cfg.wal.max_bytes, Some(ByteSize(512 << 20)));
 
         for bad in [
             "dir = \"\"",
@@ -1747,6 +1766,9 @@ preallocate_segments = 4
             "segment_bytes = 65537",
             "segment_bytes = \"2GiB\"",
             "preallocate_segments = 65",
+            "max_bytes = 0",
+            "max_bytes = \"32MiB\"",
+            "segment_bytes = \"128MiB\"\nmax_bytes = \"64MiB\"",
         ] {
             let res = Config::from_toml_str(&format!("[wal]\n{bad}\n"));
             assert!(res.is_err(), "expected wal config error for {bad}");

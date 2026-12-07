@@ -2856,6 +2856,32 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return Ok(());
         }
 
+        // Enforce optional `[wal].max_bytes` admission backpressure BEFORE calling
+        // `wal_head.begin_append()` or taking `wal_append_lock` so any pinning cell (including
+        // this cell's own attached-WAL detach) can flush and release old segments without deadlock.
+        if wal.max_bytes().is_some() {
+            let mut wait_budget = std::pin::pin!(wal.wait_for_budget());
+            loop {
+                let changed = self.changed.listen();
+                if let Some(err) = self.failed() {
+                    return Err(err);
+                }
+                if self.progress().head_acknowledged >= through
+                    || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire)
+                        >= through
+                {
+                    return Ok(());
+                }
+                match futures::future::select(wait_budget.as_mut(), changed).await {
+                    futures::future::Either::Left((res, _)) => {
+                        res.map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                        break;
+                    }
+                    futures::future::Either::Right(((), _)) => continue,
+                }
+            }
+        }
+
         let wal_head = self
             .wal_head
             .get_or_init(|| {
@@ -3668,6 +3694,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             return;
         };
+        // Register cold-upload urging on the host-shared POSIX WAL so `wal.max_bytes` backpressure
+        // can proactively flush any cell pinning the oldest closed segment (even inside
+        // `filling_wait` or `interval`).
+        let _wal_flush_reg = self.options.wal.as_ref().map(|wal| {
+            let weak = Arc::downgrade(self);
+            wal.register_flush_waker(writer.cell(), move || {
+                if let Some(shared) = weak.upgrade() {
+                    bucket_cell::host_disk::Urge::urge(&*shared);
+                }
+            })
+        });
         // The segments uploaded (`segments`), acknowledged (`acknowledged_segments`), and as many
         // acknowledged segments as were when the last checkpoint was begun (`checkpointed`,
         // board 16813); and the newest segment taken that freed extents, which a clean close

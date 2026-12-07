@@ -138,3 +138,4 @@ lease_secs = 600
 # dir = "/var/lib/cladefsd/wal"
 # segment_bytes = "64MiB"      # 4 KiB multiple in 64KiB..=1GiB (default 64MiB)
 # preallocate_segments = 2     # recycled/pre-extended spare segments kept ready (default 2, max 64)
+# max_bytes = "4GiB"           # optional soft byte budget before WAL commits wait and nudge cold uploads (unset = uncapped)

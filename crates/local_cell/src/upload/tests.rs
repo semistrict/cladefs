@@ -3079,7 +3079,8 @@ async fn posix_wal_commit_crash_foreign_refusal_reattach_and_detach() {
         Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
     let wal_dir_a = tempfile::tempdir().unwrap();
     let wal_dir_b = tempfile::tempdir().unwrap();
-    let wal_opts = WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1 };
+    let wal_opts =
+        WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1, max_bytes: None };
     let wal_a = PosixWal::open(wal_dir_a.path(), wal_opts).await.unwrap();
     let wal_id_a = wal_a.id();
     let wal_b = PosixWal::open(wal_dir_b.path(), wal_opts).await.unwrap();
@@ -3280,7 +3281,8 @@ async fn posix_wal_force_drop_wal_clears_marker_and_takes_over() {
         Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
     let wal_dir_a = tempfile::tempdir().unwrap();
     let wal_dir_b = tempfile::tempdir().unwrap();
-    let wal_opts = WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1 };
+    let wal_opts =
+        WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1, max_bytes: None };
     let wal_a = PosixWal::open(wal_dir_a.path(), wal_opts).await.unwrap();
     let wal_b = PosixWal::open(wal_dir_b.path(), wal_opts).await.unwrap();
 
@@ -3362,7 +3364,7 @@ async fn posix_wal_gated_until_storage_v7_and_detaches_while_open() {
     let wal_dir = tempfile::tempdir().unwrap();
     let wal = PosixWal::open(
         wal_dir.path(),
-        WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1 },
+        WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1, max_bytes: None },
     )
     .await
     .unwrap();
@@ -3918,4 +3920,125 @@ async fn checkpoint_every_zero_does_not_spin_idle_uploader() {
 
     cell.uploader.close().await;
     cell.cell.close().await.unwrap();
+}
+
+/// Optional `[wal].max_bytes` end-to-end backpressure: when an idle cell A sits within a long
+/// upload interval (`1 hour` / `filling_wait = 30s`) pinning WAL segment 1 and cell B rolls past
+/// `max_bytes`, `PosixWal` proactively urges cell A's uploader (`Urge::urge`), causing cell A to
+/// upload to cold storage, detach `<A>head.wal`, release segment 1, and unblock cell B cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn wal_max_bytes_nudges_idle_pinning_cell_uploader() {
+    use crate::posix_wal::{PosixWal, WalOptions};
+    use bucket_cell::layout::{CellId, Fsync};
+
+    let memory = bucket_cell::fetch::Memory::new();
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::Host::new(
+            bucket_cell::keys::testing::host_kms(),
+            memory.keys().clone(),
+        ),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let wal_dir = tempfile::tempdir().unwrap();
+    let seg_bytes: u64 = 64 * 1024;
+    let wal = PosixWal::open(
+        wal_dir.path(),
+        WalOptions {
+            segment_bytes: seg_bytes,
+            preallocate_segments: 0,
+            max_bytes: Some(seg_bytes),
+        },
+    )
+    .await
+    .unwrap();
+
+    let cell_id_a = CellId { tenant: 0, id: 101 };
+    let cell_id_b = CellId { tenant: 0, id: 102 };
+    let dir_a = MemDir::new();
+    let dir_b = MemDir::new();
+    let kind = bucket_cell::cell::Kind::Disk;
+    LocalCell::make(
+        &dir_a,
+        Description { block_size: 4096, capacity: 1 << 30, cell: cell_id_a },
+        Some("memory:///cells"),
+        Some(kind),
+    )
+    .unwrap();
+    LocalCell::make(
+        &dir_b,
+        Description { block_size: 4096, capacity: 1 << 30, cell: cell_id_b },
+        Some("memory:///cells"),
+        Some(kind),
+    )
+    .unwrap();
+    lifecycle::create(&*bucket, cell_id_a, 1).await.unwrap();
+    lifecycle::create(&*bucket, cell_id_b, 1).await.unwrap();
+
+    // Long interval + filling_wait so cell A would NOT upload on its own without WAL urging!
+    let opts = Options {
+        token: 5,
+        interval: Duration::from_secs(3600),
+        filling_wait: Duration::from_secs(30),
+        upload_closed: false,
+        wal: Some(wal.clone()),
+        fsync: Fsync::Wal,
+        ..Options::default()
+    };
+    let (cell_a, uploader_a) = open(
+        LocalCell::recover_unmade(dir_a).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, opts.clone()),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    let (cell_b, uploader_b) = open(
+        LocalCell::recover_unmade(dir_b).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (2, opts),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell_a.made().unwrap();
+    cell_b.made().unwrap();
+
+    // Cell A writes 40 KiB into WAL segment 1 and goes idle.
+    let ext_a = ExtentId::new(cell_id_a.id, 1);
+    cell_a.write(ext_a, 0, &vec![0xAAu8; 40 * 1024]).await.unwrap();
+    cell_a.commit_ordered(Some(b"a1")).await.unwrap();
+    uploader_a.make_wal_durable(cell_a.last_commit().unwrap()).await.unwrap();
+
+    // Cell B writes 40 KiB -> rolls to segment 2 (now closed seg 1 + 40 KiB in seg 2 >= 64 KiB
+    // max_bytes), then writes a second 40 KiB commit that enters `wait_for_budget()` and MUST
+    // complete promptly once the WAL nudges cell A's uploader to flush & detach!
+    let ext_b1 = ExtentId::new(cell_id_b.id, 1);
+    cell_b.write(ext_b1, 0, &vec![0xBBu8; 40 * 1024]).await.unwrap();
+    cell_b.commit_ordered(Some(b"b1")).await.unwrap();
+    uploader_b.make_wal_durable(cell_b.last_commit().unwrap()).await.unwrap();
+
+    let ext_b2 = ExtentId::new(cell_id_b.id, 2);
+    cell_b.write(ext_b2, 0, &vec![0xCCu8; 40 * 1024]).await.unwrap();
+    cell_b.commit_ordered(Some(b"b2")).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        uploader_b.make_wal_durable(cell_b.last_commit().unwrap()),
+    )
+    .await
+    .expect("wal.max_bytes backpressure must nudge idle cell A and unblock cell B promptly")
+    .unwrap();
+
+    // Confirm cell A actually flushed to cold storage and cleared `<A>head.wal = None`.
+    let head_a = bucket_cell::head::get(&*bucket, cell_id_a).await.unwrap().unwrap();
+    assert_eq!(head_a.wal, None, "nudged idle cell A must have uploaded and detached WAL");
+
+    uploader_b.close().await;
+    cell_b.close().await.unwrap();
+    uploader_a.close().await;
+    cell_a.close().await.unwrap();
 }

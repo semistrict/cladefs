@@ -179,6 +179,9 @@ pub(super) async fn boot_embedded(
         if let Some(prealloc) = config.wal.preallocate_segments {
             opts.preallocate_segments = prealloc;
         }
+        if let Some(max_bytes) = config.wal.max_bytes {
+            opts.max_bytes = Some(max_bytes.bytes());
+        }
         let wal = local_cell::posix_wal::PosixWal::open(dir, opts)
             .await
             .with_context(|| format!("opening POSIX WAL at {}", dir.display()))?;
@@ -188,7 +191,12 @@ pub(super) async fn boot_embedded(
             bucket_cell::layout::format_wal_uuid(wal.id()),
             dir.display()
         );
-        let _ = daemon.wal.set(Arc::clone(&wal));
+        {
+            let daemon = Arc::clone(daemon);
+            let wal = Arc::clone(&wal);
+            let dir = dir.clone();
+            host_fs::blocking_async(move || daemon.set_wal(wal, &dir)).await;
+        }
         Some(wal)
     } else {
         None

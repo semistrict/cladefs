@@ -3512,6 +3512,7 @@ mod tests {
             local_cell::posix_wal::WalOptions {
                 segment_bytes: 256 * 1024,
                 preallocate_segments: 1,
+                max_bytes: Some(512 * 1024),
             },
         )
         .await
@@ -3519,7 +3520,12 @@ mod tests {
         let expected_wal_uuid = bucket_cell::layout::format_wal_uuid(wal.id());
 
         let daemon = Daemon::new();
-        let _ = daemon.wal.set(Arc::clone(&wal));
+        local_cell::upload::blocking({
+            let d = Arc::clone(&daemon);
+            let w = Arc::clone(&wal);
+            let dir = wal_dir.clone();
+            move || d.set_wal(w, &dir)
+        });
         daemon
             .host
             .bucket_host()
@@ -3548,6 +3554,22 @@ mod tests {
         assert!(
             metrics.contains(&format!("cladefsd_wal_info{{wal_id=\"{expected_wal_uuid}\"}} 1")),
             "metrics missing cladefsd_wal_info:\n{metrics}"
+        );
+        assert!(
+            metrics.contains("cladefsd_wal_used_bytes 262144"),
+            "metrics missing cladefsd_wal_used_bytes:\n{metrics}"
+        );
+        assert!(
+            metrics.contains("cladefsd_wal_max_bytes 524288"),
+            "metrics missing cladefsd_wal_max_bytes:\n{metrics}"
+        );
+        assert!(
+            metrics.contains("cladefsd_wal_device_size_bytes "),
+            "metrics missing cladefsd_wal_device_size_bytes:\n{metrics}"
+        );
+        assert!(
+            metrics.contains("cladefsd_wal_device_free_bytes "),
+            "metrics missing cladefsd_wal_device_free_bytes:\n{metrics}"
         );
 
         let gated_err = Cladefsd::create_cell(

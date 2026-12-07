@@ -748,12 +748,19 @@ ratchet the home bucket to `storage >= 7`:
 dir = "/var/lib/cladefsd/wal"
 segment_bytes = "64MiB"
 preallocate_segments = 2
+# max_bytes = "4GiB" # optional soft byte cap before new WAL commits pause and nudge pinning uploads
 ```
 
 - **Persistent WAL identity (`wal_id`):** On first boot, `cladefsd` writes a persistent RFC 9562
   UUIDv7 into `<wal.dir>/wal.sb` and acquires an exclusive `flock` on `<wal.dir>/wal.lock`. Each
   daemon advertises its `wal_id` via `GetStatsResponse.wal_id` (`cladefsctl stats`) and Prometheus
   gauge `cladefsd_wal_info{wal_id="..."} 1`.
+- **Space budget & metrics:** When `[wal].max_bytes` is configured (`>= segment_bytes`), `cladefsd`
+  proactively nudges cells pinning the oldest closed WAL segment to flush to cold storage once live
+  usage passes 50%, and applies admission backpressure at `max_bytes` so a slow or idle cell cannot
+  drive the WAL volume into `ENOSPC`. The disk governor samples `[wal].dir` (`fstatvfs`) every
+  100 ms and exposes `cladefsd_wal_used_bytes`, `cladefsd_wal_max_bytes`,
+  `cladefsd_wal_device_size_bytes`, and `cladefsd_wal_device_free_bytes` on `/metrics`.
 - **Automatic crash & StatefulSet PVC reattach drain:** Whenever a cell has un-uploaded `FSYNC_LEVEL_WAL`
   commits, its bucket head records `<C>head.wal = Some(wal_id)` (visible via `cladefsctl stat`). Any
   host that does not hold that WAL volume is refused takeover (`FAILED_PRECONDITION`, naming the
@@ -788,6 +795,8 @@ and `scripts/tests/test_ops_examples.py` that every metric they name is one the 
 | `CladefsdVmProcessesWedged` | warning | VM processes it killed that have not gone, for 15 minutes. |
 | `CladefsdDiskPressure` | warning | A disk under pressure for 10 minutes: uploads urged, tenants held to their shares. |
 | `CladefsdDiskFull` | critical | A disk's free space under its headroom for 5 minutes: another writer (`cladefsd_host_disk_other_bytes`), and guests' writes refused `ENOSPC` soon. |
+| `CladefsdWalSpaceLow` | warning | The POSIX WAL device (`[wal].dir`) has less than 20% free space (`cladefsd_wal_device_free_bytes / cladefsd_wal_device_size_bytes`) for 5 minutes. |
+| `CladefsdWalSpaceCritical` | critical | The POSIX WAL device (`[wal].dir`) has less than 10% free space for 2 minutes: `FSYNC_LEVEL_WAL` commits risk `ENOSPC` unless cold uploads catch up or `[wal].max_bytes` / volume size is adjusted. |
 | `CladefsdUnqualifiedBuild` | warning | `cladefsd_build_info` names a `-dirty` or `unknown` build. |
 | `CladefsdBuildsDiffer` | warning | The hosts run more than one build for a day: an upgrade left part way. |
 

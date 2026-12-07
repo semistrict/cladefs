@@ -71,11 +71,15 @@ pub struct WalOptions {
     pub segment_bytes: u64,
     /// Number of spare pre-allocated segment files maintained for fast rolls.
     pub preallocate_segments: usize,
+    /// Optional soft cap on total bytes retained in the host-shared POSIX WAL (`>= segment_bytes`).
+    /// When set, new WAL commits pause in [`PosixWal::wait_for_budget`] and proactively nudge
+    /// pinning cells' cold uploaders once live WAL usage reaches `max_bytes`.
+    pub max_bytes: Option<u64>,
 }
 
 impl Default for WalOptions {
     fn default() -> Self {
-        Self { segment_bytes: DEFAULT_SEGMENT_BYTES, preallocate_segments: 2 }
+        Self { segment_bytes: DEFAULT_SEGMENT_BYTES, preallocate_segments: 2, max_bytes: None }
     }
 }
 
@@ -385,6 +389,9 @@ struct WalMetaState {
     /// `reclaim_eligible_segments` preserves at least one closed segment as a durable on-disk
     /// sentinel so `next_seq` never resets to 1 across empty-directory crashes.
     has_active_segment: bool,
+    /// Synced payload bytes written beyond sector 0 in the active segment (`(active_sector - 1) *
+    /// SECTOR_SIZE`), used together with `closed_segments` for [`PosixWal::budget_used_bytes`].
+    active_used_bytes: u64,
     closed_segments: VecDeque<ClosedSegment>,
     released_cells: HashMap<CellId, u64>,
     /// Per-cell recovered + live un-released commits indexed by `commit_seq` in $O(\log N)$
@@ -399,11 +406,32 @@ struct WalMetaState {
     total_entries_synced: u64,
 }
 
+type FlushWaker = Arc<dyn Fn() + Send + Sync>;
+
+/// RAII handle unregistering a cell's cold-upload flush waker from [`PosixWal`] on drop.
+pub struct WalFlushRegistration {
+    wal: std::sync::Weak<PosixWal>,
+    cell: CellId,
+    id: u64,
+}
+
+impl Drop for WalFlushRegistration {
+    fn drop(&mut self) {
+        if let Some(wal) = self.wal.upgrade()
+            && let Ok(mut wakers) = wal.flush_wakers.lock()
+            && wakers.get(&self.cell).is_some_and(|(id, _)| *id == self.id)
+        {
+            wakers.remove(&self.cell);
+        }
+    }
+}
+
 /// Host-shared POSIX WAL multiplexing all `Fsync::Wal` cells into one volume.
 pub struct PosixWal {
     wal_id: [u8; 16],
     segment_bytes: u64,
     preallocate_segments: usize,
+    max_bytes: Option<u64>,
     max_chunk_bytes: usize,
     /// Highest segment sequence number scanned at open (`0` if fresh), bounding startup discard so
     /// delayed drainers never release live post-boot rolled segments (review 899 #5290).
@@ -415,6 +443,11 @@ pub struct PosixWal {
     /// of order or skip past a failed removal (review 899 #5286).
     reclaim_lock: tokio::sync::Mutex<()>,
     meta: Mutex<WalMetaState>,
+    /// Per-cell cold-upload flush wakers invoked when the WAL approaches or reaches `max_bytes`.
+    flush_wakers: Mutex<HashMap<CellId, (u64, FlushWaker)>>,
+    next_waker_id: std::sync::atomic::AtomicU64,
+    /// Wakes callers waiting in [`PosixWal::wait_for_budget`] when segments reclaim or WAL closes.
+    space_notify: Event,
 }
 
 impl std::fmt::Debug for PosixWal {
@@ -446,6 +479,21 @@ impl PosixWal {
             }))
             .await?;
         let segment_bytes = sb.segment_bytes;
+        if let Some(max_bytes) = options.max_bytes
+            && max_bytes < segment_bytes
+        {
+            return Err(FormatError::Corrupt(format!(
+                "WAL max_bytes {max_bytes} must be >= segment_bytes {segment_bytes}"
+            ))
+            .into());
+        }
+        let max_segments = options
+            .max_bytes
+            .map(|m| usize::try_from(m / segment_bytes).unwrap_or(usize::MAX).max(1));
+        let preallocate_segments = match max_segments {
+            Some(max_segs) => options.preallocate_segments.min(max_segs.saturating_sub(1)),
+            None => options.preallocate_segments,
+        };
         let max_single_payload = (segment_bytes as usize)
             .checked_sub(SECTOR_SIZE + BATCH_HEADER_LEN + ENTRY_HEADER_LEN)
             .ok_or_else(|| FormatError::Corrupt("segment_bytes too small for any entry".into()))?;
@@ -496,7 +544,8 @@ impl PosixWal {
         let wal = Arc::new(Self {
             wal_id: sb.wal_id,
             segment_bytes,
-            preallocate_segments: options.preallocate_segments,
+            preallocate_segments,
+            max_bytes: options.max_bytes,
             max_chunk_bytes,
             recovered_max_seg_seq,
             store,
@@ -519,6 +568,7 @@ impl PosixWal {
             meta: Mutex::new(WalMetaState {
                 active_seq: next_seq,
                 has_active_segment: false,
+                active_used_bytes: 0,
                 closed_segments,
                 released_cells: HashMap::new(),
                 recovered,
@@ -527,6 +577,9 @@ impl PosixWal {
                 total_batches_synced: 0,
                 total_entries_synced: 0,
             }),
+            flush_wakers: Mutex::new(HashMap::new()),
+            next_waker_id: std::sync::atomic::AtomicU64::new(1),
+            space_notify: Event::new(),
         });
         // Reclaim empty closed segments from prior idle boots BEFORE allocating a new active
         // segment so a full volume can free empty segments first (review 899 #5295, review 916
@@ -559,10 +612,10 @@ impl PosixWal {
             // segment from the prior boot (review 899 #5295, review 932 #5400).
             wal.reclaim_eligible_segments().await;
         }
-        if options.preallocate_segments > 0
+        let spare_target = wal.effective_spare_target();
+        if spare_target > 0
             && wal.active.lock().await.active_file.is_some()
-            && let Err(err) =
-                wal.store.replenish_spares(segment_bytes, options.preallocate_segments).await
+            && let Err(err) = wal.store.replenish_spares(segment_bytes, spare_target).await
         {
             log::warn!("cladefs: preallocating spare POSIX WAL segments failed: {err}");
         }
@@ -600,6 +653,125 @@ impl PosixWal {
     /// Configured fixed segment file size in bytes.
     pub fn segment_bytes(&self) -> u64 {
         self.segment_bytes
+    }
+
+    /// Configured optional soft byte budget (`[wal].max_bytes`) for the host-shared WAL.
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.max_bytes
+    }
+
+    /// Total pre-extended bytes currently allocated across live (closed + active) WAL segments.
+    pub fn allocated_bytes(&self) -> u64 {
+        let meta = self.meta.lock().unwrap();
+        let live_segs =
+            meta.closed_segments.len().saturating_add(usize::from(meta.has_active_segment));
+        (live_segs as u64).saturating_mul(self.segment_bytes)
+    }
+
+    /// Bytes counted against [`Self::max_bytes`]: full closed segments plus synced payload bytes
+    /// written into the active segment. Guaranteed `< max_bytes` whenever `closed_segments` is
+    /// empty (since `max_bytes >= segment_bytes` and active payload `< segment_bytes`), so
+    /// [`Self::wait_for_budget`] can never stall without at least one closed segment to reclaim.
+    pub fn budget_used_bytes(&self) -> u64 {
+        let meta = self.meta.lock().unwrap();
+        (meta.closed_segments.len() as u64)
+            .saturating_mul(self.segment_bytes)
+            .saturating_add(meta.active_used_bytes)
+    }
+
+    /// Effective spare-segment target respecting `max_bytes` so pre-allocated spares never push
+    /// on-disk WAL files over the configured budget.
+    fn effective_spare_target(&self) -> usize {
+        if self.preallocate_segments == 0 {
+            return 0;
+        }
+        let Some(max_bytes) = self.max_bytes else {
+            return self.preallocate_segments;
+        };
+        let max_segs = usize::try_from(max_bytes / self.segment_bytes).unwrap_or(usize::MAX);
+        let meta = self.meta.lock().unwrap();
+        let live_segs =
+            meta.closed_segments.len().saturating_add(usize::from(meta.has_active_segment));
+        self.preallocate_segments.min(max_segs.saturating_sub(live_segs))
+    }
+
+    /// Registers a per-cell cold-upload flush callback invoked whenever this WAL approaches or
+    /// reaches [`Self::max_bytes`] and `cell` is pinning the oldest closed segment.
+    pub fn register_flush_waker(
+        self: &Arc<Self>,
+        cell: CellId,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> WalFlushRegistration {
+        let id = self.next_waker_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.flush_wakers.lock().unwrap().insert(cell, (id, Arc::new(wake)));
+        WalFlushRegistration { wal: Arc::downgrade(self), cell, id }
+    }
+
+    /// Invokes the registered cold-upload flush wakers for every cell currently pinning the oldest
+    /// closed segment (`closed_segments.front()`), returning how many cells were nudged.
+    pub fn nudge_pinning_cells(&self) -> usize {
+        let pinning: Vec<CellId> = {
+            let meta = self.meta.lock().unwrap();
+            let Some(oldest) = meta.closed_segments.front() else {
+                return 0;
+            };
+            oldest
+                .cells_max_commit
+                .iter()
+                .filter_map(|(&cell, &max_seq)| {
+                    let released = meta.released_cells.get(&cell).copied().unwrap_or(0);
+                    (released < max_seq).then_some(cell)
+                })
+                .collect()
+        };
+        if pinning.is_empty() {
+            return 0;
+        }
+        let wakers: Vec<FlushWaker> = {
+            let guard = self.flush_wakers.lock().unwrap();
+            pinning.iter().filter_map(|cell| guard.get(cell).map(|(_, w)| Arc::clone(w))).collect()
+        };
+        for wake in &wakers {
+            wake();
+        }
+        wakers.len()
+    }
+
+    /// Admission-level backpressure for `[wal].max_bytes`: returns immediately when `max_bytes` is
+    /// unset or live WAL usage is below budget; otherwise reclaims any eligible segments,
+    /// proactively nudges cells pinning the oldest closed segment to flush to cold storage, and
+    /// awaits space without holding `active` or `wal_append_lock`.
+    pub async fn wait_for_budget(&self) -> Result<(), WalError> {
+        let Some(max_bytes) = self.max_bytes else {
+            return Ok(());
+        };
+        let mut logged = false;
+        loop {
+            let listener = self.space_notify.listen();
+            if self.queue.lock().unwrap().closed {
+                return Err(WalError::Closed);
+            }
+            let used = self.budget_used_bytes();
+            if used < max_bytes {
+                return Ok(());
+            }
+            // Drain any already-released segments (e.g. if background reclamation has not run yet).
+            self.reclaim_eligible_segments().await;
+            let used = self.budget_used_bytes();
+            if used < max_bytes {
+                return Ok(());
+            }
+            let nudged = self.nudge_pinning_cells();
+            if !logged {
+                log::warn!(
+                    "cladefs: POSIX WAL {} reached max_bytes budget ({used}/{max_bytes} bytes); \
+                     nudged {nudged} pinning cell uploader(s) and waiting for cold uploads to catch up",
+                    format_wal_uuid(self.wal_id)
+                );
+                logged = true;
+            }
+            listener.await;
+        }
     }
 
     /// Maximum single encrypted chunk plaintext size supported by this WAL's segments.
@@ -1034,7 +1206,11 @@ impl PosixWal {
         st.active_sector = 1;
         st.active_last_crc = 0;
         st.roll_on_next = false;
-        self.meta.lock().unwrap().has_active_segment = true;
+        {
+            let mut meta = self.meta.lock().unwrap();
+            meta.has_active_segment = true;
+            meta.active_used_bytes = 0;
+        }
         Ok(true)
     }
 
@@ -1188,6 +1364,8 @@ impl PosixWal {
                             &mut meta.recovered,
                         );
                     }
+                    meta.active_used_bytes =
+                        st.active_sector.saturating_sub(1).saturating_mul(SECTOR_SIZE as u64);
                     meta.total_batches_synced = meta.total_batches_synced.saturating_add(1);
                     meta.total_entries_synced =
                         meta.total_entries_synced.saturating_add(group.len() as u64);
@@ -1227,21 +1405,32 @@ impl PosixWal {
             }
         }
 
-        if rolled && self.preallocate_segments > 0 {
-            let store = self.store.clone();
-            let seg_bytes = self.segment_bytes;
-            let target = self.preallocate_segments;
-            // Pre-allocate spares asynchronously when a Tokio/MadSim runtime is available;
-            // otherwise replenish inline.
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    // Best-effort background spare preallocation; segment roll falls back to direct create.
-                    if let Err(err) = store.replenish_spares(seg_bytes, target).await {
-                        log::warn!("cladefs: replenishing spare POSIX WAL segments failed: {err}");
-                    }
-                });
-            } else if let Err(err) = store.replenish_spares(seg_bytes, target).await {
-                log::warn!("cladefs: replenishing spare POSIX WAL segments failed: {err}");
+        if rolled {
+            if let Some(max_bytes) = self.max_bytes
+                && self.budget_used_bytes() >= max_bytes / 2
+            {
+                // Proactively wake cells pinning the oldest closed segment once WAL usage crosses
+                // 50% of `max_bytes` so cold uploads drain before writers hit the hard budget.
+                let _nudged = self.nudge_pinning_cells();
+            }
+            let target = self.effective_spare_target();
+            if target > 0 {
+                let store = self.store.clone();
+                let seg_bytes = self.segment_bytes;
+                // Pre-allocate spares asynchronously when a Tokio/MadSim runtime is available;
+                // otherwise replenish inline.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        // Best-effort background spare preallocation; segment roll falls back to direct create.
+                        if let Err(err) = store.replenish_spares(seg_bytes, target).await {
+                            log::warn!(
+                                "cladefs: replenishing spare POSIX WAL segments failed: {err}"
+                            );
+                        }
+                    });
+                } else if let Err(err) = store.replenish_spares(seg_bytes, target).await {
+                    log::warn!("cladefs: replenishing spare POSIX WAL segments failed: {err}");
+                }
             }
         }
         Ok(())
@@ -1331,6 +1520,7 @@ impl PosixWal {
                     {
                         let mut meta = self.meta.lock().unwrap();
                         meta.has_active_segment = false;
+                        meta.active_used_bytes = 0;
                         meta.active_seq = new_seq;
                         meta.closed_segments
                             .push_back(ClosedSegment { seq: old_seq, cells_max_commit: old_cells });
@@ -1351,10 +1541,15 @@ impl PosixWal {
                             meta.closed_segments.pop_front();
                         }
                     }
+                    self.space_notify.notify(usize::MAX);
                     let file =
                         self.store.create_segment(new_seq, self.segment_bytes, header).await?;
                     st.active_file = Some(file);
-                    self.meta.lock().unwrap().has_active_segment = true;
+                    {
+                        let mut meta = self.meta.lock().unwrap();
+                        meta.has_active_segment = true;
+                        meta.active_used_bytes = 0;
+                    }
                     return Ok(());
                 }
             }
@@ -1371,6 +1566,7 @@ impl PosixWal {
             meta.closed_segments
                 .push_back(ClosedSegment { seq: old_seq, cells_max_commit: old_cells });
             meta.active_seq = new_seq;
+            meta.active_used_bytes = 0;
         }
         Ok(())
     }
@@ -1380,6 +1576,7 @@ impl PosixWal {
     /// error so no segment-number gap is ever introduced (review 899 #5286).
     async fn reclaim_eligible_segments(&self) {
         let _reclaim = self.reclaim_lock.lock().await;
+        let mut reclaimed_any = false;
         loop {
             let next_seq = {
                 let meta = self.meta.lock().unwrap();
@@ -1401,15 +1598,17 @@ impl PosixWal {
                 }
                 oldest.seq
             };
+            let target_spares = self.effective_spare_target();
             match self
                 .store
-                .recycle_or_remove_segment(next_seq, self.segment_bytes, self.preallocate_segments)
+                .recycle_or_remove_segment(next_seq, self.segment_bytes, target_spares)
                 .await
             {
                 Ok(()) => {
                     let mut meta = self.meta.lock().unwrap();
                     if meta.closed_segments.front().is_some_and(|s| s.seq == next_seq) {
                         meta.closed_segments.pop_front();
+                        reclaimed_any = true;
                     }
                 }
                 Err(err) => {
@@ -1420,6 +1619,9 @@ impl PosixWal {
                     break;
                 }
             }
+        }
+        if reclaimed_any {
+            self.space_notify.notify(usize::MAX);
         }
     }
 
@@ -1463,8 +1665,11 @@ impl PosixWal {
 
     /// Closes this WAL cleanly (failing any future appends with [`WalError::Closed`]).
     pub fn close(&self) {
-        let mut q = self.queue.lock().unwrap();
-        q.closed = true;
+        {
+            let mut q = self.queue.lock().unwrap();
+            q.closed = true;
+        }
+        self.space_notify.notify(usize::MAX);
     }
 }
 
@@ -2491,7 +2696,7 @@ mod tests {
     }
 
     fn test_opts() -> WalOptions {
-        WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 1 }
+        WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 1, max_bytes: None }
     }
 
     #[tokio::test]
@@ -3479,7 +3684,11 @@ mod tests {
     #[tokio::test]
     async fn full_volume_boots_into_drain_mode_and_allocates_after_reclaim() {
         let store = MemWalStore::new();
-        let opts = WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 0 };
+        let opts = WalOptions {
+            segment_bytes: MIN_SEGMENT_BYTES,
+            preallocate_segments: 0,
+            max_bytes: None,
+        };
         let wal = PosixWal::open_with_store(store.clone(), opts).await.unwrap();
         let cell = test_cell(74);
         let dek = Secret::random();
@@ -3591,7 +3800,11 @@ mod tests {
     #[tokio::test]
     async fn partial_cold_catchup_retires_reset_locator_before_unlinking_segment() {
         let store = MemWalStore::new();
-        let opts = WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 0 };
+        let opts = WalOptions {
+            segment_bytes: MIN_SEGMENT_BYTES,
+            preallocate_segments: 0,
+            max_bytes: None,
+        };
         let wal = PosixWal::open_with_store(store.clone(), opts).await.unwrap();
         let cell = test_cell(77);
         let dek = Secret::random();
@@ -3658,7 +3871,11 @@ mod tests {
     #[tokio::test]
     async fn startup_reclamation_preserves_sentinel_and_monotonic_seq() {
         let store = MemWalStore::new();
-        let opts = WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 1 };
+        let opts = WalOptions {
+            segment_bytes: MIN_SEGMENT_BYTES,
+            preallocate_segments: 1,
+            max_bytes: None,
+        };
         let _wal = PosixWal::open_with_store(store.clone(), opts).await.unwrap();
         assert_eq!(store.segment_seqs(), vec![1]);
 
@@ -3686,7 +3903,11 @@ mod tests {
     async fn steady_state_full_volume_reclaims_released_active_segment_on_roll() {
         let store = MemWalStore::new();
         store.set_max_segments(Some(1));
-        let opts = WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 0 };
+        let opts = WalOptions {
+            segment_bytes: MIN_SEGMENT_BYTES,
+            preallocate_segments: 0,
+            max_bytes: None,
+        };
         let wal = PosixWal::open_with_store(store.clone(), opts).await.unwrap();
         assert_eq!(store.segment_seqs(), vec![1]);
 
@@ -3835,7 +4056,11 @@ mod tests {
     #[tokio::test]
     async fn fsync_does_not_wait_for_blocked_reclamation() {
         let store = MemWalStore::new();
-        let opts = WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 0 };
+        let opts = WalOptions {
+            segment_bytes: MIN_SEGMENT_BYTES,
+            preallocate_segments: 0,
+            max_bytes: None,
+        };
         let wal = PosixWal::open_with_store(store.clone(), opts).await.unwrap();
         let cell = test_cell(79);
         let dek = Secret::random();
@@ -3895,5 +4120,131 @@ mod tests {
         }
         reopened.reclaim_eligible_segments().await;
         assert_eq!(crashed.segment_seqs(), vec![2]);
+    }
+
+    /// Optional `[wal].max_bytes`: `wait_for_budget` blocks once closed+active bytes reach
+    /// `max_bytes`, invokes the registered flush waker for the cell pinning the oldest closed
+    /// segment, unblocks as soon as `release_cell_through` reclaims it, and unblocks with
+    /// `WalError::Closed` if the WAL closes while waiting.
+    #[tokio::test]
+    async fn wal_max_bytes_nudges_pinning_cell_and_unblocks_after_reclaim() {
+        let store = MemWalStore::new();
+        let opts = WalOptions {
+            segment_bytes: MIN_SEGMENT_BYTES,
+            preallocate_segments: 2,
+            max_bytes: Some(MIN_SEGMENT_BYTES),
+        };
+        let wal = PosixWal::open_with_store(store.clone(), opts).await.unwrap();
+        assert_eq!(wal.max_bytes(), Some(MIN_SEGMENT_BYTES));
+        assert_eq!(wal.allocated_bytes(), MIN_SEGMENT_BYTES);
+        // Empty active segment is strictly under `max_bytes`.
+        wal.wait_for_budget().await.unwrap();
+
+        let cell_a = test_cell(80);
+        let cell_b = test_cell(81);
+        let dek = Secret::random();
+        let key_a = KeyId { cell: cell_a.id, generation: 1 };
+        let key_b = KeyId { cell: cell_b.id, generation: 1 };
+        let nudges_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nudges_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _reg_a = wal.register_flush_waker(cell_a, {
+            let c = Arc::clone(&nudges_a);
+            move || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let _reg_b = wal.register_flush_waker(cell_b, {
+            let c = Arc::clone(&nudges_b);
+            move || {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let payload_a = WalCommitPayload::Data {
+            extents: vec![(ExtentId::new(cell_a.id, 1), vec![0x61; 40 * 1024])],
+            frees: Vec::new(),
+            root: Some(b"a1".to_vec()),
+            capacity: None,
+            next_sequence: 2,
+        };
+        let payload_b = WalCommitPayload::Data {
+            extents: vec![(ExtentId::new(cell_b.id, 1), vec![0x62; 40 * 1024])],
+            frees: Vec::new(),
+            root: Some(b"b1".to_vec()),
+            capacity: None,
+            next_sequence: 2,
+        };
+        // Cell A fills seg 1, Cell B rolls to seg 2 -> budget_used_bytes > MIN_SEGMENT_BYTES and
+        // proactive soft-threshold nudge wakes Cell A (the cell pinning seg 1), NOT Cell B!
+        wal.append_commits(&[WalAppendItem {
+            cell: cell_a,
+            head_epoch: 1,
+            commit_seq: 1,
+            dek: &dek,
+            key_id: key_a,
+            payload: &payload_a,
+        }])
+        .await
+        .unwrap();
+        wal.append_commits(&[WalAppendItem {
+            cell: cell_b,
+            head_epoch: 1,
+            commit_seq: 1,
+            dek: &dek,
+            key_id: key_b,
+            payload: &payload_b,
+        }])
+        .await
+        .unwrap();
+        assert!(wal.budget_used_bytes() >= MIN_SEGMENT_BYTES);
+        assert_eq!(wal.allocated_bytes(), 2 * MIN_SEGMENT_BYTES);
+        assert!(
+            nudges_a.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "roll past 50% of max_bytes must proactively nudge pinning cell A"
+        );
+        assert_eq!(
+            nudges_b.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "non-pinning cell B must not be nudged"
+        );
+
+        // `wait_for_budget` must now block until cell A releases commit 1.
+        let wal_wait = Arc::clone(&wal);
+        let waiter = tokio::spawn(async move { wal_wait.wait_for_budget().await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "wait_for_budget must block while over max_bytes");
+
+        wal.release_cell_through(cell_a, 1).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("wait_for_budget must unblock after pinning cell releases")
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.segment_seqs(), vec![2]);
+        assert!(wal.budget_used_bytes() < MIN_SEGMENT_BYTES);
+
+        // Fill seg 3 so budget is exceeded again, then verify `close()` wakes waiter with Closed.
+        wal.append_commits(&[WalAppendItem {
+            cell: cell_b,
+            head_epoch: 1,
+            commit_seq: 2,
+            dek: &dek,
+            key_id: key_b,
+            payload: &payload_b,
+        }])
+        .await
+        .unwrap();
+        assert!(wal.budget_used_bytes() >= MIN_SEGMENT_BYTES);
+        let wal_wait2 = Arc::clone(&wal);
+        let waiter2 = tokio::spawn(async move { wal_wait2.wait_for_budget().await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter2.is_finished());
+        wal.close();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), waiter2)
+            .await
+            .expect("close must wake wait_for_budget")
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, WalError::Closed), "expected Closed, got {err:?}");
     }
 }
