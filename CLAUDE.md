@@ -5,11 +5,14 @@
 This project's tasks are on Hotbed's board (`hotbed board`), project `cladefs`. Backlog.md and the
 Vercel Board (`vb`) are retired: there is no `backlog/`, and neither `backlog` nor `vb` is to be run.
 
-Before any task action (finding, filing, claiming, noting, finishing), read AGENTS.md's
-**Tasks: the board** and follow it: claim a task before working it, write as your bound Hotbed
-session (never `--as claude`), cite tasks by board ID
-(`board 3012`) or, for tasks from Backlog.md, by their `TASK-N`. AGENTS.md is how all work on
-cladefs is done; read the rest of it too.
+Before any task action (finding, filing, claiming, noting, finishing), read the hotbed memory
+`board-tasks` (`hotbed memory get board-tasks`) and follow it: claim a task before working it,
+write as your bound Hotbed session (never `--as claude`), cite tasks by board ID
+(`board 3012`) or, for tasks from Backlog.md, by their `TASK-N`.
+
+AGENTS.md holds the project's rules; read all of it. How work is done here (builds and tests on
+hotbed, pull requests and reviews, questions, the board) is in the cladefs hotbed memories that
+`hotbed session start` lists: read each one whose summary applies.
 
 ## On-disk formats are frozen
 

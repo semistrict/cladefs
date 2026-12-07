@@ -271,7 +271,7 @@ read [docs/integrator-guide.md](docs/integrator-guide.md).
 | `specs/` | TLA+ specs of the protocols whose bugs are rare interleavings. |
 | `guide/` | An interactive guide to the code: `cd guide && pnpm install && pnpm dev`. |
 | `explainer/` | The explainer films' sources (`explainer/README.md`); links above. |
-| `docs/design/`, `docs/decisions/` | Design docs and decisions. Tasks, what remains to do included, are on the team board ([AGENTS.md](AGENTS.md), Tasks). |
+| `docs/design/`, `docs/decisions/` | Design docs and decisions. Tasks, what remains to do included, are on the team board (hotbed's board, project `cladefs`). |
 | `dead-ends/` | Approaches tried and given up on, each with why. |
 
 ## Documentation
