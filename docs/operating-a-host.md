@@ -735,6 +735,38 @@ What it sets, and why:
   disk files (`[fuse].mountpoint`) as a user other than root drops `NoNewPrivileges`, which takes
   away fusermount3's setuid.
 
+## POSIX WAL (`[wal]`, `FSYNC_LEVEL_WAL`)
+
+For workloads that require acknowledged guest `fsync` to survive `cladefsd` crashes, host reboots, or
+(when mounted on an attached zonal or replicated block volume such as AWS EBS, GCP Hyperdisk, or a
+Kubernetes StatefulSet PVC backed by LINSTOR/DRBD or Mayastor) host loss without paying cold
+object-storage round-trips on every `fsync`, configure a host-shared POSIX WAL in `cladefs.toml` and
+ratchet the home bucket to `storage >= 7`:
+
+```toml
+[wal]
+dir = "/var/lib/cladefsd/wal"
+segment_bytes = "64MiB"
+preallocate_segments = 2
+```
+
+- **Persistent WAL identity (`wal_id`):** On first boot, `cladefsd` writes a persistent RFC 9562
+  UUIDv7 into `<wal.dir>/wal.sb` and acquires an exclusive `flock` on `<wal.dir>/wal.lock`. Each
+  daemon advertises its `wal_id` via `GetStatsResponse.wal_id` (`cladefsctl stats`) and Prometheus
+  gauge `cladefsd_wal_info{wal_id="..."} 1`.
+- **Automatic crash & StatefulSet PVC reattach drain:** Whenever a cell has un-uploaded `FSYNC_LEVEL_WAL`
+  commits, its bucket head records `<C>head.wal = Some(wal_id)` (visible via `cladefsctl stat`). Any
+  host that does not hold that WAL volume is refused takeover (`FAILED_PRECONDITION`, naming the
+  owning `wal_id`). When the pod restarts or the StatefulSet PVC reattaches to a replacement node,
+  `cladefsd`'s startup drainer automatically replays every cell still owned by `wal_id`, uploads the
+  commits to cold object storage, clears `<C>head.wal = None`, and recycles the WAL segments — even
+  if the new node's local JBOD disk is empty and no VM opens those cells.
+- **Disaster recovery (`--force-drop-wal`):** If a WAL volume is permanently destroyed before its
+  tail uploaded to cold storage, look up the stuck `wal_id` in `cladefsctl stat`, verify via
+  `cladefsd_wal_info` / StatefulSet PVCs that the volume is unrecoverable, and explicitly override
+  ownership on another host with `cladefsctl take --force-drop-wal CAPACITY CELL [TOKEN]` to resume
+  from the latest cold-uploaded bucket state.
+
 ## Alerts
 
 `docs/examples/cladefsd-alerts.yml` holds Prometheus alerting rules for the daemons, scraped as

@@ -2779,10 +2779,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
             &bucket_cell::head::Taking {
                 holder: bucket.random_u64(),
                 token: bumped,
-                kind: None,
-                keys: None,
-                for_promotion: false,
-                without_states: false,
+                ..bucket_cell::head::Taking::default()
             },
         )
         .await

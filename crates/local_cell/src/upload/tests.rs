@@ -3056,6 +3056,410 @@ async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_se
     cell.close().await.unwrap();
 }
 
+/// board 16717: end-to-end POSIX WAL (`Fsync::Wal`) lifecycle — commit synced to WAL +
+/// `<C>head.wal = Some(W_A)` before ack, hard crash before cold upload, foreign host refused
+/// with `Error::WalHeld { wal: W_A }`, read-only inspect still succeeds reporting `W_A`, same-WAL
+/// reattach on a fresh host replays data + uploads to cold + detaches `<C>head.wal = None`, after
+/// which the foreign host takes over and reads the recovered commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn posix_wal_commit_crash_foreign_refusal_reattach_and_detach() {
+    use crate::posix_wal::{PosixWal, WalOptions};
+    use bucket_cell::layout::Fsync;
+
+    let memory = bucket_cell::fetch::Memory::new();
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::Host::new(
+            bucket_cell::keys::testing::host_kms(),
+            memory.keys().clone(),
+        ),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let wal_dir_a = tempfile::tempdir().unwrap();
+    let wal_dir_b = tempfile::tempdir().unwrap();
+    let wal_opts = WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1 };
+    let wal_a = PosixWal::open(wal_dir_a.path(), wal_opts).await.unwrap();
+    let wal_id_a = wal_a.id();
+    let wal_b = PosixWal::open(wal_dir_b.path(), wal_opts).await.unwrap();
+    assert_ne!(wal_id_a, wal_b.id());
+
+    let dir_a = MemDir::new();
+    let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
+    let kind = bucket_cell::cell::Kind::Disk;
+    LocalCell::make(&dir_a, description, Some("memory:///cells"), Some(kind)).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+
+    // Open with `interval = Duration::MAX` and `upload_closed = false` so cold uploads do not
+    // run before our simulated host crash.
+    let opts_a = Options {
+        token: 5,
+        interval: Duration::MAX,
+        upload_closed: false,
+        wal: Some(wal_a.clone()),
+        fsync: Fsync::Wal,
+        ..Options::default()
+    };
+    let (cell_a, uploader_a) = open(
+        LocalCell::recover_unmade(dir_a.clone()).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, opts_a),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell_a.made().unwrap();
+    assert!(uploader_a.waits_for_wal());
+
+    let ext1 = ExtentId::new(CELL.id, 1);
+    let payload1 = vec![0x5Au8; 8192];
+    cell_a.write(ext1, 0, &payload1).await.unwrap();
+    cell_a.commit_ordered(Some(b"wal-commit-1")).await.unwrap();
+    let epoch1 = cell_a.last_commit().unwrap();
+    uploader_a.make_wal_durable(epoch1).await.unwrap();
+
+    // `<C>head.wal` must name `wal_id_a` and `<C>head.level` must be `Some(Fsync::Wal)` before ack,
+    // while cold object storage still holds no uploaded commits.
+    let head = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap();
+    assert_eq!(head.wal, Some(wal_id_a));
+    assert_eq!(head.level, Some(Fsync::Wal));
+    assert_eq!(uploader_a.wal_id(), Some(wal_id_a));
+    assert_eq!(uploader_a.status().unwrap().fsync, Fsync::Wal);
+    assert_eq!(uploader_a.status().unwrap().wal, Some(wal_id_a));
+    assert_eq!(uploader_a.last_uploaded(), 0);
+
+    // Simulate a hard host crash: cut short without clean close and drop `wal_a` (releasing flock
+    // as when a dead pod/node loses its lock and PVC detaches).
+    (uploader_a.cut_short())();
+    uploader_a.close().await;
+    drop(cell_a);
+    drop(wal_a);
+
+    // Foreign host B (different WAL UUID `wal_b`) MUST be refused with `Error::WalHeld`.
+    let dir_b = MemDir::new();
+    LocalCell::make(&dir_b, description, Some("memory:///cells"), Some(kind)).unwrap();
+    let opts_b =
+        Options { token: 6, wal: Some(wal_b.clone()), fsync: Fsync::Ordered, ..Options::default() };
+    let refused = open(
+        LocalCell::recover_unmade(dir_b.clone()).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (2, opts_b.clone()),
+        &runtime,
+    )
+    .await;
+    match refused {
+        Err(Failure::Bucket(bucket_cell::Error::WalHeld { cell, wal })) => {
+            assert_eq!(cell, CELL);
+            assert_eq!(wal, wal_id_a);
+        }
+        Ok(_) => panic!("foreign host B must not take over WAL-held cell"),
+        Err(other) => panic!("expected WalHeld, got {other:?}"),
+    }
+
+    // Read-only inspection from foreign host B (on a previously-made local cell directory) MUST
+    // still succeed even when `opts_b.wal != head.wal`, reporting `wal == Some(wal_id_a)` and
+    // `fsync == Fsync::Wal` so operators can identify the owning StatefulSet PVC.
+    let dir_a_ro = dir_a.clone();
+    let claimed_ro = LocalCell::claim_read_only(dir_a_ro).unwrap();
+    let inspected = inspect_cancellable(claimed_ro, bucket.clone(), opts_b.clone(), &runtime, None)
+        .await
+        .unwrap();
+    let dur = inspected.durability.expect("bucket-backed cell has durability metadata");
+    assert_eq!(dur.fsync, Fsync::Wal);
+    assert_eq!(dur.wal, Some(wal_id_a));
+
+    // Reattach the SAME WAL volume (`wal_dir_a`) on a fresh host C with empty local JBOD.
+    let wal_a_reattached = PosixWal::open(wal_dir_a.path(), wal_opts).await.unwrap();
+    assert_eq!(wal_a_reattached.id(), wal_id_a);
+    assert_eq!(wal_a_reattached.recovered_cells(), vec![CELL]);
+
+    let dir_c = MemDir::new();
+    LocalCell::make(&dir_c, description, Some("memory:///cells"), Some(kind)).unwrap();
+    let opts_c = Options {
+        token: 6,
+        interval: Duration::from_millis(50),
+        wal: Some(wal_a_reattached.clone()),
+        // Omit `fsync: Fsync::Wal`: persisted `head.level == Some(Fsync::Wal)` must re-activate it!
+        fsync: Fsync::Ordered,
+        ..Options::default()
+    };
+    let (cell_c, uploader_c) = open(
+        LocalCell::recover_unmade(dir_c).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (3, opts_c),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell_c.made().unwrap();
+    assert!(uploader_c.waits_for_wal(), "head.level == Some(Fsync::Wal) must persist across opens");
+    assert_eq!(cell_c.root().unwrap(), b"wal-commit-1");
+    let mut got = vec![0u8; payload1.len()];
+    cell_c.read(ext1, 0, &mut got).unwrap();
+    assert_eq!(got, payload1);
+
+    // Wait for cold upload to catch up, then verify `<C>head.wal` detaches to `None`.
+    uploader_c.uploaded(cell_c.last_commit().unwrap()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let head = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap();
+        if head.wal.is_none() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "head.wal did not detach after cold upload ack"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    uploader_c.close().await;
+    cell_c.close().await.unwrap();
+
+    // Now foreign host B (holding `wal_b`) takes over cleanly and reads the uploaded state!
+    let dir_b2 = MemDir::new();
+    LocalCell::make(&dir_b2, description, Some("memory:///cells"), Some(kind)).unwrap();
+    let opts_b2 = Options { token: 7, wal: Some(wal_b.clone()), ..Options::default() };
+    let (cell_b2, uploader_b2) = open(
+        LocalCell::recover_unmade(dir_b2).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (4, opts_b2),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell_b2.made().unwrap();
+    assert_eq!(cell_b2.root().unwrap(), b"wal-commit-1");
+    let mut got_b2 = vec![0u8; payload1.len()];
+    let got_b2 = match cell_b2.read(ext1, 0, &mut got_b2) {
+        Ok(()) => got_b2,
+        Err(err) => {
+            let loc = err
+                .downcast_ref::<crate::BucketData>()
+                .unwrap_or_else(|| panic!("unexpected read error: {err:#}"))
+                .location
+                .clone();
+            let fetcher = bucket_cell::fetch::Fetcher::new(
+                bucket.clone(),
+                Budget::new(Limits::UNBOUNDED),
+                memory.clone(),
+                None,
+            );
+            fetcher
+                .read(ext1, &loc, 0, loc.len, bucket_cell::fetch::Priority::Demand)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(got_b2, payload1);
+    uploader_b2.close().await;
+    cell_b2.close().await.unwrap();
+}
+
+/// board 16717: `force_drop_wal` explicitly clears a foreign POSIX WAL marker and takes over from
+/// cold bucket state, discarding un-uploaded WAL commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn posix_wal_force_drop_wal_clears_marker_and_takes_over() {
+    use crate::posix_wal::{PosixWal, WalOptions};
+    use bucket_cell::layout::Fsync;
+
+    let memory = bucket_cell::fetch::Memory::new();
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::Host::new(
+            bucket_cell::keys::testing::host_kms(),
+            memory.keys().clone(),
+        ),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let wal_dir_a = tempfile::tempdir().unwrap();
+    let wal_dir_b = tempfile::tempdir().unwrap();
+    let wal_opts = WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1 };
+    let wal_a = PosixWal::open(wal_dir_a.path(), wal_opts).await.unwrap();
+    let wal_b = PosixWal::open(wal_dir_b.path(), wal_opts).await.unwrap();
+
+    let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
+    let kind = bucket_cell::cell::Kind::Disk;
+    let dir_a = MemDir::new();
+    LocalCell::make(&dir_a, description, Some("memory:///cells"), Some(kind)).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+
+    let opts_a = Options {
+        token: 5,
+        interval: Duration::MAX,
+        upload_closed: false,
+        wal: Some(wal_a.clone()),
+        fsync: Fsync::Wal,
+        ..Options::default()
+    };
+    let (cell_a, uploader_a) = open(
+        LocalCell::recover_unmade(dir_a.clone()).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, opts_a),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell_a.made().unwrap();
+    cell_a.commit_ordered(Some(b"wal-only-lost")).await.unwrap();
+    uploader_a.make_wal_durable(cell_a.last_commit().unwrap()).await.unwrap();
+    assert_eq!(
+        bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap().wal,
+        Some(wal_a.id())
+    );
+    (uploader_a.cut_short())();
+    uploader_a.close().await;
+    drop(cell_a);
+
+    // Foreign host B takes over with `force_drop_wal: true`: succeeds and clears `head.wal`.
+    let dir_b = MemDir::new();
+    LocalCell::make(&dir_b, description, Some("memory:///cells"), Some(kind)).unwrap();
+    let opts_b =
+        Options { token: 6, wal: Some(wal_b.clone()), force_drop_wal: true, ..Options::default() };
+    let (cell_b, uploader_b) = open(
+        LocalCell::recover_unmade(dir_b).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (2, opts_b),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell_b.made().unwrap();
+    assert_eq!(bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap().wal, None);
+    assert!(
+        cell_b.root().unwrap().is_empty(),
+        "un-uploaded WAL commit must be discarded on force drop"
+    );
+    uploader_b.close().await;
+    cell_b.close().await.unwrap();
+}
+
+/// board 16717: `Fsync::Wal` is gated until `storage >= 7` (`STORAGE_WAL`), detaches
+/// `Record::wal = None` while open when cold uploads catch up, and re-attaches on the next WAL
+/// commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn posix_wal_gated_until_storage_v7_and_detaches_while_open() {
+    use crate::posix_wal::{PosixWal, WalOptions};
+    use bucket_cell::layout::{Fsync, STORAGE_WAL};
+
+    let memory = bucket_cell::fetch::Memory::new();
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::Host::new(
+            bucket_cell::keys::testing::host_kms(),
+            memory.keys().clone(),
+        ),
+    };
+    let wal_dir = tempfile::tempdir().unwrap();
+    let wal = PosixWal::open(
+        wal_dir.path(),
+        WalOptions { segment_bytes: 256 * 1024, preallocate_segments: 1 },
+    )
+    .await
+    .unwrap();
+    let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
+    let kind = bucket_cell::cell::Kind::Disk;
+
+    // Storage gate pinned to 6 refuses `Fsync::Wal` with `FormatGated`.
+    let bucket_v6 = Arc::new(
+        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
+            .with_ratchet(Arc::new(
+                formats::Ratchet::from_gates(formats::Gates {
+                    storage: 6,
+                    ..formats::Gates::current()
+                })
+                .unwrap(),
+            ))
+            .unrouted(),
+    );
+    let dir_v6 = MemDir::new();
+    LocalCell::make(&dir_v6, description, Some("memory:///cells"), Some(kind)).unwrap();
+    lifecycle::create(&*bucket_v6, CELL, 1).await.unwrap();
+    let gated = open(
+        LocalCell::recover_unmade(dir_v6).unwrap(),
+        crate::Options::default(),
+        bucket_v6,
+        (1, Options { token: 1, wal: Some(wal.clone()), fsync: Fsync::Wal, ..Options::default() }),
+        &runtime,
+    )
+    .await;
+    let err = gated.err().expect("expected FormatGated at storage 6");
+    assert!(
+        matches!(
+            err,
+            Failure::Bucket(bucket_cell::Error::FormatGated { needed: STORAGE_WAL, gated: 6, .. })
+        ),
+        "expected FormatGated at storage 6, got {err:?}"
+    );
+
+    // Storage gate at 7 succeeds, detaches after cold ack while open, and re-attaches on next write.
+    let bucket_v7 =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let dir_v7 = MemDir::new();
+    LocalCell::make(&dir_v7, description, Some("memory:///cells"), Some(kind)).unwrap();
+    lifecycle::create(&*bucket_v7, CELL, 1).await.unwrap();
+    let (cell, uploader) = open(
+        LocalCell::recover_unmade(dir_v7).unwrap(),
+        crate::Options::default(),
+        bucket_v7.clone(),
+        (
+            1,
+            Options {
+                token: 1,
+                interval: Duration::MAX,
+                upload_closed: false,
+                wal: Some(wal.clone()),
+                fsync: Fsync::Wal,
+                ..Options::default()
+            },
+        ),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell.made().unwrap();
+
+    cell.commit_ordered(Some(b"c1")).await.unwrap();
+    let e1 = cell.last_commit().unwrap();
+    uploader.make_wal_durable(e1).await.unwrap();
+    assert_eq!(
+        bucket_cell::head::get(&*bucket_v7, CELL).await.unwrap().unwrap().wal,
+        Some(wal.id())
+    );
+
+    // Explicitly upload commit 1 while cell remains open -> `head.wal` must detach to `None`.
+    uploader.uploaded(e1).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if bucket_cell::head::get(&*bucket_v7, CELL).await.unwrap().unwrap().wal.is_none() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "head.wal did not detach while open");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Second commit re-attaches `head.wal = Some(wal.id())`, then clean close detaches it again.
+    cell.commit_ordered(Some(b"c2")).await.unwrap();
+    let e2 = cell.last_commit().unwrap();
+    uploader.make_wal_durable(e2).await.unwrap();
+    assert_eq!(
+        bucket_cell::head::get(&*bucket_v7, CELL).await.unwrap().unwrap().wal,
+        Some(wal.id())
+    );
+    uploader.close().await;
+    cell.close().await.unwrap();
+    assert_eq!(bucket_cell::head::get(&*bucket_v7, CELL).await.unwrap().unwrap().wal, None);
+}
+
 /// Board 16434 + review 850 #4984: cancelling `open_first_cancellable` after the spawned uploader
 /// task has ALREADY completed `started.send(Ok(open_cell))` (verified via a custom receiver waker)
 /// and before `Uploader` is constructed must stop the spawned uploader task instead of stranding
@@ -3079,10 +3483,14 @@ async fn cancelling_open_cancellable_after_started_send_stops_uploader_and_relea
 
     let host = crate::Host::new();
     let temp = tempfile::tempdir().unwrap();
+    let memory = bucket_cell::fetch::Memory::new();
     let runtime = Runtime {
         handle: tokio::runtime::Handle::current(),
         uploads: Budget::new(Limits::UNBOUNDED),
-        keys: bucket_cell::keys::testing::host(),
+        keys: bucket_cell::keys::Host::new(
+            bucket_cell::keys::testing::host_kms(),
+            memory.keys().clone(),
+        ),
     };
     let bucket =
         Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());

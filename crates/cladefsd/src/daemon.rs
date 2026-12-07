@@ -124,6 +124,8 @@ pub struct Daemon {
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
+    /// Host-shared POSIX write-ahead log (`[wal].dir`, board 16717), if configured.
+    pub(super) wal: OnceLock<Arc<local_cell::posix_wal::PosixWal>>,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
     pub(super) accepting: Mutex<Vec<(std::os::fd::RawFd, Arc<server::StopAccepting>)>>,
     /// Total active VM connections across all tenants.
@@ -272,6 +274,7 @@ impl Daemon {
             default_upload_interval: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
+            wal: OnceLock::new(),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
             default_tenant: OnceLock::new(),
@@ -339,6 +342,16 @@ impl Daemon {
     /// The per-host context backing this daemon.
     pub fn host(&self) -> &Arc<cladefs_core::Host> {
         &self.host
+    }
+
+    /// The daemon's opened host-shared POSIX WAL (`[wal].dir`, board 16717), if configured.
+    pub fn wal(&self) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+        self.wal.get()
+    }
+
+    /// Persistent RFC 9562 UUIDv7 of this daemon's open POSIX WAL, if configured (board 16717).
+    pub fn wal_id(&self) -> Option<[u8; 16]> {
+        self.wal.get().map(|wal| wal.id())
     }
 
     /// The daemon's opened part cache, if configured (`CLADEFSD_PART_CACHE`), for tests.

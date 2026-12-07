@@ -1006,6 +1006,9 @@ impl World {
             // run theirs (board 14568, `workloads::collector`).
             relocate: false,
             fetching: None,
+            wal: None,
+            fsync: bucket_cell::layout::Fsync::Ordered,
+            force_drop_wal: false,
         };
         let (uploads, keys) = (self.hosts[host].uploads.clone(), self.hosts[host].keys.clone());
         let kept = Arc::<Mutex<Vec<BoxFuture<'static, ()>>>>::default();
