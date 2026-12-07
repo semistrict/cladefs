@@ -380,6 +380,11 @@ struct ActiveWriterState {
 
 struct WalMetaState {
     active_seq: u64,
+    /// True once `active_seq` has been durably published on disk (review 932 #5400). While false
+    /// (startup before allocating `next_seq`, or deferred-active drain mode under ENOSPC),
+    /// `reclaim_eligible_segments` preserves at least one closed segment as a durable on-disk
+    /// sentinel so `next_seq` never resets to 1 across empty-directory crashes.
+    has_active_segment: bool,
     closed_segments: VecDeque<ClosedSegment>,
     released_cells: HashMap<CellId, u64>,
     /// Per-cell recovered + live un-released commits indexed by `commit_seq` in $O(\log N)$
@@ -513,6 +518,7 @@ impl PosixWal {
             reclaim_lock: tokio::sync::Mutex::new(()),
             meta: Mutex::new(WalMetaState {
                 active_seq: next_seq,
+                has_active_segment: false,
                 closed_segments,
                 released_cells: HashMap::new(),
                 recovered,
@@ -524,13 +530,15 @@ impl PosixWal {
         });
         // Reclaim empty closed segments from prior idle boots BEFORE allocating a new active
         // segment so a full volume can free empty segments first (review 899 #5295, review 916
-        // #5356).
+        // #5356), while preserving the newest segment as a durable sentinel until `next_seq` is
+        // published (review 932 #5400).
         wal.reclaim_eligible_segments().await;
 
+        let mut published_active = false;
         {
             let mut st = wal.active.lock().await;
             match wal.ensure_active_segment(&mut st).await {
-                Ok(()) => {}
+                Ok(created) => published_active = created,
                 Err(WalError::Io(ref io_err))
                     if has_existing_segments && is_space_error(io_err) =>
                 {
@@ -545,6 +553,11 @@ impl PosixWal {
                 }
                 Err(err) => return Err(err),
             }
+        }
+        if published_active {
+            // Now that `next_seq` is durably published on disk, reclaim the old empty sentinel
+            // segment from the prior boot (review 899 #5295, review 932 #5400).
+            wal.reclaim_eligible_segments().await;
         }
         if options.preallocate_segments > 0
             && wal.active.lock().await.active_file.is_some()
@@ -924,10 +937,10 @@ impl PosixWal {
     }
 
     /// Lazily allocates `st.active_seq` when the WAL booted in deferred-active mode on a full
-    /// volume (review 916 #5356).
-    async fn ensure_active_segment(&self, st: &mut ActiveWriterState) -> Result<(), WalError> {
+    /// volume (review 916 #5356), returning `true` when it newly published `active_seq`.
+    async fn ensure_active_segment(&self, st: &mut ActiveWriterState) -> Result<bool, WalError> {
         if st.active_file.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let header = SegmentHeader {
             version: FORMAT.current,
@@ -938,13 +951,66 @@ impl PosixWal {
             predecessor: st.pending_pred,
             flags: 0,
         };
-        let active_file =
-            self.store.create_segment(st.active_seq, self.segment_bytes, header).await?;
+        let active_file = match self
+            .store
+            .create_segment(st.active_seq, self.segment_bytes, header.clone())
+            .await
+        {
+            Ok(file) => file,
+            Err(io_err) if is_space_error(&io_err) => {
+                // Extreme 1-segment-total volume: if only a single already-released sentinel
+                // segment remains on disk, unlink it (never recycling into spares so its frames
+                // can never collide with a restarted `seq = 1`, review 932 #5400) and retry once.
+                let sentinel = {
+                    let _reclaim = self.reclaim_lock.lock().await;
+                    let candidate = {
+                        let meta = self.meta.lock().unwrap();
+                        if meta.closed_segments.len() == 1 {
+                            meta.closed_segments.front().and_then(|seg| {
+                                let all_released =
+                                    seg.cells_max_commit.iter().all(|(c, &max_seq)| {
+                                        meta.released_cells.get(c).copied().unwrap_or(0) >= max_seq
+                                    });
+                                all_released.then_some(seg.seq)
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(seq) = candidate {
+                        // `target_spares = 0` forces hard unlink (never recycling into spares).
+                        if self
+                            .store
+                            .recycle_or_remove_segment(seq, self.segment_bytes, 0)
+                            .await
+                            .is_ok()
+                        {
+                            let mut meta = self.meta.lock().unwrap();
+                            if meta.closed_segments.front().is_some_and(|s| s.seq == seq) {
+                                meta.closed_segments.pop_front();
+                            }
+                            Some(seq)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if sentinel.is_some() {
+                    self.store.create_segment(st.active_seq, self.segment_bytes, header).await?
+                } else {
+                    return Err(io_err.into());
+                }
+            }
+            Err(err) => return Err(err.into()),
+        };
         st.active_file = Some(active_file);
         st.active_sector = 1;
         st.active_last_crc = 0;
         st.roll_on_next = false;
-        Ok(())
+        self.meta.lock().unwrap().has_active_segment = true;
+        Ok(true)
     }
 
     /// Writes all entries of `batch` into one or more 4 KiB-aligned batch frames (each bounded to
@@ -964,9 +1030,10 @@ impl PosixWal {
 
         let mut rolled = false;
         let mut reset_any = false;
+        let published_active;
         {
             let mut st = self.active.lock().await;
-            self.ensure_active_segment(&mut st).await?;
+            published_active = self.ensure_active_segment(&mut st).await?;
             if st.roll_on_next {
                 self.roll_segment(&mut st).await?;
                 rolled = true;
@@ -1016,19 +1083,20 @@ impl PosixWal {
                     encode_batch_frame(self.wal_id, st.active_seq, batch_seq, &group)?;
                 let write_offset = st.active_sector * SECTOR_SIZE as u64;
                 let frame_sectors = (frame.len() / SECTOR_SIZE) as u64;
-                let active_file =
-                    st.active_file.as_ref().expect("ensure_active_segment initialized active_file");
+                let active_file = Arc::clone(
+                    st.active_file.as_ref().expect("ensure_active_segment initialized active_file"),
+                );
 
-                // Keep `write_aligned` and `sync_data` as separate `.await` steps so MadSim can
-                // interleave crashes between them and exercise torn/unsynced sector recovery.
-                if let Err(err) = active_file.write_aligned(write_offset, frame).await {
-                    st.roll_on_next = true;
-                    return Err(err.into());
-                }
-                if let Err(err) = active_file.sync_data().await {
-                    st.roll_on_next = true;
-                    return Err(err.into());
-                }
+                // Seal this segment BEFORE dispatching `write_aligned` / `sync_data` so if the
+                // leader future is dropped/cancelled mid-I/O (e.g., runtime shutdown while a
+                // `spawn_blocking` write is still in flight), the replacement leader sees
+                // `roll_on_next == true` and rolls to a fresh segment instead of reusing
+                // `write_offset` (review 932 #5397). Keep `write_aligned` and `sync_data` as
+                // separate `.await` steps so MadSim can interleave crashes between them.
+                st.roll_on_next = true;
+                active_file.write_aligned(write_offset, frame).await?;
+                active_file.sync_data().await?;
+                st.roll_on_next = false;
 
                 let active_seq = st.active_seq;
                 st.active_sector += frame_sectors;
@@ -1117,7 +1185,7 @@ impl PosixWal {
             }
         }
 
-        if reset_any {
+        if reset_any || published_active {
             self.reclaim_eligible_segments().await;
         }
 
@@ -1143,7 +1211,8 @@ impl PosixWal {
 
     async fn roll_segment(&self, st: &mut ActiveWriterState) -> Result<(), WalError> {
         if st.active_file.is_none() {
-            return self.ensure_active_segment(st).await;
+            let _created = self.ensure_active_segment(st).await?;
+            return Ok(());
         }
         let old_seq = st.active_seq;
         let pred = PredecessorInfo {
@@ -1192,6 +1261,13 @@ impl PosixWal {
         loop {
             let next_seq = {
                 let meta = self.meta.lock().unwrap();
+                // Keep at least one published closed segment on disk as a durable high-water-mark
+                // sentinel while no active segment has been published yet (matching TLA+
+                // `ReclaimKeepsSentinel`, review 932 #5400).
+                let min_closed_to_keep = if meta.has_active_segment { 0 } else { 1 };
+                if meta.closed_segments.len() <= min_closed_to_keep {
+                    break;
+                }
                 let Some(oldest) = meta.closed_segments.front() else {
                     break;
                 };
@@ -1240,9 +1316,11 @@ impl PosixWal {
                     meta.recovered.remove(&cell);
                 }
             }
-            if !meta.recovered.contains_key(&cell)
-                && meta.recovered_resets.get(&cell).is_some_and(|r| r.commit_seq <= through_commit)
-            {
+            // Retire any reset locator whose `commit_seq <= through_commit` even when newer
+            // post-reset commits remain in `meta.recovered`: once cold storage covers the reset's
+            // segment, FIFO reclamation may unlink that segment immediately, and any remaining
+            // entries in `meta.recovered[cell]` are strictly post-reset (review 932 #5399).
+            if meta.recovered_resets.get(&cell).is_some_and(|r| r.commit_seq <= through_commit) {
                 meta.recovered_resets.remove(&cell);
             }
             meta.live_partials.retain(|k, _| !(k.0 == cell && k.2 <= through_commit));
@@ -1758,7 +1836,12 @@ async fn scan_segments(
                         ))
                         .into());
                     }
-                    // Torn multi-sector batch write at the tail of the final segment.
+                    // Single-fdatasync WAL tail-truncation boundary (RocksDB
+                    // `kTolerateCorruptedTailRecords` / FoundationDB `host_fs::crash`): a power
+                    // loss during an in-flight `O_DIRECT` `pwrite` before `fdatasync` returns can
+                    // leave torn bytes at the tail of the final segment. We stop here and let
+                    // `check_final_segment_no_interior_damage` fail closed if any intact later
+                    // frame exists past this sector (review 916 #5363, review 932 #5401).
                     break;
                 }
             };
@@ -2414,23 +2497,29 @@ mod tests {
         }])
         .await
         .unwrap();
-        wal.append_commits(&[WalAppendItem {
-            cell,
-            head_epoch: 1,
-            commit_seq: 2,
-            dek: &dek,
-            key_id,
-            payload: &p2,
-        }])
-        .await
-        .unwrap();
+        // Simulate a genuinely interrupted uncommitted write for commit 2 (`fdatasync` fails due
+        // to power loss, leaving torn bytes at sector 2 without ever acknowledging commit 2;
+        // review 932 #5401).
+        store.fail_next_sync_io(std::io::Error::other("simulated power loss"), true);
+        let err = wal
+            .append_commits(&[WalAppendItem {
+                cell,
+                head_epoch: 1,
+                commit_seq: 2,
+                dek: &dek,
+                key_id,
+                payload: &p2,
+            }])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalError::Io(_)), "interrupted commit 2 must not ack: {err:?}");
 
-        // Corrupt sector 2 (where commit 2 lives) to simulate a torn write on crash.
+        // Tear sector 2 (the unacknowledged commit 2) before power-loss reattach.
         store.corrupt_durable_segment(1, 2 * SECTOR_SIZE + 64, &[0xff; 32]);
         let crashed = store.crash_and_reattach();
         let reopened = PosixWal::open_with_store(crashed, test_opts()).await.unwrap();
         let entries = reopened.recovered_entries(cell);
-        assert_eq!(entries.len(), 1, "commit 1 must survive, torn commit 2 discarded");
+        assert_eq!(entries.len(), 1, "commit 1 must survive, torn unacked commit 2 discarded");
         let ring = SingleKey { id: key_id, dek };
         assert_eq!(reopened.decrypt_recovered_entry(&entries[0], &ring).await.unwrap(), p1);
     }
@@ -3294,9 +3383,11 @@ mod tests {
         let reopened = PosixWal::open_with_store(crashed.clone(), opts).await.unwrap();
         assert_eq!(reopened.recovered_cells(), vec![cell]);
 
-        // Drainer releases commit 1 -> reclaims segment 1 -> live append lazily creates seg 2!
+        // Drainer releases commit 1 -> seg 1 remains as a durable sentinel while no active segment
+        // exists on disk (preserving monotonic `next_seq` across empty-dir crashes, review 932
+        // #5400) -> live append lazily creates seg 2 and immediately reclaims seg 1!
         reopened.release_cell_through(cell, 1).await;
-        assert_eq!(crashed.segment_count(), 0);
+        assert_eq!(crashed.segment_seqs(), vec![1]);
         reopened
             .append_commits(&[WalAppendItem {
                 cell,
@@ -3367,6 +3458,100 @@ mod tests {
         assert!(
             matches!(err, WalError::Format(_)),
             "expected FormatError on interior corruption, got {err:?}"
+        );
+    }
+
+    /// Review 932 #5399: partial cold catch-up releasing the reset segment retires the reset
+    /// locator immediately so same-process recovery still replays newer post-reset commits without
+    /// trying to reopen the unlinked segment.
+    #[tokio::test]
+    async fn partial_cold_catchup_retires_reset_locator_before_unlinking_segment() {
+        let store = MemWalStore::new();
+        let opts = WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 0 };
+        let wal = PosixWal::open_with_store(store.clone(), opts).await.unwrap();
+        let cell = test_cell(77);
+        let dek = Secret::random();
+        let key_id = KeyId { cell: cell.id, generation: 1 };
+        let p1 = WalCommitPayload::Data {
+            extents: vec![(ExtentId::new(cell.id, 1), vec![0x41; 40 * 1024])],
+            frees: Vec::new(),
+            root: Some(b"r1".to_vec()),
+            capacity: None,
+            next_sequence: 2,
+        };
+        let p2 = WalCommitPayload::Data {
+            extents: vec![(ExtentId::new(cell.id, 2), vec![0x42; 40 * 1024])],
+            frees: Vec::new(),
+            root: Some(b"r2".to_vec()),
+            capacity: None,
+            next_sequence: 3,
+        };
+        wal.append_commits_with_reset(
+            &[WalAppendItem {
+                cell,
+                head_epoch: 1,
+                commit_seq: 1,
+                dek: &dek,
+                key_id,
+                payload: &p1,
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(wal.recovered_reset(cell).is_some());
+        // Commit 2 rolls to segment 2.
+        wal.append_commits(&[WalAppendItem {
+            cell,
+            head_epoch: 1,
+            commit_seq: 2,
+            dek: &dek,
+            key_id,
+            payload: &p2,
+        }])
+        .await
+        .unwrap();
+        assert_eq!(store.segment_seqs(), vec![1, 2]);
+
+        // Cold uploads catch up through commit 1 -> segment 1 is unlinked and the reset locator is
+        // retired, while commit 2 in segment 2 remains recoverable in the same process.
+        wal.release_cell_through(cell, 1).await;
+        assert_eq!(store.segment_seqs(), vec![2], "segment 1 must be reclaimed");
+        assert!(
+            wal.recovered_reset(cell).is_none(),
+            "reset locator pointing into unlinked segment 1 must be retired"
+        );
+        let entries = wal.recovered_entries(cell);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].commit_seq, 2);
+        let ring = SingleKey { id: key_id, dek };
+        assert_eq!(wal.decrypt_recovered_entry(&entries[0], &ring).await.unwrap(), p2);
+    }
+
+    /// Review 932 #5400: startup reclamation keeps the newest empty segment as a sentinel until
+    /// `next_seq` is published so a failed/interrupted startup never leaves an empty directory that
+    /// resets `next_seq` back to 1.
+    #[tokio::test]
+    async fn startup_reclamation_preserves_sentinel_and_monotonic_seq() {
+        let store = MemWalStore::new();
+        let opts = WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 1 };
+        let _wal = PosixWal::open_with_store(store.clone(), opts).await.unwrap();
+        assert_eq!(store.segment_seqs(), vec![1]);
+
+        // Simulate crash + reopen where allocating seg 2 fails with EIO: `reclaim_eligible_segments`
+        // before allocation must keep seg 1 on disk as the sentinel so a later boot still advances
+        // to seg 2 (never resetting `next_seq` back to 1 and colliding with recycled spares!).
+        let crashed1 = store.crash_and_reattach();
+        crashed1.fail_next_sync_io(std::io::Error::from_raw_os_error(libc::EIO), false);
+        assert!(PosixWal::open_with_store(crashed1.clone(), opts).await.is_err());
+        assert_eq!(crashed1.segment_seqs(), vec![1], "sentinel segment 1 must remain on disk");
+
+        let crashed2 = crashed1.crash_and_reattach();
+        let _reopened2 = PosixWal::open_with_store(crashed2.clone(), opts).await.unwrap();
+        assert_eq!(
+            crashed2.segment_seqs(),
+            vec![2],
+            "next boot must advance to segment 2 and reclaim old sentinel segment 1"
         );
     }
 }

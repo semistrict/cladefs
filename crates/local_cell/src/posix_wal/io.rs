@@ -144,6 +144,10 @@ pub struct OsWalStore {
     spares: Mutex<Vec<PathBuf>>,
     /// Counter for fresh spare filenames.
     next_spare_id: std::sync::atomic::AtomicU64,
+    /// Serializes mutating blocking disk operations (`write_aligned`, `sync_data`, segment
+    /// creation, and segment removal/recycling) through completion — even if a leader future is
+    /// cancelled mid-`spawn_blocking` during runtime shutdown (review 932 #5397).
+    io_fence: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl OsWalStore {
@@ -185,11 +189,14 @@ impl OsWalStore {
             }
             let mut spares = Vec::new();
             let mut max_spare: u64 = 0;
+            let mut has_published_segments = false;
             for entry in host_fs::read_dir(&dir)? {
                 let entry = entry?;
                 let name = entry.file_name();
                 if let Some(s) = name.to_str() {
-                    if s.starts_with("seg-") && s.ends_with(SEG_TMP_SUFFIX) {
+                    if parse_segment_filename(s).is_some() {
+                        has_published_segments = true;
+                    } else if s.starts_with("seg-") && s.ends_with(SEG_TMP_SUFFIX) {
                         match host_fs::remove_file(dir.join(s)) {
                             Ok(()) => removed_any_tmp = true,
                             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -204,6 +211,18 @@ impl OsWalStore {
                     }
                 }
             }
+            // If no published segments remain on disk (fresh WAL or manually emptied directory),
+            // purge any recycled spare files so old segment frames with the same `(wal_id, seq)`
+            // identity can never be resurrected under `seq = 1` (review 932 #5400).
+            if !has_published_segments && !spares.is_empty() {
+                for spare_path in spares.drain(..) {
+                    match host_fs::remove_file(&spare_path) {
+                        Ok(()) => removed_any_tmp = true,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             if removed_any_tmp {
                 host_fs::sync_dir(&dir)?;
             }
@@ -213,6 +232,7 @@ impl OsWalStore {
                 _lock: lock,
                 spares: Mutex::new(spares),
                 next_spare_id: std::sync::atomic::AtomicU64::new(max_spare.saturating_add(1)),
+                io_fence: Arc::new(tokio::sync::Mutex::new(())),
             })
         })
         .await
@@ -316,20 +336,35 @@ impl OsWalStore {
 pub struct OsWalSegmentFile {
     file: Arc<host_fs::File>,
     segment_bytes: u64,
+    io_fence: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WalSegmentFile for OsWalSegmentFile {
     fn write_aligned(&self, offset: u64, data: Vec<u8>) -> BoxFuture<'_, io::Result<()>> {
         let file = Arc::clone(&self.file);
         let segment_bytes = self.segment_bytes;
-        Box::pin(run_disk_io(move || {
-            OsWalStore::write_aligned_sync(&file, segment_bytes, offset, &data)
-        }))
+        let io_fence = Arc::clone(&self.io_fence);
+        Box::pin(async move {
+            let guard = io_fence.lock_owned().await;
+            run_disk_io(move || {
+                let _hold = guard;
+                OsWalStore::write_aligned_sync(&file, segment_bytes, offset, &data)
+            })
+            .await
+        })
     }
 
     fn sync_data(&self) -> BoxFuture<'_, io::Result<()>> {
         let file = Arc::clone(&self.file);
-        Box::pin(run_disk_io(move || OsWalStore::sync_file_data(&file)))
+        let io_fence = Arc::clone(&self.io_fence);
+        Box::pin(async move {
+            let guard = io_fence.lock_owned().await;
+            run_disk_io(move || {
+                let _hold = guard;
+                OsWalStore::sync_file_data(&file)
+            })
+            .await
+        })
     }
 
     fn read_range(&self, offset: u64, len: usize) -> BoxFuture<'_, io::Result<Vec<u8>>> {
@@ -446,6 +481,7 @@ impl WalStore for OsWalStore {
         segment_bytes: u64,
     ) -> BoxFuture<'_, io::Result<Arc<Self::Segment>>> {
         let path = self.dir.join(segment_filename(seq));
+        let io_fence = Arc::clone(&self.io_fence);
         Box::pin(run_disk_io(move || {
             let file = Self::open_direct(&path, false)?;
             let actual = file.metadata()?.len();
@@ -461,7 +497,7 @@ impl WalStore for OsWalStore {
                     ),
                 ));
             }
-            Ok(Arc::new(OsWalSegmentFile { file: Arc::new(file), segment_bytes }))
+            Ok(Arc::new(OsWalSegmentFile { file: Arc::new(file), segment_bytes, io_fence }))
         }))
     }
 
@@ -472,7 +508,10 @@ impl WalStore for OsWalStore {
         header: SegmentHeader,
     ) -> BoxFuture<'_, io::Result<Arc<Self::Segment>>> {
         let dir = self.dir.clone();
-        let spare = self.spares.lock().unwrap().pop();
+        let io_fence = Arc::clone(&self.io_fence);
+        // Never reuse a recycled spare for `seq == 1` (fresh/reinitialized sequence space) so
+        // stale frames under the same `(wal_id, 1)` identity can never survive (review 932 #5400).
+        let spare = if seq > 1 { self.spares.lock().unwrap().pop() } else { None };
         Box::pin(async move {
             let seg_name = segment_filename(seq);
             let dest = dir.join(&seg_name);
@@ -481,10 +520,13 @@ impl WalStore for OsWalStore {
             // Idempotent retry path: if an earlier roll renamed `stage_path` -> `dest` before
             // failing `sync_dir` (review 916 #5346), verify the already-published header matches
             // `header`, finish `sync_dir`, and return it without creating a duplicate.
+            let guard = io_fence.clone().lock_owned().await;
             let already_published = run_disk_io({
                 let dest = dest.clone();
                 let dir = dir.clone();
+                let seg_fence = Arc::clone(&io_fence);
                 move || {
+                    let _hold = guard;
                     if !host_fs::exists(&dest)? {
                         return Ok(None);
                     }
@@ -514,7 +556,11 @@ impl WalStore for OsWalStore {
                         ));
                     }
                     host_fs::sync_dir(&dir)?;
-                    Ok(Some(Arc::new(OsWalSegmentFile { file: Arc::new(file), segment_bytes })))
+                    Ok(Some(Arc::new(OsWalSegmentFile {
+                        file: Arc::new(file),
+                        segment_bytes,
+                        io_fence: seg_fence,
+                    })))
                 }
             })
             .await?;
@@ -542,9 +588,11 @@ impl WalStore for OsWalStore {
             };
 
             // Step 1: open/create stage file, ensure pre-extended size, write sector 0 header.
+            let guard = io_fence.clone().lock_owned().await;
             let staged_file = run_disk_io({
                 let stage_path = stage_path.clone();
                 move || {
+                    let _hold = guard;
                     let file = Self::open_direct(&stage_path, true)?;
                     if file.metadata()?.len() != segment_bytes {
                         Self::preextend_file(&file, segment_bytes)?;
@@ -556,24 +604,39 @@ impl WalStore for OsWalStore {
             .await?;
 
             // Step 2: sync sector 0 header + allocation before exposing the final filename.
+            let guard = io_fence.clone().lock_owned().await;
             run_disk_io({
                 let staged_file = Arc::clone(&staged_file);
-                move || Self::sync_file_data(&staged_file)
+                move || {
+                    let _hold = guard;
+                    Self::sync_file_data(&staged_file)
+                }
             })
             .await?;
 
             // Step 3: atomically rename into `seg-<seq>.wal`.
+            let guard = io_fence.clone().lock_owned().await;
             run_disk_io({
                 let dest = dest.clone();
-                move || host_fs::rename(&stage_path, &dest)
+                move || {
+                    let _hold = guard;
+                    host_fs::rename(&stage_path, &dest)
+                }
             })
             .await?;
 
             // Step 4: sync directory entry and reuse the already-open direct handle (eliminating
             // transient post-rename reopen failures, review 916 #5346).
+            let guard = io_fence.clone().lock_owned().await;
+            let seg_fence = Arc::clone(&io_fence);
             run_disk_io(move || {
+                let _hold = guard;
                 host_fs::sync_dir(&dir)?;
-                Ok(Arc::new(OsWalSegmentFile { file: staged_file, segment_bytes }))
+                Ok(Arc::new(OsWalSegmentFile {
+                    file: staged_file,
+                    segment_bytes,
+                    io_fence: seg_fence,
+                }))
             })
             .await
         })
@@ -582,13 +645,21 @@ impl WalStore for OsWalStore {
     fn remove_segment(&self, seq: u64) -> BoxFuture<'_, io::Result<()>> {
         let dir = self.dir.clone();
         let path = dir.join(segment_filename(seq));
-        Box::pin(run_disk_io(move || match host_fs::remove_file(&path) {
-            Ok(()) => host_fs::sync_dir(&dir),
-            // Finish the directory sync barrier even when retrying after a previous unlink or
-            // rename succeeded and its `sync_dir` failed (review 916 #5361).
-            Err(err) if err.kind() == io::ErrorKind::NotFound => host_fs::sync_dir(&dir),
-            Err(err) => Err(err),
-        }))
+        let io_fence = Arc::clone(&self.io_fence);
+        Box::pin(async move {
+            let guard = io_fence.lock_owned().await;
+            run_disk_io(move || {
+                let _hold = guard;
+                match host_fs::remove_file(&path) {
+                    Ok(()) => host_fs::sync_dir(&dir),
+                    // Finish the directory sync barrier even when retrying after a previous unlink
+                    // or rename succeeded and its `sync_dir` failed (review 916 #5361).
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => host_fs::sync_dir(&dir),
+                    Err(err) => Err(err),
+                }
+            })
+            .await
+        })
     }
 
     fn recycle_or_remove_segment(
@@ -605,12 +676,15 @@ impl WalStore for OsWalStore {
         let id = self.next_spare_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let src = dir.join(segment_filename(seq));
         let dest = dir.join(format!("{PREALLOC_PREFIX}{id:020}.wal"));
+        let io_fence = Arc::clone(&self.io_fence);
         Box::pin(async move {
+            let guard = io_fence.lock_owned().await;
             let recycled = run_disk_io({
                 let dir = dir.clone();
                 let src = src.clone();
                 let dest = dest.clone();
                 move || {
+                    let _hold = guard;
                     if host_fs::exists(&src)? {
                         let len = host_fs::metadata(&src)?.len();
                         if len == segment_bytes {
@@ -937,9 +1011,14 @@ impl WalStore for MemWalStore {
             }
             // Reuse a recycled buffer WITH its stale tail bytes intact (just like a real disk
             // block allocation when renaming an old segment) so tests verify stale-byte rejection.
-            let mut buf = match guard.recycled_buffers.pop() {
-                Some(stale) if stale.len() == segment_bytes as usize => stale,
-                _ => vec![0u8; segment_bytes as usize],
+            // Never reuse a recycled buffer for `seq == 1` (review 932 #5400).
+            let mut buf = if seq > 1 {
+                match guard.recycled_buffers.pop() {
+                    Some(stale) if stale.len() == segment_bytes as usize => stale,
+                    _ => vec![0u8; segment_bytes as usize],
+                }
+            } else {
+                vec![0u8; segment_bytes as usize]
             };
             buf[..SECTOR_SIZE].copy_from_slice(&header.encode());
             let seg = Arc::new(MemWalSegmentFile {

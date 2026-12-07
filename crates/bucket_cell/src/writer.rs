@@ -783,7 +783,9 @@ impl<B: Bucket> Writer<B> {
         };
         let refreshed = match read.into_held() {
             Ok(Some(refreshed))
-                if (refreshed.head.epoch, refreshed.head.holder) == (self.epoch, self.holder) =>
+                if (refreshed.head.epoch, refreshed.head.holder) == (self.epoch, self.holder)
+                    && !refreshed.head.deleted()
+                    && !refreshed.head.shredded =>
             {
                 refreshed
             }
@@ -4955,6 +4957,26 @@ mod tests {
                     ),
                     "delayed detach against old ETag must be fenced"
                 );
+
+                // Review 932 #5398: if the cell was shredded while `wal_uncertain` was true
+                // (preserving `epoch` and `holder` while setting `shredded: true, wal: None`),
+                // reconciliation MUST fence the writer instead of adopting the shredded ETag and
+                // writing `wal = Some(wal_id)` onto a shredded record.
+                let live_held =
+                    head::read(&*bucket, CELL).await.unwrap().into_held().unwrap().unwrap();
+                let shredded = layout::Head {
+                    keks: Vec::new(),
+                    shredded: true,
+                    wal: None,
+                    ..live_held.head.clone()
+                };
+                head::swap(&*bucket, CELL, &live_held, shredded).await.unwrap();
+                writer.inner().wal_uncertain = true;
+                assert_eq!(writer.set_wal(Some(wal_id)).await, Err(Error::Fenced));
+                assert_eq!(writer.stopped(), Some(Error::Fenced));
+                let after_shred = head::get(&*bucket, CELL).await.unwrap().unwrap();
+                assert!(after_shred.shredded);
+                assert_eq!(after_shred.wal, None);
             });
         }
     }

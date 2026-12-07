@@ -5763,6 +5763,11 @@ async fn drain_recovered_wal_cells(
             let drain_capacity =
                 cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
             let drain_result = attached_detailed(daemon, &drain_dir, |keeping| {
+                // Require `head.wal == Some(wal.id())` on EVERY takeover CAS attempt so a stale
+                // drainer never fences a live replacement writer after `--force-drop-wal` or
+                // concurrent detachment (review 932 #5402).
+                let keeping =
+                    local_cell::upload::Options { require_wal: Some(wal.id()), ..keeping };
                 let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
                 Box::pin(OpenCell::take_with_head(
                     &drain_dir,

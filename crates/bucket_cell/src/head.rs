@@ -338,6 +338,11 @@ pub struct Taking {
     /// a cell whose head names an unavailable POSIX WAL UUIDv7, clearing `Record::wal` to `None`
     /// and discarding any un-uploaded commits that only lived on that WAL.
     pub force_drop_wal: bool,
+    /// cladefs (format 40, board 16717, review 932 #5402): when `Some(W)`, require that the head
+    /// used on EVERY takeover CAS attempt still carries `head.wal == Some(W)`; if another host
+    /// force-dropped or cleared `head.wal`, fail with [`Error::Fenced`] instead of taking over and
+    /// fencing a live replacement writer.
+    pub require_wal: Option<[u8; 16]>,
     /// cladefs (format 40, board 16717): optional explicit fsync durability level to record in
     /// `Head::level` on takeover (`None` preserves the existing head's `level`).
     pub level: Option<layout::Fsync>,
@@ -354,6 +359,7 @@ impl std::fmt::Debug for Taking {
             .field("without_states", &self.without_states)
             .field("wal", &self.wal.map(layout::format_wal_uuid))
             .field("force_drop_wal", &self.force_drop_wal)
+            .field("require_wal", &self.require_wal.map(layout::format_wal_uuid))
             .field("level", &self.level)
             .finish()
     }
@@ -480,6 +486,14 @@ pub async fn take(
             taking.wal,
             taking.force_drop_wal,
         )?;
+        // Recovery-only drainer takeovers must verify the expected WAL UUID on EVERY CAS attempt
+        // (including retries after a conflict) so a stale drainer can never fence a replacement
+        // writer that already force-dropped or cleared `head.wal` (review 932 #5402).
+        if let Some(required_wal) = taking.require_wal
+            && head.wal != Some(required_wal)
+        {
+            return Err(Error::Fenced);
+        }
         let epoch = head
             .epoch
             .checked_add(1)
@@ -1200,5 +1214,37 @@ mod tests {
         let after = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();
         assert_eq!(after.epoch, epoch_before, "failed take must not fence prior writer");
         assert_eq!(after.wal, Some(wal_a), "failed take must not clear Record::wal");
+
+        // Review 932 #5402: a recovery-only drainer (`require_wal: Some(wal_a)`) holding a stale
+        // pre-force-drop `Read` MUST fail with `Error::Fenced` on CAS retry if a replacement host
+        // already force-dropped `wal_a` (even at the same placement token) rather than fencing
+        // the live replacement writer.
+        let stale_drainer_read = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let replacement_read = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let replacement_take = Taking {
+            holder: 4,
+            token: after.token,
+            wal: Some(layout::new_wal_uuid_v7()),
+            force_drop_wal: true,
+            ..Taking::default()
+        };
+        let replacement_held =
+            bucket.served(take(&*bucket, CELL, replacement_read, &replacement_take)).0.unwrap();
+        assert_eq!(replacement_held.head.wal, None);
+        let replacement_epoch = replacement_held.head.epoch;
+
+        let drainer_take = Taking {
+            holder: 5,
+            token: after.token,
+            wal: Some(wal_a),
+            require_wal: Some(wal_a),
+            ..Taking::default()
+        };
+        let err =
+            bucket.served(take(&*bucket, CELL, stale_drainer_read, &drainer_take)).0.unwrap_err();
+        assert_eq!(err, Error::Fenced, "stale drainer must not fence replacement writer");
+        let final_head = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();
+        assert_eq!(final_head.epoch, replacement_epoch, "replacement writer must remain unfenced");
+        assert_eq!(final_head.holder, 4);
     }
 }

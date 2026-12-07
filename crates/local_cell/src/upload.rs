@@ -560,6 +560,10 @@ pub struct Options {
     /// Operator disaster-recovery override allowing takeover of a cell whose head names an
     /// unavailable POSIX WAL UUIDv7, clearing `Record::wal` and dropping un-uploaded WAL commits.
     pub force_drop_wal: bool,
+    /// Recovery-only drainer guard: when `Some(W)`, require `head.wal == Some(W)` on every head
+    /// check and takeover CAS attempt so a stale drainer never fences a live replacement writer
+    /// after `--force-drop-wal` or detachment (review 932 #5402).
+    pub require_wal: Option<[u8; 16]>,
 }
 
 /// cladefs: the budget of a host's fetchers' GETs and the memory they keep tails and parts in
@@ -595,6 +599,7 @@ impl Default for Options {
             wal: None,
             fsync: bucket_cell::layout::Fsync::Ordered,
             force_drop_wal: false,
+            require_wal: None,
         }
     }
 }
@@ -4481,7 +4486,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // unborn `Ordered` cell to `Fsync::Wal`, wait for its head creation to land and fall
         // through to `head::take` so `head.level = Some(Fsync::Wal)` is durably persisted
         // (review 916 #5357).
-        if let Some(host) = &self.host
+        if self.options.require_wal.is_none()
+            && let Some(host) = &self.host
             && let Some(unborn) = host.takings.adopt(cell, recovering.bucket())
         {
             if self.options.fsync == bucket_cell::layout::Fsync::Wal
@@ -4523,6 +4529,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             self.options.wal.as_ref().map(|w| w.id()),
             self.options.force_drop_wal,
         )?;
+        if let Some(required_wal) = self.options.require_wal
+            && found.wal != Some(required_wal)
+        {
+            return Err(bucket_cell::Error::Fenced.into());
+        }
         // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without a
         // configured POSIX WAL (or on buckets not yet ratcheted to `STORAGE_WAL`) so a non-WAL
         // host never fences a live writer or force-drops a marker before failing (review 899
@@ -4600,8 +4611,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // the head's last write on GCS (board 16305). Nor of another placement's token, nor when
         // upgrading an `Ordered` head to `Fsync::Wal` (which must persist `head.level = Some(Wal)`
         // via `head::take`, review 916 #5357).
-        let kept = (self.host.as_ref())
-            .and_then(|host| host.takings.take((cell, recovering.bucket()), placement, &read))
+        let kept = (self.options.require_wal.is_none())
+            .then(|| {
+                self.host.as_ref().and_then(|host| {
+                    host.takings.take((cell, recovering.bucket()), placement, &read)
+                })
+            })
+            .flatten()
             .filter(|kept| {
                 self.options.fsync != bucket_cell::layout::Fsync::Wal
                     || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal)
@@ -4660,6 +4676,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             without_states: false,
             wal: self.options.wal.as_ref().map(|w| w.id()),
             force_drop_wal: self.options.force_drop_wal,
+            require_wal: self.options.require_wal,
             level: (self.options.fsync == bucket_cell::layout::Fsync::Wal)
                 .then_some(bucket_cell::layout::Fsync::Wal),
         }
