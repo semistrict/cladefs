@@ -2025,8 +2025,12 @@ mod tests {
 
         // 2. Retrying boot on the exact same ports and sockets succeeds, and draining stops BOTH
         //    HTTP listeners (even when all 4 HTTP slots are saturated with a 5th queued client,
-        //    review 928 #5383) AND the published control listener (even with an open gRPC
-        //    `Health/Watch` stream, review 928 #5385) so a third boot can reuse them all.
+        //    review 928 #5383, with a 1s drain budget strictly below HTTP's 5s request deadline,
+        //    review 931 #5394) AND the published control listener + its accepted connections (even
+        //    with an open gRPC `Health/Watch` stream held on an independent runtime, verifying the
+        //    watch hits EOF/transport error and the old `Arc<Daemon>` drops while the client stays
+        //    open, review 928 #5385, review 931 #5392).
+        let client_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for attempt in 0..2 {
             let daemon = Daemon::new();
             let bucket = Arc::new(
@@ -2038,12 +2042,12 @@ mod tests {
                 .unwrap_or_else(|err| panic!("attempt {attempt} boot_embedded failed: {err:#}"));
 
             // Saturate all 4 HTTP handler slots and queue a 5th client so the accept thread blocks
-            // inside `Slots::take()` before drain, and hold an open `Health/Watch` stream on the
-            // control socket across drain.
+            // inside `Slots::take()` before drain, and hold an open `Health/Watch` stream on an
+            // independent runtime across drain.
             let held_http: Vec<_> = (0..5)
                 .map(|_| std::net::TcpStream::connect(metrics_addr).expect("connect metrics HTTP"))
                 .collect();
-            let held_watch = daemon.block_on(async {
+            let mut held_watch = client_rt.block_on(async {
                 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
                 let channel = crate::control::channel(&control_sock).await.unwrap();
                 let mut stream = HealthClient::new(channel)
@@ -2055,12 +2059,42 @@ mod tests {
                 stream
             });
             std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                daemon.control_listener_work.count() >= 2,
+                "attempt {attempt}: control listener + active Health/Watch connection must both be tracked"
+            );
 
+            // Budget 1s (< HTTP's 5s exchange timeout) so removing `Slots::stop()` causes drain to
+            // fail instead of waiting out the idle HTTP handlers (review 931 #5394).
             daemon
-                .block_on(daemon.drain(Duration::from_secs(5)))
+                .block_on(daemon.drain(Duration::from_secs(1)))
                 .unwrap_or_else(|left| panic!("attempt {attempt} drain left: {left}"));
-            drop(held_watch);
+            assert_eq!(
+                daemon.control_listener_work.count(),
+                0,
+                "attempt {attempt}: control listener and accepted connections must all finish on drain"
+            );
+
+            // Verify the open `Health/Watch` stream terminates (EOF or transport error) while the
+            // client is still held open (review 931 #5392).
+            client_rt.block_on(async {
+                let ended = tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        match held_watch.message().await {
+                            Ok(Some(_)) => continue,
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                })
+                .await;
+                assert!(
+                    ended.is_ok(),
+                    "attempt {attempt}: open Health/Watch stream must close on control shutdown"
+                );
+            });
+
             drop(held_http);
+            drop(held_watch);
             drop(daemon);
             drop(
                 std::net::TcpListener::bind(metrics_addr)

@@ -208,11 +208,32 @@ fn serve_http_on_stoppable(
     stop.on_wake(move || slots_for_stop.stop());
     let mut failing = false;
     loop {
-        if !stop.accepting(&guarded.listener)? {
-            if stop.is_stopped() {
-                return Ok(());
+        match stop.accepting(&guarded.listener) {
+            Ok(true) => {}
+            Ok(false) => {
+                if stop.is_stopped() {
+                    return Ok(());
+                }
+                // `poll(2)` succeeded and `revents` reported `POLLHUP`/`POLLERR`/`POLLNVAL` on the
+                // listener itself — it is no longer listening.
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
-            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            Err(err) => {
+                // Transient `poll(2)` failure (e.g. `EINVAL` on Linux when `RLIMIT_NOFILE < 2`,
+                // or `ENOMEM`): keep the listener open, back off while honoring `stop`, and retry
+                // rather than permanently tearing down HTTP serving (review 931 #5393).
+                if stop.is_stopped() {
+                    return Ok(());
+                }
+                if !failing {
+                    log::error!("cladefsd: polling HTTP listener: {err}: trying again");
+                    failing = true;
+                }
+                if !stop.pause(crate::server::ACCEPT_AGAIN) {
+                    return Ok(());
+                }
+                continue;
+            }
         }
         let Some(slot) = slots.take() else {
             return Ok(());
@@ -232,7 +253,9 @@ fn serve_http_on_stoppable(
                     log::error!("cladefsd: accepting an HTTP client: {err}: trying again");
                     failing = true;
                 }
-                std::thread::sleep(crate::server::ACCEPT_AGAIN);
+                if !stop.pause(crate::server::ACCEPT_AGAIN) {
+                    return Ok(());
+                }
                 continue;
             }
         };
@@ -465,4 +488,63 @@ fn answer(daemon: &Daemon, stream: TcpStream, pages: Pages) -> std::io::Result<(
 fn read_line(reader: &mut impl BufRead, line: &mut String) -> std::io::Result<bool> {
     reader.read_line(line)?;
     Ok(line.ends_with('\n'))
+}
+
+#[cfg(all(test, target_os = "linux", not(madsim)))]
+mod tests {
+    use super::*;
+
+    /// Review 931 #5393: temporarily lowering Linux `RLIMIT_NOFILE` to 1 after the stop pipe is
+    /// created makes `poll(nfds = 2)` return `EINVAL` even though the TCP listener is valid.
+    /// `serve_http_on_stoppable` must retry across the transient `poll` failure rather than
+    /// dropping the HTTP listener permanently.
+    #[test]
+    fn http_listener_survives_transient_poll_einval() {
+        let daemon = Daemon::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepting, listener) = daemon.accepting_work.begin_with(&daemon, listener).unwrap();
+        let guarded = GuardedTcp { listener, _accepting: accepting };
+        // Allocate the stop pipe BEFORE lowering `RLIMIT_NOFILE` to 1 so the thread enters
+        // `stop.accepting(&guarded.listener)` directly and hits `poll(nfds=2) -> EINVAL`.
+        let stop = crate::server::StopAccepting::new().unwrap();
+
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: Reads the process's file-descriptor limit into `limit`.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        struct RestoreLimit(libc::rlimit);
+        impl Drop for RestoreLimit {
+            fn drop(&mut self) {
+                // SAFETY: Restores the process's original file-descriptor limit on exit/unwind.
+                let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.0) };
+            }
+        }
+        let restore = RestoreLimit(limit);
+        let one = libc::rlimit { rlim_cur: 1, ..limit };
+        // SAFETY: Temporarily lowers `RLIMIT_NOFILE` to 1; restored by `restore` below.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &one) }, 0);
+
+        let (serving_tx, stopped_rx) = std::sync::mpsc::channel::<()>();
+        let serving_daemon = Arc::clone(&daemon);
+        let handle = std::thread::spawn(move || {
+            let _serving = serving_tx;
+            serve_http_on_stoppable(&serving_daemon, guarded, Pages::All, stop)
+        });
+        let exited = stopped_rx.recv_timeout(Duration::from_millis(200));
+        drop(restore);
+        assert_eq!(
+            exited,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "HTTP listener must not exit on transient poll(2) EINVAL"
+        );
+
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(stream, "GET /metrics HTTP/1.1\r\nHost: cladefsd\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {response}");
+
+        daemon.block_on(daemon.drain(Duration::from_secs(2))).unwrap();
+        handle.join().unwrap().unwrap();
+    }
 }

@@ -413,6 +413,9 @@ pub(crate) struct StopAccepting {
     /// exits immediately rather than racing `shutdown(2)`'s `POLLHUP` against `accept(2)`
     /// (board 15746).
     stopping: AtomicBool,
+    /// Condvar notified on [`Self::wake`] so backoff pauses (`Self::pause`) wake immediately on
+    /// drain without needing any file descriptors or `poll(2)` (review 931 #5393).
+    stopped_wait: (Mutex<bool>, std::sync::Condvar),
     /// Optional one-shot wake callback invoked when [`Self::wake`] fires (e.g. to wake HTTP
     /// `Slots::take` waiters on drain; review 928 #5383).
     on_wake: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -472,6 +475,7 @@ impl StopAccepting {
         }
         Ok(Arc::new(Self {
             stopping: AtomicBool::new(false),
+            stopped_wait: (Mutex::new(false), std::sync::Condvar::new()),
             on_wake: Mutex::new(None),
             stopped,
             stop,
@@ -495,10 +499,31 @@ impl StopAccepting {
         self.stopping.load(Ordering::Acquire)
     }
 
+    /// Waits up to `dur` unless [`Self::wake`] stops this listener, returning `true` if still
+    /// running and `false` once stopped. Uses a condvar so transient `poll(2)` / descriptor-limit
+    /// errors can back off without needing any file descriptors (review 931 #5393).
+    pub(crate) fn pause(&self, dur: std::time::Duration) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        let (lock, cv) = &self.stopped_wait;
+        let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (guard, _) = cv
+            .wait_timeout_while(guard, dur, |stopped| !*stopped)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !*guard && !self.is_stopped()
+    }
+
     /// Wakes the accepting thread's stop pipe without shutting down a descriptor directly.
     fn wake(&self) {
         use std::os::fd::AsRawFd;
         self.stopping.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &self.stopped_wait;
+            let mut stopped = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+            cv.notify_all();
+        }
         if let Some(f) =
             self.on_wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
         {

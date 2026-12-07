@@ -5381,3 +5381,229 @@ async fn inspect_closed_cell_mid_take_ignores_late_unstated_segment() {
         "after a take publishes its first state, closed-cell inspection must succeed"
     );
 }
+
+/// Review 928 #5381 & Review 931 #5395: when a concurrent take freezes at commit 1 between
+/// closed-cell `inspect`'s initial record GET (epoch 2, `mid_take() == false`) and its epoch-2
+/// state listing, and the fenced epoch-2 writer writes a late version-cut segment + state naming
+/// commit 2 (`recovered.end() == found.end == c2`), `inspect` MUST revalidate `states::unchanged`
+/// unconditionally, retry, and report commit 1 (never the dropped commit 2).
+#[tokio::test]
+async fn inspect_closed_cell_rejects_late_state_when_take_races_between_record_and_states() {
+    use bucket_cell::object_bucket::ObjectBucket;
+    use object_store::ObjectStore;
+
+    #[derive(Debug)]
+    struct GateStatesListStore {
+        inner: Arc<object_store::memory::InMemory>,
+        gate: std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Notify>)>>,
+    }
+
+    impl std::fmt::Display for GateStatesListStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "GateStatesListStore")
+        }
+    }
+
+    impl ObjectStore for GateStatesListStore {
+        fn put_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::PutResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_opts(location, payload, opts)
+        }
+        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> futures::future::BoxFuture<
+            'async_trait,
+            object_store::Result<Box<dyn object_store::MultipartUpload>>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.put_multipart_opts(location, opts)
+        }
+        fn get_opts<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            location: &'life1 object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::GetResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.get_opts(location, options)
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            let gate = if prefix.is_some_and(|p| p.as_ref().ends_with("/state")) {
+                self.gate.lock().unwrap().take()
+            } else {
+                None
+            };
+            let Some((sem, entered)) = gate else {
+                return self.inner.list(prefix);
+            };
+            let inner = Arc::clone(&self.inner);
+            let owned_prefix = prefix.cloned();
+            use futures::StreamExt as _;
+            Box::pin(
+                futures::stream::once(async move {
+                    entered.notify_one();
+                    let _permit = sem.acquire().await.unwrap();
+                    inner.list(owned_prefix.as_ref())
+                })
+                .flatten(),
+            )
+        }
+        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            prefix: Option<&'life1 object_store::path::Path>,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<object_store::ListResult>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.list_with_delimiter(prefix)
+        }
+        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            from: &'life1 object_store::path::Path,
+            to: &'life2 object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> futures::future::BoxFuture<'async_trait, object_store::Result<()>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.copy_opts(from, to, options)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let raw_store = Arc::new(object_store::memory::InMemory::new());
+    let sem = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gated_store = Arc::new(GateStatesListStore {
+        inner: Arc::clone(&raw_store),
+        gate: std::sync::Mutex::new(None),
+    });
+
+    let bucket_url = "memory://board-16784-racing-take";
+    let raw_bucket = Arc::new(ObjectBucket::new(raw_store.clone(), "board-16784-race").unrouted());
+    let gated_bucket =
+        Arc::new(ObjectBucket::new(gated_store.clone(), "board-16784-race").unrouted());
+
+    let host_setup = crate::Host::new();
+    host_cell::use_bucket_on(&host_setup, bucket_url, Arc::clone(&raw_bucket));
+    let host_inspect = crate::Host::new();
+    host_cell::use_bucket_on(&host_inspect, bucket_url, Arc::clone(&gated_bucket));
+
+    // 1. Create cell, commit 1, upload, and close cleanly.
+    let path = dir.path().join("cell");
+    let opts = local_cell::upload::Options { token: 1, ..local_cell::upload::Options::default() };
+    let open1 = Opening::keeping_on(Arc::clone(&host_setup), opts.clone())
+        .create_kept(&path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), bucket_url)
+        .await
+        .unwrap();
+    let cell_id = open1.cell();
+    write(&open1, id(&open1, 1), 0, &pattern(0x31, BLOCK)).await.unwrap();
+    open1.commit(Some(b"c1")).await.unwrap();
+    open1.wait_uploaded().await.unwrap();
+    let committed_c1 = open1.committed().unwrap();
+    open1.close().await;
+
+    // 2. Open writer A at epoch 2 (trusted state at `committed_c1`, `mid_take() == false`) and
+    //    stage a version-cut segment for `committed_c2` without uploading it yet.
+    let writer_a =
+        bucket_cell::Writer::open(Arc::clone(&raw_bucket), cell_id, 100, opts.token).await.unwrap();
+    let committed_c2 = committed_c1 + 1;
+    let mut chain = writer_a.chain();
+    let builder = bucket_cell::SegmentBuilder::from(bucket_cell::Commit {
+        tag: committed_c2,
+        extents: Vec::new(),
+        own: Vec::new(),
+        own_preframed: Vec::new(),
+        frees: Vec::new(),
+        root: Some(b"late-c2".to_vec()),
+        capacity: None,
+        next_sequence: 0,
+    });
+    let unframed =
+        builder.cut(extent_frame::segment::NewVersion { id: 1, keep_last: None }, &mut chain);
+    let seg = writer_a
+        .add_segment(unframed.frame_as(writer_a.keys().encrypting(), writer_a.framing()))
+        .unwrap();
+
+    // 3. Arm the gate on the first `/state` listing and launch `inspect` in the background. It
+    //    reads epoch 2's record (`mid_take() == false`), lists epochs `[1, 2]`, and pauses right
+    //    before listing epoch 2's states.
+    *gated_store.gate.lock().unwrap() = Some((Arc::clone(&sem), Arc::clone(&entered)));
+    let inspect_path = path.clone();
+    let inspect_opts = opts.clone();
+    let inspect_task = tokio::spawn(async move {
+        Opening::keeping_on(host_inspect, inspect_opts).inspect(&inspect_path).await
+    });
+    entered.notified().await;
+
+    // 4. While `inspect` holds epoch 2's stale record:
+    //    (a) Writer B takes over at epoch 3, freezing at `committed_c1` and writing epoch 3's
+    //        trusted first state at `committed_c1`.
+    //    (b) Fenced writer A uploads its late version-cut segment (`committed_c2`) and calls
+    //        `acknowledge()`, which writes a real epoch-2 state naming `committed_c2` before its
+    //        confirmation GET observes epoch 3 and fails with `Error::Fenced`.
+    let writer_b =
+        bucket_cell::Writer::open(Arc::clone(&raw_bucket), cell_id, 200, opts.token).await.unwrap();
+    assert_eq!(writer_b.head().await.end, committed_c1);
+    drop(writer_b);
+
+    writer_a.upload(seg).await.unwrap();
+    let ack_err = writer_a
+        .acknowledge()
+        .await
+        .expect_err("writer A must be fenced after writer B claimed epoch 3");
+    assert!(
+        matches!(ack_err, bucket_cell::Error::Fenced),
+        "expected Fenced for writer A, got {ack_err:?}"
+    );
+
+    // 5. Release `inspect`. Attempt 1 joins epoch 2's stale record (`mid_take() == false`) to
+    //    writer A's late epoch-2 state (`recovered.end() == found.end == committed_c2`). Only
+    //    unconditional `states::unchanged` detects the stale record, retries against epoch 3, and
+    //    reports `committed_c1` instead of the unkept `committed_c2`.
+    sem.add_permits(1);
+    let inspected = inspect_task.await.unwrap().unwrap();
+    assert_eq!(
+        inspected.durable.as_ref().unwrap().uploaded,
+        committed_c1,
+        "board 16784 / review 928 #5381: closed-cell inspect must reject late previous-epoch \
+         state when a take races between record GET and state listing"
+    );
+}
