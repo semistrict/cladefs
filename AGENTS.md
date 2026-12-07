@@ -140,9 +140,10 @@ The user's rule (2026-12-07): every change reaches main through a pull request o
 1. Branch from `origin/main`; commit what compiled and passed its tests (above).
 2. Push the branch and open a PR against `main`.
 3. Review the PR's exact range in hotbed (Agents check agents, below): `hotbed review request
-   --base <merge-base with origin/main>`, a Codex reviewer through T3's `delegate_task`, at most
-   four rounds. Triage every finding, push the fixes to the PR's branch, and link the reviews in
-   the PR's description.
+   --base <merge-base with origin/main> --head <the pushed PR head's SHA>`, so no uncommitted
+   edit slips in, and a Codex reviewer through T3's `delegate_task`, at most four rounds. Triage
+   every finding, push the fixes to the PR's branch, and review again until the reviewed head is
+   the PR's head. Link the reviews in the PR's description.
 4. Read the PR's CI. A check red from main's own breakage gets a board task, named in the PR, and
    is not fixed in an unrelated PR.
 5. The user merges, or says to. Squash is the repository's only merge method, its commit the PR's
@@ -438,12 +439,14 @@ Models make tests and code agree by weakening the tests, and approve their own w
   or known failures, nor take an assertion out of code; a test writer can't touch code.
 - **Load-bearing changes** (dax.c and the fs/dax.c patches, the journal and super-block, the
   extent store's and bucket's commit paths, unsafe code, atomics) get two reviews before landing:
-  the `verifying-reviewer` agent (`.claude/agents/`), and Codex through
-  `scripts/review-change.sh`, given the same instructions. Both report only; a finding counts once
-  its reproducer is written and red.
+  the PR's hotbed review by Codex (above), and the `verifying-reviewer` agent
+  (`.claude/agents/`), given the same instructions and recorded in hotbed against the same
+  review. Both report only; a finding counts once its reproducer is written and red.
+  (`scripts/review-change.sh` runs the Codex review outside a PR, for a change not yet pushed.)
 - **Every pull request gets a hotbed review** of its exact range before it merges (Work lands
   on main by pull request, above): Codex `gpt-6.2-astra` by default, as the `hotbed-reviews`
-  skill conducts it, and again on the final head when its fixes were more than trivial.
+  skill conducts it. The head that merges is a reviewed head: after fixes, a later round reviews
+  the new head (within the four rounds; rounds 3 and 4 only for what must be fixed now).
 - **Record every review in hotbed (`hotbed review`).** Before running any reviewer (load-bearing
   dual reviews, `code-review`, `autoreview`, or ad-hoc agent reviews), request a pinned review in
   hotbed (`hotbed review request`, which pins the exact `base` and `head`/dirty snapshot), have
