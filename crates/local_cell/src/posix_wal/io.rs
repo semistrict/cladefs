@@ -144,7 +144,7 @@ pub struct OsWalStore {
     /// until the in-flight syscall returns (review 934 #5404).
     lock: Arc<host_fs::Flock>,
     /// Serializes spare-pool file accounting (`prealloc-*.wal`).
-    spares: Mutex<Vec<PathBuf>>,
+    spares: Arc<Mutex<Vec<PathBuf>>>,
     /// Counter for fresh spare filenames.
     next_spare_id: std::sync::atomic::AtomicU64,
     /// Serializes mutating blocking disk operations (`write_aligned`, `sync_data`, segment
@@ -233,7 +233,7 @@ impl OsWalStore {
             Ok(Self {
                 dir,
                 lock: Arc::new(lock),
-                spares: Mutex::new(spares),
+                spares: Arc::new(Mutex::new(spares)),
                 next_spare_id: std::sync::atomic::AtomicU64::new(max_spare.saturating_add(1)),
                 io_fence: Arc::new(tokio::sync::Mutex::new(())),
             })
@@ -243,6 +243,11 @@ impl OsWalStore {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spare_count(&self) -> usize {
+        self.spares.lock().unwrap().len()
     }
 
     fn preextend_file(file: &host_fs::File, segment_bytes: u64) -> io::Result<()> {
@@ -332,6 +337,38 @@ impl OsWalStore {
         let mut aligned = direct::Buffer::new(data.len());
         aligned.bytes_mut().copy_from_slice(data);
         file.write_all_at(aligned.bytes(), offset)
+    }
+}
+
+/// RAII guard for a popped spare segment path in [`OsWalStore::create_segment`]: returns the
+/// `prealloc-*.wal` path back to the spare pool on any error or future cancellation before the
+/// spare is renamed into its published `seg-<seq>.wal` destination (PR #12 review).
+struct SpareReservation {
+    spares: Arc<Mutex<Vec<PathBuf>>>,
+    path: Option<PathBuf>,
+}
+
+impl SpareReservation {
+    fn new(spares: Arc<Mutex<Vec<PathBuf>>>, path: Option<PathBuf>) -> Self {
+        Self { spares, path }
+    }
+
+    fn path(&self) -> Option<&PathBuf> {
+        self.path.as_ref()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for SpareReservation {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take()
+            && let Ok(mut spares) = self.spares.lock()
+        {
+            spares.push(path);
+        }
     }
 }
 
@@ -540,9 +577,7 @@ impl WalStore for OsWalStore {
         let dir = self.dir.clone();
         let lock = Arc::clone(&self.lock);
         let io_fence = Arc::clone(&self.io_fence);
-        // Never reuse a recycled spare for `seq == 1` (fresh/reinitialized sequence space) so
-        // stale frames under the same `(wal_id, 1)` identity can never survive (review 932 #5400).
-        let spare = if seq > 1 { self.spares.lock().unwrap().pop() } else { None };
+        let spares = Arc::clone(&self.spares);
         Box::pin(async move {
             let seg_name = segment_filename(seq);
             let dest = dir.join(&seg_name);
@@ -550,7 +585,8 @@ impl WalStore for OsWalStore {
 
             // Idempotent retry path: if an earlier roll renamed `stage_path` -> `dest` before
             // failing `sync_dir` (review 916 #5346), verify the already-published header matches
-            // `header`, finish `sync_dir`, and return it without creating a duplicate.
+            // `header`, finish `sync_dir`, and return it without popping any spare or creating a
+            // duplicate (PR #12 review).
             let guard = io_fence.clone().lock_owned().await;
             let already_published = run_disk_io({
                 let dest = dest.clone();
@@ -601,10 +637,17 @@ impl WalStore for OsWalStore {
                 return Ok(published);
             }
 
+            // Never reuse a recycled spare for `seq == 1` (fresh/reinitialized sequence space) so
+            // stale frames under the same `(wal_id, 1)` identity can never survive (review 932
+            // #5400). Guard the popped spare with `SpareReservation` so any error or cancellation
+            // before `rename` returns it to `self.spares` instead of stranding its disk space.
+            let popped = if seq > 1 { spares.lock().unwrap().pop() } else { None };
+            let mut reserved = SpareReservation::new(Arc::clone(&spares), popped);
+
             // Stage into a spare file or `seg-<seq>.wal.tmp`, write and sync sector 0 BEFORE
             // renaming to `seg-<seq>.wal` so a power-loss crash at any point never exposes a
             // segment file with an unwritten, torn, or stale recycled header.
-            let stage_path = match spare {
+            let stage_path = match reserved.path().cloned() {
                 Some(spare_path) => {
                     let exists = run_disk_io({
                         let p = spare_path.clone();
@@ -618,6 +661,8 @@ impl WalStore for OsWalStore {
                     if exists {
                         spare_path
                     } else {
+                        // External removal: drop the missing path rather than re-queuing it.
+                        reserved.disarm();
                         dir.join(format!("{seg_name}{SEG_TMP_SUFFIX}"))
                     }
                 }
@@ -653,14 +698,29 @@ impl WalStore for OsWalStore {
             })
             .await?;
 
-            // Step 3: atomically rename into `seg-<seq>.wal`.
+            // Step 3: atomically rename into `seg-<seq>.wal`. Move `reserved` into the blocking
+            // closure so cancellation before `rename` or a failed `rename` (with the spare still
+            // on disk) returns the spare to `self.spares`, while a successful `rename` disarms it.
             let guard = io_fence.clone().lock_owned().await;
             run_disk_io({
                 let dest = dest.clone();
                 let lock = Arc::clone(&lock);
                 move || {
                     let (_lock, _hold) = (lock, guard);
-                    host_fs::rename(&stage_path, &dest)
+                    match host_fs::rename(&stage_path, &dest) {
+                        Ok(()) => {
+                            reserved.disarm();
+                            Ok(())
+                        }
+                        Err(err) => {
+                            if let Some(spare_path) = reserved.path()
+                                && !host_fs::exists(spare_path).unwrap_or(false)
+                            {
+                                reserved.disarm();
+                            }
+                            Err(err)
+                        }
+                    }
                 }
             })
             .await?;
@@ -798,6 +858,7 @@ struct MemWalInner {
     locked: bool,
     fail_next_sync: Option<MemSyncFault>,
     fail_remove_seq: Option<u64>,
+    max_segments: Option<usize>,
 }
 
 struct MemSyncFault {
@@ -836,6 +897,7 @@ impl MemWalStore {
             locked: false,
             fail_next_sync: None,
             fail_remove_seq: None,
+            max_segments: guard.max_segments,
         }));
         {
             let mut next = next_inner.lock().unwrap();
@@ -900,6 +962,13 @@ impl MemWalStore {
     /// reclamation stop-on-error; review 899 #5286).
     pub fn fail_remove_segment(&self, seq: Option<u64>) {
         self.inner.lock().unwrap().fail_remove_seq = seq;
+    }
+
+    /// Limits the maximum number of live segments stored simultaneously, returning `ENOSPC` from
+    /// `create_segment` when allocating a new segment would exceed `limit` (for testing full-volume
+    /// roll and boot recovery).
+    pub fn set_max_segments(&self, limit: Option<usize>) {
+        self.inner.lock().unwrap().max_segments = limit;
     }
 }
 
@@ -1054,6 +1123,12 @@ impl WalStore for MemWalStore {
                     return Err(fault.err);
                 }
                 return Ok(existing);
+            }
+            // Enforce simulated volume capacity limit before allocating a brand-new segment.
+            if let Some(limit) = guard.max_segments
+                && guard.segments.len() >= limit
+            {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
             // Reuse a recycled buffer WITH its stale tail bytes intact (just like a real disk
             // block allocation when renaming an old segment) so tests verify stale-byte rejection.
