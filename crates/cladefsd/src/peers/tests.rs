@@ -573,13 +573,12 @@ fn peers_without_mtls_serve_and_ask_in_the_clear() {
 
     // In the clear, both sides.
     assert_eq!(ask_by(&plaintext, &plain_address), Ok(Some(expected_bytes.clone())));
-    // A client in the clear, as any on the network may be, is answered by the service itself,
-    // not refused by its transport.
+    // A client in the clear, as any on the network may be, is answered by the service itself:
+    // GetPart's refusal of a bucket not its own, not its transport's.
     let mut client = client_of(&plain_address, None);
     let answered = runtime.block_on(within_answers(client.get_part(GetPartRequest::default())));
-    let transport = [Code::Unknown, Code::Cancelled, Code::Unavailable];
-    let code = answered.err().map(|status| status.code());
-    assert!(code.is_none_or(|code| !transport.contains(&code)), "{code:?}");
+    let code = answered.map(drop).map_err(|status| status.code());
+    assert_eq!(code, Err(Code::FailedPrecondition));
     // An mTLS host asking it, and it asking an mTLS host, fail at their transports.
     for (daemon, address) in [(Daemon::process(), &plain_address), (&plaintext, &mtls_address)] {
         let answer = ask_by(daemon, address);
