@@ -671,6 +671,22 @@ pub struct UnkernelRuntimeConfig {
     /// Guest RAM per export VM in MiB (default 512).
     #[serde(default)]
     pub memory_mib: Option<u32>,
+    /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
+    /// export configs (board 16258).
+    #[serde(default, skip_serializing)]
+    pub node_bin: Option<PathBuf>,
+    /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
+    /// export configs (board 16258).
+    #[serde(default, skip_serializing)]
+    pub unkernel_dir: Option<PathBuf>,
+    /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
+    /// export configs (board 16258).
+    #[serde(default, skip_serializing)]
+    pub worker_script: Option<PathBuf>,
+    /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
+    /// export configs (board 16258).
+    #[serde(default, skip_serializing)]
+    pub addon_path: Option<PathBuf>,
 }
 
 /// `[serve_9p]` section: remote 9P2000.L cell exports (`Serve9p`, board 16073).
@@ -1591,8 +1607,12 @@ listen = "127.0.0.1:2049"
 threads = 8
 max_connections = 32
 guest_nfsd_bin = "/opt/cladefs-nfsd"
+node_bin = "/opt/node"
+unkernel_dir = "/opt/unkernel"
 kernel = "/opt/vmlinux"
 initrd = "/opt/base.cpio"
+worker_script = "/opt/legacy-worker.mjs"
+addon_path = "/opt/legacy-addon.node"
 memory_mib = 512
 "#,
         )
