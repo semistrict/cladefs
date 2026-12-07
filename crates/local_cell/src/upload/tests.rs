@@ -4008,15 +4008,16 @@ async fn wal_max_bytes_nudges_idle_pinning_cell_uploader() {
     cell_a.made().unwrap();
     cell_b.made().unwrap();
 
-    // Cell A writes 40 KiB into WAL segment 1 and goes idle.
+    // Cell A writes 56 KiB to completely fill WAL segment 1 (leaving 0 free sectors so cell B's
+    // initial Reset record cannot land in segment 1 and only cell A pins segment 1), then goes idle.
     let ext_a = ExtentId::new(cell_id_a.id, 1);
-    cell_a.write(ext_a, 0, &vec![0xAAu8; 40 * 1024]).await.unwrap();
+    cell_a.write(ext_a, 0, &vec![0xAAu8; 56 * 1024]).await.unwrap();
     cell_a.commit_ordered(Some(b"a1")).await.unwrap();
     uploader_a.make_wal_durable(cell_a.last_commit().unwrap()).await.unwrap();
 
-    // Cell B writes 40 KiB -> rolls to segment 2 (now closed seg 1 + 40 KiB in seg 2 >= 64 KiB
-    // max_bytes), then writes a second 40 KiB commit that enters `wait_for_budget()` and MUST
-    // complete promptly once the WAL nudges cell A's uploader to flush & detach!
+    // Cell B writes 40 KiB -> rolls to segment 2 (now closed seg 1 pinned solely by cell A + 40 KiB
+    // in seg 2 >= 64 KiB max_bytes), then writes a second 40 KiB commit that enters
+    // `wait_for_budget()` and MUST complete promptly once the WAL nudges cell A to flush & detach!
     let ext_b1 = ExtentId::new(cell_id_b.id, 1);
     cell_b.write(ext_b1, 0, &vec![0xBBu8; 40 * 1024]).await.unwrap();
     cell_b.commit_ordered(Some(b"b1")).await.unwrap();
@@ -4033,7 +4034,13 @@ async fn wal_max_bytes_nudges_idle_pinning_cell_uploader() {
     .expect("wal.max_bytes backpressure must nudge idle cell A and unblock cell B promptly")
     .unwrap();
 
-    // Confirm cell A actually flushed to cold storage and cleared `<A>head.wal = None`.
+    // Confirm cell B unblocked strictly via WAL reclamation (never uploading itself) and cell A
+    // actually flushed to cold storage and cleared `<A>head.wal = None`.
+    assert_eq!(
+        uploader_b.shared.head_acknowledged(),
+        0,
+        "cell B must not have been nudged to cold-upload; only pinning cell A should flush"
+    );
     let head_a = bucket_cell::head::get(&*bucket, cell_id_a).await.unwrap().unwrap();
     assert_eq!(head_a.wal, None, "nudged idle cell A must have uploaded and detached WAL");
 
