@@ -131,14 +131,30 @@ pub(super) fn prepare(telemetry: &cladefs_config::TelemetryConfig) -> anyhow::Re
     Ok(Prepared { listeners })
 }
 
-/// Spawns HTTP accept threads for listeners previously bound by [`prepare`].
+/// Spawns HTTP accept threads for listeners previously bound by [`prepare`], registering each
+/// listener with `daemon`'s drain/stop machinery so rollback on partial startup failure or
+/// `daemon.drain(...)` stops every spawned thread and releases its TCP port before returning
+/// (board 16769).
 #[cfg(not(madsim))]
 pub(super) fn serve_prepared(daemon: &Arc<Daemon>, prepared: Prepared) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut ready = Vec::with_capacity(prepared.listeners.len());
     for (listener, pages) in prepared.listeners {
+        let Some(accepting) = daemon.accepting_work.begin(daemon) else {
+            anyhow::bail!("daemon is draining");
+        };
+        let stop =
+            crate::server::StopAccepting::new().context("making stop pipe for HTTP listener")?;
+        ready.push((listener, pages, stop, accepting));
+    }
+    for (listener, pages, stop, accepting) in ready {
+        fail::fail_point!("cladefsd::http_thread_spawn", |_| Err(anyhow::anyhow!(
+            "failpoint cladefsd::http_thread_spawn"
+        )));
         let daemon = Arc::clone(daemon);
         // cladefs: outside the simulation: metrics and z-pages over HTTP (doc-24).
         crate::run::thread("cladefsd http", move || {
-            if let Err(err) = serve_http_on(&daemon, listener, pages) {
+            if let Err(err) = serve_http_on_stoppable(&daemon, listener, pages, stop, accepting) {
                 log::error!("cladefsd: serving HTTP: {err}");
             }
         })?;
@@ -147,18 +163,48 @@ pub(super) fn serve_prepared(daemon: &Arc<Daemon>, prepared: Prepared) -> anyhow
 }
 
 /// Serves `pages` of `daemon` to whoever connects to `listener` and asks for them over HTTP, until
-/// it listens no more (`EINVAL`).
+/// `daemon` drains or `listener` listens no more (`EINVAL`).
 pub(super) fn serve_http_on(
     daemon: &Arc<Daemon>,
     listener: TcpListener,
     pages: Pages,
 ) -> std::io::Result<()> {
+    let Some(accepting) = daemon.accepting_work.begin(daemon) else {
+        return Ok(());
+    };
+    let stop = crate::server::StopAccepting::new()?;
+    serve_http_on_stoppable(daemon, listener, pages, stop, accepting)
+}
+
+fn serve_http_on_stoppable(
+    daemon: &Arc<Daemon>,
+    listener: TcpListener,
+    pages: Pages,
+    stop: Arc<crate::server::StopAccepting>,
+    accepting: crate::drain::Doing,
+) -> std::io::Result<()> {
+    // Drop order is strict: unregister raw fd (`_registered`), then close `listener` (releasing
+    // the TCP port), then release `_accepting` so `drain_daemon` observes the port already free
+    // (board 16769, review 363 #2137/#2144).
+    let _accepting = accepting;
+    let listener = listener;
+    let _registered = crate::server::Accepting::new(daemon, &listener, &stop);
     let slots = Arc::new(Slots::default());
     let mut failing = false;
     loop {
+        if !stop.accepting(&listener)? {
+            if stop.is_stopped() {
+                return Ok(());
+            }
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
         let slot = slots.take();
+        if stop.is_stopped() {
+            return Ok(());
+        }
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
+            Err(_) if stop.is_stopped() => return Ok(()),
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return Err(err),
             // That client's, gone before it was accepted.
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => continue,

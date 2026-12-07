@@ -1141,15 +1141,46 @@ pub async fn inspect_cancellable_on<D: Dir>(
         let has_deks = !found.deks.is_empty();
         let cell_keys = CellKeys::fresh(cell, &found, kms.clone());
         let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, has_deks)).await?;
-        let recovered = cancel
-            .run(bucket_cell::recovery::recover_under_from(
-                &*bucket,
-                cell,
-                found.origin(),
-                Some(found.clone()),
-                &ring,
-            ))
-            .await?;
+        let recovered = if found.mid_take() {
+            // Mid-take (`record.epoch > record.opened`): bound recovery strictly to the newest
+            // state's `end` (`found.end`) rather than walking the previous epoch's unstated tail,
+            // which may contain late segments that the in-progress take's freeze excluded and is
+            // about to drop (board 16784).
+            cancel
+                .run(bucket_cell::recovery::recover_under_named(
+                    &*bucket,
+                    cell,
+                    found.origin(),
+                    Some(found.clone()),
+                    &ring,
+                ))
+                .await?
+        } else {
+            let recovered = cancel
+                .run(bucket_cell::recovery::recover_under_from(
+                    &*bucket,
+                    cell,
+                    found.origin(),
+                    Some(found.clone()),
+                    &ring,
+                ))
+                .await?;
+            // If `recover_under_from` walked unstated layout-39 segments past `found.end`,
+            // confirm the head record did not change during the walk (e.g. a concurrent take
+            // claiming the cell and freezing before a late segment landed; board 16784).
+            if found.of_states() && recovered.end() > found.end {
+                let still_same = match read.version() {
+                    Some(version) => {
+                        cancel.run(bucket_cell::states::unchanged(&*bucket, cell, version)).await?
+                    }
+                    None => false,
+                };
+                if !still_same {
+                    continue;
+                }
+            }
+            recovered
+        };
         // If `recover_under_from` restarted from a newer cold head, restart from that head so the
         // cold state shares a consistent head (review 724 #4456). Of a record of 39, the head it
         // recovered is the one read walked past its newest state's end, the same head still while
@@ -3099,6 +3130,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut gather_eio_attempts: u32 = 0;
         let mut gather_retry_wait: Option<BoxFuture<'static, ()>> = None;
         let mut ack_retry_wait: Option<BoxFuture<'static, ()>> = None;
+        let mut drop_retry_wait: Option<BoxFuture<'static, ()>> = None;
         loop {
             // cladefs: a test's uploader panicking (board 8507).
             fail::fail_point!("upload::turn");
@@ -3317,7 +3349,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let writer = writer.clone();
                 state_work = Some(async move { writer.write_periodic_state().await }.boxed());
             }
-            if drop_work.is_none() {
+            if drop_work.is_none() && drop_retry_wait.is_none() {
                 let ids = {
                     let mut drops = self
                         .pending_drops
@@ -3423,6 +3455,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 {
                     return Poll::Ready(Happened::GatherRetry);
                 }
+                if let Some(wait) = drop_retry_wait.as_mut()
+                    && let Poll::Ready(()) = wait.poll_unpin(cx)
+                {
+                    return Poll::Ready(Happened::DropRetry);
+                }
                 if let Some((allowance, round)) = relocating.as_mut()
                     && let Poll::Ready(ended) = round.poll_unpin(cx)
                 {
@@ -3468,6 +3505,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 Happened::GatherRetry => {
                     gather_retry_wait = None;
+                    Ok(())
+                }
+                Happened::DropRetry => {
+                    drop_retry_wait = None;
                     Ok(())
                 }
                 Happened::Uploaded(uploaded) => uploaded.map_err(Failure::from).map(|()| {
@@ -3574,12 +3615,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     "cladefs: dropping background versions for cell {}: {err}",
                                     writer.cell()
                                 );
-                                self.pending_drops
+                                // Keep the failed scratch IDs pending and retry after backoff so
+                                // retention (`MakeVersion(keep_last)`) stays blocked until
+                                // `writer.drop_versions` removes them or stops terminally (board
+                                // 16779).
+                                let mut drops = self
+                                    .pending_drops
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .in_flight
-                                    .clear();
-                                self.changed.notify(usize::MAX);
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let retry = std::mem::take(&mut drops.in_flight);
+                                drops.queued.extend(retry);
+                                drop(drops);
+                                drop_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
                                 Ok(())
                             }
                         }
@@ -5166,6 +5213,8 @@ enum Happened {
     AckRetry,
     /// Backoff after a transient local error in `gather` elapsed (board 15015, review 245).
     GatherRetry,
+    /// Backoff after a recoverable background version-drop failure elapsed (board 16779).
+    DropRetry,
     /// A closed segment finished framing and is ready to upload without closing the open segment.
     SegmentReady,
     /// The uploader was explicitly woken (`ask`, `stop`, `urge`, etc.).

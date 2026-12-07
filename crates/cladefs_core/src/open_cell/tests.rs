@@ -5227,3 +5227,143 @@ async fn periodic_state_write_at_256th_segment_runs_off_sync_reply_path() {
     let recovered = bucket_cell::recover(&*bucket, cell_id, None).await.unwrap();
     assert_eq!(recovered.state.root.as_deref(), Some(&b"seg-257"[..]));
 }
+
+/// Board 16779: when background scratch-version drop retries fail before reaching
+/// `writer.drop_versions` (e.g. `upload::drop_versions` failpoint), `Happened::Dropped` must
+/// requeue the scratch ID with backoff instead of clearing `in_flight` and waking retention.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_scratch_retry_stays_pending_until_drop_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(crate::Host::new());
+    let bucket_url = "memory://board-16779";
+    let storage = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_EPOCH_STATES);
+    let bucket = Arc::new(
+        bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "",
+        )
+        .with_ratchet(storage)
+        .unrouted(),
+    );
+    host_cell::use_bucket_on(&host, bucket_url, Arc::clone(&bucket));
+
+    let path = dir.path().join("parent");
+    let parent = Opening::here_on(Arc::clone(&host))
+        .unwrap()
+        .create_kept(&path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), bucket_url)
+        .await
+        .unwrap();
+    write(&parent, id(&parent, 1), 0, &pattern(0x11, BLOCK)).await.unwrap();
+    parent.commit(Some(b"a")).await.unwrap();
+    parent.wait_uploaded().await.unwrap();
+    let user_a = parent.make_version(None).await.unwrap();
+    parent.wait_uploaded().await.unwrap();
+
+    // Cut an uploaded scratch version S, arm `upload::drop_versions` to fail the first two
+    // background attempts before clearing, and enqueue S for background removal.
+    let scratch_s = parent.make_version(None).await.unwrap();
+    parent.wait_uploaded().await.unwrap();
+    let uploader = parent.uploader().unwrap();
+    let guard = fail::FailGuard::new("upload::drop_versions", "2*return").unwrap();
+    uploader.drop_versions_background(std::collections::BTreeSet::from([scratch_s]));
+
+    // `MakeVersion(keep_last=2)` must stay blocked until the third background retry removes S
+    // so user version A is preserved instead of being pruned beside still-named S.
+    let user_b =
+        tokio::time::timeout(std::time::Duration::from_secs(10), parent.make_version(Some(2)))
+            .await
+            .expect("make_version must complete after background scratch drop retry succeeds")
+            .unwrap();
+    parent.wait_uploaded().await.unwrap();
+    drop(guard);
+
+    let versions: Vec<u64> = parent.versions().await.into_iter().map(|v| v.id).collect();
+    assert_eq!(
+        versions,
+        vec![user_a, user_b],
+        "board 16779: failed scratch retry must stay pending so user version A is not pruned"
+    );
+    parent.close().await;
+}
+
+/// Board 16784: inspecting a closed layout-39 cell mid-take (between a taker's claim/freeze and
+/// its first state) must bound recovery to the newest state's `end` so a delayed segment uploaded
+/// by the previous epoch past what the take froze is never reported as uploaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_closed_cell_mid_take_ignores_late_unstated_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(crate::Host::new());
+    let bucket_url = "memory://board-16784";
+    let storage = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_EPOCH_STATES);
+    let bucket = Arc::new(
+        bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "",
+        )
+        .with_ratchet(storage)
+        .unrouted(),
+    );
+    host_cell::use_bucket_on(&host, bucket_url, Arc::clone(&bucket));
+
+    // Create a layout-39 cell, commit 1, and close cleanly so a checkpoint + state lands covering
+    // commit 1.
+    let path = dir.path().join("cell");
+    let opts = local_cell::upload::Options { token: 1, ..local_cell::upload::Options::default() };
+    let open1 = Opening::keeping_on(Arc::clone(&host), opts.clone())
+        .create_kept(&path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), bucket_url)
+        .await
+        .unwrap();
+    let cell_id = open1.cell();
+    write(&open1, id(&open1, 1), 0, &pattern(0x21, BLOCK)).await.unwrap();
+    open1.commit(Some(b"c1")).await.unwrap();
+    open1.wait_uploaded().await.unwrap();
+    let committed_c1 = open1.committed().unwrap();
+    open1.close().await;
+
+    // Reopen with `checkpoint_min_on_close = u64::MAX`, commit 2 (no frees, no versions), and
+    // close cleanly without writing a new checkpoint/state so commit 2 remains an unstated segment
+    // past the newest state's `end`.
+    let open = Opening::keeping_on(
+        Arc::clone(&host),
+        local_cell::upload::Options { checkpoint_min_on_close: u64::MAX, ..opts.clone() },
+    )
+    .open(&path)
+    .await
+    .unwrap();
+    write(&open, id(&open, 2), 0, &pattern(0x22, BLOCK)).await.unwrap();
+    open.commit(Some(b"c2")).await.unwrap();
+    open.wait_uploaded().await.unwrap();
+    let committed_c2 = open.committed().unwrap();
+    assert!(committed_c2 > committed_c1);
+    open.close().await;
+
+    // 1. Not mid-take: inspecting the closed cell walks epoch 1 and sees commit 2 as uploaded.
+    let before = Opening::keeping_on(Arc::clone(&host), opts.clone()).inspect(&path).await.unwrap();
+    assert_eq!(
+        before.durable.as_ref().unwrap().uploaded,
+        committed_c2,
+        "steady-state closed cell inspection must still report unstated acknowledged commits"
+    );
+
+    // 2. Simulate host B claiming the cell mid-take (epoch 2 claimed, first state not written yet),
+    //    using the same placement token so `check_takeable` allows inspection on this host.
+    let read = bucket_cell::head::read(&*bucket, cell_id).await.unwrap();
+    let taking = bucket_cell::head::Taking {
+        holder: 999,
+        token: read.head().unwrap().unwrap().token,
+        ..bucket_cell::head::Taking::default()
+    };
+    let held_b = bucket_cell::head::take(&*bucket, cell_id, read, &taking).await.unwrap();
+    assert!(held_b.head.mid_take(), "claimed take without first state must be mid_take");
+
+    // Now inspect the closed cell mid-take: commit 2 sits past the newest state's `end`, where a
+    // late unstated segment from epoch 1 could be excluded by B's freeze and dropped by B's first
+    // state. Inspection must bound `durable.uploaded` to the newest state's `end` (commit 1).
+    let mid = Opening::keeping_on(Arc::clone(&host), opts).inspect(&path).await.unwrap();
+    let mid_uploaded = mid.durable.as_ref().unwrap().uploaded;
+    assert_eq!(
+        mid_uploaded, committed_c1,
+        "board 16784: mid-take inspection must bound uploaded to newest state end ({committed_c1}), \
+         not unstated segment ({committed_c2})"
+    );
+}

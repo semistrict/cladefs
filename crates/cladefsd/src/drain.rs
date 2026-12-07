@@ -229,7 +229,12 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.host.local().makings_settled().await;
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
-            (uploaders.wait_for(|uploading| *uploading == 0).await.is_ok(), undetached)
+            let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
+            // Stop the published control API listener and wait for its socket + flock to release
+            // once all control RPCs and uploaders have drained (board 16769).
+            daemon.control_shutdown.send_replace(true);
+            daemon.control_listener_work.done().await;
+            (uploaded, undetached)
         })
         .await
     };
@@ -239,7 +244,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         Ok((true, 0)) if !health && !cas_failed && exports_left == 0 && fuse_failed == 0 => Ok(()),
         _ => Err(Left {
             health,
-            accepting: daemon.accepting_work.count(),
+            accepting: daemon.accepting_work.count() + daemon.control_listener_work.count(),
             connections: daemon.connections_work.count(),
             embedded: daemon.embedded_work.count(),
             calls: daemon.calls_work.count(),

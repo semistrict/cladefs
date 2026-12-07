@@ -113,11 +113,22 @@ pub(super) async fn serve_control_with(
     tenants: PathBuf,
 ) -> std::io::Result<()> {
     crate::rewind_faults::install();
+    let shutdown_daemon = Arc::clone(&daemon);
     let routes = routes(daemon, tenants).await;
     let failed = Arc::new(std::sync::OnceLock::new());
     let incoming = crate::run::accepting("a control API caller's", incoming, failed.clone());
-    let served =
-        tonic::transport::Server::builder().add_routes(routes).serve_with_incoming(incoming).await;
+    let shutdown_wait = Arc::clone(&shutdown_daemon);
+    let shutdown = async move {
+        let mut rx = shutdown_wait.control_shutdown.subscribe();
+        let _ = rx.wait_for(|&stop| stop).await;
+    };
+    let served = tonic::transport::Server::builder()
+        .add_routes(routes)
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await;
+    if *shutdown_daemon.control_shutdown.borrow() {
+        return served.map_err(std::io::Error::other);
+    }
     crate::run::accepted_until("the control API's listener", served, failed)
 }
 

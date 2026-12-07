@@ -345,21 +345,26 @@ fn serve_as_guarded_with_lock<L>(
     }
 }
 
-/// cladefs: a VM socket's listener served, in `daemon.accepting` until dropped, before the
-/// listener is: stopped at once if the daemon drains, as it may have as it came.
-struct Accepting {
+/// cladefs: a listener served on `daemon` (VM socket or HTTP listener, board 16769), in
+/// `daemon.accepting` until dropped, before the listener is: stopped at once if the daemon drains,
+/// as it may have as it came.
+pub(crate) struct Accepting {
     daemon: Arc<Daemon>,
     fd: std::os::fd::RawFd,
 }
 
 impl Accepting {
-    fn new(daemon: &Arc<Daemon>, listener: &UnixListener, stop: &Arc<StopAccepting>) -> Self {
+    pub(crate) fn new(
+        daemon: &Arc<Daemon>,
+        listener: &impl std::os::fd::AsFd,
+        stop: &Arc<StopAccepting>,
+    ) -> Self {
         use std::os::fd::AsRawFd;
         let mut accepting = daemon.accepting.lock().unwrap();
         if crate::drain::draining(daemon) {
             stop.stop(listener.as_fd());
         }
-        let fd = listener.as_raw_fd();
+        let fd = listener.as_fd().as_raw_fd();
         accepting.push((fd, Arc::clone(stop)));
         Self { daemon: Arc::clone(daemon), fd }
     }
@@ -466,7 +471,7 @@ impl StopAccepting {
     }
 
     /// Whether this listener has been asked to stop accepting connections.
-    fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
 
@@ -492,13 +497,13 @@ impl StopAccepting {
 
     /// Waits until `listener` has a connection to accept: `true`; or until stopped or shut down:
     /// `false`.
-    fn accepting(&self, listener: &UnixListener) -> std::io::Result<bool> {
+    pub(crate) fn accepting(&self, listener: &impl std::os::fd::AsFd) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
         if self.is_stopped() {
             return Ok(false);
         }
         let mut polled = [
-            libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: listener.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: self.stopped.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
         loop {
