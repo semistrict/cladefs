@@ -708,3 +708,52 @@ fn aio_create_dir_all_durably_retry_syncs_parent_after_cancel() {
     drop(runtime);
     host_fs::clear_thread_state();
 }
+
+/// Regression for `MADSIM_TEST_CHECK_DETERMINISM=1`: two sequential madsim `Runtime`s driven on
+/// the same OS thread without calling `clear_thread_state()` in between must not share simulated
+/// disks or latency/fault settings across runtimes.
+#[test]
+fn two_runtimes_on_same_thread_isolate_disks_and_faults() {
+    use host_fs::aio;
+
+    let run = |write_file: bool| {
+        let runtime = madsim::runtime::Runtime::with_seed_and_config(7, Default::default());
+        let node =
+            runtime.create_node().name("host").ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).build();
+        let node_id = node.id();
+        let existed = runtime
+            .block_on(node.spawn(async move {
+                let existed = aio::exists("/state/file").await.unwrap();
+                if write_file {
+                    host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
+                    aio::create_dir_all_durably("/state").await.unwrap();
+                    let mut f = aio::File::create("/state/file").await.unwrap();
+                    f.write_all(b"run1").await.unwrap();
+                    f.sync_all().await.unwrap();
+                    aio::sync_dir("/state").await.unwrap();
+                }
+                existed
+            }))
+            .unwrap();
+        // Bump generation inside run 1 via kill+restart so any leak into run 2 would also
+        // observe a generation mismatch and trigger a spurious crash RNG draw.
+        if write_file {
+            runtime.handle().kill(node_id);
+            runtime.handle().restart(node_id);
+            runtime
+                .block_on(runtime.handle().get_node(node_id).unwrap().spawn(async move {
+                    assert!(aio::exists("/state/file").await.unwrap());
+                }))
+                .unwrap();
+        }
+        drop(runtime);
+        existed
+    };
+
+    assert!(!run(true), "first runtime starts with an empty disk");
+    assert!(
+        !run(false),
+        "second runtime on the same thread must start with a fresh empty disk, not run 1's"
+    );
+    host_fs::clear_thread_state();
+}
