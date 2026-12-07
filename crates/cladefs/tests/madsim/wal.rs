@@ -336,32 +336,48 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
             if go_attach_a_rx.await.is_err() {
                 return;
             }
-            // Attach `<C>head.wal = Some(W_1)` freshly (exercising `ChunkKind::Reset`, #5289);
-            // GCS 1s rewrite spacing holds the fresh attachment while both writers converge.
+            // Attach `<C>head.wal = Some(W_1)` freshly (exercising `ChunkKind::Reset`, #5289) and
+            // keep it attached until the coordinator injects `BUCKET_OUTAGE` (preventing a slow
+            // peer-attach seed such as seed 156 from letting an idle cell's cold uploader finish
+            // and detach before both cells enter `BUCKET_OUTAGE`).
             let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell_a };
             let mut seq = g2.next_sequence().await.unwrap();
-            let mut attached = false;
-            for _ in 0..8 {
+            let mut go_outage = go_outage_a_rx;
+            let mut attached_tx = Some(attached_a_tx);
+            loop {
+                let is_attached = tokio::select! {
+                    biased;
+                    res = &mut go_outage => {
+                        if res.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    head = bucket_cell::head::get(&*bucket, cell_id) => {
+                        head.unwrap().and_then(|h| h.wal).is_some()
+                    }
+                };
+                if is_attached {
+                    if let Some(tx) = attached_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::select! {
+                        biased;
+                        res = &mut go_outage => {
+                            if res.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        () = madsim::time::sleep(Duration::from_millis(100)) => continue,
+                    }
+                }
                 let data = wal_block(101, seq, 4096);
                 let ext = cladefs::ExtentId { cell: cell_a, sequence: seq };
                 g2.write(ext, 0, &data).await.unwrap();
                 g2.commit(cladefs::Commit::Ordered).await.unwrap();
                 acked.lock().unwrap().insert(seq, data);
                 seq += 1;
-                if bucket_cell::head::get(&*bucket, cell_id)
-                    .await
-                    .unwrap()
-                    .and_then(|h| h.wal)
-                    .is_some()
-                {
-                    attached = true;
-                    break;
-                }
-            }
-            assert!(attached, "cell A must attach head.wal");
-            let _ = attached_a_tx.send(());
-            if go_outage_a_rx.await.is_err() {
-                return;
             }
             // Under 100% bucket outage, steady-state `Fsync::Wal` MUST succeed with zero bucket I/O
             // for a 3 x 32 KiB = 96 KiB multi-part commit (guaranteed un-uploaded on crash!).
@@ -439,28 +455,42 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
             }
             let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell_b };
             let mut seq = g2.next_sequence().await.unwrap();
-            let mut attached = false;
-            for _ in 0..8 {
+            let mut go_outage = go_outage_b_rx;
+            let mut attached_tx = Some(attached_b_tx);
+            loop {
+                let is_attached = tokio::select! {
+                    biased;
+                    res = &mut go_outage => {
+                        if res.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    head = bucket_cell::head::get(&*bucket, cell_id) => {
+                        head.unwrap().and_then(|h| h.wal).is_some()
+                    }
+                };
+                if is_attached {
+                    if let Some(tx) = attached_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    tokio::select! {
+                        biased;
+                        res = &mut go_outage => {
+                            if res.is_err() {
+                                return;
+                            }
+                            break;
+                        }
+                        () = madsim::time::sleep(Duration::from_millis(100)) => continue,
+                    }
+                }
                 let data = wal_block(202, seq, 4096);
                 let ext = cladefs::ExtentId { cell: cell_b, sequence: seq };
                 g2.write(ext, 0, &data).await.unwrap();
                 g2.commit(cladefs::Commit::Ordered).await.unwrap();
                 acked.lock().unwrap().insert(seq, data);
                 seq += 1;
-                if bucket_cell::head::get(&*bucket, cell_id)
-                    .await
-                    .unwrap()
-                    .and_then(|h| h.wal)
-                    .is_some()
-                {
-                    attached = true;
-                    break;
-                }
-            }
-            assert!(attached, "cell B must attach head.wal");
-            let _ = attached_b_tx.send(());
-            if go_outage_b_rx.await.is_err() {
-                return;
             }
             let mut staged = Vec::new();
             for _ in 0..3 {
@@ -505,22 +535,31 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     let _ = go_attach_b_tx.send(());
     attached_a_rx.await.unwrap();
     attached_b_rx.await.unwrap();
-    assert!(
-        bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell_a })
-            .await
-            .unwrap()
-            .and_then(|h| h.wal)
-            .is_some(),
-        "cell A must still hold head.wal right before BUCKET_OUTAGE"
-    );
-    assert!(
-        bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell_b })
-            .await
-            .unwrap()
-            .and_then(|h| h.wal)
-            .is_some(),
-        "cell B must still hold head.wal right before BUCKET_OUTAGE"
-    );
+    // Wait until both cells hold `head.wal == Some(W_1)` simultaneously, then immediately inject
+    // `BUCKET_OUTAGE` and wake both writers in the same cooperative turn so neither cell detaches
+    // before entering the outage phase.
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let a_wal =
+            bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell_a })
+                .await
+                .unwrap()
+                .and_then(|h| h.wal);
+        let b_wal =
+            bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell_b })
+                .await
+                .unwrap()
+                .and_then(|h| h.wal);
+        if a_wal.is_some() && b_wal.is_some() {
+            break;
+        }
+        assert!(
+            madsim::time::Instant::now() < deadline,
+            "cells A and B must both hold head.wal right before BUCKET_OUTAGE \
+             (a={a_wal:?}, b={b_wal:?})"
+        );
+        madsim::time::sleep(Duration::from_millis(25)).await;
+    }
     faults.set(BUCKET_OUTAGE);
     let _ = go_outage_a_tx.send(());
     let _ = go_outage_b_tx.send(());
