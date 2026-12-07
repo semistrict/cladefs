@@ -80,49 +80,94 @@ class Ci(unittest.TestCase):
             self.assertLessEqual({"clang", "elfutils", "sqlite3", "libseccomp-dev"}, has, part)
 
     def test_pr_matrix_is_fast_and_path_filtered(self):
-        # Pure docs PR spawns no heavy Linux or macOS build runners.
-        docs = CI_MATRIX.compute("pull_request", ["docs/README.md"])
-        self.assertEqual(docs["linux"], [])
-        self.assertEqual(docs["macos"], [])
-        self.assertFalse(docs["run_soak"])
-        self.assertFalse(docs["run_object_stores"])
-        self.assertFalse(docs["run_musl_release"])
+        # Pure docs PR and Bazel/doc-only edits under crates/ spawn no Linux or macOS runners.
+        for non_rust_files in (
+            ["docs/README.md"],
+            [".bazelrc", "AGENTS.md", "crates/v8_wasm/BUILD.bazel", "tools/bazel/BUILD.bazel"],
+            ["crates/BUILD.bazel", "crates/cladefs/README.md", "crates/cladefs/rules.bzl"],
+        ):
+            res = CI_MATRIX.compute("pull_request", non_rust_files)
+            self.assertEqual(res["linux"], [], non_rust_files)
+            self.assertEqual(res["macos"], [], non_rust_files)
+            self.assertFalse(res["run_soak"])
+            self.assertFalse(res["run_object_stores"])
+            self.assertFalse(res["run_musl_release"])
 
-        # Typical Rust PR: sharded workspace, clippy, slim madsim (20 seeds, no searches),
-        # shuttle, scripts without coccinelle, single macos unit job; no soak/sim/musl/object-stores.
+        # Mutant-only edits under crates/ run scripts alone (not heavy Rust/madsim jobs).
+        mutant_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/mutants/foo.patch"])
+        self.assertEqual([e["name"] for e in mutant_pr["linux"]], ["scripts"])
+        self.assertEqual(mutant_pr["macos"], [])
+
+        # Typical Rust PR: package-sharded unit (FUSE skipped), 2-way clippy, 2-way slim madsim
+        # (20 fresh seeds, no searches), shuttle, fast scripts without coccinelle or redundant
+        # firecracker-lock; no macOS, soak, sim, musl, or object-stores.
         rust_pr = CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs"])
         linux_by_name = {e["name"]: e for e in rust_pr["linux"]}
-        self.assertIn("workspace (1/2)", linux_by_name)
-        self.assertIn("workspace (2/2)", linux_by_name)
-        self.assertIn("clippy", linux_by_name)
-        self.assertIn("madsim", linux_by_name)
-        self.assertEqual(linux_by_name["madsim"]["madsim_seeds"], 20)
-        self.assertEqual(linux_by_name["madsim"]["madsim_searches"], 0)
+        self.assertIn("unit (core)", linux_by_name)
+        self.assertIn("unit (daemon)", linux_by_name)
+        self.assertEqual(linux_by_name["unit (core)"]["parts"], "unit")
+        self.assertEqual(linux_by_name["unit (daemon)"]["parts"], "unit")
+        self.assertTrue(linux_by_name["unit (core)"]["skip_fuse"])
+        self.assertTrue(linux_by_name["unit (daemon)"]["skip_fuse"])
+        self.assertIn("--workspace --exclude ", linux_by_name["unit (core)"]["unit_packages"])
+        self.assertIn("-p cladefs ", linux_by_name["unit (daemon)"]["unit_packages"])
+        self.assertNotIn("workspace (1/2)", linux_by_name)
+        self.assertNotIn("workspace (2/2)", linux_by_name)
+        self.assertIn("clippy (core)", linux_by_name)
+        self.assertIn("clippy (extra)", linux_by_name)
+        self.assertEqual(linux_by_name["clippy (core)"]["clippy_part"], "core")
+        self.assertEqual(linux_by_name["clippy (extra)"]["clippy_part"], "extra")
+        self.assertIn("madsim (1/2)", linux_by_name)
+        self.assertIn("madsim (2/2)", linux_by_name)
+        self.assertEqual(linux_by_name["madsim (1/2)"]["madsim_seeds"], 20)
+        self.assertEqual(linux_by_name["madsim (1/2)"]["madsim_searches"], 0)
+        self.assertEqual(linux_by_name["madsim (1/2)"]["madsim_shard"], "1/2")
+        self.assertEqual(linux_by_name["madsim (2/2)"]["madsim_shard"], "2/2")
+        self.assertFalse(linux_by_name["madsim (1/2)"]["free_disk"])
         self.assertIn("shuttle", linux_by_name)
         self.assertTrue(linux_by_name["scripts"]["skip_cocci"])
+        self.assertTrue(linux_by_name["scripts"]["skip_firecracker_lock"])
+        self.assertFalse(linux_by_name["scripts"]["submodules"])
         self.assertEqual(linux_by_name["scripts"]["packages"], "")
         self.assertNotIn("sim", linux_by_name)
         self.assertNotIn("guest", linux_by_name)
         self.assertNotIn("go", linux_by_name)
         self.assertNotIn("worker", linux_by_name)
-        self.assertEqual([e["parts"] for e in rust_pr["macos"]], ["unit"])
+        self.assertEqual(rust_pr["macos"], [])
 
-        # Guest C PR installs coccinelle and runs guest.
+        # Guest C PR installs coccinelle and runs guest, still no macOS.
         guest_pr = CI_MATRIX.compute("pull_request", ["guest/linux/drivers/virtio_extent/driver.c"])
         guest_by_name = {e["name"]: e for e in guest_pr["linux"]}
         self.assertIn("guest", guest_by_name)
         self.assertEqual(guest_by_name["scripts"]["packages"], "coccinelle")
         self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
+        self.assertEqual(guest_pr["macos"], [])
 
-        # Full push to main runs 200 madsim seeds + searches, sim, object-stores, soak, musl-release.
+        # Full push to main runs full 2-way workspace (with FUSE unit tests), 2-way clippy,
+        # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, and full macOS.
         main_push = CI_MATRIX.compute("push", [])
         main_by_name = {e["name"]: e for e in main_push["linux"]}
+        self.assertIn("workspace (1/2)", main_by_name)
+        self.assertIn("workspace (2/2)", main_by_name)
+        self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
+        self.assertIn("clippy (core)", main_by_name)
+        self.assertIn("clippy (extra)", main_by_name)
         self.assertIn("sim", main_by_name)
         self.assertEqual(main_by_name["madsim"]["madsim_seeds"], 200)
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
+        self.assertEqual(main_by_name["madsim"]["madsim_shard"], "")
+        self.assertTrue(main_by_name["firecracker"]["submodules"])
+        self.assertFalse(main_by_name["workspace (1/2)"]["submodules"])
         self.assertTrue(main_push["run_soak"])
         self.assertTrue(main_push["run_object_stores"])
         self.assertTrue(main_push["run_musl_release"])
+
+    def test_pr_ci_drops_fuse3_and_optimizes_scripts_and_disk_cleanup(self):
+        self.assertNotIn("fuse3", CI_MATRIX.COMMON_PACKAGES.split())
+        test_job = job()
+        self.assertNotIn("fuse3", test_job)
+        self.assertIn("if: matrix.parts != 'scripts'\n        run: rustup toolchain install", test_job)
+        self.assertIn("if (( avail_gb >= 50 )); then", test_job)
 
     def test_no_build_needs_protoc_or_libclang(self):
         """What lets the job install neither but in the firecracker part: the gRPC API compiled by
@@ -176,6 +221,9 @@ class Ci(unittest.TestCase):
         script = TEST_SH.read_text()
         body = re.search(r"^if part clippy; then\n(.*?)^fi$", script,
                          re.MULTILINE | re.DOTALL).group(1)
+        fuchsia_block = re.search(r"fuchsia_crates=\((.*?)\)", body, re.DOTALL)
+        self.assertIsNotNone(fuchsia_block, "scripts/test.sh clippy part missing fuchsia_crates")
+        fuchsia_listed = re.findall(r"-p\s+([A-Za-z0-9_-]+)", fuchsia_block.group(1))
         crates_block = re.search(r"cladefs_crates=\(\n(.*?)\n    \)", body, re.DOTALL)
         self.assertIsNotNone(crates_block, "scripts/test.sh clippy part missing cladefs_crates")
         listed = re.findall(r"-p\s+([A-Za-z0-9_-]+)", crates_block.group(1))
@@ -184,30 +232,32 @@ class Ci(unittest.TestCase):
         libmachine_block = re.search(r"libmachine_crates=\((.*?)\)", body, re.DOTALL)
         self.assertIsNotNone(libmachine_block, "scripts/test.sh clippy part missing libmachine_crates")
         listed += re.findall(r"-p\s+([A-Za-z0-9_-]+)", libmachine_block.group(1))
-        self.assertIn('"${libmachine_crates[@]}" \\\n        --all-targets -- -D warnings', body)
+        self.assertIn('"${libmachine_crates[@]}" \\\n            --all-targets -- -D clippy::disallowed_methods -D warnings', body)
         expected = []
+        expected_fuchsia = []
         for path in sorted((ROOT / "crates").iterdir()):
             manifest = path / "Cargo.toml"
             if not manifest.is_file():
                 continue
             head = "\n".join(manifest.read_text().splitlines()[:8])
             if re.search(r"Fuchsia's `(?:src|zircon)/", head) or path.name == "fxfs-unicode-gen":
+                expected_fuchsia.append(path.name)
                 continue
             expected.append(path.name)
         self.assertEqual(sorted(listed), expected)
+        self.assertEqual(sorted(fuchsia_listed), expected_fuchsia)
         lints_block = re.search(r"cladefs_lints=\(\n(.*?)\n    \)", body, re.DOTALL)
         self.assertIsNotNone(lints_block, "scripts/test.sh clippy part missing cladefs_lints")
         lints = " ".join(lints_block.group(1).split())
         self.assertIn("-A clippy::all -D clippy::correctness -D clippy::suspicious", lints)
         self.assertIn("-D clippy::disallowed_methods -D warnings", lints)
         for required in [
-            '--no-deps \\\n        "${cladefs_crates[@]}" --tests --examples -- "${cladefs_lints[@]}"',
-            '--no-deps \\\n        "${cladefs_crates[@]}" --lib --bins -- "${cladefs_lints[@]}"',
-            # The daemon without its FUSE mount of cells, which no other build compiles (board 14536).
-            '--no-deps \\\n        -p cladefs -p cladefsd -p libcladefs --no-default-features --lib --bins -- "${cladefs_lints[@]}"',
-            '--no-deps -p local_cell -p cladefs_core \\\n        --features shuttle --tests -- "${cladefs_lints[@]}"',
-            '--no-deps -p cladefs_core -p virtio_extent \\\n        --features loom --tests -- "${cladefs_lints[@]}"',
-            '--no-deps -p node_local -p host_fs \\\n        -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"',
+            '--no-deps "${fuchsia_crates[@]}" --tests -- \\\n            -A clippy::all -D clippy::disallowed_methods -D warnings',
+            '--no-deps \\\n            "${cladefs_crates[@]}" --tests --examples -- "${cladefs_lints[@]}"',
+            '--no-deps \\\n            "${cladefs_crates[@]}" --lib --bins -- "${cladefs_lints[@]}"',
+            '--no-deps -p local_cell -p cladefs_core \\\n            --features shuttle --tests -- "${cladefs_lints[@]}"',
+            '--no-deps -p cladefs_core -p virtio_extent \\\n            --features loom --tests -- "${cladefs_lints[@]}"',
+            '--no-deps -p node_local -p host_fs \\\n            -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"',
         ]:
             self.assertIn(required, body)
 
@@ -244,15 +294,18 @@ class Ci(unittest.TestCase):
                       CI.read_text())
 
     def test_macos_runs_what_compiles_for_macos(self):
-        """TASK-149.20.2: macOS runs unit tests on PRs, full workspace + guest on push to main,
-        and madsim + shuttle nightly in nightly.yml."""
+        """TASK-149.20.2: macOS is skipped on pull_request, runs full workspace + guest on push to
+        main and workflow_dispatch, and madsim + shuttle nightly in nightly.yml."""
         text = CI.read_text()
         macos = re.search(r"^  macos:\n(.*?)^  \S", text, re.MULTILINE | re.DOTALL).group(1)
         self.assertIn("runs-on: macos-15", macos)
         self.assertIn("CLADEFS_TEST_PARTS: ${{ matrix.parts }}", macos)
         self.assertIn("run: scripts/test.sh --no-fail-fast", macos)
         self.assertIn("submodules: true", macos)
+        self.assertEqual(CI_MATRIX.compute("pull_request", ["crates/local_cell/src/lib.rs", "scripts/macos-link.sh"])["macos"], [])
         self.assertEqual([e["parts"] for e in CI_MATRIX.compute("push", [])["macos"]],
+                         ["workspace", "guest"])
+        self.assertEqual([e["parts"] for e in CI_MATRIX.compute("workflow_dispatch", [])["macos"]],
                          ["workspace", "guest"])
         nightly_macos = workflow_job(NIGHTLY.read_text(), "macos-sim")
         self.assertIn("runs-on: macos-15", nightly_macos)
