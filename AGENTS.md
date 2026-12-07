@@ -11,7 +11,7 @@ A new term of art, or one that changed meaning, goes into it with the change.
 A crate of cladefs's own is named in lower case with underscores (`bucket_cell`, `local_cell`),
 and lives in the directory of that name in `crates/`: the name Rust code says (`use
 bucket_cell::Bucket`), so that one spelling finds a crate in code, manifests, Bazel labels and
-scripts (the user asked for a convention, 2026-11-27; hotbed question 621). A crate copied from
+scripts (the user asked for a convention, 2026-11-27). A crate copied from
 Fuchsia keeps the name it came with (`storage_device`). Commands keep their hyphens, whatever
 crate builds them: binaries (`cladefs-gc`) and examples.
 
@@ -187,7 +187,7 @@ the daemon's (a listener, a cell's I/O, a client of a service) gets a path in it
 ## New subsystems ship with the verification stack
 
 Any new daemon subsystem, storage path, or kernel interface ships with its verification layers in
-the same change—never deferred to follow-up tasks (hotbed reviews 500–501):
+the same change—never deferred to follow-up tasks (reviews 500–501):
 
 - **All daemon storage goes through `host_fs::Fs`.** Keep persistent and cache file I/O on
   `host_fs::Fs` (never raw `std::fs`) so `host_fs::crash` and `fault_injection` cover it
@@ -307,7 +307,7 @@ linked into its caller's process on Hypervisor.framework, imported from semistri
 2026-11-26 (board 13054) and cut down on 2026-11-27 (the user, board 14519) to what the Mac path
 needs: cladefs's guests on an Apple Silicon Mac (`crates/libmachine-firecracker`, a
 Firecracker-compatible VMM on libmachine, which cladefs's guest tests run as `CLADEFS_FIRECRACKER`;
-DAX included), and hotbed's Mac worker's VMM (`crates/machined`, whose calls hotbed makes are
+DAX included), and a Mac build worker's VMM (`crates/machined`, whose calls its client makes are
 CreateMachine, StartMachine, GetMachine, ListMachines, DeleteMachine and StreamConsole). The KVM and
 x86-64 backend, suspension, the `Sandbox` layer, the Python bindings and machined's other calls are
 gone: Firecracker is the production VMM on Linux, and what the two share lives once, in crates of
@@ -318,11 +318,11 @@ carry `libmachine=TASK-N`, never cited as `TASK-N` (cladefs's own numbers): cite
 - **Formats are not frozen** (the user, 2026-11-26): libmachine's snapshot files and its agent's
   wire protocol stay outside `formats/`. Each changes outright when the design is better, with its
   version bumped; the new code refuses every other version by name, with no migration, conversion
-  or dual reader. machined's API is held to hotbed's by `go/compat.sh`.
+  or dual reader. machined's API is held to its client's by `go/compat.sh`.
 - **Guest code in tests is assembly, never raw bytes:** Rust tests and examples use dynasm
   (`crates/libmachine/tests/common`).
 - **Guests.** Its tests boot cladefs's arm64 kernel and a small initramfs with libmachine's agent
-  (`crates/libmachine/scripts/arm64-guest.sh` builds both on hotbed and fetches them into
+  (`crates/libmachine/scripts/arm64-guest.sh` builds both on Linux and fetches them into
   `target/arm64-guest`); a test that needs the guest skips itself with a note, and
   `scripts/test.sh`'s `hvf` part fails on any such note.
 - **Tests run on a Mac:** every macOS executable is signed with the hypervisor entitlement as it
