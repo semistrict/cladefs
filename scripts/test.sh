@@ -140,50 +140,53 @@ if part unit; then
     if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
         fuse_excl='not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))'
         caller_filters=()
-        while (( $# > 0 )); do
-            case "$1" in
+        raw_args=("$@")
+        idx=0
+        while (( idx < ${#raw_args[@]} )); do
+            arg="${raw_args[idx]}"
+            case "$arg" in
                 --)
-                    unit_args+=("$@")
+                    unit_args+=("${raw_args[@]:idx}")
                     break
                     ;;
                 -E|--filterset|--filter-expr)
-                    if (( $# < 2 )); then
-                        echo "scripts/test.sh: $1 requires a filterset argument" >&2
+                    if (( idx + 1 >= ${#raw_args[@]} )); then
+                        echo "scripts/test.sh: $arg requires a filterset argument" >&2
                         exit 2
                     fi
-                    caller_filters+=("($2)")
-                    shift 2
+                    caller_filters+=("(${raw_args[idx + 1]})")
+                    idx=$((idx + 2))
                     ;;
                 -E=*)
-                    caller_filters+=("(${1#-E=})")
-                    shift
+                    caller_filters+=("(${arg#-E=})")
+                    idx=$((idx + 1))
                     ;;
                 -E*)
-                    caller_filters+=("(${1#-E})")
-                    shift
+                    caller_filters+=("(${arg#-E})")
+                    idx=$((idx + 1))
                     ;;
                 --filterset=*)
-                    caller_filters+=("(${1#--filterset=})")
-                    shift
+                    caller_filters+=("(${arg#--filterset=})")
+                    idx=$((idx + 1))
                     ;;
                 --filter-expr=*)
-                    caller_filters+=("(${1#--filter-expr=})")
-                    shift
+                    caller_filters+=("(${arg#--filter-expr=})")
+                    idx=$((idx + 1))
                     ;;
                 *)
-                    unit_args+=("$1")
-                    shift
+                    unit_args+=("$arg")
+                    idx=$((idx + 1))
                     ;;
             esac
         done
         if (( ${#caller_filters[@]} == 0 )); then
-            unit_args=(-E "default() & $fuse_excl" "${unit_args[@]}")
+            unit_args=(-E "default() & $fuse_excl" ${unit_args[@]+"${unit_args[@]}"})
         else
             joined="${caller_filters[0]}"
-            for expr in "${caller_filters[@]:1}"; do
-                joined="$joined | $expr"
+            for (( fi = 1; fi < ${#caller_filters[@]}; fi++ )); do
+                joined="$joined | ${caller_filters[fi]}"
             done
-            unit_args=(-E "($joined) & $fuse_excl" "${unit_args[@]}")
+            unit_args=(-E "($joined) & $fuse_excl" ${unit_args[@]+"${unit_args[@]}"})
         fi
     else
         unit_args=("$@")

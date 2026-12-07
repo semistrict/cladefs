@@ -183,24 +183,48 @@ class Ci(unittest.TestCase):
         bin_dir.mkdir()
         log = tmp / "args.txt"
         fake_cargo = bin_dir / "cargo"
-        fake_cargo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$FAKE_CARGO_LOG"\n')
+        fake_cargo.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$FAKE_CARGO_LOG"\nprintf -- "---\\n" >> "$FAKE_CARGO_LOG"\n')
         fake_cargo.chmod(0o755)
 
-        def run_unit(*args):
+        def run_parts(parts_env, *args):
             log.unlink(missing_ok=True)
             env = {
                 "PATH": f"{bin_dir}:/usr/bin:/bin",
                 "FAKE_CARGO_LOG": str(log),
-                "CLADEFS_TEST_PARTS": "unit",
+                "CLADEFS_TEST_PARTS": parts_env,
                 "CLADEFS_SKIP_FUSE": "1",
                 "CLADEFS_UNIT_PACKAGES": "-p cladefs -p cladefsd",
             }
             done = subprocess.run(["/bin/bash", str(TEST_SH), *args], env=env,
                                   capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
-            return log.read_text().splitlines()
+            calls = []
+            current = []
+            for line in log.read_text().splitlines():
+                if line == "---":
+                    calls.append(current)
+                    current = []
+                else:
+                    current.append(line)
+            return calls
 
-        no_filter = run_unit("--no-fail-fast")
+        # Finding 5479: empty extra arguments and single-filter invocations must not fail under
+        # macOS Bash 3.2 `set -u`.
+        [bare] = run_parts("unit")
+        self.assertEqual(bare.count("-E"), 1)
+        self.assertEqual(
+            bare[bare.index("-E") + 1],
+            "default() & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
+        )
+
+        [single_filter] = run_parts("unit", "-E", "test(/^fuse::/)")
+        self.assertEqual(single_filter.count("-E"), 1)
+        self.assertEqual(
+            single_filter[single_filter.index("-E") + 1],
+            "((test(/^fuse::/))) & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
+        )
+
+        [no_filter] = run_parts("unit", "--no-fail-fast")
         self.assertEqual(no_filter.count("-E"), 1)
         self.assertEqual(
             no_filter[no_filter.index("-E") + 1],
@@ -208,13 +232,18 @@ class Ci(unittest.TestCase):
         )
         self.assertIn("--no-fail-fast", no_filter)
 
-        with_filters = run_unit("--no-fail-fast", "-E", "test(/^fuse::/)", "--filterset=package(cladefsd)")
+        [with_filters] = run_parts("unit", "--no-fail-fast", "-E", "test(/^fuse::/)", "--filterset=package(cladefsd)")
         self.assertEqual(with_filters.count("-E"), 1)
         self.assertEqual(
             with_filters[with_filters.index("-E") + 1],
             "((test(/^fuse::/)) | (package(cladefsd))) & not ((package(cladefsd) & test(/^fuse::/)) | binary_id(cladefs::fuse))",
         )
         self.assertIn("--no-fail-fast", with_filters)
+
+        # Finding 5480: parsing unit args must not clobber "$@" for later parts (e.g. unit + sim).
+        unit_call, sim_call = run_parts("unit sim", "--no-fail-fast")
+        self.assertIn("--no-fail-fast", unit_call)
+        self.assertIn("--no-fail-fast", sim_call)
 
     def test_no_build_needs_protoc_or_libclang(self):
         """What lets the job install neither but in the firecracker part: the gRPC API compiled by
