@@ -131,6 +131,14 @@ pub(super) fn prepare(telemetry: &cladefs_config::TelemetryConfig) -> anyhow::Re
     Ok(Prepared { listeners })
 }
 
+/// Owns a bound HTTP `TcpListener` together with its `accepting_work` admission guard so Rust's
+/// field drop order ALWAYS closes the TCP socket BEFORE releasing the drain count on every early
+/// return, thread-spawn error, or unwind (review 928 #5386).
+struct GuardedTcp {
+    listener: TcpListener,
+    _accepting: crate::drain::Doing,
+}
+
 /// Spawns HTTP accept threads for listeners previously bound by [`prepare`], registering each
 /// listener with `daemon`'s drain/stop machinery so rollback on partial startup failure or
 /// `daemon.drain(...)` stops every spawned thread and releases its TCP port before returning
@@ -140,21 +148,22 @@ pub(super) fn serve_prepared(daemon: &Arc<Daemon>, prepared: Prepared) -> anyhow
     use anyhow::Context;
     let mut ready = Vec::with_capacity(prepared.listeners.len());
     for (listener, pages) in prepared.listeners {
-        let Some(accepting) = daemon.accepting_work.begin(daemon) else {
+        let Some((accepting, listener)) = daemon.accepting_work.begin_with(daemon, listener) else {
             anyhow::bail!("daemon is draining");
         };
+        let guarded = GuardedTcp { listener, _accepting: accepting };
         let stop =
             crate::server::StopAccepting::new().context("making stop pipe for HTTP listener")?;
-        ready.push((listener, pages, stop, accepting));
+        ready.push((guarded, pages, stop));
     }
-    for (listener, pages, stop, accepting) in ready {
+    for (guarded, pages, stop) in ready {
         fail::fail_point!("cladefsd::http_thread_spawn", |_| Err(anyhow::anyhow!(
             "failpoint cladefsd::http_thread_spawn"
         )));
         let daemon = Arc::clone(daemon);
         // cladefs: outside the simulation: metrics and z-pages over HTTP (doc-24).
         crate::run::thread("cladefsd http", move || {
-            if let Err(err) = serve_http_on_stoppable(&daemon, listener, pages, stop, accepting) {
+            if let Err(err) = serve_http_on_stoppable(&daemon, guarded, pages, stop) {
                 log::error!("cladefsd: serving HTTP: {err}");
             }
         })?;
@@ -163,48 +172,58 @@ pub(super) fn serve_prepared(daemon: &Arc<Daemon>, prepared: Prepared) -> anyhow
 }
 
 /// Serves `pages` of `daemon` to whoever connects to `listener` and asks for them over HTTP, until
-/// `daemon` drains or `listener` listens no more (`EINVAL`).
+/// `daemon` drains or `listener` listens no more (`EINVAL`). Survives temporary descriptor
+/// exhaustion (`EMFILE`/`ENFILE`) when creating the stop pipe (review 928 #5382, #5386).
 pub(super) fn serve_http_on(
     daemon: &Arc<Daemon>,
     listener: TcpListener,
     pages: Pages,
 ) -> std::io::Result<()> {
-    let Some(accepting) = daemon.accepting_work.begin(daemon) else {
+    let Some((accepting, listener)) = daemon.accepting_work.begin_with(daemon, listener) else {
         return Ok(());
     };
-    let stop = crate::server::StopAccepting::new()?;
-    serve_http_on_stoppable(daemon, listener, pages, stop, accepting)
+    let guarded = GuardedTcp { listener, _accepting: accepting };
+    let Some(stop) = crate::server::StopAccepting::once_made_on(daemon)? else {
+        return Ok(());
+    };
+    serve_http_on_stoppable(daemon, guarded, pages, stop)
 }
 
 fn serve_http_on_stoppable(
     daemon: &Arc<Daemon>,
-    listener: TcpListener,
+    guarded: GuardedTcp,
     pages: Pages,
     stop: Arc<crate::server::StopAccepting>,
-    accepting: crate::drain::Doing,
 ) -> std::io::Result<()> {
-    // Drop order is strict: unregister raw fd (`_registered`), then close `listener` (releasing
-    // the TCP port), then release `_accepting` so `drain_daemon` observes the port already free
-    // (board 16769, review 363 #2137/#2144).
-    let _accepting = accepting;
-    let listener = listener;
-    let _registered = crate::server::Accepting::new(daemon, &listener, &stop);
+    // Drop order is strict: unregister raw fd (`_registered`), then drop `guarded` (which closes
+    // `guarded.listener` BEFORE dropping `guarded._accepting`) so `drain_daemon` observes the TCP
+    // port already free (board 16769, review 363 #2137/#2144, review 928 #5386).
+    let guarded = guarded;
+    let _registered = crate::server::Accepting::new(daemon, &guarded.listener, &stop);
+    // Set nonblocking so `accept()` after `poll(2)` readiness never blocks again on macOS if a
+    // cloned listener already accepted the connection (review 928 #5384).
+    guarded.listener.set_nonblocking(true)?;
     let slots = Arc::new(Slots::default());
+    let slots_for_stop = Arc::clone(&slots);
+    stop.on_wake(move || slots_for_stop.stop());
     let mut failing = false;
     loop {
-        if !stop.accepting(&listener)? {
+        if !stop.accepting(&guarded.listener)? {
             if stop.is_stopped() {
                 return Ok(());
             }
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let slot = slots.take();
+        let Some(slot) = slots.take() else {
+            return Ok(());
+        };
         if stop.is_stopped() {
             return Ok(());
         }
-        let stream = match listener.accept() {
+        let stream = match guarded.listener.accept() {
             Ok((stream, _)) => stream,
             Err(_) if stop.is_stopped() => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return Err(err),
             // That client's, gone before it was accepted.
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => continue,
@@ -217,6 +236,10 @@ fn serve_http_on_stoppable(
                 continue;
             }
         };
+        if let Err(err) = stream.set_nonblocking(false) {
+            log::warn!("cladefsd: configuring HTTP client socket: {err}");
+            continue;
+        }
         failing = false;
         let daemon = Arc::clone(daemon);
         // cladefs: outside the simulation: metrics and z-pages over HTTP (doc-24).
@@ -242,22 +265,33 @@ pub fn serve_http(listener: TcpListener, pages: Pages) -> std::io::Result<()> {
 }
 
 /// cladefs: the clients being served, [`AT_ONCE`] at most, each holding a [`Slot`] (board 8559).
+/// Interruptible by [`Self::stop`] on drain so saturated HTTP handlers never stall listener
+/// teardown (review 928 #5383).
 #[derive(Default)]
 struct Slots {
-    serving: Mutex<usize>,
+    state: Mutex<(usize, bool)>,
     done: Condvar,
 }
 
 impl Slots {
-    /// A slot, once one is free.
-    fn take(self: &Arc<Self>) -> Slot {
+    /// A slot, once one is free, or `None` once stopped.
+    fn take(self: &Arc<Self>) -> Option<Slot> {
         // A count, which no panic leaves half changed: poisoned, as it is.
-        let mut serving = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
-        while *serving == AT_ONCE {
-            serving = self.done.wait(serving).unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.0 == AT_ONCE && !state.1 {
+            state = self.done.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
-        *serving += 1;
-        Slot(Arc::clone(self))
+        if state.1 {
+            return None;
+        }
+        state.0 += 1;
+        Some(Slot(Arc::clone(self)))
+    }
+
+    /// Wakes any waiter in [`Self::take`] so the accept loop exits immediately on drain.
+    fn stop(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        self.done.notify_all();
     }
 }
 
@@ -267,7 +301,7 @@ struct Slot(Arc<Slots>);
 impl Drop for Slot {
     fn drop(&mut self) {
         // As in `Slots::take`.
-        *self.0.serving.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner).0 -= 1;
         self.0.done.notify_one();
     }
 }

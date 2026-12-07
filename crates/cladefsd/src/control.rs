@@ -117,19 +117,21 @@ pub(super) async fn serve_control_with(
     let routes = routes(daemon, tenants).await;
     let failed = Arc::new(std::sync::OnceLock::new());
     let incoming = crate::run::accepting("a control API caller's", incoming, failed.clone());
-    let shutdown_wait = Arc::clone(&shutdown_daemon);
-    let shutdown = async move {
-        let mut rx = shutdown_wait.control_shutdown.subscribe();
+    let shutdown = async {
+        let mut rx = shutdown_daemon.control_shutdown.subscribe();
         let _ = rx.wait_for(|&stop| stop).await;
     };
-    let served = tonic::transport::Server::builder()
-        .add_routes(routes)
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await;
-    if *shutdown_daemon.control_shutdown.borrow() {
-        return served.map_err(std::io::Error::other);
+    let server =
+        tonic::transport::Server::builder().add_routes(routes).serve_with_incoming(incoming);
+    // Cancel the tonic server directly once `control_shutdown` fires (which happens only after
+    // `stop_serving()` reported `NOT_SERVING` and `calls_work` reached 0), dropping `incoming`
+    // (closing the `UnixListener`) and terminating any lingering idle HTTP/2 or `Health/Watch`
+    // streams so the control `.lock` flock releases immediately (board 16769, review 928 #5385).
+    tokio::select! {
+        biased;
+        () = shutdown => Ok(()),
+        served = server => crate::run::accepted_until("the control API's listener", served, failed),
     }
-    crate::run::accepted_until("the control API's listener", served, failed)
 }
 
 /// cladefs: the control API's services for `daemon`, the sockets of the tenants it grants in the

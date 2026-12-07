@@ -1063,7 +1063,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<crate::InspectedMetadata, Failure> {
-    const MAX_INSPECT_RETRIES: usize = 4;
+    const MAX_INSPECT_RETRIES: usize = 8;
     let mut cancel = Cancel::new(cancel);
     let cell = claimed.cell();
     let placement = claimed.token().unwrap_or(options.token);
@@ -1138,49 +1138,49 @@ pub async fn inspect_cancellable_on<D: Dir>(
             return Err(bucket_cell::Error::NoCell.into());
         }
         head::check_takeable(cell, &found, placement, claimed.kind(), false)?;
+        // Reject untrusted mid-take heads (`record.epoch > record.opened`): while a take has not
+        // yet published its first state, `head::read` can join the new record to a late uncounted
+        // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker
+        // froze at N; board 16784, review 928 #5380). Wait briefly for the first state to land and
+        // retry, failing with `Stale` if the take stays mid-way.
+        if found.mid_take() {
+            if attempt + 1 < MAX_INSPECT_RETRIES {
+                cancel
+                    .run(async {
+                        bucket.pause(attempt as u32 + 1).await;
+                        Ok::<(), Failure>(())
+                    })
+                    .await?;
+            }
+            continue;
+        }
         let has_deks = !found.deks.is_empty();
         let cell_keys = CellKeys::fresh(cell, &found, kms.clone());
         let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, has_deks)).await?;
-        let recovered = if found.mid_take() {
-            // Mid-take (`record.epoch > record.opened`): bound recovery strictly to the newest
-            // state's `end` (`found.end`) rather than walking the previous epoch's unstated tail,
-            // which may contain late segments that the in-progress take's freeze excluded and is
-            // about to drop (board 16784).
-            cancel
-                .run(bucket_cell::recovery::recover_under_named(
-                    &*bucket,
-                    cell,
-                    found.origin(),
-                    Some(found.clone()),
-                    &ring,
-                ))
-                .await?
-        } else {
-            let recovered = cancel
-                .run(bucket_cell::recovery::recover_under_from(
-                    &*bucket,
-                    cell,
-                    found.origin(),
-                    Some(found.clone()),
-                    &ring,
-                ))
-                .await?;
-            // If `recover_under_from` walked unstated layout-39 segments past `found.end`,
-            // confirm the head record did not change during the walk (e.g. a concurrent take
-            // claiming the cell and freezing before a late segment landed; board 16784).
-            if found.of_states() && recovered.end() > found.end {
-                let still_same = match read.version() {
-                    Some(version) => {
-                        cancel.run(bucket_cell::states::unchanged(&*bucket, cell, version)).await?
-                    }
-                    None => false,
-                };
-                if !still_same {
-                    continue;
+        let recovered = cancel
+            .run(bucket_cell::recovery::recover_under_from(
+                &*bucket,
+                cell,
+                found.origin(),
+                Some(found.clone()),
+                &ring,
+            ))
+            .await?;
+        // For every layout-39 read (whether or not recovery walked unstated segments past
+        // `found.end`), confirm the head record's object version is unchanged after BOTH the state
+        // listing in `head::read` and the segment walk in `recover_under_from` (doc-33 trusted
+        // read; board 16784, review 928 #5381). If a take claimed the cell in between, retry.
+        if found.of_states() {
+            let still_same = match read.version() {
+                Some(version) => {
+                    cancel.run(bucket_cell::states::unchanged(&*bucket, cell, version)).await?
                 }
+                None => false,
+            };
+            if !still_same {
+                continue;
             }
-            recovered
-        };
+        }
         // If `recover_under_from` restarted from a newer cold head, restart from that head so the
         // cold state shares a consistent head (review 724 #4456). Of a record of 39, the head it
         // recovered is the one read walked past its newest state's end, the same head still while

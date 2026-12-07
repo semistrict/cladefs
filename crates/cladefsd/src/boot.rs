@@ -872,17 +872,24 @@ fn serve_control_owned(
     control: crate::OwnedListener,
     tenants: std::path::PathBuf,
 ) -> anyhow::Result<()> {
-    let Some(listener_guard) = daemon.control_listener_work.begin(daemon) else {
+    // Own `control` BEFORE `_listener_guard` in field drop order so the UnixListener and `.lock`
+    // flock ALWAYS drop before releasing `control_listener_work` (board 16769, review 928 #5386).
+    struct GuardedControl {
+        control: crate::OwnedListener,
+        _listener_guard: crate::drain::Doing,
+    }
+    let Some((listener_guard, control)) = daemon.control_listener_work.begin_with(daemon, control)
+    else {
         anyhow::bail!("daemon is draining");
     };
+    let guarded = GuardedControl { control, _listener_guard: listener_guard };
     let serving = Arc::clone(daemon);
     crate::run::service(daemon, "cladefsd ctl", move || async move {
-        // Drop `_listener_guard` LAST (after `listener` and `_lock` drop) so `drain_daemon`
-        // observes the control Unix socket and `.lock` flock already released (board 16769).
-        let _listener_guard = listener_guard;
+        let GuardedControl { control, _listener_guard } = guarded;
         let crate::OwnedListener { listener, _lock, .. } = control;
         let res = crate::control::serve_control_async(serving, listener, tenants).await;
         drop(_lock);
+        drop(_listener_guard);
         if let Err(err) = res {
             log::error!("cladefsd: serving the control API: {err}");
             std::process::exit(1);
@@ -2017,7 +2024,9 @@ mod tests {
         drop(failing);
 
         // 2. Retrying boot on the exact same ports and sockets succeeds, and draining stops BOTH
-        //    HTTP listeners AND the published control listener so a third boot can reuse them all.
+        //    HTTP listeners (even when all 4 HTTP slots are saturated with a 5th queued client,
+        //    review 928 #5383) AND the published control listener (even with an open gRPC
+        //    `Health/Watch` stream, review 928 #5385) so a third boot can reuse them all.
         for attempt in 0..2 {
             let daemon = Daemon::new();
             let bucket = Arc::new(
@@ -2027,9 +2036,31 @@ mod tests {
             daemon
                 .block_on(boot_embedded(&daemon, make_config(&format!("disk-ok-{attempt}"))))
                 .unwrap_or_else(|err| panic!("attempt {attempt} boot_embedded failed: {err:#}"));
+
+            // Saturate all 4 HTTP handler slots and queue a 5th client so the accept thread blocks
+            // inside `Slots::take()` before drain, and hold an open `Health/Watch` stream on the
+            // control socket across drain.
+            let held_http: Vec<_> = (0..5)
+                .map(|_| std::net::TcpStream::connect(metrics_addr).expect("connect metrics HTTP"))
+                .collect();
+            let held_watch = daemon.block_on(async {
+                use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
+                let channel = crate::control::channel(&control_sock).await.unwrap();
+                let mut stream = HealthClient::new(channel)
+                    .watch(HealthCheckRequest { service: String::new() })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let _ = stream.message().await.unwrap();
+                stream
+            });
+            std::thread::sleep(Duration::from_millis(50));
+
             daemon
                 .block_on(daemon.drain(Duration::from_secs(5)))
                 .unwrap_or_else(|left| panic!("attempt {attempt} drain left: {left}"));
+            drop(held_watch);
+            drop(held_http);
             drop(daemon);
             drop(
                 std::net::TcpListener::bind(metrics_addr)

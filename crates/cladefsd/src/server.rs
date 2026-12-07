@@ -413,6 +413,9 @@ pub(crate) struct StopAccepting {
     /// exits immediately rather than racing `shutdown(2)`'s `POLLHUP` against `accept(2)`
     /// (board 15746).
     stopping: AtomicBool,
+    /// Optional one-shot wake callback invoked when [`Self::wake`] fires (e.g. to wake HTTP
+    /// `Slots::take` waiters on drain; review 928 #5383).
+    on_wake: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The pipe's ends: readable once stopped.
     stopped: std::os::fd::OwnedFd,
     stop: std::os::fd::OwnedFd,
@@ -467,7 +470,24 @@ impl StopAccepting {
                 return Err(std::io::Error::last_os_error());
             }
         }
-        Ok(Arc::new(Self { stopping: AtomicBool::new(false), stopped, stop }))
+        Ok(Arc::new(Self {
+            stopping: AtomicBool::new(false),
+            on_wake: Mutex::new(None),
+            stopped,
+            stop,
+        }))
+    }
+
+    /// Registers a one-shot callback to run as soon as [`Self::wake`] fires (or immediately if
+    /// already stopped; review 928 #5383).
+    pub(crate) fn on_wake(&self, f: impl FnOnce() + Send + 'static) {
+        let mut slot = self.on_wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.is_stopped() {
+            drop(slot);
+            f();
+        } else {
+            *slot = Some(Box::new(f));
+        }
     }
 
     /// Whether this listener has been asked to stop accepting connections.
@@ -479,6 +499,11 @@ impl StopAccepting {
     fn wake(&self) {
         use std::os::fd::AsRawFd;
         self.stopping.store(true, Ordering::Release);
+        if let Some(f) =
+            self.on_wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        {
+            f();
+        }
         // SAFETY: Writes a byte to the pipe's end this owns. Full, it was written before: stopped.
         if unsafe { libc::write(self.stop.as_raw_fd(), [1u8].as_ptr().cast(), 1) } < 0 {
             let err = std::io::Error::last_os_error();

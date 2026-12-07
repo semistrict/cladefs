@@ -5356,14 +5356,28 @@ async fn inspect_closed_cell_mid_take_ignores_late_unstated_segment() {
     let held_b = bucket_cell::head::take(&*bucket, cell_id, read, &taking).await.unwrap();
     assert!(held_b.head.mid_take(), "claimed take without first state must be mid_take");
 
-    // Now inspect the closed cell mid-take: commit 2 sits past the newest state's `end`, where a
-    // late unstated segment from epoch 1 could be excluded by B's freeze and dropped by B's first
-    // state. Inspection must bound `durable.uploaded` to the newest state's `end` (commit 1).
-    let mid = Opening::keeping_on(Arc::clone(&host), opts).inspect(&path).await.unwrap();
-    let mid_uploaded = mid.durable.as_ref().unwrap().uploaded;
+    // Mid-take inspection MUST reject the untrusted state (returning ESTALE after bounded retries
+    // rather than reporting an unkept segment or a late uncounted state of the previous epoch;
+    // board 16784, review 928 #5380/#5381).
+    let mid_err = Opening::keeping_on(Arc::clone(&host), opts.clone())
+        .inspect(&path)
+        .await
+        .expect_err("board 16784: mid-take inspection must refuse untrusted state");
     assert_eq!(
-        mid_uploaded, committed_c1,
-        "board 16784: mid-take inspection must bound uploaded to newest state end ({committed_c1}), \
-         not unstated segment ({committed_c2})"
+        mid_err.errno(),
+        Some(Errno::ESTALE),
+        "board 16784: mid-take inspection must return retryable ESTALE, got {mid_err:#}"
+    );
+
+    // 3. Once a writer finishes its take (publishing a trusted first state), inspecting the closed
+    //    cell succeeds cleanly and reports the kept state.
+    let writer =
+        bucket_cell::Writer::open(Arc::clone(&bucket), cell_id, 1000, opts.token).await.unwrap();
+    drop(writer);
+    let after = Opening::keeping_on(Arc::clone(&host), opts).inspect(&path).await.unwrap();
+    assert_eq!(
+        after.durable.as_ref().unwrap().uploaded,
+        committed_c2,
+        "after a take publishes its first state, closed-cell inspection must succeed"
     );
 }
