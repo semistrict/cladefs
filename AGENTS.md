@@ -330,5 +330,3 @@ carry `libmachine=TASK-N`, never cited as `TASK-N` (cladefs's own numbers): cite
 - **Tenancy.** One libmachine process may run VMs for several tenants (doc-30, "Security and
   tenancy"), unlike Firecracker's one jailed VM per process: an accepted risk, its callers'
   choice.
-
-This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
