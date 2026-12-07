@@ -1177,9 +1177,10 @@ impl Firecracker {
             return Ok(());
         }
         // `self.child` has already exited, so any live listener at `self.api` belongs to another
-        // process (even if the original socket was unlinked and its inode recycled; board 16810,
-        // review 959 #5486).
-        if std::os::unix::net::UnixStream::connect(&self.api).is_ok() {
+        // process (even if the original socket was unlinked and its inode recycled); non-blocking
+        // probe avoids hanging on a full backlog, and inconclusive errors (e.g. `EMFILE`)
+        // propagate without unlinking (board 16810, review 959 #5486, review 960 #5489/#5490).
+        if api_socket_has_live_listener(&self.api)? {
             return Ok(());
         }
         match std::fs::remove_file(&self.api) {
@@ -1215,6 +1216,29 @@ impl Drop for Firecracker {
             let _ = self.child.wait();
         }
         let _ = self.remove_owned_api_socket();
+    }
+}
+
+/// Non-blocking probe of whether a Unix domain socket path currently has a live listener.
+/// Returns `Ok(true)` if active (including a full listen backlog reporting `EAGAIN`/`EINPROGRESS`),
+/// `Ok(false)` only when confirmed dead (`ECONNREFUSED`) or absent (`ENOENT`), and `Err(err)` for
+/// inconclusive errors (such as `EMFILE`/`EACCES`) so teardown never unlinks an unverified socket
+/// (board 16810, review 960 #5489/#5490).
+fn api_socket_has_live_listener(path: &Path) -> std::io::Result<bool> {
+    use nix::errno::Errno;
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
+    use std::os::fd::AsRawFd as _;
+
+    let addr = UnixAddr::new(path).map_err(std::io::Error::from)?;
+    let sock = socket(AddressFamily::Unix, SockType::Stream, SockFlag::empty(), None)
+        .map_err(std::io::Error::from)?;
+    fcntl(sock.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(std::io::Error::from)?;
+    fcntl(sock.as_raw_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(std::io::Error::from)?;
+    match connect(sock.as_raw_fd(), &addr) {
+        Ok(()) | Err(Errno::EAGAIN) | Err(Errno::EINPROGRESS) => Ok(true),
+        Err(Errno::ECONNREFUSED) | Err(Errno::ENOENT) => Ok(false),
+        Err(err) => Err(std::io::Error::from(err)),
     }
 }
 

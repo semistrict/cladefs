@@ -31,8 +31,11 @@ pub(crate) const FLUSH_TURNS: usize = 32;
 enum LeftUnmadeGuard {
     Generation(u32),
     Pinned(std::os::fd::OwnedFd),
-    /// Fallback only when opening the directory itself failed (e.g. `EMFILE`/`EACCES`).
-    InodeOnly,
+    /// Recorded only when opening the directory itself failed (e.g. `EMFILE`/`EACCES`): neither
+    /// generation nor a pinned fd could be obtained, so matching `(dev, ino)` reports an
+    /// indeterminate-identity error rather than accepting a potentially recycled inode (review 960
+    /// #5488).
+    Unverified,
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -580,12 +583,13 @@ fn left_unmade_entry_of_path(path: &Path) -> std::io::Result<Option<LeftUnmadeEn
         Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => Ok(None),
         Err(err) => {
             // Fall back to `symlink_metadata` when the directory cannot be opened (e.g. `EACCES`
-            // or `EMFILE`), preserving `(dev, ino)` tracking without pinning an fd.
+            // or `EMFILE`), marking identity unverified so a recycled inode cannot silently match
+            // (review 960 #5488).
             log::warn!("cladefs: opening {} for left_unmade: {err}", path.display());
             Ok(host_dir_inode(path)?.map(|(dev, ino)| LeftUnmadeEntry {
                 dev,
                 ino,
-                guard: LeftUnmadeGuard::InodeOnly,
+                guard: LeftUnmadeGuard::Unverified,
             }))
         }
     }
@@ -634,7 +638,16 @@ fn left_unmade_matches(host: &Host, path: &Path) -> std::io::Result<bool> {
                 },
                 _ => false,
             },
-            LeftUnmadeGuard::InodeOnly => host_dir_inode(path)? == Some((want.dev, want.ino)),
+            LeftUnmadeGuard::Unverified => match host_dir_inode(path)? {
+                Some((dev, ino)) if (dev, ino) == (want.dev, want.ino) => {
+                    return Err(std::io::Error::other(format!(
+                        "unmade directory identity for {} could not be verified without \
+                         generation or pinned descriptor",
+                        path.display()
+                    )));
+                }
+                _ => false,
+            },
         };
         if !matched {
             // Path vanished or was replaced by a different directory inode or generation: drop
@@ -683,7 +696,18 @@ pub fn left_unmade_with_ownership_on(
             }
         };
         if let Some(entry) = entry {
-            host.left_unmade.lock().unwrap().insert(crate::deferral::key(path), Arc::new(entry));
+            let key = crate::deferral::key(path);
+            let mut left = host.left_unmade.lock().unwrap();
+            // Never downgrade an existing verified (`Generation`/`Pinned`) entry for the same
+            // `(dev, ino)` to `Unverified` on a transient open failure (review 960 #5488).
+            let keep_existing = matches!(entry.guard, LeftUnmadeGuard::Unverified)
+                && left.get(&key).is_some_and(|cur| {
+                    (cur.dev, cur.ino) == (entry.dev, entry.ino)
+                        && !matches!(cur.guard, LeftUnmadeGuard::Unverified)
+                });
+            if !keep_existing {
+                left.insert(key, Arc::new(entry));
+            }
         }
     }
     #[cfg(not(all(unix, not(madsim))))]
@@ -1889,16 +1913,26 @@ fn discard_created_unmade_dir_unix(
                     cell_dir.display()
                 );
             }
-            let still_ours = with_parent_dir_lock(cell_dir, |parent_fd, name| {
-                Ok(fstatat_dev_ino(parent_fd, name)? == Some(expected_inode))
-            })
-            .unwrap_or(false);
-            if still_ours {
-                let entry = left_unmade_entry_of_fd(dir_fd, expected_inode, cell_dir);
-                host.left_unmade
-                    .lock()
-                    .unwrap()
-                    .insert(crate::deferral::key(cell_dir), Arc::new(entry));
+            // Register `left_unmade` while still holding the parent directory lock after
+            // confirming `cell_dir` resolves to `expected_inode` so a stale registration can
+            // never overwrite a replacement's newer entry (review 960 #5492).
+            let mut dir_fd = Some(dir_fd);
+            if let Err(lock_err) = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+                if fstatat_dev_ino(parent_fd, name)? == Some(expected_inode)
+                    && let Some(fd) = dir_fd.take()
+                {
+                    let entry = left_unmade_entry_of_fd(fd, expected_inode, cell_dir);
+                    host.left_unmade
+                        .lock()
+                        .unwrap()
+                        .insert(crate::deferral::key(cell_dir), Arc::new(entry));
+                }
+                Ok(())
+            }) {
+                log::warn!(
+                    "cladefs: locking parent to record {} left_unmade: {lock_err}",
+                    cell_dir.display()
+                );
             }
         }
     }
@@ -1964,16 +1998,26 @@ pub fn preserve_created_unmade_with_store_on(
         if let Err(err) = write_unmade_marker_at(dir_fd.as_raw_fd(), Some(owned_head)) {
             log::warn!("cladefs: preserving owned unmade marker at {}: {err}", cell_dir.display());
         }
-        let still_ours = with_parent_dir_lock(cell_dir, |parent_fd, name| {
-            Ok(fstatat_dev_ino(parent_fd, name)? == Some(expected_inode))
-        })
-        .unwrap_or(false);
-        if still_ours {
-            let entry = left_unmade_entry_of_fd(dir_fd, expected_inode, cell_dir);
-            host.left_unmade
-                .lock()
-                .unwrap()
-                .insert(crate::deferral::key(cell_dir), Arc::new(entry));
+        // Register `left_unmade` while still holding the parent directory lock after confirming
+        // `cell_dir` resolves to `expected_inode` so a stale registration can never overwrite a
+        // replacement's newer entry (review 960 #5492).
+        let mut dir_fd = Some(dir_fd);
+        if let Err(lock_err) = with_parent_dir_lock(cell_dir, |parent_fd, name| {
+            if fstatat_dev_ino(parent_fd, name)? == Some(expected_inode)
+                && let Some(fd) = dir_fd.take()
+            {
+                let entry = left_unmade_entry_of_fd(fd, expected_inode, cell_dir);
+                host.left_unmade
+                    .lock()
+                    .unwrap()
+                    .insert(crate::deferral::key(cell_dir), Arc::new(entry));
+            }
+            Ok(())
+        }) {
+            log::warn!(
+                "cladefs: locking parent to record {} left_unmade: {lock_err}",
+                cell_dir.display()
+            );
         }
         true
     }
@@ -2737,7 +2781,14 @@ impl TombstonedDir {
                         };
                         got_gen == *want_gen
                     }
-                    LeftUnmadeGuard::Pinned(_) | LeftUnmadeGuard::InodeOnly => true,
+                    LeftUnmadeGuard::Pinned(_) => true,
+                    LeftUnmadeGuard::Unverified => {
+                        return Err(std::io::Error::other(format!(
+                            "unmade directory identity for {} could not be verified without \
+                             generation or pinned descriptor",
+                            self.path.display()
+                        )));
+                    }
                 };
                 if matched {
                     return Ok(true);
@@ -4299,9 +4350,10 @@ mod tests {
             "in-place replacement directory with store must not be classified unmade"
         );
 
-        // Board 16814 / review 959 #5482: a displaced `TombstonedDir` handle calling
-        // `unmade_marked` must return `false` without evicting a replacement directory's
-        // `left_unmade` entry at the same path.
+        // Board 16814 / review 959 #5482 / review 960 #5491: a displaced `TombstonedDir` handle
+        // calling `unmade_marked` must return `false` without evicting a replacement directory's
+        // `left_unmade` entry at the same path. Remove the disk `unmade` marker so the follow-up
+        // check relies solely on the in-memory `left_unmade` registration and assert `Arc::ptr_eq`.
         let displaced_path = temp.path().join("displaced-dir");
         let displaced_aside = temp.path().join("displaced-dir-aside");
         create_cell_dir(&displaced_path).unwrap();
@@ -4309,15 +4361,62 @@ mod tests {
         host_fs::rename(&displaced_path, &displaced_aside).unwrap();
         create_cell_dir(&displaced_path).unwrap();
         left_unmade_on(&host, &displaced_path);
+        let replacement_entry = host
+            .left_unmade
+            .lock()
+            .unwrap()
+            .get(&crate::deferral::key(&displaced_path))
+            .cloned()
+            .expect("replacement directory must be registered in left_unmade");
+        host_fs::remove_file(displaced_path.join(UNMADE)).unwrap();
         assert!(
             !locked_orig.unmade_marked(&host).unwrap(),
             "displaced TombstonedDir must not match replacement's left_unmade entry"
+        );
+        assert!(
+            host.left_unmade
+                .lock()
+                .unwrap()
+                .get(&crate::deferral::key(&displaced_path))
+                .is_some_and(|cur| Arc::ptr_eq(cur, &replacement_entry)),
+            "displaced TombstonedDir::unmade_marked must keep replacement's exact left_unmade Arc"
         );
         assert!(
             unmade_marked_host_on(&host, &displaced_path).unwrap(),
             "displaced TombstonedDir::unmade_marked must not evict replacement's left_unmade entry"
         );
         drop(locked_orig);
+
+        // Board 16814 / review 960 #5488: an `Unverified` entry for the same `(dev, ino)` must
+        // report an indeterminate-identity error rather than accepting a potentially recycled
+        // inode, while a different `(dev, ino)` still returns `Ok(false)` and evicts it.
+        let unverified_path = temp.path().join("unverified-unmade");
+        create_cell_dir(&unverified_path).unwrap();
+        let (unv_dev, unv_ino) = host_dir_inode(&unverified_path).unwrap().unwrap();
+        host.left_unmade.lock().unwrap().insert(
+            crate::deferral::key(&unverified_path),
+            Arc::new(LeftUnmadeEntry {
+                dev: unv_dev,
+                ino: unv_ino,
+                guard: LeftUnmadeGuard::Unverified,
+            }),
+        );
+        assert!(
+            unmade_marked_host_on(&host, &unverified_path).is_err(),
+            "Unverified entry matching (dev, ino) must return an error rather than assuming unmade"
+        );
+        assert!(
+            host.left_unmade.lock().unwrap().contains_key(&crate::deferral::key(&unverified_path)),
+            "indeterminate Unverified lookup must retain entry"
+        );
+        let unv_replacement = temp.path().join("unverified-unmade.new");
+        create_cell_dir(&unv_replacement).unwrap();
+        host_fs::remove_dir_all(&unverified_path).unwrap();
+        host_fs::rename(&unv_replacement, &unverified_path).unwrap();
+        assert!(
+            !unmade_marked_host_on(&host, &unverified_path).unwrap(),
+            "distinct replacement inode must evict Unverified entry and return false"
+        );
 
         // Board 16814: when the filesystem exposes inode generation (`FS_IOC_GETVERSION`), a
         // mismatched generation for the exact same `(dev, ino)` must not be classified unmade
