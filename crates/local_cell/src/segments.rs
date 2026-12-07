@@ -1231,16 +1231,25 @@ impl<F: File> Segments<F> {
         // cladefs: keep at most `FULL_OPEN_LIMIT` full segments' raw handles open between commits
         // so unbounded writes between commits never exhaust `RLIMIT_NOFILE` (board 12887). Run
         // eviction BEFORE `create_open` so retrying after a transient writeback/EMFILE fault frees
-        // a descriptor before opening the next segment, and scan only `full_open` so eviction stays
-        // O(1) on healthy disks (board 15159, review 949 #5461/#5463).
+        // a descriptor before opening the next segment, scan only `full_open` so eviction stays
+        // O(1) on healthy disks (board 15159, review 949 #5461/#5463), and never evict a segment
+        // with outstanding write reservations (`writers > 0`) so a writer dropping its clone is
+        // never the last handle triggering `Shared::closed()` on ENOSPC (review 952 #5475).
         if self.full_open.len() >= FULL_OPEN_LIMIT {
             let excess = self.full_open.len() + 1 - FULL_OPEN_LIMIT;
-            let candidates: Vec<SegmentId> = self.full_open.iter().copied().take(excess).collect();
+            let candidates: Vec<SegmentId> = self
+                .full_open
+                .iter()
+                .copied()
+                .filter(|id| self.tracked.get(id).is_none_or(|s| s.writers == 0))
+                .take(excess)
+                .collect();
             for evict in candidates {
-                if let Some(Phase::Full { raw, .. }) =
-                    self.tracked.get_mut(&evict).map(|s| &mut s.phase)
+                if let Some(segment) = self.tracked.get_mut(&evict)
+                    && let Phase::Full { raw, .. } = &mut segment.phase
                     && let Some(handle) = raw.as_ref()
                 {
+                    debug_assert_eq!(segment.writers, 0);
                     match handle.file().write_back(0, u64::MAX) {
                         Ok(()) => {
                             *raw = None;
@@ -1457,6 +1466,7 @@ impl<F: File> Segments<F> {
         }
         self.raw_open
             .iter()
+            .filter(|(number, _)| self.tracked.get(number).is_none_or(|s| s.writers == 0))
             .take(excess)
             .map(|(&number, handle)| (number, Arc::clone(handle)))
             .collect()
@@ -1465,7 +1475,9 @@ impl<F: File> Segments<F> {
     /// cladefs: drops the cached raw handle for framed segment `number` after its dirty pages
     /// were written back cleanly (`Self::excess_raw_handles`, review 947 #5454, review 949 #5463).
     pub fn release_raw_handle(&mut self, number: SegmentId) {
-        self.raw_open.remove(&number);
+        if self.tracked.get(&number).is_none_or(|s| s.writers == 0) {
+            self.raw_open.remove(&number);
+        }
     }
 
     /// cladefs: inline version of raw-handle eviction for the synchronous caller-thread framing
@@ -1475,7 +1487,13 @@ impl<F: File> Segments<F> {
         if excess == 0 {
             return;
         }
-        let candidates: Vec<SegmentId> = self.raw_open.keys().copied().take(excess).collect();
+        let candidates: Vec<SegmentId> = self
+            .raw_open
+            .keys()
+            .copied()
+            .filter(|id| self.tracked.get(id).is_none_or(|s| s.writers == 0))
+            .take(excess)
+            .collect();
         for number in candidates {
             if let Some(handle) = self.raw_open.get(&number) {
                 match handle.file().write_back(0, u64::MAX) {

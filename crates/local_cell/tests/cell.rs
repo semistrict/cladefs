@@ -4769,3 +4769,55 @@ async fn framed_segments_before_flush_bound_open_raw_handles_and_preserve_data()
     }
     reopened.close().await.unwrap();
 }
+
+/// Review 952 #5475: `Segments::fill` must not evict a full segment's owning raw handle while an
+/// earlier `begin_write` reservation is still outstanding (`writers > 0`); otherwise the writer
+/// finishing later drops the last handle, `Shared::closed()` discards its dirty page on a single
+/// transient `ENOSPC`, and a later read/commit silently loses the written bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_reservation_survives_full_eviction_and_enospc_on_writeback() {
+    let seg0_path = format!("{}/0000000000000", of("open-segments", CELL.id));
+    let backing = FailPathWriteDir::new(seg0_path);
+    let cache =
+        local_cell::pages::PageCache::without_flusher(local_cell::pages::Options::default());
+    let dir = local_cell::CachedDir::over(backing.clone(), cache);
+    // segment_limit() = segment_size + max_extent = 8 KiB (2 blocks per segment).
+    let options = Options {
+        max_extent: BLOCK as u64,
+        segment_size: BLOCK as u64,
+        large_extent: 32 << 10,
+        open_files: 2,
+        ..OPTIONS
+    };
+    let description = Description { block_size: BLOCK as u32, capacity: 64 << 20, cell: CELL };
+    let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+
+    // Hold an unfinished 4 KiB reservation in segment 0 (`writers == 1`).
+    let reserved = cell.begin_write(extent(1), 0, BLOCK as u64).await.unwrap();
+    // Fill segments 0, 1, and 2, pushing `full.len() == 3 > FULL_OPEN_LIMIT == 2` so `fill`
+    // attempts to evict segment 0 while `reserved` is still outstanding.
+    for seq in 2..=7u64 {
+        cell.write(extent(seq), 0, &pattern(seq as u8, 0, BLOCK)).await.unwrap();
+    }
+
+    // Arm transient ENOSPC on segment 0, finish the reserved write (dropping its cloned handle),
+    // then clear ENOSPC and commit. If `fill` evicted segment 0's owning handle, `reserved`'s
+    // drop would be the last handle and `Shared::closed()` would discard the dirty page on ENOSPC.
+    let expected = pattern(0xC3, 0, BLOCK);
+    backing.fail_write.store(true, std::sync::atomic::Ordering::Release);
+    reserved.write(&expected, 0).unwrap();
+    reserved.finish();
+    backing.fail_write.store(false, std::sync::atomic::Ordering::Release);
+
+    cell.commit(None).await.unwrap();
+    assert_eq!(
+        read(&cell, extent(1), 0, BLOCK),
+        expected,
+        "review 952 #5475: reserved extent lost bytes across full-segment eviction + ENOSPC"
+    );
+    cell.close().await.unwrap();
+    drop(cell);
+    let reopened = LocalCell::open(dir, options).unwrap();
+    assert_eq!(read(&reopened, extent(1), 0, BLOCK), expected);
+    reopened.close().await.unwrap();
+}
