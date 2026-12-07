@@ -162,6 +162,18 @@ pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Er
             incarnation
         }
     };
+    // Reap any stale staging files (e.g. `incarnation.new.*`) left in the host root by a
+    // cancelled or crashed `open_on` (review #954 #5477).
+    let mut root_dir = aio::read_dir(dir).await?;
+    while let Some(found) = root_dir.next_entry().await? {
+        let entry_path = found.path();
+        if is_staged(&entry_path)
+            && let Err(err) = aio::remove_file(&entry_path).await
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
+    }
     let host = Arc::new(Host {
         dir: dir.to_owned(),
         incarnation,
@@ -273,6 +285,14 @@ impl Host {
         Ok(aio::exists(self.accepted_path(migration)).await?)
     }
 
+    /// Syncs `accepted/` durably so a retried release observing an already-unlinked acceptance
+    /// finishes making that removal durable without unlinking any racing acceptance (review #954
+    /// #5476).
+    pub async fn sync_accepted(&self) -> Result<(), Error> {
+        aio::sync_dir(self.dir.join(ACCEPTED)).await?;
+        Ok(())
+    }
+
     /// Forgets, durably, that it accepted migration `migration`: its source let the cell go, and
     /// asks no more (board 5734). As with [`Self::forget`], releasing an acceptance already gone
     /// still syncs `accepted/` so retrying after a failed or cancelled directory sync finishes
@@ -283,8 +303,7 @@ impl Host {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
         }
-        aio::sync_dir(self.dir.join(ACCEPTED)).await?;
-        Ok(())
+        self.sync_accepted().await
     }
 
     /// The entry of the cell migration `migration` is taking here, if one is.
@@ -2091,6 +2110,15 @@ mod tests {
         assert!(
             !aio::exists(&in_flight).await.unwrap(),
             "abandoned staging file must be drained on next durable write"
+        );
+
+        // Review #954 #5477: stale `incarnation.new.*` left in the host root is reaped on open.
+        let stale_inc = dir.path().join("incarnation.new.0000000000000003");
+        aio::write(&stale_inc, b"stale").await.unwrap();
+        let _reopened = open(dir.path()).await.unwrap();
+        assert!(
+            !aio::exists(&stale_inc).await.unwrap(),
+            "stale incarnation staging file in host root must be reaped by open_on"
         );
     }
 }

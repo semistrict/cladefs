@@ -213,6 +213,15 @@ class AsyncHostFs(unittest.TestCase):
             use host_fs::*;
             use host_fs as hfs;
             use host_fs::{self, aio};
+            use {host_fs::{read as read_sync}, std::path::Path};
+            use {
+                std::io,
+                host_fs::aio,
+            };
+            use ::{
+                std::io,
+                host_fs::File,
+            };
             // sync host_fs: justified legacy import.
             use host_fs::File as SyncFile;
             use host_fs::{aio::{self, File as AioFile}, Metadata};
@@ -222,6 +231,8 @@ class AsyncHostFs(unittest.TestCase):
                 (6, "async-host-fs"),
                 (7, "async-host-fs"),
                 (8, "async-host-fs"),
+                (9, "async-host-fs"),
+                (14, "async-host-fs"),
             ])
 
 

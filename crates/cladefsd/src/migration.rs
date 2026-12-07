@@ -4041,14 +4041,18 @@ pub(super) mod target {
     /// more (board 5734). The cell noted taken first, durably ([`note_taken_held`]).
     pub(crate) async fn release(daemon: &Arc<Daemon>, migration: u64) -> Result<(), Status> {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else { return Ok(()) };
-        // Return immediately when no acceptance record exists so a premature `Release` never
+        // Return without unlinking when no acceptance record exists so a premature `Release` never
         // discards an active `Receiving` transfer or races to unlink a concurrent `host.accept`
-        // before `host.note(&taken)` runs (review 339 #2024, review 341 #2026).
+        // before `host.note(&taken)` runs (review 339 #2024, review 341 #2026), while still
+        // syncing `accepted/` so a retried `Release` after a failed directory sync makes any
+        // prior unlink durable before acknowledging (review #954 #5476).
         let Some(child) = host.accepted_cell(migration).await.map_err(journal)? else {
+            host.sync_accepted().await.map_err(|err| status("syncing accepted directory", err))?;
             return Ok(());
         };
         let _taking = taking(daemon, child).await;
         if !host.accepted(migration).await.map_err(journal)? {
+            host.sync_accepted().await.map_err(|err| status("syncing accepted directory", err))?;
             return Ok(());
         }
         // `_taking` serializes against `hand_over_on`, `abort_on`, `migrate_on`,

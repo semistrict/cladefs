@@ -305,9 +305,8 @@ SYNC_HOST_FS = re.compile(
     r"remove_dir_all\b|rename\b|hard_link\b|copy\b|canonicalize\b|sync_dir\b|"
     r"punch_hole\b|data_ranges\b|allocated\b|blocking\b|may_block\b)"
 )
-HOST_FS_USE_START = re.compile(
-    r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::)?host_fs\b"
-)
+USE_STMT_START = re.compile(r"\b(?:pub(?:\([^)]*\))?\s+)?use\s+")
+HOST_FS_PREFIX = re.compile(r"^(?:::)?host_fs\b")
 # Items from `host_fs::` that are async or pure metadata/type definitions and may be imported
 # freely in modules migrated to `host_fs::aio`. Everything else (`File`, `Flock`, `read`, `self`,
 # `*`, module aliases, etc.) is rejected so grouped/aliased imports cannot bypass the ratchet.
@@ -350,14 +349,22 @@ def _split_top_level_commas(group):
     return parts
 
 
-def _bad_host_fs_imports(use_stmt):
-    """Return disallowed imported items from a `use host_fs...;` statement."""
-    match = HOST_FS_USE_START.search(use_stmt)
+def _bad_host_fs_tree(tree):
+    """Return disallowed imported items from a Rust use-tree fragment."""
+    tree = tree.strip()
+    if not tree:
+        return []
+    if tree.startswith("::{") and tree.endswith("}"):
+        tree = tree[2:]
+    if tree.startswith("{") and tree.endswith("}"):
+        bad = []
+        for branch in _split_top_level_commas(tree[1:-1]):
+            bad.extend(_bad_host_fs_tree(branch))
+        return bad
+    match = HOST_FS_PREFIX.match(tree)
     if match is None:
         return []
-    rest = use_stmt[match.end():].strip()
-    if rest.endswith(";"):
-        rest = rest[:-1].strip()
+    rest = tree[match.end():].strip()
     if not rest.startswith("::"):
         # `use host_fs;` or `use host_fs as alias;`
         return ["host_fs"]
@@ -377,6 +384,19 @@ def _bad_host_fs_imports(use_stmt):
         if head not in ASYNC_HOST_FS_ALLOWED_IMPORTS:
             bad.append(head or item)
     return bad
+
+
+def _bad_host_fs_imports(use_stmt):
+    """Return disallowed imported items from a `use ...;` statement."""
+    if "host_fs" not in use_stmt:
+        return []
+    match = USE_STMT_START.search(use_stmt)
+    if match is None:
+        return []
+    rest = use_stmt[match.end():].strip()
+    if rest.endswith(";"):
+        rest = rest[:-1].strip()
+    return _bad_host_fs_tree(rest)
 
 
 def async_host_fs(path, text):
@@ -410,7 +430,7 @@ def async_host_fs(path, text):
             else:
                 chunks.append(code)
                 continue
-        if HOST_FS_USE_START.search(code):
+        if USE_STMT_START.search(code):
             if ";" in code:
                 use_part, code = code.split(";", 1)
                 bad = _bad_host_fs_imports(use_part)
