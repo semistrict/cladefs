@@ -141,7 +141,8 @@ The user's rule (2026-12-07): every change reaches main through a pull request o
 2. Push the branch and open a PR against `main`.
 3. Review the PR's exact range in hotbed (Agents check agents, below): `hotbed review request
    --base <merge-base with origin/main> --head <the pushed PR head's SHA>`, so no uncommitted
-   edit slips in, and a Codex reviewer through T3's `delegate_task`, at most four rounds. Triage
+   edit slips in, and a reviewer of another vendor (`gpt-6.2-astra`) through T3's `delegate_task`,
+   at most four rounds. Triage
    every finding, push the fixes to the PR's branch, and review again until the reviewed head is
    the PR's head. Link the reviews in the PR's description.
 4. Read the PR's CI. A check red from main's own breakage gets a board task, named in the PR, and
@@ -191,7 +192,7 @@ full reference; `hotbed board <command> --help` before a command you haven't use
 - **Write as your Hotbed session.** `hotbed session start` binds a session to this T3 thread or
   git worktree, and `hotbed board` acts as that bound session automatically (also auto-renewing
   its claims while the session has active `hotbed run` work). Omit `--as` unless intentionally
-  acting under a named profile, and never pass a shared generic name like `claude` or `codex`. A
+  acting under a named profile, and never pass a shared generic name like `claude`. A
   claim belongs to the actor that made it, so settle a task from the same session.
 - **IDs.** A task is cited by its board ID, in commits, comments, docs and other tasks: `board
   3012` (never `#3012`: GitHub links that to a pull request). A task from Backlog.md keeps its
@@ -439,12 +440,12 @@ Models make tests and code agree by weakening the tests, and approve their own w
   or known failures, nor take an assertion out of code; a test writer can't touch code.
 - **Load-bearing changes** (dax.c and the fs/dax.c patches, the journal and super-block, the
   extent store's and bucket's commit paths, unsafe code, atomics) get two reviews before landing:
-  the PR's hotbed review by Codex (above), and the `verifying-reviewer` agent
+  the PR's hotbed review by `gpt-6.2-astra` (above), and the `verifying-reviewer` agent
   (`.claude/agents/`), given the same instructions and recorded in hotbed against the same
   review. Both report only; a finding counts once its reproducer is written and red.
-  (`scripts/review-change.sh` runs the Codex review outside a PR, for a change not yet pushed.)
+  (`scripts/review-change.sh` runs that review outside a PR, for a change not yet pushed.)
 - **Every pull request gets a hotbed review** of its exact range before it merges (Work lands
-  on main by pull request, above): Codex `gpt-6.2-astra` by default, as the `hotbed-reviews`
+  on main by pull request, above): `gpt-6.2-astra` by default, as the `hotbed-reviews`
   skill conducts it. The head that merges is a reviewed head: after fixes, a later round reviews
   the new head (within the four rounds; rounds 3 and 4 only for what must be fixed now).
 - **Record every review in hotbed (`hotbed review`).** Before running any reviewer (load-bearing
@@ -453,7 +454,7 @@ Models make tests and code agree by weakening the tests, and approve their own w
   each reviewer record `hotbed review start <id>` → `hotbed review findings <id>` → `hotbed review
   finish <id>` (or `fail`), record `hotbed review accept`/`dismiss` for every finding as you act
   on it, and include `hotbed review link <id>` when handing off. For network-isolated read-only
-  reviewers (such as `codex exec --sandbox read-only` or a read-only `research` subagent), the
+  reviewers (such as a CLI reviewer in a read-only sandbox or a read-only `research` subagent), the
   reviewer emits a ```` ```json hotbed-findings ```` block and the caller (or
   `scripts/review-change.sh`) records it into hotbed on the reviewer's behalf.
 
