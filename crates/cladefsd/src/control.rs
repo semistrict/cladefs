@@ -1203,19 +1203,16 @@ impl Control {
         let id = cell_id(tenant, cell)?;
         let pool = Arc::clone(self.disk_pool()?);
         let host = Arc::clone(&self.daemon.host);
-        let path = cells::blocking(move || {
-            if let Some(found) = pool.find_cell(id)? {
-                return Ok(found);
-            }
-            if let Ok(ephemeral) = cladefs_core::ephemeral_host::host_on(&host)
-                && let Ok(Some(entry)) = ephemeral.entry(id)
-            {
-                return Ok(entry.path);
-            }
-            Err(Errno::ENOENT)
-        })
-        .await
-        .map_err(status)?;
+        let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
+        let path = if let Some(found) = found {
+            found
+        } else if let Ok(ephemeral) = cladefs_core::ephemeral_host::host_on(&host)
+            && let Ok(Some(entry)) = ephemeral.entry(id).await
+        {
+            entry.path
+        } else {
+            return Err(status(Errno::ENOENT));
+        };
         Ok((id, path))
     }
 }

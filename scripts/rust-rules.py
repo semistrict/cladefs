@@ -296,6 +296,44 @@ def off_host_fs(path, text):
                     "(doc-24, TASK-685.4)")
 
 
+# Synchronous host_fs operations disallowed in modules already migrated to host_fs::aio
+# (Stage 2 ratchet): allows host_fs::aio, host_fs::blocking_async, host_fs::faults, types, etc.
+SYNC_HOST_FS = re.compile(
+    r"\bhost_fs::(?:File\b|OpenOptions\b|read\b|read_to_string\b|write\b|metadata\b|"
+    r"symlink_metadata\b|exists\b|is_dir\b|is_file\b|read_dir\b|create_dir\b|"
+    r"create_dir_all\b|create_dir_all_durably\b|remove_file\b|remove_dir\b|"
+    r"remove_dir_all\b|rename\b|hard_link\b|copy\b|canonicalize\b|sync_dir\b|"
+    r"punch_hole\b|data_ranges\b|allocated\b|blocking\b|may_block\b)"
+)
+# Modules fully migrated to per-syscall `host_fs::aio`; grows as each Stage 2 subsystem lands.
+ASYNC_HOST_FS_FILES = (
+    "/cladefs_core/src/ephemeral_host.rs",
+)
+
+
+def async_host_fs(path, text):
+    """Synchronous `host_fs::*` disk calls in modules already migrated to `host_fs::aio`:
+    each syscall must go through `host_fs::aio` so MadSim can simulate per-syscall latency,
+    task interleavings, and mid-protocol crashes. Add a justifying `sync host_fs:` comment
+    only when an individual call is genuinely synchronous (e.g., an unavoidable Drop path)."""
+    posix = path.as_posix()
+    if not any(posix.endswith(suffix) for suffix in ASYNC_HOST_FS_FILES):
+        return
+    lines = text.splitlines()
+    for number, line in outside_tests(lines):
+        code = line.split("//", 1)[0]
+        hit = SYNC_HOST_FS.search(code)
+        if hit is None:
+            continue
+        above = lines[max(0, number - 1 - UNSEAMED_REASON_LINES):number]
+        if any("sync host_fs:" in near for near in above):
+            continue
+        yield Match(path, number, "async-host-fs",
+                    f"`{hit.group(0)}` is synchronous in a module migrated to `host_fs::aio`: "
+                    "use `host_fs::aio` so MadSim can interleave and crash between syscalls, "
+                    "or justify with a `sync host_fs:` comment")
+
+
 # cladefs: the crates whose code falls back silently at its peril: the daemon's, and what it is
 # built of, cladefs's own. Fuchsia's crates are upstream's; the simulations and examples are tests.
 FALLBACK_CRATES = (
@@ -589,6 +627,7 @@ def unseeded_rand(path, text):
 RULES = [
     (outside_the_seam, []),
     (off_host_fs, []),
+    (async_host_fs, []),
     (silent_fallback, []),
     (process_wide_static, []),
     (unseeded_rand, []),
