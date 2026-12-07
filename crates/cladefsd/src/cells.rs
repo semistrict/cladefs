@@ -5686,7 +5686,17 @@ async fn drain_recovered_wal_cells(
                     retry.push(cell_id);
                     continue;
                 };
-                match open_here_detailed(daemon, &path).await {
+                // Require `head.wal == Some(wal.id())` on EVERY takeover CAS attempt so a stale
+                // drainer never fences a live replacement writer that force-dropped the WAL even
+                // when a local managed directory exists on this host (review 934 #5403).
+                let local_open = attached_detailed(daemon, &path, async |keeping| {
+                    let keeping =
+                        local_cell::upload::Options { require_wal: Some(wal.id()), ..keeping };
+                    let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+                    OpenCell::open_with(&path, opening).await
+                })
+                .await;
+                match local_open {
                     Ok(open_cell) => {
                         let uploaded = open_cell.wait_uploaded().await;
                         open_cell.close().await;
