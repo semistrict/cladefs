@@ -136,4 +136,13 @@ impl Daemon {
         let keys = bucket_cell::keys::CellKeys::fresh(cell, &head, kms);
         keys.kek(generation).await.map(Some).map_err(|err| err.to_string())
     }
+
+    /// cladefs: whether `cell`'s head in the daemon's bucket is explicitly ended (`Head::FINAL`,
+    /// `head.deleted() == true`): concrete snapshot evidence used by `madsim::reopen` before
+    /// excusing `Errno::EROFS` on a shadow open (review 949 #5464).
+    pub async fn head_deleted(self: &Arc<Self>, cell: CellId) -> Result<bool, String> {
+        let bucket = crate::storage::daemon_bucket_on(self).map_err(|errno| errno.to_string())?;
+        let head = bucket_cell::head::get(&*bucket, cell).await.map_err(|err| err.to_string())?;
+        Ok(head.is_some_and(|head| head.deleted()))
+    }
 }

@@ -1181,21 +1181,32 @@ async fn compared_on(
     let after = host_fs::walk_disk(shadow.id());
     for (cell, open, _) in &opened {
         let known = decided.get(cell);
-        // A cell not durable yet is a fresh daemon's to drop (`ENOENT`, board 7420) or find given
-        // up (`EROFS`, a local fork whose parent version or cell went before its head landed,
-        // board 16816): one the workload has open says whether it is; one it closed, its close
-        // settling it, may not be yet (or may have been deleted since).
-        if let (Err(Errno::ENOENT | Errno::EROFS), None | Some(Decided { cell: false, .. })) =
-            (open, known)
-        {
+        // A cell not durable yet is a fresh daemon's to drop (`ENOENT`, board 7420): one the
+        // workload has open says whether it is; one it closed, its close settling it, may not be
+        // yet.
+        if let (Err(Errno::ENOENT), None | Some(Decided { cell: false, .. })) = (open, known) {
             continue;
         }
-        // If the live cell's uploader already failed permanently with `EROFS` or `ESTALE`
-        // (fenced, deleted, given-up fork, or stale/diverged), the fresh daemon's matching refusal
-        // agrees with the live daemon. Never excuse `EIO` or other errors that could hide recovery
-        // bugs (review 947 #5457).
-        if let Err(errno @ (Errno::EROFS | Errno::ESTALE)) = open
-            && held.cells.get(cell).and_then(|c| c.upload_failed) == Some(*errno)
+        // Only excuse `EROFS` when the snapshot bucket head itself proves the cell was ended
+        // (`head.deleted()`, e.g. a local fork given up before landing or a closed cell deleted
+        // since) and either it was not a live durable cell or the live uploader already observed
+        // `EROFS` (board 16816, review 949 #5464). For `ESTALE`, require the live uploader to
+        // agree. Never excuse `EIO` or unproven `EROFS` on a live head (review 947 #5457).
+        if let Err(Errno::EROFS) = open {
+            let live_erofs =
+                held.cells.get(cell).and_then(|c| c.upload_failed) == Some(Errno::EROFS);
+            let may_be_ended =
+                live_erofs || matches!(known, None | Some(Decided { cell: false, .. }));
+            if may_be_ended {
+                let (checking, id) = (daemon.clone(), *cell);
+                let deleted = shadow.spawn(async move { checking.head_deleted(id).await }).await;
+                if matches!(deleted, Ok(Ok(true))) {
+                    continue;
+                }
+            }
+        }
+        if let Err(Errno::ESTALE) = open
+            && held.cells.get(cell).and_then(|c| c.upload_failed) == Some(Errno::ESTALE)
         {
             continue;
         }

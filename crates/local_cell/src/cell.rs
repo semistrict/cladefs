@@ -2670,7 +2670,14 @@ impl<D: Dir> LocalCell<D> {
             // and the segments say which are running (TASK-153.8). The opening keeps their framed
             // files, if whole, or frames their raw files anew.
             if rules().close_waits_for_framings {
-                drop(self.lock_when(|state| state.segments.framings().is_empty()).await);
+                // Also wait for `!state.framing.syncing` so off-lock excess-raw writebacks finish
+                // before `close()` releases the directory claim (review 949 #5462).
+                drop(
+                    self.lock_when(|state| {
+                        state.segments.framings().is_empty() && !state.framing.syncing
+                    })
+                    .await,
+                );
             }
             // Hold `flushing` across `standing.close()` and directory unclaim so no concurrent
             // flush can still be performing I/O against the directory after ownership transfers to

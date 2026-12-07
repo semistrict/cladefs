@@ -397,16 +397,22 @@ async fn crashed(
     let seen_checkpoint = Arc::new(std::sync::Mutex::new(None::<(u64, u64)>));
     let bucket_for_ack = host.bucket();
     let (durable, _) = {
-        let dir = dir.clone();
         let acknowledge = |epoch, burst_segments: std::ops::RangeInclusive<u64>| {
             let uploaded = uploader.uploaded(epoch);
             let uploader = Arc::clone(&uploader);
-            let dir = dir.clone();
             let waiter = waiter.clone();
             let seen_checkpoint = seen_checkpoint.clone();
             let bucket = bucket_for_ack.clone();
             async move {
-                uploaded.await?;
+                let is_injected_disk_fault =
+                    |err: &upload::Failure| format!("{err:#}").contains("the file system crashed");
+                if let Err(err) = uploaded.await {
+                    assert!(
+                        is_injected_disk_fault(&err),
+                        "round {round}: unexpected uploader failure awaiting burst upload: {err:#}"
+                    );
+                    return Err(err.into());
+                }
                 // Check unconditionally that this scheduled burst itself spanned at least
                 // `CHECKPOINT_EVERY` segments before inspecting `head.checkpoint`, so an earlier
                 // unrelated burst's checkpoint cannot mask an undersized burst (review 364 #2145).
@@ -422,14 +428,12 @@ async fn crashed(
                     // Since board 16616, `uploader.uploaded(epoch)` wakes on bucket-head
                     // acknowledgement before local WAL acknowledgement runs: an injected disk
                     // failure during `acknowledge_pending` stops the uploader before its periodic
-                    // checkpoint runs (board 16813). Only treat uploader failure as an injected
-                    // disk failure when `dir.has_failed()` confirms the budget tripped; any other
-                    // failure panics immediately (review 947 #5458).
+                    // checkpoint runs (board 16813). Match the exact injected `MemDisk` failure
+                    // cause so unrelated uploader errors panic immediately (review 949 #5465).
                     if let Some(err) = uploader.failed() {
                         assert!(
-                            dir.has_failed(),
-                            "round {round}: uploader failed before checkpoint without injected \
-                             disk fault: {err}"
+                            is_injected_disk_fault(&err),
+                            "round {round}: unexpected uploader failure before checkpoint: {err:#}"
                         );
                         return Err(err.into());
                     }
