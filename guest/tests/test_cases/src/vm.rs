@@ -1989,15 +1989,23 @@ mod tests {
         assert!(status.success());
         assert!(!wait_api.exists(), "Firecracker::wait must remove its owned API socket");
 
-        // Review 437 #2769: if the socket path is replaced by another socket (different inode)
-        // before teardown, or if the handle never owned a socket, teardown must NOT unlink it.
+        // Review 437 #2769, board 16810: if the socket path is replaced by another socket
+        // (different inode) before teardown, or if the handle never owned a socket, teardown must
+        // NOT unlink it. Bind the replacement at a sibling path while `replaced_api` still exists
+        // and rename it over `replaced_api` so Linux ext4/tmpfs cannot recycle the freed inode.
         let mut replaced = firecracker(dir.path(), &["true"]);
         let replaced_api = dir.path().join("replaced.api");
         drop(UnixListener::bind(&replaced_api).unwrap());
         replaced.api = replaced_api.clone();
         replaced.api_inode = socket_inode(&replaced_api).unwrap();
-        std::fs::remove_file(&replaced_api).unwrap();
-        let replacement_listener = UnixListener::bind(&replaced_api).unwrap();
+        let replacement_stage = dir.path().join("replaced.api.new");
+        let replacement_listener = UnixListener::bind(&replacement_stage).unwrap();
+        let replacement_inode = socket_inode(&replacement_stage).unwrap();
+        assert_ne!(
+            replacement_inode, replaced.api_inode,
+            "staged replacement socket must have a distinct inode"
+        );
+        std::fs::rename(&replacement_stage, &replaced_api).unwrap();
         let _ = replaced.wait().unwrap();
         assert!(
             replaced_api.exists(),

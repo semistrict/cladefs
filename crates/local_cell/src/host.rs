@@ -22,6 +22,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// once (board 744, board 2944, sqlite density).
 pub(crate) const FLUSH_TURNS: usize = 32;
 
+/// Directory identity recorded in [`Host::left_unmade`]: `(dev, ino)` plus the Linux inode
+/// generation (`FS_IOC_GETVERSION`) when the underlying filesystem supports it, so an out-of-band
+/// directory replacement at the same path—even when the filesystem recycles `(dev, ino)`
+/// immediately—is not misclassified as unmade (review 446 #2819, board 16814).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LeftUnmadeId {
+    dev: u64,
+    ino: u64,
+    generation: Option<u32>,
+}
+
 /// Explicit per-host state for `local_cell` (board 10962): owns the `bucket_cell::Host`, page
 /// cache, directory locks/claims, disk footprints, uploader count, bucket Tokio runtime,
 /// durability lag histogram, staged commit buffer budget, failed-making unmade set, unpacked
@@ -36,7 +47,7 @@ pub struct Host {
     pub(crate) bucket_threads: std::sync::atomic::AtomicUsize,
     pub(crate) durability_lags: Mutex<crate::durability::Lags>,
     pub(crate) hot_budget: Arc<crate::hot_budget::HotBudget>,
-    pub(crate) left_unmade: Mutex<HashMap<PathBuf, Option<(u64, u64)>>>,
+    pub(crate) left_unmade: Mutex<HashMap<PathBuf, Option<LeftUnmadeId>>>,
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
     pub(crate) flush_turns: tokio::sync::Semaphore,
@@ -337,6 +348,7 @@ pub fn create_host_at_version(
 pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
     // cladefs: its durability deferred, its `UNMADE` file goes as it settles (board 7420).
     if crate::deferral::of_on(host, path).is_some_and(|deferral| deferral.mark_made()) {
+        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(path));
         return Ok(());
     }
     let dir = HostDir::new_on(host, path)?;
@@ -344,7 +356,12 @@ pub fn made_host_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         removed => removed,
     };
-    made.and_then(|()| dir.sync_dir("")).with_context(|| format!("making {} whole", path.display()))
+    made.and_then(|()| dir.sync_dir(""))
+        .with_context(|| format!("making {} whole", path.display()))?;
+    // Clear any stale `left_unmade` entry for `path` (e.g. if an earlier failed directory was
+    // removed out-of-band and a new cell was created on a recycled inode; board 16814).
+    host.left_unmade.lock().unwrap().remove(&crate::deferral::key(path));
+    Ok(())
 }
 
 /// [`made_host_on`] on the process's default host outside `madsim`.
@@ -503,26 +520,99 @@ pub fn host_dir_inode(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
     }
 }
 
+#[cfg(all(unix, not(madsim)))]
+fn left_unmade_id_of_path(path: &Path) -> std::io::Result<Option<LeftUnmadeId>> {
+    use std::os::fd::AsRawFd as _;
+
+    match open_dir_fd(path) {
+        Ok(Some(fd)) => {
+            let (dev, ino, _) = fstat_dev_ino_nlink(fd.as_raw_fd())?;
+            let generation = match dir_inode_generation(fd.as_raw_fd()) {
+                Ok(generation) => generation,
+                Err(err) => {
+                    log::warn!(
+                        "cladefs: reading inode generation of {} for left_unmade: {err}",
+                        path.display()
+                    );
+                    None
+                }
+            };
+            Ok(Some(LeftUnmadeId { dev, ino, generation }))
+        }
+        Ok(None) => Ok(None),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => Ok(None),
+        Err(err) => {
+            // Fall back to `symlink_metadata` when the directory cannot be opened (e.g. `EACCES`
+            // or `EMFILE`), preserving `(dev, ino)` tracking without a generation number.
+            log::warn!("cladefs: opening {} for left_unmade: {err}", path.display());
+            Ok(host_dir_inode(path)?.map(|(dev, ino)| LeftUnmadeId { dev, ino, generation: None }))
+        }
+    }
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn left_unmade_id_of_fd(
+    fd: std::os::fd::RawFd,
+    (dev, ino): (u64, u64),
+    path: &Path,
+) -> LeftUnmadeId {
+    let generation = match dir_inode_generation(fd) {
+        Ok(generation) => generation,
+        Err(err) => {
+            log::warn!(
+                "cladefs: reading inode generation of {} for left_unmade: {err}",
+                path.display()
+            );
+            None
+        }
+    };
+    LeftUnmadeId { dev, ino, generation }
+}
+
 fn left_unmade_matches(host: &Host, path: &Path) -> std::io::Result<bool> {
     let key = crate::deferral::key(path);
     let recorded = host.left_unmade.lock().unwrap().get(&key).copied();
     let Some(want) = recorded else { return Ok(false) };
     #[cfg(all(unix, not(madsim)))]
     {
-        match (want, host_dir_inode(path)?) {
-            (Some(want_id), Some(got_id)) if want_id == got_id => Ok(true),
-            (Some(_), _) => {
-                // Path vanished or was replaced by a different directory inode: drop stale entry
-                // so a replacement cell is never misclassified as unmade (review 446 #2819).
-                let mut left = host.left_unmade.lock().unwrap();
-                if left.get(&key).copied() == Some(want) {
-                    left.remove(&key);
+        use std::os::fd::AsRawFd as _;
+
+        let Some(want_id) = want else {
+            return Ok(host_dir_inode(path)?.is_some());
+        };
+        let matched = match host_dir_inode(path)? {
+            Some((dev, ino)) if (dev, ino) == (want_id.dev, want_id.ino) => {
+                if let Some(want_gen) = want_id.generation {
+                    match open_dir_fd(path) {
+                        Ok(Some(fd)) => {
+                            let (fd_dev, fd_ino, _) = fstat_dev_ino_nlink(fd.as_raw_fd())?;
+                            (fd_dev, fd_ino) == (want_id.dev, want_id.ino)
+                                && dir_inode_generation(fd.as_raw_fd())? == Some(want_gen)
+                        }
+                        Ok(None) => false,
+                        Err(err)
+                            if matches!(err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) =>
+                        {
+                            false
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    true
                 }
-                Ok(false)
             }
-            (None, Some(_)) => Ok(true),
-            (None, None) => Ok(false),
+            _ => false,
+        };
+        if !matched {
+            // Path vanished or was replaced by a different directory inode or generation: drop
+            // stale entry so a replacement cell is never misclassified as unmade (review 446
+            // #2819, board 16814).
+            let mut left = host.left_unmade.lock().unwrap();
+            if left.get(&key).copied() == Some(want) {
+                left.remove(&key);
+            }
         }
+        Ok(matched)
     }
     #[cfg(not(all(unix, not(madsim))))]
     {
@@ -547,22 +637,24 @@ pub fn left_unmade_with_ownership_on(
 ) {
     use host_fs::OpenOptionsExt as _;
     use std::io::Write as _;
-    // Bind the in-memory entry to the directory's current `(dev, ino)` so a later replacement at
-    // `path` is never misclassified as unmade (review 446 #2819).
-    let inode = match host_dir_inode(path) {
-        Ok(inode) => inode,
-        Err(err) => {
-            log::warn!("cladefs: statting {} for left_unmade: {err}", path.display());
-            None
-        }
-    };
+    // Bind the in-memory entry to the directory's current `(dev, ino, generation)` so a later
+    // replacement at `path`—even on a recycled inode—is never misclassified as unmade (review 446
+    // #2819, board 16814).
     #[cfg(all(unix, not(madsim)))]
-    if let Some(id) = inode {
-        host.left_unmade.lock().unwrap().insert(crate::deferral::key(path), Some(id));
+    {
+        let inode = match left_unmade_id_of_path(path) {
+            Ok(inode) => inode,
+            Err(err) => {
+                log::warn!("cladefs: statting {} for left_unmade: {err}", path.display());
+                None
+            }
+        };
+        if let Some(id) = inode {
+            host.left_unmade.lock().unwrap().insert(crate::deferral::key(path), Some(id));
+        }
     }
     #[cfg(not(all(unix, not(madsim))))]
     {
-        let _ = inode;
         host.left_unmade.lock().unwrap().insert(crate::deferral::key(path), None);
     }
     let marked = (|| -> std::io::Result<()> {
@@ -1766,10 +1858,8 @@ fn discard_created_unmade_dir_unix(
             })
             .unwrap_or(false);
             if still_ours {
-                host.left_unmade
-                    .lock()
-                    .unwrap()
-                    .insert(crate::deferral::key(cell_dir), Some(expected_inode));
+                let id = left_unmade_id_of_fd(dir_fd.as_raw_fd(), expected_inode, cell_dir);
+                host.left_unmade.lock().unwrap().insert(crate::deferral::key(cell_dir), Some(id));
             }
         }
     }
@@ -1840,10 +1930,8 @@ pub fn preserve_created_unmade_with_store_on(
         })
         .unwrap_or(false);
         if still_ours {
-            host.left_unmade
-                .lock()
-                .unwrap()
-                .insert(crate::deferral::key(cell_dir), Some(expected_inode));
+            let id = left_unmade_id_of_fd(dir_fd.as_raw_fd(), expected_inode, cell_dir);
+            host.left_unmade.lock().unwrap().insert(crate::deferral::key(cell_dir), Some(id));
         }
         true
     }
@@ -2585,15 +2673,28 @@ impl TombstonedDir {
             if fstatat_exists(self.raw_fd(), c"store.deleted")? {
                 return Ok(false);
             }
-            if host
-                .left_unmade
-                .lock()
-                .unwrap()
-                .get(&crate::deferral::key(&self.path))
-                .copied()
-                .is_some_and(|want| want.is_none_or(|id| id == self.id))
-            {
-                return Ok(true);
+            let key = crate::deferral::key(&self.path);
+            let recorded = host.left_unmade.lock().unwrap().get(&key).copied();
+            if let Some(want) = recorded {
+                let matched = match want {
+                    None => true,
+                    Some(want_id) if (want_id.dev, want_id.ino) == self.id => {
+                        match want_id.generation {
+                            Some(want_gen) => {
+                                dir_inode_generation(self.raw_fd())? == Some(want_gen)
+                            }
+                            None => true,
+                        }
+                    }
+                    Some(_) => false,
+                };
+                if matched {
+                    return Ok(true);
+                }
+                let mut left = host.left_unmade.lock().unwrap();
+                if left.get(&key).copied() == Some(want) {
+                    left.remove(&key);
+                }
             }
             if crate::deferral::made_here_on(host, &self.path) {
                 return Ok(false);
@@ -3024,6 +3125,54 @@ fn flock_exclusive_nb(fd: std::os::fd::RawFd) -> std::io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn dir_inode_generation(fd: std::os::fd::RawFd) -> std::io::Result<Option<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux UAPI `<linux/fs.h>`: `FS_IOC_GETVERSION = _IOR('v', 1, long)`.
+        // Linux filesystems (ext4, xfs, btrfs, f2fs) write `inode->i_generation` as a 32-bit
+        // `c_int`, while the ioctl number encodes `sizeof(c_long)`. Use a `c_long`-sized/aligned
+        // union so neither 4-byte nor 8-byte writes can overrun.
+        const IOC_READ: u32 = 2;
+        const FS_IOC_GETVERSION: u32 = (IOC_READ << 30)
+            | ((std::mem::size_of::<libc::c_long>() as u32) << 16)
+            | ((b'v' as u32) << 8)
+            | 1;
+        #[repr(C)]
+        union GetVersionBuf {
+            long: libc::c_long,
+            int: libc::c_int,
+        }
+        let mut buf = GetVersionBuf { long: 0 };
+        // SAFETY: `fd` is a valid open directory descriptor; `buf` has the size and alignment of
+        // `libc::c_long` and is zero-initialized.
+        if unsafe { libc::ioctl(fd, FS_IOC_GETVERSION as _, &raw mut buf.long) } == 0 {
+            // SAFETY: `buf` was initialized and written by `FS_IOC_GETVERSION`.
+            return Ok(Some(unsafe { buf.int } as u32));
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(
+                libc::ENOTTY
+                    | libc::EOPNOTSUPP
+                    | libc::EINVAL
+                    | libc::ENOSYS
+                    | libc::EPERM
+                    | libc::EACCES
+            )
+        ) {
+            return Ok(None);
+        }
+        Err(err)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        Ok(None)
+    }
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -4068,14 +4217,24 @@ mod tests {
         left_unmade_on(&host, &path);
         assert!(host.left_unmade.lock().unwrap().contains_key(&crate::deferral::key(&path)));
 
-        // Review 446 #2819: replacing a `left_unmade` path with a new directory inode must NOT
-        // classify the replacement directory as unmade.
+        // Review 446 #2819, board 16814: replacing a `left_unmade` path with a new directory inode
+        // must NOT classify the replacement directory as unmade. Stage the replacement directory
+        // before removing the original so the kernel assigns a distinct `(dev, ino)` even on
+        // filesystems that recycle freed inodes immediately (ext4/tmpfs).
         let replaced = temp.path().join("replaced-unmade");
         create_cell_dir(&replaced).unwrap();
+        let orig_inode = host_dir_inode(&replaced).unwrap().unwrap();
         left_unmade_on(&host, &replaced);
         assert!(unmade_marked_host_on(&host, &replaced).unwrap());
+        let replacement = temp.path().join("replaced-unmade.new");
+        create_cell_dir(&replacement).unwrap();
+        let new_inode = host_dir_inode(&replacement).unwrap().unwrap();
+        assert_ne!(
+            orig_inode, new_inode,
+            "staged replacement directory must have a distinct inode"
+        );
         host_fs::remove_dir_all(&replaced).unwrap();
-        create_cell_dir(&replaced).unwrap();
+        host_fs::rename(&replacement, &replaced).unwrap();
         host_fs::write(replaced.join(DESCRIPTION), b"cell=1").unwrap();
         assert!(
             !unmade_marked_host_on(&host, &replaced).unwrap(),
@@ -4084,6 +4243,62 @@ mod tests {
         assert!(
             !unmade_host_on(&host, &replaced).unwrap(),
             "replacement inode with store must not be classified unmade"
+        );
+
+        // Board 16814: when the filesystem exposes inode generation (`FS_IOC_GETVERSION`), a
+        // mismatched generation for the exact same `(dev, ino)` must not be classified unmade and
+        // must evict the stale entry (both via path lookup and via `TombstonedDir::unmade_marked`).
+        let recycled = temp.path().join("recycled-unmade");
+        create_cell_dir(&recycled).unwrap();
+        let recycled_id = left_unmade_id_of_path(&recycled).unwrap().unwrap();
+        if let Some(generation) = recycled_id.generation {
+            let stale_id = LeftUnmadeId {
+                dev: recycled_id.dev,
+                ino: recycled_id.ino,
+                generation: Some(generation.wrapping_add(1)),
+            };
+            host.left_unmade
+                .lock()
+                .unwrap()
+                .insert(crate::deferral::key(&recycled), Some(stale_id));
+            assert!(
+                !unmade_marked_host_on(&host, &recycled).unwrap(),
+                "same (dev, ino) with mismatched generation must not be classified unmade"
+            );
+            assert!(
+                !host.left_unmade.lock().unwrap().contains_key(&crate::deferral::key(&recycled)),
+                "mismatched generation must evict stale left_unmade entry"
+            );
+
+            host.left_unmade
+                .lock()
+                .unwrap()
+                .insert(crate::deferral::key(&recycled), Some(stale_id));
+            let locked = TombstonedDir::lock_on(&host, &recycled).unwrap().unwrap();
+            assert!(
+                !locked.unmade_marked(&host).unwrap(),
+                "TombstonedDir::unmade_marked must reject mismatched generation for same (dev, ino)"
+            );
+            drop(locked);
+            assert!(
+                !host.left_unmade.lock().unwrap().contains_key(&crate::deferral::key(&recycled)),
+                "TombstonedDir::unmade_marked must evict stale left_unmade entry on mismatch"
+            );
+        }
+        // Also verify `made_host_on` clears `left_unmade` on the same inode unconditionally.
+        let made_after = temp.path().join("made-after-unmade");
+        create_cell_dir(&made_after).unwrap();
+        host_fs::write(made_after.join(DESCRIPTION), b"cell=3").unwrap();
+        left_unmade_on(&host, &made_after);
+        assert!(unmade_marked_host_on(&host, &made_after).unwrap());
+        made_host_on(&host, &made_after).unwrap();
+        assert!(
+            !unmade_marked_host_on(&host, &made_after).unwrap(),
+            "made_host_on must clear left_unmade on the same inode"
+        );
+        assert!(
+            !unmade_host_on(&host, &made_after).unwrap(),
+            "made_host_on with store must not remain classified unmade"
         );
 
         fail::cfg("local_cell::sync_parent_after_rmdir", "1*return").unwrap();
