@@ -1965,9 +1965,20 @@ fn poll_events(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> std::io::Re
     Ok(rc > 0)
 }
 
+/// Length in bytes of the little-endian `u64` connection generation prefix sent at the start of
+/// each stream when [`Config::shared_session`] is enabled.
+///
+/// Each logical client connection chooses a strictly increasing non-zero generation so parallel
+/// channels for the same client join one [`Session`] while a reconnecting client immediately starts
+/// a fresh [`Session`] (and shuts down any lingering streams from the prior generation) without
+/// racing asynchronous EOF delivery on old streams.
+pub const SHARED_SESSION_GEN_LEN: usize = 8;
+
 struct SharedSessionState {
+    current_gen: u64,
     active_streams: usize,
     session: Option<Arc<Session>>,
+    active_sockets: Vec<Arc<OwnedFd>>,
 }
 
 struct SharedSessionPool {
@@ -1977,33 +1988,78 @@ struct SharedSessionPool {
 
 struct SharedSessionLease {
     pool: Arc<SharedSessionPool>,
+    generation: u64,
     session: Arc<Session>,
+    sock: Arc<OwnedFd>,
 }
 
 impl SharedSessionPool {
     fn new(export: Arc<ExportRoot>) -> Self {
-        Self { export, state: Mutex::new(SharedSessionState { active_streams: 0, session: None }) }
+        Self {
+            export,
+            state: Mutex::new(SharedSessionState {
+                current_gen: 0,
+                active_streams: 0,
+                session: None,
+                active_sockets: Vec::new(),
+            }),
+        }
     }
 
-    fn acquire(self: &Arc<Self>) -> SharedSessionLease {
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.active_streams = st.active_streams.saturating_add(1);
-        let session = st
-            .session
-            .get_or_insert_with(|| Arc::new(Session::new(Arc::clone(&self.export))))
-            .clone();
-        SharedSessionLease { pool: Arc::clone(self), session }
+    fn acquire(
+        self: &Arc<Self>,
+        generation: u64,
+        sock: Arc<OwnedFd>,
+    ) -> Result<SharedSessionLease, i32> {
+        if generation == 0 {
+            return Err(libc::EINVAL);
+        }
+        let (session, stale_sockets) = {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if generation < st.current_gen {
+                return Err(libc::ECONNRESET);
+            }
+            if generation > st.current_gen {
+                let old_socks = std::mem::take(&mut st.active_sockets);
+                let fresh = Arc::new(Session::new(Arc::clone(&self.export)));
+                st.current_gen = generation;
+                st.active_streams = 1;
+                st.session = Some(Arc::clone(&fresh));
+                st.active_sockets.push(Arc::clone(&sock));
+                (fresh, old_socks)
+            } else {
+                st.active_streams = st.active_streams.saturating_add(1);
+                let existing = st
+                    .session
+                    .get_or_insert_with(|| Arc::new(Session::new(Arc::clone(&self.export))))
+                    .clone();
+                st.active_sockets.push(Arc::clone(&sock));
+                (existing, Vec::new())
+            }
+        };
+        // Shut down lingering sockets from the superseded generation outside the pool lock so
+        // their worker threads exit immediately and release old OS FDs.
+        for old in stale_sockets {
+            // SAFETY: `old` is kept open by `Arc<OwnedFd>` for the duration of `shutdown`.
+            unsafe {
+                libc::shutdown(old.as_raw_fd(), libc::SHUT_RDWR);
+            }
+        }
+        Ok(SharedSessionLease { pool: Arc::clone(self), generation, session, sock })
     }
 }
 
 impl Drop for SharedSessionLease {
     fn drop(&mut self) {
         let mut st = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.active_streams = st.active_streams.saturating_sub(1);
-        if st.active_streams == 0 {
-            // Drop the mounted session and all its FDIDs once the last stream disconnects so a
-            // subsequent client (or reconnect) can Mount cleanly without EBUSY.
-            st.session = None;
+        st.active_sockets.retain(|s| !Arc::ptr_eq(s, &self.sock));
+        if st.current_gen == self.generation {
+            st.active_streams = st.active_streams.saturating_sub(1);
+            if st.active_streams == 0 {
+                // Drop the mounted session and all its FDIDs once the last stream of the current
+                // generation disconnects so OS FDs are released promptly even before a reconnect.
+                st.session = None;
+            }
         }
     }
 }
@@ -2056,18 +2112,30 @@ pub fn serve_listener(
         // SAFETY: `client_fd` is a newly accepted valid file descriptor.
         let stream = Arc::new(unsafe { OwnedFd::from_raw_fd(client_fd) });
         let stream_w = Arc::clone(&stream);
-        let shared_lease = shared_pool.as_ref().map(SharedSessionPool::acquire);
-        let session = match &shared_lease {
-            Some(lease) => Arc::clone(&lease.session),
-            None => Arc::new(Session::new(Arc::clone(&export))),
-        };
+        let pool_w = shared_pool.clone();
+        let export_w = Arc::clone(&export);
         let stop_clone = Arc::clone(&stop);
         let done = Arc::new(AtomicBool::new(false));
         let done_worker = Arc::clone(&done);
         let handle = std::thread::spawn(move || {
-            // Stream-level peer disconnect errors are expected; keep lease alive for stream lifetime.
-            let _ = serve_stream_fd(stream_w, session, stop_clone);
-            drop(shared_lease);
+            if let Some(pool) = pool_w {
+                let mut gen_buf = [0u8; SHARED_SESSION_GEN_LEN];
+                if let Ok(true) =
+                    read_exact_fd_or_eof(stream_w.as_raw_fd(), &mut gen_buf, &stop_clone)
+                {
+                    let generation = u64::from_le_bytes(gen_buf);
+                    if let Ok(lease) = pool.acquire(generation, Arc::clone(&stream_w)) {
+                        // Stream-level peer disconnect errors are expected; keep lease alive for
+                        // the stream's lifetime.
+                        let _ = serve_stream_fd(stream_w, Arc::clone(&lease.session), stop_clone);
+                        drop(lease);
+                    }
+                }
+            } else {
+                let session = Arc::new(Session::new(export_w));
+                // Stream-level peer disconnect errors are expected on standalone connections.
+                let _ = serve_stream_fd(stream_w, session, stop_clone);
+            }
             done_worker.store(true, Ordering::Release);
         });
         workers.push((done, stream, handle));
@@ -2457,7 +2525,8 @@ mod tests {
     }
 
     #[test]
-    fn shared_session_resets_after_disconnect_and_drains_partial_frame() {
+    fn shared_session_resets_on_new_generation_without_waiting_for_old_eof() {
+        use std::io::Write as _;
         use std::os::unix::net::{UnixListener, UnixStream};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2475,44 +2544,82 @@ mod tests {
 
         let never_stop = AtomicBool::new(false);
 
-        // First client mounts, then disconnects.
-        {
-            let c1 = UnixStream::connect(&sock_path).unwrap();
-            write_sock_frame_fd(c1.as_raw_fd(), MID_MOUNT, &[], &never_stop).unwrap();
+        let send_recv = |sock: &UnixStream, mid: Mid, payload: &[u8]| -> (Mid, Vec<u8>) {
+            write_sock_frame_fd(sock.as_raw_fd(), mid, payload, &never_stop).unwrap();
             let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
-            assert!(read_exact_fd_or_eof(c1.as_raw_fd(), &mut hdr_buf, &never_stop).unwrap());
+            assert!(read_exact_fd_or_eof(sock.as_raw_fd(), &mut hdr_buf, &never_stop).unwrap());
             let hdr = SockHeader::decode(&hdr_buf);
-            assert_eq!(hdr.mid, MID_MOUNT);
             let mut body = vec![0u8; hdr.payload_len as usize];
-            assert!(read_exact_fd_or_eof(c1.as_raw_fd(), &mut body, &never_stop).unwrap());
-        }
+            if !body.is_empty() {
+                assert!(read_exact_fd_or_eof(sock.as_raw_fd(), &mut body, &never_stop).unwrap());
+            }
+            (hdr.mid, body)
+        };
 
-        // Wait briefly for server worker to observe EOF and reset the shared session.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // 1. Client 1 (gen=1) mounts and opens a file, and intentionally KEEPS its socket open
+        //    (simulating delayed EOF on virtio-vsock) when Client 2 connects immediately.
+        let mut c1 = UnixStream::connect(&sock_path).unwrap();
+        c1.write_all(&1u64.to_le_bytes()).unwrap();
+        let (mid, body) = send_recv(&c1, MID_MOUNT, &[]);
+        assert_eq!(mid, MID_MOUNT);
+        let c1_root = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
 
-        // Second client connects and mounts cleanly without EBUSY.
-        let c2 = UnixStream::connect(&sock_path).unwrap();
-        write_sock_frame_fd(c2.as_raw_fd(), MID_MOUNT, &[], &never_stop).unwrap();
-        let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
-        assert!(read_exact_fd_or_eof(c2.as_raw_fd(), &mut hdr_buf, &never_stop).unwrap());
-        let hdr = SockHeader::decode(&hdr_buf);
-        assert_eq!(hdr.mid, MID_MOUNT);
-        let mut body = vec![0u8; hdr.payload_len as usize];
-        assert!(read_exact_fd_or_eof(c2.as_raw_fd(), &mut body, &never_stop).unwrap());
+        let mut w = Writer::new();
+        CreateCommon { dir_fd: c1_root, uid: NO_UID, gid: NO_GID, mode: 0o644 }.encode(&mut w);
+        w.u32(libc::O_RDWR as u32);
+        w.sized_bytes(b"gen1.txt").unwrap();
+        let (mid, body) = send_recv(&c1, MID_OPEN_CREATE_AT, w.as_slice());
+        assert_eq!(mid, MID_OPEN_CREATE_AT);
+        let mut c = Cursor::new(&body);
+        let _inode = Inode::decode(&mut c).unwrap();
+        let c1_open_fd = c.u64().unwrap();
 
-        // Send a 3-byte partial header and stop: listener must drain promptly.
+        // 2. Client 2 (gen=2) connects IMMEDIATELY (zero sleep, while c1 is still open):
+        //    must get a fresh Session (Mount succeeds, no EBUSY) and NOT see c1's FDIDs.
+        let mut c2_main = UnixStream::connect(&sock_path).unwrap();
+        c2_main.write_all(&2u64.to_le_bytes()).unwrap();
+        let (mid, body) = send_recv(&c2_main, MID_MOUNT, &[]);
+        assert_eq!(mid, MID_MOUNT);
+        let c2_root = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+        let mut w = Writer::new();
+        w.u64(0);
+        w.u64(c1_open_fd);
+        w.u32(16);
+        w.u32(0);
+        assert_eq!(decode_errno(send_recv(&c2_main, MID_PREAD, w.as_slice())), libc::EBADF);
+
+        // 3. A second stream for Client 2 (gen=2) joins Client 2's mounted Session: it can stat
+        //    `c2_root`, and a duplicate Mount on it returns EBUSY.
+        let mut c2_aux = UnixStream::connect(&sock_path).unwrap();
+        c2_aux.write_all(&2u64.to_le_bytes()).unwrap();
+        let mut w = Writer::new();
+        w.u64(c2_root);
+        let (mid, _) = send_recv(&c2_aux, MID_FSTAT, w.as_slice());
+        assert_eq!(mid, MID_FSTAT);
+        assert_eq!(decode_errno(send_recv(&c2_aux, MID_MOUNT, &[])), libc::EBUSY);
+
+        // 4. A late stream from stale generation 1 is rejected immediately (EOF on read).
+        let mut stale = UnixStream::connect(&sock_path).unwrap();
+        stale.write_all(&1u64.to_le_bytes()).unwrap();
+        let mut probe_hdr = [0u8; SOCK_HEADER_LEN];
+        assert!(!read_exact_fd_or_eof(stale.as_raw_fd(), &mut probe_hdr, &never_stop).unwrap());
+
+        // 5. Client 1's superseded stream was shut down by gen=2 takeover (reads EOF).
+        assert!(!read_exact_fd_or_eof(c1.as_raw_fd(), &mut probe_hdr, &never_stop).unwrap());
+
+        // 6. Send a 3-byte partial header on c2_main and stop: listener must drain promptly.
         let partial = [0x20u8, 0x00, 0x00];
-        // SAFETY: Writing 3 bytes to valid connected Unix socket `c2`.
+        // SAFETY: Writing 3 bytes to valid connected Unix socket `c2_main`.
         assert_eq!(
-            unsafe { libc::send(c2.as_raw_fd(), partial.as_ptr().cast(), partial.len(), 0) },
+            unsafe { libc::send(c2_main.as_raw_fd(), partial.as_ptr().cast(), partial.len(), 0) },
             3
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
 
         let start = std::time::Instant::now();
         stop.store(true, Ordering::Release);
         server.join().unwrap();
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
-        drop(c2);
+        drop((c1, c2_main, c2_aux, stale));
     }
 }

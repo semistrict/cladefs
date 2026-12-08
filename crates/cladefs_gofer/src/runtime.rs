@@ -16,7 +16,7 @@ use cladefs_lisafs_guest::wire::{MAX_ALLOWED_MESSAGE_SIZE, Mid, SOCK_HEADER_LEN,
 use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use unkernel_host::{DaxDevice, UnkernelVm, VmConfig, VsockStream};
 
@@ -111,6 +111,7 @@ impl GoferVm {
             vm: Arc::clone(&self.vm),
             port: self.vsock_port,
             active_client: Arc::new(AtomicBool::new(false)),
+            next_generation: AtomicU64::new(1),
         })
     }
 
@@ -153,18 +154,21 @@ impl GoferVm {
 
 /// [`RpcBackend`] opening `AF_VSOCK` streams to `cladefs-lisafsd` running inside `unkernel`.
 ///
-/// Enforces a single active LISAFS client connection at a time (matching the single guest
-/// `--shared-session` mounted filesystem); once a client disconnects and tears down its channels,
-/// a subsequent client may reconnect cleanly.
+/// Enforces a single active LISAFS client connection at a time and stamps every stream with a
+/// strictly increasing non-zero connection generation (8-byte LE prefix) so `cladefs-lisafsd
+/// --shared-session` starts a fresh `Session` immediately on reconnect without racing delayed EOF
+/// on the previous client's streams.
 pub struct VsockRpcBackend {
     vm: Arc<UnkernelVm>,
     port: u32,
     active_client: Arc<AtomicBool>,
+    next_generation: AtomicU64,
 }
 
 pub struct VsockRpcConnection {
     vm: Arc<UnkernelVm>,
     port: u32,
+    generation: u64,
     active_client: Arc<AtomicBool>,
 }
 
@@ -189,9 +193,11 @@ impl RpcBackend for VsockRpcBackend {
         {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         Ok(VsockRpcConnection {
             vm: Arc::clone(&self.vm),
             port: self.port,
+            generation,
             active_client: Arc::clone(&self.active_client),
         })
     }
@@ -201,9 +207,10 @@ impl RpcConnection for VsockRpcConnection {
     type Channel = VsockRpcChannel;
 
     fn open_channel(&self) -> io::Result<Self::Channel> {
-        let stream = self.vm.connect_vsock(self.port, CONNECT_TIMEOUT).map_err(|err| {
+        let mut stream = self.vm.connect_vsock(self.port, CONNECT_TIMEOUT).map_err(|err| {
             io::Error::other(format!("vsock connect port {}: {err:#}", self.port))
         })?;
+        stream.write_all(&self.generation.to_le_bytes())?;
         Ok(VsockRpcChannel { stream })
     }
 }
