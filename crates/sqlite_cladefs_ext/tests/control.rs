@@ -173,15 +173,11 @@ fn a_host_taking_a_cell_back_over_its_stale_copy_never_reads_it_stale() {
     assert_eq!(of_cell(c"sqlite_cladefs_sync", &b.control, &cell), 0);
     drop(on_b);
 
-    // A kept its copy, behind B's, and takes the cell back without dropping it: whatever A then
-    // reads holds B's rows, or the take or the opening fails. Never the copy's old rows alone.
-    if take(&a.control, &cell, 3, 0) != 0 {
-        return;
-    }
-    let Ok(back) = a.open(&cell) else { return };
-    if let Ok(read) = ids(&back) {
-        assert_eq!(read, (0..10).collect::<Vec<_>>(), "A read its stale copy");
-    }
+    // A kept its copy, behind B's, and takes the cell back without dropping it: the cell opens as
+    // the bucket holds it, A's copy, with no commits of its own past B's, caught up (doc-14).
+    assert_eq!(take(&a.control, &cell, 3, 0), 0);
+    let back = a.open(&cell).unwrap();
+    assert_eq!(ids(&back).unwrap(), (0..10).collect::<Vec<_>>(), "A read its stale copy");
 }
 
 #[test]

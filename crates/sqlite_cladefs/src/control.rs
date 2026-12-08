@@ -96,8 +96,9 @@ pub fn create(socket: &Path, tenant: u64, capacity: u64, flags: u32) -> Result<C
 /// (`CreateCell` with its `cell`); or, if this host has a copy already, places that copy at `token`
 /// (`PlaceCell`). `flags`: [`WAL`], [`DROP_WAL`].
 ///
-/// A copy this host kept while another host wrote the cell is behind it: drop it ([`drop_copy`]) before
-/// taking the cell back, unless this host was its last writer.
+/// A copy this host kept while another host wrote the cell opens as the bucket holds the cell, its
+/// own commits after; one whose own commits another writer moved past refuses to open (`ESTALE`):
+/// drop it ([`drop_copy`]) then, and take the cell again.
 pub fn take(
     socket: &Path,
     cell: CellId,
