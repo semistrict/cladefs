@@ -4787,6 +4787,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlite_cladefs_ext"
+version = "0.1.0"
+dependencies = [
+ "cladefs",
+ "rusqlite",
+ "sqlite_cladefs",
+ "tempfile",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -97,6 +97,52 @@ allow_other = true   # every user reaches the mount, the kernel holding each to 
 A daemon not running as root needs `user_allow_other` in `/etc/fuse.conf` for `allow_other`.
 Loop devices and `mount` need root whoever owns the file.
 
+### SQLite cells from any program (loadable extension)
+
+A program on the host keeps a SQLite database in a SQLite cell (`CELL_KIND_SQLITE`) through the
+**SQLite extension**, `libsqlite_cladefs_ext.so` (`bazel build //crates/sqlite_cladefs_ext`, board
+16879): its SQLite loads it, and it registers the VFS `cladefs`, whose databases are cells of the
+host's running daemon, named by ID. The program connects to the daemon's socket as a VM process
+does, and maps the cell's DAX window in its own memory: SQLite reads the daemon's cache's pages
+there, one copy for the host's VMs and programs, under the daemon's memory budget; each transaction
+is one commit of the cell, made local on the host's disk within 50 ms, uploaded behind, as a VM's
+are (`FSYNC_LEVEL_WAL` cells' commits wait for the host's WAL instead).
+
+```text
+file:TENANT/CELL?vfs=cladefs&socket=/run/cladefsd/vm.sock
+```
+
+- Make the cell with `CreateCell` (`kind: CELL_KIND_SQLITE`), then open it by the ID it returns,
+  written as the VM socket writes it (`TENANT/CELL`, base 32), on the socket of its tenant's VM
+  processes (`[daemon].vm_socket` for the default tenant, `Grant`'s for another). `socket` is
+  required. A cell not on this host is taken first (`PlaceCell`, then `CreateCell` with its `cell`).
+- The program is the cell's writer while it has the database open: another program, a VM, or
+  another host's opening is refused (`EBUSY`). Reads from elsewhere go to that program. Its
+  connections share one opening of the cell; the last to close lets the cell go, as a VM process
+  does as it goes. `SyncCell` waits for its commits to reach the bucket.
+- The process needs read and write access to `/dev/userfaultfd`, as a VM process does (the window's
+  faults), and the library must be the build of the host's `cladefsd`: the wire between them is not
+  frozen, and a mismatch is refused (`EPROTONOSUPPORT`). After a daemon restart, reopen.
+- WAL journal mode is refused (its log would live in memory); SQLite keeps the rollback journal,
+  which is memory too, as a commit is whole. Linux only; SQLite 3.21 or newer.
+- What goes wrong is said on the program's standard error, beside SQLite's codes.
+
+From Go, with `github.com/mattn/go-sqlite3` (cgo): SQLite needs the VFS before a database is opened
+on it, and the driver loads extensions only after opening, so load it once on a database of its own.
+It stays registered for the process:
+
+```go
+sql.Register("sqlite3_cladefs", &sqlite3.SQLiteDriver{
+	Extensions: []string{"/usr/lib/cladefs/libsqlite_cladefs_ext.so"},
+})
+loader, _ := sql.Open("sqlite3_cladefs", ":memory:")
+if err := loader.Ping(); err != nil { // registers the VFS `cladefs`
+	return err
+}
+db, err := sql.Open("sqlite3", "file:0/1k?vfs=cladefs&socket=/run/cladefsd/vm.sock&_txlock=immediate&_busy_timeout=5000")
+db.SetConnMaxIdleTime(0) // keep the cell open between queries: a reopening maps its window again
+```
+
 ## Upgrading the daemon
 
 Upgrade a host's daemon and Firecracker by draining the host: move its VMs off, then SIGTERM the
