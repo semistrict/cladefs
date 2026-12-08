@@ -297,7 +297,7 @@ A read-only state of a cell in its past, kept inside the cell. Only the cell's w
 _Avoid_: checkpoint (recovery's)
 
 **SQLite extension**:
-`libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened by ID (`file:TENANT/CELL?vfs=cladefs&socket=PATH`) as a VM process opens a cell, the program their writer, their pages the daemon's cache's mapped into its memory.
+`libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, the program their writer, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function and opens it by the name the grant gives (`file:NAME?vfs=cladefs`), a capability no SQL can make up (board 16904).
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
 
 **Mounted disk**:

@@ -4791,6 +4791,7 @@ name = "sqlite_cladefs_ext"
 version = "0.1.0"
 dependencies = [
  "cladefs",
+ "libc",
  "madsim-tokio",
  "rusqlite",
  "sqlite_cladefs",

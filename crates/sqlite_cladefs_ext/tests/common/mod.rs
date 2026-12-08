@@ -9,6 +9,7 @@
 
 use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
 use rusqlite::{Connection, OpenFlags};
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};
 
 /// The extension's shared library: where Bazel's build says (`SQLITE_CLADEFS_EXT`), or, in Cargo's,
@@ -51,15 +52,16 @@ pub fn load(entry: Option<&str>) {
     }
 }
 
-/// A new SQLite cell of the default tenant's, as a program makes one (CreateCell); or, given `cell`,
-/// the cell kept in the daemon's bucket, taken (CreateCell's `cell`).
-pub fn sqlite_cell(
+/// A new cell of the default tenant's of `kind`, as a program makes one (CreateCell); or, given
+/// `cell`, the cell kept in the daemon's bucket, taken (CreateCell's `cell`).
+pub fn make_cell(
     control: &cladefs::testing::Control,
+    kind: CellKind,
     cell: Option<cladefs::CellId>,
 ) -> cladefs::CellId {
     let request = CreateCellRequest {
         capacity: 1 << 30,
-        kind: CellKind::Sqlite as i32,
+        kind: kind as i32,
         tenant: cell.map_or(0, |cell| cell.tenant),
         cell: cell.map_or(0, |cell| cell.id),
         ..Default::default()
@@ -68,12 +70,65 @@ pub fn sqlite_cell(
     cladefs::CellId { tenant: made.tenant, id: made.cell }
 }
 
-/// The database `name` on the VFS `cladefs`, by its URI, with the daemon's `socket` if given.
-pub fn open(name: &str, socket: Option<&Path>) -> rusqlite::Result<Connection> {
-    let uri = match socket {
-        Some(socket) => format!("file:{name}?vfs=cladefs&socket={}", socket.display()),
-        None => format!("file:{name}?vfs=cladefs"),
+/// A new SQLite cell, or the one kept in the bucket taken, as [`make_cell`] makes it.
+pub fn sqlite_cell(
+    control: &cladefs::testing::Control,
+    cell: Option<cladefs::CellId>,
+) -> cladefs::CellId {
+    make_cell(control, CellKind::Sqlite, cell)
+}
+
+/// The library's function `symbol`, as a program finds it once SQLite loaded the library.
+fn function(symbol: &CStr) -> *mut std::ffi::c_void {
+    let path = CString::new(library().into_os_string().into_encoded_bytes()).unwrap();
+    // SAFETY: the library SQLite loaded already (`RTLD_NOLOAD`), which stays loaded for good.
+    let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
+    assert!(!library.is_null(), "the extension's library is not loaded: load it first");
+    // SAFETY: a lookup of a C string in a library loaded.
+    let found = unsafe { libc::dlsym(library, symbol.as_ptr()) };
+    assert!(!found.is_null(), "the library has no {symbol:?}");
+    found
+}
+
+/// The name `sqlite_cladefs_grant` gives SQLite cell `cell` of the daemon at `socket`, or its errno.
+pub fn grant(socket: &Path, cell: &str) -> Result<String, i32> {
+    type Grant = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int;
+    // SAFETY: the library's `sqlite_cladefs_grant`, of this type (include/sqlite_cladefs.h).
+    let grant = unsafe {
+        std::mem::transmute::<*mut std::ffi::c_void, Grant>(function(c"sqlite_cladefs_grant"))
     };
+    let socket = CString::new(socket.as_os_str().as_encoded_bytes()).unwrap();
+    let cell = CString::new(cell).unwrap();
+    let mut name = [0 as c_char; 33];
+    // SAFETY: C strings, and room of `name.len()` bytes.
+    match unsafe { grant(socket.as_ptr(), cell.as_ptr(), name.as_mut_ptr(), name.len()) } {
+        0 => {
+            // SAFETY: a C string `grant` wrote.
+            Ok(unsafe { CStr::from_ptr(name.as_ptr()) }.to_str().unwrap().to_owned())
+        }
+        errno => Err(errno),
+    }
+}
+
+/// Takes back `name` (`sqlite_cladefs_revoke`): 0, or its errno.
+pub fn revoke(name: &str) -> i32 {
+    type Revoke = unsafe extern "C" fn(*const c_char) -> c_int;
+    // SAFETY: the library's `sqlite_cladefs_revoke`, of this type (include/sqlite_cladefs.h).
+    let revoke = unsafe {
+        std::mem::transmute::<*mut std::ffi::c_void, Revoke>(function(c"sqlite_cladefs_revoke"))
+    };
+    let name = CString::new(name).unwrap();
+    // SAFETY: a C string.
+    unsafe { revoke(name.as_ptr()) }
+}
+
+/// The database `name` on the VFS `cladefs` (`file:NAME?vfs=cladefs`), reading in place.
+pub fn open(name: &str) -> rusqlite::Result<Connection> {
+    open_uri(&format!("file:{name}?vfs=cladefs"))
+}
+
+/// The database at `uri`, reading in place.
+pub fn open_uri(uri: &str) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(uri, OpenFlags::default())?;
     connection.execute_batch("PRAGMA mmap_size = 1073741824")?;
     Ok(connection)

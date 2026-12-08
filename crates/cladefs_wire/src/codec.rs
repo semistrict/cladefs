@@ -113,6 +113,9 @@ pub enum Request<'a> {
 pub enum Opening {
     /// To write, if it exists (no flags).
     Existing,
+    /// To write, if it exists and is a SQLite cell ([`OPEN_SQLITE`] alone, board 16904): `EINVAL`
+    /// if it is of another kind, which a SQLite VFS would read as a database.
+    ExistingSqlite,
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
     Create(u64, Kind),
@@ -318,6 +321,9 @@ impl<'a> Request<'a> {
                 payload.extend_from_slice(build.as_bytes());
                 let (flags, body) = match opening {
                     Opening::Existing => (0, OpenBody { version: VERSION, ..Default::default() }),
+                    Opening::ExistingSqlite => {
+                        (OPEN_SQLITE, OpenBody { version: VERSION, ..Default::default() })
+                    }
                     Opening::Create(capacity, kind) => {
                         let flags = OPEN_CREATE
                             | flag(*kind == Kind::Sqlite, OPEN_SQLITE)
@@ -533,6 +539,10 @@ impl<'a> Request<'a> {
                     0 => {
                         unused(&[capacity, cell, cell_version, tenant])?;
                         Opening::Existing
+                    }
+                    OPEN_SQLITE => {
+                        unused(&[capacity, cell, cell_version, tenant])?;
+                        Opening::ExistingSqlite
                     }
                     OPEN_CREATE => {
                         unused(&[cell, cell_version, tenant])?;
@@ -1834,6 +1844,7 @@ mod tests {
         let open = |opening| Request::Open { path: path.clone(), opening, build: &fields.build };
         vec![
             open(Opening::Existing),
+            open(Opening::ExistingSqlite),
             open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
             open(Opening::Create(a, Kind::Memory)),

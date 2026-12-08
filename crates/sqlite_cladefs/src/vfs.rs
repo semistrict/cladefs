@@ -7,8 +7,9 @@
 //!
 //! **Databases.** A VFS serves the databases its [`Databases`] finds: one database alone
 //! ([`register`]), whatever name SQLite opens it by, a second (`ATTACH`) refused, as a cell holds
-//! one; or the cells of the host's daemon, each by its ID (`daemon::Cells`, a loadable extension's,
-//! board 16879). A database's journals are found by their names, which are its name's.
+//! one; or the cells of the host's daemon, each by a name granted for it (`daemon::Cells`, a
+//! loadable extension's, board 16879). A database's journals are found by their names, which are
+//! its name's.
 //!
 //! **SQLite.** The VFS calls SQLite through a [`Sqlite`], the functions of the SQLite it is
 //! registered in: the copy this crate links, rusqlite's ([`Sqlite::linked`]), or, in a loadable
@@ -44,9 +45,6 @@ pub(crate) type VfsFind = unsafe extern "C" fn(*const c_char) -> *mut ffi::sqlit
 pub(crate) type VfsRegister = unsafe extern "C" fn(*mut ffi::sqlite3_vfs, c_int) -> c_int;
 /// `sqlite3_vfs_unregister`.
 pub(crate) type VfsUnregister = unsafe extern "C" fn(*mut ffi::sqlite3_vfs) -> c_int;
-/// `sqlite3_uri_parameter`.
-pub(crate) type UriParameter =
-    unsafe extern "C" fn(ffi::sqlite3_filename, *const c_char) -> *const c_char;
 
 /// The functions of SQLite's a VFS calls, of the SQLite it is registered in (see the module docs).
 #[derive(Clone, Copy)]
@@ -54,7 +52,6 @@ pub struct Sqlite {
     pub(crate) vfs_find: VfsFind,
     pub(crate) vfs_register: VfsRegister,
     pub(crate) vfs_unregister: VfsUnregister,
-    pub(crate) uri_parameter: UriParameter,
 }
 
 impl Sqlite {
@@ -69,7 +66,6 @@ impl Sqlite {
             vfs_find: ffi::sqlite3_vfs_find,
             vfs_register: ffi::sqlite3_vfs_register,
             vfs_unregister: ffi::sqlite3_vfs_unregister,
-            uri_parameter: ffi::sqlite3_uri_parameter,
         })
     }
 
@@ -80,37 +76,11 @@ impl Sqlite {
     }
 }
 
-/// A main database's file as SQLite opens it on a VFS: its name, and its URI's parameters.
-pub struct Name<'a> {
-    name: &'a str,
-    /// The name as SQLite passed it, which its URI functions take.
-    file: ffi::sqlite3_filename,
-    sqlite: &'a Sqlite,
-}
-
-impl Name<'_> {
-    /// The file's name, as SQLite opens it: the path of its URI, if it was opened by one.
-    pub fn as_str(&self) -> &str {
-        self.name
-    }
-
-    /// The value of the URI parameter `key` (`file:NAME?key=value`), if the file was opened by a
-    /// URI that has it.
-    pub fn parameter(&self, key: &str) -> Option<String> {
-        let key = CString::new(key).expect("a parameter's name, the code's own, holds no NUL");
-        // SAFETY: `file` is the name SQLite passed `xOpen` for a main database, which SQLite's URI
-        // functions take for as long as the file is open, as it is while `self` lives.
-        let value = unsafe { (self.sqlite.uri_parameter)(self.file, key.as_ptr()) };
-        // SAFETY: SQLite's value, a C string as long as the name lives, or none.
-        (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned())
-    }
-}
-
 /// Where a VFS finds the databases SQLite opens on it, and lets them go.
 pub trait Databases: Send + Sync + 'static {
     /// The database SQLite opens as the main database `name`, opened once more for it
     /// ([`Database::open_database`]), until it is given back to [`Databases::close`].
-    fn open(&self, name: &Name<'_>) -> Result<Arc<Database>, Error>;
+    fn open(&self, name: &str) -> Result<Arc<Database>, Error>;
 
     /// Closes `database` once, which [`Databases::open`] opened, for a connection that closed it.
     fn close(&self, database: Arc<Database>) -> Result<(), Error>;
@@ -124,9 +94,9 @@ pub trait Databases: Send + Sync + 'static {
 struct One(Weak<Database>);
 
 impl Databases for One {
-    fn open(&self, name: &Name<'_>) -> Result<Arc<Database>, Error> {
+    fn open(&self, name: &str) -> Result<Arc<Database>, Error> {
         let database = self.0.upgrade().context("the VFS's database is gone")?;
-        database.open_database(name.as_str())?;
+        database.open_database(name)?;
         Ok(database)
     }
 
@@ -144,8 +114,6 @@ impl Databases for One {
 struct App {
     /// The databases it serves.
     databases: &'static dyn Databases,
-    /// The SQLite it is registered in.
-    sqlite: Sqlite,
     /// The default VFS, which randomness, sleeping and the time are of.
     default: *mut ffi::sqlite3_vfs,
 }
@@ -214,7 +182,7 @@ fn install(
         bail!("a SQLite VFS named {name:?} is registered already");
     }
     // The process's, as a connection may keep calling the VFS after it is unregistered.
-    let app: &'static App = Box::leak(Box::new(App { databases, sqlite, default }));
+    let app: &'static App = Box::leak(Box::new(App { databases, default }));
     let name: &'static CStr = Box::leak(name.to_owned().into_boxed_c_str());
     let vfs = Box::leak(Box::new(ffi::sqlite3_vfs {
         iVersion: 2,
@@ -346,30 +314,29 @@ unsafe extern "C" fn x_open(
     out_flags: *mut c_int,
 ) -> c_int {
     // SAFETY: as SQLite calls it.
-    let (app, file_name) = unsafe { (app(vfs), name_of(name)) };
+    let (app, name) = unsafe { (app(vfs), name_of(name)) };
     // SAFETY: `file`, room of szOsFile bytes SQLite gives x_open: no methods until it opens.
     unsafe { (*file).pMethods = std::ptr::null() };
-    let opened = match file_name {
+    let opened = match name {
         _ if flags & ffi::SQLITE_OPEN_WAL != 0 => {
             log::warn!("sqlite_cladefs: WAL mode is refused: its log would be lost in a crash");
             return ffi::SQLITE_CANTOPEN;
         }
-        Some(file_name) if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 => {
-            let named = Name { name: &file_name, file: name, sqlite: &app.sqlite };
+        Some(name) if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 => {
             let databases = app.databases;
-            (databases.open(&named)).map(|database| Open::Database {
+            (databases.open(&name)).map(|database| Open::Database {
                 database,
                 lock: Level::None,
                 databases,
             })
         }
-        Some(file_name) if flags & ffi::SQLITE_OPEN_DELETEONCLOSE == 0 => {
+        Some(name) if flags & ffi::SQLITE_OPEN_DELETEONCLOSE == 0 => {
             let create = flags & ffi::SQLITE_OPEN_CREATE != 0;
-            let Some(database) = app.databases.find(&file_name) else {
-                log::error!("sqlite_cladefs: {file_name}: no database it is a journal of is open");
+            let Some(database) = app.databases.find(&name) else {
+                log::error!("sqlite_cladefs: {name}: no database it is a journal of is open");
                 return ffi::SQLITE_CANTOPEN;
             };
-            database.memory_file(&file_name, create).map(Open::Memory)
+            database.memory_file(&name, create).map(Open::Memory)
         }
         _ => Ok(Open::Memory(Arc::new(Mutex::new(Vec::new())))),
     };

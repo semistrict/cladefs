@@ -7,11 +7,14 @@ load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_shared_librar
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["Cargo.toml"])
+exports_files([
+    "Cargo.toml",
+    "include/sqlite_cladefs.h",
+])
 
 filegroup(
     name = "crate_files",
-    srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
+    srcs = glob(["Cargo.toml", "include/**/*", "src/**/*", "tests/**/*"], allow_empty = True),
 )
 
 # libsqlite_cladefs_ext.so: the SQLite loadable extension (board 16879).

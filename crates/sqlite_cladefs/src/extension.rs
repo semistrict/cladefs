@@ -3,11 +3,14 @@
 // found in the LICENSE file.
 
 //! cladefs: the VFS [`VFS`] registered in the SQLite that loads this crate as a loadable extension
-//! (board 16879), serving the cells the host's daemon serves, each by its ID ([`Cells`]): what
-//! `sqlite_cladefs_ext`'s shared library exports, for any program's SQLite to load, a Go
-//! program's (cgo) among them. A database opened on it is a cell of the daemon already running on
-//! the host, as a VM process opens one: its pages the daemon's cache's, mapped into the program's
-//! memory, one copy for the host's VMs and programs alike.
+//! (board 16879), serving the SQLite cells the host's daemon serves, each by a name the program
+//! granted for it ([`grant`], [`Cells`]): what `sqlite_cladefs_ext`'s shared library exports, for
+//! any program's SQLite to load, a Go program's (cgo) among them. A database opened on it is a cell
+//! of the daemon already running on the host, as a VM process opens one: its pages the daemon's
+//! cache's, mapped into the program's memory, one copy for the host's VMs and programs alike.
+//!
+//! The program grants a cell through a C function ([`grant`]), which no SQL calls, and opens it by
+//! the name it is given: SQL reaches no cell but those whose names it is given (board 16904).
 //!
 //! The extension calls that SQLite alone, through the table of its functions SQLite hands an
 //! extension's entry point (`sqlite3_api_routines`, sqlite3ext.h): never the copy this crate links,
@@ -18,14 +21,14 @@
 
 use crate::Options;
 use crate::daemon::Cells;
-use crate::vfs::{Sqlite, UriParameter, VfsFind, VfsRegister, VfsUnregister, register_permanently};
+use crate::vfs::{Sqlite, VfsFind, VfsRegister, VfsUnregister, register_permanently};
 use anyhow::{Context as _, Error, ensure};
 use rusqlite::ffi;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::transmute;
 use std::sync::{LazyLock, Mutex};
 
-/// The VFS's name: `file:TENANT/CELL?vfs=cladefs&socket=PATH`.
+/// The VFS's name: `file:NAME?vfs=cladefs`, `NAME` one [`grant`] gave.
 pub const VFS: &CStr = c"cladefs";
 
 /// The oldest SQLite the extension registers in: 3.21.0, the first to tell a VFS
@@ -41,7 +44,6 @@ mod at {
     pub const VFS_FIND: usize = 141;
     pub const VFS_REGISTER: usize = 142;
     pub const VFS_UNREGISTER: usize = 143;
-    pub const URI_PARAMETER: usize = 189;
 }
 
 /// A function of `sqlite3_api_routines`, of no type yet.
@@ -82,7 +84,6 @@ impl Sqlite {
                 vfs_find: transmute::<Raw, VfsFind>(function(api, at::VFS_FIND)?),
                 vfs_register: transmute::<Raw, VfsRegister>(function(api, at::VFS_REGISTER)?),
                 vfs_unregister: transmute::<Raw, VfsUnregister>(function(api, at::VFS_UNREGISTER)?),
-                uri_parameter: transmute::<Raw, UriParameter>(function(api, at::URI_PARAMETER)?),
             })
         }
     }
@@ -110,6 +111,9 @@ pub unsafe fn init(api: *const c_void, message: *mut *mut c_char) -> c_int {
     }
 }
 
+/// The process's: the cells it grants and opens, each once, whichever SQLite opens it.
+static CELLS: LazyLock<Cells> = LazyLock::new(|| Cells::new(Options::default()));
+
 /// Registers [`VFS`] in the SQLite whose functions `api` holds, unless it is registered already.
 ///
 /// # Safety
@@ -122,8 +126,6 @@ unsafe fn register(api: *const c_void) -> Result<(), Error> {
     // The process's: the shared library is loaded once a process, and registers the VFS once in
     // each SQLite that loads it, however many of their connections do, at once or not.
     static REGISTERING: Mutex<()> = Mutex::new(());
-    // The process's: the cells it opens, each once, whichever SQLite opens it.
-    static CELLS: LazyLock<Cells> = LazyLock::new(|| Cells::new(Options::default()));
     let _registering = REGISTERING.lock().unwrap();
     match sqlite.has_vfs(VFS) {
         true => Ok(()),
@@ -179,4 +181,73 @@ fn say_on_stderr() {
     if log::set_logger(&STDERR).is_ok() {
         log::set_max_level(log::LevelFilter::Warn);
     }
+}
+
+/// The bytes [`grant`] writes a name in at most: its digits and a NUL.
+pub const NAME_BYTES: usize = 33;
+
+/// Grants the SQLite cell `cell` (`TENANT/CELL`, base 32, as the daemon's VM socket writes it),
+/// which the daemon listening at `socket` serves, to the extension's VFS, writing the name its
+/// database opens by from then on (`file:NAME?vfs=cladefs`) in `name`, [`NAME_BYTES`] at least: the
+/// name it was granted by, if it was ([`Cells::grant`]). 0, or an errno: `EINVAL` for an argument
+/// that is no C string or no cell, `ERANGE` for room too small, `EIO` for no randomness.
+///
+/// A C function, which no SQL calls: SQL reaches no cell but those whose names it is given.
+///
+/// # Safety
+///
+/// `socket` and `cell` must be C strings, and `name` hold `len` writable bytes.
+pub unsafe fn grant(
+    socket: *const c_char,
+    cell: *const c_char,
+    name: *mut c_char,
+    len: usize,
+) -> c_int {
+    say_on_stderr();
+    // SAFETY: as the caller promises.
+    let (socket, cell) = unsafe { (text(socket), text(cell)) };
+    let (Some(socket), Some(cell)) = (socket, cell) else { return libc::EINVAL };
+    let Ok(cell) = cell.parse::<cladefs::CellId>() else { return libc::EINVAL };
+    if name.is_null() || len < NAME_BYTES {
+        return libc::ERANGE;
+    }
+    match CELLS.grant(std::path::Path::new(socket), cell) {
+        Ok(granted) => {
+            // SAFETY: `name` holds `len` bytes, at least the name's and its NUL.
+            unsafe {
+                std::ptr::copy_nonoverlapping(granted.as_ptr(), name.cast::<u8>(), granted.len());
+                *name.add(granted.len()) = 0;
+            }
+            0
+        }
+        Err(error) => {
+            log::error!("sqlite_cladefs: granting cell {cell}: {error:#}");
+            libc::EIO
+        }
+    }
+}
+
+/// Takes back the name `name` [`grant`] gave: no database opens by it from then on, but those
+/// open keep it. 0, or `ENOENT` if it gave none such, `EINVAL` if `name` is no C string.
+///
+/// # Safety
+///
+/// `name` must be a C string.
+pub unsafe fn revoke(name: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    let Some(name) = (unsafe { text(name) }) else { return libc::EINVAL };
+    match CELLS.revoke(name) {
+        true => 0,
+        false => libc::ENOENT,
+    }
+}
+
+/// `text`, a C string, as UTF-8: none if it is null or not UTF-8.
+///
+/// # Safety
+///
+/// `text` must be a C string or null.
+unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
+    // SAFETY: as the caller promises, a C string, not null.
+    (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_str().ok()).flatten()
 }

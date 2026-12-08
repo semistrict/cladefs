@@ -33,4 +33,4 @@ mod vfs;
 
 pub use block_device::{Contents, Failed, Options, Run, Window};
 pub use database::{Database, NotFound, OneDatabase};
-pub use vfs::{Databases, Name, Registration, Sqlite, register, register_permanently};
+pub use vfs::{Databases, Registration, Sqlite, register, register_permanently};

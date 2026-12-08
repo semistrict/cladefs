@@ -12,7 +12,7 @@
 mod common;
 
 use cladefs::cladefsd::Daemon;
-use common::{load, open, rows, sqlite_cell};
+use common::{grant, load, open, rows, sqlite_cell};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::Arc;
@@ -53,12 +53,12 @@ fn new_connections_open_a_cell_again_once_its_daemon_went() {
     let socket = dir.path().join("vm.sock");
     let (first, control) = host(dir.path(), "disk1", &socket);
     let cell = sqlite_cell(&control, None);
-    let name = cell.to_string();
     load(None);
+    let name = grant(&socket, &cell.to_string()).unwrap();
 
     // A connection holding the database as its daemon drains: its commits uploaded, its
     // connection to the daemon ended.
-    let stale = open(&name, Some(&socket)).unwrap();
+    let stale = open(&name).unwrap();
     stale.execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, command TEXT)").unwrap();
     for id in 0..10 {
         stale.execute("INSERT INTO log VALUES (?1, 'true')", [id]).unwrap();
@@ -68,19 +68,19 @@ fn new_connections_open_a_cell_again_once_its_daemon_went() {
     drop(runtime.block_on(first.drain(std::time::Duration::from_secs(10))));
 
     // The next daemon, at the same socket, takes the cell from the bucket: a new connection by the
-    // same URI opens it there, with what was committed.
+    // same name, which the grant ties to the socket, opens it there, with what was committed.
     let (_second, control) = host(dir.path(), "disk2", &socket);
     assert_eq!(sqlite_cell(&control, Some(cell)), cell);
-    let fresh = open(&name, Some(&socket)).unwrap();
+    let fresh = open(&name).unwrap();
     assert_eq!(rows(&fresh).unwrap(), 10);
     assert!(rows(&stale).is_err(), "a connection of the drained daemon's still answers");
 
     // The dead opening's last connection closes, letting nothing of the new go: another connection
     // shares the new opening, which a second opening would be refused (EBUSY).
     drop(stale);
-    let other = open(&name, Some(&socket)).unwrap();
+    let other = open(&name).unwrap();
     other.execute("INSERT INTO log VALUES (10, 'echo')", []).unwrap();
     assert_eq!(rows(&fresh).unwrap(), 11);
     drop((fresh, other));
-    assert_eq!(rows(&open(&name, Some(&socket)).unwrap()).unwrap(), 11);
+    assert_eq!(rows(&open(&name).unwrap()).unwrap(), 11);
 }

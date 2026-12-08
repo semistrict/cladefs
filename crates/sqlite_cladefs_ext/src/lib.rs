@@ -9,8 +9,12 @@
 //! them, their pages the daemon's cache's, mapped into the program's memory
 //! (`sqlite_cladefs::extension`).
 //!
+//! The program grants it each cell through C functions no SQL calls (`sqlite_cladefs_grant`,
+//! `sqlite_cladefs_revoke`, `include/sqlite_cladefs.h`), and opens the cell's database by the name
+//! a grant gives, which no SQL can make up (board 16904):
+//!
 //! ```text
-//! file:TENANT/CELL?vfs=cladefs&socket=/run/cladefsd/vm.sock
+//! file:NAME?vfs=cladefs
 //! ```
 //!
 //! It speaks the daemon's own wire, which is not frozen: the library goes with the cladefsd it
@@ -55,4 +59,34 @@ pub unsafe extern "C" fn sqlite3_sqlitecladefsext_init(
 ) -> c_int {
     // SAFETY: as the caller promises.
     unsafe { sqlite_cladefs::extension::init(api, message) }
+}
+
+/// Grants a SQLite cell of the host's daemon to the VFS, writing the name its database opens by
+/// (`include/sqlite_cladefs.h`, `sqlite_cladefs::extension::grant`).
+///
+/// # Safety
+///
+/// `socket` and `cell` must be C strings, and `name` hold `len` writable bytes.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_grant(
+    socket: *const c_char,
+    cell: *const c_char,
+    name: *mut c_char,
+    len: usize,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::grant(socket, cell, name, len) }
+}
+
+/// Takes back a name [`sqlite_cladefs_grant`] gave (`include/sqlite_cladefs.h`).
+///
+/// # Safety
+///
+/// `name` must be a C string.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_revoke(name: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::revoke(name) }
 }
