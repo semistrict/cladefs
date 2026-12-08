@@ -1885,10 +1885,7 @@ impl OpenCell {
         let waited = match request {
             CommitRequest::Barrier => self.within_lag().await,
             CommitRequest::Commit(Commit::Uploaded) => self.make_uploaded().await,
-            CommitRequest::Commit(Commit::Ordered) if self.waits_for_wal() => {
-                self.make_wal_durable().await
-            }
-            CommitRequest::Commit(Commit::Ordered) => self.within_lag().await,
+            CommitRequest::Commit(Commit::Ordered) => self.make_wal_durable().await,
         };
         stats::add_since(Counter::CommitWaitNs, waiting);
         waited

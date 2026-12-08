@@ -2714,6 +2714,40 @@ fn create_disk_cell(runtime: &tokio::runtime::Handle, path: &std::path::Path, ca
     );
 }
 
+/// Creates an ephemeral `Kind::Disk` cell at `path`, resizes its `BlockDevice` to `disk_size`,
+/// runs `seed`, flushes, and closes it so tests exercising async `CommitWorker` coalescing run on
+/// the host-local non-WAL disk path (`waits_for_wal() == false`, board 16921).
+fn seed_ephemeral_disk_cell<R>(
+    path: &std::path::Path,
+    disk_size: u64,
+    seed: impl FnOnce(&block_device::BlockDevice) -> R,
+) -> R {
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    runtime
+        .block_on(cladefs_core::OpenCell::create_ephemeral_closed_on(
+            &daemon.host,
+            path,
+            cladefs_core::memory::memory_capacity(disk_size),
+            cladefs_core::host_cell::DEFAULT_TENANT,
+            bucket_cell::cell::Kind::Disk,
+            &keeping,
+        ))
+        .unwrap();
+    let embed = crate::embedded::embed_at(daemon, path, tenant.memory_arena().clone());
+    let embedded = runtime.block_on(embed).unwrap();
+    let dev = storage_device::DeviceHolder::new(embedded.device().unwrap());
+    let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    blocks.resize(disk_size).unwrap();
+    let out = seed(&blocks);
+    blocks.flush().unwrap();
+    drop(blocks);
+    drop(embedded);
+    out
+}
+
 /// Creates a `Kind::Disk` cell at `path`, resizes its `BlockDevice` to `disk_size`, runs `seed`,
 /// flushes, and closes it so subsequent `embed_at` + `window.disk` attaches see the seeded image.
 fn seed_disk_cell<R>(
@@ -5079,7 +5113,7 @@ fn disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop() {
     let disk_path = versions.dir.path().join("async-ordered-disk");
     let window_size = 16 * ps;
     let initial_size = 8 * ps;
-    seed_disk_cell(&disk_path, initial_size, |blocks| {
+    seed_ephemeral_disk_cell(&disk_path, initial_size, |blocks| {
         blocks.write(0, &vec![0x01u8; (4 * ps) as usize]).unwrap();
     });
 
@@ -8384,7 +8418,7 @@ fn ordered_commit_with_discards_and_large_writes_stay_async_and_preserve_visibil
     let large_len: u64 = (5u64 << 20).next_multiple_of(ps);
     let disk_size = (large_start + large_len).next_multiple_of(nb);
     let disk_path = versions.dir.path().join("async-discard-large-disk");
-    seed_disk_cell(&disk_path, disk_size, |blocks| {
+    seed_ephemeral_disk_cell(&disk_path, disk_size, |blocks| {
         // Pre-populate nodes 0 and 1 with non-zero data so a lazy cold fault after discard would
         // expose stale data if `effective_pending_discards` missed an unflushed async discard.
         blocks.write(0, &pattern(0xDD, (2 * nb) as usize)).unwrap();

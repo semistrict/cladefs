@@ -78,10 +78,6 @@ struct Kept {
     /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
     /// so that they evict.
     cache_bytes: Option<u64>,
-    /// cladefs (board 16717): whether each host mounts a POSIX WAL volume (`[wal].dir`) at
-    /// [`wal_dir`], separate from its local JBOD root so crashes and StatefulSet PVC reattachment
-    /// can be simulated independently.
-    wal: bool,
 }
 
 impl Kept {
@@ -92,13 +88,7 @@ impl Kept {
         ephemeral: false,
         more_shards: 0,
         cache_bytes: None,
-        wal: false,
     };
-
-    /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
-    const fn wal() -> Self {
-        Self { wal: true, ..Self::NONE }
-    }
 
     /// Local disk part cache without peer sharing.
     const fn part_cache() -> Self {
@@ -234,13 +224,12 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     if kept.ephemeral {
         cfg.disk.ephemeral_journal = Some(root.join("ephemeral"));
     }
-    if kept.wal {
-        cfg.wal.dir = Some(wal_dir(root));
-        // Small 64 KiB segments so MadSim runs trigger frequent rolls, recycling, and multi-part
-        // chunking under fault injection.
-        cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
-        cfg.wal.preallocate_segments = Some(2);
-    }
+    // Every host mounts its mandatory POSIX WAL volume at `wal_dir(root)` (board 16921). Small
+    // 64 KiB segments trigger frequent rolls, recycling, and multi-part chunking under fault
+    // injection.
+    cfg.wal.dir = Some(wal_dir(root));
+    cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
+    cfg.wal.preallocate_segments = Some(2);
     if let Some(peers) = peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
         cfg.peers.peers =
@@ -1412,15 +1401,28 @@ fn a_loss(message: &str) -> bool {
 /// panic (board 14565): a take refused for a loss ([`a_loss`]), or never succeeding, which a rule
 /// search counts as a finding, as a panic it counts as none.
 async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
+    try_take_with_wal_drop(host, cell, token, false).await
+}
+
+/// Like [`try_take`], optionally retrying with `force_drop_wal = true` after repeated `WalHeld`
+/// refusals in chaos-swarm profiles where the previous owner was killed without restarting yet or
+/// had its disk permanently wiped (`profile.lose` / `profile.bursts`, board 16921).
+async fn try_take_with_wal_drop(
+    host: u8,
+    cell: u64,
+    token: u64,
+    allow_force_drop_wal: bool,
+) -> Result<(), String> {
     use cladefs::cladefsd::control::proto::DropCellRequest;
     let mut daemon = connect(host).await;
-    let taking = CreateCellRequest {
+    let mut taking = CreateCellRequest {
         capacity: 64 << 20,
         token: Some(token),
         cell,
         ..CreateCellRequest::default()
     };
     let mut last = String::new();
+    let mut wal_held_attempts = 0u32;
     for _ in 0..200 {
         match daemon.create_cell(taking.clone()).await {
             Ok(_) => return Ok(()),
@@ -1439,6 +1441,15 @@ async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
                 return Err(format!("host {host} taking cell {cell}: {}", status.message()));
             }
             Err(status) => {
+                if allow_force_drop_wal
+                    && status.code() == tonic::Code::FailedPrecondition
+                    && status.message().contains("WAL")
+                {
+                    wal_held_attempts += 1;
+                    if wal_held_attempts >= 5 {
+                        taking.force_drop_wal = true;
+                    }
+                }
                 eprintln!(
                     "host {host} taking cell {cell}: {:?} {}",
                     status.code(),
@@ -2548,9 +2559,12 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         if peers && madsim::rand::thread_rng().gen_bool(0.5) {
             meanwhile.extend(reshuffle_peers(&manager, 3));
         }
+        let allow_wal_drop = profile.bursts || profile.lose;
         let host = (round % 3) as usize;
         if let Some(cell) = cell {
-            let taking = async move { try_take(host as u8 + 1, cell, token_of(round)).await };
+            let taking = async move {
+                try_take_with_wal_drop(host as u8 + 1, cell, token_of(round), allow_wal_drop).await
+            };
             manager.spawn(taking).await.unwrap()?;
         }
         if bases {
@@ -2666,7 +2680,13 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         Ok::<_, cladefs::Errno>(())
     });
     healing.await.unwrap().map_err(|errno| format!("lifting the limits: {errno:?}"))?;
-    manager.spawn(async move { try_take(1, cell, token_of(ROUNDS)).await }).await.unwrap()?;
+    let allow_wal_drop = profile.bursts || profile.lose;
+    manager
+        .spawn(async move {
+            try_take_with_wal_drop(1, cell, token_of(ROUNDS), allow_wal_drop).await
+        })
+        .await
+        .unwrap()?;
     found(&told)?;
     // The collector's last passes, one after the other.
     if let (Some(collector), Some(passes)) = (&collector, passes) {

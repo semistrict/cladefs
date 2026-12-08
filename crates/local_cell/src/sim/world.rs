@@ -343,6 +343,8 @@ struct Host {
     /// (`bucket_cell::mirror::Mirrors`, as a routed `ObjectBucket` keeps them): its crash's to
     /// forget.
     known: bucket_cell::mirror::Mirrors,
+    /// Host-shared in-memory POSIX WAL required by `local_cell::upload` (board 16921).
+    wal: Arc<crate::posix_wal::PosixWal>,
 }
 
 impl Default for Host {
@@ -353,7 +355,8 @@ impl Default for Host {
         let keys = bucket_cell::keys::testing::host();
         let (mirrors, known) = (BTreeMap::new(), Default::default());
         let uploads = Budget::new(limits);
-        Self { disks, sessions, uploads, held, keys, mirrors, known }
+        let wal = crate::posix_wal::PosixWal::open_in_memory();
+        Self { disks, sessions, uploads, held, keys, mirrors, known, wal }
     }
 }
 
@@ -1006,8 +1009,7 @@ impl World {
             // run theirs (board 14568, `workloads::collector`).
             relocate: false,
             fetching: None,
-            wal: None,
-            fsync: bucket_cell::layout::Fsync::Ordered,
+            wal: Some(self.hosts[host].wal.clone()),
             force_drop_wal: false,
             require_wal: None,
         };

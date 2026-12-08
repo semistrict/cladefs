@@ -96,6 +96,20 @@ pub(super) async fn boot_embedded(
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
     let (home_entry, warm_bucket) = load_home_bucket_metadata(daemon).await?;
+    let home_storage = daemon.host.bucket_host().ratchet().storage();
+    let needed_storage = bucket_cell::layout::STORAGE_WAL;
+    if home_storage < needed_storage {
+        let url = config
+            .bucket
+            .url
+            .as_deref()
+            .filter(|u| !u.contains('@') && !u.contains('?'))
+            .unwrap_or("URL");
+        anyhow::bail!(
+            "home bucket storage format gate is {home_storage}, local POSIX WAL requires storage \
+             version {needed_storage}; run `cladefsctl ratchet {url}` to raise it"
+        );
+    }
     // Start home bucket conditional-write probing and initial object-ID allocation concurrently
     // with local disk / cache / peer startup, then await completion before serving control or VM
     // RPCs so the first request pays none of this setup (board 16544).
@@ -169,36 +183,38 @@ pub(super) async fn boot_embedded(
         log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
     }
 
-    let opened_wal = if let Some(dir) = &config.wal.dir {
-        let mut opts = local_cell::posix_wal::WalOptions::default();
-        if let Some(bytes) = config.wal.segment_bytes {
-            opts.segment_bytes = bytes.bytes();
-        }
-        if let Some(prealloc) = config.wal.preallocate_segments {
-            opts.preallocate_segments = prealloc;
-        }
-        if let Some(max_bytes) = config.wal.max_bytes {
-            opts.max_bytes = Some(max_bytes.bytes());
-        }
-        let wal = local_cell::posix_wal::PosixWal::open(dir, opts)
-            .await
-            .with_context(|| format!("opening POSIX WAL at {}", dir.display()))?;
-        let recovered = wal.recovered_cells().len();
-        log::info!(
-            "cladefsd: opened POSIX WAL {} at {} ({recovered} cell(s) with recovered entries)",
-            bucket_cell::layout::format_wal_uuid(wal.id()),
-            dir.display()
-        );
-        {
-            let daemon = Arc::clone(daemon);
-            let wal = Arc::clone(&wal);
-            let dir = dir.clone();
-            host_fs::blocking_async(move || daemon.set_wal(wal, &dir)).await;
-        }
-        Some(wal)
-    } else {
-        None
-    };
+    // Always open the host-shared POSIX WAL (board 16717, board 16921). When `[wal].dir` is not
+    // configured explicitly, place it deterministically at `<disks[0].path>/wal`.
+    let wal_dir = config
+        .wal
+        .dir
+        .clone()
+        .unwrap_or_else(|| config.disks[0].path.join("wal"));
+    let mut opts = local_cell::posix_wal::WalOptions::default();
+    if let Some(bytes) = config.wal.segment_bytes {
+        opts.segment_bytes = bytes.bytes();
+    }
+    if let Some(prealloc) = config.wal.preallocate_segments {
+        opts.preallocate_segments = prealloc;
+    }
+    if let Some(max_bytes) = config.wal.max_bytes {
+        opts.max_bytes = Some(max_bytes.bytes());
+    }
+    let opened_wal = local_cell::posix_wal::PosixWal::open(&wal_dir, opts)
+        .await
+        .with_context(|| format!("opening POSIX WAL at {}", wal_dir.display()))?;
+    let recovered = opened_wal.recovered_cells().len();
+    log::info!(
+        "cladefsd: opened POSIX WAL {} at {} ({recovered} cell(s) with recovered entries)",
+        bucket_cell::layout::format_wal_uuid(opened_wal.id()),
+        wal_dir.display()
+    );
+    {
+        let daemon = Arc::clone(daemon);
+        let wal = Arc::clone(&opened_wal);
+        let dir = wal_dir.clone();
+        host_fs::blocking_async(move || daemon.set_wal(wal, &dir)).await;
+    }
 
     if governed {
         let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
@@ -323,13 +339,11 @@ pub(super) async fn boot_embedded(
 
         crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
-        // Drain any cells recovered from an attached POSIX WAL (`[wal].dir`) in the background
-        // once all fallible startup steps (warm-up, socket bind, FUSE mount) have succeeded, so
-        // reattached PVCs clear `<C>head.wal = None` promptly even if no VM opens those cells on
-        // this host (board 16717).
-        if let Some(wal) = opened_wal {
-            crate::cells::spawn_wal_drainer(daemon, wal);
-        }
+        // Drain any cells recovered from the POSIX WAL in the background once all fallible startup
+        // steps (warm-up, socket bind, FUSE mount) have succeeded, so reattached PVCs clear
+        // `<C>head.wal = None` promptly even if no VM opens those cells on this host (board 16717,
+        // board 16921).
+        crate::cells::spawn_wal_drainer(daemon, opened_wal);
 
         #[cfg(not(madsim))]
         if let Some((bound_control, tenants)) = bound_control {
@@ -1827,6 +1841,8 @@ mod tests {
             config.daemon.control_socket = Some(control_sock.clone());
             config.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
             config.disk.part_cache = false;
+            config.wal.segment_bytes = Some(cladefs_config::ByteSize(64 << 10));
+            config.wal.preallocate_segments = Some(1);
             config.kms.master_key_file = Some(key_path.clone());
             config.disks.push(cladefs_config::DiskEntryConfig {
                 id: Some("disk-0".to_owned()),
@@ -2048,6 +2064,8 @@ mod tests {
             config.telemetry.zpages = Some(zpages_addr.to_string());
             config.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
             config.disk.part_cache = false;
+            config.wal.segment_bytes = Some(cladefs_config::ByteSize(64 << 10));
+            config.wal.preallocate_segments = Some(1);
             config.kms.master_key_file = Some(key_path.clone());
             config.disks.push(cladefs_config::DiskEntryConfig {
                 id: Some("disk-0".to_owned()),
@@ -2172,5 +2190,97 @@ mod tests {
                     .expect("zpages port must be free after drain"),
             );
         }
+    }
+
+    /// Board 16921: when `[wal].dir` is omitted, `boot_embedded` opens the mandatory POSIX WAL at
+    /// `<disks[0].path>/wal` and persists the same WAL UUIDv7 across restart; booting against a
+    /// home bucket whose storage format gate is below `STORAGE_WAL` (7) fails hard with ratchet
+    /// guidance.
+    #[cfg(not(madsim))]
+    #[test]
+    fn boot_defaults_wal_to_first_disk_and_requires_storage_v7() {
+        use bucket_cell::object_bucket::ObjectBucket;
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_dir = dir.path().join("disk0");
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let key_path = dir.path().join("master.key");
+        std::fs::write(&key_path, [0x42u8; 32]).unwrap();
+
+        let make_cfg = |url: &str| {
+            let mut config = cladefs_config::Config::default();
+            config.bucket.url = Some(url.to_owned());
+            config.daemon.token = Some(1);
+            config.memory.bytes = Some(cladefs_config::ByteSize(512 << 20));
+            config.disk.part_cache = false;
+            config.wal.segment_bytes = Some(cladefs_config::ByteSize(64 << 10));
+            config.wal.preallocate_segments = Some(1);
+            config.kms.master_key_file = Some(key_path.clone());
+            config.disks.push(cladefs_config::DiskEntryConfig {
+                id: Some("disk-0".to_owned()),
+                path: disk_dir.clone(),
+                cap: None,
+                headroom: None,
+                cache_cap: None,
+                dirty_budget: None,
+                placement: cladefs_config::PlacementSpec::default(),
+            });
+            config
+        };
+
+        // 1. Storage gate < 7 must fail boot with ratchet guidance before starting listeners.
+        let url_old = "memory:///boot-16921-storage-v6";
+        let old_store = Arc::new(object_store::memory::InMemory::new());
+        let old_bucket = Arc::new(ObjectBucket::new(old_store, "").unrouted());
+        let daemon_old = Daemon::new();
+        daemon_old.block_on(async {
+            let gates = formats::Gates {
+                storage: 6,
+                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+            };
+            bucket_cell::Bucket::put(
+                &*old_bucket,
+                bucket_cell::layout::FORMATS,
+                gates.encode().into(),
+                bucket_cell::bucket::PutMode::Create,
+            )
+            .await
+            .unwrap();
+        });
+        cladefs_core::host_cell::use_bucket_on(&daemon_old.host, url_old, old_bucket);
+        let err = daemon_old
+            .block_on(boot_embedded(&daemon_old, make_cfg(url_old)))
+            .expect_err("storage gate 6 must fail boot");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("storage version 7"), "got: {msg}");
+        assert!(msg.contains("cladefsctl ratchet"), "got: {msg}");
+        assert!(daemon_old.wal().is_none());
+
+        // 2. Storage gate >= 7 with `[wal].dir` omitted opens `<disks[0].path>/wal` and keeps the
+        //    same WAL UUIDv7 across restart.
+        let url = "memory:///boot-16921-default-wal";
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let d1 = Daemon::new();
+        cladefs_core::host_cell::use_bucket_on(
+            &d1.host,
+            url,
+            Arc::new(ObjectBucket::new(Arc::clone(&store), "").unrouted()),
+        );
+        d1.block_on(boot_embedded(&d1, make_cfg(url))).expect("first boot succeeds");
+        let wal_id_1 = d1.wal().expect("WAL must be opened at default path").id();
+        assert!(disk_dir.join("wal").join("wal.sb").exists());
+        d1.block_on(d1.drain(Duration::from_secs(5))).unwrap();
+        drop(d1);
+
+        let d2 = Daemon::new();
+        cladefs_core::host_cell::use_bucket_on(
+            &d2.host,
+            url,
+            Arc::new(ObjectBucket::new(store, "").unrouted()),
+        );
+        d2.block_on(boot_embedded(&d2, make_cfg(url))).expect("second boot succeeds");
+        let wal_id_2 = d2.wal().expect("WAL must reopen at default path").id();
+        assert_eq!(wal_id_1, wal_id_2, "restarted daemon must preserve default WAL UUIDv7");
+        d2.block_on(d2.drain(Duration::from_secs(5))).unwrap();
     }
 }

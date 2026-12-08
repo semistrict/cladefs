@@ -1427,6 +1427,7 @@ fn thrown_away(
     // The disk's paths are relative to its root, `/`.
     let relative = |path: &Path| path.strip_prefix("/").unwrap_or(path).to_owned();
     let cells = relative(&root.join("cells"));
+    let wal = relative(&crate::wal_dir(root));
     let kept: Vec<PathBuf> = live.open.iter().map(|dir| relative(dir)).collect();
     let pending_discards: Vec<PathBuf> =
         live.pending_version_discards.iter().map(|dir| relative(dir)).collect();
@@ -1461,11 +1462,12 @@ fn thrown_away(
             let mut names = within.components().skip(1);
             names.next().is_some_and(|cell| !cell.as_os_str().to_string_lossy().starts_with('.'))
         });
+        let of_wal = path.starts_with(&wal);
         let kept = kept.iter().any(|dir| path.starts_with(dir));
         let pending_discard = pending_discards.iter().any(|dir| path.starts_with(dir));
         let uninitialized = uninitialized_shards.iter().any(|dir| path.starts_with(dir));
         let cache_busy = busy_cache && cache_parts.iter().any(|dir| path.starts_with(dir));
-        !(of_a_cell || kept || pending_discard || uninitialized || cache_busy)
+        !(of_a_cell || of_wal || kept || pending_discard || uninitialized || cache_busy)
     });
     // A directory removed with what it held: said once.
     let mut said: Vec<&PathBuf> = Vec::new();

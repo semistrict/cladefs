@@ -34,6 +34,12 @@ pub struct Host {
     token: AtomicU64,
     /// Filtered KMS environment + TOML `[kms]`/`[buckets.<N>]` overrides (board 15645).
     kms_vars: OnceLock<Arc<extent_keys::kms::Vars>>,
+    /// Host-shared POSIX write-ahead log (`[wal]`, board 16717, board 16921).
+    wal: OnceLock<Arc<local_cell::posix_wal::PosixWal>>,
+    /// Lazy in-memory POSIX WAL used only by standalone unit tests that do not boot `cladefsd`
+    /// (board 16921). Kept separate from `wal` so explicit [`Self::set_wal`] always wins.
+    #[cfg(any(test, feature = "testing"))]
+    test_mem_wal: OnceLock<Arc<local_cell::posix_wal::PosixWal>>,
 }
 
 // SAFETY: Every field of `Host` is `Send + Sync`, verified exhaustively by
@@ -62,6 +68,9 @@ const _: () = {
             collectors,
             token,
             kms_vars,
+            wal,
+            #[cfg(any(test, feature = "testing"))]
+            test_mem_wal,
         } = h;
         assert_send_sync(weak);
         assert_send_sync(local);
@@ -76,6 +85,9 @@ const _: () = {
         assert_send_sync(collectors);
         assert_send_sync(token);
         assert_send_sync(kms_vars);
+        assert_send_sync(wal);
+        #[cfg(any(test, feature = "testing"))]
+        assert_send_sync(test_mem_wal);
     }
 };
 
@@ -105,6 +117,9 @@ impl Host {
             collectors: crate::collect::Registry::new(),
             token: AtomicU64::new(0),
             kms_vars: OnceLock::new(),
+            wal: OnceLock::new(),
+            #[cfg(any(test, feature = "testing"))]
+            test_mem_wal: OnceLock::new(),
         })
     }
 
@@ -210,5 +225,35 @@ impl Host {
 
     pub fn hydrator(&self) -> &Arc<crate::hydrate::HostHydrator> {
         &self.hydrator
+    }
+
+    /// Installs this host's opened POSIX WAL (called once during daemon boot; board 16921).
+    pub fn set_wal(&self, wal: Arc<local_cell::posix_wal::PosixWal>) {
+        let _ = self.wal.set(wal);
+    }
+
+    /// Returns this host's explicitly configured POSIX WAL, if installed.
+    pub fn wal(&self) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+        self.wal.get()
+    }
+
+    /// Returns the POSIX WAL to attach to [`local_cell::upload::Options`] when opening cells on
+    /// this host. In production builds this returns only the explicitly booted WAL (never falling
+    /// back); under `test`/`testing`, standalone unit tests that skip `boot_embedded` get a
+    /// per-host in-memory WAL backed by `MemWalStore` (board 16921).
+    pub fn wal_for_keeping(&self) -> Option<Arc<local_cell::posix_wal::PosixWal>> {
+        if let Some(wal) = self.wal.get() {
+            return Some(Arc::clone(wal));
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            Some(Arc::clone(
+                self.test_mem_wal.get_or_init(local_cell::posix_wal::PosixWal::open_in_memory),
+            ))
+        }
+        #[cfg(not(any(test, feature = "testing")))]
+        {
+            None
+        }
     }
 }

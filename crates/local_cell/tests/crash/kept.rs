@@ -104,6 +104,7 @@ impl Host {
             interval,
             checkpoint_every: CHECKPOINT_EVERY,
             relocate: false,
+            wal: Some(local_cell::posix_wal::PosixWal::open_in_memory()),
             ..upload::Options::default()
         };
         upload::open(recovering, OPTIONS, self.bucket(), (holder, options), &runtime).await

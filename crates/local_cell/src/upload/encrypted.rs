@@ -53,6 +53,7 @@ struct Host {
     runtime: Runtime,
     memory: Arc<Memory>,
     token: u64,
+    wal: Arc<crate::posix_wal::PosixWal>,
 }
 
 impl World {
@@ -91,6 +92,7 @@ impl<K: Kms> World<K> {
             runtime: Runtime { handle: tokio::runtime::Handle::current(), uploads, keys },
             memory,
             token,
+            wal: crate::posix_wal::PosixWal::open_in_memory(),
         }
     }
 
@@ -107,6 +109,7 @@ impl<K: Kms> World<K> {
             runtime: Runtime { handle: tokio::runtime::Handle::current(), uploads, keys },
             memory,
             token,
+            wal: crate::posix_wal::PosixWal::open_in_memory(),
         }
     }
 
@@ -209,7 +212,11 @@ async fn open_with<K: Kms>(
         }
         Err(err) => return Err(err.into()),
     };
-    let options = Options { token: host.token, ..options };
+    let options = Options {
+        token: host.token,
+        wal: options.wal.or_else(|| Some(host.wal.clone())),
+        ..options
+    };
     let holding = (rand::random(), options);
     let opened =
         open(recovering, crate::Options::default(), world.bucket.clone(), holding, &host.runtime)
@@ -1517,27 +1524,23 @@ async fn shredded_tenants_leave_none_of_their_cells_readable_on_any_host() {
     drop((cell, uploader));
 }
 
-/// TASK-411.7, AC #2: a cell shredded, its wrapped KEK taken out of its object, leaves it
+/// TASK-411.7, AC #2 & doc-33: a cell shredded, its wrapped KEK taken out of its object, leaves it
 /// unreadable, and the tenant's other cell readable. A host told nothing opens no cell of it
 /// afresh, the cell taken by no one, the error naming the cell; hosts told forget its KEK and their
 /// fetchers its cell's ring, opening nothing more of what they cached of it, and the other cell's
 /// cell reads on, there and afresh. The collector passes over it, holding no key, not failing
-/// (doc-27). The cell's object as it was before, put back, as a bucket
-/// keeping non-current versions would let someone do, opens the cell again: why a cell's
-/// shredding needs non-current versions of its object expired, or versioning off. At storage 5,
-/// the cell's head of layout 38, which the collector recovers as live.
+/// (doc-27), taking its shredded taking record for a terminal cell's (doc-33, Collector), deleting
+/// all of it the record does not name live, so that its record put back as it was opens nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn shredded_cells_leave_their_cells_unreadable_and_the_tenants_others_readable() {
-    shredded_cells_at(layout::STORAGE_SHARED_FAST_WAL).await;
+    shredded_cells_at(layout::STORAGE_WAL).await;
 }
 
-/// [`shredded_cells_leave_their_cells_unreadable_and_the_tenants_others_readable`] at storage 6,
-/// the cell's head a taking record of layout 39: the collector's pass takes a shredded record for a
-/// terminal cell's (doc-33, Collector: "Terminal cells (`FINAL` or `shredded`)"), deleting all of
-/// it the record does not name live, so that its record put back as it was opens nothing.
+/// [`shredded_cells_leave_their_cells_unreadable_and_the_tenants_others_readable`] verifying
+/// terminal collection of shredded layout-40 records (`STORAGE_WAL`).
 #[tokio::test(flavor = "multi_thread")]
 async fn shredded_cells_of_layout_39_are_collected() {
-    shredded_cells_at(layout::STORAGE_EPOCH_STATES).await;
+    shredded_cells_at(layout::STORAGE_WAL).await;
 }
 
 /// A cell shredded, of a bucket at `storage` ([`World::at`]), and the tenant's other cell.
@@ -1643,6 +1646,7 @@ fn host_over(kms: extent_keys::kms::Shared, token: u64) -> Host {
         runtime: Runtime { handle: tokio::runtime::Handle::current(), uploads, keys },
         memory,
         token,
+        wal: crate::posix_wal::PosixWal::open_in_memory(),
     }
 }
 

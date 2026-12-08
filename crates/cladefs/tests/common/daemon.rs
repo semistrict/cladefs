@@ -64,6 +64,7 @@ impl Daemon {
 
     fn start_inner(inner: Arc<cladefs::cladefsd::Daemon>, dir: &Path, disks: &[PathBuf]) -> Self {
         inner.configure_disks(disks).unwrap();
+        inner.configure_wal(&disks[0].join("wal"), 64 << 10, 1).unwrap();
         // Its disks governed, as a host's daemon's are, leaving a test's headroom (doc-22).
         let headroom = Some(cladefs::cladefsd::governor::DiskHeadroom::Bytes(64 << 20));
         let disk_cfg = cladefs::cladefsd::disk::DiskConfig { headroom, fixed: None };

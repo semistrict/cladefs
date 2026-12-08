@@ -22,7 +22,9 @@ use std::sync::Arc;
 /// API.
 fn host(dir: &Path, disk: &str, socket: &Path) -> (Arc<Daemon>, cladefs::testing::Control) {
     let daemon = Daemon::new();
-    daemon.configure_disks(&[dir.join(disk)]).unwrap();
+    let disk_dir = dir.join(disk);
+    daemon.configure_disks(&[disk_dir.clone()]).unwrap();
+    daemon.configure_wal(&disk_dir.join("wal"), 64 << 10, 1).unwrap();
     // The last daemon's socket, at the path the program's URIs name.
     if socket.exists() {
         std::fs::remove_file(socket).unwrap();

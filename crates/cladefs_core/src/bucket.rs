@@ -2390,7 +2390,7 @@ mod tests {
             dir.path().join("store"),
             (2 * WRITTEN, None),
             &bucket,
-            local_cell::upload::Options::default(),
+            crate::host_cell::keeping().unwrap(),
         )
         .await
         .unwrap();
@@ -3224,10 +3224,11 @@ mod tests {
         let kept = write(&open_cell, 1, &pattern(1, BLOCK)).await;
         open_cell.commit(None).await.unwrap();
         lose(&bucket, dir.path(), cell).await;
-        // Ordered before its uploader finds the cell lost, which its next upload does: a loss
-        // doc-4 accepts.
+        // With mandatory local WAL (board 16921), `commit_ordered` must attach `<C>head.wal` via
+        // CAS before acking, so it immediately discovers the cell was lost and fails with `EROFS`
+        // (failing the uploader too) instead of acknowledging a fenced commit.
         write(&open_cell, 2, &pattern(2, BLOCK)).await;
-        open_cell.commit_ordered(None).await.unwrap();
+        assert_eq!(open_cell.commit_ordered(None).await, Err(EROFS));
         assert_eq!(open_cell.wait_uploaded().await, Err(EROFS));
         assert!(open_cell.uploader().unwrap().failed().is_some());
         let extent = ExtentId { cell: cell.id, sequence: 3 };
@@ -3746,11 +3747,16 @@ mod tests {
                 .unwrap(),
         );
         let creates_failed = bucket.stats().failures(Request::Create);
+        // Hold segment uploads while commit 1 attaches `<C>head.wal = Some(wal.id())`, then cut
+        // off the bucket so commit 2 completes locally against `PosixWal` up to `max_lag` and
+        // commit 3 stalls past the lag bound (board 16921).
+        let _ = gated.hold.send(Hold::Segments);
+        write(&open_cell, 1, &pattern(1, BLOCK)).await;
+        commit(&open_cell).await.unwrap();
         failing(&gated).store(true, std::sync::atomic::Ordering::Relaxed);
-        for sequence in 1..=2 {
-            write(&open_cell, sequence, &pattern(sequence as u8, BLOCK)).await;
-            commit(&open_cell).await.unwrap();
-        }
+        let _ = gated.hold.send(Hold::Nothing);
+        write(&open_cell, 2, &pattern(2, BLOCK)).await;
+        commit(&open_cell).await.unwrap();
         let third = {
             let open_cell = open_cell.clone();
             tokio::spawn(async move {
@@ -3938,6 +3944,7 @@ mod tests {
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(1),
             max_lag,
+            wal: Some(local_cell::posix_wal::PosixWal::open_in_memory()),
             ..Default::default()
         };
         let lost = Arc::new(
@@ -3953,8 +3960,15 @@ mod tests {
         let cell = lost.cell();
         write(&lost, 1, &pattern(1, BLOCK)).await;
         lost.commit(Some(b"durable")).await.unwrap();
+        // Attach `<C>head.wal = Some(W_lost)` on commit 2 while holding segment uploads, then cut
+        // off the bucket so the remaining `max_lag` commits complete locally against `PosixWal`
+        // until the lag bound stalls (board 16921).
+        let _ = gated.hold.send(Hold::Segments);
+        write(&lost, 2, &pattern(2, BLOCK)).await;
+        lost.commit_ordered(Some(b"ordered")).await.unwrap();
         gated.shut.store(true, Relaxed);
-        for sequence in 2..=1 + max_lag {
+        let _ = gated.hold.send(Hold::Nothing);
+        for sequence in 3..=1 + max_lag {
             write(&lost, sequence, &pattern(sequence as u8, BLOCK)).await;
             lost.commit_ordered(Some(b"ordered")).await.unwrap();
         }
@@ -3997,10 +4011,28 @@ mod tests {
         std::fs::rename(dir.path().join("lost"), dir.path().join("gone")).unwrap();
 
         let bucket = Arc::new(ObjectBucket::new(objects, prefix).unrouted());
-        let taken =
-            kept_in(dir.path().join("taken"), (1 << 30, Some(cell)), &bucket.clone(), idle())
-                .await
-                .unwrap();
+        // With the lost host's WAL volume gone, a foreign host without `force_drop_wal` must be
+        // refused (`Error::WalHeld`) rather than silently dropping acknowledged WAL commits.
+        let refused =
+            kept_in(dir.path().join("refused"), (1 << 30, Some(cell)), &bucket.clone(), idle())
+                .await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::Error::Upload(local_cell::upload::Failure::Bucket(
+                    bucket_cell::Error::WalHeld { .. }
+                )))
+            ),
+            "expected foreign takeover without force_drop_wal to fail with WalHeld, got {refused:?}"
+        );
+        let taken = kept_in(
+            dir.path().join("taken"),
+            (1 << 30, Some(cell)),
+            &bucket.clone(),
+            local_cell::upload::Options { force_drop_wal: true, ..idle() },
+        )
+        .await
+        .unwrap();
         assert_eq!(taken.root(), Ok(b"durable".to_vec()));
         let mut data = vec![0; BLOCK];
         let durable = ExtentId { cell: cell.id, sequence: 1 };
@@ -4152,19 +4184,40 @@ mod tests {
     /// cell's head that names it, which acknowledges it (TASK-407: before, the create alone, the
     /// fencing; TASK-371: before that, a read of the head after it); nothing else, as no
     /// checkpoint is due and no fork made. On GCS each request is a round trip. Of layout 38
-    /// (storage 5), whose heads are swapped.
+    /// Board 16921: writable bucket opens require storage version 7 (`STORAGE_WAL`); opening
+    /// against an unratcheted storage 5 or 6 bucket is refused with `FormatGated`.
     #[tokio::test(flavor = "multi_thread")]
-    async fn durable_commits_cost_a_create_and_a_head_swap() {
-        let asked = durable_commit_costs(bucket_cell::layout::STORAGE_SHARED_FAST_WAL).await;
-        assert_eq!(asked, requests(&[("create", 1), ("update", 1)]));
+    async fn writable_opens_refuse_storage_below_wal() {
+        for storage in [
+            bucket_cell::layout::STORAGE_SHARED_FAST_WAL,
+            bucket_cell::layout::STORAGE_EPOCH_STATES,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ratchet = bucket_cell::testing::ratchet_at(storage);
+            let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "").with_ratchet(ratchet);
+            let bucket = Arc::new(bucket.unrouted());
+            let err = kept_in(dir.path().join("store"), (1 << 30, None), &bucket, idle())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::Error::Upload(local_cell::upload::Failure::Bucket(
+                        bucket_cell::Error::FormatGated { .. }
+                    ))
+                ),
+                "storage {storage}: expected FormatGated, got {err:?}"
+            );
+        }
     }
 
-    /// doc-33 (Acknowledge; Costs: "Uploaded commit, S3 | PUT, GET"): of layout 39 (storage 6), a
-    /// durable commit costs the create of its segment, then a GET of the cell's record, which
-    /// finds it this writer's taking still and so acknowledges it; nothing writes the record.
+    /// doc-33 (Acknowledge; Costs: "Uploaded commit, S3 | PUT, GET"): of layout 40 (storage 7,
+    /// `STORAGE_WAL`), a durable commit costs the create of its segment, then a GET of the cell's
+    /// record, which finds it this writer's taking still and so acknowledges it; nothing writes
+    /// the record.
     #[tokio::test(flavor = "multi_thread")]
     async fn durable_commits_cost_a_create_and_a_get_of_the_record() {
-        let asked = durable_commit_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
+        let asked = durable_commit_costs(bucket_cell::layout::STORAGE_WAL).await;
         assert_eq!(asked, requests(&[("create", 1), ("get", 1)]));
     }
 
@@ -4197,20 +4250,9 @@ mod tests {
         Request::ALL.iter().map(|request| (request.name(), of(request.name()))).collect()
     }
 
-    /// A take of a cell its host lost reads its head once, the recovery starting from it, then
-    /// swaps it to take it (TASK-449, TASK-515), and reads the tails of the segments it names, all
-    /// at once, each once: no listing (TASK-407). Of layout 38 (storage 5), whose heads name every
-    /// segment acknowledged.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn takes_recover_their_cells_once_by_their_segments_tails() {
-        let taken = take_costs(bucket_cell::layout::STORAGE_SHARED_FAST_WAL).await;
-        let asked = requests(&[("get", 1), ("get-range", 4), ("update", 1)]);
-        assert_eq!((taken.asked, taken.downloaded), (asked, taken.tails + taken.head));
-    }
-
-    /// [`takes_recover_their_cells_once_by_their_segments_tails`] of layout 39 (storage 6), as the
-    /// code costs a take with board 16604's listings of the epochs' paths kept (doc-33, Operations:
-    /// Take; Costs). The lost writer wrote no state (its claim opened its epoch, and it neither
+    /// A take of a cell its host lost of layout 40 (storage 7, `STORAGE_WAL`), as the code costs
+    /// a take with board 16604's listings of the epochs' paths kept (doc-33, Operations: Take;
+    /// Costs). The lost writer wrote no state (its claim opened its epoch, and it neither
     /// checkpointed nor closed), so each read of the newest state finds its epoch's path holding
     /// none, lists its states again and reads the record again (`states::place_among`): the read
     /// (a GET of the record, `<C>e/` listed by delimiter, the epoch's states listed twice, the
@@ -4221,7 +4263,7 @@ mod tests {
     /// downloads: the tails, and the record twice before the claim and twice after.
     #[tokio::test(flavor = "multi_thread")]
     async fn takes_of_layout_39_recover_their_cells_once_by_their_segments_tails() {
-        let taken = take_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
+        let taken = take_costs(bucket_cell::layout::STORAGE_WAL).await;
         let asked = requests(&[
             ("get", 4),
             ("get-range", 4),
@@ -4340,7 +4382,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn commits_wait_at_the_lag_bound() {
         let interval = Duration::from_millis(1);
-        let options = local_cell::upload::Options { interval, max_lag: 2, ..Default::default() };
+        let options = local_cell::upload::Options {
+            interval,
+            max_lag: 2,
+            ..crate::host_cell::keeping().unwrap()
+        };
         waits_at_the_lag_bound(
             options,
             |gated| &gated.shut,
@@ -4360,7 +4406,7 @@ mod tests {
         let options = local_cell::upload::Options {
             interval,
             max_lag_bytes: 3 * BLOCK as u64,
-            ..Default::default()
+            ..crate::host_cell::keeping().unwrap()
         };
         waits_at_the_lag_bound(
             options,
@@ -4376,7 +4422,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn commits_wait_at_the_lag_bound_while_the_bucket_is_full() {
         let interval = Duration::from_millis(1);
-        let options = local_cell::upload::Options { interval, max_lag: 2, ..Default::default() };
+        let options = local_cell::upload::Options {
+            interval,
+            max_lag: 2,
+            ..crate::host_cell::keeping().unwrap()
+        };
         waits_at_the_lag_bound(
             options,
             |gated| &gated.full,

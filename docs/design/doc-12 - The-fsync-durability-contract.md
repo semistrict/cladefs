@@ -134,12 +134,15 @@ before writing a metadata-only reference into the fast WAL, avoiding double uplo
 
 `StatCell` reports `fast_wal`, `fast_wal_bucket`, `fast_wal_degraded`, and `fsync`.
 
-### A POSIX WAL cell's (`FSYNC_LEVEL_WAL`, storage ratchet v7, board 16717)
+### A POSIX WAL cell's (`FSYNC_LEVEL_WAL`, storage ratchet v7, board 16717, board 16921)
 
-*Added 2026-12-07 (board 16717):* a cell created or forked with `fsync = FSYNC_LEVEL_WAL` (requires
-`[wal].dir` configured on the daemon and the bucket ratcheted to `storage >= 7` via `cladefsctl ratchet`)
-routes every guest `fsync`, `fdatasync`, `msync`, `O_SYNC`, and `F_DISK` flush through the host-shared
-POSIX WAL (`local_cell::posix_wal`, frozen format `local wal` v1). Each commit is encrypted under the
+*Added 2026-12-07 (board 16717); made mandatory for all writable bucket-backed cells 2026-12-08 (board 16921):*
+every writable bucket-backed cell requires `storage >= 7` (`cladefsctl ratchet`) and routes every
+guest `fsync`, `fdatasync`, `msync`, `O_SYNC`, and `F_DISK` flush through the daemon's mandatory
+host-shared POSIX WAL (`local_cell::posix_wal`, frozen format `local wal` v1; `[wal].dir` defaults
+to `<disks[0].path>/wal` when unset). Callers that omit `fsync` (`FSYNC_LEVEL_ORDERED = 0`) or pass
+the deprecated `FSYNC_LEVEL_LOCAL` map onto this single write path; ephemeral cells remain
+host-local and do not use the POSIX WAL. Each commit is encrypted under the
 cell's own DEK (`AES-256-GCM`), appended via lock-free leader-election group commit to pre-extended
 4 KiB-aligned segments (`O_DIRECT` + `fdatasync` on Linux; `F_NOCACHE` + `F_FULLFSYNC` on macOS), and
 the WAL volume's persistent RFC 9562 UUIDv7 (`wal.sb`) is CAS-recorded into `<C>head.wal` via the

@@ -12384,6 +12384,7 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
 
         mark("configure_disks");
         let daemon = crate::Daemon::new();
+        daemon.set_test_wal();
         daemon.configure_disks(&[disk_root]).unwrap();
 
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -12533,6 +12534,7 @@ fn board_15630_parent_sync_failure_after_rmdir_clears_daemon_bookkeeping() {
     std::fs::create_dir(&grants_dir).unwrap();
 
     let daemon = crate::Daemon::new();
+    daemon.set_test_wal();
     daemon.configure_disks(&[disk_root]).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     runtime.block_on(async {
@@ -12871,6 +12873,7 @@ fn serve_vm_socket_for_cells_enforces_allowlist_and_read_only() {
     std::fs::create_dir(&grants_dir).unwrap();
 
     let daemon = crate::Daemon::new();
+    daemon.set_test_wal();
     daemon.configure_disks(&[disk_root]).unwrap();
 
     let (rw_cell, ro_cell, other_cell) = daemon.block_on(async {

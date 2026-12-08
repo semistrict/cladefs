@@ -195,7 +195,9 @@ impl Mounted {
 #[test]
 fn a_fork_of_a_cell_and_the_cell_go_their_own_ways() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    cladefs::cladefsd::Daemon::process().configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let disk0 = dir.path().join("disk0");
+    cladefs::cladefsd::Daemon::process().configure_disks(&[disk0.clone()]).unwrap();
+    cladefs::cladefsd::Daemon::process().configure_wal(&disk0.join("wal"), 64 << 10, 1).unwrap();
     let (sockets, socket) = serve();
     let control_socket = sockets.path().join("control.sock");
     let listener = UnixListener::bind(&control_socket).unwrap();
@@ -246,7 +248,9 @@ fn a_database_is_fenced_with_its_cell() {
     let bucket = dir.path().join("bucket");
     std::fs::create_dir(&bucket).unwrap();
     let url = format!("file://{}", bucket.display());
-    cladefs::cladefsd::Daemon::process().configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let disk0 = dir.path().join("disk0");
+    cladefs::cladefsd::Daemon::process().configure_disks(&[disk0.clone()]).unwrap();
+    cladefs::cladefsd::Daemon::process().configure_wal(&disk0.join("wal"), 64 << 10, 1).unwrap();
     let (sockets, socket) = serve_from(&url);
     let control_socket = sockets.path().join("control.sock");
     let listener = UnixListener::bind(&control_socket).unwrap();
@@ -293,7 +297,15 @@ fn a_database_is_fenced_with_its_cell() {
         let writer = bucket_cell::Writer::open_under(objects.clone(), ours, (0x22, 2), &kms);
         drop(writer.await.unwrap());
     });
-    connection.execute("INSERT INTO t VALUES (2, 'cut off')", []).unwrap();
+    // With mandatory local WAL (board 16921), the first commit after fencing discovers the
+    // fencing immediately on its `<C>head.wal` CAS and fails with `EROFS` (`SystemIoFailure`),
+    // and both `sync_cell` and subsequent inserts remain fenced.
+    let fenced_insert = connection.execute("INSERT INTO t VALUES (2, 'cut off')", []).unwrap_err();
+    assert_eq!(
+        fenced_insert.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::SystemIoFailure),
+        "{fenced_insert}"
+    );
     let fenced = control
         .call(async |client| {
             client.sync_cell(SyncCellRequest { tenant: ours.tenant, cell: ours.id }).await

@@ -27,7 +27,9 @@ fn serve() -> (tempfile::TempDir, PathBuf, cladefs::testing::Control) {
     }
     // A socket's path is short (SUN_LEN): in the system's temporary directory.
     let dir = tempfile::tempdir().unwrap();
-    cladefs::cladefsd::Daemon::process().configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let disk0 = dir.path().join("disk0");
+    cladefs::cladefsd::Daemon::process().configure_disks(&[disk0.clone()]).unwrap();
+    cladefs::cladefsd::Daemon::process().configure_wal(&disk0.join("wal"), 64 << 10, 1).unwrap();
     let socket = dir.path().join("vm.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || cladefs::cladefsd::serve(listener));

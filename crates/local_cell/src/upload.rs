@@ -434,9 +434,9 @@ pub enum Failure {
     /// The caller gave up before the cell finished opening (board 14867).
     #[error("the caller gave up")]
     Cancelled,
-    /// A cell configured for `Fsync::Wal` was opened on a host without `[wal].dir` configured
-    /// (board 16717).
-    #[error("cell requires POSIX WAL (Fsync::Wal) but [wal].dir is not configured on this host")]
+    /// A writable bucket-backed cell was opened without a host-shared POSIX WAL configured
+    /// (board 16717, board 16921).
+    #[error("cell requires local POSIX WAL but none is configured on this host")]
     WalUnavailable,
     /// This host's own: its files, a runtime, the uploader gone, as the error says.
     #[error("{0:#}")]
@@ -553,10 +553,10 @@ pub struct Options {
     /// ([`relocations`], doc-27), the only way they shrink: always, but where a caller runs the
     /// rounds itself, as the simulation and tests that count a round's work do.
     pub relocate: bool,
-    /// Host-shared POSIX WAL volume (`Fsync::Wal`, board 16717), if configured on this host.
+    /// Host-shared POSIX WAL volume (`Fsync::Wal`, board 16717, board 16921). Required for every
+    /// writable bucket-backed cell open; omitted only for read-only version opens and read-only
+    /// metadata inspection.
     pub wal: Option<Arc<crate::posix_wal::PosixWal>>,
-    /// Durability level for guest `fsync` commits on this cell (`Fsync::Ordered` or `Fsync::Wal`).
-    pub fsync: bucket_cell::layout::Fsync,
     /// Operator disaster-recovery override allowing takeover of a cell whose head names an
     /// unavailable POSIX WAL UUIDv7, clearing `Record::wal` and dropping un-uploaded WAL commits.
     pub force_drop_wal: bool,
@@ -597,7 +597,6 @@ impl Default for Options {
             relocate: true,
             fetching: None,
             wal: None,
-            fsync: bucket_cell::layout::Fsync::Ordered,
             force_drop_wal: false,
             require_wal: None,
         }
@@ -1526,9 +1525,6 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// replayed entries from a prior epoch so `PosixWal::release_cell_through` releases the
     /// original WAL sequence numbers once cold uploads acknowledge `replay_end_local_epoch`.
     replayed_wal_map: Mutex<Option<(u64, u64)>>,
-    /// True once this cell has been opened in `Fsync::Wal` mode (from either `options.fsync` or
-    /// the persisted `head.level == Some(Fsync::Wal)`).
-    wal_active: std::sync::atomic::AtomicBool,
 }
 
 /// Refcounted teardown guard for an uploader and its child tasks: decrements `host.uploaders` and
@@ -2633,9 +2629,9 @@ impl<D: Dir> Uploader<D> {
     }
 
     /// Returns whether guest `fsync` commits on this cell wait for the host-shared POSIX WAL
-    /// (`Fsync::Wal`, board 16717) instead of waiting for cold object storage upload.
+    /// (`Fsync::Wal`, board 16717, board 16921). Always true for every writable bucket-backed cell.
     pub fn waits_for_wal(&self) -> bool {
-        self.shared.wal_active.load(std::sync::atomic::Ordering::Acquire)
+        !self.is_at_version()
     }
 
     /// Returns the POSIX WAL UUIDv7 currently recorded on this cell's bucket head, if any.
@@ -2770,7 +2766,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             wal_durable_through: std::sync::atomic::AtomicU64::new(0),
             wal_cold_floor: std::sync::atomic::AtomicU64::new(0),
             replayed_wal_map: Mutex::new(None),
-            wal_active: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -3285,7 +3280,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
             // Step 2: guarantee `<C>head.wal == Some(wal.id())` BEFORE acknowledging `fsync`!
             // (Zero bucket requests once already attached; coalesced CAS on first WAL commit.)
-            wal_head.ensure_attached(&writer, wal.id(), through).await?;
+            if let Err(err) = wal_head.ensure_attached(&writer, wal.id(), through).await {
+                let failure = Failure::from(err);
+                if matches!(
+                    &failure,
+                    Failure::Bucket(
+                        bucket_cell::Error::Fenced
+                            | bucket_cell::Error::Stale
+                            | bucket_cell::Error::Deleted
+                            | bucket_cell::Error::Shredded
+                            | bucket_cell::Error::Lost(_)
+                            | bucket_cell::Error::Corrupt(_)
+                    )
+                ) {
+                    self.fail(&writer, failure.clone());
+                    self.wake.notify_one();
+                }
+                return Err(failure);
+            }
             // Discard captures and advance durability watermark ONLY after BOTH WAL sync AND head
             // attach succeed (review 899 #5283).
             cell.discard_wal_captures_through(through);
@@ -4518,35 +4530,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             progress.recorded_through(u64::MAX);
             return Ok(Started::Writer(None));
         }
+        // Every writable bucket-backed cell requires a host-shared POSIX WAL (board 16921).
+        if self.options.wal.is_none() {
+            return Err(Failure::WalUnavailable);
+        }
         // cladefs: a cell made here, its head's making not done as its last opening here closed:
-        // adopted, opened at once on what that opening left (board 16305). When upgrading an
-        // unborn `Ordered` cell to `Fsync::Wal`, wait for its head creation to land and fall
-        // through to `head::take` so `head.level = Some(Fsync::Wal)` is durably persisted
-        // (review 916 #5357).
+        // adopted, opened at once on what that opening left (board 16305).
         if self.options.require_wal.is_none()
             && let Some(host) = &self.host
             && let Some(unborn) = host.takings.adopt(cell, recovering.bucket())
         {
-            if self.options.fsync == bucket_cell::layout::Fsync::Wal
-                && unborn.head.level != Some(bucket_cell::layout::Fsync::Wal)
-            {
-                if placement < unborn.token.load(std::sync::atomic::Ordering::Acquire) {
-                    host.takings.leave(unborn, false);
-                    return Err(bucket_cell::Error::Stale.into());
-                }
-                match cancel.run(unborn.making.clone()).await {
-                    Ok(_) => {}
-                    Err(err) => {
-                        if unborn.making.peek().is_none() {
-                            host.takings.leave(unborn, false);
-                        }
-                        return Err(err);
-                    }
-                }
-            } else {
-                let adopted = self.start_adopted(recovering, options, bucket, (host, unborn));
-                return Box::pin(adopted).await;
-            }
+            let adopted = self.start_adopted(recovering, options, bucket, (host, unborn));
+            return Box::pin(adopted).await;
         }
         let read = cancel.run(first_read(&**bucket, cell, initial_head)).await?;
         // A cell with no head is none: its maker makes it before its cell first opens.
@@ -4571,25 +4566,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         {
             return Err(bucket_cell::Error::Fenced.into());
         }
-        // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without a
-        // configured POSIX WAL (or on buckets not yet ratcheted to `STORAGE_WAL`) so a non-WAL
-        // host never fences a live writer or force-drops a marker before failing (review 899
-        // #5291, #5292).
-        let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
-            || found.level == Some(bucket_cell::layout::Fsync::Wal);
-        if is_wal_cell && self.options.wal.is_none() {
-            return Err(Failure::WalUnavailable);
-        }
-        if is_wal_cell {
-            let storage = bucket.storage_for(cell).await?;
-            if storage < bucket_cell::layout::STORAGE_WAL {
-                return Err(bucket_cell::Error::FormatGated {
-                    family: "storage",
-                    needed: bucket_cell::layout::STORAGE_WAL,
-                    gated: storage,
-                }
-                .into());
+        // Require `STORAGE_WAL` (7) BEFORE key unwrap and BEFORE `head::take` so a bucket not yet
+        // ratcheted never fences a live writer or mutates a head before failing (board 16717,
+        // board 16921).
+        let storage = bucket.storage_for(cell).await?;
+        if storage < bucket_cell::layout::STORAGE_WAL {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_WAL,
+                gated: storage,
             }
+            .into());
         }
         // cladefs: recovered before the taking under its keys, as the taking will hold them,
         // unwrapped once for it (TASK-411.3); a head with none yet, a fork's child's or a new
@@ -4645,9 +4632,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let taking = self.taking(holder, placement, recovering.kind());
         // cladefs: this host's own taking of the cell, which its last opening here left, the
         // head's still, its object unwritten since: gone on from with no take, which would wait out
-        // the head's last write on GCS (board 16305). Nor of another placement's token, nor when
-        // upgrading an `Ordered` head to `Fsync::Wal` (which must persist `head.level = Some(Wal)`
-        // via `head::take`, review 916 #5357).
+        // the head's last write on GCS (board 16305). Nor of another placement's token, nor when a
+        // legacy head lacks `head.level == Some(Fsync::Wal)`.
         let kept = (self.options.require_wal.is_none())
             .then(|| {
                 self.host.as_ref().and_then(|host| {
@@ -4655,10 +4641,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 })
             })
             .flatten()
-            .filter(|kept| {
-                self.options.fsync != bucket_cell::layout::Fsync::Wal
-                    || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal)
-            });
+            .filter(|kept| kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal));
         let (held, cell_keys) = match kept {
             Some(Kept { held }) => {
                 self.holders.lock().unwrap().0 = held.head.holder;
@@ -4714,8 +4697,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             wal: self.options.wal.as_ref().map(|w| w.id()),
             force_drop_wal: self.options.force_drop_wal,
             require_wal: self.options.require_wal,
-            level: (self.options.fsync == bucket_cell::layout::Fsync::Wal)
-                .then_some(bucket_cell::layout::Fsync::Wal),
+            level: Some(bucket_cell::layout::Fsync::Wal),
         }
     }
 
@@ -4735,22 +4717,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         bucket: &Arc<B>,
         (holder, owner): (u64, u64),
     ) -> Result<Started<B>, Failure> {
+        if self.options.wal.is_none() {
+            return Err(Failure::WalUnavailable);
+        }
         let cell = recovering.cell();
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
-        let level = if self.options.fsync == bucket_cell::layout::Fsync::Wal {
-            if storage < bucket_cell::layout::STORAGE_WAL {
-                return Err(bucket_cell::Error::FormatGated {
-                    family: "storage",
-                    needed: bucket_cell::layout::STORAGE_WAL,
-                    gated: storage,
-                }
-                .into());
+        if storage < bucket_cell::layout::STORAGE_WAL {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_WAL,
+                gated: storage,
             }
-            Some(bucket_cell::layout::Fsync::Wal)
-        } else {
-            None
-        };
+            .into());
+        }
+        let level = Some(bucket_cell::layout::Fsync::Wal);
         // cladefs: claimed in its create, its first claim's epoch opened (doc-33: `opened` = 1), so
         // that a taker going on from it walks what its maker uploaded before any state of its.
         let planned = Head {
@@ -4865,21 +4846,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 child.cell
             )));
         }
+        if self.options.wal.is_none() {
+            return Err(Failure::WalUnavailable);
+        }
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
-        let level = if self.options.fsync == bucket_cell::layout::Fsync::Wal {
-            if storage < bucket_cell::layout::STORAGE_WAL {
-                return Err(bucket_cell::Error::FormatGated {
-                    family: "storage",
-                    needed: bucket_cell::layout::STORAGE_WAL,
-                    gated: storage,
-                }
-                .into());
+        if storage < bucket_cell::layout::STORAGE_WAL {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_WAL,
+                gated: storage,
             }
-            Some(bucket_cell::layout::Fsync::Wal)
-        } else {
-            None
-        };
+            .into());
+        }
+        let level = Some(bucket_cell::layout::Fsync::Wal);
         // Claimed in its create, as a root made here is ([`Shared::start_root`]). Being made until
         // its fork is, as a fork of the bucket's path is (`forks_pending`, board 16688: this path
         // left the rule out, which turned off then changed nothing).
@@ -5126,29 +5106,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let (state, layer, keys) =
             (unborn.state.clone(), unborn.layer.clone(), unborn.keys.clone());
         let opening = Opening { state, layer, taken: Some(taken), cache, keys: keys.clone(), held };
-        let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal
-            || unborn.head.level == Some(bucket_cell::layout::Fsync::Wal);
-        if is_wal && self.options.wal.is_none() {
+        if self.options.wal.is_none() {
             return Err(Failure::WalUnavailable);
         }
         let open_cell = blocking(|| recovering.open(options, opening))?;
         // OnceLock: initialized once when the unborn cell opens.
         let _ = self.wal_head.set(Arc::new(crate::posix_wal::WalHeadController::new(None, 0, 0)));
-        if is_wal {
-            // An adopted unborn cell may already have local commits from its previous opening
-            // that are not in the fresh `wal_captures` queue; require cold upload to cover them
-            // before any later WAL barrier certifies a prefix past them (review 899 #5305).
-            let local_epoch = open_cell
-                .last_commit()
-                .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
-            if local_epoch > 0 {
-                self.wal_cold_floor.store(local_epoch, std::sync::atomic::Ordering::Release);
-                self.progress().wanted = true;
-                self.wake.notify_one();
-            }
-            self.wal_active.store(true, std::sync::atomic::Ordering::Release);
-            open_cell.enable_wal_capture();
+        // An adopted unborn cell may already have local commits from its previous opening
+        // that are not in the fresh `wal_captures` queue; require cold upload to cover them
+        // before any later WAL barrier certifies a prefix past them (review 899 #5305).
+        let local_epoch = open_cell
+            .last_commit()
+            .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
+        if local_epoch > 0 {
+            self.wal_cold_floor.store(local_epoch, std::sync::atomic::Ordering::Release);
+            self.progress().wanted = true;
+            self.wake.notify_one();
         }
+        open_cell.enable_wal_capture();
         assert!(self.cell.set(Arc::new(open_cell)).is_ok(), "an uploader opens its cell once");
         self.cell().wake_on_segment_written(self.segment_ready.clone());
         self.hold_ring(&keys);
@@ -5282,13 +5257,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         recovering.with_bucket_storage(writer.storage());
 
         let head_now = writer.head().await;
-        let head_level = head_now.level;
         let head_wal = writer.wal();
-        let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal
-            || head_level == Some(bucket_cell::layout::Fsync::Wal);
-        if is_wal && self.options.wal.is_none() {
-            return Err(Failure::WalUnavailable);
-        }
+        let wal = self.options.wal.as_ref().ok_or(Failure::WalUnavailable)?;
         let state = writer.state();
         let cold_acked = state.last_commit.map_or(0, epoch_of);
         let layer = writer.layer();
@@ -5306,10 +5276,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let _ = self.wal_head.set(wal_head.clone());
 
         let mut local_covered_by_wal = local_epoch_before_replay <= cold_acked;
-
-        if let Some(wal) = &self.options.wal {
-            let cell_id = writer.cell();
-            if head_wal == Some(wal.id()) {
+        let cell_id = writer.cell();
+        if head_wal == Some(wal.id()) {
                 let entries = wal.recovered_entries(cell_id);
                 let wal_seqs: BTreeSet<u64> = entries.iter().map(|e| e.commit_seq).collect();
                 local_covered_by_wal = local_epoch_before_replay <= cold_acked
@@ -5510,21 +5478,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 );
                 wal.discard_cell_on_open(cell_id).await;
             }
-        }
 
-        if is_wal {
-            // If local storage holds recovered commits that were never confirmed in this WAL,
-            // require cold object storage to acknowledge them before certifying any later WAL
-            // barrier (review 899 #5305).
-            if local_epoch_before_replay > cold_acked && !local_covered_by_wal {
-                self.wal_cold_floor
-                    .store(local_epoch_before_replay, std::sync::atomic::Ordering::Release);
-                self.progress().wanted = true;
-                self.wake.notify_one();
-            }
-            self.wal_active.store(true, std::sync::atomic::Ordering::Release);
-            open_cell.enable_wal_capture();
+        // If local storage holds recovered commits that were never confirmed in this WAL,
+        // require cold object storage to acknowledge them before certifying any later WAL
+        // barrier (review 899 #5305).
+        if local_epoch_before_replay > cold_acked && !local_covered_by_wal {
+            self.wal_cold_floor
+                .store(local_epoch_before_replay, std::sync::atomic::Ordering::Release);
+            self.progress().wanted = true;
+            self.wake.notify_one();
         }
+        open_cell.enable_wal_capture();
 
         assert!(self.cell.set(open_cell).is_ok(), "an uploader opens its cell once");
         // Always register segment-written/durable notifications (not only when `upload_closed` is

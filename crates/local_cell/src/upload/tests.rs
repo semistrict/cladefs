@@ -11,6 +11,12 @@ use storage_device::ExtentId;
 
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);
 
+/// Default `upload::Options` equipped with a fresh in-memory `PosixWal` for tests that do not
+/// exercise explicit WAL volume attachment/reattachment (board 16921).
+fn test_opts() -> Options {
+    Options { wal: Some(crate::posix_wal::PosixWal::open_in_memory()), ..Options::default() }
+}
+
 /// TASK-449's review: a failed making of the bucket runtime, a thread not spawned as under a
 /// limit of the process's threads, fails the call it was made for, not every call after for
 /// the process's life: every fork, take and deletion of a host's until its daemon restarted.
@@ -76,7 +82,7 @@ async fn open_cells_take_their_cells_and_are_fenced_with_them() {
     let kind = bucket_cell::cell::Kind::RemovedFxfs;
     LocalCell::make(&dir, description, Some("memory:///cells"), Some(kind)).unwrap();
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
-    let options = Options { token: 5, ..Options::default() };
+    let options = Options { token: 5, ..test_opts() };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
@@ -111,6 +117,7 @@ struct Doc27 {
     host: Runtime,
     bucket: Arc<RoutedBucket>,
     dir: MemDir,
+    wal: Arc<crate::posix_wal::PosixWal>,
     cell: Arc<LocalCell<MemDir>>,
     uploader: Uploader<MemDir>,
 }
@@ -128,31 +135,33 @@ impl Doc27 {
         let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
         LocalCell::make(&dir, description, Some("memory:///doc-27"), None).unwrap();
         lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+        let wal = options.wal.unwrap_or_else(crate::posix_wal::PosixWal::open_in_memory);
         let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
-        let opening = (1, Options { token: 5, ..options });
+        let opening = (1, Options { token: 5, wal: Some(wal.clone()), ..options });
         let (cell, uploader) =
             open(recovering, crate::Options::default(), bucket.clone(), opening, &host)
                 .await
                 .unwrap();
         cell.made().unwrap();
-        Self { host, bucket, dir, cell, uploader }
+        Self { host, bucket, dir, wal, cell, uploader }
     }
 
     /// Opens the cell again, on what its bucket holds, by another holder: its uploader cut
     /// short first, writing no checkpoint.
     async fn reopen(self, options: Options) -> Self {
-        let Self { host, bucket, dir, cell, uploader } = self;
+        let Self { host, bucket, dir, wal, cell, uploader } = self;
         uploader.cut_short()();
         uploader.close().await;
         cell.close().await.unwrap();
         drop(cell);
+        let wal = options.wal.unwrap_or(wal);
         let recovering = LocalCell::recover(dir.clone()).unwrap();
-        let opening = (2, Options { token: 6, ..options });
+        let opening = (2, Options { token: 6, wal: Some(wal.clone()), ..options });
         let (cell, uploader) =
             open(recovering, crate::Options::default(), bucket.clone(), opening, &host)
                 .await
                 .unwrap();
-        Self { host, bucket, dir, cell, uploader }
+        Self { host, bucket, dir, wal, cell, uploader }
     }
 
     fn extent(sequence: u64) -> ExtentId {
@@ -231,7 +240,7 @@ fn segment_key(segment: u64) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn cells_opened_again_know_their_segments_lengths() {
     let hour = Duration::from_secs(3600);
-    let options = Options { interval: hour, checkpoint_every: 3, ..Options::default() };
+    let options = Options { interval: hour, checkpoint_every: 3, ..test_opts() };
     let cell = Doc27::open(options.clone()).await;
     cell.segment(0..8, &[]).await;
     cell.segment(8..16, &[]).await;
@@ -280,7 +289,7 @@ async fn cells_opened_again_know_their_segments_lengths() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rounds_relocate_out_of_sparse_segments_no_kept_state_reads() {
     let hour = Duration::from_secs(3600);
-    let options = Options { interval: hour, relocate: false, ..Options::default() };
+    let options = Options { interval: hour, relocate: false, ..test_opts() };
     let cell = Doc27::open(options.clone()).await;
     let block = BLOCK as u64;
     cell.segment(0..8, &[]).await;
@@ -331,7 +340,7 @@ async fn rounds_relocate_out_of_sparse_segments_no_kept_state_reads() {
 async fn writers_relocate_at_their_checkpoint_rounds() {
     let hour = Duration::from_secs(3600);
     let cell =
-        Doc27::open(Options { interval: hour, checkpoint_every: 2, ..Options::default() }).await;
+        Doc27::open(Options { interval: hour, checkpoint_every: 2, ..test_opts() }).await;
     cell.segment(0..8, &[]).await;
     cell.segment(8..9, &[0, 1, 2, 3, 4, 5]).await;
     let moved = |cell: &Doc27| [6, 7].iter().all(|&sequence| cell.in_bucket(sequence).is_none());
@@ -356,7 +365,7 @@ async fn cells_freeing_and_writing_at_random_hold_under_twice_their_live_bytes()
     const CHURN: usize = 32;
     const ROUNDS: usize = 16;
     let interval = Duration::from_millis(20);
-    let cell = Doc27::open(Options { interval, checkpoint_every: 1, ..Options::default() }).await;
+    let cell = Doc27::open(Options { interval, checkpoint_every: 1, ..test_opts() }).await;
     let mut rng = rand::rngs::StdRng::seed_from_u64(0x6214);
     // Noise of its number, so that what the bucket holds is what the segments' data says,
     // not compressed.
@@ -443,7 +452,7 @@ async fn cells_freeing_and_writing_at_random_hold_under_twice_their_live_bytes()
 async fn rounds_waiting_for_writes_hold_no_upload_back() {
     let scenario = fail::FailScenario::setup();
     let interval = Duration::from_millis(20);
-    let cell = Doc27::open(Options { interval, checkpoint_every: 1, ..Options::default() }).await;
+    let cell = Doc27::open(Options { interval, checkpoint_every: 1, ..test_opts() }).await;
     cell.segment(0..8, &[]).await;
     // The round after the next checkpoint waits until the write below is begun.
     fail::cfg("upload::relocating", "pause").unwrap();
@@ -495,7 +504,7 @@ async fn a_disk_under_pressure_has_its_cells_uploaded_at_once() {
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     // Its uploader uploads nothing it is not asked to within the hour.
     let hour = Duration::from_secs(3600);
-    let options = Options { interval: hour, filling_wait: hour, ..Options::default() };
+    let options = Options { interval: hour, filling_wait: hour, ..test_opts() };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
@@ -538,7 +547,7 @@ async fn commits_after_an_idle_interval_are_uploaded_unasked() {
     let options = Options {
         interval: Duration::from_millis(50),
         ack_coalesce: Duration::ZERO,
-        ..Options::default()
+        ..test_opts()
     };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
@@ -578,7 +587,7 @@ async fn commits_of_a_filling_guest_are_uploaded_unasked_once_it_idles() {
     let options = Options {
         interval: Duration::from_millis(50),
         ack_coalesce: Duration::ZERO,
-        ..Options::default()
+        ..test_opts()
     };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
@@ -618,7 +627,7 @@ async fn acknowledgements_a_full_disk_refuses_wait_for_room() {
     let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
     LocalCell::make(&dir, description, Some("memory:///full"), None).unwrap();
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
-    let options = Options { interval: Duration::from_millis(20), ..Options::default() };
+    let options = Options { interval: Duration::from_millis(20), ..test_opts() };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
@@ -664,7 +673,7 @@ async fn acknowledgements_a_failing_disk_refuses_fail_the_uploader() {
     let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
     LocalCell::make(&dir, description, Some("memory:///failing"), None).unwrap();
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
-    let options = Options { interval: Duration::from_millis(20), ..Options::default() };
+    let options = Options { interval: Duration::from_millis(20), ..test_opts() };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
@@ -710,7 +719,7 @@ async fn uploaders_that_panic_fail_their_waiters_and_stop() {
     let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
     LocalCell::make(&dir, description, Some("memory:///panicking"), None).unwrap();
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
-    let options = Options { interval: Duration::from_millis(20), ..Options::default() };
+    let options = Options { interval: Duration::from_millis(20), ..test_opts() };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
@@ -752,7 +761,7 @@ async fn uploaders_whose_progress_a_panic_poisoned_fail_and_stop() {
         LocalCell::make(&dir, description, Some("memory:///poisoned"), None).unwrap();
         lifecycle::create(&*bucket, CELL, 1).await.unwrap();
         let recovering = LocalCell::recover_unmade(dir).unwrap();
-        let options = (1, Options { interval: Duration::from_secs(3600), ..Options::default() });
+        let options = (1, Options { interval: Duration::from_secs(3600), ..test_opts() });
         let (cell, uploader) =
             open(recovering, crate::Options::default(), bucket, options, &host).await.unwrap();
         cell.made().unwrap();
@@ -778,72 +787,52 @@ async fn uploaders_whose_progress_a_panic_poisoned_fail_and_stop() {
     }
 }
 
-/// TASK-690: a cell's uploader swaps its cell's head no faster than a bucket of GCS's object
-/// store takes it, however fast the cell commits: a guest waiting for each commit's upload,
-/// then one closing segment after segment. Each swap names all uploaded since the last, the
-/// uploads going on as it waits; the cell refuses no write of the head. doc-27 step 4 (board
-/// 6220's AC #2): the head one object, swapped about once a second, as often as GCS takes it. Of
-/// layout 38 (storage 5), whose heads are swapped; 39's commits swap none
-/// (`commits_wait_for_no_head_on_gcs`).
+/// Board 16921: local POSIX WAL is always required, so buckets still pinned below `STORAGE_WAL`
+/// (storage 5 / layout 38) are refused with `FormatGated` before opening a writable uploader.
 #[tokio::test(flavor = "multi_thread")]
 async fn heads_are_swapped_as_fast_as_gcs_takes_them() {
-    use bucket_cell::object_bucket::Request;
-    let second = Duration::from_secs(1);
-    let (bucket, cell, uploader) = on_gcs(layout::STORAGE_SHARED_FAST_WAL, second).await;
-    // Its updates from now on: the head's swaps, the bucket's probe and the taking done.
-    let updates = || bucket.stats().requests(Request::Update);
-    let opened = updates();
-    let started = std::time::Instant::now();
-    let mut sequence = 0;
-    let mut write = async |close: bool| {
-        sequence += 1;
-        cell.write(ExtentId::new(CELL.id, sequence), 0, &[sequence as u8; 4096]).await.unwrap();
-        if close {
-            cell.close_segment().unwrap();
-        }
-        cell.commit(None).await.unwrap();
-        sequence
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
     };
-    let mut waits = Vec::new();
-    while started.elapsed() < 3 * second {
-        write(false).await;
-        let waiting = std::time::Instant::now();
-        uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
-        waits.push(waiting.elapsed());
-    }
-    for _ in 0..3 * IN_FLIGHT {
-        write(true).await;
-    }
-    let last = write(false).await;
-    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
-    let elapsed = started.elapsed();
-    let stats = bucket.stats();
-    assert_eq!(stats.failures(Request::Update), 0, "writes of the head refused");
-    // Each swap a second after the last, and none of those seconds idle: the guest's commits
-    // keep one waiting.
-    let swaps = updates() - opened;
-    let seconds = elapsed.as_secs();
-    assert!(swaps <= seconds + 1, "{swaps} swaps of the head in {elapsed:?}");
-    assert!(swaps + 1 >= seconds, "{swaps} swaps of the head in {elapsed:?}");
-    // A commit waits for its swap's turn: up to a second, as this guest syncs faster than
-    // one a second.
-    let longest = waits.iter().max().unwrap();
-    assert!(*longest < second + second / 2, "a commit waited {longest:?}: {waits:?}");
-    drop(uploader);
-    let state = bucket_cell::recover(&*bucket, CELL, None).await.unwrap().state;
-    let sequences: Vec<u64> = state.extents.keys().map(|extent| extent.sequence).collect();
-    assert_eq!(sequences, (1..=last).collect::<Vec<_>>());
+    let ratchet = bucket_cell::testing::ratchet_at(layout::STORAGE_SHARED_FAST_WAL);
+    let bucket = Arc::new(
+        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
+            .with_ratchet(ratchet)
+            .unrouted(),
+    );
+    let dir = MemDir::new();
+    let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, Some("memory:///gcs"), None).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = LocalCell::recover_unmade(dir).unwrap();
+    let err = open(recovering, crate::Options::default(), bucket, (1, test_opts()), &host)
+        .await
+        .err()
+        .expect("storage 5 must be refused once local WAL is always required");
+    assert!(
+        matches!(
+            err,
+            Failure::Bucket(bucket_cell::Error::FormatGated {
+                needed: layout::STORAGE_WAL,
+                gated: layout::STORAGE_SHARED_FAST_WAL,
+                ..
+            })
+        ),
+        "expected FormatGated at storage 5, got {err:?}"
+    );
 }
 
 /// doc-33 (Costs: "Uploaded commit, GCS | PUT, GET"; "Writes of a hot object | none"): of layout
-/// 39 (storage 6), on the bucket of GCS's object store [`heads_are_swapped_as_fast_as_gcs_takes_them`]
-/// commits on, a commit's upload is acknowledged by a GET of the cell's record, which no commit
-/// writes: none waits for the head's next write, however fast the guest syncs.
+/// 40 (`STORAGE_WAL`), on the bucket of GCS's object store, a commit's upload is acknowledged by a
+/// GET of the cell's record, which no commit writes: none waits for the head's next write, however
+/// fast the guest syncs.
 #[tokio::test(flavor = "multi_thread")]
 async fn commits_wait_for_no_head_on_gcs() {
     use bucket_cell::object_bucket::Request;
     let second = Duration::from_secs(1);
-    let (bucket, cell, uploader) = on_gcs(layout::STORAGE_EPOCH_STATES, second).await;
+    let (bucket, cell, uploader) = on_gcs(layout::STORAGE_WAL, second).await;
     let updates = || bucket.stats().requests(Request::Update);
     let opened = updates();
     let mut waits = Vec::new();
@@ -888,7 +877,7 @@ async fn on_gcs(
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
-        open(recovering, crate::Options::default(), bucket.clone(), (1, Options::default()), &host)
+        open(recovering, crate::Options::default(), bucket.clone(), (1, test_opts()), &host)
             .await
             .unwrap();
     cell.made().unwrap();
@@ -912,7 +901,7 @@ async fn gathers_take_what_may_upload_at_once() {
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     // Its uploader uploads nothing it is not asked to within the hour: the test gathers.
     let options =
-        Options { interval: Duration::from_secs(3600), upload_closed: false, ..Options::default() };
+        Options { interval: Duration::from_secs(3600), upload_closed: false, ..test_opts() };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
@@ -962,7 +951,7 @@ async fn head_swaps_coalesce_uploads_when_no_waiter_is_waiting() {
         interval: Duration::from_millis(20),
         ack_coalesce: Duration::from_millis(300),
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let doc = Doc27::open(options).await;
     let updates_before = doc.bucket.stats().requests(Request::Update);
@@ -987,7 +976,7 @@ async fn head_swaps_coalesce_uploads_when_no_waiter_is_waiting() {
             interval: Duration::from_secs(3600),
             ack_coalesce: Duration::from_secs(30),
             relocate: false,
-            ..Options::default()
+            ..test_opts()
         })
         .await;
     let start = std::time::Instant::now();
@@ -1011,7 +1000,7 @@ async fn clean_close_checkpoint_threshold_and_frees() {
         ack_coalesce: Duration::ZERO,
         checkpoint_min_on_close: 4,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
 
     // 1. Fresh cell with no checkpoint yet -> clean close writes initial checkpoint.
@@ -1090,7 +1079,7 @@ async fn closed_segments_upload_immediately_with_long_interval_without_closing_o
         upload_closed: true,
         ack_coalesce: Duration::ZERO,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let doc = Doc27::open(options).await;
     for sequence in 1..=3u64 {
@@ -1280,11 +1269,13 @@ async fn open_gated(
     let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
     LocalCell::make(&dir, description, Some(url), None).unwrap();
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let wal = options.wal.unwrap_or_else(crate::posix_wal::PosixWal::open_in_memory);
     let options = Options {
         interval: Duration::from_secs(3600),
         upload_closed: true,
         ack_coalesce: Duration::ZERO,
         relocate: false,
+        wal: Some(wal),
         ..options
     };
     let recovering = LocalCell::recover_unmade(dir).unwrap();
@@ -1302,7 +1293,7 @@ async fn open_gated(
 async fn out_of_order_upload_completions_refill_slots_without_hol_blocking() {
     let store = Arc::new(GatedSegments::new());
     let first = store.gate();
-    let (bucket, cell, uploader) = open_gated(&store, "memory:///hol", Options::default()).await;
+    let (bucket, cell, uploader) = open_gated(&store, "memory:///hol", test_opts()).await;
 
     // Close more than IN_FLIGHT segments: with FuturesOrdered, holding segment 0 would freeze
     // the segments started at IN_FLIGHT forever; with FuturesUnordered, later completions
@@ -1344,7 +1335,7 @@ async fn out_of_order_upload_completions_refill_slots_without_hol_blocking() {
 #[tokio::test(flavor = "multi_thread")]
 async fn clean_close_checkpoints_a_free_a_periodic_checkpoint_missed() {
     let store = Arc::new(GatedSegments::new());
-    let options = Options { checkpoint_every: 2, checkpoint_min_on_close: 4, ..Options::default() };
+    let options = Options { checkpoint_every: 2, checkpoint_min_on_close: 4, ..test_opts() };
     let (bucket, cell, uploader) = open_gated(&store, "memory:///missed", options).await;
 
     // A, uploaded: the first segment.
@@ -1391,7 +1382,7 @@ async fn clean_close_checkpoints_frees_uploaded_before_cut_short() {
         ack_coalesce: Duration::ZERO,
         checkpoint_min_on_close: 8,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
 
     // 1. Opening 1 writes an extent, closes cleanly to establish an initial checkpoint at seg 0.
@@ -1460,7 +1451,7 @@ async fn batched_acknowledge_updates_start_file_and_recovers_cleanly() {
         upload_closed: false,
         ack_coalesce: Duration::ZERO,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let doc = Doc27::open(options.clone()).await;
     for sequence in 1..=5u64 {
@@ -1703,7 +1694,7 @@ async fn adv_clean_close_skips_checkpoint_for_in_flight_named_version_after_peri
         checkpoint_every: 2,
         checkpoint_min_on_close: 4,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     {
         let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
@@ -1927,7 +1918,7 @@ async fn adv_clean_close_skips_checkpoint_when_periodic_checkpoint_failed_for_na
         checkpoint_every: 1,
         checkpoint_min_on_close: 4,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     {
         let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
@@ -1987,7 +1978,7 @@ async fn adv_clean_close_skips_checkpoint_for_uncheckpointed_named_version_after
         ack_coalesce: Duration::ZERO,
         checkpoint_min_on_close: 4,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
 
     let doc = Doc27::open(base.clone()).await;
@@ -2073,7 +2064,7 @@ async fn uploader_with_upload_closed_false_wakes_when_background_framing_complet
         upload_closed: false,
         ack_coalesce: Duration::ZERO,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
@@ -2178,7 +2169,7 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
         interval: Duration::from_secs(3600),
         ack_coalesce: Duration::ZERO,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let (cell, uploader) =
         open(recovering, cell_opts, routed.clone(), (1, upload_opts), &host).await.unwrap();
@@ -2261,7 +2252,7 @@ async fn open_with_head_cancellable_releases_claim_and_uploader_count() {
     let bucket = Arc::new(ObjectBucket::new(Arc::new(memory), "").unrouted());
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
-    let options = Options { token: 5, relocate: false, ..Options::default() };
+    let options = Options { token: 5, relocate: false, ..test_opts() };
 
     let cancelled = open_with_head_cancellable(
         recovering,
@@ -2316,7 +2307,7 @@ async fn open_with_head_cancellable_runtime_shutdown_does_not_strand_opener() {
     let bucket = Arc::new(ObjectBucket::new(Arc::new(memory), "").unrouted());
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
-    let options = Options { token: 5, relocate: false, ..Options::default() };
+    let options = Options { token: 5, relocate: false, ..test_opts() };
 
     let res = tokio::time::timeout(
         Duration::from_secs(5),
@@ -2386,7 +2377,7 @@ async fn open_with_head_cancellable_runtime_shutdown_after_start_wakes_upload_wa
         token: 5,
         interval: Duration::from_secs(3600),
         relocate: true,
-        ..Options::default()
+        ..test_opts()
     };
 
     let (cell, uploader) = open_with_head_cancellable(
@@ -2481,7 +2472,7 @@ async fn open_with_head_cancellable_runtime_shutdown_waits_for_real_relocation_w
         checkpoint_every: 1,
         ack_coalesce: Duration::ZERO,
         relocate: true,
-        ..Options::default()
+        ..test_opts()
     };
 
     let (cell, uploader) = open_with_head_cancellable(
@@ -2573,12 +2564,12 @@ async fn takes_open_lazily_only_on_hosts_holding_no_wal_of_the_cell() {
     })
     .unwrap();
     // Nothing uploaded but what a test waits for.
-    let options = Options { interval: Duration::from_secs(3600), ..Options::default() };
+    let options = Options { interval: Duration::from_secs(3600), ..test_opts() };
     let doc = Doc27::open(options.clone()).await;
     doc.segment(1..2, &[]).await;
     doc.cell.write(Doc27::extent(2), 0, &[2; BLOCK]).await.unwrap();
     doc.cell.commit(None).await.unwrap();
-    let Doc27 { host, bucket, dir, cell, uploader } = doc;
+    let Doc27 { host, bucket, dir, cell, uploader, .. } = doc;
     uploader.cut_short()();
     uploader.close().await;
     cell.close().await.unwrap();
@@ -2646,7 +2637,7 @@ async fn lazy_opens_tell_nothing_uploaded_before_their_first_state_counts() {
         *held.0.lock().unwrap() = on;
         held.1.notify_all();
     };
-    let options = Options { interval: Duration::from_secs(3600), ..Options::default() };
+    let options = Options { interval: Duration::from_secs(3600), ..test_opts() };
     let doc = Doc27::open(options.clone()).await;
     doc.segment(1..3, &[]).await;
     let tip = doc.cell.last_commit().unwrap();
@@ -2707,7 +2698,7 @@ async fn clean_closes_cut_short_give_up_counting_a_first_state() {
         }
     })
     .unwrap();
-    let options = Options { interval: Duration::from_secs(3600), ..Options::default() };
+    let options = Options { interval: Duration::from_secs(3600), ..test_opts() };
     let doc = Doc27::open(options.clone()).await;
     doc.segment(1..2, &[]).await;
     let Doc27 { host, bucket, cell, uploader, .. } = doc;
@@ -2886,7 +2877,7 @@ async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_se
         token: 5,
         interval: Duration::from_secs(3600),
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
@@ -3104,7 +3095,6 @@ async fn posix_wal_commit_crash_foreign_refusal_reattach_and_detach() {
         interval: Duration::MAX,
         upload_closed: false,
         wal: Some(wal_a.clone()),
-        fsync: Fsync::Wal,
         ..Options::default()
     };
     let (cell_a, uploader_a) = open(
@@ -3146,8 +3136,7 @@ async fn posix_wal_commit_crash_foreign_refusal_reattach_and_detach() {
     // Foreign host B (different WAL UUID `wal_b`) MUST be refused with `Error::WalHeld`.
     let dir_b = MemDir::new();
     LocalCell::make(&dir_b, description, Some("memory:///cells"), Some(kind)).unwrap();
-    let opts_b =
-        Options { token: 6, wal: Some(wal_b.clone()), fsync: Fsync::Ordered, ..Options::default() };
+    let opts_b = Options { token: 6, wal: Some(wal_b.clone()), ..Options::default() };
     let refused = open(
         LocalCell::recover_unmade(dir_b.clone()).unwrap(),
         crate::Options::default(),
@@ -3188,8 +3177,6 @@ async fn posix_wal_commit_crash_foreign_refusal_reattach_and_detach() {
         token: 6,
         interval: Duration::from_millis(50),
         wal: Some(wal_a_reattached.clone()),
-        // Omit `fsync: Fsync::Wal`: persisted `head.level == Some(Fsync::Wal)` must re-activate it!
-        fsync: Fsync::Ordered,
         ..Options::default()
     };
     let (cell_c, uploader_c) = open(
@@ -3302,7 +3289,6 @@ async fn posix_wal_force_drop_wal_clears_marker_and_takes_over() {
         interval: Duration::MAX,
         upload_closed: false,
         wal: Some(wal_a.clone()),
-        fsync: Fsync::Wal,
         ..Options::default()
     };
     let (cell_a, uploader_a) = open(
@@ -3391,11 +3377,27 @@ async fn posix_wal_gated_until_storage_v7_and_detaches_while_open() {
     let dir_v6 = MemDir::new();
     LocalCell::make(&dir_v6, description, Some("memory:///cells"), Some(kind)).unwrap();
     lifecycle::create(&*bucket_v6, CELL, 1).await.unwrap();
+    // Opening a writable bucket-backed cell without a configured WAL fails with `WalUnavailable`.
+    let dir_no_wal = MemDir::new();
+    LocalCell::make(&dir_no_wal, description, Some("memory:///cells"), Some(kind)).unwrap();
+    let no_wal = open(
+        LocalCell::recover_unmade(dir_no_wal).unwrap(),
+        crate::Options::default(),
+        bucket_v6.clone(),
+        (1, Options { token: 1, wal: None, ..Options::default() }),
+        &runtime,
+    )
+    .await;
+    assert!(
+        matches!(no_wal.err(), Some(Failure::WalUnavailable)),
+        "opening writable cell without WAL must return WalUnavailable"
+    );
+
     let gated = open(
         LocalCell::recover_unmade(dir_v6).unwrap(),
         crate::Options::default(),
         bucket_v6,
-        (1, Options { token: 1, wal: Some(wal.clone()), fsync: Fsync::Wal, ..Options::default() }),
+        (1, Options { token: 1, wal: Some(wal.clone()), ..Options::default() }),
         &runtime,
     )
     .await;
@@ -3425,7 +3427,6 @@ async fn posix_wal_gated_until_storage_v7_and_detaches_while_open() {
                 interval: Duration::MAX,
                 upload_closed: false,
                 wal: Some(wal.clone()),
-                fsync: Fsync::Wal,
                 ..Options::default()
             },
         ),
@@ -3513,7 +3514,7 @@ async fn cancelling_open_cancellable_after_started_send_stops_uploader_and_relea
         token: 5,
         interval: Duration::from_secs(3600),
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
 
     {
@@ -3731,7 +3732,7 @@ async fn periodic_checkpoint_fires_after_acknowledging_during_in_flight_checkpoi
         interval: Duration::from_secs(3600),
         checkpoint_every: 2,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let (cell, uploader) = open(
         LocalCell::recover_unmade(dir).unwrap(),
@@ -3812,7 +3813,7 @@ async fn failed_local_fork_preserves_deleted_bucket_error() {
         token: 1,
         interval: Duration::from_secs(3600),
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let (parent_cell, parent_uploader) = open(
         LocalCell::recover_unmade(parent_dir).unwrap(),
@@ -3895,7 +3896,7 @@ async fn checkpoint_every_zero_does_not_spin_idle_uploader() {
         interval: Duration::from_secs(3600),
         checkpoint_every: 0,
         relocate: false,
-        ..Options::default()
+        ..test_opts()
     };
     let cell = Doc27::open(options).await;
 
@@ -3989,7 +3990,6 @@ async fn wal_max_bytes_nudges_idle_pinning_cell_uploader() {
         filling_wait: Duration::from_secs(30),
         upload_closed: false,
         wal: Some(wal.clone()),
-        fsync: Fsync::Wal,
         ..Options::default()
     };
     let (cell_a, uploader_a) = open(

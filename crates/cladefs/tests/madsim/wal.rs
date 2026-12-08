@@ -210,7 +210,7 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     const HEAD_SPACE: Duration = Duration::from_secs(5);
 
     let (bucket, faults, _) = world_spaced(HEAD_SPACE);
-    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal());
+    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::NONE);
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -687,7 +687,7 @@ async fn wal_commits_survive_attrition() {
     use madsim::rand::Rng as _;
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
-    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal());
+    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::NONE);
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -874,7 +874,7 @@ async fn wal_cold_catchup_detaches_while_open_under_gcs_spacing() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults, _) = world_spaced(GCS_REWRITE_EVERY);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::NONE);
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -969,7 +969,7 @@ async fn wal_force_drop_recovers_after_permanent_volume_loss() {
         bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
     let (bucket, faults, _store) = world_spaced(HEAD_SPACE);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::NONE);
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -1076,14 +1076,14 @@ async fn wal_force_drop_recovers_after_permanent_volume_loss() {
 }
 
 /// Stalling the POSIX WAL volume (`host_fs::faults::stall_disk` on `wal_dir`) blocks `Fsync::Wal`
-/// commits inside `host_fs::aio` until `unstall_disk` is called, while a non-WAL `Fsync::Ordered`
-/// cell on the same host continues committing and serving reads uninterrupted.
+/// commits inside `host_fs::aio` until `unstall_disk` is called, while a host-local ephemeral
+/// (non-WAL) cell on the same host continues committing and serving reads uninterrupted.
 #[madsim::test]
 async fn wal_stalled_disk_blocks_wal_commits_without_stalling_non_wal_cell() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::wal());
+    let (nodes, roots) = hosts_keeping(1, &bucket, Kept { ephemeral: true, ..Kept::NONE });
     let handle = madsim::runtime::Handle::current();
     let node = handle.get_node(nodes[0].id()).unwrap();
     let mgr = manager();
@@ -1113,7 +1113,7 @@ async fn wal_stalled_disk_blocks_wal_commits_without_stalling_non_wal_cell() {
                     cell: 0,
                     capacity: 64 << 20,
                     kind: CellKind::Disk as i32,
-                    token: Some(1),
+                    ephemeral: true,
                     fsync: FsyncLevel::Ordered as i32,
                     ..Default::default()
                 })
@@ -1302,7 +1302,7 @@ async fn wal_foreign_takeover_check() -> Result<(), VerifyError> {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::NONE);
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -1373,7 +1373,7 @@ async fn wal_crash_during_recovery_check() -> Result<(), VerifyError> {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal());
+    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::NONE);
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();

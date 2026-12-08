@@ -1662,7 +1662,7 @@ fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
         token,
         interval,
         upload_closed: upload_closed(),
-        wal: daemon.wal().cloned(),
+        wal: daemon.host.wal_for_keeping(),
         ..Default::default()
     })
 }
@@ -1753,29 +1753,19 @@ pub(super) fn create(
     cell: CellId,
     making: Making,
 ) -> futures::future::BoxFuture<'_, Result<CellId, CellError>> {
-    create_with_wal(
-        daemon,
-        path,
-        capacity,
-        cell,
-        making,
-        bucket_cell::layout::Fsync::Ordered,
-        false,
-    )
+    create_with_wal(daemon, path, capacity, cell, making, false)
 }
 
-/// Like [`create`], forwarding an explicit `fsync` level and `force_drop_wal` override (board
-/// 16717).
+/// Like [`create`], forwarding an explicit `force_drop_wal` override (board 16717, board 16921).
 pub(super) fn create_with_wal(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     capacity: u64,
     cell: CellId,
     making: Making,
-    fsync: bucket_cell::layout::Fsync,
     force_drop_wal: bool,
 ) -> futures::future::BoxFuture<'_, Result<CellId, CellError>> {
-    Box::pin(made_cell(daemon, path, capacity, cell, making, fsync, force_drop_wal))
+    Box::pin(made_cell(daemon, path, capacity, cell, making, force_drop_wal))
 }
 
 /// How [`create`] makes a cell: placed at a token, of a kind, with its uploader interval,
@@ -1789,7 +1779,6 @@ async fn made_cell(
     capacity: u64,
     cell: CellId,
     (token, kind, upload_interval, ephemeral): Making,
-    fsync: bucket_cell::layout::Fsync,
     force_drop_wal: bool,
 ) -> Result<CellId, CellError> {
     // Let go of once the work is done.
@@ -1889,7 +1878,7 @@ async fn made_cell(
         && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".staging-"));
     let made = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
-        let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
+        let keeping = local_cell::upload::Options { interval, force_drop_wal, ..keeping };
         if staged_new {
             OpenCell::create_placed_staged_on(
                 &daemon.host,
@@ -1930,7 +1919,6 @@ pub(super) async fn take_disk_cell_open(
     capacity: u64,
     cell: CellId,
     (token, upload_interval): (Option<u64>, Option<std::time::Duration>),
-    fsync: bucket_cell::layout::Fsync,
     force_drop_wal: bool,
     arena: Arc<Arena>,
     shared_arena: Option<Arc<Arena>>,
@@ -1945,7 +1933,7 @@ pub(super) async fn take_disk_cell_open(
     .await?;
     let open_cell = attached_detailed(daemon, final_path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
-        let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
+        let keeping = local_cell::upload::Options { interval, force_drop_wal, ..keeping };
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(Some(arena));
         OpenCell::create_placed_open_staged_on(
             staging,
@@ -1978,25 +1966,23 @@ pub(super) async fn take_disk_cell_open(
 /// cladefs: makes `minted`, a new cell whose ID its bucket's allocator just gave
 /// ([`new_managed_cell`]), in its canonical directory `path` on `daemon`, which must not exist
 /// (`EEXIST`), of `capacity` bytes, placed at `token` if given, of `kind`, with the upload
-/// interval and `fsync` level asked for (board 16305, doc-33 "Cells made off the bucket path",
-/// board 16717): made on the host, its head created by its opening, in the background at the
-/// Ordered level, and closed behind, the daemon's drain waiting for it, so that making it waits
-/// for no bucket. Its next opening here waits for that close, and goes on from its taking with no
-/// take.
-pub(super) async fn create_minted_with_fsync(
+/// interval asked for (board 16305, doc-33 "Cells made off the bucket path", board 16717,
+/// board 16921): made on the host, its head created by its opening in the background and closed
+/// behind, the daemon's drain waiting for it, so that making it waits for no bucket. Its next
+/// opening here waits for that close, and goes on from its taking with no take.
+pub(super) async fn create_minted(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     capacity: u64,
     minted: CellId,
     (token, kind, upload_interval): (Option<u64>, Kind, Option<std::time::Duration>),
-    fsync: bucket_cell::layout::Fsync,
 ) -> Result<CellId, CellError> {
     let _held = hold(daemon, &path).await?;
     let checked = path.clone();
     blocking(move || if exists(&checked)? { Err(Errno::EEXIST) } else { Ok(()) }).await?;
     let (made, closing) = attached_detailed(daemon, &path, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
-        let keeping = local_cell::upload::Options { interval, fsync, ..keeping };
+        let keeping = local_cell::upload::Options { interval, ..keeping };
         let of = CellOf::Minted(minted);
         OpenCell::create_placed_closing_on(
             &daemon.host,
@@ -2674,24 +2660,11 @@ pub(super) async fn fork_of_version(
 /// for one but to read the version's head if this host holds the version open not yet. A
 /// capacity smaller than the version's, or misaligned for a disk's growth, is refused before
 /// anything is made, as [`fork_kept`] refuses it.
-#[cfg(test)]
 pub(super) async fn fork_local(
-    daemon: &Arc<Daemon>,
-    of_version: (CellId, u64, Option<u64>),
-    into: (&Arc<crate::disks::ManagedDisk>, u64),
-    asked: (Option<u64>, u64),
-) -> Result<(CellId, PathBuf), CellError> {
-    fork_local_with_fsync(daemon, of_version, into, asked, bucket_cell::layout::Fsync::Ordered)
-        .await
-}
-
-/// Like [`fork_local`], setting the forked child's `fsync` durability level (board 16717).
-pub(super) async fn fork_local_with_fsync(
     daemon: &Arc<Daemon>,
     (cell, version, tenant): (CellId, u64, Option<u64>),
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
     (token, capacity): (Option<u64>, u64),
-    fsync: bucket_cell::layout::Fsync,
 ) -> Result<(CellId, PathBuf), CellError> {
     // The version first: refused, nothing is minted (a version of a bucket no root records,
     // `NotFound`, board 15163).
@@ -2747,7 +2720,6 @@ pub(super) async fn fork_local_with_fsync(
         // A fork failing by its cell, its host's disk full (hotbed review 500 #3138).
         fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
         let opened = attached_detailed(daemon, &path, async |keeping| {
-            let keeping = local_cell::upload::Options { fsync, ..keeping };
             let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
             kept.open_cell.fork_local(&path, (child, token), opening).await
         })
@@ -3384,35 +3356,17 @@ async fn acquire_for_fork(
 /// version, opens the child at once on the writer's in-memory state, and runs the fork's bucket
 /// protocol in the background (`OpenCell::fork_live_local` + `close_behind`), matching
 /// [`fork_local`]'s crash, collector, and failed-fork retirement guarantees.
-#[cfg(test)]
 pub(super) async fn fork_live_local(
     daemon: &Arc<Daemon>,
     from: PathBuf,
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
     token: Option<u64>,
 ) -> Result<(CellId, PathBuf), CellError> {
-    fork_live_local_with_fsync(
-        daemon,
-        from,
-        (disk, child_tenant),
-        token,
-        bucket_cell::layout::Fsync::Ordered,
-    )
-    .await
-}
-
-pub(super) async fn fork_live_local_with_fsync(
-    daemon: &Arc<Daemon>,
-    from: PathBuf,
-    (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
-    token: Option<u64>,
-    fsync: bucket_cell::layout::Fsync,
-) -> Result<(CellId, PathBuf), CellError> {
     let key = cell_dir_key(&from);
     let was_kept = kept(daemon, &key).is_some();
-    match fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await {
+    match fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token).await {
         Err(err) if was_kept && cell_at_fault(err.errno) => {
-            fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await
+            fork_live_local_held(daemon, &from, &key, (disk, child_tenant), token).await
         }
         forked => forked,
     }
@@ -3425,7 +3379,6 @@ async fn fork_live_local_held(
     key: &Path,
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
     token: Option<u64>,
-    fsync: bucket_cell::layout::Fsync,
 ) -> Result<(CellId, PathBuf), CellError> {
     let forking = acquire_for_fork(daemon, from, key).await?;
     let (held, live) = (forking.here.held().clone(), forking.live);
@@ -3446,7 +3399,6 @@ async fn fork_live_local_held(
         let fresh =
             !blocking(move || host_fs::exists(&at).map_err(|err| stat_failed(&at, err))).await?;
         let opened = attached_detailed(daemon, &path, async |keeping| {
-            let keeping = local_cell::upload::Options { fsync, ..keeping };
             let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
             held.open_cell.fork_live_local(&path, (child, token), live, opening).await
         })
@@ -3461,17 +3413,6 @@ async fn fork_live_local_held(
                 drop(child_held);
                 if let Some(token) = token
                     && let Err(err) = place(daemon, path.clone(), token).await
-                {
-                    if fresh {
-                        cladefs_core::caller::finish_to_end(retire_failed_fork(
-                            daemon, child, path, &err,
-                        ))
-                        .await;
-                    }
-                    return Err(err);
-                }
-                if fsync == bucket_cell::layout::Fsync::Wal
-                    && let Err(err) = set_fsync_wal(daemon, path.clone()).await
                 {
                     if fresh {
                         cladefs_core::caller::finish_to_end(retire_failed_fork(
@@ -5758,21 +5699,6 @@ pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::Route
 
 #[cfg(all(test, not(madsim)))]
 pub(super) use crate::storage::uploads_when_asked;
-
-/// Sets a newly forked cell's bucket head `level` to `Fsync::Wal` by opening and cleanly closing
-/// it with `fsync: Fsync::Wal` (board 16717).
-pub(super) async fn set_fsync_wal(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), CellError> {
-    let _hold = hold_alone(daemon, &path).await?;
-    let open_cell = attached_detailed(daemon, &path, async |keeping| {
-        let keeping =
-            local_cell::upload::Options { fsync: bucket_cell::layout::Fsync::Wal, ..keeping };
-        let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
-        OpenCell::open_with(&path, opening).await
-    })
-    .await?;
-    open_cell.close().await;
-    Ok(())
-}
 
 /// Spawns the background POSIX WAL startup/reattach drainer task tracked under `cleanup_work`
 /// (board 16717).

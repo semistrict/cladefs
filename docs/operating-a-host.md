@@ -737,15 +737,17 @@ What it sets, and why:
 
 ## POSIX WAL (`[wal]`, `FSYNC_LEVEL_WAL`)
 
-For workloads that require acknowledged guest `fsync` to survive `cladefsd` crashes, host reboots, or
-(when mounted on an attached zonal or replicated block volume such as AWS EBS, GCP Hyperdisk, or a
-Kubernetes StatefulSet PVC backed by LINSTOR/DRBD or Mayastor) host loss without paying cold
-object-storage round-trips on every `fsync`, configure a host-shared POSIX WAL in `cladefs.toml` and
-ratchet the home bucket to `storage >= 7`:
+Every `cladefsd` host requires a host-shared POSIX WAL and a home bucket ratcheted to `storage >= 7`
+(`cladefsctl ratchet <URL>`, board 16717, board 16921). All writable bucket-backed cells use this
+single local-WAL write path (`FSYNC_LEVEL_WAL`; callers that omit `fsync` or pass
+`FSYNC_LEVEL_ORDERED` are mapped onto it automatically; ephemeral cells remain host-local without a
+WAL). When `[wal].dir` is omitted, `cladefsd` defaults to `<disks[0].path>/wal`. To survive full
+host loss, point `[wal].dir` at an attached zonal or replicated block volume (AWS EBS, GCP
+Hyperdisk, or a Kubernetes StatefulSet PVC backed by LINSTOR/DRBD or Mayastor):
 
 ```toml
 [wal]
-dir = "/var/lib/cladefsd/wal"
+dir = "/var/lib/cladefsd/wal" # optional; defaults to <disks[0].path>/wal
 segment_bytes = "64MiB"
 preallocate_segments = 2
 # max_bytes = "4GiB" # optional soft byte cap before new WAL commits pause and nudge pinning uploads

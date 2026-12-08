@@ -818,16 +818,18 @@ impl FuseConfig {
     }
 }
 
-/// `[wal]` section: host-shared POSIX write-ahead log (`Fsync::Wal`, board 16717).
+/// `[wal]` section: host-shared POSIX write-ahead log (always enabled on `cladefsd`; board 16717,
+/// board 16921).
 ///
 /// Mount on local NVMe or an attached zonal/replicated block volume (e.g. EBS / Hyperdisk /
-/// Kubernetes StatefulSet PVC / LINSTOR / Mayastor). Each WAL directory carries a persistent
-/// RFC 9562 UUIDv7 in `wal.sb` recorded into `<C>head.wal` for cells with unuploaded commits.
+/// Kubernetes StatefulSet PVC / LINSTOR / Mayastor). When `dir` is omitted, `cladefsd` opens the
+/// WAL at `<disks[0].path>/wal`. Each WAL directory carries a persistent RFC 9562 UUIDv7 in
+/// `wal.sb` recorded into `<C>head.wal` for cells with unuploaded commits.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalConfig {
-    /// Directory holding `wal.sb`, `wal.lock`, and segment files (`seg-*.wal`). When unset,
-    /// `FSYNC_LEVEL_WAL` cells are refused on this daemon.
+    /// Directory holding `wal.sb`, `wal.lock`, and segment files (`seg-*.wal`). Defaults to
+    /// `<disks[0].path>/wal` when unset.
     #[serde(default)]
     pub dir: Option<PathBuf>,
     /// Pre-extended segment file size (4 KiB multiple, `64 KiB..=1 GiB`; default `64 MiB`).

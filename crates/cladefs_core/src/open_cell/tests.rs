@@ -101,7 +101,7 @@ async fn held(capacity: u64) -> (OpenCell, tempfile::TempDir) {
     let named = dir.path().file_name().unwrap().to_string_lossy().into_owned();
     let keeping = local_cell::upload::Options {
         interval: std::time::Duration::from_secs(3600),
-        ..Default::default()
+        ..host_cell::keeping().unwrap()
     };
     let url = format!("memory:///{named}");
     let cell = host_cell::new_alone();
@@ -3860,7 +3860,7 @@ async fn live_fork_drops_scratch_version_asynchronously_and_flushes_at_max_versi
         inner: object_store::memory::InMemory::new(),
         fail_state_put: std::sync::atomic::AtomicBool::new(false),
     });
-    let ratchet = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_EPOCH_STATES);
+    let ratchet = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_WAL);
     let bucket =
         Arc::new(ObjectBucket::new(store.clone(), "board-16542").with_ratchet(ratchet).unrouted());
     let bucket_url = format!("memory:///board-16542-{:p}", Arc::as_ptr(&bucket));
@@ -5262,7 +5262,7 @@ async fn failed_scratch_retry_stays_pending_until_drop_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(crate::Host::new());
     let bucket_url = "memory://board-16779";
-    let storage = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_EPOCH_STATES);
+    let storage = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_WAL);
     let bucket = Arc::new(
         bucket_cell::object_bucket::ObjectBucket::new(
             Arc::new(object_store::memory::InMemory::new()),
@@ -5320,7 +5320,7 @@ async fn inspect_closed_cell_mid_take_ignores_late_unstated_segment() {
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(crate::Host::new());
     let bucket_url = "memory://board-16784";
-    let storage = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_EPOCH_STATES);
+    let storage = bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_WAL);
     let bucket = Arc::new(
         bucket_cell::object_bucket::ObjectBucket::new(
             Arc::new(object_store::memory::InMemory::new()),
@@ -5334,7 +5334,8 @@ async fn inspect_closed_cell_mid_take_ignores_late_unstated_segment() {
     // Create a layout-39 cell, commit 1, and close cleanly so a checkpoint + state lands covering
     // commit 1.
     let path = dir.path().join("cell");
-    let opts = local_cell::upload::Options { token: 1, ..local_cell::upload::Options::default() };
+    let opts =
+        local_cell::upload::Options { token: 1, ..host_cell::keeping_on(&host).unwrap() };
     let open1 = Opening::keeping_on(Arc::clone(&host), opts.clone())
         .create_kept(&path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), bucket_url)
         .await
@@ -5554,7 +5555,8 @@ async fn inspect_closed_cell_rejects_late_state_when_take_races_between_record_a
 
     // 1. Create cell, commit 1, upload, and close cleanly.
     let path = dir.path().join("cell");
-    let opts = local_cell::upload::Options { token: 1, ..local_cell::upload::Options::default() };
+    let opts =
+        local_cell::upload::Options { token: 1, ..host_cell::keeping_on(&host_setup).unwrap() };
     let open1 = Opening::keeping_on(Arc::clone(&host_setup), opts.clone())
         .create_kept(&path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), bucket_url)
         .await

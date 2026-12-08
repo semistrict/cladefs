@@ -61,6 +61,8 @@ pub fn test_daemon_config(
     cfg.daemon.vm_socket = Some(vm_socket.to_path_buf());
     cfg.daemon.token = Some(token);
     cfg.bucket.url = Some(bucket_url.to_owned());
+    cfg.wal.segment_bytes = Some(cladefs::config::ByteSize(64 << 10));
+    cfg.wal.preallocate_segments = Some(1);
     cfg.disks.push(cladefs::config::DiskEntryConfig {
         id: Some("disk0".to_owned()),
         path: disk_root.to_path_buf(),

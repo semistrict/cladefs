@@ -390,7 +390,9 @@ fn sqlite_cells_held_open_at_once() {
     };
     assert_eq!(configured, rusqlite::ffi::SQLITE_OK, "no bulk page cache");
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    cladefs::cladefsd::Daemon::process().configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let disk0 = dir.path().join("disk0");
+    cladefs::cladefsd::Daemon::process().configure_disks(&[disk0.clone()]).unwrap();
+    cladefs::cladefsd::Daemon::process().configure_wal(&disk0.join("wal"), 64 << 10, 1).unwrap();
     // SAFETY: before this process starts any other thread.
     unsafe {
         std::env::set_var("CLADEFSD_BUCKET", "memory:///sqlite-density");

@@ -768,7 +768,8 @@ pub fn token() -> Result<u64, Failure> {
 /// How a cell `host` opens where no host's daemon serves it keeps its cell in its bucket.
 pub fn keeping_on(host: &crate::Host) -> Result<upload::Options, Failure> {
     let fetching = Some(crate::bucket::fetching_on(host));
-    Ok(upload::Options { token: token_on(host)?, fetching, ..Default::default() })
+    let wal = host.wal_for_keeping();
+    Ok(upload::Options { token: token_on(host)?, fetching, wal, ..Default::default() })
 }
 
 /// How a cell this process opens where no host's daemon serves it keeps its cell in its bucket:
@@ -3689,7 +3690,7 @@ mod tests {
         // 2. Live bucket-backed cell deleted via `DeleteTarget::Bucket(None)` resolves the bucket
         //    recorded in its claimed `store` and deletes its live bucket branch (#2480).
         let p_live = dir.path().join("live-bucket-cell");
-        let keeping = local_cell::upload::Options { token: 1, ..Default::default() };
+        let keeping = local_cell::upload::Options { token: 1, ..keeping_on(&host).unwrap() };
         let opened = create_unmade_with_kind_on(
             &host,
             &p_live,

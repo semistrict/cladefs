@@ -810,7 +810,8 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     std::fs::create_dir(&grants_dir).unwrap();
 
     let daemon = crate::Daemon::process();
-    daemon.configure_disks(&[disk_root]).unwrap();
+    daemon.configure_disks(std::slice::from_ref(&disk_root)).unwrap();
+    daemon.configure_wal(&disk_root.join("wal"), 64 << 10, 1).unwrap();
     let listener = UnixListener::bind(&control_sock).unwrap();
     let daemon_serve = Arc::clone(daemon);
     let grants_serve = grants_dir.clone();
@@ -913,7 +914,8 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     std::fs::create_dir(&grants_dir).unwrap();
 
     let daemon = crate::Daemon::process();
-    daemon.configure_disks(&[disk_root]).unwrap();
+    daemon.configure_disks(std::slice::from_ref(&disk_root)).unwrap();
+    daemon.configure_wal(&disk_root.join("wal"), 64 << 10, 1).unwrap();
     let listener = UnixListener::bind(&control_sock).unwrap();
     let daemon_serve = Arc::clone(daemon);
     let grants_serve = grants_dir.clone();

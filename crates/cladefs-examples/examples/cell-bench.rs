@@ -412,10 +412,21 @@ impl Host {
         making.await.unwrap();
         let recovering = LocalCell::recover_unmade(dir).unwrap();
         let interval = Duration::from_secs(3600);
+        let wal = local_cell::posix_wal::PosixWal::open_with_store(
+            local_cell::posix_wal::MemWalStore::new(),
+            local_cell::posix_wal::WalOptions {
+                segment_bytes: 1 << 20,
+                preallocate_segments: 0,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
         let uploading = local_cell::upload::Options {
             interval,
             upload_closed: false,
             held: Some(held),
+            wal: Some(wal),
             ..Default::default()
         };
         let holding = (id, uploading);
