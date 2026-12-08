@@ -46,3 +46,18 @@ cladefs_rust_shared_library(
         "restart",
     ]
 ]
+
+# The control functions' tests (board 16891), each in a process of its own, as nextest runs them:
+# each serves two daemons of the process's bucket, under the environment it sets.
+cladefs_rust_test(
+    name = "control_test",
+    srcs = ["tests/control.rs"] + glob(["tests/common/**/*.rs"]),
+    aliases = MADSIM_TOKIO_ALIAS,
+    crate_root = "tests/control.rs",
+    data = [":sqlite_cladefs_ext"],
+    env = {"SQLITE_CLADEFS_EXT": "$(rootpath :sqlite_cladefs_ext)"},
+    isolated = True,
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = ["//crates/cladefs:cladefs_for_test"] + all_crate_deps(normal_dev = True),
+)

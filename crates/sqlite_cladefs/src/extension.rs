@@ -283,6 +283,175 @@ pub unsafe fn revoke(name: *const c_char) -> c_int {
     }
 }
 
+/// The cell `text` names (`TENANT/CELL`, base 32), a C string: none if it names none.
+///
+/// # Safety
+///
+/// `text` must be a C string or null.
+unsafe fn cell(text: *const c_char) -> Option<cladefs::CellId> {
+    // SAFETY: as the caller promises.
+    unsafe { self::text(text) }?.parse().ok()
+}
+
+/// Writes `cell` as text, NUL-terminated, in `out`, which holds `len` bytes: 0, or `ERANGE` for
+/// room too small.
+///
+/// # Safety
+///
+/// `out` must hold `len` writable bytes, or be null.
+unsafe fn write_cell(cell: cladefs::CellId, out: *mut c_char, len: usize) -> c_int {
+    let text = cell.to_string();
+    if out.is_null() || len <= text.len() {
+        return libc::ERANGE;
+    }
+    // SAFETY: `out` holds `len` bytes, more than the text's.
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), out.cast::<u8>(), text.len());
+        *out.add(text.len()) = 0;
+    }
+    0
+}
+
+/// The control socket `socket` names, a C string: none if it is null or not UTF-8.
+///
+/// # Safety
+///
+/// `socket` must be a C string or null.
+unsafe fn socket<'a>(socket: *const c_char) -> Option<&'a std::path::Path> {
+    // SAFETY: as the caller promises.
+    unsafe { text(socket) }.map(std::path::Path::new)
+}
+
+/// What a control call answered, as the C functions return it: 0, or its errno.
+fn errno<T>(result: Result<T, c_int>) -> c_int {
+    result.map_or_else(|errno| errno, |_| 0)
+}
+
+/// Makes a new SQLite cell (`crate::control::create`), writing its ID in `cell`, which holds `len`
+/// bytes, [`crate::control::CELL_BYTES`] at least. 0, or an errno: `EINVAL` for an argument that is
+/// no C string or a flag unknown, `ERANGE` for room too small, the daemon's otherwise.
+///
+/// # Safety
+///
+/// `socket` must be a C string, and `cell` hold `len` writable bytes.
+pub unsafe fn create(
+    socket: *const c_char,
+    tenant: u64,
+    capacity: u64,
+    flags: u32,
+    cell: *mut c_char,
+    len: usize,
+) -> c_int {
+    say_on_stderr();
+    // SAFETY: as the caller promises.
+    let Some(socket) = (unsafe { self::socket(socket) }) else { return libc::EINVAL };
+    if cell.is_null() || len < crate::control::CELL_BYTES {
+        return libc::ERANGE;
+    }
+    match crate::control::create(socket, tenant, capacity, flags) {
+        // SAFETY: as the caller promises.
+        Ok(made) => unsafe { write_cell(made, cell, len) },
+        Err(errno) => errno,
+    }
+}
+
+/// Takes the SQLite cell `cell` onto this host at the placement `token` (`crate::control::take`).
+/// 0, or an errno: `EINVAL` for an argument that is no C string or no cell, or a flag unknown, the
+/// daemon's otherwise (`ESTALE` for a token no later than the last writer's).
+///
+/// # Safety
+///
+/// `socket` and `cell` must be C strings.
+pub unsafe fn take(
+    socket: *const c_char,
+    cell: *const c_char,
+    token: u64,
+    capacity: u64,
+    flags: u32,
+) -> c_int {
+    say_on_stderr();
+    // SAFETY: as the caller promises.
+    let (socket, cell) = unsafe { (self::socket(socket), self::cell(cell)) };
+    let (Some(socket), Some(cell)) = (socket, cell) else { return libc::EINVAL };
+    errno(crate::control::take(socket, cell, token, capacity, flags))
+}
+
+/// Forks the SQLite cell `cell` as it is now (`crate::control::fork`), writing the fork's ID in
+/// `fork`, which holds `len` bytes. 0, or an errno as [`create`]'s.
+///
+/// # Safety
+///
+/// `socket` and `cell` must be C strings, and `fork` hold `len` writable bytes.
+pub unsafe fn fork(
+    socket: *const c_char,
+    cell: *const c_char,
+    token: u64,
+    flags: u32,
+    fork: *mut c_char,
+    len: usize,
+) -> c_int {
+    say_on_stderr();
+    // SAFETY: as the caller promises.
+    let (socket, cell) = unsafe { (self::socket(socket), self::cell(cell)) };
+    let (Some(socket), Some(cell)) = (socket, cell) else { return libc::EINVAL };
+    if fork.is_null() || len < crate::control::CELL_BYTES {
+        return libc::ERANGE;
+    }
+    match crate::control::fork(socket, cell, token, flags) {
+        // SAFETY: as the caller promises.
+        Ok(forked) => unsafe { write_cell(forked, fork, len) },
+        Err(errno) => errno,
+    }
+}
+
+/// A control call of `cell` alone: `call` on the cell `cell` names, at the daemon `socket` names.
+/// 0, or an errno: `EINVAL` for an argument that is no C string or no cell, the daemon's otherwise.
+///
+/// # Safety
+///
+/// `socket` and `cell` must be C strings.
+unsafe fn of_cell(
+    socket: *const c_char,
+    cell: *const c_char,
+    call: fn(&std::path::Path, cladefs::CellId) -> Result<(), c_int>,
+) -> c_int {
+    say_on_stderr();
+    // SAFETY: as the caller promises.
+    let (socket, cell) = unsafe { (self::socket(socket), self::cell(cell)) };
+    let (Some(socket), Some(cell)) = (socket, cell) else { return libc::EINVAL };
+    errno(call(socket, cell))
+}
+
+/// Waits for the bucket to hold `cell`'s commits so far (`crate::control::sync`), as [`of_cell`].
+///
+/// # Safety
+///
+/// As [`of_cell`]'s.
+pub unsafe fn sync(socket: *const c_char, cell: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { of_cell(socket, cell, crate::control::sync) }
+}
+
+/// Deletes this host's copy of `cell` (`crate::control::drop_copy`), as [`of_cell`].
+///
+/// # Safety
+///
+/// As [`of_cell`]'s.
+pub unsafe fn drop_copy(socket: *const c_char, cell: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { of_cell(socket, cell, crate::control::drop_copy) }
+}
+
+/// Deletes `cell` (`crate::control::delete`), as [`of_cell`].
+///
+/// # Safety
+///
+/// As [`of_cell`]'s.
+pub unsafe fn delete(socket: *const c_char, cell: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { of_cell(socket, cell, crate::control::delete) }
+}
+
 /// `text`, a C string, as UTF-8: none if it is null or not UTF-8.
 ///
 /// # Safety

@@ -37,3 +37,6 @@ base32_id.workspace = true
 bucket_cell.workspace = true
 cladefs = { path = "../cladefs" }
 libc.workspace = true
+# The control API's client, on a runtime of each call's own (control, board 16891).
+tokio.workspace = true
+tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc"] }

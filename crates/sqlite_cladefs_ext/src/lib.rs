@@ -17,6 +17,9 @@
 //! file:NAME?vfs=cladefs
 //! ```
 //!
+//! It makes, takes, forks, syncs, drops and deletes cells through the daemon's control API with C
+//! functions of the same header (board 16891), for a program that speaks no gRPC.
+//!
 //! It speaks the daemon's own wire, which is not frozen: the library goes with the cladefsd it
 //! was built with.
 
@@ -108,4 +111,102 @@ pub unsafe extern "C" fn sqlite_cladefs_grant_readonly(
 pub unsafe extern "C" fn sqlite_cladefs_revoke(name: *const c_char) -> c_int {
     // SAFETY: as the caller promises.
     unsafe { sqlite_cladefs::extension::revoke(name) }
+}
+
+/// Makes a new SQLite cell, writing its ID in `cell` (`include/sqlite_cladefs.h`,
+/// `sqlite_cladefs::extension::create`).
+///
+/// # Safety
+///
+/// `control` must be a C string, and `cell` hold `len` writable bytes.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_create(
+    control: *const c_char,
+    tenant: u64,
+    capacity: u64,
+    flags: u32,
+    cell: *mut c_char,
+    len: usize,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::create(control, tenant, capacity, flags, cell, len) }
+}
+
+/// Takes a SQLite cell onto this host at a placement's fencing token (`include/sqlite_cladefs.h`,
+/// `sqlite_cladefs::extension::take`).
+///
+/// # Safety
+///
+/// `control` and `cell` must be C strings.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_take(
+    control: *const c_char,
+    cell: *const c_char,
+    token: u64,
+    capacity: u64,
+    flags: u32,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::take(control, cell, token, capacity, flags) }
+}
+
+/// Forks a live SQLite cell, writing the fork's ID in `fork` (`include/sqlite_cladefs.h`,
+/// `sqlite_cladefs::extension::fork`).
+///
+/// # Safety
+///
+/// `control` and `cell` must be C strings, and `fork` hold `len` writable bytes.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_fork(
+    control: *const c_char,
+    cell: *const c_char,
+    token: u64,
+    flags: u32,
+    fork: *mut c_char,
+    len: usize,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::fork(control, cell, token, flags, fork, len) }
+}
+
+/// Waits for the bucket to hold a cell's commits so far (`include/sqlite_cladefs.h`).
+///
+/// # Safety
+///
+/// `control` and `cell` must be C strings.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_sync(control: *const c_char, cell: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::sync(control, cell) }
+}
+
+/// Deletes this host's copy of a cell (`include/sqlite_cladefs.h`).
+///
+/// # Safety
+///
+/// `control` and `cell` must be C strings.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_drop(control: *const c_char, cell: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::drop_copy(control, cell) }
+}
+
+/// Deletes a cell, its bucket's copy too (`include/sqlite_cladefs.h`).
+///
+/// # Safety
+///
+/// `control` and `cell` must be C strings.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_delete(
+    control: *const c_char,
+    cell: *const c_char,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::delete(control, cell) }
 }

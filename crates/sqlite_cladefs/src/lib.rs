@@ -18,11 +18,14 @@
 //! Linux, `daemon` opens a database on a cell the host's extent daemon serves, whose window holds
 //! the daemon's cache's pages themselves, one copy for every cell and VM on the host (TASK-300);
 //! and `extension` registers a VFS of those cells, by ID, in any program's SQLite that loads this
-//! crate as an extension (`sqlite_cladefs_ext`, board 16879).
+//! crate as an extension (`sqlite_cladefs_ext`, board 16879), whose `control` makes, takes, forks and
+//! deletes them through the daemon's control API (board 16891).
 
 // Every unsafe block says why it is sound, other threads included (TASK-444.4).
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(target_os = "linux")]
+pub mod control;
 #[cfg(target_os = "linux")]
 pub mod daemon;
 mod database;
