@@ -946,6 +946,22 @@ impl ObjectBucket {
         Ok(())
     }
 
+    /// Like [`Self::probed`], returning the probe object key for the caller to delete
+    /// asynchronously off the boot critical path (board 16876). Leftover probe objects are also
+    /// reaped by `cladefs-gc` (`bucket::reap_probes`, board 14544).
+    pub async fn probed_defer_delete(&self, nonce: u64) -> Result<Option<String>, String> {
+        if self.honoured.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let _guard = self.probe_gate.lock().await;
+        if !self.honoured.load(Ordering::Acquire) {
+            let key = probe_defer_delete(self, nonce).await?;
+            self.honoured.store(true, Ordering::Release);
+            return Ok(Some(key));
+        }
+        Ok(None)
+    }
+
     pub fn stats(&self) -> Stats {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         Stats {
@@ -4020,12 +4036,30 @@ fn backoff(failures: u32) -> std::time::Duration {
 /// it goes again once a cheap request refreshed them, and fails if that one finds them expired
 /// still (board 5736).
 pub async fn probe(bucket: &impl Bucket, nonce: u64) -> Result<(), String> {
-    let mut failures = 0;
+    let mut failures = 0u32;
+    loop {
+        let key = probe_defer_delete(bucket, nonce.wrapping_add(failures.into())).await?;
+        match bucket.delete(&key).await {
+            Ok(()) => return Ok(()),
+            Err(Error::Unavailable | Error::Expired) => {
+                failures = failures.saturating_add(1);
+                tokio::time::sleep(backoff(failures)).await;
+            }
+            Err(error) => return Err(format!("removing {key}: {error}")),
+        }
+    }
+}
+
+/// Like [`probe`], verifying conditional writes and host clock skew in 3 serial RTTs (running the
+/// clock-skew `HEAD` concurrently with the two negative CAS checks) and returning the probe object
+/// key so daemon boot can delete it asynchronously off the startup critical path (board 16876).
+pub async fn probe_defer_delete(bucket: &impl Bucket, nonce: u64) -> Result<String, String> {
+    let mut failures = 0u32;
     loop {
         match probe_once(bucket, nonce.wrapping_add(failures.into())).await {
             Probed::Answered(answer) => return answer,
             Probed::Expired(key) => {
-                failures += 1;
+                failures = failures.saturating_add(1);
                 match bucket.head(&key).await {
                     Err(error @ (Error::Expired | Error::Refused(_))) => {
                         return Err(format!("probing conditional writes at {key}: {error}"));
@@ -4034,7 +4068,7 @@ pub async fn probe(bucket: &impl Bucket, nonce: u64) -> Result<(), String> {
                 }
             }
             Probed::Unavailable(key) => {
-                failures += 1;
+                failures = failures.saturating_add(1);
                 log::info!("object storage: probing conditional writes: out of reach, again");
                 // Best effort: what is left of a probe is its own object, which no cell names, and
                 // `cladefs-gc` deletes (`bucket::reap_probes`, board 14544).
@@ -4045,15 +4079,19 @@ pub async fn probe(bucket: &impl Bucket, nonce: u64) -> Result<(), String> {
     }
 }
 
-/// What a probe of conditional writes found ([`probe`]): an answer, or the bucket out of reach at
-/// a step, or its credentials expired, its object's key.
+/// What a probe of conditional writes found ([`probe_defer_delete`]): a conclusive answer (probe
+/// key to delete on success, or permanent error), or the bucket out of reach at a step, or its
+/// credentials expired, its object's key.
 enum Probed {
-    Answered(Result<(), String>),
+    Answered(Result<String, String>),
     Unavailable(String),
     Expired(String),
 }
 
-/// A probe of conditional writes, once, as [`probe`] makes it.
+/// A probe of conditional writes, once, as [`probe_defer_delete`] makes it:
+/// - Wave 1: `PUT probe Create`
+/// - Wave 2: `PUT again Create` || `PUT stale Update(other)` || `HEAD probe` (clock check)
+/// - Wave 3: `PUT updated Update(version)`
 async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
     let key = format!("{}{}", crate::bucket::PROBES, base32_id::Padded(nonce));
     let refused = |what: &str, result: &dyn std::fmt::Debug| {
@@ -4071,6 +4109,7 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
         }
         _ => None,
     };
+    let started = std::time::Instant::now();
     let created = bucket.put(&key, bytes::Bytes::from_static(b"probe"), PutMode::Create).await;
     if let Some(failed) = failed(&created) {
         return failed;
@@ -4082,10 +4121,11 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
     // No backend makes this ETag; GCS's generation 0 is no object's.
     let other =
         Version { e_tag: Some("\"cladefs-probe\"".to_owned()), version: Some("0".to_owned()) };
-    // Run the two negative conditional-write checks concurrently (board 16544): on a compliant
-    // backend neither mutates the probe object, cutting a serial PUT RTT off startup probing.
-    // Classify each result immediately inside `try_join` so a conclusive violation or refusal
-    // short-circuits even if the sibling write stalls or returns `Unavailable` (review 840 #4933).
+    // Run the two negative conditional-write checks and the host-clock `HEAD` check concurrently
+    // (board 16544, board 16876): on a compliant backend none of the three mutates the probe
+    // object, cutting two serial RTTs off startup probing. Classify each result immediately inside
+    // `try_join3` so a conclusive violation, clock skew, or refusal short-circuits even if a
+    // sibling stalls or returns `Unavailable` (review 840 #4933).
     let check_again = async {
         let res = bucket.put(&key, bytes::Bytes::from_static(b"again"), PutMode::Create).await;
         match res {
@@ -4111,12 +4151,26 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
             other => Err(refused("an update of another version", &other)),
         }
     };
-    match futures::future::try_join(check_again, check_stale).await {
+    let check_clock = async {
+        // cladefs: its clock, against the date its backend gave what it just wrote (board 8467).
+        match bucket.head(&key).await {
+            Ok(meta) => match crate::clock::checked(meta.modified, bucket.now(), started.elapsed())
+            {
+                Ok(()) => Ok(None),
+                Err(off) => Err(Probed::Answered(Err(format!("{key}: {off}")))),
+            },
+            Err(Error::Unavailable) => Ok(Some(Probed::Unavailable(key.clone()))),
+            Err(Error::Expired) => Ok(Some(Probed::Expired(key.clone()))),
+            Err(error) => Err(Probed::Answered(Err(format!("reading {key}: {error}")))),
+        }
+    };
+    match futures::future::try_join3(check_again, check_stale, check_clock).await {
         Err(conclusive) => return conclusive,
-        Ok((Some(retry), _)) | Ok((_, Some(retry))) => return retry,
-        Ok((None, None)) => {}
+        Ok((Some(retry), _, _)) | Ok((_, Some(retry), _)) | Ok((_, _, Some(retry))) => {
+            return retry;
+        }
+        Ok((None, None, None)) => {}
     }
-    let started = std::time::Instant::now();
     let updated =
         bucket.put(&key, bytes::Bytes::from_static(b"updated"), PutMode::Update(version)).await;
     if let Some(failed) = failed(&updated) {
@@ -4125,22 +4179,7 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
     if updated.is_err() {
         return refused("an update of the object's version", &updated);
     }
-    // cladefs: its clock, against the date its backend gave what it just wrote (board 8467).
-    match bucket.head(&key).await {
-        Ok(meta) => {
-            if let Err(off) = crate::clock::checked(meta.modified, bucket.now(), started.elapsed())
-            {
-                return Probed::Answered(Err(format!("{key}: {off}")));
-            }
-        }
-        Err(Error::Unavailable) => return Probed::Unavailable(key),
-        Err(Error::Expired) => return Probed::Expired(key),
-        Err(error) => return Probed::Answered(Err(format!("reading {key}: {error}"))),
-    }
-    match bucket.delete(&key).await {
-        Err(Error::Unavailable | Error::Expired) => Probed::Unavailable(key),
-        removed => Probed::Answered(removed.map_err(|error| format!("removing {key}: {error}"))),
-    }
+    Probed::Answered(Ok(key))
 }
 
 /// Test-only observation hooks inside `HookedObjectStore::get_opts` (the `dyn ObjectStore`

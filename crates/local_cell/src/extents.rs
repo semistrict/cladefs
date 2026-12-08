@@ -569,14 +569,15 @@ impl Extents {
     }
 
     /// Returns up to `max_segments` newest live remote segment keys of this cell whose known
-    /// maximum extent end (`offset + len`) is `<= max_segment_bytes`, stopping once cumulative
-    /// estimated bytes would exceed `max_total_bytes` (board 16874).
+    /// maximum extent end (`offset + len`) is `<= max_segment_bytes`, plus up to 4 newest
+    /// consolidated segments (`max_segment_bytes < max_end <= 8 * max_segment_bytes`), tagged with
+    /// `whole_hydrate = true` for consolidated multi-part segments (board 16874, board 16875).
     pub fn small_remote_segments(
         &self,
         max_segment_bytes: u64,
         max_segments: usize,
         max_total_bytes: u64,
-    ) -> Vec<String> {
+    ) -> Vec<(String, bool)> {
         if max_segments == 0 || max_total_bytes == 0 {
             return Vec::new();
         }
@@ -597,17 +598,27 @@ impl Extents {
                 .and_modify(|e| e.2 = e.2.max(end))
                 .or_insert((segment, epoch, end));
         }
-        let mut small: Vec<(&str, u64, u64, u64)> = by_key
-            .into_iter()
-            .filter_map(|(key, (seg, epoch, max_end))| {
-                (max_end <= max_segment_bytes).then_some((key, seg, epoch, max_end))
-            })
-            .collect();
-        small.sort_unstable_by(|a, b| {
+        let max_consolidated_bytes = max_segment_bytes.saturating_mul(8);
+        let mut small: Vec<(&str, u64, u64, u64)> = Vec::new();
+        let mut consolidated: Vec<(&str, u64, u64, u64)> = Vec::new();
+        for (key, (seg, epoch, max_end)) in by_key {
+            if max_end <= max_segment_bytes {
+                small.push((key, seg, epoch, max_end));
+            } else if max_end <= max_consolidated_bytes {
+                consolidated.push((key, seg, epoch, max_end));
+            }
+        }
+        let newest_first = |a: &(&str, u64, u64, u64), b: &(&str, u64, u64, u64)| {
             b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.0.cmp(a.0))
-        });
-        let mut out = Vec::with_capacity(small.len().min(max_segments));
+        };
+        small.sort_unstable_by(newest_first);
+        consolidated.sort_unstable_by(newest_first);
+        let mut out = Vec::with_capacity(small.len().min(max_segments) + consolidated.len().min(4));
         let mut total = 0u64;
+        for (key, _, _, max_end) in consolidated.into_iter().take(4) {
+            total = total.saturating_add(max_end);
+            out.push((key.to_owned(), true));
+        }
         for (key, _, _, max_end) in small {
             if out.len() >= max_segments {
                 break;
@@ -617,7 +628,7 @@ impl Extents {
                 break;
             }
             total = total.saturating_add(est);
-            out.push(key.to_owned());
+            out.push((key.to_owned(), false));
         }
         out
     }

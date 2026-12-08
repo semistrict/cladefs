@@ -6509,7 +6509,7 @@ impl<D: Dir> LocalCell<D> {
         max_segment_bytes: u64,
         max_segments: usize,
         max_total_bytes: u64,
-    ) -> Result<Vec<String>, Error> {
+    ) -> Result<Vec<(String, bool)>, Error> {
         Ok(self.state()?.extents.small_remote_segments(
             max_segment_bytes,
             max_segments,

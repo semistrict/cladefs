@@ -1734,7 +1734,7 @@ impl HostFetcher {
     /// Stops early whenever `should_continue()` returns `false`.
     pub fn spawn_warm_small_segments(
         &self,
-        keys: Vec<String>,
+        keys: Vec<(String, bool)>,
         should_continue: impl Fn() -> bool + Send + Sync + 'static,
     ) {
         if keys.is_empty() || !self.keeps_parts() {
@@ -1745,7 +1745,7 @@ impl HostFetcher {
         drop(self.runtime.spawn(async move {
             use futures::StreamExt as _;
             let mut stream = futures::stream::iter(keys)
-                .map(|key| {
+                .map(|(key, whole_hydrate)| {
                     let parts = Arc::clone(&parts);
                     let should_continue = Arc::clone(&should_continue);
                     async move {
@@ -1754,7 +1754,11 @@ impl HostFetcher {
                         }
                         // Best-effort speculative warm: errors are ignored here and will be
                         // surfaced authoritatively if a foreground demand read requests `key`.
-                        let _ = parts.warm_small_tail(&key).await;
+                        if whole_hydrate {
+                            let _ = parts.hydrate_object(&key).await;
+                        } else {
+                            let _ = parts.warm_small_tail(&key).await;
+                        }
                     }
                 })
                 .buffer_unordered(32);
