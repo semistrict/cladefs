@@ -228,8 +228,10 @@ impl OsWalStore {
                     return Ok(true);
                 }
                 let err = io::Error::last_os_error();
-                if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL))
-                {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+                ) {
                     return Ok(false);
                 }
                 Err(err)

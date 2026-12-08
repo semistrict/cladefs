@@ -788,9 +788,8 @@ fn aio_flock_mutual_exclusion_and_release_on_drop() {
             drop(guard);
             let third = aio::File::open("/wal/LOCK").await.unwrap();
             host_fs::faults::stall_disk(node_id, Path::new("/wal"));
-            let stalled_lock = madsim::task::spawn(async move {
-                aio::Flock::try_lock(third).await.unwrap()
-            });
+            let stalled_lock =
+                madsim::task::spawn(async move { aio::Flock::try_lock(third).await.unwrap() });
             madsim::time::sleep(Duration::from_millis(50)).await;
             assert!(
                 !stalled_lock.is_finished(),
