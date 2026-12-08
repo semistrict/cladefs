@@ -8597,7 +8597,7 @@ fn streamed_large_commit_handles_nested_backing_page_fault_without_deadlock() {
     let retired_off = (large_start + large_len).next_multiple_of(nb);
     let disk_size = retired_off + nb;
     let disk_path = versions.dir.path().join("nested-fault-disk");
-    seed_disk_cell(&disk_path, disk_size, |blocks| {
+    seed_ephemeral_disk_cell(&disk_path, disk_size, |blocks| {
         blocks.write(retired_off, &pattern(0xEE, ps as usize)).unwrap();
     });
 

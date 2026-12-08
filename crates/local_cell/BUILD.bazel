@@ -53,6 +53,7 @@ cladefs_rust_library(
     name = "local_cell_keys_testing",
     srcs = glob(["src/**/*.rs"]),
     aliases = MADSIM_TOKIO_ALIAS,
+    crate_features = ["testing"],
     crate_name = "local_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     tags = ["manual"],
