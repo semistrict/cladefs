@@ -16,6 +16,7 @@
 #define SQLITE_CLADEFS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,6 +54,53 @@ int sqlite_cladefs_grant_readonly(const char *socket, const char *cell, char *na
 /* Takes back `name` (from `sqlite_cladefs_grant` or `sqlite_cladefs_grant_readonly`): no database
  * opens by it from then on; those open keep it. 0, or ENOENT (no such name), EINVAL. */
 int sqlite_cladefs_revoke(const char *name);
+
+/* Control of SQLite cells through the daemon's control API (board 16891), for a program that
+ * speaks no gRPC. `control` is the daemon's control socket ([daemon].control_socket); a cell is
+ * written "TENANT/CELL", base 32. Each call blocks, on a runtime and connection of its own: never
+ * call one on a thread an async runtime drives. Each returns 0, or an errno: EINVAL (an argument no
+ * C string or no cell, a flag unknown), ERANGE (room too small), EIO (the daemon not reached), or
+ * the daemon's own. */
+
+/* The bytes a cell's ID takes written: two 13-digit numbers of base 32, a slash and a NUL. */
+#define SQLITE_CLADEFS_CELL_BYTES 28
+
+/* A flag: the cell's commits wait for the host's WAL ([wal].dir, FSYNC_LEVEL_WAL), surviving the
+ * host's crash, rather than the daemon's memory alone. */
+#define SQLITE_CLADEFS_WAL 1u
+/* A flag of sqlite_cladefs_take: a cell whose head names another host's WAL is taken from what
+ * the bucket holds, the commits only that WAL held lost. */
+#define SQLITE_CLADEFS_DROP_WAL 2u
+
+/* Makes a new SQLite cell of `tenant`, holding `capacity` bytes at most, writing its ID in `cell`
+ * (`len` >= SQLITE_CLADEFS_CELL_BYTES). `flags`: SQLITE_CLADEFS_WAL. */
+int sqlite_cladefs_create(const char *control, uint64_t tenant, uint64_t capacity, uint32_t flags,
+                          char *cell, size_t len);
+
+/* Takes the SQLite cell `cell` onto this host at the placement whose fencing token is `token`,
+ * greater than every earlier placement's of it, fencing its writer elsewhere; or places this host's
+ * copy at `token`, if it has one. ESTALE for a token no later than the last writer's. A copy this
+ * host kept while another wrote the cell is behind: sqlite_cladefs_drop it first, unless this host
+ * was its last writer. `flags`: SQLITE_CLADEFS_WAL, SQLITE_CLADEFS_DROP_WAL. */
+int sqlite_cladefs_take(const char *control, const char *cell, uint64_t token, uint64_t capacity,
+                        uint32_t flags);
+
+/* Forks the SQLite cell `cell`, live on this host, as it is now, placed at `token`, writing the
+ * fork's ID in `fork` (`len` >= SQLITE_CLADEFS_CELL_BYTES). `flags`: SQLITE_CLADEFS_WAL. */
+int sqlite_cladefs_fork(const char *control, const char *cell, uint64_t token, uint32_t flags,
+                        char *fork, size_t len);
+
+/* Waits until the bucket holds every commit `cell` made before the call. A host letting a cell go
+ * to another syncs it first: closing its database alone uploads nothing before the other may take
+ * it. */
+int sqlite_cladefs_sync(const char *control, const char *cell);
+
+/* Deletes this host's copy of `cell`, the bucket's kept: what only the copy held goes with it.
+ * EBUSY while a database is open on it. */
+int sqlite_cladefs_drop(const char *control, const char *cell);
+
+/* Deletes `cell`, its bucket's copy too; what its forks share stays theirs. */
+int sqlite_cladefs_delete(const char *control, const char *cell);
 
 #ifdef __cplusplus
 }

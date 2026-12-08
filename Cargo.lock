@@ -4772,6 +4772,7 @@ dependencies = [
  "local_cell",
  "log",
  "madsim-tokio",
+ "madsim-tonic",
  "object_store",
  "rand 0.10.3",
  "rusqlite",
