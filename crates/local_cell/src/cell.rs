@@ -1819,7 +1819,7 @@ impl<D: Dir> ClaimedReadOnly<D> {
         let durability = crate::upload::InspectedDurability {
             uploaded: cold_uploaded,
             pending_bytes,
-            fsync: taken.head.level.unwrap_or(bucket_cell::layout::Fsync::Wal),
+            fsync: taken.head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered),
             wal: taken.head.wal,
         };
         Ok(InspectedMetadata {

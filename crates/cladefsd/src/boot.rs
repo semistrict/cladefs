@@ -184,8 +184,25 @@ pub(super) async fn boot_embedded(
     }
 
     // Always open the host-shared POSIX WAL (board 16717, board 16921). When `[wal].dir` is not
-    // configured explicitly, place it deterministically at `<disks[0].path>/wal`.
-    let wal_dir = config.wal.dir.clone().unwrap_or_else(|| config.disks[0].path.join("wal"));
+    // configured explicitly, place it deterministically at `<disks[0].path>/wal`. Fail hard with
+    // clear guidance if disk 0 is degraded/offline rather than falling back to another disk.
+    let wal_dir = match &config.wal.dir {
+        Some(dir) => dir.clone(),
+        None => {
+            let disk0 = &config.disks[0];
+            let disk0_id = disk0.id.as_deref().unwrap_or("disk-0");
+            let default_dir = disk0.path.join("wal");
+            if pool.degraded().iter().any(|d| d.id == disk0_id) {
+                anyhow::bail!(
+                    "disk 0 ({disk0_id} at {}) is degraded/offline at boot; cannot open default \
+                     POSIX WAL at {} — configure [wal].dir explicitly on a healthy volume",
+                    disk0.path.display(),
+                    default_dir.display()
+                );
+            }
+            default_dir
+        }
+    };
     let mut opts = local_cell::posix_wal::WalOptions::default();
     if let Some(bytes) = config.wal.segment_bytes {
         opts.segment_bytes = bytes.bytes();

@@ -1536,11 +1536,64 @@ async fn shredded_cells_leave_their_cells_unreadable_and_the_tenants_others_read
     shredded_cells_at(layout::STORAGE_WAL).await;
 }
 
-/// [`shredded_cells_leave_their_cells_unreadable_and_the_tenants_others_readable`] verifying
-/// terminal collection of shredded layout-40 records (`STORAGE_WAL`).
+/// End-to-end coverage of shredded legacy layout-39 (`STORAGE_EPOCH_STATES`) records (doc-28,
+/// doc-33, review 979 #5528): even though writable opens require `STORAGE_WAL` (7), a shredded
+/// layout-39 record left by an earlier release must still be collected cleanly by the collector
+/// without holding any key.
 #[tokio::test(flavor = "multi_thread")]
 async fn shredded_cells_of_layout_39_are_collected() {
-    shredded_cells_at(layout::STORAGE_WAL).await;
+    let world = World::at(layout::STORAGE_EPOCH_STATES);
+    let host = world.host(5);
+    let ours = test_cell(7);
+    bucket_cell::lifecycle::create(&*world.bucket, ours, 1).await.unwrap();
+    let writer = bucket_cell::Writer::open_under(
+        world.bucket.clone(),
+        ours,
+        (1, host.token),
+        &host.runtime.keys,
+    )
+    .await
+    .unwrap();
+    let mut chain = writer.chain();
+    let unframed = bucket_cell::SegmentBuilder::from(bucket_cell::Commit {
+        tag: 1,
+        extents: vec![(ExtentId::new(ours.id, 1), noise(7, 4096))],
+        own: Vec::new(),
+        own_preframed: Vec::new(),
+        frees: Vec::new(),
+        root: Some(b"v39".to_vec()),
+        capacity: Some(1 << 20),
+        next_sequence: 2,
+    })
+    .close(&mut chain);
+    let seg = writer
+        .add_segment(unframed.frame_as(writer.keys().encrypting(), writer.framing()))
+        .unwrap();
+    writer.upload(seg).await.unwrap();
+    writer.acknowledge().await.unwrap();
+    writer.checkpoint().await.unwrap();
+    drop(writer);
+
+    let head_key = layout::head(ours);
+    let before_head = world.object(&head_key).await;
+    assert_eq!(keys::shred(&*world.bucket, ours).await, Ok(1));
+    let shredded = world.head(ours).await;
+    assert_eq!((shredded.keks, shredded.shredded), (Vec::new(), true));
+
+    // Collector holds no key and treats the shredded layout-39 taking record as terminal,
+    // deleting all of its segment/state/checkpoint objects.
+    let collector = bucket_cell::collector::Collector::new();
+    let report = collector.collect_cell(&*world.bucket, ours, 0x51).await.unwrap();
+    assert_eq!(report.skipped, 0, "{report:?}");
+    assert!(report.deleted > 0, "{report:?}");
+
+    // Restoring the pre-shred layout-39 record cannot recover the deleted objects.
+    world.put(&head_key, before_head).await;
+    let err = bucket_cell::recover(&*world.bucket, ours, None).await.unwrap_err();
+    assert!(
+        matches!(err, bucket_cell::Error::Lost(_)),
+        "expected Lost after collection, got {err:?}"
+    );
 }
 
 /// A cell shredded, of a bucket at `storage` ([`World::at`]), and the tenant's other cell.

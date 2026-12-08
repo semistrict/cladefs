@@ -1404,9 +1404,10 @@ async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
     try_take_with_wal_drop(host, cell, token, false).await
 }
 
-/// Like [`try_take`], optionally retrying with `force_drop_wal = true` after repeated `WalHeld`
-/// refusals in chaos-swarm profiles where the previous owner was killed without restarting yet or
-/// had its disk permanently wiped (`profile.lose` / `profile.bursts`, board 16921).
+/// Like [`try_take`], optionally retrying with `force_drop_wal = true` after repeated
+/// `bucket_cell::Error::WalHeld` refusals once `host_fs::lose` has permanently destroyed a host's
+/// WAL volume in `Profile::lose` (board 16921, review 979 #5525; board 16923 tracks extending
+/// `Told` to verify WAL-acked `Commit::Ordered` durability across restarts/PVC reattach).
 async fn try_take_with_wal_drop(
     host: u8,
     cell: u64,
@@ -1443,7 +1444,7 @@ async fn try_take_with_wal_drop(
             Err(status) => {
                 if allow_force_drop_wal
                     && status.code() == tonic::Code::FailedPrecondition
-                    && status.message().contains("WAL")
+                    && status.message().contains("has un-uploaded commits in WAL ")
                 {
                     wal_held_attempts += 1;
                     if wal_held_attempts >= 5 {
@@ -2531,6 +2532,9 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     let reachable: Vec<_> =
         nodes.iter().map(|node| node.id()).chain([manager.id()]).chain(cloud).collect();
     let mut inherited = Vec::new();
+    // Set once `host_fs::lose` permanently destroys a host's WAL volume (board 16921, review 979
+    // #5525): only then may `try_take_with_wal_drop` fall back to `force_drop_wal`.
+    let mut disk_lost = false;
     for round in 0..ROUNDS {
         restart(std::mem::take(&mut killed)).await;
         // The disks failing once the cell is made: its making is not what the profile tries.
@@ -2559,7 +2563,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         if peers && madsim::rand::thread_rng().gen_bool(0.5) {
             meanwhile.extend(reshuffle_peers(&manager, 3));
         }
-        let allow_wal_drop = profile.bursts || profile.lose;
+        let allow_wal_drop = disk_lost;
         let host = (round % 3) as usize;
         if let Some(cell) = cell {
             let taking = async move {
@@ -2641,6 +2645,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                     if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
                         log::info!("host {}: its disk lost", host + 1);
                         host_fs::lose(nodes[host].id());
+                        disk_lost = true;
                     }
                     killed.push(nodes[host].clone());
                 }
@@ -2680,7 +2685,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         Ok::<_, cladefs::Errno>(())
     });
     healing.await.unwrap().map_err(|errno| format!("lifting the limits: {errno:?}"))?;
-    let allow_wal_drop = profile.bursts || profile.lose;
+    let allow_wal_drop = disk_lost;
     manager
         .spawn(
             async move { try_take_with_wal_drop(1, cell, token_of(ROUNDS), allow_wal_drop).await },

@@ -34,6 +34,7 @@ fn daemon(dir: &Path) -> Arc<Daemon> {
     let disks = dir.join("disks");
     std::fs::create_dir_all(&disks).unwrap();
     let daemon = Daemon::new();
+    daemon.set_test_wal();
     daemon.configure_disks(&[disks]).unwrap();
     daemon
 }

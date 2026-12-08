@@ -159,6 +159,9 @@ WAL segments are recycled/reclaimed.
 `StatCell` reports `fsync = FSYNC_LEVEL_WAL` and `wal_id` (the owning WAL's hyphenated UUIDv7, or
 empty once cold-caught-up); `GetStats` reports the daemon's `wal_id`; `/metrics` exposes
 `cladefsd_wal_info{wal_id="..."} 1` for Kubernetes StatefulSet `wal_id -> pod/PVC` lookup.
+Because every writable open persists `head.level = Fsync::Wal`, rolling upgrades from or rollbacks
+to an earlier `storage = 7` release require `[wal].dir` to be configured on older-release hosts so
+they do not reject cells touched by this release with `WalUnavailable`.
 
 ### An ephemeral cell's (doc-25, TASK-698)
 

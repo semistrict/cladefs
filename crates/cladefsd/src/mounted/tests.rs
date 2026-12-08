@@ -239,6 +239,7 @@ fn daemon(dir: &Path) -> (Arc<Daemon>, Arc<Fake>) {
     let disks = dir.join("disks");
     std::fs::create_dir(&disks).unwrap();
     let daemon = Daemon::new();
+    daemon.set_test_wal();
     daemon.configure_disks(&[disks]).unwrap();
     let fake = Arc::new(Fake::default());
     daemon.mounted.use_backend(Arc::new(FakeBackend(Arc::clone(&fake))));

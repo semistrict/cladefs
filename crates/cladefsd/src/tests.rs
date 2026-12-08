@@ -45,6 +45,7 @@ pub(crate) fn host() {
         std::env::set_var("CLADEFSD_BUCKET", "memory:///cells");
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
+    crate::Daemon::process().set_test_wal();
 }
 
 /// A daemon serving one connection, on a thread, and its client, of the cell at `path`.
@@ -5164,6 +5165,7 @@ fn vm_processes_that_stop_reading_hold_up_no_other() {
     // Run on an isolated daemon instance so parallel tests do not contend on `Daemon::process()`
     // (board 16570).
     let daemon = crate::Daemon::with_host(std::sync::Arc::clone(cladefs_core::Host::process()));
+    daemon.set_test_wal();
     let serving = std::sync::Arc::clone(&daemon);
     let serve_handle = std::thread::spawn(move || serving.serve(listener));
 
@@ -6826,6 +6828,7 @@ fn restores_wait_for_a_version_however_long_its_opening_takes() {
     host();
     let gated = Arc::new(GatedReads::new());
     let daemon = crate::Daemon::new();
+    daemon.set_test_wal();
     daemon.use_bucket(Arc::new(
         bucket_cell::object_bucket::ObjectBucket::new(gated.clone(), "cells").unrouted(),
     ));
@@ -7018,6 +7021,7 @@ fn floods_of_enospc_and_multi_connection_refusals_log_a_bounded_number_of_lines(
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let daemon = crate::Daemon::new();
+    daemon.set_test_wal();
     let serving = std::sync::Arc::clone(&daemon);
     std::thread::spawn(move || crate::server::serve_on(&serving, listener));
 
@@ -7072,6 +7076,7 @@ fn floods_of_enospc_and_multi_connection_refusals_log_a_bounded_number_of_lines(
         use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
         lines.lock().unwrap().clear();
         let transfer_daemon = crate::Daemon::new();
+        transfer_daemon.set_test_wal();
         let transfer_sock = dir.path().join("transfer.sock");
         let transfer_listener = UnixListener::bind(&transfer_sock).unwrap();
         let serving_transfer = std::sync::Arc::clone(&transfer_daemon);

@@ -775,6 +775,12 @@ preallocate_segments = 2
   `cladefsd_wal_info` / StatefulSet PVCs that the volume is unrecoverable, and explicitly override
   ownership on another host with `cladefsctl take --force-drop-wal CAPACITY CELL [TOKEN]` to resume
   from the latest cold-uploaded bucket state.
+- **Rolling upgrades & rollbacks:** Every writable bucket-backed cell opened by this release
+  persists `head.level = Fsync::Wal` in its taking record (`<C>head`). Before starting a rolling
+  upgrade from an earlier `storage = 7` release (and on any node that may receive a rollback),
+  ratchet the bucket to `storage >= 7` (`cladefsctl ratchet <URL>`) and configure `[wal].dir` on
+  older-release hosts first so mixed old/new nodes and rollbacks can open cells written by this
+  release without hitting `WalUnavailable`.
 
 ## Alerts
 
