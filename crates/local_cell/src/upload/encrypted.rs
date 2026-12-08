@@ -1550,7 +1550,7 @@ async fn shredded_cells_of_layout_39_are_collected() {
         world.bucket.clone(),
         ours,
         (1, host.token),
-        &host.runtime.keys,
+        &host.runtime.keys.kms,
     )
     .await
     .unwrap();
