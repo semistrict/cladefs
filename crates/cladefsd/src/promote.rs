@@ -2039,6 +2039,7 @@ mod unit_tests {
             storage: bucket_cell::layout::STORAGE_WAL - 1,
             removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
         };
+        let cell_path = dir.path().join("eph-v6");
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         rt.block_on(async {
             tokio::time::timeout(step, async {
@@ -2063,7 +2064,6 @@ mod unit_tests {
             daemon.host.configure(&cfg).unwrap();
             cladefs_core::host_cell::use_bucket_on(&daemon.host, url, Arc::clone(&bucket));
 
-            let cell_path = dir.path().join("eph-v6");
             let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
             let cell_id = tokio::time::timeout(
                 step,
@@ -2096,9 +2096,6 @@ mod unit_tests {
             assert_eq!(promo_err.code(), tonic::Code::FailedPrecondition, "{promo_err}");
             assert!(promo_err.message().contains("storage"), "{promo_err}");
 
-            // Neither local promotion markers nor a bucket head may have been written.
-            assert!(local_cell::host_ephemeral(&cell_path).unwrap());
-            assert!(!cell_path.join("promote-prepared").exists());
             assert!(
                 tokio::time::timeout(step, bucket_cell::head::get(&*bucket, cell_id))
                     .await
@@ -2107,5 +2104,9 @@ mod unit_tests {
                     .is_none()
             );
         });
+
+        // Neither local promotion markers nor a bucket head may have been written.
+        assert!(local_cell::host_ephemeral(&cell_path).unwrap());
+        assert!(!cell_path.join("promote-prepared").exists());
     }
 }
