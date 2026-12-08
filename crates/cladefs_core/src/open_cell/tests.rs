@@ -116,7 +116,7 @@ async fn held(capacity: u64) -> (OpenCell, tempfile::TempDir) {
 
 /// Commits what `cell` wrote, local alone: its uploader not waited for.
 async fn committed_here(cell: &OpenCell) {
-    cell.commit_ordered(None).await.unwrap();
+    cell.commit_barrier(None).await.unwrap();
     cell.flush().await.unwrap();
 }
 

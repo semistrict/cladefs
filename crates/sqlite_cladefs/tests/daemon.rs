@@ -36,6 +36,9 @@ fn serve_from(url: &str) -> (tempfile::TempDir, PathBuf) {
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let sockets = tempfile::tempdir().unwrap();
+    cladefs::cladefsd::Daemon::process()
+        .configure_wal(&sockets.path().join("wal"), 64 << 10, 1)
+        .unwrap();
     let socket = sockets.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || cladefs::cladefsd::serve(listener));
@@ -415,6 +418,7 @@ fn window_reads_fail_promptly_after_daemon_is_lost() {
     let socket = sockets.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let daemon = cladefs::cladefsd::Daemon::new();
+    daemon.configure_wal(&sockets.path().join("wal"), 64 << 10, 1).unwrap();
     let serving = daemon.clone();
     std::thread::spawn(move || serving.serve(listener));
 

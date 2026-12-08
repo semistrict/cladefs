@@ -3560,7 +3560,7 @@ mod tests {
             "storage=7 must write v40 bucket Head"
         );
         assert_eq!(
-            layout::Head::decode(disk_cell, &head_v7.bytes).unwrap().kind,
+            layout::Record::decode(disk_cell, &head_v7.bytes).unwrap().kind,
             Some(cell::Kind::Disk)
         );
         disk.close().await;

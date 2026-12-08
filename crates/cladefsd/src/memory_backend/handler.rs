@@ -19331,6 +19331,7 @@ mod commit_worker_tests {
         let tenant = crate::server::default_tenant().unwrap();
         let runtime = tenant.daemon().runtime().handle().clone();
         let dir = tempfile::tempdir().unwrap();
+        tenant.daemon().configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
         let disk_path = dir.path().join("coalesced-verify-disk");
 
         // 40 x 64 KiB = 2.5 MiB (> 2 MiB `RECLAIM_VERIFY_CHUNK`), forcing two coalesced chunks.
@@ -19784,6 +19785,7 @@ mod commit_worker_tests {
         let tenant = crate::server::default_tenant().unwrap();
         let runtime = tenant.daemon().runtime().handle().clone();
         let dir = tempfile::tempdir().unwrap();
+        tenant.daemon().configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
         let disk_path = dir.path().join("queued-discard-batch");
         let disk_size = 8 * ps;
         drop(

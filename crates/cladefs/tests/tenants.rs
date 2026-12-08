@@ -33,7 +33,11 @@ fn listen(dir: &Path, name: &str, tenant: Option<Arc<Tenant>>) -> PathBuf {
     common::host();
     let daemon = cladefs::cladefsd::Daemon::process();
     if daemon.wal().is_none() {
-        daemon.configure_wal(&dir.join("wal"), 64 << 10, 1).unwrap();
+        let wal_dir = dir.join("wal");
+        // Configure WAL on a plain OS thread so `#[tokio::test]` callers never nest `block_on`.
+        std::thread::scope(|s| {
+            s.spawn(|| daemon.configure_wal(&wal_dir, 64 << 10, 1).unwrap()).join().unwrap();
+        });
     }
     let socket = dir.join(format!("{name}.sock"));
     let listener = UnixListener::bind(&socket).unwrap();

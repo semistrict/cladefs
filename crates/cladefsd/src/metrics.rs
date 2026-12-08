@@ -1979,6 +1979,7 @@ mod tests {
         let cell_path = dir.path().join("cell");
         let daemon = crate::Daemon::new();
         daemon.host.set_token(1);
+        daemon.configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
         let bucket = Arc::new(
             bucket_cell::object_bucket::ObjectBucket::new(
                 Arc::new(object_store::memory::InMemory::new()),

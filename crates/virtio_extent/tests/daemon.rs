@@ -92,6 +92,7 @@ impl Drop for TestDir {
 fn daemon() -> TestDir {
     host();
     let dir = TestDir::new();
+    cladefs::cladefsd::Daemon::process().configure_wal(&dir.join("wal"), 64 << 10, 1).unwrap();
     let listener = UnixListener::bind(dir.socket()).unwrap();
     std::thread::spawn(move || cladefs::cladefsd::serve(listener));
     dir

@@ -534,6 +534,7 @@ impl Versions {
             std::env::set_var("CLADEFSD_TOKEN", "1");
         }
         let dir = tempfile::tempdir().unwrap();
+        crate::Daemon::process().configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
         let socket = dir.path().join("cladefsd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         std::thread::spawn(move || serve(listener));
@@ -4414,6 +4415,7 @@ fn live_promote_ephemeral_memory_multi_hop_delete_and_gc() {
     ))
     .unwrap();
     let daemon = crate::Daemon::process();
+    daemon.configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
     let tenant = default_tenant().unwrap();
     let runtime = daemon.runtime().handle().clone();
     let bucket = crate::cells::daemon_bucket().unwrap();
@@ -4621,6 +4623,7 @@ fn live_promote_ephemeral_memory_abort_safety_and_bucket_refusal() {
     ))
     .unwrap();
     let daemon = crate::Daemon::process();
+    daemon.configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
     let tenant = default_tenant().unwrap();
     let runtime = daemon.runtime().handle().clone();
     let ps = page_size();
@@ -4727,6 +4730,7 @@ fn live_promote_ephemeral_memory_survives_public_extent_promotion() {
     ))
     .unwrap();
     let daemon = crate::Daemon::process();
+    daemon.configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
     let tenant = default_tenant().unwrap();
     let runtime = daemon.runtime().handle().clone();
     let ps = page_size();
@@ -6577,6 +6581,7 @@ fn promote_during_stalled_handshake_returns_ebusy_promptly() {
     let dir = tempfile::tempdir().unwrap();
     let tenant = default_tenant().unwrap();
     let daemon = tenant.daemon();
+    daemon.configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
     let runtime = daemon.runtime().handle().clone();
 
     let eph_path = dir.path().join("stalled-handshake-eph");

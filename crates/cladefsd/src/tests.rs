@@ -2780,6 +2780,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
             &bucket_cell::head::Taking {
                 holder: bucket.random_u64(),
                 token: bumped,
+                wal: Some(bucket_cell::layout::new_wal_uuid_v7()),
                 ..bucket_cell::head::Taking::default()
             },
         )

@@ -1408,18 +1408,20 @@ fn a_loss(message: &str) -> bool {
 /// panic (board 14565): a take refused for a loss ([`a_loss`]), or never succeeding, which a rule
 /// search counts as a finding, as a panic it counts as none.
 async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
-    try_take_with_wal_drop(host, cell, token, false).await
+    try_take_with_wal_drop(host, cell, token, None).await
 }
 
 /// Like [`try_take`], optionally retrying with `force_drop_wal = true` after repeated
 /// `bucket_cell::Error::WalHeld` refusals once `host_fs::lose` has permanently destroyed a host's
 /// WAL volume in `Profile::lose` (board 16921, review 979 #5525; board 16923 tracks extending
 /// `Told` to verify WAL-acked `Commit::Ordered` durability across restarts/PVC reattach).
+/// Re-checks `disk_lost` on every retry so concurrent background disk loss in
+/// `workloads::forks::abandoned` is observed immediately.
 async fn try_take_with_wal_drop(
     host: u8,
     cell: u64,
     token: u64,
-    allow_force_drop_wal: bool,
+    disk_lost: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), String> {
     use cladefs::cladefsd::control::proto::DropCellRequest;
     let mut daemon = connect(host).await;
@@ -1449,6 +1451,9 @@ async fn try_take_with_wal_drop(
                 return Err(format!("host {host} taking cell {cell}: {}", status.message()));
             }
             Err(status) => {
+                let allow_force_drop_wal = disk_lost
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
                 if allow_force_drop_wal
                     && status.code() == tonic::Code::FailedPrecondition
                     && status.message().contains("has un-uploaded commits in WAL ")
@@ -2570,9 +2575,9 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         if peers && madsim::rand::thread_rng().gen_bool(0.5) {
             meanwhile.extend(reshuffle_peers(&manager, 3));
         }
-        let allow_wal_drop = disk_lost.load(std::sync::atomic::Ordering::Acquire);
         let host = (round % 3) as usize;
         if let Some(cell) = cell {
+            let allow_wal_drop = Some(Arc::clone(&disk_lost));
             let taking = async move {
                 try_take_with_wal_drop(host as u8 + 1, cell, token_of(round), allow_wal_drop).await
             };
@@ -2693,7 +2698,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         Ok::<_, cladefs::Errno>(())
     });
     healing.await.unwrap().map_err(|errno| format!("lifting the limits: {errno:?}"))?;
-    let allow_wal_drop = disk_lost.load(std::sync::atomic::Ordering::Acquire);
+    let allow_wal_drop = Some(Arc::clone(&disk_lost));
     manager
         .spawn(
             async move { try_take_with_wal_drop(1, cell, token_of(ROUNDS), allow_wal_drop).await },

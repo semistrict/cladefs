@@ -2223,10 +2223,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk_dir = dir.path().join("disk0");
         std::fs::create_dir_all(&disk_dir).unwrap();
+        let disk_dir2 = dir.path().join("disk0-reopen");
+        std::fs::create_dir_all(&disk_dir2).unwrap();
         let key_path = dir.path().join("master.key");
         std::fs::write(&key_path, [0x42u8; 32]).unwrap();
 
-        let make_cfg = |url: &str| {
+        let make_cfg = |url: &str, disk: &std::path::Path| {
             let mut config = cladefs_config::Config::default();
             config.bucket.url = Some(url.to_owned());
             config.daemon.token = Some(1);
@@ -2237,7 +2239,7 @@ mod tests {
             config.kms.master_key_file = Some(key_path.clone());
             config.disks.push(cladefs_config::DiskEntryConfig {
                 id: Some("disk-0".to_owned()),
-                path: disk_dir.clone(),
+                path: disk.to_path_buf(),
                 cap: None,
                 headroom: None,
                 cache_cap: None,
@@ -2266,15 +2268,14 @@ mod tests {
         });
         cladefs_core::host_cell::use_bucket_on(&daemon_old.host, url_old, old_bucket);
         let err = daemon_old
-            .block_on(boot_embedded(&daemon_old, make_cfg(url_old)))
+            .block_on(boot_embedded(&daemon_old, make_cfg(url_old, &disk_dir)))
             .expect_err("storage gate 6 must fail boot");
         let msg = format!("{err:#}");
         assert!(msg.contains("storage version 7"), "got: {msg}");
         assert!(msg.contains("cladefsctl ratchet"), "got: {msg}");
         assert!(daemon_old.wal().is_none());
 
-        // 2. Storage gate >= 7 with `[wal].dir` omitted opens `<disks[0].path>/wal` and keeps the
-        //    same WAL UUIDv7 across restart.
+        // 2. Storage gate >= 7 with `[wal].dir` omitted opens `<disks[0].path>/wal`.
         let url = "memory:///boot-16921-default-wal";
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
@@ -2284,21 +2285,36 @@ mod tests {
             url,
             Arc::new(ObjectBucket::new(Arc::clone(&store), "").unrouted()),
         );
-        d1.block_on(boot_embedded(&d1, make_cfg(url))).expect("first boot succeeds");
-        let wal_id_1 = d1.wal().expect("WAL must be opened at default path").id();
+        d1.block_on(boot_embedded(&d1, make_cfg(url, &disk_dir))).expect("first boot succeeds");
+        assert!(d1.wal().is_some(), "WAL must be opened at default path");
         assert!(disk_dir.join("wal").join("wal.sb").exists());
         d1.block_on(d1.drain(Duration::from_secs(5))).unwrap();
-        drop(d1);
 
+        // 3. Booting with `[wal].dir` omitted against a disk whose default `<disks[0].path>/wal`
+        //    already exists reopens it and preserves its WAL UUIDv7. (Use a second disk directory
+        //    because `d1`'s background tasks keep `disk_dir`'s in-process flock until process exit.)
+        let wal_opts = local_cell::posix_wal::WalOptions {
+            segment_bytes: 64 << 10,
+            preallocate_segments: 1,
+            max_bytes: None,
+        };
         let d2 = Daemon::new();
+        let wal_id_pre = d2.block_on(async {
+            let pre = local_cell::posix_wal::PosixWal::open(&disk_dir2.join("wal"), wal_opts)
+                .await
+                .unwrap();
+            let id = pre.id();
+            drop(pre);
+            id
+        });
         cladefs_core::host_cell::use_bucket_on(
             &d2.host,
             url,
             Arc::new(ObjectBucket::new(store, "").unrouted()),
         );
-        d2.block_on(boot_embedded(&d2, make_cfg(url))).expect("second boot succeeds");
+        d2.block_on(boot_embedded(&d2, make_cfg(url, &disk_dir2))).expect("second boot succeeds");
         let wal_id_2 = d2.wal().expect("WAL must reopen at default path").id();
-        assert_eq!(wal_id_1, wal_id_2, "restarted daemon must preserve default WAL UUIDv7");
+        assert_eq!(wal_id_pre, wal_id_2, "restarted daemon must preserve default WAL UUIDv7");
         d2.block_on(d2.drain(Duration::from_secs(5))).unwrap();
     }
 }
