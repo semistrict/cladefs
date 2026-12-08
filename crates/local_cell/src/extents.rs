@@ -528,6 +528,60 @@ impl Extents {
         }
     }
 
+    /// Returns up to `max_segments` newest live remote segment keys of this cell whose known
+    /// maximum extent end (`offset + len`) is `<= max_segment_bytes`, stopping once cumulative
+    /// estimated bytes would exceed `max_total_bytes` (board 16874).
+    pub fn small_remote_segments(
+        &self,
+        max_segment_bytes: u64,
+        max_segments: usize,
+        max_total_bytes: u64,
+    ) -> Vec<String> {
+        if max_segments == 0 || max_total_bytes == 0 {
+            return Vec::new();
+        }
+        let mut by_key: HashMap<&str, (u64, u64, u64)> = HashMap::new();
+        for (_, entry) in self.iter() {
+            let at = match entry {
+                Entry::Own(Extent { data: Data::Bucket(at), .. }) | Entry::Bucket(at) => at,
+                Entry::Own(_) => continue,
+            };
+            let bucket_cell::layout::Kind::Segment { segment, epoch, .. } =
+                bucket_cell::layout::kind(&at.key)
+            else {
+                continue;
+            };
+            let end = at.offset.saturating_add(at.len);
+            by_key
+                .entry(&*at.key)
+                .and_modify(|e| e.2 = e.2.max(end))
+                .or_insert((segment, epoch, end));
+        }
+        let mut small: Vec<(&str, u64, u64, u64)> = by_key
+            .into_iter()
+            .filter_map(|(key, (seg, epoch, max_end))| {
+                (max_end <= max_segment_bytes).then_some((key, seg, epoch, max_end))
+            })
+            .collect();
+        small.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| b.0.cmp(a.0))
+        });
+        let mut out = Vec::with_capacity(small.len().min(max_segments));
+        let mut total = 0u64;
+        for (key, _, _, max_end) in small {
+            if out.len() >= max_segments {
+                break;
+            }
+            let est = max_end.max(4096);
+            if total.saturating_add(est) > max_total_bytes && !out.is_empty() {
+                break;
+            }
+            total = total.saturating_add(est);
+            out.push(key.to_owned());
+        }
+        out
+    }
+
     /// cladefs: whether it shares its bucket's layer with `other`'s: one map, not two alike.
     #[cfg(any(test, feature = "testing"))]
     pub fn shares_bucket_with(&self, other: &Self) -> bool {

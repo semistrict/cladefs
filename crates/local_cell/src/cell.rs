@@ -6495,6 +6495,22 @@ impl<D: Dir> LocalCell<D> {
         Ok(self.state()?.extents.live_since_page(since, limit))
     }
 
+    /// Up to `max_segments` newest live remote segment keys of this cell whose live data ends
+    /// within `max_segment_bytes` (capped by `max_total_bytes`), for cold-open hydration
+    /// (board 16874).
+    pub fn small_remote_segments(
+        &self,
+        max_segment_bytes: u64,
+        max_segments: usize,
+        max_total_bytes: u64,
+    ) -> Result<Vec<String>, Error> {
+        Ok(self.state()?.extents.small_remote_segments(
+            max_segment_bytes,
+            max_segments,
+            max_total_bytes,
+        ))
+    }
+
     /// The number of the last commit, read from the lock-free snapshot (board 7416, review 494
     /// #3103/#3104).
     pub fn last_commit(&self) -> Result<u64, Error> {

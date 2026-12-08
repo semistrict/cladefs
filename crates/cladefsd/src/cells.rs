@@ -1944,6 +1944,10 @@ pub(super) async fn take_disk_cell_open(
     }
     let adoptable = AdoptableFor { tenant: made.tenant, shared_arena };
     let held = keep_with(daemon, hold, open_cell, Of::Cell, Some(adoptable));
+    // Kick off a bounded background warm of newest small segments (<= 64 KiB) while `cladefsctl
+    // take` returns and the caller sets up FUSE/loop/mount (board 16874). Holds only a
+    // `Weak<OpenCell>`, so it never blocks `Kept::try_adopt` or close.
+    held.open_cell.spawn_warm_small_segments();
     release_held(held).await;
     Ok(made)
 }

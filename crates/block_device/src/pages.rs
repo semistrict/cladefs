@@ -3663,6 +3663,99 @@ impl TreeSnapshot {
             .collect();
         Ok((LoadedNodes { epoch: self.epoch, nodes }, loaded_count))
     }
+
+    /// Walks non-hole committed radix-tree nodes top-down from `device`, fetching each BFS level's
+    /// missing nodes concurrently up to [`READS_IN_FLIGHT`], stopping early if `should_continue()`
+    /// returns `false` or `max_leaves` leaf nodes have been visited (board 16874).
+    pub(crate) async fn warm_device(
+        mut self,
+        device: &dyn Device,
+        max_leaves: usize,
+        should_continue: impl Fn() -> bool,
+    ) -> Result<(LoadedNodes, usize), Error> {
+        let h = self.tree.height();
+        let Some(top_ref) = self.tree.top else {
+            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+        };
+        if max_leaves == 0 || h == 0 || !should_continue() {
+            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+        }
+        let block_size = self.tree.block_size;
+        let fanout = self.tree.fanout;
+        let mut loaded_count = 0usize;
+
+        let top_place = (h, 0);
+        if !self.tree.nodes.contains_key(&top_place) {
+            let mut block = vec![0u8; block_size].into_boxed_slice();
+            read_block(device, top_ref.extent, top_ref.block, &mut block).await?;
+            let count = self.tree.counts[h as usize - 1].min(fanout) as usize;
+            let live = format::validate_node_block(&mut block, h, 0, count)?;
+            self.tree.nodes.insert(top_place, (0, Node { block, live }));
+            loaded_count += 1;
+        }
+
+        let mut parent_indices: Vec<u64> = vec![0];
+        for level in (1..h).rev() {
+            if !should_continue() || parent_indices.is_empty() {
+                break;
+            }
+            let level_count = self.tree.counts[level as usize];
+            let child_count = self.tree.counts[level as usize - 1];
+            let mut missing: Vec<(u64, Ref)> = Vec::new();
+            let mut next_parents: Vec<u64> = Vec::new();
+            'parents: for &p_idx in &parent_indices {
+                let Some((_, parent_node)) = self.tree.nodes.get(&(level + 1, p_idx)) else {
+                    continue;
+                };
+                let slots = (level_count - p_idx * fanout).min(fanout) as usize;
+                for slot in 0..slots {
+                    if let Some(child_ref) = parent_node.get(slot) {
+                        let c_idx = p_idx * fanout + slot as u64;
+                        let place = (level, c_idx);
+                        if self.tree.nodes.contains_key(&place) {
+                            next_parents.push(c_idx);
+                        } else {
+                            missing.push((c_idx, child_ref));
+                        }
+                        if level == 1 && next_parents.len() + missing.len() >= max_leaves {
+                            break 'parents;
+                        }
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let mut stream = futures::stream::iter(missing)
+                    .map(|(c_idx, child_ref)| async move {
+                        let mut block = vec![0u8; block_size].into_boxed_slice();
+                        read_block(device, child_ref.extent, child_ref.block, &mut block).await?;
+                        let count = (child_count - c_idx * fanout).min(fanout) as usize;
+                        let live = format::validate_node_block(&mut block, level, c_idx, count)?;
+                        Ok::<_, Error>((c_idx, Node { block, live }))
+                    })
+                    .buffered(READS_IN_FLIGHT);
+                while let Some(res) = stream.next().await {
+                    if !should_continue() {
+                        break;
+                    }
+                    let (c_idx, node) = res?;
+                    self.tree.nodes.insert((level, c_idx), (0, node));
+                    loaded_count += 1;
+                    next_parents.push(c_idx);
+                }
+            }
+            parent_indices = next_parents;
+        }
+
+        let preloaded = self.preloaded;
+        let nodes = self
+            .tree
+            .nodes
+            .into_iter()
+            .filter(|(place, _)| !preloaded.contains(place))
+            .map(|(place, (_, node))| (place, node))
+            .collect();
+        Ok((LoadedNodes { epoch: self.epoch, nodes }, loaded_count))
+    }
 }
 
 /// A small in-place commit planned as a single raw delta-journal extent ([`Pages::plan_journal`]).

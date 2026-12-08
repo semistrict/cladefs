@@ -1175,13 +1175,27 @@ struct KeptTail {
     flight: TailState,
 }
 
+/// Policy controlling whether suffix-captured parts from a tail GET enter `PartMemory`
+/// (board 16871, board 16874).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailAdmit {
+    /// Background `fetch_ahead` / `fetch_ahead_range`: persist to `PartCache` only.
+    None,
+    /// Cold-open small-segment warm: admit into `PartMemory` only while `PartMemory` remains
+    /// below half its governed limit so foreground demand entries are never evicted.
+    WarmUnderHalf,
+    /// Foreground `Priority::Demand` (or promoted to demand): admit into `PartMemory`.
+    Demand,
+}
+
 // Only active callers own a pending GET and its budget slot.
 enum TailState {
-    /// Its read, and, if it went as read-ahead, its place in the budget it waits in, which a read
-    /// that waits for it moves up to demand (TASK-702.3).
+    /// Its read, its optional read-ahead budget ticket (moved up to demand if a demand reader
+    /// joins, TASK-702.3), and its `PartMemory` admission policy for suffix-captured parts.
     Reading(
         futures::future::WeakShared<BoxFuture<'static, Sourced<Option<Arc<Tail>>>>>,
         Option<(Arc<Budget>, u64)>,
+        TailAdmit,
     ),
     Ready(Arc<Tail>),
 }
@@ -1199,14 +1213,24 @@ impl Tails {
 
     /// The read of the tail of the object at `key`, kept or in flight, if there is one: used now,
     /// and moved up to demand if it waits behind it and `priority` is demand.
-    fn get(&mut self, key: &str, priority: Priority) -> Option<Flight<Option<Arc<Tail>>>> {
+    fn get(
+        &mut self,
+        key: &str,
+        priority: Priority,
+        admit: TailAdmit,
+    ) -> Option<Flight<Option<Arc<Tail>>>> {
         let kept = self.kept.get_mut(key)?;
         match &mut kept.flight {
-            TailState::Reading(flight, ahead) => {
+            TailState::Reading(flight, ahead, current_admit) => {
                 if priority == Priority::Demand
                     && let Some((budget, ticket)) = ahead.take()
                 {
                     budget.promote(ticket);
+                }
+                if admit == TailAdmit::Demand
+                    || (admit == TailAdmit::WarmUnderHalf && *current_admit == TailAdmit::None)
+                {
+                    *current_admit = admit;
                 }
                 flight.upgrade()
             }
@@ -1230,9 +1254,10 @@ impl Tails {
         read: u64,
         flight: Flight<Option<Arc<Tail>>>,
         ahead: Option<(Arc<Budget>, u64)>,
+        admit: TailAdmit,
     ) {
         self.remove(key, None);
-        let flight = TailState::Reading(flight.downgrade().expect("new tail read"), ahead);
+        let flight = TailState::Reading(flight.downgrade().expect("new tail read"), ahead, admit);
         self.kept.insert(key.to_owned(), KeptTail { read, size: 0, flight });
         self.settle(key, read, TAIL);
     }
@@ -2512,6 +2537,29 @@ impl<B: Bucket> Fetcher<B> {
     /// Concurrent `hydrate_object` calls for the same `key` coalesce into one GET; returns
     /// [`Hydrated::default`] with 0 GETs if no cache is configured, the cache already holds all
     /// parts of `key`, or the object is gone.
+    /// Warms a small segment (`<= TAIL`) in the background at `Priority::Ahead`: issues a single
+    /// suffix tail GET (coalescing with any in-flight demand read and promoting to demand if one
+    /// joins), persists the tail and CRC-verified parts to `PartCache`, and admits suffix parts
+    /// into `PartMemory` only while `PartMemory` remains below half its governed limit (board
+    /// 16874). Returns `Ok(true)` if a tail fetch ran, `Ok(false)` if already warm or skipped.
+    pub async fn warm_small_tail(&self, key: &str) -> Result<bool, Error> {
+        if self.shared.cache.is_none() {
+            return Ok(false);
+        }
+        let already_in_ram = self.shared.memory.tails.lock().unwrap().ready(key).is_some()
+            && self.shared.memory.recent.get_bucket(key, 0).is_some();
+        if already_in_ram {
+            return Ok(false);
+        }
+        let limit = self.shared.memory.recent.limit();
+        if limit == 0 || self.shared.memory.recent.bytes() >= limit / 2 {
+            return Ok(false);
+        }
+        let tail = self.shared.tail_with_admit(key, Priority::Ahead, TailAdmit::WarmUnderHalf);
+        let res = land(tail).await?;
+        Ok(res.is_some())
+    }
+
     pub async fn hydrate_object(&self, key: &str) -> Result<Hydrated, Error> {
         let Some(cache) = &self.shared.cache else { return Ok(Hydrated::default()) };
         if cache.holds_all(key) {
@@ -4567,8 +4615,21 @@ impl<B: Bucket> Fetching<B> {
     /// The tail of the object at `key`, as [`Fetching::tail`] has it, read at `priority` if it is
     /// read now: read-ahead's goes behind reads that wait for theirs, until one waits for it.
     fn tail_at(self: &Arc<Self>, key: &str, priority: Priority) -> Flight<Option<Arc<Tail>>> {
+        let admit = match priority {
+            Priority::Demand => TailAdmit::Demand,
+            Priority::Ahead => TailAdmit::None,
+        };
+        self.tail_with_admit(key, priority, admit)
+    }
+
+    fn tail_with_admit(
+        self: &Arc<Self>,
+        key: &str,
+        priority: Priority,
+        admit: TailAdmit,
+    ) -> Flight<Option<Arc<Tail>>> {
         let mut tails = self.memory.tails.lock().unwrap();
-        if let Some(tail) = tails.get(key, priority) {
+        if let Some(tail) = tails.get(key, priority, admit) {
             return tail;
         }
         let (shared, key_owned, read) = (self.clone(), key.to_owned(), tails.next_read());
@@ -4576,7 +4637,7 @@ impl<B: Bucket> Fetching<B> {
         let (ticket, given) = budget.enter(priority, TAIL);
         let ahead = (priority == Priority::Ahead).then_some((budget, ticket));
         let tail = async move {
-            let fetched = shared.read_tail(&key_owned, given, read, priority).await;
+            let fetched = shared.read_tail(&key_owned, given, read, admit).await;
             let mut tails = shared.memory.tails.lock().unwrap();
             match &fetched {
                 Ok(Some((tail, size))) => {
@@ -4593,23 +4654,22 @@ impl<B: Bucket> Fetching<B> {
             fetched.map(|fetched| fetched.map(|(tail, _)| tail))
         };
         let tail = fly(tail);
-        tails.insert(key, read, tail.clone(), ahead);
+        tails.insert(key, read, tail.clone(), ahead, admit);
         tail
     }
 
     /// The tail of the object at `key`, if there is one, and the bytes it takes in memory: the
     /// cache's copy of it, or one read from the bucket, once `given` gives it its place in the
     /// budget, and kept in the cache then. Any complete CRC-verified parts already carried in the
-    /// suffix GET are persisted to `PartCache` and—when the tail read is `Priority::Demand` (or
-    /// was promoted to demand while in flight)—admitted into `PartMemory` under a pre-GET
-    /// `forget_gen` so small segments need no second serial GET without polluting `PartMemory` on
-    /// `Priority::Ahead` reads (board 16871).
+    /// suffix GET are persisted to `PartCache` and—when permitted by [`TailAdmit`]—admitted into
+    /// `PartMemory` under a pre-GET `forget_gen` so small segments need no second serial GET
+    /// without polluting `PartMemory` on `Priority::Ahead` reads (board 16871, board 16874).
     async fn read_tail(
         &self,
         key: &str,
         given: impl Future<Output = Slot>,
         read: u64,
-        priority: Priority,
+        initial_admit: TailAdmit,
     ) -> Result<Option<(Arc<Tail>, u64)>, Error> {
         let forget_gen = self.memory.recent.forget_gen();
         let tail = match self.kept_tail(key).await? {
@@ -4634,18 +4694,27 @@ impl<B: Bucket> Fetching<B> {
                     .fetch_add(wire_bytes, Ordering::Relaxed);
                 self.memory.found_tail(Source::Bucket);
                 if self.cache.is_some() && !parts.is_empty() {
-                    let admit_memory = {
+                    let admit = {
                         let tails = self.memory.tails.lock().unwrap();
-                        tails
-                            .kept
-                            .peek(key)
-                            .filter(|entry| entry.read == read)
-                            .map_or(priority == Priority::Demand, |entry| {
-                                matches!(entry.flight, TailState::Reading(_, None))
-                            })
+                        tails.kept.peek(key).filter(|entry| entry.read == read).map_or(
+                            initial_admit,
+                            |entry| match entry.flight {
+                                TailState::Reading(_, _, admit) => admit,
+                                TailState::Ready(_) => initial_admit,
+                            },
+                        )
                     };
-                    if admit_memory {
+                    if admit != TailAdmit::None {
                         for (part, stored, bytes) in &parts {
+                            if admit == TailAdmit::WarmUnderHalf {
+                                let limit = self.memory.recent.limit();
+                                if limit == 0
+                                    || self.memory.recent.bytes().saturating_add(stored.len)
+                                        > limit / 2
+                                {
+                                    break;
+                                }
+                            }
                             let stored_bytes: Arc<[u8]> = Arc::from(bytes.as_slice());
                             self.memory.recent.put_bucket_if_not_unpacked(
                                 key,
@@ -8586,5 +8655,53 @@ mod tests {
         );
         assert!(!cache.holds(KEY, 0), "corrupt part must never enter PartCache");
         assert_eq!(mem.recent_bytes(), 0, "corrupt part must never enter PartMemory");
+    }
+
+    /// Board 16874: `warm_small_tail` hydrates small segments into both `PartMemory` and
+    /// `PartCache` at `Priority::Ahead` when under half the `PartMemory` limit (so subsequent
+    /// demand reads hit RAM with 0 bucket GETs), and skips warming once `PartMemory` reaches half
+    /// its tight cap so foreground entries are never evicted.
+    #[test]
+    fn warm_small_tail_hydrates_under_half_limit_and_respects_tight_cap() {
+        let data = noise(4096);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
+        let mem = memory();
+        let fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone())));
+        let mut reads = Reads::new();
+
+        // 1. Under half limit: warms tail + part 0 into both PartCache and PartMemory in 1 GET.
+        let f = fetcher.clone();
+        let (warmed, _) = reads.spawned(async move { f.warm_small_tail(KEY).await });
+        assert_eq!(complete_all(&bucket, &mut reads), [format!("get {KEY} last {TAIL}")]);
+        assert_eq!(*warmed.borrow(), Some(Ok(true)));
+        assert!(cache.holds(KEY, 0));
+        assert!(mem.recent_bytes() > 0, "warm_small_tail must admit into PartMemory");
+
+        // Subsequent demand read hits RAM with 0 bucket GETs.
+        let r = reads.read(&fetcher, location(data.len() as u64), 0, 4096, Priority::Demand);
+        assert_eq!(complete_all(&bucket, &mut reads), Vec::<String>::new());
+        assert_eq!(reads.result(r), Some(Ok(data.clone())));
+
+        // 2. Tight cap: shrink PartMemory below 2x segment size -> warm_small_tail skips with 0 GETs.
+        let key2 = crate::testing::paths().segment(test_cell(1), 2, 1);
+        block_on(Direct(bucket.clone()).put(&key2, whole(&data).into(), PutMode::Create)).unwrap();
+        let tight_mem = Memory::new();
+        tight_mem.recent.size_to(4096);
+        let tight_fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), tight_mem.clone(), Some(cache)));
+        let f2 = tight_fetcher.clone();
+        let k2 = key2.clone();
+        let (warmed2, _) = reads.spawned(async move { f2.warm_small_tail(&k2).await });
+        let asked2 = complete_all(&bucket, &mut reads);
+        assert_eq!(*warmed2.borrow(), Some(Ok(true)));
+        assert_eq!(asked2, [format!("get {key2} last {TAIL}")]);
+        assert_eq!(
+            tight_mem.recent_bytes(),
+            0,
+            "tight-cap warm must not admit part exceeding half of PartMemory limit"
+        );
     }
 }

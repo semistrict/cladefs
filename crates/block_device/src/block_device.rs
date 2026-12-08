@@ -1560,6 +1560,40 @@ impl BlockDevice {
         Ok(count)
     }
 
+    /// Parallel BFS variant of [`BlockDevice::warm_tree_async_with`] that reads missing radix-tree
+    /// nodes directly from `self.device` concurrently per level up to `READS_IN_FLIGHT`, bounded
+    /// by `max_leaves` (capped at `MAX_CACHED_NODES / 2`), and merges loaded nodes back if the
+    /// tree epoch has not changed (board 16874).
+    pub async fn warm_tree_async(
+        &self,
+        max_leaves: usize,
+        should_continue: impl Fn() -> bool,
+    ) -> Result<usize, Error> {
+        let cap = max_leaves.min(crate::pages::MAX_CACHED_NODES / 2);
+        if cap == 0 || !should_continue() {
+            return Ok(0);
+        }
+        let snapshot = {
+            let inner = self.lock_async().await?;
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            let snapshot = inner.pages.snapshot_tree_root(epoch);
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+            snapshot
+        };
+        struct ActiveRunsGuard<'a>(&'a BlockDevice);
+        impl Drop for ActiveRunsGuard<'_> {
+            fn drop(&mut self) {
+                let mut reclaim = self.0.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
+            }
+        }
+        let _guard = ActiveRunsGuard(self);
+        let (loaded, count) = snapshot.warm_device(&**self.device, cap, should_continue).await?;
+        self.try_merge_loaded(loaded);
+        Ok(count)
+    }
+
     /// Coarse populated/hole summary of `offset..offset + len` (whole blocks), reading at most
     /// the radix tree's single top node (zero reads for an empty image; board 15224).
     ///
