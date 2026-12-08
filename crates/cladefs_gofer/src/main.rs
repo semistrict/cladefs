@@ -22,7 +22,9 @@ fn main() {
     use cladefs_gofer::runtime::{GoferVm, GoferVmConfig};
     use cladefs_gofer::transport::InProcessRpcBackend;
     use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
-    use cladefs_lisafs_guest::server::{Config, ExportRoot};
+    use cladefs_lisafs_guest::server::{
+        Config, ExportRoot, RECOMMENDED_NOFILE_LIMIT, raise_nofile_limit,
+    };
     use std::path::PathBuf;
     use std::str::FromStr as _;
     use std::sync::Arc;
@@ -34,6 +36,10 @@ fn main() {
     unsafe {
         libc::umask(0);
     }
+
+    // Raise RLIMIT_NOFILE above Linux's default 1024 soft limit for `--root` mode and flipcall
+    // channel sockets when gVisor's Sentry caches thousands of dentries.
+    raise_nofile_limit(RECOMMENDED_NOFILE_LIMIT);
 
     let mut root: Option<PathBuf> = None;
     let mut vm_socket: Option<PathBuf> = None;

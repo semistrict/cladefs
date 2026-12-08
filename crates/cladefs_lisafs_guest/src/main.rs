@@ -16,7 +16,10 @@ fn main() {
 #[cfg(target_os = "linux")]
 fn main() {
     use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
-    use cladefs_lisafs_guest::server::{Config, ExportRoot, bind_vsock, serve_listener};
+    use cladefs_lisafs_guest::server::{
+        Config, ExportRoot, RECOMMENDED_NOFILE_LIMIT, bind_vsock, raise_nofile_limit,
+        serve_listener,
+    };
     use std::net::TcpListener;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixListener;
@@ -30,6 +33,10 @@ fn main() {
     unsafe {
         libc::umask(0);
     }
+
+    // Raise RLIMIT_NOFILE above Linux's default 1024 soft limit: gVisor's Sentry dentry cache
+    // holds one `O_PATH` ControlFD per cached file (up to `MAX_FDS` = 65,536).
+    raise_nofile_limit(RECOMMENDED_NOFILE_LIMIT);
 
     enum Listen {
         Vsock(u32),

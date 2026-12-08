@@ -34,6 +34,42 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 /// Maximum number of live LISAFS FDs (control + open) per session.
 const MAX_FDS: usize = 65_536;
 
+/// Target `RLIMIT_NOFILE` soft limit for LISAFS server processes (`cladefs-lisafsd`,
+/// `cladefs-gofer`).
+///
+/// gVisor's Sentry dentry cache holds one `O_PATH` `ControlFD` per cached file (up to `MAX_FDS`),
+/// so Linux's default soft limit of 1,024 causes `EMFILE` as soon as a container touches more than
+/// ~1,000 files.
+pub const RECOMMENDED_NOFILE_LIMIT: libc::rlim_t = 131_072;
+
+/// Raises the current process's `RLIMIT_NOFILE` soft limit toward `target` and returns the
+/// resulting soft limit.
+///
+/// First attempts to raise both `rlim_cur` and `rlim_max` (succeeds when privileged, e.g. as root
+/// inside `unkernel`); if unprivileged (`EPERM`), falls back to raising `rlim_cur` up to the
+/// existing `rlim_max`.
+pub fn raise_nofile_limit(target: libc::rlim_t) -> libc::rlim_t {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `lim` is a valid mutable `libc::rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return 0;
+    }
+    if lim.rlim_cur >= target {
+        return lim.rlim_cur;
+    }
+    let elevated = libc::rlimit { rlim_cur: target, rlim_max: lim.rlim_max.max(target) };
+    // SAFETY: `elevated` is a valid `libc::rlimit`.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &elevated) } == 0 {
+        return elevated.rlim_cur;
+    }
+    let capped = libc::rlimit { rlim_cur: lim.rlim_max.min(target), rlim_max: lim.rlim_max };
+    // SAFETY: `capped` is a valid `libc::rlimit` with `rlim_cur <= rlim_max`.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &capped) } == 0 {
+        return capped.rlim_cur;
+    }
+    lim.rlim_cur
+}
+
 /// Maximum single extended attribute value size (`XATTR_SIZE_MAX`).
 const MAX_XATTR_VALUE_BYTES: usize = 65_536;
 
@@ -2621,5 +2657,100 @@ mod tests {
         server.join().unwrap();
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         drop((c1, c2_main, c2_aux, stale));
+    }
+
+    #[test]
+    fn raise_nofile_limit_allows_holding_over_1024_control_fds() {
+        use std::os::unix::process::CommandExt as _;
+
+        const CHILD_ENV: &str = "CLADEFS_LISAFS_NOFILE_CHILD";
+        const LIVE_FILES: usize = 1_200;
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut before = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: `before` is a valid mutable `libc::rlimit`.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut before) }, 0);
+            assert!(
+                before.rlim_cur <= 1024,
+                "expected child to start with soft RLIMIT_NOFILE <= 1024, got {}",
+                before.rlim_cur
+            );
+
+            let raised = raise_nofile_limit(RECOMMENDED_NOFILE_LIMIT);
+            assert!(
+                raised >= 2048,
+                "expected raise_nofile_limit to raise soft limit >= 2048 (hard={}), got {raised}",
+                before.rlim_max
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
+            let session = Session::new(export);
+            let (mid, body) = session.dispatch(MID_MOUNT, &[]);
+            assert_eq!(mid, MID_MOUNT);
+            let root = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+            let mut control_fds = Vec::with_capacity(LIVE_FILES);
+            for i in 0..LIVE_FILES {
+                let name = format!("f_{i:05}");
+                let mut w = Writer::new();
+                CreateCommon { dir_fd: root, uid: NO_UID, gid: NO_GID, mode: 0o644 }.encode(&mut w);
+                w.u32(libc::O_RDWR as u32);
+                w.sized_bytes(name.as_bytes()).unwrap();
+                let (mid, body) = session.dispatch(MID_OPEN_CREATE_AT, w.as_slice());
+                assert_eq!(
+                    mid, MID_OPEN_CREATE_AT,
+                    "OpenCreateAt #{i} failed (likely EMFILE): {body:?}"
+                );
+                let mut c = Cursor::new(&body);
+                let inode = Inode::decode(&mut c).unwrap();
+                let open_fd = c.u64().unwrap();
+                control_fds.push(inode.control_fd);
+
+                // Close only the OpenFD while keeping the ControlFD live, matching gVisor's
+                // Sentry dentry cache.
+                let mut cw = Writer::new();
+                cw.u32(1);
+                cw.u64(open_fd);
+                let (cmid, _) = session.dispatch(MID_CLOSE, cw.as_slice());
+                assert_eq!(cmid, MID_CLOSE);
+            }
+            assert_eq!(control_fds.len(), LIVE_FILES);
+            return;
+        }
+
+        let mut parent_lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `parent_lim` is a valid mutable `libc::rlimit`.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut parent_lim) }, 0);
+        if parent_lim.rlim_max < 2048 {
+            return;
+        }
+        let hard = parent_lim.rlim_max;
+
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.env(CHILD_ENV, "1").args([
+            "--exact",
+            "server::tests::raise_nofile_limit_allows_holding_over_1024_control_fds",
+            "--nocapture",
+        ]);
+        // SAFETY: `setrlimit` is async-signal-safe and called in `pre_exec` right before `exec`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let low = libc::rlimit { rlim_cur: 1024, rlim_max: hard };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &low) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed (status={}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
