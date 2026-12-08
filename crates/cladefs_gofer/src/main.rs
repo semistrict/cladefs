@@ -22,11 +22,18 @@ fn main() {
     use cladefs_gofer::runtime::{GoferVm, GoferVmConfig};
     use cladefs_gofer::transport::InProcessRpcBackend;
     use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
-    use cladefs_lisafs_guest::server::{Config, ExportRoot, Session};
+    use cladefs_lisafs_guest::server::{Config, ExportRoot};
     use std::path::PathBuf;
     use std::str::FromStr as _;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    // Clear process umask before serving: gVisor's Sentry already applies the sandbox process's
+    // umask to LISAFS create modes (matching upstream runsc gofer).
+    // SAFETY: `umask` is safe to invoke at single-threaded process startup.
+    unsafe {
+        libc::umask(0);
+    }
 
     let mut root: Option<PathBuf> = None;
     let mut vm_socket: Option<PathBuf> = None;
@@ -94,7 +101,7 @@ fn main() {
     if let Some(root_dir) = root {
         let export = match ExportRoot::open(
             &root_dir,
-            Config { read_only, shared_session: true, ..Default::default() },
+            Config { read_only, shared_session: false, ..Default::default() },
         ) {
             Ok(e) => Arc::new(e),
             Err(err) => {
@@ -102,8 +109,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let session = Arc::new(Session::new(export));
-        let backend = Arc::new(InProcessRpcBackend::new(session));
+        let backend = Arc::new(InProcessRpcBackend::new(export));
         if let Err(err) = serve_endpoint(listen_sock, io_fd, backend, stop) {
             eprintln!("cladefs-gofer: serve failed: {err}");
             std::process::exit(1);
@@ -155,7 +161,6 @@ fn serve_endpoint<B: cladefs_gofer::transport::RpcBackend>(
 
     match (listen_sock, io_fd) {
         (Some(path), None) => {
-            let _ = std::fs::remove_file(&path);
             let listener = UnixListener::bind(&path)?;
             eprintln!("cladefs-gofer: ready unix:{}", path.display());
             serve_unix_listener(OwnedFd::from(listener), backend, stop)

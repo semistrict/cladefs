@@ -25,7 +25,6 @@ use crate::wire::{
 };
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::io::{Read, Write};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -91,11 +90,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
-            read_only: false,
-            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
-            shared_session: false,
-        }
+        Self { read_only: false, max_message_size: DEFAULT_MAX_MESSAGE_SIZE, shared_session: false }
     }
 }
 
@@ -172,17 +167,15 @@ enum FdEntry {
 struct FdTable {
     next_id: Fdid,
     entries: HashMap<Fdid, Arc<FdEntry>>,
+    reserved: usize,
 }
 
 impl FdTable {
     fn new() -> Self {
-        Self { next_id: 1, entries: HashMap::new() }
+        Self { next_id: 1, entries: HashMap::new(), reserved: 0 }
     }
 
-    fn alloc_id(&mut self) -> Result<Fdid, i32> {
-        if self.entries.len() >= MAX_FDS {
-            return Err(libc::EMFILE);
-        }
+    fn alloc_id_reserved(&mut self) -> Result<Fdid, i32> {
         for _ in 0..MAX_FDS.saturating_add(1) {
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1);
@@ -197,16 +190,105 @@ impl FdTable {
     }
 
     fn insert(&mut self, entry: FdEntry) -> Result<Fdid, i32> {
-        let id = self.alloc_id()?;
+        if self.entries.len().saturating_add(self.reserved) >= MAX_FDS {
+            return Err(libc::EMFILE);
+        }
+        let id = self.alloc_id_reserved()?;
         self.entries.insert(id, Arc::new(entry));
         Ok(id)
     }
 
     fn reserve_batch(&self, count: usize) -> Result<(), i32> {
-        if self.entries.len().saturating_add(count) > MAX_FDS {
+        if self.entries.len().saturating_add(self.reserved).saturating_add(count) > MAX_FDS {
             return Err(libc::EMFILE);
         }
         Ok(())
+    }
+}
+
+/// RAII capacity reservation in [`FdTable`] acquired BEFORE creating a filesystem entry so a full
+/// FD table never leaves behind an orphaned directory entry on `EMFILE`.
+struct FdReservation<'a> {
+    fds: &'a RwLock<FdTable>,
+    remaining: usize,
+}
+
+impl<'a> FdReservation<'a> {
+    fn new(fds: &'a RwLock<FdTable>, count: usize) -> Result<Self, i32> {
+        let mut table = fds.write().unwrap_or_else(PoisonError::into_inner);
+        table.reserve_batch(count)?;
+        table.reserved = table.reserved.saturating_add(count);
+        Ok(Self { fds, remaining: count })
+    }
+
+    fn commit_one(mut self, entry: FdEntry) -> Result<Fdid, i32> {
+        debug_assert_eq!(self.remaining, 1);
+        let mut table = self.fds.write().unwrap_or_else(PoisonError::into_inner);
+        table.reserved = table.reserved.saturating_sub(1);
+        self.remaining = 0;
+        let id = table.alloc_id_reserved()?;
+        table.entries.insert(id, Arc::new(entry));
+        Ok(id)
+    }
+
+    fn commit_two(mut self, first: FdEntry, second: FdEntry) -> Result<(Fdid, Fdid), i32> {
+        debug_assert_eq!(self.remaining, 2);
+        let mut table = self.fds.write().unwrap_or_else(PoisonError::into_inner);
+        table.reserved = table.reserved.saturating_sub(2);
+        self.remaining = 0;
+        let id1 = table.alloc_id_reserved()?;
+        table.entries.insert(id1, Arc::new(first));
+        let id2 = match table.alloc_id_reserved() {
+            Ok(id) => id,
+            Err(e) => {
+                table.entries.remove(&id1);
+                return Err(e);
+            }
+        };
+        table.entries.insert(id2, Arc::new(second));
+        Ok((id1, id2))
+    }
+}
+
+impl Drop for FdReservation<'_> {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            let mut table = self.fds.write().unwrap_or_else(PoisonError::into_inner);
+            table.reserved = table.reserved.saturating_sub(self.remaining);
+            self.remaining = 0;
+        }
+    }
+}
+
+/// RAII guard removing a just-created directory entry if any post-create step fails (e.g.
+/// ownership update, `O_PATH` open, or `fstat`), preventing orphaned entries that would cause
+/// client retries to fail with `EEXIST`.
+struct CreateRollback<'a> {
+    dir_fd: RawFd,
+    cname: &'a std::ffi::CStr,
+    flags: i32,
+    armed: bool,
+}
+
+impl<'a> CreateRollback<'a> {
+    fn new(dir_fd: RawFd, cname: &'a std::ffi::CStr, flags: i32) -> Self {
+        Self { dir_fd, cname, flags, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CreateRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: `dir_fd` is a valid directory fd and `cname` is a NUL-terminated safe
+            // single-component entry name created under `namespace_lock`.
+            unsafe {
+                libc::unlinkat(self.dir_fd, self.cname.as_ptr(), self.flags);
+            }
+        }
     }
 }
 
@@ -610,8 +692,7 @@ impl Session {
             return Err(libc::EOPNOTSUPP);
         }
 
-        let open_flags =
-            flags | libc::O_CLOEXEC | if cfd.is_dir() { libc::O_DIRECTORY } else { 0 };
+        let open_flags = flags | libc::O_CLOEXEC | if cfd.is_dir() { libc::O_DIRECTORY } else { 0 };
         let opened = reopen_proc_fd(cfd.fd.as_raw_fd(), open_flags)?;
         let readable = acc == libc::O_RDONLY || acc == libc::O_RDWR;
         let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
@@ -653,10 +734,13 @@ impl Session {
         let allowed = (libc::O_ACCMODE | libc::O_TRUNC) as u32;
         let base_flags = (raw_flags & allowed) as i32;
         let acc = base_flags & libc::O_ACCMODE;
-        let open_flags = base_flags | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let open_flags =
+            base_flags | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         let mode = libc::mode_t::from(common.mode & 0o7777);
 
         let cname = CString::new(name).map_err(|_| libc::EINVAL)?;
+        let fd_res = FdReservation::new(&self.fds, 2)?;
+        let _ns = self.export.namespace_lock.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `dir_cfd.fd` is a valid directory fd and `cname` is NUL-terminated.
         let raw_new = unsafe {
             libc::openat(dir_cfd.fd.as_raw_fd(), cname.as_ptr(), open_flags, mode as libc::c_uint)
@@ -664,6 +748,7 @@ impl Session {
         if raw_new < 0 {
             return Err(last_errno());
         }
+        let mut rollback = CreateRollback::new(dir_cfd.fd.as_raw_fd(), &cname, 0);
         // SAFETY: `raw_new` is a newly created valid fd.
         let open_fd = unsafe { OwnedFd::from_raw_fd(raw_new) };
 
@@ -674,19 +759,17 @@ impl Session {
 
         let readable = acc == libc::O_RDONLY || acc == libc::O_RDWR;
         let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
-        let (child_fdid, new_fdid) = {
-            let mut table = self.fds.write().unwrap_or_else(PoisonError::into_inner);
-            table.reserve_batch(2)?;
-            let c_id = table.insert(FdEntry::Control(ControlFd { fd: control_fd, file_type }))?;
-            let o_id = table.insert(FdEntry::Open(OpenFd {
+        let (child_fdid, new_fdid) = fd_res.commit_two(
+            FdEntry::Control(ControlFd { fd: control_fd, file_type }),
+            FdEntry::Open(OpenFd {
                 fd: open_fd,
                 file_type,
                 readable,
                 writable,
                 dir_lock: Mutex::new(()),
-            }))?;
-            (c_id, o_id)
-        };
+            }),
+        )?;
+        rollback.disarm();
 
         let mut w = Writer::with_capacity(wire::INODE_WIRE_SIZE + 8);
         Inode { control_fd: child_fdid, stat }.encode(&mut w);
@@ -867,20 +950,20 @@ impl Session {
 
         let cname = CString::new(name).map_err(|_| libc::EINVAL)?;
         let mode = libc::mode_t::from(common.mode & 0o7777);
+        let fd_res = FdReservation::new(&self.fds, 1)?;
         let _ns = self.export.namespace_lock.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `dir_cfd.fd` is valid and `cname` is NUL-terminated.
         if unsafe { libc::mkdirat(dir_cfd.fd.as_raw_fd(), cname.as_ptr(), mode) } != 0 {
             return Err(last_errno());
         }
+        let mut rollback = CreateRollback::new(dir_cfd.fd.as_raw_fd(), &cname, libc::AT_REMOVEDIR);
         let child_fd = open_opath_child(dir_cfd.fd.as_raw_fd(), name)?;
         apply_create_owner(child_fd.as_raw_fd(), common.uid, common.gid)?;
         let stat = fstat_to_statx(child_fd.as_raw_fd())?;
         let file_type = stat.mode & (libc::S_IFMT as u16);
 
-        let id = {
-            let mut table = self.fds.write().unwrap_or_else(PoisonError::into_inner);
-            table.insert(FdEntry::Control(ControlFd { fd: child_fd, file_type }))?
-        };
+        let id = fd_res.commit_one(FdEntry::Control(ControlFd { fd: child_fd, file_type }))?;
+        rollback.disarm();
         let mut w = Writer::with_capacity(wire::INODE_WIRE_SIZE);
         Inode { control_fd: id, stat }.encode(&mut w);
         Ok(w.into_vec())
@@ -915,20 +998,20 @@ impl Session {
 
         let cname = CString::new(name).map_err(|_| libc::EINVAL)?;
         let mode = libc::mode_t::from(common.mode);
+        let fd_res = FdReservation::new(&self.fds, 1)?;
         let _ns = self.export.namespace_lock.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `dir_cfd.fd` is valid and `cname` is NUL-terminated.
         if unsafe { libc::mknodat(dir_cfd.fd.as_raw_fd(), cname.as_ptr(), mode, 0) } != 0 {
             return Err(last_errno());
         }
+        let mut rollback = CreateRollback::new(dir_cfd.fd.as_raw_fd(), &cname, 0);
         let child_fd = open_opath_child(dir_cfd.fd.as_raw_fd(), name)?;
         apply_create_owner(child_fd.as_raw_fd(), common.uid, common.gid)?;
         let stat = fstat_to_statx(child_fd.as_raw_fd())?;
         let file_type = stat.mode & (libc::S_IFMT as u16);
 
-        let id = {
-            let mut table = self.fds.write().unwrap_or_else(PoisonError::into_inner);
-            table.insert(FdEntry::Control(ControlFd { fd: child_fd, file_type }))?
-        };
+        let id = fd_res.commit_one(FdEntry::Control(ControlFd { fd: child_fd, file_type }))?;
+        rollback.disarm();
         let mut w = Writer::with_capacity(wire::INODE_WIRE_SIZE);
         Inode { control_fd: id, stat }.encode(&mut w);
         Ok(w.into_vec())
@@ -958,21 +1041,21 @@ impl Session {
 
         let cname = CString::new(name).map_err(|_| libc::EINVAL)?;
         let ctarget = CString::new(target).map_err(|_| libc::EINVAL)?;
+        let fd_res = FdReservation::new(&self.fds, 1)?;
         let _ns = self.export.namespace_lock.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `dir_cfd.fd` is valid and `ctarget`/`cname` are NUL-terminated.
         if unsafe { libc::symlinkat(ctarget.as_ptr(), dir_cfd.fd.as_raw_fd(), cname.as_ptr()) } != 0
         {
             return Err(last_errno());
         }
+        let mut rollback = CreateRollback::new(dir_cfd.fd.as_raw_fd(), &cname, 0);
         let child_fd = open_opath_child(dir_cfd.fd.as_raw_fd(), name)?;
         apply_create_owner(child_fd.as_raw_fd(), uid, gid)?;
         let stat = fstat_to_statx(child_fd.as_raw_fd())?;
         let file_type = stat.mode & (libc::S_IFMT as u16);
 
-        let id = {
-            let mut table = self.fds.write().unwrap_or_else(PoisonError::into_inner);
-            table.insert(FdEntry::Control(ControlFd { fd: child_fd, file_type }))?
-        };
+        let id = fd_res.commit_one(FdEntry::Control(ControlFd { fd: child_fd, file_type }))?;
+        rollback.disarm();
         let mut w = Writer::with_capacity(wire::INODE_WIRE_SIZE);
         Inode { control_fd: id, stat }.encode(&mut w);
         Ok(w.into_vec())
@@ -1006,6 +1089,7 @@ impl Session {
         }
 
         let cname = CString::new(name).map_err(|_| libc::EINVAL)?;
+        let fd_res = FdReservation::new(&self.fds, 1)?;
         let _ns = self.export.namespace_lock.lock().unwrap_or_else(PoisonError::into_inner);
         // Prefer `linkat(AT_EMPTY_PATH)`, falling back to `/proc/self/fd/<fd>` with
         // `AT_SYMLINK_FOLLOW` when running without `CAP_DAC_READ_SEARCH` (e.g. unprivileged tests).
@@ -1040,14 +1124,13 @@ impl Session {
                 return Err(e);
             }
         }
+        let mut rollback = CreateRollback::new(dir_cfd.fd.as_raw_fd(), &cname, 0);
         let child_fd = open_opath_child(dir_cfd.fd.as_raw_fd(), name)?;
         let stat = fstat_to_statx(child_fd.as_raw_fd())?;
         let file_type = stat.mode & (libc::S_IFMT as u16);
 
-        let id = {
-            let mut table = self.fds.write().unwrap_or_else(PoisonError::into_inner);
-            table.insert(FdEntry::Control(ControlFd { fd: child_fd, file_type }))?
-        };
+        let id = fd_res.commit_one(FdEntry::Control(ControlFd { fd: child_fd, file_type }))?;
+        rollback.disarm();
         let mut w = Writer::with_capacity(wire::INODE_WIRE_SIZE);
         Inode { control_fd: id, stat }.encode(&mut w);
         Ok(w.into_vec())
@@ -1319,23 +1402,54 @@ impl Session {
 
         let cname = CString::new(name).map_err(|_| libc::EINVAL)?;
         let proc_path = proc_fd_cpath(cfd.fd.as_raw_fd());
-        let cap = buf_size
-            .min(MAX_XATTR_VALUE_BYTES)
+        let max_cap = MAX_XATTR_VALUE_BYTES
             .min((self.export.config.max_message_size as usize).saturating_sub(2));
-        if cap == 0 {
-            // Size probe: `getxattr(..., NULL, 0)` returns the attribute size (or ENODATA).
-            // SAFETY: `proc_path` and `cname` are NUL-terminated.
-            let n = unsafe { libc::getxattr(proc_path.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
-            if n < 0 {
-                return Err(last_errno());
-            }
-            if n == 0 {
-                let mut w = Writer::with_capacity(2);
-                w.u16(0);
+        if buf_size == 0 {
+            // Upstream gVisor sends `buf_size == 0` when probing an xattr's size and derives the
+            // size from the returned value bytes (`pkg/lisafs/client_file.go:GetXattr`). Retrieve
+            // the full bounded value so size probes succeed instead of returning ERANGE.
+            for _ in 0..2 {
+                // SAFETY: `proc_path` and `cname` are NUL-terminated.
+                let probed = unsafe {
+                    libc::getxattr(proc_path.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0)
+                };
+                if probed < 0 {
+                    return Err(last_errno());
+                }
+                let probe_len = probed as usize;
+                if probe_len == 0 {
+                    let mut w = Writer::with_capacity(2);
+                    w.u16(0);
+                    return Ok(w.into_vec());
+                }
+                if probe_len > max_cap {
+                    return Err(libc::ERANGE);
+                }
+                let mut val = vec![0u8; probe_len];
+                // SAFETY: `proc_path` and `cname` are NUL-terminated; `val` has length `probe_len`.
+                let n = unsafe {
+                    libc::getxattr(
+                        proc_path.as_ptr(),
+                        cname.as_ptr(),
+                        val.as_mut_ptr().cast(),
+                        val.len(),
+                    )
+                };
+                if n < 0 {
+                    let e = last_errno();
+                    if e == libc::ERANGE {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                let slice = &val[..n as usize];
+                let mut w = Writer::with_capacity(2 + slice.len());
+                w.sized_bytes(slice).map_err(|_| libc::E2BIG)?;
                 return Ok(w.into_vec());
             }
             return Err(libc::ERANGE);
         }
+        let cap = buf_size.min(max_cap);
         let mut val = vec![0u8; cap];
         // SAFETY: `proc_path` and `cname` are NUL-terminated; `val` has length `cap`.
         let n = unsafe {
@@ -1405,21 +1519,59 @@ impl Session {
         }
 
         let proc_path = proc_fd_cpath(cfd.fd.as_raw_fd());
-        let cap = (req_size as usize).min(MAX_XATTR_LIST_BYTES);
-        if cap == 0 {
-            let mut w = Writer::with_capacity(2);
-            w.u16(0);
-            return Ok(w.into_vec());
-        }
-        let mut buf = vec![0u8; cap];
-        // SAFETY: `proc_path` is NUL-terminated and `buf` has `cap` writable bytes.
-        let n = unsafe { libc::listxattr(proc_path.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            return Err(last_errno());
-        }
-        let items: Vec<&[u8]> =
-            buf[..n as usize].split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
-        let mut w = Writer::with_capacity(2 + n as usize);
+        let max_cap = MAX_XATTR_LIST_BYTES
+            .min((self.export.config.max_message_size as usize).saturating_sub(2));
+        let buf = if req_size == 0 {
+            // Upstream gVisor sends `size == 0` when probing `listxattr` buffer length and derives
+            // the size from the returned xattr names. Retrieve the full bounded list.
+            let mut out = None;
+            for _ in 0..2 {
+                // SAFETY: `proc_path` is NUL-terminated.
+                let probed =
+                    unsafe { libc::listxattr(proc_path.as_ptr(), std::ptr::null_mut(), 0) };
+                if probed < 0 {
+                    return Err(last_errno());
+                }
+                let probe_len = probed as usize;
+                if probe_len == 0 {
+                    let mut w = Writer::with_capacity(2);
+                    w.u16(0);
+                    return Ok(w.into_vec());
+                }
+                if probe_len > max_cap {
+                    return Err(libc::ERANGE);
+                }
+                let mut tmp = vec![0u8; probe_len];
+                // SAFETY: `proc_path` is NUL-terminated and `tmp` has `probe_len` writable bytes.
+                let n = unsafe {
+                    libc::listxattr(proc_path.as_ptr(), tmp.as_mut_ptr().cast(), tmp.len())
+                };
+                if n < 0 {
+                    let e = last_errno();
+                    if e == libc::ERANGE {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                tmp.truncate(n as usize);
+                out = Some(tmp);
+                break;
+            }
+            out.ok_or(libc::ERANGE)?
+        } else {
+            let cap = (req_size as usize).min(max_cap);
+            let mut tmp = vec![0u8; cap];
+            // SAFETY: `proc_path` is NUL-terminated and `tmp` has `cap` writable bytes.
+            let n =
+                unsafe { libc::listxattr(proc_path.as_ptr(), tmp.as_mut_ptr().cast(), tmp.len()) };
+            if n < 0 {
+                return Err(last_errno());
+            }
+            tmp.truncate(n as usize);
+            tmp
+        };
+        let items: Vec<&[u8]> = buf.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
+        let mut w = Writer::with_capacity(2 + buf.len());
         w.string_array(&items).map_err(|_| libc::EIO)?;
         Ok(w.into_vec())
     }
@@ -1524,10 +1676,7 @@ fn utimens_proc_fd(fd: RawFd, is_symlink: bool, times: &[libc::timespec; 2]) -> 
         // try `/proc/self/fd/<fd>` with `AT_SYMLINK_NOFOLLOW` or return EOPNOTSUPP.
         let proc_path = proc_fd_cpath(fd);
         // SAFETY: `proc_path` is NUL-terminated and `times` has 2 valid entries.
-        if unsafe {
-            libc::utimensat(libc::AT_FDCWD, proc_path.as_ptr(), times.as_ptr(), 0)
-        } != 0
-        {
+        if unsafe { libc::utimensat(libc::AT_FDCWD, proc_path.as_ptr(), times.as_ptr(), 0) } != 0 {
             return Err(last_errno());
         }
         return Ok(());
@@ -1665,7 +1814,15 @@ pub fn bind_vsock(port: u32) -> std::io::Result<OwnedFd> {
 /// Serves a single sock-framed LISAFS stream (`[payload_len: u32][mid: u16][pad: u16][payload]`)
 /// until EOF or `stop` is signaled.
 pub fn serve_stream(
-    mut stream: std::fs::File,
+    stream: std::fs::File,
+    session: Arc<Session>,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    serve_stream_fd(Arc::new(OwnedFd::from(stream)), session, stop)
+}
+
+fn serve_stream_fd(
+    stream: Arc<OwnedFd>,
     session: Arc<Session>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
@@ -1675,62 +1832,127 @@ pub fn serve_stream(
     let mut payload_buf = Vec::new();
 
     while !stop.load(Ordering::Acquire) {
-        if !poll_readable(raw_fd, 200)? {
-            continue;
-        }
-        match read_exact_or_eof(&mut stream, &mut hdr_buf)? {
-            false => return Ok(()),
-            true => {}
+        if !read_exact_fd_or_eof(raw_fd, &mut hdr_buf, &stop)? {
+            return Ok(());
         }
         let hdr = SockHeader::decode(&hdr_buf);
         let payload_len = hdr.payload_len as usize;
         if payload_len > max_msg {
             let (err_mid, err_body) = encode_error(libc::EIO);
-            write_sock_frame(&mut stream, err_mid, &err_body)?;
+            // Best-effort error reply before closing oversized framing connection.
+            let _ = write_sock_frame_fd(raw_fd, err_mid, &err_body, &stop);
             return Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE));
         }
         payload_buf.resize(payload_len, 0);
-        if payload_len > 0 {
-            stream.read_exact(&mut payload_buf)?;
+        if payload_len > 0 && !read_exact_fd_or_eof(raw_fd, &mut payload_buf, &stop)? {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated LISAFS payload",
+            ));
         }
         let (resp_mid, resp_body) = session.dispatch(hdr.mid, &payload_buf);
-        write_sock_frame(&mut stream, resp_mid, &resp_body)?;
+        write_sock_frame_fd(raw_fd, resp_mid, &resp_body, &stop)?;
     }
     Ok(())
 }
 
-fn write_sock_frame(w: &mut impl Write, mid: Mid, payload: &[u8]) -> std::io::Result<()> {
+fn write_sock_frame_fd(
+    fd: RawFd,
+    mid: Mid,
+    payload: &[u8],
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EMSGSIZE))?;
     let hdr = SockHeader { payload_len: len, mid }.encode();
-    w.write_all(&hdr)?;
-    if !payload.is_empty() {
-        w.write_all(payload)?;
+    let mut frame = Vec::with_capacity(SOCK_HEADER_LEN + payload.len());
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(payload);
+
+    let mut sent = 0usize;
+    while sent < frame.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "server stopping"));
+        }
+        if !poll_events(fd, libc::POLLOUT, 200)? {
+            continue;
+        }
+        let chunk = &frame[sent..];
+        // SAFETY: `fd` is a valid stream socket and `chunk` is readable for `chunk.len()` bytes.
+        let n = unsafe {
+            libc::send(
+                fd,
+                chunk.as_ptr().cast(),
+                chunk.len(),
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)
+            {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "zero-byte send on LISAFS stream",
+            ));
+        }
+        sent += n as usize;
     }
     Ok(())
 }
 
-fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
+fn read_exact_fd_or_eof(fd: RawFd, buf: &mut [u8], stop: &AtomicBool) -> std::io::Result<bool> {
     let mut got = 0;
     while got < buf.len() {
-        match r.read(&mut buf[got..]) {
-            Ok(0) if got == 0 => return Ok(false),
-            Ok(0) => {
-                return Err(std::io::Error::new(
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !poll_events(fd, libc::POLLIN, 200)? {
+            continue;
+        }
+        // SAFETY: `fd` is a valid stream socket and `buf[got..]` is writable.
+        let n = unsafe {
+            libc::recv(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got, libc::MSG_DONTWAIT)
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)
+            {
+                continue;
+            }
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            return if got == 0 {
+                Ok(false)
+            } else {
+                Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "truncated LISAFS header",
-                ));
-            }
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+                ))
+            };
         }
+        got += n as usize;
     }
     Ok(true)
 }
 
-fn poll_readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+fn poll_events(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> std::io::Result<bool> {
+    let mut pfd = libc::pollfd { fd, events, revents: 0 };
     // SAFETY: `pfd` points to a single valid `pollfd`.
     let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
     if rc < 0 {
@@ -1743,6 +1965,49 @@ fn poll_readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
     Ok(rc > 0)
 }
 
+struct SharedSessionState {
+    active_streams: usize,
+    session: Option<Arc<Session>>,
+}
+
+struct SharedSessionPool {
+    export: Arc<ExportRoot>,
+    state: Mutex<SharedSessionState>,
+}
+
+struct SharedSessionLease {
+    pool: Arc<SharedSessionPool>,
+    session: Arc<Session>,
+}
+
+impl SharedSessionPool {
+    fn new(export: Arc<ExportRoot>) -> Self {
+        Self { export, state: Mutex::new(SharedSessionState { active_streams: 0, session: None }) }
+    }
+
+    fn acquire(self: &Arc<Self>) -> SharedSessionLease {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_streams = st.active_streams.saturating_add(1);
+        let session = st
+            .session
+            .get_or_insert_with(|| Arc::new(Session::new(Arc::clone(&self.export))))
+            .clone();
+        SharedSessionLease { pool: Arc::clone(self), session }
+    }
+}
+
+impl Drop for SharedSessionLease {
+    fn drop(&mut self) {
+        let mut st = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_streams = st.active_streams.saturating_sub(1);
+        if st.active_streams == 0 {
+            // Drop the mounted session and all its FDIDs once the last stream disconnects so a
+            // subsequent client (or reconnect) can Mount cleanly without EBUSY.
+            st.session = None;
+        }
+    }
+}
+
 /// Accepts connections on `listener_fd` (any `AF_VSOCK`, `AF_UNIX`, or `AF_INET` stream socket)
 /// and serves LISAFS until `stop` becomes `true`.
 pub fn serve_listener(
@@ -1750,22 +2015,24 @@ pub fn serve_listener(
     export: Arc<ExportRoot>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
-    let shared_session = export.config.shared_session.then(|| Arc::new(Session::new(Arc::clone(&export))));
-    let mut workers: Vec<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = Vec::new();
+    let shared_pool =
+        export.config.shared_session.then(|| Arc::new(SharedSessionPool::new(Arc::clone(&export))));
+    let mut workers: Vec<(Arc<AtomicBool>, Arc<OwnedFd>, std::thread::JoinHandle<()>)> = Vec::new();
 
     while !stop.load(Ordering::Acquire) {
         // Reap finished worker threads so long-lived exports stay bounded.
         let mut i = 0;
         while i < workers.len() {
             if workers[i].0.load(Ordering::Acquire) {
-                let (_, handle) = workers.swap_remove(i);
+                let (_, _, handle) = workers.swap_remove(i);
+                // Ignore worker panic during reap; connection errors are handled per stream.
                 let _ = handle.join();
             } else {
                 i += 1;
             }
         }
 
-        if !poll_readable(listener_fd.as_raw_fd(), 200)? {
+        if !poll_events(listener_fd.as_raw_fd(), libc::POLLIN, 200)? {
             continue;
         }
         // SAFETY: `listener_fd` is a valid listening stream socket.
@@ -1787,22 +2054,34 @@ pub fn serve_listener(
             return Err(e);
         }
         // SAFETY: `client_fd` is a newly accepted valid file descriptor.
-        let stream = unsafe { std::fs::File::from_raw_fd(client_fd) };
-        let session = match &shared_session {
-            Some(s) => Arc::clone(s),
+        let stream = Arc::new(unsafe { OwnedFd::from_raw_fd(client_fd) });
+        let stream_w = Arc::clone(&stream);
+        let shared_lease = shared_pool.as_ref().map(SharedSessionPool::acquire);
+        let session = match &shared_lease {
+            Some(lease) => Arc::clone(&lease.session),
             None => Arc::new(Session::new(Arc::clone(&export))),
         };
         let stop_clone = Arc::clone(&stop);
         let done = Arc::new(AtomicBool::new(false));
         let done_worker = Arc::clone(&done);
         let handle = std::thread::spawn(move || {
-            let _ = serve_stream(stream, session, stop_clone);
+            // Stream-level peer disconnect errors are expected; keep lease alive for stream lifetime.
+            let _ = serve_stream_fd(stream_w, session, stop_clone);
+            drop(shared_lease);
             done_worker.store(true, Ordering::Release);
         });
-        workers.push((done, handle));
+        workers.push((done, stream, handle));
     }
 
-    for (_, handle) in workers {
+    // Wake any worker blocked in stream I/O immediately on shutdown before joining.
+    for (_, stream, _) in &workers {
+        // SAFETY: `stream` is kept open by `Arc<OwnedFd>` until after join.
+        unsafe {
+            libc::shutdown(stream.as_raw_fd(), libc::SHUT_RDWR);
+        }
+    }
+    for (_, _, handle) in workers {
+        // Ignore worker panic during shutdown drain.
         let _ = handle.join();
     }
     Ok(())
@@ -1813,9 +2092,9 @@ mod tests {
     use super::*;
     use crate::wire::{
         MID_FALLOCATE, MID_FGET_XATTR, MID_FLIST_XATTR, MID_FREMOVE_XATTR, MID_FSET_XATTR,
-        MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_LINK_AT, MID_MKDIR_AT,
-        MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT2,
-        MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT,
+        MID_FSTAT, MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_LINK_AT, MID_MKDIR_AT, MID_OPEN_AT,
+        MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT2, MID_SET_STAT,
+        MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT,
     };
 
     fn decode_errno(resp: (Mid, Vec<u8>)) -> i32 {
@@ -2096,5 +2375,144 @@ mod tests {
         CreateCommon { dir_fd: root_fd, uid: NO_UID, gid: NO_GID, mode: 0o755 }.encode(&mut w);
         w.sized_bytes(b"nope").unwrap();
         assert_eq!(decode_errno(session.dispatch(MID_MKDIR_AT, w.as_slice())), libc::EROFS);
+    }
+
+    #[test]
+    fn zero_size_xattr_probes_return_full_value_and_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
+        let session = Session::new(export);
+        let (_, body) = session.dispatch(MID_MOUNT, &[]);
+        let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+        let mut w = Writer::new();
+        CreateCommon { dir_fd: root_fd, uid: NO_UID, gid: NO_GID, mode: 0o644 }.encode(&mut w);
+        w.u32(libc::O_RDWR as u32);
+        w.sized_bytes(b"xattr.txt").unwrap();
+        let (mid, body) = session.dispatch(MID_OPEN_CREATE_AT, w.as_slice());
+        assert_eq!(mid, MID_OPEN_CREATE_AT);
+        let inode = Inode::decode(&mut Cursor::new(&body)).unwrap();
+
+        let mut w = Writer::new();
+        w.u64(inode.control_fd);
+        w.u32(0);
+        w.sized_bytes(b"user.probe").unwrap();
+        w.sized_bytes(b"probe-value").unwrap();
+        let (set_mid, _) = session.dispatch(MID_FSET_XATTR, w.as_slice());
+        if set_mid != MID_FSET_XATTR {
+            // Host filesystem (e.g. tmpfs without user_xattr) does not support user xattrs.
+            return;
+        }
+
+        // FGetXattr with buf_size == 0 must return the complete value (not ERANGE).
+        let mut w = Writer::new();
+        w.u64(inode.control_fd);
+        w.u32(0);
+        w.sized_bytes(b"user.probe").unwrap();
+        let (mid, body) = session.dispatch(MID_FGET_XATTR, w.as_slice());
+        assert_eq!(mid, MID_FGET_XATTR);
+        assert_eq!(Cursor::new(&body).sized_bytes().unwrap(), b"probe-value");
+
+        // FListXattr with req_size == 0 must return the full xattr name list (not empty).
+        let mut w = Writer::new();
+        w.u64(inode.control_fd);
+        w.u64(0);
+        let (mid, body) = session.dispatch(MID_FLIST_XATTR, w.as_slice());
+        assert_eq!(mid, MID_FLIST_XATTR);
+        let names = Cursor::new(&body).string_array(64).unwrap();
+        assert!(names.iter().any(|n| *n == b"user.probe"));
+    }
+
+    #[test]
+    fn failed_create_leaves_no_orphaned_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
+        let session = Session::new(export);
+        let (_, body) = session.dispatch(MID_MOUNT, &[]);
+        let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+        // Saturate the FD table reservation counter so only 1 slot remains free (OpenCreateAt
+        // requires 2 slots -> EMFILE before openat; MkdirAt with 0 free slots -> EMFILE).
+        {
+            let mut table = session.fds.write().unwrap();
+            table.reserved = MAX_FDS - table.entries.len() - 1;
+        }
+        let mut w = Writer::new();
+        CreateCommon { dir_fd: root_fd, uid: NO_UID, gid: NO_GID, mode: 0o644 }.encode(&mut w);
+        w.u32(libc::O_RDWR as u32);
+        w.sized_bytes(b"no_orphan.txt").unwrap();
+        assert_eq!(decode_errno(session.dispatch(MID_OPEN_CREATE_AT, w.as_slice())), libc::EMFILE);
+        assert!(
+            !dir.path().join("no_orphan.txt").exists(),
+            "failed OpenCreateAt must not leave an orphaned directory entry"
+        );
+
+        // Release reserved slots: retrying the exact same create must succeed (not EEXIST).
+        {
+            let mut table = session.fds.write().unwrap();
+            table.reserved = 0;
+        }
+        let (mid, _) = session.dispatch(MID_OPEN_CREATE_AT, w.as_slice());
+        assert_eq!(mid, MID_OPEN_CREATE_AT);
+    }
+
+    #[test]
+    fn shared_session_resets_after_disconnect_and_drains_partial_frame() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("lisafsd.sock");
+        let export = Arc::new(
+            ExportRoot::open(dir.path(), Config { shared_session: true, ..Default::default() })
+                .unwrap(),
+        );
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_s = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            serve_listener(OwnedFd::from(listener), export, stop_s).unwrap();
+        });
+
+        let never_stop = AtomicBool::new(false);
+
+        // First client mounts, then disconnects.
+        {
+            let c1 = UnixStream::connect(&sock_path).unwrap();
+            write_sock_frame_fd(c1.as_raw_fd(), MID_MOUNT, &[], &never_stop).unwrap();
+            let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
+            assert!(read_exact_fd_or_eof(c1.as_raw_fd(), &mut hdr_buf, &never_stop).unwrap());
+            let hdr = SockHeader::decode(&hdr_buf);
+            assert_eq!(hdr.mid, MID_MOUNT);
+            let mut body = vec![0u8; hdr.payload_len as usize];
+            assert!(read_exact_fd_or_eof(c1.as_raw_fd(), &mut body, &never_stop).unwrap());
+        }
+
+        // Wait briefly for server worker to observe EOF and reset the shared session.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Second client connects and mounts cleanly without EBUSY.
+        let c2 = UnixStream::connect(&sock_path).unwrap();
+        write_sock_frame_fd(c2.as_raw_fd(), MID_MOUNT, &[], &never_stop).unwrap();
+        let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
+        assert!(read_exact_fd_or_eof(c2.as_raw_fd(), &mut hdr_buf, &never_stop).unwrap());
+        let hdr = SockHeader::decode(&hdr_buf);
+        assert_eq!(hdr.mid, MID_MOUNT);
+        let mut body = vec![0u8; hdr.payload_len as usize];
+        assert!(read_exact_fd_or_eof(c2.as_raw_fd(), &mut body, &never_stop).unwrap());
+
+        // Send a 3-byte partial header and stop: listener must drain promptly.
+        let partial = [0x20u8, 0x00, 0x00];
+        // SAFETY: Writing 3 bytes to valid connected Unix socket `c2`.
+        assert_eq!(
+            unsafe { libc::send(c2.as_raw_fd(), partial.as_ptr().cast(), partial.len(), 0) },
+            3
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let start = std::time::Instant::now();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        drop(c2);
     }
 }

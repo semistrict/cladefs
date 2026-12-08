@@ -15,13 +15,13 @@ use cladefs_core::dax::{Anew, Private};
 use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::{CellId, MappingContents, WindowMapping, slabs};
 use cladefs_wire::{CellClient, CustomStage, DaemonConnection, DaemonDevice};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use storage_device::DeviceHolder;
 use unkernel_host::{
@@ -46,6 +46,52 @@ struct StageState {
     released: bool,
 }
 
+/// Executes a hardware atomic read-modify-write directly at `dest` that adds zero, guaranteeing a
+/// physical write access to the page so Linux breaks `MAP_PRIVATE` COW without unmapping the page
+/// or clobbering concurrent writes.
+///
+/// Unlike `AtomicU64::fetch_or(0, SeqCst)` — which LLVM optimizes to a stack fence on x86-64
+/// without writing `*dest` — inline assembly guarantees the store hits `dest` in every build mode.
+///
+/// # Safety
+/// `dest` must be 8-byte aligned and mapped `PROT_READ | PROT_WRITE`.
+unsafe fn atomic_cow_touch(dest: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `dest` is 8-byte aligned and mapped RW; `lock add [dest], 0` atomically adds 0
+        // in place, forcing a write fault on a COW PTE without altering the stored value.
+        unsafe {
+            std::arch::asm!(
+                "lock add qword ptr [{ptr}], 0",
+                ptr = in(reg) dest,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `dest` is 8-byte aligned and mapped RW; the LL/SC loop atomically writes back
+        // the unchanged value, forcing a write fault on a COW PTE without clobbering concurrent
+        // stores.
+        unsafe {
+            std::arch::asm!(
+                "2:",
+                "ldaxr {tmp}, [{ptr}]",
+                "stlxr {status:w}, {tmp}, [{ptr}]",
+                "cbnz {status:w}, 2b",
+                ptr = in(reg) dest,
+                tmp = out(reg) _,
+                status = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        compile_error!("atomic_cow_touch requires x86_64 or aarch64");
+    }
+}
+
 /// Forces an atomic OS copy-on-write break away from `arena_fd` on a host-page-aligned `MAP_PRIVATE`
 /// window page without unmapping it underneath an in-flight Wasm load or clobbering concurrent
 /// writes. Propagates any `mprotect` failure so `cladefsd` never receives `Made::Ack` for an
@@ -62,7 +108,7 @@ fn force_cow_break(dest: *mut u8, host_ps: u64, read_only: bool) -> std::io::Res
             {
                 return Err(std::io::Error::last_os_error());
             }
-            (*dest.cast::<AtomicU64>()).fetch_or(0, Ordering::SeqCst);
+            atomic_cow_touch(dest);
             if libc::mprotect(dest.cast::<c_void>(), host_ps as usize, libc::PROT_READ) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -70,7 +116,7 @@ fn force_cow_break(dest: *mut u8, host_ps: u64, read_only: bool) -> std::io::Res
     } else {
         // SAFETY: `dest` is host-page-aligned (8-byte aligned) and mapped `PROT_READ|PROT_WRITE|MAP_PRIVATE`.
         unsafe {
-            (*dest.cast::<AtomicU64>()).fetch_or(0, Ordering::SeqCst);
+            atomic_cow_touch(dest);
         }
     }
     Ok(())
@@ -90,7 +136,10 @@ struct ExternalDaxState {
     dirty_count: Box<AtomicU32>,
     dirty_cap: u32,
     stage: OnceLock<Arc<GoferCustomStage>>,
-    fault_lock: Mutex<()>,
+    /// Serializes demand faults, commits, and discards, and retains dirty 4 KiB disk page offsets
+    /// across failed `blocks.write` / `blocks.flush` calls so a retried `fsync` never drops
+    /// unwritten pages after `begin_dax_commit` has already rearmed V8's dirty list.
+    fault_lock: Mutex<BTreeSet<u64>>,
     fatal_err: Mutex<Option<String>>,
 }
 
@@ -133,6 +182,62 @@ impl GoferCustomStage {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let base_hp = window_offset / self.host_ps;
         (0..count_hp).map(|i| st.mapped_hps.contains_key(&(base_hp + i as u64))).collect()
+    }
+
+    fn zero_subpage_edge(&self, dax: &ExternalDaxState, edge_start: u64, edge_end: u64) {
+        if edge_start >= edge_end {
+            return;
+        }
+        let hp_idx = edge_start / self.host_ps;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.released {
+            return;
+        }
+        let dst = (dax.phys_base + edge_start) as usize;
+        let zero_len = (edge_end - edge_start) as usize;
+        // SAFETY: Host page `hp_idx` is mapped `PROT_READ|PROT_WRITE|MAP_PRIVATE` inside our
+        // exclusive DAX window; writing zeros breaks COW away from any arena FD and zeroes the
+        // discarded 4 KiB subpages without disturbing sibling subpages in the same host page.
+        unsafe {
+            ptr::write_bytes(dax.base_ptr.add(dst), 0, zero_len);
+        }
+        st.mapped_hps.remove(&hp_idx);
+        st.private_hps.insert(hp_idx);
+    }
+
+    fn revoke_all_mappings_locked(&self, dax: &ExternalDaxState, st: &mut StageState) {
+        for slot in &dax.state_table {
+            slot.store(0, Ordering::Release);
+        }
+        // Coalesce contiguous arena-mapped host pages and replace them with anonymous `PROT_NONE`
+        // (which requires zero physical RAM) BEFORE returning to `cladefs_wire` so `cladefsd` can
+        // never recycle an arena slab while a live file-backed VMA still points at it.
+        let mut hps: Vec<u64> = st.mapped_hps.keys().copied().collect();
+        hps.sort_unstable();
+        let mut idx = 0usize;
+        while idx < hps.len() {
+            let start_idx = hps[idx];
+            let mut end_idx = start_idx + 1;
+            idx += 1;
+            while idx < hps.len() && hps[idx] == end_idx {
+                end_idx += 1;
+                idx += 1;
+            }
+            let start = start_idx * self.host_ps;
+            let end = (end_idx * self.host_ps).min(self.window_len);
+            if start < end
+                && let Err(err) = dax.map_prot_none(start, end - start)
+            {
+                // Fail closed: never allow `cladefs_wire` to ACK detach/disconnect while a
+                // file-backed arena VMA could still reference a recycled daemon slab.
+                log::error!(
+                    "cladefs-gofer: fatal: failed to revoke arena mapping {start:#x}..{end:#x}: {err:#}; aborting fail-closed"
+                );
+                std::process::abort();
+            }
+        }
+        st.mapped_hps.clear();
+        st.private_hps.clear();
     }
 
     fn map_locked(
@@ -276,31 +381,23 @@ impl CustomStage for GoferCustomStage {
     fn release(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.released = true;
-        st.mapped_hps.clear();
-        st.private_hps.clear();
+        if let Some(dax) = self.dax.upgrade() {
+            self.revoke_all_mappings_locked(&dax, &mut st);
+        } else {
+            st.mapped_hps.clear();
+            st.private_hps.clear();
+        }
     }
 
     fn on_daemon_lost(&self) {
-        let Some(dax) = self.dax.upgrade() else {
-            return;
-        };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.released = true;
-        for slot in &dax.state_table {
-            slot.store(0, Ordering::Release);
+        if let Some(dax) = self.dax.upgrade() {
+            self.revoke_all_mappings_locked(&dax, &mut st);
+        } else {
+            st.mapped_hps.clear();
+            st.private_hps.clear();
         }
-        // Detach every shared arena PTE onto an anonymous zero page BEFORE `cladefsd` sees EOF
-        // and recycles the arena slabs.
-        let mut hps: Vec<u64> = st.mapped_hps.keys().copied().collect();
-        hps.sort_unstable();
-        for hp_idx in hps {
-            let hp = hp_idx * self.host_ps;
-            if hp + self.host_ps <= self.window_len {
-                let _ = dax.map_anon_zero(hp, self.host_ps);
-            }
-        }
-        st.mapped_hps.clear();
-        st.private_hps.clear();
     }
 
     fn installed(&self) -> u64 {
@@ -336,6 +433,26 @@ impl ExternalDaxState {
             }
         }
         true
+    }
+
+    fn map_prot_none(&self, disk_at: u64, len: u64) -> Result<()> {
+        let dst = (self.phys_base + disk_at) as usize;
+        // SAFETY: `[dst..dst+len]` is host-page-aligned inside our exclusive `memory64` window.
+        let rc = unsafe {
+            libc::mmap(
+                self.base_ptr.add(dst).cast::<c_void>(),
+                len as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if rc == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("mmap(PROT_NONE, {len}) at disk {disk_at:#x}"));
+        }
+        Ok(())
     }
 
     fn map_anon_zero(&self, disk_at: u64, len: u64) -> Result<()> {
@@ -518,6 +635,157 @@ impl ExternalDaxState {
             if !done {
                 let hp = hp_start + (idx as u64) * host_ps;
                 self.populate_read_copy_host_page(hp)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes every newly-dirtied PFN plus any previously failed/unflushed dirty disk pages in
+    /// `pending_dirty` to `BlockDevice` and flushes them. Only clears `pending_dirty` after both
+    /// all writes and `flush` succeed so a retried `fsync` never drops unwritten dirty pages.
+    fn commit_dirty_pages_with<W, F>(
+        &self,
+        pending_dirty: &mut BTreeSet<u64>,
+        new_pfns: &[u32],
+        disk_size: u64,
+        mut write_run: W,
+        mut flush: F,
+    ) -> Result<()>
+    where
+        W: FnMut(u64, &[u8]) -> Result<()>,
+        F: FnMut() -> Result<()>,
+    {
+        for &pfn in new_pfns {
+            let lin = self.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
+            if lin >= self.phys_base {
+                let disk_off = lin - self.phys_base;
+                if disk_off < disk_size {
+                    pending_dirty.insert(disk_off);
+                }
+            }
+        }
+        if pending_dirty.is_empty() {
+            return Ok(());
+        }
+
+        let dirty_disk_pages: Vec<u64> = pending_dirty.iter().copied().collect();
+        let mut idx = 0;
+        while idx < dirty_disk_pages.len() {
+            let start_off = dirty_disk_pages[idx];
+            let mut end_off = start_off + DAX_PAGE_SIZE;
+            idx += 1;
+            while idx < dirty_disk_pages.len()
+                && dirty_disk_pages[idx] == end_off
+                && (end_off - start_off) < (512 * DAX_PAGE_SIZE)
+            {
+                end_off += DAX_PAGE_SIZE;
+                idx += 1;
+            }
+            let len = (end_off - start_off).min(disk_size - start_off) as usize;
+            let src = (self.phys_base + start_off) as usize;
+            // SAFETY: `[src..src+len]` is mapped RW inside our exclusive DAX window and quiesced
+            // by `begin_dax_commit`.
+            let slice = unsafe { std::slice::from_raw_parts(self.base_ptr.add(src), len) };
+            write_run(start_off, slice)?;
+        }
+        flush()?;
+        for &off in &dirty_disk_pages {
+            if let Some(pfn) = self.dax_pfn_for_disk_off(off) {
+                self.state_table[pfn].store(1, Ordering::Release);
+            }
+        }
+        pending_dirty.clear();
+        Ok(())
+    }
+
+    /// Discards `[offset..offset+len)` on `BlockDevice`, clears any pending dirty records in the
+    /// range, invalidates fully covered host pages via `client.unmap` + `PROT_NONE`, and zeroes
+    /// partially covered 4 KiB subpages inside already-mapped larger host pages.
+    fn unmap_range<Q>(&self, offset: u64, len: u64, mut quiesce: Q) -> Result<()>
+    where
+        Q: FnMut(),
+    {
+        if self.read_only || len == 0 {
+            return Ok(());
+        }
+        let mut pending_dirty = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let end = offset.saturating_add(len).min(self.disk_size);
+        if offset >= end {
+            return Ok(());
+        }
+        let aligned_start = (offset + DAX_PAGE_SIZE - 1) & !(DAX_PAGE_SIZE - 1);
+        let aligned_end = end & !(DAX_PAGE_SIZE - 1);
+        if aligned_start >= aligned_end {
+            return Ok(());
+        }
+
+        self.blocks.discard(aligned_start, aligned_end - aligned_start).with_context(|| {
+            format!("blocks.discard({aligned_start:#x}, {})", aligned_end - aligned_start)
+        })?;
+        for off in (aligned_start..aligned_end).step_by(DAX_PAGE_SIZE as usize) {
+            pending_dirty.remove(&off);
+        }
+
+        let host_ps = self.host_ps;
+        let full_start = unkernel_host::dax::align_up(aligned_start, host_ps);
+        let full_end = (aligned_end / host_ps) * host_ps;
+        let mut quiesced = false;
+
+        if full_start < full_end {
+            for off in (full_start..full_end).step_by(DAX_PAGE_SIZE as usize) {
+                if let Some(pfn) = self.dax_pfn_for_disk_off(off) {
+                    self.state_table[pfn].store(0, Ordering::Release);
+                }
+            }
+            quiesce();
+            quiesced = true;
+            self.client.unmap(full_start, full_end - full_start).map_err(|errno| {
+                anyhow::anyhow!(
+                    "external client.unmap({full_start:#x}, {}): {errno}",
+                    full_end - full_start
+                )
+            })?;
+            self.map_prot_none(full_start, full_end - full_start)?;
+        }
+
+        // Partition sub-host-page edge ranges so each edge lies within a single host page.
+        let mut edges: [(u64, u64); 2] = [(0, 0), (0, 0)];
+        if full_start < full_end {
+            edges[0] = (aligned_start, full_start);
+            edges[1] = (full_end, aligned_end);
+        } else if aligned_start / host_ps == (aligned_end - 1) / host_ps {
+            edges[0] = (aligned_start, aligned_end);
+        } else {
+            // Spans the single host-page boundary `full_start` (`== full_end`).
+            edges[0] = (aligned_start, full_start);
+            edges[1] = (full_start, aligned_end);
+        }
+
+        for (edge_start, edge_end) in edges {
+            if edge_start >= edge_end {
+                continue;
+            }
+            let hp = (edge_start / host_ps) * host_ps;
+            if self.is_host_page_mapped(hp) {
+                if !quiesced {
+                    quiesce();
+                    quiesced = true;
+                }
+                if let Some(stage) = self.stage.get() {
+                    stage.zero_subpage_edge(self, edge_start, edge_end);
+                } else {
+                    let dst = (self.phys_base + edge_start) as usize;
+                    let zero_len = (edge_end - edge_start) as usize;
+                    // SAFETY: Host page `hp` is mapped RW inside our exclusive DAX window.
+                    unsafe {
+                        ptr::write_bytes(self.base_ptr.add(dst), 0, zero_len);
+                    }
+                }
+                for off in (edge_start..edge_end).step_by(DAX_PAGE_SIZE as usize) {
+                    if let Some(pfn) = self.dax_pfn_for_disk_off(off) {
+                        self.state_table[pfn].store(1, Ordering::Release);
+                    }
+                }
             }
         }
         Ok(())
@@ -736,15 +1004,12 @@ impl DaxDevice for ExternalDaxDisk {
             dirty_count: Box::new(AtomicU32::new(0)),
             dirty_cap,
             stage: OnceLock::new(),
-            fault_lock: Mutex::new(()),
+            fault_lock: Mutex::new(BTreeSet::new()),
             fatal_err: Mutex::new(None),
         });
 
-        let arenas: HashMap<ArenaId, OwnedFd> = client
-            .arena_memories()
-            .context("cloning cladefsd arena FDs")?
-            .into_iter()
-            .collect();
+        let arenas: HashMap<ArenaId, OwnedFd> =
+            client.arena_memories().context("cloning cladefsd arena FDs")?.into_iter().collect();
         let stage = Arc::new(GoferCustomStage {
             dax: Arc::downgrade(&state),
             arenas,
@@ -756,6 +1021,7 @@ impl DaxDevice for ExternalDaxDisk {
         client
             .attach_custom_window(stage.clone())
             .context("attaching custom DAX window to cladefsd VM socket")?;
+        // Fresh `OnceLock` on a newly constructed `ExternalDaxState` cannot already be set.
         let _ = state.stage.set(stage);
 
         let opts = DaxOptions {
@@ -773,6 +1039,7 @@ impl DaxDevice for ExternalDaxDisk {
         };
         // SAFETY: `state` is kept alive in `self.state` until after `mem.detach_dax()`.
         if let Err(err) = unsafe { mem.attach_dax(&opts) } {
+            // Returning the primary `attach_dax` error; best-effort detach while `state` is alive.
             let _ = client.detach_custom_window();
             return Err(anyhow::anyhow!("WasmMemory::attach_dax: {err}"));
         }
@@ -791,95 +1058,49 @@ impl DaxDevice for ExternalDaxDisk {
             bail!("refusing commit after DAX fault failure: {err}");
         }
 
-        let _guard = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending_dirty = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         let max_unique_dirty = (state.disk_size / DAX_PAGE_SIZE) as usize;
         let cap = (state.dirty_cap as usize).max(max_unique_dirty);
         let mut pfns = vec![0u32; cap];
         let total = mem.begin_dax_commit(&mut pfns);
         if total > pfns.len() {
             mem.end_dax_commit();
-            bail!("DAX commit dirty count ({total}) exceeded buffer capacity ({})", pfns.len());
+            let msg = format!(
+                "DAX commit dirty count ({total}) exceeded buffer capacity ({})",
+                pfns.len()
+            );
+            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
+            if fatal.is_none() {
+                *fatal = Some(msg.clone());
+            }
+            bail!("{msg}");
         }
-
-        let mut dirty_disk_pages: Vec<u64> = Vec::with_capacity(total);
         pfns.truncate(total);
-        for pfn in pfns {
-            let lin = state.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
-            if lin >= state.phys_base {
-                let disk_off = lin - state.phys_base;
-                if disk_off < disk_size {
-                    dirty_disk_pages.push(disk_off);
-                }
-            }
-        }
-        dirty_disk_pages.sort_unstable();
-        dirty_disk_pages.dedup();
 
-        let mut write_res: Result<()> = Ok(());
-        let mut idx = 0;
-        while idx < dirty_disk_pages.len() {
-            let start_off = dirty_disk_pages[idx];
-            let mut end_off = start_off + DAX_PAGE_SIZE;
-            idx += 1;
-            while idx < dirty_disk_pages.len()
-                && dirty_disk_pages[idx] == end_off
-                && (end_off - start_off) < (512 * DAX_PAGE_SIZE)
-            {
-                end_off += DAX_PAGE_SIZE;
-                idx += 1;
-            }
-            let len = (end_off - start_off) as usize;
-            let src = (state.phys_base + start_off) as usize;
-            // SAFETY: `[src..src+len]` is mapped RW and quiesced by `begin_dax_commit`.
-            let slice = unsafe { std::slice::from_raw_parts(state.base_ptr.add(src), len) };
-            if let Err(err) = state.blocks.write(start_off, slice) {
-                write_res = Err(err).with_context(|| format!("blocks.write({start_off:#x}, {len})"));
-                break;
-            }
-        }
-        if write_res.is_ok()
-            && let Err(err) = state.blocks.flush()
-        {
-            write_res = Err(err).context("blocks.flush()");
-        }
-        if write_res.is_ok() {
-            for &off in &dirty_disk_pages {
-                if let Some(pfn) = state.dax_pfn_for_disk_off(off) {
-                    state.state_table[pfn].store(1, Ordering::Release);
-                }
-            }
-        }
+        let write_res = state.commit_dirty_pages_with(
+            &mut pending_dirty,
+            &pfns,
+            disk_size,
+            |start_off, slice| {
+                state
+                    .blocks
+                    .write(start_off, slice)
+                    .with_context(|| format!("blocks.write({start_off:#x}, {})", slice.len()))
+            },
+            || state.blocks.flush().context("blocks.flush()"),
+        );
         mem.end_dax_commit();
         write_res
     }
 
-    fn unmap(&mut self, _mem: &WasmMemory, offset: u64, len: u64) -> Result<()> {
+    fn unmap(&mut self, mem: &WasmMemory, offset: u64, len: u64) -> Result<()> {
         if self.read_only || len == 0 {
             return Ok(());
         }
         let Some(state) = &self.state else {
             return Ok(());
         };
-        let _guard = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let end = offset.saturating_add(len).min(state.disk_size);
-        if offset >= end {
-            return Ok(());
-        }
-        let aligned_start = (offset + DAX_PAGE_SIZE - 1) & !(DAX_PAGE_SIZE - 1);
-        let aligned_end = end & !(DAX_PAGE_SIZE - 1);
-        if aligned_start < aligned_end {
-            state.blocks.discard(aligned_start, aligned_end - aligned_start)?;
-            let hp_start = (aligned_start + state.host_ps - 1) & !(state.host_ps - 1);
-            let hp_end = aligned_end & !(state.host_ps - 1);
-            if hp_start < hp_end {
-                let _ = state.client.unmap(hp_start, hp_end - hp_start);
-                state.map_anon_zero(hp_start, hp_end - hp_start)?;
-                for hp in (hp_start..hp_end).step_by(state.host_ps as usize) {
-                    state.set_host_page_clean(hp);
-                }
-            }
-        }
-        Ok(())
+        state.unmap_range(offset, len, || mem.quiesce_dax())
     }
 
     fn detach_and_close(&mut self, mem: &WasmMemory, commit_dirty: bool) -> Result<()> {
@@ -898,7 +1119,13 @@ impl DaxDevice for ExternalDaxDisk {
             first_err = Some(anyhow::anyhow!("detach_custom_window: {err:#}"));
         }
         self.state = None;
-        self.blocks = None;
+        if let Some(blocks) = self.blocks.take()
+            && !self.read_only
+            && let Err(err) = blocks.close()
+            && first_err.is_none()
+        {
+            first_err = Some(anyhow::Error::from(err).context("closing BlockDevice"));
+        }
         self.client = None;
         match first_err {
             Some(err) => Err(err),
@@ -907,30 +1134,99 @@ impl DaxDevice for ExternalDaxDisk {
     }
 }
 
+impl Drop for ExternalDaxDisk {
+    fn drop(&mut self) {
+        if let Some(client) = &self.client
+            && self.state.is_some()
+        {
+            // Best-effort cleanup if dropped without `detach_and_close`: detach while `self.state`
+            // is still alive so `GoferCustomStage::release()` revokes every arena VMA first.
+            let _ = client.detach_custom_window();
+        }
+        self.state = None;
+        self.blocks = None;
+        self.client = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libcladefs::{Config, Daemon};
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    fn vma_line_for(addr: usize) -> String {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        for line in maps.lines() {
+            let Some(range) = line.split_whitespace().next() else { continue };
+            let Some((start_s, end_s)) = range.split_once('-') else { continue };
+            let Ok(start) = usize::from_str_radix(start_s, 16) else { continue };
+            let Ok(end) = usize::from_str_radix(end_s, 16) else { continue };
+            if addr >= start && addr < end {
+                return line.to_owned();
+            }
+        }
+        panic!("address {addr:#x} not found in /proc/self/maps");
+    }
 
     #[test]
-    fn external_dax_vm_socket_fault_and_eviction() {
-        let dir = tempfile::tempdir().unwrap();
-        let key_path = dir.path().join("master.key");
-        std::fs::write(&key_path, [0x42u8; 32]).unwrap();
-        let cfg = Config::local(dir.path().join("daemon"))
-            .memory(64 << 20)
-            .master_key_file(key_path);
-        let daemon = futures::executor::block_on(Daemon::start(cfg)).unwrap();
+    fn force_cow_break_detaches_from_shared_backing() {
+        let host_ps = slabs::page_size().max(DAX_PAGE_SIZE) as usize;
+        for read_only in [false, true] {
+            let mut backing = tempfile::tempfile().unwrap();
+            backing.write_all(&vec![0xA5u8; host_ps]).unwrap();
+            backing.flush().unwrap();
 
-        let sock_path = dir.path().join("vm.sock");
-        daemon.serve_vm_processes(&sock_path).unwrap();
+            let prot = if read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
+            // SAFETY: Mapping a valid backing file of length `host_ps` with `MAP_PRIVATE`.
+            let ptr = unsafe {
+                let p = libc::mmap(
+                    ptr::null_mut(),
+                    host_ps,
+                    prot,
+                    libc::MAP_PRIVATE,
+                    backing.as_raw_fd(),
+                    0,
+                );
+                assert_ne!(p, libc::MAP_FAILED);
+                p.cast::<u8>()
+            };
+
+            // Read before COW break to ensure PTE is populated from the shared file page.
+            // SAFETY: `ptr` is mapped readable for `host_ps` bytes.
+            assert_eq!(unsafe { std::ptr::read_volatile(ptr) }, 0xA5);
+
+            force_cow_break(ptr, host_ps as u64, read_only).unwrap();
+
+            // Mutate the underlying backing file directly; a COW-broken private page MUST retain
+            // `0xA5`, whereas an unbroken shared mapping would observe `0x5A`.
+            backing.seek(SeekFrom::Start(0)).unwrap();
+            backing.write_all(&vec![0x5Au8; host_ps]).unwrap();
+            backing.flush().unwrap();
+
+            // SAFETY: `ptr` remains mapped readable for `host_ps` bytes.
+            assert_eq!(
+                unsafe { std::ptr::read_volatile(ptr) },
+                0xA5,
+                "force_cow_break(read_only={read_only}) failed to break COW away from shared file"
+            );
+
+            // SAFETY: Unmapping the test mapping.
+            unsafe {
+                libc::munmap(ptr.cast::<c_void>(), host_ps);
+            }
+        }
+    }
+
+    #[test]
+    fn external_dax_vm_socket_fault_eviction_commit_retry_and_detach() {
+        let sock_path = crate::test_vm_socket();
 
         let host_ps = slabs::page_size().max(DAX_PAGE_SIZE);
         let disk_size = 256 * 1024;
         let capacity = 4 * 1024 * 1024;
 
-        // 1. Seed a Kind::Disk cell via cladefsd's VM socket.
-        let seed_conn = DaemonConnection::connect(&sock_path).unwrap();
+        // 1. Seed a Kind::Disk cell via cladefsd's VM socket and close cleanly.
+        let seed_conn = DaemonConnection::connect(sock_path).unwrap();
         let seed_client = Arc::new(seed_conn.create_disk_cell(0, capacity).unwrap());
         let cell_id = CellId { tenant: seed_client.tenant(), id: seed_client.cell() };
         {
@@ -943,11 +1239,12 @@ mod tests {
             blocks.resize(disk_size).unwrap();
             blocks.write(0, &vec![0xA5u8; 64 * 1024]).unwrap();
             blocks.flush().unwrap();
+            blocks.close().unwrap();
         }
         drop(seed_client);
 
         // 2. Reopen via ExternalDaxDisk::open over the real VM socket.
-        let disk = ExternalDaxDisk::open(&sock_path, cell_id, false).unwrap();
+        let disk = ExternalDaxDisk::open(sock_path, cell_id, false).unwrap();
         assert_eq!(disk.disk_size(), disk_size);
 
         let ram_bytes = 64 * 1024u64;
@@ -985,7 +1282,7 @@ mod tests {
             dirty_count: Box::new(AtomicU32::new(0)),
             dirty_cap: 0,
             stage: OnceLock::new(),
-            fault_lock: Mutex::new(()),
+            fault_lock: Mutex::new(BTreeSet::new()),
             fatal_err: Mutex::new(None),
         });
         let arenas: HashMap<ArenaId, OwnedFd> =
@@ -999,6 +1296,7 @@ mod tests {
             state: Mutex::new(StageState::default()),
         });
         client.attach_custom_window(stage.clone()).unwrap();
+        // Fresh `OnceLock` in test setup.
         let _ = state.stage.set(Arc::clone(&stage));
 
         // 3. Demand-fault offset 0 (sealed extent) and offset 128 KiB (zero hole).
@@ -1011,20 +1309,183 @@ mod tests {
         // SAFETY: Zero hole at 128 KiB was mapped by map_anon_zero.
         assert_eq!(unsafe { *base_ptr.add(phys_base as usize + 128 * 1024) }, 0x00);
 
-        // 4. Simulate STAGE_UNMAP(Private::Keep) eviction: force_cow_break must preserve bytes
-        //    while dropping all arena references.
+        // 4. Simulate STAGE_UNMAP(Private::Keep) eviction: force_cow_break preserves bytes.
         stage.unmap(0, 64 * 1024, Private::Keep).unwrap();
         assert_eq!(stage.installed(), 0);
         // SAFETY: Page 0 was COW-broken onto anonymous memory and remains readable.
         assert_eq!(unsafe { *base_ptr.add(phys_base as usize) }, 0xA5);
 
+        // 5. Commit retry after mid-commit write failure retains unwritten dirty pages (#5505).
+        let pfn_a = state.dax_pfn_for_disk_off(0).unwrap() as u32;
+        let pfn_b = state.dax_pfn_for_disk_off(128 * 1024).unwrap() as u32;
+        // SAFETY: Both disk pages 0 and 128 KiB are mapped RW in the test window.
+        unsafe {
+            ptr::write_bytes(base_ptr.add(phys_base as usize), 0xB1, DAX_PAGE_SIZE as usize);
+            ptr::write_bytes(
+                base_ptr.add(phys_base as usize + 128 * 1024),
+                0xC2,
+                DAX_PAGE_SIZE as usize,
+            );
+        }
+        {
+            let mut pending = state.fault_lock.lock().unwrap();
+            let mut calls = 0usize;
+            let err = state.commit_dirty_pages_with(
+                &mut pending,
+                &[pfn_a, pfn_b],
+                disk_size,
+                |off, slice| {
+                    calls += 1;
+                    if calls == 2 {
+                        bail!("injected mid-commit write failure at {off:#x}");
+                    }
+                    state.blocks.write(off, slice).map_err(Into::into)
+                },
+                || state.blocks.flush().map_err(Into::into),
+            );
+            assert!(err.is_err());
+            assert!(pending.contains(&0) && pending.contains(&(128 * 1024)));
+
+            // Retry with empty `new_pfns` (as V8 produces after `begin_dax_commit` already
+            // drained `dirty_list`): both pages must be written and flushed.
+            state
+                .commit_dirty_pages_with(
+                    &mut pending,
+                    &[],
+                    disk_size,
+                    |off, slice| state.blocks.write(off, slice).map_err(Into::into),
+                    || state.blocks.flush().map_err(Into::into),
+                )
+                .unwrap();
+            assert!(pending.is_empty());
+        }
+
+        // 6. Verify `detach_custom_window` -> `release()` revokes arena VMAs while memory is alive
+        //    (#5508): re-fault offset 16 KiB from arena, detach, and verify its VMA is `---p`.
+        stage.clear_private_ranges([(16 * 1024, host_ps)]);
+        state.state_table[state.dax_pfn_for_disk_off(16 * 1024).unwrap()]
+            .store(0, Ordering::Release);
+        state.handle_fault(16 * 1024).unwrap();
+        assert!(stage.installed() > 0);
+        let mapped_addr = base_ptr as usize + phys_base as usize + 16 * 1024;
+        let before = vma_line_for(mapped_addr);
+        assert!(
+            before.contains("rw-p") || before.contains("r--p"),
+            "expected mapped arena VMA before detach, got: {before}"
+        );
+
         client.detach_custom_window().unwrap();
+        let after = vma_line_for(mapped_addr);
+        assert!(
+            after.contains("---p"),
+            "expected arena VMA revoked to PROT_NONE on release() while memory is alive, got: {after}"
+        );
+
         drop(state);
+        blocks.close().unwrap();
         drop(disk);
         // SAFETY: Releasing test mmap after detaching custom window.
         unsafe {
             libc::munmap(base_ptr.cast::<c_void>(), total_bytes);
         }
-        futures::executor::block_on(daemon.stop(std::time::Duration::from_secs(5))).unwrap();
+
+        // 7. Reopen the cell and confirm both retried dirty pages survived `blocks.close()`.
+        let reopened = ExternalDaxDisk::open(sock_path, cell_id, true).unwrap();
+        let ro_blocks = reopened.blocks.as_ref().unwrap();
+        let mut check_a = [0u8; 4096];
+        let mut check_b = [0u8; 4096];
+        ro_blocks.read(0, &mut check_a).unwrap();
+        ro_blocks.read(128 * 1024, &mut check_b).unwrap();
+        assert!(check_a.iter().all(|&b| b == 0xB1));
+        assert!(check_b.iter().all(|&b| b == 0xC2));
+        drop(reopened);
+    }
+
+    #[test]
+    fn unmap_range_zeroes_partial_4k_subpages_on_16k_host_page() {
+        let sock_path = crate::test_vm_socket();
+
+        let sim_host_ps = 16 * 1024u64;
+        let disk_size = 64 * 1024u64;
+        let seed_conn = DaemonConnection::connect(sock_path).unwrap();
+        let seed_client = Arc::new(seed_conn.create_disk_cell(0, 4 * 1024 * 1024).unwrap());
+        let cell_id = CellId { tenant: seed_client.tenant(), id: seed_client.cell() };
+        {
+            let dev = DaemonDevice::new(Arc::clone(&seed_client)).unwrap();
+            let blocks = BlockDevice::open(
+                DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS },
+            )
+            .unwrap();
+            blocks.resize(disk_size).unwrap();
+            blocks.write(0, &vec![0x77u8; 32 * 1024]).unwrap();
+            blocks.flush().unwrap();
+            blocks.close().unwrap();
+        }
+        drop(seed_client);
+
+        let conn = DaemonConnection::connect(sock_path).unwrap();
+        let client = Arc::new(conn.open_cell(cell_id).unwrap());
+        let disk = ExternalDaxDisk::from_client(Arc::clone(&client), false, sim_host_ps).unwrap();
+        let ram_bytes = 64 * 1024u64;
+        let phys_base = ram_bytes;
+        let window_len = disk.window_len();
+        let total_bytes = (phys_base + window_len) as usize;
+        // SAFETY: Anonymous RW test window simulating a 16 KiB host-page DAX layout.
+        let base_ptr = unsafe {
+            let p = libc::mmap(
+                ptr::null_mut(),
+                total_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            ptr::write_bytes(p.cast::<u8>().add(phys_base as usize), 0x77, 32 * 1024);
+            p.cast::<u8>()
+        };
+
+        let state_len = ((total_bytes as u64 - ram_bytes) / DAX_PAGE_SIZE) as usize;
+        let state = Arc::new(ExternalDaxState {
+            client: Arc::clone(&client),
+            blocks: Arc::clone(disk.blocks.as_ref().unwrap()),
+            base_ptr,
+            ram_limit: ram_bytes,
+            phys_base,
+            disk_size,
+            host_ps: sim_host_ps,
+            read_only: false,
+            state_table: (0..state_len).map(|_| AtomicU8::new(0)).collect(),
+            dirty_list: Vec::new().into_boxed_slice(),
+            dirty_count: Box::new(AtomicU32::new(0)),
+            dirty_cap: 0,
+            stage: OnceLock::new(),
+            fault_lock: Mutex::new(BTreeSet::new()),
+            fatal_err: Mutex::new(None),
+        });
+        state.set_host_page_clean(0);
+        state.set_host_page_clean(sim_host_ps);
+
+        // Discard 8 KiB spanning the 16 KiB host-page boundary [12 KiB .. 20 KiB).
+        let mut quiesce_calls = 0usize;
+        state.unmap_range(12 * 1024, 8 * 1024, || quiesce_calls += 1).unwrap();
+        assert_eq!(quiesce_calls, 1);
+
+        // SAFETY: Reading back subpages of `[0..32 KiB)` from the test window.
+        unsafe {
+            assert_eq!(*base_ptr.add(phys_base as usize + 8 * 1024), 0x77);
+            assert_eq!(*base_ptr.add(phys_base as usize + 12 * 1024), 0x00);
+            assert_eq!(*base_ptr.add(phys_base as usize + 16 * 1024), 0x00);
+            assert_eq!(*base_ptr.add(phys_base as usize + 20 * 1024), 0x77);
+        }
+
+        drop(state);
+        disk.blocks.as_ref().unwrap().close().unwrap();
+        drop(disk);
+        // SAFETY: Unmapping test window.
+        unsafe {
+            libc::munmap(base_ptr.cast::<c_void>(), total_bytes);
+        }
     }
 }

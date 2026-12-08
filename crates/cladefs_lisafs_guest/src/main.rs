@@ -24,6 +24,13 @@ fn main() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    // Clear process umask: gVisor's Sentry has already applied the sandbox process's umask to
+    // LISAFS create modes before sending them over the wire.
+    // SAFETY: `umask` is safe to invoke at single-threaded process startup.
+    unsafe {
+        libc::umask(0);
+    }
+
     enum Listen {
         Vsock(u32),
         Unix(PathBuf),
@@ -101,23 +108,20 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Listen::Unix(path) => {
-            let _ = std::fs::remove_file(&path);
-            match UnixListener::bind(&path) {
-                Ok(l) => {
-                    eprintln!(
-                        "cladefs-lisafsd: ready unix:{} root={}",
-                        path.display(),
-                        root_path.display()
-                    );
-                    OwnedFd::from(l)
-                }
-                Err(err) => {
-                    eprintln!("cladefs-lisafsd: bind unix:{}: {err}", path.display());
-                    std::process::exit(1);
-                }
+        Listen::Unix(path) => match UnixListener::bind(&path) {
+            Ok(l) => {
+                eprintln!(
+                    "cladefs-lisafsd: ready unix:{} root={}",
+                    path.display(),
+                    root_path.display()
+                );
+                OwnedFd::from(l)
             }
-        }
+            Err(err) => {
+                eprintln!("cladefs-lisafsd: bind unix:{}: {err}", path.display());
+                std::process::exit(1);
+            }
+        },
         Listen::Tcp(addr) => match TcpListener::bind(&addr) {
             Ok(l) => {
                 let bound = l.local_addr().map(|a| a.to_string()).unwrap_or(addr);

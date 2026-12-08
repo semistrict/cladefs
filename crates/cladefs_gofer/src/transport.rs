@@ -32,22 +32,34 @@ pub trait RpcChannel: Send {
     fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)>;
 }
 
-/// Factory opening one [`RpcChannel`] per main UDS / `flipcall` worker thread.
-pub trait RpcBackend: Send + Sync + 'static {
+/// Connection-scoped RPC channel factory: all channels opened from one [`RpcConnection`] (the
+/// main LISAFS UDS and its `flipcall` channels) share a single mounted LISAFS `Session`.
+pub trait RpcConnection: Send + Sync + 'static {
     type Channel: RpcChannel;
     fn open_channel(&self) -> io::Result<Self::Channel>;
 }
 
-/// In-process [`RpcBackend`] backed directly by a [`cladefs_lisafs_guest::server::Session`],
-/// used for standalone host-directory serving (`--root`) and tests.
+/// Factory creating an isolated [`RpcConnection`] per accepted LISAFS client socket.
+pub trait RpcBackend: Send + Sync + 'static {
+    type Connection: RpcConnection;
+    fn open_connection(&self) -> io::Result<Self::Connection>;
+}
+
+/// In-process [`RpcBackend`] backed by an [`cladefs_lisafs_guest::server::ExportRoot`], creating a
+/// fresh isolated [`cladefs_lisafs_guest::server::Session`] for each accepted LISAFS client
+/// connection (shared across that connection's main UDS and `flipcall` channels only).
 pub struct InProcessRpcBackend {
-    session: Arc<cladefs_lisafs_guest::server::Session>,
+    export: Arc<cladefs_lisafs_guest::server::ExportRoot>,
 }
 
 impl InProcessRpcBackend {
-    pub fn new(session: Arc<cladefs_lisafs_guest::server::Session>) -> Self {
-        Self { session }
+    pub fn new(export: Arc<cladefs_lisafs_guest::server::ExportRoot>) -> Self {
+        Self { export }
     }
+}
+
+pub struct InProcessRpcConnection {
+    session: Arc<cladefs_lisafs_guest::server::Session>,
 }
 
 pub struct InProcessRpcChannel {
@@ -60,11 +72,21 @@ impl RpcChannel for InProcessRpcChannel {
     }
 }
 
-impl RpcBackend for InProcessRpcBackend {
+impl RpcConnection for InProcessRpcConnection {
     type Channel = InProcessRpcChannel;
 
     fn open_channel(&self) -> io::Result<Self::Channel> {
         Ok(InProcessRpcChannel { session: Arc::clone(&self.session) })
+    }
+}
+
+impl RpcBackend for InProcessRpcBackend {
+    type Connection = InProcessRpcConnection;
+
+    fn open_connection(&self) -> io::Result<Self::Connection> {
+        Ok(InProcessRpcConnection {
+            session: Arc::new(cladefs_lisafs_guest::server::Session::new(Arc::clone(&self.export))),
+        })
     }
 }
 
@@ -81,16 +103,16 @@ struct ChannelManagerState {
 }
 
 /// Shared state for creating and tearing down `flipcall` channels belonging to one LISAFS client.
-struct ChannelManager<B: RpcBackend> {
-    backend: Arc<B>,
+struct ChannelManager<C: RpcConnection> {
+    conn: Arc<C>,
     max_message_size: AtomicU32,
     state: Mutex<ChannelManagerState>,
 }
 
-impl<B: RpcBackend> ChannelManager<B> {
-    fn new(backend: Arc<B>) -> io::Result<Self> {
+impl<C: RpcConnection> ChannelManager<C> {
+    fn new(conn: Arc<C>) -> io::Result<Self> {
         Ok(Self {
-            backend,
+            conn,
             max_message_size: AtomicU32::new(DEFAULT_MAX_MESSAGE_SIZE),
             state: Mutex::new(ChannelManagerState {
                 closed: false,
@@ -133,7 +155,7 @@ impl<B: RpcBackend> ChannelManager<B> {
         let endpoint = Endpoint::new_server(server_memfd.as_raw_fd(), desc).map_err(errno_of)?;
         drop(server_memfd); // Endpoint holds its mmap; memfd stays alive in `allocator`.
 
-        let rpc_ch = self.backend.open_channel().map_err(errno_of)?;
+        let rpc_ch = self.conn.open_channel().map_err(errno_of)?;
         let shutdown = endpoint.shutdown_handle();
         let mgr = Arc::clone(self);
         let fd_sock_raw = server_fd_sock.as_raw_fd();
@@ -156,6 +178,7 @@ impl<B: RpcBackend> ChannelManager<B> {
             std::mem::take(&mut st.channels)
         };
         for ch in channels {
+            // Worker threads handle their own errors; ignore join panic during teardown.
             let _ = ch.handle.join();
         }
     }
@@ -163,11 +186,11 @@ impl<B: RpcBackend> ChannelManager<B> {
 
 /// Dispatches one RPC `(mid, payload)` on either the main UDS or a `flipcall` channel, returning
 /// `(resp_mid, resp_payload, donated_fds)`.
-fn dispatch_rpc<B: RpcBackend>(
+fn dispatch_rpc<C: RpcConnection>(
     mid: Mid,
     payload: &[u8],
-    rpc: &mut B::Channel,
-    mgr: &Arc<ChannelManager<B>>,
+    rpc: &mut C::Channel,
+    mgr: &Arc<ChannelManager<C>>,
 ) -> (Mid, Vec<u8>, Vec<OwnedFd>) {
     match mid {
         MID_CHANNEL => match mgr.create_channel() {
@@ -218,11 +241,11 @@ fn dispatch_rpc<B: RpcBackend>(
     }
 }
 
-fn run_flipcall_channel<B: RpcBackend>(
+fn run_flipcall_channel<C: RpcConnection>(
     endpoint: Endpoint,
     fd_sock_raw: RawFd,
-    mut rpc: B::Channel,
-    mgr: Arc<ChannelManager<B>>,
+    mut rpc: C::Channel,
+    mgr: Arc<ChannelManager<C>>,
 ) {
     let mut recv_len = match endpoint.recv_first() {
         Ok(n) => n,
@@ -245,12 +268,8 @@ fn run_flipcall_channel<B: RpcBackend>(
             let (m, b) = encode_error(libc::EIO);
             (m, b, Vec::new())
         } else {
-            let hdr_arr: [u8; CHANNEL_HEADER_LEN] = [
-                req_bytes[0],
-                req_bytes[1],
-                req_bytes[2],
-                req_bytes[3],
-            ];
+            let hdr_arr: [u8; CHANNEL_HEADER_LEN] =
+                [req_bytes[0], req_bytes[1], req_bytes[2], req_bytes[3]];
             let hdr = ChannelHeader::decode(&hdr_arr);
             dispatch_rpc(hdr.mid, &req_bytes[CHANNEL_HEADER_LEN..], &mut rpc, &mgr)
         };
@@ -268,9 +287,7 @@ fn run_flipcall_channel<B: RpcBackend>(
         drop(donated_fds);
 
         let mut frame = Vec::with_capacity(CHANNEL_HEADER_LEN + resp_payload.len());
-        frame.extend_from_slice(
-            &ChannelHeader { mid: resp_mid, num_fds: sent_fds }.encode(),
-        );
+        frame.extend_from_slice(&ChannelHeader { mid: resp_mid, num_fds: sent_fds }.encode());
         frame.extend_from_slice(&resp_payload);
 
         let send_len = match endpoint.write_data(&frame) {
@@ -297,18 +314,24 @@ pub fn serve_connection<B: RpcBackend>(
     backend: Arc<B>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    serve_connection_shared(Arc::new(sock_fd), backend, stop)
+}
+
+fn serve_connection_shared<B: RpcBackend>(
+    sock_fd: Arc<OwnedFd>,
+    backend: Arc<B>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
     let raw = sock_fd.as_raw_fd();
-    let mgr = Arc::new(ChannelManager::new(Arc::clone(&backend))?);
-    let mut main_rpc = backend.open_channel()?;
+    let conn = Arc::new(backend.open_connection()?);
+    let mgr = Arc::new(ChannelManager::new(Arc::clone(&conn))?);
+    let mut main_rpc = conn.open_channel()?;
     let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
     let mut payload_buf = Vec::new();
 
     let res = (|| -> io::Result<()> {
         while !stop.load(Ordering::Acquire) {
-            if !poll_readable(raw, 200)? {
-                continue;
-            }
-            if !read_exact_fd_or_eof(raw, &mut hdr_buf)? {
+            if !read_exact_fd_or_eof(raw, &mut hdr_buf, &stop)? {
                 return Ok(());
             }
             let hdr = SockHeader::decode(&hdr_buf);
@@ -316,11 +339,15 @@ pub fn serve_connection<B: RpcBackend>(
             let payload_len = hdr.payload_len as usize;
             if payload_len > max_msg {
                 let (m, b) = encode_error(libc::EIO);
-                let _ = write_sock_msg(raw, m, &b, &[]);
+                // Best-effort error reply before closing oversized framing connection.
+                let _ = write_sock_msg(raw, m, &b, &[], &stop);
                 return Err(io::Error::from_raw_os_error(libc::EMSGSIZE));
             }
             payload_buf.resize(payload_len, 0);
-            if payload_len > 0 && !read_exact_fd_or_eof(raw, &mut payload_buf)? {
+            if payload_len > 0 && !read_exact_fd_or_eof(raw, &mut payload_buf, &stop)? {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "truncated LISAFS socket payload",
@@ -330,13 +357,16 @@ pub fn serve_connection<B: RpcBackend>(
             let (resp_mid, resp_body, donated_fds) =
                 dispatch_rpc(hdr.mid, &payload_buf, &mut main_rpc, &mgr);
             let raw_fds: Vec<RawFd> = donated_fds.iter().map(|f| f.as_raw_fd()).collect();
-            write_sock_msg(raw, resp_mid, &resp_body, &raw_fds)?;
+            write_sock_msg(raw, resp_mid, &resp_body, &raw_fds, &stop)?;
             drop(donated_fds);
         }
         Ok(())
     })();
 
     mgr.shutdown_and_join();
+    drop(main_rpc);
+    drop(mgr);
+    drop(conn);
     res
 }
 
@@ -346,19 +376,20 @@ pub fn serve_unix_listener<B: RpcBackend>(
     backend: Arc<B>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let mut workers: Vec<(Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
+    let mut workers: Vec<(Arc<AtomicBool>, Arc<OwnedFd>, JoinHandle<()>)> = Vec::new();
 
     while !stop.load(Ordering::Acquire) {
         let mut i = 0;
         while i < workers.len() {
             if workers[i].0.load(Ordering::Acquire) {
-                let (_, h) = workers.swap_remove(i);
+                let (_, _, h) = workers.swap_remove(i);
+                // Worker logs its own error; ignore join panic during cleanup.
                 let _ = h.join();
             } else {
                 i += 1;
             }
         }
-        if !poll_readable(listener_fd.as_raw_fd(), 200)? {
+        if !poll_events(listener_fd.as_raw_fd(), libc::POLLIN, 200)? {
             continue;
         }
         // SAFETY: `listener_fd` is a valid listening Unix socket.
@@ -378,21 +409,30 @@ pub fn serve_unix_listener<B: RpcBackend>(
             return Err(e);
         }
         // SAFETY: `client_fd` is a newly accepted valid file descriptor.
-        let sock = unsafe { std::os::fd::FromRawFd::from_raw_fd(client_fd) };
+        let sock = Arc::new(unsafe { std::os::fd::FromRawFd::from_raw_fd(client_fd) });
+        let sock_w = Arc::clone(&sock);
         let b = Arc::clone(&backend);
         let s = Arc::clone(&stop);
         let done = Arc::new(AtomicBool::new(false));
         let done_w = Arc::clone(&done);
         let h = std::thread::spawn(move || {
-            if let Err(err) = serve_connection(sock, b, s) {
+            if let Err(err) = serve_connection_shared(sock_w, b, s) {
                 log::warn!("cladefs-gofer: LISAFS connection ended with error: {err}");
             }
             done_w.store(true, Ordering::Release);
         });
-        workers.push((done, h));
+        workers.push((done, sock, h));
     }
 
-    for (_, h) in workers {
+    // Wake any worker blocked in socket I/O immediately on shutdown before joining.
+    for (_, sock, _) in &workers {
+        // SAFETY: `sock` is kept open by the `Arc<OwnedFd>` until after join.
+        unsafe {
+            libc::shutdown(sock.as_raw_fd(), libc::SHUT_RDWR);
+        }
+    }
+    for (_, _, h) in workers {
+        // Worker logs its own error; ignore join panic during shutdown drain.
         let _ = h.join();
     }
     Ok(())
@@ -408,8 +448,8 @@ fn errno_of(err: io::Error) -> i32 {
     err.raw_os_error().unwrap_or(libc::EIO)
 }
 
-fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+fn poll_events(fd: RawFd, events: libc::c_short, timeout_ms: i32) -> io::Result<bool> {
+    let mut pfd = libc::pollfd { fd, events, revents: 0 };
     // SAFETY: `pfd` points to a valid `pollfd`.
     let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
     if rc < 0 {
@@ -422,26 +462,33 @@ fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
     Ok(rc > 0)
 }
 
-fn read_exact_fd_or_eof(fd: RawFd, buf: &mut [u8]) -> io::Result<bool> {
+fn read_exact_fd_or_eof(fd: RawFd, buf: &mut [u8], stop: &AtomicBool) -> io::Result<bool> {
     let mut got = 0;
     while got < buf.len() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !poll_events(fd, libc::POLLIN, 200)? {
+            continue;
+        }
         // SAFETY: `fd` is a valid socket and `buf[got..]` is writable.
         let n = unsafe {
-            libc::recv(
-                fd,
-                buf[got..].as_mut_ptr().cast(),
-                buf.len() - got,
-                0,
-            )
+            libc::recv(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got, libc::MSG_DONTWAIT)
         };
         if n < 0 {
             let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
+            if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
                 continue;
+            }
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
             }
             return Err(e);
         }
         if n == 0 {
+            if stop.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             return if got == 0 {
                 Ok(false)
             } else {
@@ -473,11 +520,7 @@ fn send_fd_seqpacket(sock_fd: RawFd, donate_fd: RawFd) -> io::Result<()> {
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         (*cmsg).cmsg_len = cmsg_len as _;
-        std::ptr::copy_nonoverlapping(
-            fds.as_ptr().cast::<u8>(),
-            libc::CMSG_DATA(cmsg),
-            data_len,
-        );
+        std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(cmsg), data_len);
         msg.msg_controllen = cmsg_len as _;
 
         loop {
@@ -496,7 +539,13 @@ fn send_fd_seqpacket(sock_fd: RawFd, donate_fd: RawFd) -> io::Result<()> {
 
 /// Writes a sock-framed LISAFS message on `sock_fd`, attaching `fds` via `SCM_RIGHTS` on the
 /// first `sendmsg` call (matches `gvisor.dev/gvisor/pkg/lisafs/sock.go:writeTo`).
-fn write_sock_msg(sock_fd: RawFd, mid: Mid, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+fn write_sock_msg(
+    sock_fd: RawFd,
+    mid: Mid,
+    payload: &[u8],
+    fds: &[RawFd],
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let payload_len =
         u32::try_from(payload.len()).map_err(|_| io::Error::from_raw_os_error(libc::EMSGSIZE))?;
     let hdr = SockHeader { payload_len, mid }.encode();
@@ -507,13 +556,17 @@ fn write_sock_msg(sock_fd: RawFd, mid: Mid, payload: &[u8], fds: &[RawFd]) -> io
     let mut sent = 0usize;
     let mut fds_sent = fds.is_empty();
     while sent < frame.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "server stopping"));
+        }
+        if !poll_events(sock_fd, libc::POLLOUT, 200)? {
+            continue;
+        }
         let chunk = &frame[sent..];
-        let mut iov = libc::iovec { iov_base: chunk.as_ptr().cast_mut().cast(), iov_len: chunk.len() };
-        let cmsg_fds: Vec<libc::c_int> = if !fds_sent {
-            fds.iter().map(|&f| f as libc::c_int).collect()
-        } else {
-            Vec::new()
-        };
+        let mut iov =
+            libc::iovec { iov_base: chunk.as_ptr().cast_mut().cast(), iov_len: chunk.len() };
+        let cmsg_fds: Vec<libc::c_int> =
+            if !fds_sent { fds.iter().map(|&f| f as libc::c_int).collect() } else { Vec::new() };
         let data_len = cmsg_fds.len() * std::mem::size_of::<libc::c_int>();
         let mut cmsg_buf = if !cmsg_fds.is_empty() {
             // SAFETY: `CMSG_SPACE` computes standard control buffer size.
@@ -542,17 +595,20 @@ fn write_sock_msg(sock_fd: RawFd, mid: Mid, payload: &[u8], fds: &[RawFd]) -> io
                 );
                 msg.msg_controllen = cmsg_len as _;
             }
-            libc::sendmsg(sock_fd, &raw const msg, libc::MSG_NOSIGNAL)
+            libc::sendmsg(sock_fd, &raw const msg, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT)
         };
         if n < 0 {
             let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
+            if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
                 continue;
             }
             return Err(e);
         }
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero-byte sendmsg on LISAFS UDS"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte sendmsg on LISAFS UDS",
+            ));
         }
         sent += n as usize;
         fds_sent = true;
@@ -564,11 +620,34 @@ fn write_sock_msg(sock_fd: RawFd, mid: Mid, payload: &[u8], fds: &[RawFd]) -> io
 mod tests {
     use super::*;
     use crate::flipcall::PacketWindowDescriptor;
-    use cladefs_lisafs_guest::server::{Config, ExportRoot, Session};
+    use cladefs_lisafs_guest::server::{Config, ExportRoot};
     use cladefs_lisafs_guest::wire::{
         CreateCommon, Inode, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, NO_GID, NO_UID,
     };
     use std::os::fd::FromRawFd as _;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn recv_fd_seqpacket(sock_fd: RawFd) -> OwnedFd {
+        let mut cmsg_buf = vec![
+            0u8;
+            unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) }
+                as usize
+        ];
+        // SAFETY: `cmsg_buf` is valid for receiving a single `SCM_RIGHTS` FD.
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_buf.len();
+            let n = libc::recvmsg(sock_fd, &raw mut msg, 0);
+            assert!(n >= 0, "recvmsg fdchannel failed: {}", io::Error::last_os_error());
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            assert!(!cmsg.is_null());
+            assert_eq!((*cmsg).cmsg_level, libc::SOL_SOCKET);
+            assert_eq!((*cmsg).cmsg_type, libc::SCM_RIGHTS);
+            let raw = libc::CMSG_DATA(cmsg).cast::<libc::c_int>().read_unaligned();
+            OwnedFd::from_raw_fd(raw)
+        }
+    }
 
     fn recv_sock_msg(sock_fd: RawFd, want_fds: usize) -> (Mid, Vec<u8>, Vec<OwnedFd>) {
         let mut hdr_buf = [0u8; SOCK_HEADER_LEN];
@@ -615,18 +694,18 @@ mod tests {
         }
         let hdr = SockHeader::decode(&hdr_buf);
         let mut body = vec![0u8; hdr.payload_len as usize];
+        let never_stop = AtomicBool::new(false);
         if !body.is_empty() {
-            assert!(read_exact_fd_or_eof(sock_fd, &mut body).unwrap());
+            assert!(read_exact_fd_or_eof(sock_fd, &mut body, &never_stop).unwrap());
         }
         (hdr.mid, body, fds)
     }
 
     #[test]
-    fn mount_channel_and_flipcall_file_io() {
+    fn mount_channel_nested_flipcall_and_file_io() {
         let dir = tempfile::tempdir().unwrap();
         let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
-        let session = Arc::new(Session::new(export));
-        let backend = Arc::new(InProcessRpcBackend::new(session));
+        let backend = Arc::new(InProcessRpcBackend::new(export));
 
         let mut pair = [-1i32; 2];
         // SAFETY: `socketpair` fills `pair` with two connected Unix stream sockets.
@@ -651,16 +730,18 @@ mod tests {
             serve_connection(server_sock, backend, stop_s).unwrap();
         });
 
+        let never_stop = AtomicBool::new(false);
+
         // 1. Mount over main UDS; verify MID_CHANNEL is advertised.
-        write_sock_msg(client_sock.as_raw_fd(), MID_MOUNT, &[], &[]).unwrap();
+        write_sock_msg(client_sock.as_raw_fd(), MID_MOUNT, &[], &[], &never_stop).unwrap();
         let (mid, body, fds) = recv_sock_msg(client_sock.as_raw_fd(), 0);
         assert_eq!(mid, MID_MOUNT);
         assert!(fds.is_empty());
         let mount = MountResp::decode(&mut Cursor::new(&body)).unwrap();
         assert!(mount.supported_ms.contains(&MID_CHANNEL));
 
-        // 2. Create a flipcall channel via MID_CHANNEL over main UDS.
-        write_sock_msg(client_sock.as_raw_fd(), MID_CHANNEL, &[], &[]).unwrap();
+        // 2. Create flipcall channel #1 via MID_CHANNEL over main UDS.
+        write_sock_msg(client_sock.as_raw_fd(), MID_CHANNEL, &[], &[], &never_stop).unwrap();
         let (mid, body, fds) = recv_sock_msg(client_sock.as_raw_fd(), 2);
         assert_eq!(mid, MID_CHANNEL);
         assert_eq!(fds.len(), 2);
@@ -676,7 +757,29 @@ mod tests {
         .unwrap();
         ep.connect().unwrap();
 
-        // 3. Create + PWrite + PRead a file over the flipcall channel.
+        // 3. Create flipcall channel #2 via nested MID_CHANNEL over flipcall channel #1 (as
+        //    gVisor `StartChannels()` does) and receive its 2 FDs via `fdchannel`.
+        let nested_req = ChannelHeader { mid: MID_CHANNEL, num_fds: 0 }.encode();
+        let len = ep.write_data(&nested_req).unwrap();
+        let rn = ep.send_recv(len).unwrap();
+        let resp = ep.read_data(rn).unwrap();
+        let hdr2 = ChannelHeader::decode(&resp[..4].try_into().unwrap());
+        assert_eq!(hdr2.mid, MID_CHANNEL);
+        assert_eq!(hdr2.num_fds, 2);
+        let ch2_resp = ChannelResp::decode(&mut Cursor::new(&resp[4..])).unwrap();
+        let ch2_memfd = recv_fd_seqpacket(fds[1].as_raw_fd());
+        let _ch2_fdsock = recv_fd_seqpacket(fds[1].as_raw_fd());
+        let ep2 = Endpoint::new_client(
+            ch2_memfd.as_raw_fd(),
+            PacketWindowDescriptor {
+                offset: ch2_resp.data_offset,
+                length: ch2_resp.data_length as usize,
+            },
+        )
+        .unwrap();
+        ep2.connect().unwrap();
+
+        // 4. Create + PWrite on channel #1, then PRead on channel #2 (shared connection Session).
         let mut w = Writer::new();
         w.bytes(&ChannelHeader { mid: MID_OPEN_CREATE_AT, num_fds: 0 }.encode());
         CreateCommon { dir_fd: mount.root.control_fd, uid: NO_UID, gid: NO_GID, mode: 0o644 }
@@ -709,17 +812,68 @@ mod tests {
         w.u64(open_fd);
         w.u32(64);
         w.u32(0);
-        let len = ep.write_data(w.as_slice()).unwrap();
-        let rn = ep.send_recv(len).unwrap();
-        let resp = ep.read_data(rn).unwrap();
+        let len = ep2.write_data(w.as_slice()).unwrap();
+        let rn = ep2.send_recv(len).unwrap();
+        let resp = ep2.read_data(rn).unwrap();
         assert_eq!(ChannelHeader::decode(&resp[..4].try_into().unwrap()).mid, MID_PREAD);
         let mut c = Cursor::new(&resp[4..]);
         assert_eq!(c.u64().unwrap(), 13);
         assert_eq!(c.take(13).unwrap(), b"gvisor-lisafs");
 
-        // Close client socket & flipcall endpoint; server must exit cleanly.
+        // Close client socket & flipcall endpoints; server must exit cleanly.
+        ep2.shutdown();
         ep.shutdown();
         drop(client_sock);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn independent_clients_reconnect_and_partial_frame_drains_on_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("lisafs.sock");
+        let export = Arc::new(ExportRoot::open(dir.path(), Config::default()).unwrap());
+        let backend = Arc::new(InProcessRpcBackend::new(export));
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_s = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+        });
+
+        let never_stop = AtomicBool::new(false);
+
+        // Client 1 mounts and disconnects cleanly.
+        {
+            let c1 = UnixStream::connect(&sock_path).unwrap();
+            write_sock_msg(c1.as_raw_fd(), MID_MOUNT, &[], &[], &never_stop).unwrap();
+            let (mid, _, _) = recv_sock_msg(c1.as_raw_fd(), 0);
+            assert_eq!(mid, MID_MOUNT);
+        }
+
+        // Client 2 reconnects and mounts independently (must NOT get EBUSY from Client 1).
+        let c2 = UnixStream::connect(&sock_path).unwrap();
+        write_sock_msg(c2.as_raw_fd(), MID_MOUNT, &[], &[], &never_stop).unwrap();
+        let (mid, _, _) = recv_sock_msg(c2.as_raw_fd(), 0);
+        assert_eq!(mid, MID_MOUNT);
+
+        // Client 2 sends a partial 3-byte frame header and stalls; setting `stop` (SIGTERM)
+        // must wake and drain the listener promptly without hanging (#5512).
+        let partial = [0x10u8, 0x00, 0x00];
+        // SAFETY: Writing 3 bytes to valid connected socket `c2`.
+        assert_eq!(
+            unsafe { libc::send(c2.as_raw_fd(), partial.as_ptr().cast(), partial.len(), 0) },
+            3
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let start = std::time::Instant::now();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "serve_unix_listener stalled draining partial frame on stop"
+        );
+        drop(c2);
     }
 }

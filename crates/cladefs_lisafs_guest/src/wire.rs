@@ -761,11 +761,7 @@ impl Dirent64 {
 /// Validates a single LISAFS path component (`pkg/lisafs/handlers.go:checkSafeName`), rejecting
 /// empty names, `.`, `..`, `/`, and embedded NUL bytes.
 pub fn is_safe_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name != b"."
-        && name != b".."
-        && !name.contains(&b'/')
-        && !name.contains(&0)
+    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
 }
 
 #[cfg(test)]

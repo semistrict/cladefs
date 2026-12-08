@@ -70,11 +70,7 @@ impl PacketWindowAllocator {
         // Prevent either peer from shrinking the mapping (SIGBUS) or adding further seals.
         // SAFETY: `fd` is a valid memfd created with `MFD_ALLOW_SEALING`.
         if unsafe {
-            libc::fcntl(
-                fd.as_raw_fd(),
-                libc::F_ADD_SEALS,
-                libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
-            )
+            libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL)
         } != 0
         {
             return Err(io::Error::last_os_error());
@@ -462,7 +458,9 @@ fn validate_empty_json_object(bytes: &[u8]) -> Result<(), FlipcallError> {
 
 fn futex_wake(addr: *const u32, count: i32) -> io::Result<()> {
     // SAFETY: `addr` points to a 4-byte aligned futex word in our shared mapping.
-    let rc = unsafe { libc::syscall(libc::SYS_futex, addr, libc::FUTEX_WAKE, count, 0usize, 0usize, 0usize) };
+    let rc = unsafe {
+        libc::syscall(libc::SYS_futex, addr, libc::FUTEX_WAKE, count, 0usize, 0usize, 0usize)
+    };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
