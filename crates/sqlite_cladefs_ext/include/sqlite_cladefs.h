@@ -55,6 +55,18 @@ int sqlite_cladefs_grant_readonly(const char *socket, const char *cell, char *na
  * opens by it from then on; those open keep it. 0, or ENOENT (no such name), EINVAL. */
 int sqlite_cladefs_revoke(const char *name);
 
+/* Holds open the cell granted as `name`, as a connection does: its database's connections that
+ * close and open meanwhile find it open, never waiting for the daemon to let it go and open it
+ * again (a cell whose commits wait for the host's WAL lets go only once they are uploaded). Blocks
+ * while the cell opens: call it off any thread an async runtime drives, and the program's SQLite
+ * then opens the database without waiting. Holding it again holds it still, once.
+ * 0, or an errno: EINVAL (no C string), ENOENT (no such name granted), EIO. */
+int sqlite_cladefs_hold(const char *name);
+
+/* Lets go of a hold sqlite_cladefs_hold took; the cell goes once its connections close too.
+ * 0, or ENOENT (nothing held by that name), EINVAL, EIO. */
+int sqlite_cladefs_release(const char *name);
+
 /* Control of SQLite cells through the daemon's control API (board 16891), for a program that
  * speaks no gRPC. `control` is the daemon's control socket ([daemon].control_socket); a cell is
  * written "TENANT/CELL", base 32. Each call blocks, on a runtime and connection of its own: never

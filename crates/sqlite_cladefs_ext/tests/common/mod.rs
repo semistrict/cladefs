@@ -237,3 +237,12 @@ pub fn of_cell(symbol: &CStr, control: &Path, cell: &str) -> i32 {
     // SAFETY: C strings.
     unsafe { call(c(control).as_ptr(), c(cell).as_ptr()) }
 }
+
+/// `sqlite_cladefs_hold` or `sqlite_cladefs_release` (`symbol`) of `name`: 0, or its errno.
+pub fn by_name(symbol: &CStr, name: &str) -> i32 {
+    type ByName = unsafe extern "C" fn(*const c_char) -> c_int;
+    // SAFETY: the type of each of them in the header.
+    let call = unsafe { typed::<ByName>(symbol) };
+    // SAFETY: a C string.
+    unsafe { call(c(name).as_ptr()) }
+}

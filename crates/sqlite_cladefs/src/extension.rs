@@ -452,6 +452,47 @@ pub unsafe fn delete(socket: *const c_char, cell: *const c_char) -> c_int {
     unsafe { of_cell(socket, cell, crate::control::delete) }
 }
 
+/// Holds open the cell granted as `name` (`Cells::hold`), as a connection does, so that its
+/// database's connections closing and opening meanwhile never wait for its daemon to let it go
+/// and open it again. 0, or an errno: `EINVAL` for a name that is no C string, `ENOENT` for one
+/// not granted, `EIO` for the cell not opened.
+///
+/// # Safety
+///
+/// `name` must be a C string.
+pub unsafe fn hold(name: *const c_char) -> c_int {
+    say_on_stderr();
+    // SAFETY: as the caller promises.
+    let Some(name) = (unsafe { text(name) }) else { return libc::EINVAL };
+    match CELLS.hold(name) {
+        Ok(()) => 0,
+        Err(error) if error.is::<crate::daemon::NotGranted>() => libc::ENOENT,
+        Err(error) => {
+            log::error!("sqlite_cladefs: holding a cell open: {error:#}");
+            libc::EIO
+        }
+    }
+}
+
+/// Lets go of a hold [`hold`] took. 0, or an errno: `EINVAL` for a name that is no C string,
+/// `ENOENT` for one held by nothing, `EIO`.
+///
+/// # Safety
+///
+/// `name` must be a C string.
+pub unsafe fn release(name: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    let Some(name) = (unsafe { text(name) }) else { return libc::EINVAL };
+    match CELLS.release(name) {
+        Ok(true) => 0,
+        Ok(false) => libc::ENOENT,
+        Err(error) => {
+            log::error!("sqlite_cladefs: letting go of a cell held open: {error:#}");
+            libc::EIO
+        }
+    }
+}
+
 /// `text`, a C string, as UTF-8: none if it is null or not UTF-8.
 ///
 /// # Safety
