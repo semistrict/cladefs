@@ -10,5 +10,25 @@ load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 sh_binary(
     name = "workerd",
     srcs = ["workerd.sh"],
+    args = ["build"],
     tags = ["manual"],
+)
+
+# workerd's cluster tests with its Durable Objects' databases in SQLite cells (boards 16889, 16894),
+# each of their instances beside a cladefsd of its own, built here, as is the extension workerd
+# loads: `bazel run //tools/workerd:test [-- BAZEL_ARGS...]`. Linux only; manual, as above.
+sh_binary(
+    name = "test",
+    srcs = ["workerd.sh"],
+    args = ["test"],
+    data = [
+        "//crates/cladefs:cladefsd",
+        "//crates/sqlite_cladefs_ext",
+    ],
+    env = {
+        "CLADEFSD": "$(rootpath //crates/cladefs:cladefsd)",
+        "SQLITE_CLADEFS_EXT": "$(rootpath //crates/sqlite_cladefs_ext)",
+    },
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
 )
