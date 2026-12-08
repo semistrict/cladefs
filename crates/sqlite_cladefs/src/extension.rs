@@ -183,8 +183,8 @@ fn say_on_stderr() {
     }
 }
 
-/// The bytes [`grant`] writes a name in at most: its digits and a NUL.
-pub const NAME_BYTES: usize = 33;
+/// The bytes [`grant`] writes a name in at most: its 26 digits and a NUL.
+pub const NAME_BYTES: usize = 27;
 
 /// Grants the SQLite cell `cell` (`TENANT/CELL`, base 32, as the daemon's VM socket writes it),
 /// which the daemon listening at `socket` serves, to the extension's VFS, writing the name its

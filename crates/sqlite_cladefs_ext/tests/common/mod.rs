@@ -99,7 +99,7 @@ pub fn grant(socket: &Path, cell: &str) -> Result<String, i32> {
     };
     let socket = CString::new(socket.as_os_str().as_encoded_bytes()).unwrap();
     let cell = CString::new(cell).unwrap();
-    let mut name = [0 as c_char; 33];
+    let mut name = [0 as c_char; 27];
     // SAFETY: C strings, and room of `name.len()` bytes.
     match unsafe { grant(socket.as_ptr(), cell.as_ptr(), name.as_mut_ptr(), name.len()) } {
         0 => {

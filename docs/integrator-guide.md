@@ -112,7 +112,7 @@ commit of the cell, made local on the host's disk within 50 ms, uploaded behind,
 each cell through a C function, `sqlite_cladefs_grant(socket, cell, name, len)`
 (`crates/sqlite_cladefs_ext/include/sqlite_cladefs.h`): the cell as the VM socket writes it
 (`TENANT/CELL`, base 32), and the socket of its tenant's VM processes (`[daemon].vm_socket` for
-the default tenant, `Grant`'s for another). It writes a name, 32 random hexadecimal digits, which
+the default tenant, `Grant`'s for another). It writes a name, 128 random bits as 26 digits of base 32 (Crockford's, lower case), which
 the database opens by, and nothing else does:
 
 ```text

@@ -102,7 +102,8 @@ fn open_cell(
 /// 16879), each by a name granted for it ([`Cells::grant`]): the cell, and the socket of the daemon
 /// its tenant's processes connect to, are the grant's, never the SQL's.
 ///
-/// **Names are capabilities** (board 16904). A name is 32 hexadecimal digits, random, which the
+/// **Names are capabilities** (board 16904). A name is 128 random bits in base 32 (26 of
+/// `base32_id`'s digits, Crockford's, lower case, the repository's spelling of IDs), which the
 /// program that granted it opens by (`file:NAME?vfs=cladefs`); one not granted is refused. So SQL a
 /// connection runs reaches no cell but those whose names it is given: an `ATTACH` or `VACUUM INTO`
 /// naming another cell, by its ID or a name made up, opens nothing. Its journals are named after it
@@ -158,12 +159,11 @@ impl Opened {
     }
 }
 
-/// The digits of a name [`Cells::grant`] gives: 128 random bits, in hexadecimal.
-const NAME_DIGITS: usize = 32;
-
-/// A new name: [`NAME_DIGITS`] hexadecimal digits of the kernel's randomness.
+/// A new name: 128 bits of the kernel's randomness, two IDs' worth, written as two padded IDs are
+/// (`base32_id::Padded`, 13 digits each): 26 digits of base 32, Crockford's, lower case, which no
+/// URI, file name or shell quotes, and which hold no `-`, which journals' names add.
 fn random_name() -> Result<String, Error> {
-    let mut bytes = [0u8; NAME_DIGITS / 2];
+    let mut bytes = [0u8; 16];
     let mut filled = 0;
     while filled < bytes.len() {
         let rest = &mut bytes[filled..];
@@ -179,7 +179,9 @@ fn random_name() -> Result<String, Error> {
         }
         filled += usize::try_from(got).expect("a count of bytes got, not negative");
     }
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    let (high, low) = bytes.split_at(8);
+    let id = |half: &[u8]| u64::from_le_bytes(half.try_into().expect("eight bytes"));
+    Ok(format!("{}{}", base32_id::Padded(id(high)), base32_id::Padded(id(low))))
 }
 
 impl Cells {
@@ -258,7 +260,7 @@ impl Cells {
 pub struct NotGranted;
 
 /// The name a database's file, or one of its journals, is: a granted name, then, a journal's, a `-`
-/// and what SQLite adds (`-journal`), as hexadecimal digits have no `-`.
+/// and what SQLite adds (`-journal`), as base 32's digits have no `-`.
 fn name_of(file: &str) -> &str {
     file.split_once('-').map_or(file, |(name, _)| name)
 }

@@ -51,10 +51,12 @@ fn a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension() {
     load(None);
     load(Some("sqlite3_sqlitecladefsext_init"));
 
-    // Granted, by a name of 32 hexadecimal digits, the same name granted again.
+    // Granted, by a name of 26 digits of base 32, Crockford's, lower case, the same name granted
+    // again.
     let name = grant(&socket, &cell.to_string()).unwrap();
-    assert_eq!(name.len(), 32, "{name}");
-    assert!(name.bytes().all(|digit| digit.is_ascii_hexdigit()), "{name}");
+    assert_eq!(name.len(), 26, "{name}");
+    let digits = b"0123456789abcdefghjkmnpqrstvwxyz";
+    assert!(name.bytes().all(|digit| digits.contains(&digit)), "{name}");
     assert_eq!(grant(&socket, &cell.to_string()), Ok(name.clone()));
 
     // Written in transactions, read by a second connection, which shares the cell's one opening:
@@ -86,7 +88,7 @@ fn a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension() {
     // SQLite cell of the daemon's, by its ID and socket, as the VFS once opened cells, nor by a
     // name made up; by ATTACH or VACUUM INTO. Another cell, which nothing granted, would open.
     let other = sqlite_cell(&control, None);
-    let made_up = "0123456789abcdef0123456789abcdef";
+    let made_up = "0123456789abcdefghjkmnpqrs";
     for uri in [
         format!("file:{other}?vfs=cladefs&socket={}", socket.display()),
         format!("file:{other}?vfs=cladefs"),

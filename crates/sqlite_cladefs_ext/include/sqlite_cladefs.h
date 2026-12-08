@@ -21,8 +21,8 @@
 extern "C" {
 #endif
 
-/* The bytes a name takes: 32 hexadecimal digits and a NUL. */
-#define SQLITE_CLADEFS_NAME_BYTES 33
+/* The bytes a name takes: 26 digits of base 32 (Crockford's, lower case) and a NUL. */
+#define SQLITE_CLADEFS_NAME_BYTES 27
 
 /* Grants the SQLite cell `cell` ("TENANT/CELL", base 32, as the daemon writes it), served by the
  * daemon listening at the VM socket `socket` (its tenant's), writing the name its database opens by
