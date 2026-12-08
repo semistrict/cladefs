@@ -1662,7 +1662,7 @@ fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
         token,
         interval,
         upload_closed: upload_closed(),
-        wal: daemon.wal(),
+        wal: daemon.wal().cloned(),
         ..Default::default()
     })
 }
