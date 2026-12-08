@@ -116,9 +116,21 @@ fn tenants_past_their_disk_limits_are_refused_while_others_write() {
     drop(vm);
     daemon.sync(base).unwrap();
     let forks: Vec<_> = (0..4).map(|_| daemon.fork(base, None).unwrap()).collect();
-    // What it takes is what its cells' files do.
+    // What it takes is what its cells' files do (flush the daemon's page cache first so on-disk
+    // file lengths reflect dirty pages still awaiting background writeback).
     let (taken, limit) = daemon.tenant_disk(Some(1)).unwrap();
+    daemon.inner.host().local().pages().write_back_all().unwrap();
     assert_eq!((taken, limit), (cells(&acme_dir), None));
+    // Live forks (`fork_live_local`, board 16541) already open each child and create its `wal`
+    // start file before `ForkCell` returns, whereas synced forks create `wal` lazily on the first
+    // `connect_cell`. Record what was already on disk at `taken` so `new_wals` counts only newly
+    // created `wal` bytes (board 16837).
+    let wal_bytes = |fork: CellId| match std::fs::metadata(daemon.cell_path(fork).join("wal")) {
+        Ok(meta) => bucket_cell::host_disk::counted(meta.len()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => panic!("stat wal for {fork:?}: {err}"),
+    };
+    let wals_before: u64 = forks.iter().map(|&fork| wal_bytes(fork)).sum();
     // Each fork takes little of its own, the base's data in the bucket: no more than a cell made
     // is admitted as.
     for &fork in &forks {
@@ -145,13 +157,23 @@ fn tenants_past_their_disk_limits_are_refused_while_others_write() {
         }
     };
     assert_eq!((refused, written), (Errno::ENOSPC, 16));
-    // What it takes, counted again, is what it wrote, and the base of each fork's write-ahead
-    // log, which its cell makes as it opens to write (backlog doc-14, `wal`); segment logs are
-    // created lazily on commit (board 11709). Its metrics name it by its ID, with its limit.
+    // What it takes, counted again, is what it wrote, and any write-ahead log start files created
+    // when the forks opened to write (backlog doc-14, `wal`; live forks under board 16541 already
+    // create `wal` before `taken`); segment logs are created lazily on commit (board 11709). Its
+    // metrics name it by its ID, with its limit.
     let (full, _) = daemon.tenant_disk(Some(1)).unwrap();
     let wal = |fork: CellId| std::fs::metadata(daemon.cell_path(fork).join("wal")).unwrap().len();
     let wals: u64 = forks.iter().map(|&fork| bucket_cell::host_disk::counted(wal(fork))).sum();
-    assert_eq!((full, cells(&acme_dir)), (taken + 16 * EXTENT + wals, taken + 16 * EXTENT + wals));
+    let new_wals = wals - wals_before;
+    assert_eq!(open, taken + new_wals);
+    // Flush uncommitted writes from the daemon's page cache before reading on-disk file lengths
+    // behind the cell's back; otherwise background writeback may still be in flight and
+    // `cells(&acme_dir)` observes a smaller size than `full`.
+    daemon.inner.host().local().pages().write_back_all().unwrap();
+    assert_eq!(
+        (full, cells(&acme_dir)),
+        (taken + 16 * EXTENT + new_wals, taken + 16 * EXTENT + new_wals),
+    );
     let tenant = "{tenant=\"1\"}";
     assert_eq!(metric(&format!("cladefsd_tenant_disk_limit_bytes{tenant}")), limit);
     assert_eq!(metric(&format!("cladefsd_tenant_disk_bytes{tenant}")), full);

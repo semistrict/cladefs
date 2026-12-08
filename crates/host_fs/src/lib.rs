@@ -22,6 +22,7 @@
 //! A host's locks of files ([`Flock`]) are its disk's, and go with its crash, as a process's go
 //! with its death.
 
+pub mod aio;
 mod blocking;
 pub mod crash;
 pub mod mem;
@@ -48,8 +49,8 @@ pub use sim::{
 };
 #[cfg(madsim)]
 pub use sim::{
-    FileExt, MetadataExt, OpCounts, OpenOptionsExt, clear_thread_state, copy_disk, faults, lose,
-    op_counts, walk_disk,
+    FileExt, MetadataExt, OpCounts, OpenOptionsExt, Volume, attach_volume, clear_thread_state,
+    copy_disk, detach_crashed_volume, faults, lose, op_counts, sim_uuid_v7_source, walk_disk,
 };
 
 mod flock;

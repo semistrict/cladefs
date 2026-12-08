@@ -1702,11 +1702,36 @@ impl OpenCell {
     /// cladefs: `Ok` unless the open cell's uploader stopped, failed: the open cell's commits are
     /// its cell's no more, as once a later placement took its cell (`EROFS`, TASK-364), so nothing
     /// changes it from then on ([`OpenCell::admit`]).
-    fn uploading(&self) -> Result<()> {
+    pub fn uploading(&self) -> Result<()> {
         match self.uploader.as_ref().and_then(|uploader| uploader.failed()) {
             Some(failure) => Err(upload_errno(failure)),
             None => Ok(()),
         }
+    }
+
+    /// Makes the commits ordered so far durable on the host-shared POSIX WAL and guarantees
+    /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717), then respects upload
+    /// lag bounds.
+    async fn make_wal_durable(&self) -> Result<()> {
+        let epoch = self.local.last_commit().map_err(errno)?;
+        if let Some(uploader) = self.uploader.as_ref() {
+            upload_wait(epoch)
+                .run_async(uploader.make_wal_durable(epoch))
+                .await
+                .map_err(upload_errno)?;
+        }
+        self.within_lag().await
+    }
+
+    /// Returns whether guest `fsync` commits on this open cell wait for the host-shared POSIX WAL
+    /// (`Fsync::Wal`, board 16717) rather than completing asynchronously as `Ordered`.
+    pub fn waits_for_wal(&self) -> bool {
+        self.uploader.as_ref().is_some_and(|uploader| uploader.waits_for_wal())
+    }
+
+    /// Returns the POSIX WAL UUIDv7 currently recorded on this cell's bucket head, if any.
+    pub fn wal_id(&self) -> Option<[u8; 16]> {
+        self.uploader.as_ref().and_then(|uploader| uploader.wal_id())
     }
 
     /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not.
@@ -1796,7 +1821,11 @@ impl OpenCell {
     ) -> Result<()> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
-        span.set(trace::LEVEL, request.level());
+        let level = match request {
+            CommitRequest::Commit(Commit::Ordered) if self.waits_for_wal() => "wal",
+            other => other.level(),
+        };
+        span.set(trace::LEVEL, level);
         span.run_async(async {
             let admitted = self.admit(Changing::Contents)?;
             if capacity.is_some() {
@@ -1828,13 +1857,13 @@ impl OpenCell {
         }
         stats::add_since(Counter::CommitStoreNs, committing);
         let waiting = std::time::Instant::now();
-        let commit = match request {
-            CommitRequest::Barrier => Commit::Ordered,
-            CommitRequest::Commit(commit) => commit,
-        };
-        let waited = match commit {
-            Commit::Uploaded => self.make_uploaded().await,
-            Commit::Ordered => self.within_lag().await,
+        let waited = match request {
+            CommitRequest::Barrier => self.within_lag().await,
+            CommitRequest::Commit(Commit::Uploaded) => self.make_uploaded().await,
+            CommitRequest::Commit(Commit::Ordered) if self.waits_for_wal() => {
+                self.make_wal_durable().await
+            }
+            CommitRequest::Commit(Commit::Ordered) => self.within_lag().await,
         };
         stats::add_since(Counter::CommitWaitNs, waiting);
         waited

@@ -2779,10 +2779,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
             &bucket_cell::head::Taking {
                 holder: bucket.random_u64(),
                 token: bumped,
-                kind: None,
-                keys: None,
-                for_promotion: false,
-                without_states: false,
+                ..bucket_cell::head::Taking::default()
             },
         )
         .await
@@ -4161,8 +4158,11 @@ fn the_daemons_metrics_parse_as_a_scraper_parses_them() {
     client.map(extent, 0, ps as u64, 0).unwrap();
     assert_eq!(read(&client, extent, 0, ps).unwrap(), pattern(6, ps));
     // An ephemeral cell, closed, to migrate (peer migration serves ephemeral cells only).
-    cladefs_core::ephemeral_host::open_on(&crate::Daemon::process().host, &root.join("ephemeral"))
-        .unwrap();
+    futures::executor::block_on(cladefs_core::ephemeral_host::open_on(
+        &crate::Daemon::process().host,
+        &root.join("ephemeral"),
+    ))
+    .unwrap();
     let base = root.join("base");
     let (closed, closed_served) = connect(&base, 1 << 24);
     let base_cell = cladefs_core::CellId { tenant: 0, id: closed.cell() };
@@ -6181,8 +6181,8 @@ fn local_forks_failing_as_their_children_open_leave_none() {
     let failing = fail::FailGuard::new("open_cell::assembling", "1*return").unwrap();
     assert!(fork().is_err(), "the fork whose child failed to open answered made");
     drop(failing);
-    assert_eq!(cells(), before, "the failed fork left its child's directory");
     assert_eq!(live(), heads, "the failed fork left its child's head live");
+    assert_eq!(cells(), before, "the failed fork left its child's directory");
     drop(made);
 }
 
@@ -6244,8 +6244,8 @@ fn live_local_forks_failing_as_their_children_open_leave_none() {
         control(crate::cells::fork_live_local(daemon, from_path.clone(), (&disk, 1), None));
     drop(failing);
     assert!(failed.is_err(), "live fork whose child failed to open must return an error");
-    assert_eq!(cells(), before, "failed live fork must leave no child directory");
     assert_eq!(live(), heads, "failed live fork must leave no live child head");
+    assert_eq!(cells(), before, "failed live fork must leave no child directory");
     drop(made);
 
     // Review 897 #5264: forking a closed source cell (opened on demand as sole owner) drops
@@ -9513,7 +9513,10 @@ fn ephemeral_cells_fork_from_versions_and_retire_their_references() {
     host();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
-    let ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -9575,7 +9578,7 @@ fn ephemeral_cells_fork_from_versions_and_retire_their_references() {
     local_cell::remove_cell_dir(&dir.path().join("gone")).unwrap();
     assert_eq!(control(ephemeral.retire_stale()).unwrap(), 1);
     assert_eq!(references(), vec![kept]);
-    assert!(ephemeral.entry(gone).unwrap().is_none());
+    assert!(futures::executor::block_on(ephemeral.entry(gone)).unwrap().is_none());
     let decommissioning =
         bucket_cell::lifecycle::decommission(&*bucket, &buckets, ephemeral.incarnation(), 10);
     let retired = control(decommissioning);
@@ -9602,7 +9605,7 @@ fn hosts_are_decommissioned_through_the_control_api() {
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
     let (lost_dir, serving_dir) = (dir.path().join("lost"), dir.path().join("serving"));
-    let lost = cladefs_core::ephemeral_host::open(&lost_dir).unwrap();
+    let lost = futures::executor::block_on(cladefs_core::ephemeral_host::open(&lost_dir)).unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -9687,7 +9690,8 @@ fn hosts_are_decommissioned_through_the_control_api() {
 
     // The daemon serving of another incarnation now, the lost host's, as its log printed it,
     // decommissioned: two at a time, then the rest, then none.
-    let serving = cladefs_core::ephemeral_host::open(&serving_dir).unwrap();
+    let serving =
+        futures::executor::block_on(cladefs_core::ephemeral_host::open(&serving_dir)).unwrap();
     assert_eq!(
         api.call(async |client| {
             client.get_stats(GetStatsRequest { ..Default::default() }).await
@@ -9741,7 +9745,7 @@ fn hosts_are_decommissioned_through_the_control_api() {
 
     // The lost host alive after all: its next fork refused, leaving nothing in the bucket; its
     // start refused.
-    let lost = cladefs_core::ephemeral_host::open(&lost_dir).unwrap();
+    let lost = futures::executor::block_on(cladefs_core::ephemeral_host::open(&lost_dir)).unwrap();
     assert_eq!(lost.incarnation(), incarnation);
     assert_eq!(fork("four"), Err(Errno::ESTALE));
     assert_eq!(references(), 0);
@@ -9781,7 +9785,9 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
     crate::Daemon::process().configure_disks(std::slice::from_ref(&root)).unwrap();
     let cells_root =
         crate::Daemon::process().disk_pool().unwrap().cell_roots().into_iter().next().unwrap();
-    let ephemeral = cladefs_core::ephemeral_host::open(&root.join("ephemeral")).unwrap();
+    let ephemeral =
+        futures::executor::block_on(cladefs_core::ephemeral_host::open(&root.join("ephemeral")))
+            .unwrap();
     let path = cells_root.join("cell");
     let staged = |migration| cladefs_core::ephemeral_host::staging(&path, migration);
     let (parent, child) =
@@ -9848,7 +9854,7 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
     assert!(staged(0x15).is_dir(), "neither yes nor no: nothing dropped");
     assert!(!control(target::hand_over(daemon, hand_over(incarnation, newer ^ 2))).unwrap());
     assert!(!staged(0x15).exists(), "refused, what it took dropped");
-    assert_eq!(ephemeral.entries().unwrap(), vec![]);
+    assert_eq!(futures::executor::block_on(ephemeral.entries()).unwrap(), vec![]);
     assert_eq!(references(), vec![]);
     assert!(
         !control(target::hand_over(daemon, hand_over(incarnation, newer))).unwrap(),
@@ -9903,12 +9909,15 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
     )
     .unwrap();
     local_cell::made_host_on(daemon.host.local(), &path).unwrap();
-    ephemeral.accept(0x19, child).unwrap();
-    assert_eq!(ephemeral.entry(child).unwrap().unwrap().receiving(), Some((0x19, token)));
-    control(target::release(daemon, 0x19)).unwrap();
-    assert!(!ephemeral.accepted(0x19).unwrap());
+    futures::executor::block_on(ephemeral.accept(0x19, child)).unwrap();
     assert_eq!(
-        ephemeral.entry(child).unwrap().unwrap().migrating,
+        futures::executor::block_on(ephemeral.entry(child)).unwrap().unwrap().receiving(),
+        Some((0x19, token))
+    );
+    control(target::release(daemon, 0x19)).unwrap();
+    assert!(!futures::executor::block_on(ephemeral.accepted(0x19)).unwrap());
+    assert_eq!(
+        futures::executor::block_on(ephemeral.entry(child)).unwrap().unwrap().migrating,
         None,
         "noted taken before it was forgotten"
     );
@@ -9923,7 +9932,8 @@ fn forgetting_keys_halts_open_ephemeral_cells() {
     host();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
-    cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    futures::executor::block_on(cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")))
+        .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -10224,7 +10234,10 @@ fn concurrent_ephemeral_fork_version_of_uncached_version_succeeds() {
     host();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
-    let eph = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let eph = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -10263,7 +10276,7 @@ fn concurrent_ephemeral_fork_version_of_uncached_version_succeeds() {
     let children: std::collections::BTreeSet<_> =
         threads.into_iter().map(|t| t.join().unwrap()).collect();
     assert_eq!(children.len(), CALLERS);
-    let entries = eph.entries().unwrap();
+    let entries = futures::executor::block_on(eph.entries()).unwrap();
     assert_eq!(entries.len(), CALLERS, "all {CALLERS} ephemeral cells must be noted in journal");
 }
 
@@ -10423,7 +10436,10 @@ fn promote_ephemeral_fork_and_standalone_into_bucket() {
     host();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
-    let ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -10486,7 +10502,7 @@ fn promote_ephemeral_fork_and_standalone_into_bucket() {
     assert!(!local_cell::host_ephemeral(&child_path).unwrap());
     assert!(!child_path.join("local-checkpoint").exists());
     assert!(!child_path.join(local_cell::PROMOTING_MARKER).exists());
-    assert!(ephemeral.entry(child).unwrap().is_none());
+    assert!(futures::executor::block_on(ephemeral.entry(child)).unwrap().is_none());
     let refs = control(bucket_cell::lifecycle::ephemeral_references(
         &*bucket,
         &buckets,
@@ -10575,7 +10591,10 @@ fn promote_ephemeral_precopy_while_open_and_abort() {
     host();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -10718,7 +10737,10 @@ fn promote_ephemeral_crash_recovery_and_refusals() {
     host();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -10803,7 +10825,10 @@ fn promote_ephemeral_review_236_regressions() {
     host();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
-    let ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -10907,9 +10932,9 @@ fn promote_ephemeral_review_236_regressions() {
     .unwrap();
     // Simulate target state after rename into managed path and before `host.accept()` + clearing
     // `entry.migrating`: mark `Migrating::Receiving` in the ephemeral journal.
-    let mut entry = ephemeral.entry(incoming_id).unwrap().unwrap();
+    let mut entry = futures::executor::block_on(ephemeral.entry(incoming_id)).unwrap().unwrap();
     entry.migrating = Some(cladefs_core::ephemeral_host::Migrating::Receiving { id: 42, token: 7 });
-    ephemeral.note(&entry).unwrap();
+    futures::executor::block_on(ephemeral.note(&entry)).unwrap();
 
     let prep_busy =
         control(crate::promote::prepare_on(daemon, incoming_path.clone(), 0)).unwrap_err();
@@ -10920,14 +10945,14 @@ fn promote_ephemeral_review_236_regressions() {
 
     // Clear `migrating` (as `host.note(&taken)` does after `host.accept()`): promotion now works!
     entry.migrating = None;
-    ephemeral.note(&entry).unwrap();
+    futures::executor::block_on(ephemeral.note(&entry)).unwrap();
 
     // 3. Finding 1221: promote completes flip (`PROMOTED_MARKER` written), then simulate a failed
     // retirement by leaving the journal entry + ephemeral reference in place; retrying `promote_on`
     // on the same daemon must still execute `retire_if_noted` and remove both.
-    let saved_entry = ephemeral.entry(incoming_id).unwrap().unwrap();
+    let saved_entry = futures::executor::block_on(ephemeral.entry(incoming_id)).unwrap().unwrap();
     control(crate::promote::promote_on(daemon, incoming_path.clone(), 0)).unwrap();
-    assert!(ephemeral.entry(incoming_id).unwrap().is_none());
+    assert!(futures::executor::block_on(ephemeral.entry(incoming_id)).unwrap().is_none());
     // Re-insert the ephemeral reference and journal note (as if retirement failed after flip).
     control(bucket_cell::lifecycle::refer_ephemeral(
         &*bucket,
@@ -10936,7 +10961,7 @@ fn promote_ephemeral_review_236_regressions() {
         incoming_id,
     ))
     .unwrap();
-    ephemeral.note(&saved_entry).unwrap();
+    futures::executor::block_on(ephemeral.note(&saved_entry)).unwrap();
     let eref_key = bucket_cell::layout::ephemeral_reference(
         saved_entry.origin.parent,
         saved_entry.origin.at,
@@ -10948,7 +10973,7 @@ fn promote_ephemeral_review_236_regressions() {
     let retry = control(crate::promote::promote_on(daemon, incoming_path.clone(), 0)).unwrap();
     assert_eq!(retry.cell, incoming_id);
     assert!(
-        ephemeral.entry(incoming_id).unwrap().is_none(),
+        futures::executor::block_on(ephemeral.entry(incoming_id)).unwrap().is_none(),
         "retry must remove stale ephemeral journal entry (#1221)"
     );
     assert!(
@@ -10995,7 +11020,10 @@ fn promote_ephemeral_review_236_regressions() {
 fn audit_promote_failed_after_promoting_marker_blocks_delete_cell_forever() {
     host();
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let daemon = crate::Daemon::process();
 
     let cell_path = dir.path().join("stuck-promoting");
@@ -11033,7 +11061,10 @@ fn audit_promote_failed_after_promoting_marker_blocks_delete_cell_forever() {
 fn delete_cell_refuses_promoting_marker_when_bucket_head_already_promoted() {
     host();
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let daemon = crate::Daemon::process();
 
     let cell_path = dir.path().join("mid-flip-promoting");
@@ -11140,7 +11171,10 @@ fn promote_ephemeral_review_241_daemon_regressions() {
     host();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -11344,7 +11378,10 @@ fn flush_behind_must_survive_transient_flush_error() {
 
     host();
     let dir = tempfile::tempdir().unwrap();
-    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let _ephemeral = futures::executor::block_on(cladefs_core::ephemeral_host::open(
+        &dir.path().join("ephemeral"),
+    ))
+    .unwrap();
     let store = dir.path().join("store");
     let daemon = Arc::clone(crate::Daemon::process());
     // Use an ephemeral cell (no bucket uploader) and drive `flush_behind_with` step-by-step so
@@ -12241,6 +12278,9 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
         )
         .await
         .unwrap();
+        // `create_placed_on` creates a root cell's bucket head asynchronously (`First::Root`,
+        // board 16305); wait for its making to settle before asserting the bucket head exists.
+        daemon.host.local().makings_settled().await;
         assert!(
             bucket_cell::head::live(&*bucket, id1).await.unwrap().is_some(),
             "cell 1 must have a live bucket head before interrupted drop"
@@ -12266,6 +12306,7 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
         )
         .await
         .unwrap();
+        daemon.host.local().makings_settled().await;
         assert!(
             bucket_cell::head::live(&*bucket, id2).await.unwrap().is_some(),
             "cell 2 must have a live bucket head before interrupted drop"
