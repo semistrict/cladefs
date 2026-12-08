@@ -1,0 +1,14 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+# workerd, built from the vendor/workerd submodule only when asked (board 16890):
+# `bazel run //tools/workerd [-- BAZEL_ARGS...]`. Manual, so `//...` never runs it; the submodule
+# itself is in .bazelignore and `update = none` (workerd.sh says why).
+sh_binary(
+    name = "workerd",
+    srcs = ["workerd.sh"],
+    tags = ["manual"],
+)

@@ -4,3 +4,4 @@ guest/sim/build
 vendor/firecracker/build
 vendor/unkernel
 vendor/tlx/target
+vendor/workerd
