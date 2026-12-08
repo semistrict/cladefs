@@ -12,15 +12,33 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
 /// The extension's shared library: where Bazel's build says (`SQLITE_CLADEFS_EXT`), or, in Cargo's,
-/// beside this test, as Cargo builds the package's library for its tests.
+/// where Cargo built the package's library for its tests: beside this test in `deps/`, Cargo's
+/// layout of old, or, in its build directory's layout, in another of the package's units
+/// (`build/sqlite_cladefs_ext/<hash>/`, this test's own among them, CI's runs of 2026-12-08), or
+/// uplifted above them; the newest, should several builds have left one.
 pub fn library() -> PathBuf {
+    const FILE: &str = "libsqlite_cladefs_ext.so";
     if let Some(path) = std::env::var_os("SQLITE_CLADEFS_EXT") {
         return PathBuf::from(path);
     }
     let exe = std::env::current_exe().unwrap();
-    let path = exe.parent().unwrap().join("libsqlite_cladefs_ext.so");
-    assert!(path.exists(), "no {}: SQLITE_CLADEFS_EXT names none either", path.display());
-    path
+    let here = exe.parent().unwrap();
+    let mut found: Vec<PathBuf> = here.ancestors().take(5).map(|dir| dir.join(FILE)).collect();
+    if let Some(units) = here.parent().and_then(Path::parent)
+        && let Ok(entries) = std::fs::read_dir(units)
+    {
+        for unit in entries.map(|entry| entry.unwrap().path()) {
+            found.extend(["out", "deps"].map(|dir| unit.join(dir).join(FILE)));
+        }
+    }
+    let newest = found
+        .iter()
+        .filter_map(|path| Some((std::fs::metadata(path).ok()?.modified().ok()?, path)))
+        .max()
+        .map(|(_, path)| path.clone());
+    newest.unwrap_or_else(|| {
+        panic!("no {FILE} in {found:?}, as Cargo builds it, and SQLITE_CLADEFS_EXT names none")
+    })
 }
 
 /// Loads the extension into this test's SQLite, by `entry`, or by its default entry point.
