@@ -455,7 +455,8 @@ pub unsafe fn delete(socket: *const c_char, cell: *const c_char) -> c_int {
 /// Holds open the cell granted as `name` (`Cells::hold`), as a connection does, so that its
 /// database's connections closing and opening meanwhile never wait for its daemon to let it go
 /// and open it again. 0, or an errno: `EINVAL` for a name that is no C string, `ENOENT` for one
-/// not granted, `EIO` for the cell not opened.
+/// not granted, the daemon's for the cell not opened (`ESTALE`: this host's copy is behind another
+/// writer's commits past its own: drop it and take the cell again), else `EIO`.
 ///
 /// # Safety
 ///
@@ -468,8 +469,15 @@ pub unsafe fn hold(name: *const c_char) -> c_int {
         Ok(()) => 0,
         Err(error) if error.is::<crate::daemon::NotGranted>() => libc::ENOENT,
         Err(error) => {
+            // The daemon's refusal, as it said it: `ESTALE` for this host's copy of the cell left
+            // behind by another writer's commits past its own (doc-14), which the program drops
+            // and takes again; else EIO.
+            let errno = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<cladefs::Error>()?.errno())
+                .map_or(libc::EIO, |errno| errno.raw());
             log::error!("sqlite_cladefs: holding a cell open: {error:#}");
-            libc::EIO
+            errno
         }
     }
 }

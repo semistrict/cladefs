@@ -60,7 +60,10 @@ int sqlite_cladefs_revoke(const char *name);
  * again (a cell whose commits wait for the host's WAL lets go only once they are uploaded). Blocks
  * while the cell opens: call it off any thread an async runtime drives, and the program's SQLite
  * then opens the database without waiting. Holding it again holds it still, once.
- * 0, or an errno: EINVAL (no C string), ENOENT (no such name granted), EIO. */
+ * 0, or an errno: EINVAL (no C string), ENOENT (no such name granted), the daemon's refusal
+ * (ESTALE: this host's copy of the cell is behind another writer's commits past its own; drop it,
+ * sqlite_cladefs_drop, and take the cell again), else EIO. A copy merely behind the bucket is no
+ * refusal: a cell opens as the bucket holds it, this host's commits after. */
 int sqlite_cladefs_hold(const char *name);
 
 /* Lets go of a hold sqlite_cladefs_hold took; the cell goes once its connections close too.
@@ -92,8 +95,9 @@ int sqlite_cladefs_create(const char *control, uint64_t tenant, uint64_t capacit
 /* Takes the SQLite cell `cell` onto this host at the placement whose fencing token is `token`,
  * greater than every earlier placement's of it, fencing its writer elsewhere; or places this host's
  * copy at `token`, if it has one. ESTALE for a token no later than the last writer's. A copy this
- * host kept while another wrote the cell is behind: sqlite_cladefs_drop it first, unless this host
- * was its last writer. `flags`: SQLITE_CLADEFS_WAL, SQLITE_CLADEFS_DROP_WAL. */
+ * host kept while another wrote the cell opens as the bucket holds the cell, its own commits after
+ * them; one whose own commits another writer moved past refuses to open (ESTALE): drop it then.
+ * `flags`: SQLITE_CLADEFS_WAL, SQLITE_CLADEFS_DROP_WAL. */
 int sqlite_cladefs_take(const char *control, const char *cell, uint64_t token, uint64_t capacity,
                         uint32_t flags);
 
