@@ -6412,6 +6412,12 @@ impl<D: Dir> LocalCell<D> {
         Ok(self.state()?.extents.sparse(pinned))
     }
 
+    /// cladefs: the cell's small non-sparse own segments eligible for coalescing once more than
+    /// `SMALL_SEGMENT_THRESHOLD` unpinned small segments have accumulated (board 16875).
+    pub fn coalescable_small(&self, pinned: impl Fn(&str) -> bool) -> Result<Vec<Sparse>, Error> {
+        Ok(self.state()?.extents.coalescable_small(pinned))
+    }
+
     /// cladefs: how many bytes a relocation now would take ([`LocalCell::relocate`]): what the open
     /// segment has room for, none while the guest has filled a segment since its last commit or a
     /// run of an extent it has open ends where a copy would go, as a relocation then relocates
