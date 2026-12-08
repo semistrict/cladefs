@@ -12234,6 +12234,9 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
         )
         .await
         .unwrap();
+        // `create_placed_on` creates a root cell's bucket head asynchronously (`First::Root`,
+        // board 16305); wait for its making to settle before asserting the bucket head exists.
+        daemon.host.local().makings_settled().await;
         assert!(
             bucket_cell::head::live(&*bucket, id1).await.unwrap().is_some(),
             "cell 1 must have a live bucket head before interrupted drop"
@@ -12259,6 +12262,7 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
         )
         .await
         .unwrap();
+        daemon.host.local().makings_settled().await;
         assert!(
             bucket_cell::head::live(&*bucket, id2).await.unwrap().is_some(),
             "cell 2 must have a live bucket head before interrupted drop"
