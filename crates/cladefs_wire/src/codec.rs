@@ -2260,7 +2260,8 @@ mod tests {
     fn requests_with_flags_their_kinds_dont_know_are_refused() {
         let known = |kind: u32| -> u32 {
             match kind {
-                OPEN => 0b10_0111,
+                // `OPEN_SQLITE` alone, an existing SQLite cell's opening (board 16904).
+                OPEN => 0b10_1111,
                 READ => 0b1,
                 WRITE => 0b11_1111,
                 COMMIT => 0b111,
@@ -3257,7 +3258,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (38, 0x436b_333c_616f_b9bb);
+        const WIRE: (u64, u64) = (39, 0x1cf4_2db1_a894_30b2);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),
