@@ -4036,27 +4036,27 @@ fn backoff(failures: u32) -> std::time::Duration {
 /// it goes again once a cheap request refreshed them, and fails if that one finds them expired
 /// still (board 5736).
 pub async fn probe(bucket: &impl Bucket, nonce: u64) -> Result<(), String> {
-    let mut failures = 0u32;
-    loop {
-        let key = probe_defer_delete(bucket, nonce.wrapping_add(failures.into())).await?;
-        match bucket.delete(&key).await {
-            Ok(()) => return Ok(()),
-            Err(Error::Unavailable | Error::Expired) => {
-                failures = failures.saturating_add(1);
-                tokio::time::sleep(backoff(failures)).await;
-            }
-            Err(error) => return Err(format!("removing {key}: {error}")),
-        }
-    }
+    probe_inner(bucket, nonce, false).await.map(|_| ())
 }
 
 /// Like [`probe`], verifying conditional writes and host clock skew in 3 serial RTTs (running the
 /// clock-skew `HEAD` concurrently with the two negative CAS checks) and returning the probe object
 /// key so daemon boot can delete it asynchronously off the startup critical path (board 16876).
 pub async fn probe_defer_delete(bucket: &impl Bucket, nonce: u64) -> Result<String, String> {
+    probe_inner(bucket, nonce, true).await
+}
+
+/// Single retry loop shared by [`probe`] and [`probe_defer_delete`] with one monotonic `failures`
+/// counter so retries across create, conditional checks, update, and delete never collide on an
+/// earlier attempt's probe key.
+async fn probe_inner(
+    bucket: &impl Bucket,
+    nonce: u64,
+    defer_delete: bool,
+) -> Result<String, String> {
     let mut failures = 0u32;
     loop {
-        match probe_once(bucket, nonce.wrapping_add(failures.into())).await {
+        match probe_once(bucket, nonce.wrapping_add(failures.into()), defer_delete).await {
             Probed::Answered(answer) => return answer,
             Probed::Expired(key) => {
                 failures = failures.saturating_add(1);
@@ -4079,8 +4079,8 @@ pub async fn probe_defer_delete(bucket: &impl Bucket, nonce: u64) -> Result<Stri
     }
 }
 
-/// What a probe of conditional writes found ([`probe_defer_delete`]): a conclusive answer (probe
-/// key to delete on success, or permanent error), or the bucket out of reach at a step, or its
+/// What a probe of conditional writes found ([`probe_inner`]): a conclusive answer (probe
+/// key on success, or permanent error), or the bucket out of reach at a step, or its
 /// credentials expired, its object's key.
 enum Probed {
     Answered(Result<String, String>),
@@ -4088,11 +4088,12 @@ enum Probed {
     Expired(String),
 }
 
-/// A probe of conditional writes, once, as [`probe_defer_delete`] makes it:
+/// A probe of conditional writes, once, as [`probe_inner`] makes it:
 /// - Wave 1: `PUT probe Create`
 /// - Wave 2: `PUT again Create` || `PUT stale Update(other)` || `HEAD probe` (clock check)
 /// - Wave 3: `PUT updated Update(version)`
-async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
+/// - Wave 4 (when `!defer_delete`): `DELETE probe`
+async fn probe_once(bucket: &impl Bucket, nonce: u64, defer_delete: bool) -> Probed {
     let key = format!("{}{}", crate::bucket::PROBES, base32_id::Padded(nonce));
     let refused = |what: &str, result: &dyn std::fmt::Debug| {
         Probed::Answered(Err(format!(
@@ -4179,7 +4180,14 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
     if updated.is_err() {
         return refused("an update of the object's version", &updated);
     }
-    Probed::Answered(Ok(key))
+    if defer_delete {
+        return Probed::Answered(Ok(key));
+    }
+    match bucket.delete(&key).await {
+        Err(Error::Unavailable | Error::Expired) => Probed::Unavailable(key),
+        Ok(()) => Probed::Answered(Ok(key)),
+        Err(error) => Probed::Answered(Err(format!("removing {key}: {error}"))),
+    }
 }
 
 /// Test-only observation hooks inside `HookedObjectStore::get_opts` (the `dyn ObjectStore`
