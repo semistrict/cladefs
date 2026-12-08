@@ -1688,6 +1688,7 @@ impl Cladefsd for Control {
             // `OpenCell` stays parked in `daemon.table` (`Kept`) for zero-RTT `FUSE_LOOKUP` and
             // `FUSE_OPEN` adoption (board 16873).
             let (disk, staging) = stage_for(&self.daemon, tenant).await?;
+            #[cfg(not(madsim))]
             if kind == Kind::Disk {
                 let final_path = crate::disks::DiskPool::cell_path(&disk, target_id);
                 let hold = cells::hold(&self.daemon, &final_path).await.map_err(status)?;

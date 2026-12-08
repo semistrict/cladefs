@@ -404,18 +404,19 @@ impl Here {
 /// before it.
 const LINGER: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// cladefs: a kept cell the daemon opened to fork, kept open for the forks after it ([`keep`]): its
-/// cell, which they fork at once, as it is; what says it is closed, to what closes it, once the
-/// forks forking it are done; and when it was last forked. Kept in the daemon's [`table`], at the
-/// key of the cell it is, of which no connection has anything open: what holds the cell's path
 /// Identifies when a parked [`Kept`] `OpenCell` (freshly taken by `CreateCell(cell != 0)`) can be
 /// adopted in-place by `embedded::embed` without closing and reopening from the bucket
 /// (board 16873).
+#[cfg(not(madsim))]
 pub(super) struct AdoptableFor {
     tenant: u64,
     shared_arena: Option<Arc<Arena>>,
 }
 
+/// cladefs: a kept cell the daemon opened to fork, kept open for the forks after it ([`keep`]): its
+/// cell, which they fork at once, as it is; what says it is closed, to what closes it, once the
+/// forks forking it are done; and when it was last forked. Kept in the daemon's [`table`], at the
+/// key of the cell it is, of which no connection has anything open: what holds the cell's path
 /// to work on it, but to fork it, closes the kept cell first ([`hold`], [`hold_to_write`]).
 pub(super) struct Kept {
     /// The directory of the cell at a version it is, if it is one ([`Of::Version`]), which goes once
@@ -431,9 +432,11 @@ pub(super) struct Kept {
     pins: usize,
     /// Present when this kept cell was parked by `CreateCell(cell != 0)` for `Kind::Disk` and may
     /// be adopted in-place by an embedded disk opener with a matching arena (board 16873).
+    #[cfg(not(madsim))]
     adoptable: Option<AdoptableFor>,
 }
 
+#[cfg(not(madsim))]
 impl Kept {
     /// Adopts this parked `OpenCell` in-place when it was taken for `tenant` with a matching
     /// shared arena (or private arena when `shared_arena` is `None`), is not a version cell, has
@@ -502,15 +505,33 @@ enum Of {
 /// cladefs: keeps `open_cell`, opened to fork at the key `hold` holds, of a version or of a cell
 /// as `of` says, open for the forks after it (TASK-92.5).
 fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell, of: Of) -> Arc<HeldCell> {
-    keep_with(daemon, hold, open_cell, of, None)
+    keep_inner(
+        daemon,
+        hold,
+        open_cell,
+        of,
+        #[cfg(not(madsim))]
+        None,
+    )
 }
 
+#[cfg(not(madsim))]
 fn keep_with(
     daemon: &Arc<Daemon>,
     hold: &Hold,
     open_cell: OpenCell,
     of: Of,
     adoptable: Option<AdoptableFor>,
+) -> Arc<HeldCell> {
+    keep_inner(daemon, hold, open_cell, of, adoptable)
+}
+
+fn keep_inner(
+    daemon: &Arc<Daemon>,
+    hold: &Hold,
+    open_cell: OpenCell,
+    of: Of,
+    #[cfg(not(madsim))] adoptable: Option<AdoptableFor>,
 ) -> Arc<HeldCell> {
     let (closing, closed) = futures::channel::oneshot::channel();
     // What says it is closed goes after the cell.
@@ -524,6 +545,7 @@ fn keep_with(
         closed,
         forked: std::time::Instant::now(),
         pins: 0,
+        #[cfg(not(madsim))]
         adoptable,
     };
     match hold.keep(kept) {
@@ -1898,6 +1920,7 @@ async fn made_cell(
 /// opening, then parks the live `OpenCell` in `daemon.table` (`Kept`) so the immediate
 /// `FUSE_LOOKUP` (`logical_capacity`) and `FUSE_OPEN` (`open_embedded_image`) reuse it with zero
 /// extra R2 round trips (board 16873).
+#[cfg(not(madsim))]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn take_disk_cell_open(
     daemon: &Arc<Daemon>,
