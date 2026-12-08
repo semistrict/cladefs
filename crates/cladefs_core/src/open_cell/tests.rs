@@ -101,6 +101,7 @@ async fn held(capacity: u64) -> (OpenCell, tempfile::TempDir) {
     let named = dir.path().file_name().unwrap().to_string_lossy().into_owned();
     let keeping = local_cell::upload::Options {
         interval: std::time::Duration::from_secs(3600),
+        upload_closed: false,
         ..host_cell::keeping().unwrap()
     };
     let url = format!("memory:///{named}");
@@ -3567,7 +3568,7 @@ async fn inspecting_closed_unborn_cell_is_read_only_and_never_fences_live_writer
     let cell_id = cell.cell();
     tokio::time::timeout(std::time::Duration::from_secs(5), entered1.notified()).await.unwrap();
     write(&cell, id(&cell, 1), 0, &pattern(0x33, BLOCK)).await.unwrap();
-    cell.commit_ordered(None).await.unwrap();
+    cell.commit_barrier(None).await.unwrap();
     cell.close().await;
     assert!(host.local().holds_unborn(cell_id, Some(&bucket_url)));
 
@@ -4653,7 +4654,7 @@ async fn live_fork_local_runs_fork_protocol_in_background_and_pins_scratch_versi
     let child_ext = ExtentId { cell: child_id.id, sequence: 1 };
     let child_payload = [0xa5; 4096];
     child.write(child_ext, 0, &[VolatileSlice::from(&child_payload[..])]).await.unwrap();
-    child.commit_ordered(Some(b"child-local")).await.unwrap();
+    child.commit_barrier(Some(b"child-local")).await.unwrap();
 
     // Confirm background `start_fork` has entered the gated child head PUT.
     tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
@@ -5000,16 +5001,39 @@ async fn live_fork_local_pins_scratch_during_upload_and_checks_format_gate() {
     Arc::into_inner(parent).unwrap().close().await;
 
     // Part 2 (#5262): block-device v3 root (`STORAGE_BLOCK_DEVICE_JOURNAL`) forked against a
-    // bucket gated below `STORAGE_BLOCK_DEVICE_JOURNAL` must fail synchronously with ENOTSUP,
-    // leave no child directory, and drop its scratch version.
+    // routed member bucket gated below `STORAGE_BLOCK_DEVICE_JOURNAL` (while the home bucket is
+    // on `CURRENT_STORAGE` per board 16921) must fail synchronously with ENOTSUP, leave no child
+    // directory, and drop its scratch version.
+    struct GatedMember(Arc<ObjectBucket>);
+    impl bucket_cell::object_bucket::Resolve<ObjectBucket> for GatedMember {
+        fn open<'a>(
+            &'a self,
+            _home: &'a ObjectBucket,
+            number: u16,
+        ) -> futures::future::BoxFuture<
+            'a,
+            std::result::Result<Arc<ObjectBucket>, bucket_cell::Error>,
+        > {
+            let found = (number == 2)
+                .then(|| Arc::clone(&self.0))
+                .ok_or(bucket_cell::Error::NoBucket(number));
+            Box::pin(async move { found })
+        }
+    }
     let gated_host = crate::Host::new();
+    let gated_home =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "home"));
+    bucket_cell::identity::format(&*gated_home, &Default::default()).await.unwrap();
     let gated_ratchet =
         bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_BLOCK_DEVICE_JOURNAL - 1);
-    let gated_bucket = Arc::new(
-        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "board-16541-5262")
-            .with_ratchet(gated_ratchet)
-            .unrouted(),
+    let gated_member = Arc::new(
+        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "member-2")
+            .with_ratchet(gated_ratchet),
     );
+    let gated_bucket = Arc::new(bucket_cell::object_bucket::RoutedBucket::new(
+        gated_home,
+        Arc::new(GatedMember(gated_member)),
+    ));
     let gated_url = format!("memory:///board-16541-5262-{:p}", Arc::as_ptr(&gated_bucket));
     crate::host_cell::use_bucket_on(&gated_host, &gated_url, Arc::clone(&gated_bucket));
 
@@ -5028,10 +5052,8 @@ async fn live_fork_local_pins_scratch_during_upload_and_checks_format_gate() {
     gated_parent.commit(Some(&blk_v3_root)).await.unwrap();
     gated_parent.make_uploaded().await.unwrap();
 
-    let gated_child_id = bucket_cell::layout::CellId {
-        tenant: gated_parent.cell().tenant,
-        id: gated_parent.cell().id + 82,
-    };
+    let gated_child_id =
+        bucket_cell::layout::CellId { tenant: gated_parent.cell().tenant, id: (2u64 << 48) | 82 };
     let gated_child_path = dir.path().join("gated-child");
     let gated_err = match gated_parent
         .fork_live_local(
@@ -5377,6 +5399,7 @@ async fn inspect_closed_cell_mid_take_ignores_late_unstated_segment() {
     let taking = bucket_cell::head::Taking {
         holder: 999,
         token: read.head().unwrap().unwrap().token,
+        wal: Some(bucket_cell::layout::new_wal_uuid_v7()),
         ..bucket_cell::head::Taking::default()
     };
     let held_b = bucket_cell::head::take(&*bucket, cell_id, read, &taking).await.unwrap();

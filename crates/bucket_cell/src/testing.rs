@@ -940,7 +940,12 @@ pub async fn take(
     holder: u64,
     token: u64,
 ) -> Result<crate::head::Held, crate::Error> {
-    let taking = crate::head::Taking { holder, token, ..crate::head::Taking::default() };
+    let taking = crate::head::Taking {
+        holder,
+        token,
+        wal: Some(layout::new_wal_uuid_v7()),
+        ..crate::head::Taking::default()
+    };
     crate::head::take(bucket, cell, crate::head::read(bucket, cell).await?, &taking).await
 }
 

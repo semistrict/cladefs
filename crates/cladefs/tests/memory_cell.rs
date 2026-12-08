@@ -52,6 +52,19 @@ impl Prefault for PausePrefault {
     }
 }
 
+/// Configures the process daemon's mandatory local POSIX WAL (board 16921) and starts serving
+/// VM connections on a Unix socket inside `dir`.
+fn serve_in(dir: &std::path::Path) -> std::path::PathBuf {
+    let daemon = cladefs::cladefsd::Daemon::process();
+    if daemon.wal().is_none() {
+        daemon.configure_wal(&dir.join("wal"), 64 << 10, 1).unwrap();
+    }
+    let socket = dir.join("cladefsd.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || cladefs::cladefsd::server::serve(listener));
+    socket
+}
+
 // board 8497: a window's pages the guest gave back, a balloon's inflation's, reclaimed, are
 // private no more, their memory emptied, the host's again: the guest reads the image there
 // again, as of the cell's last commit, and its next write makes a page private anew. A node no
@@ -66,9 +79,7 @@ fn reclaimed_pages_end_private_and_read_the_image() {
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("cladefsd.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || cladefs::cladefsd::server::serve(listener));
+    let socket = serve_in(dir.path());
     let ps = page_size();
     // Three nodes of the tree's, the last part of one.
     const PAGES: u64 = 400;
@@ -217,9 +228,7 @@ fn snapshot_window_writes_private_pages_reclaims_and_supports_subsequent_snapsho
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("cladefsd.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || cladefs::cladefsd::server::serve(listener));
+    let socket = serve_in(dir.path());
     let ps = page_size();
     const PAGES: u64 = 32;
     let size = PAGES * ps;
@@ -310,9 +319,7 @@ fn ephemeral_memory_cell_suspends_resumes_resuspends_and_deletes_without_bucket_
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("cladefsd.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || cladefs::cladefsd::server::serve(listener));
+    let socket = serve_in(dir.path());
     let ps = page_size();
     const PAGES: u64 = 32;
     let size = PAGES * ps;
@@ -470,9 +477,7 @@ fn apply_diff_files_overlays_sparse_diffs_and_preserves_base_holes() {
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("cladefsd.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || cladefs::cladefsd::server::serve(listener));
+    let socket = serve_in(dir.path());
     let ps = page_size();
     const PAGES: u64 = 32;
     let size = PAGES * ps;
@@ -562,9 +567,7 @@ fn lazy_memory_cell_node_map_warms_without_throwaway_ipc_read() {
             .map_or(0, |v| v.parse().unwrap())
     };
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("cladefsd.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || cladefs::cladefsd::server::serve(listener));
+    let socket = serve_in(dir.path());
     let ps = page_size();
     let pages = 32u64;
     let size = pages * ps;

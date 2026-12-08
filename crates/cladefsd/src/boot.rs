@@ -356,7 +356,13 @@ pub(super) async fn boot_embedded(
         // steps (warm-up, socket bind, FUSE mount) have succeeded, so reattached PVCs clear
         // `<C>head.wal = None` promptly even if no VM opens those cells on this host (board 16717,
         // board 16921).
-        crate::cells::spawn_wal_drainer(daemon, opened_wal);
+        #[cfg(madsim)]
+        let skip_drainer = daemon.skips_wal_drainer();
+        #[cfg(not(madsim))]
+        let skip_drainer = false;
+        if !skip_drainer {
+            crate::cells::spawn_wal_drainer(daemon, opened_wal);
+        }
 
         #[cfg(not(madsim))]
         if let Some((bound_control, tenants)) = bound_control {
@@ -2270,7 +2276,8 @@ mod tests {
         // 2. Storage gate >= 7 with `[wal].dir` omitted opens `<disks[0].path>/wal` and keeps the
         //    same WAL UUIDv7 across restart.
         let url = "memory:///boot-16921-default-wal";
-        let store = Arc::new(object_store::memory::InMemory::new());
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
         let d1 = Daemon::new();
         cladefs_core::host_cell::use_bucket_on(
             &d1.host,

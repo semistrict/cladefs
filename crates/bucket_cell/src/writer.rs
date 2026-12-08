@@ -381,7 +381,15 @@ impl<B: Bucket> Writer<B> {
         kms: &Arc<crate::keys::CachingKms>,
     ) -> Result<Self, Error> {
         let read = head::read(&*bucket, cell).await?;
-        let taking = head::Taking { holder, token, ..head::Taking::default() };
+        // Direct bucket writers upload straight to cold storage without writing a local WAL; pass
+        // a fresh WAL identity so taking a cleanly detached (`head.wal == None`) `Fsync::Wal` cell
+        // succeeds while still refusing attached foreign WALs (`Error::WalHeld`).
+        let taking = head::Taking {
+            holder,
+            token,
+            wal: Some(layout::new_wal_uuid_v7()),
+            ..head::Taking::default()
+        };
         let (held, keys) = crate::keys::taking(&*bucket, kms, cell, read, taking).await?;
         let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
         Self::holding(bucket, cell, held, None, ring, Open::Eager).await
@@ -398,7 +406,12 @@ impl<B: Bucket> Writer<B> {
     ) -> Result<Self, Error> {
         let kms = crate::keys::testing::host_kms();
         let read = head::read(&*bucket, cell).await?;
-        let taking = head::Taking { holder, token, ..head::Taking::default() };
+        let taking = head::Taking {
+            holder,
+            token,
+            wal: Some(layout::new_wal_uuid_v7()),
+            ..head::Taking::default()
+        };
         let (held, keys) = crate::keys::taking(&*bucket, &kms, cell, read, taking).await?;
         let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
         Self::holding(bucket, cell, held, None, ring, Open::Lazy).await

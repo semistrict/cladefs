@@ -242,6 +242,10 @@ pub struct Daemon {
     /// Number of times `kept_or_open` opened a version/kept cell store (TASK-549, board 2494).
     #[cfg(test)]
     pub(super) kept_opens: AtomicU64,
+    /// MadSim shadow-boot hook (`reopen.rs`): suppress the background startup WAL drainer so the
+    /// shadow daemon's post-boot part-cache snapshot sees untouched on-disk state before cells open.
+    #[cfg(madsim)]
+    skip_wal_drainer: AtomicBool,
 }
 
 // SAFETY: Every field of `Daemon` is `Send + Sync`, verified exhaustively by
@@ -329,6 +333,8 @@ const _: () = {
             pending_unborn_deletes,
             #[cfg(test)]
             kept_opens,
+            #[cfg(madsim)]
+            skip_wal_drainer,
         } = d;
         assert_send_sync(host);
         assert_send_sync(serving);
@@ -403,6 +409,8 @@ const _: () = {
         assert_send_sync(pending_unborn_deletes);
         #[cfg(test)]
         assert_send_sync(kept_opens);
+        #[cfg(madsim)]
+        assert_send_sync(skip_wal_drainer);
     }
 };
 
@@ -489,6 +497,8 @@ impl Daemon {
             pending_unborn_deletes: Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             kept_opens: AtomicU64::new(0),
+            #[cfg(madsim)]
+            skip_wal_drainer: AtomicBool::new(false),
         });
         server::register_daemon(&daemon);
         // cladefs: a cell made here whose head was made after its last opening here closed,
@@ -518,6 +528,18 @@ impl Daemon {
     /// Persistent RFC 9562 UUIDv7 of this daemon's open POSIX WAL, if configured (board 16717).
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.wal.get().map(|wal| wal.id())
+    }
+
+    /// MadSim shadow-boot hook (`reopen.rs`): suppress the background startup WAL drainer during
+    /// `boot_embedded` so boot-time part-cache snapshots see untouched disk state before opens.
+    #[cfg(madsim)]
+    pub fn skip_wal_drainer(&self) {
+        self.skip_wal_drainer.store(true, Ordering::Release);
+    }
+
+    #[cfg(madsim)]
+    pub(super) fn skips_wal_drainer(&self) -> bool {
+        self.skip_wal_drainer.load(Ordering::Acquire)
     }
 
     /// Installs the opened POSIX WAL and its directory descriptor for periodic `fstatvfs` sampling

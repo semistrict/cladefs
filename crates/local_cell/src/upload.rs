@@ -5476,8 +5476,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if local_epoch_before_replay > cold_acked && !local_covered_by_wal {
             self.wal_cold_floor
                 .store(local_epoch_before_replay, std::sync::atomic::Ordering::Release);
-            self.progress().wanted = true;
-            self.wake.notify_one();
+            if self.options.upload_closed {
+                self.progress().wanted = true;
+                self.wake.notify_one();
+            }
         }
         open_cell.enable_wal_capture();
 

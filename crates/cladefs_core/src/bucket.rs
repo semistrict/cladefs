@@ -2296,7 +2296,7 @@ mod tests {
             let data = pattern(sequence as u8, 2 * BLOCK);
             write(&open_cell, sequence, &data).await;
             written.push((sequence, data));
-            open_cell.commit_ordered(Some(format!("root {sequence}").as_bytes())).await.unwrap();
+            open_cell.commit_barrier(Some(format!("root {sequence}").as_bytes())).await.unwrap();
         }
         open_cell.flush().await.unwrap();
         // Out of reach: the open cell holds what it committed, the bucket nothing of it.
@@ -4553,11 +4553,15 @@ mod tests {
         // The first host's, through a gate of its own.
         let dying = Arc::new(Gated::over(memory));
         let lost = dir.path().join("lost");
+        let first_opts = local_cell::upload::Options {
+            wal: Some(local_cell::posix_wal::PosixWal::open_in_memory()),
+            ..idle()
+        };
         let first = kept_in(
             &lost,
             (1 << 30, None),
             &Arc::new(ObjectBucket::new(dying.clone(), "").unrouted()),
-            idle(),
+            first_opts,
         )
         .await;
         let first = first.unwrap();
@@ -4567,7 +4571,7 @@ mod tests {
         // A commit its log holds, durable on its disk alone, as its host dies: restarted with its
         // disk as it was, reaching the bucket again; what it had going does nothing more.
         write(&first, 2, &pattern(2, BLOCK)).await;
-        first.commit_ordered(Some(b"local")).await.unwrap();
+        first.commit_barrier(Some(b"local")).await.unwrap();
         first.flush().await.unwrap();
         let path = dir.path().join("first");
         restart(&lost, &path);
@@ -4576,7 +4580,12 @@ mod tests {
         naming(&path, &bucket);
 
         // The cell moves to another host, which takes it, as the bucket has it.
-        let taken = kept_in(dir.path().join("taken"), (1 << 30, Some(cell)), &bucket, idle()).await;
+        let taken_opts = local_cell::upload::Options {
+            wal: Some(local_cell::posix_wal::PosixWal::open_in_memory()),
+            ..idle()
+        };
+        let taken =
+            kept_in(dir.path().join("taken"), (1 << 30, Some(cell)), &bucket, taken_opts).await;
         let taken = taken.unwrap();
         assert_eq!(taken.root(), Ok(b"before".to_vec()));
         // Its writer's fence moved the cell past no commit: the first's log follows it still.

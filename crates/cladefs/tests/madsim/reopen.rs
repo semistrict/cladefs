@@ -1121,7 +1121,8 @@ async fn shadowed(
         |b| b.name(format!("shadow {number}")).ip(ip),
         move || {
             let (seat, root, home) = (seat.clone(), root.clone(), Home::Shared(bucket.clone()));
-            async move { crate::boot_at(seat, &root, home, KEPT).await }
+            let kept = Kept { skip_wal_drainer: true, ..KEPT };
+            async move { crate::boot_at(seat, &root, home, kept).await }
         },
     );
     host_fs::copy_disk(world.host, shadow.id());

@@ -3434,11 +3434,13 @@ mod tests {
         );
         assert_eq!(crate::Error::from(err).errno(), Some(Errno::ENOTSUP));
 
-        // 2. At storage=2, `Kind::RemovedFxfs` writes cell directory v19 and bucket layout v36.
-        let fxfs_path = dir.path().join("fxfs-v2");
-        let fxfs = create_unmade_on(
+        // 2. At storage=2, writable opens of `Kind::RemovedFxfs` are also refused with
+        //    `FormatGated` requiring `STORAGE_WAL` (7) (board 16921). Seed a pre-existing
+        //    storage=2 (layout v36) cell directly in the bucket to verify upgrade recovery.
+        let fxfs_blocked = dir.path().join("fxfs-v2-blocked");
+        let fxfs_err = create_unmade_on(
             &host,
-            &fxfs_path,
+            &fxfs_blocked,
             MIB,
             new(),
             cell::Kind::RemovedFxfs,
@@ -3446,55 +3448,78 @@ mod tests {
             keeping.clone(),
         )
         .await
-        .unwrap();
-        upload::blocking(|| fxfs.made()).unwrap();
-        let fxfs_cell = fxfs.local.description().cell;
-        let store_v2 =
-            host_fs::may_block(|| host_fs::read_to_string(fxfs_path.join("store")).unwrap());
+        .err()
+        .expect("storage=2 must refuse writable opens below STORAGE_WAL");
         assert!(
-            store_v2.starts_with("cladefs cell directory 19\n"),
-            "storage=2 must write v19 store: {store_v2}"
+            matches!(
+                fxfs_err,
+                Failure::Bucket(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_WAL,
+                    gated: 2,
+                })
+            ),
+            "unexpected error: {fxfs_err:#}"
         );
+
+        let seed_v2 = Arc::new(
+            bucket_cell::object_bucket::ObjectBucket::from_url(&url)
+                .unwrap()
+                .with_ratchet(bucket_cell::testing::ratchet_at(2))
+                .unrouted(),
+        );
+        let fxfs_cell = new_alone();
         let ext = storage_device::ExtentId::new(fxfs_cell.id, 1);
-        fxfs.local.write(ext, 0, &[0x5a; 4096]).await.unwrap();
-        fxfs.local.commit(None).await.unwrap();
-        // Its head created behind its opening (board 16305).
-        fxfs.uploader.born().await.unwrap();
+        bucket_cell::lifecycle::create(&*seed_v2, fxfs_cell, 0).await.unwrap();
+        let kms = crate::bucket::kms_on(&host).unwrap();
+        let writer_v2 = bucket_cell::Writer::open_under(seed_v2.clone(), fxfs_cell, (1, 0), &kms)
+            .await
+            .unwrap();
+        let mut chain = writer_v2.chain();
+        let seg = bucket_cell::SegmentBuilder::from(bucket_cell::Commit {
+            tag: 1,
+            extents: vec![(ext, vec![0x5a; 4096])],
+            capacity: Some(MIB),
+            next_sequence: 2,
+            ..Default::default()
+        })
+        .close(&mut chain)
+        .frame_as(writer_v2.keys().encrypting(), writer_v2.framing());
+        let id = writer_v2.add_segment(seg).unwrap();
+        writer_v2.upload(id).await.unwrap();
+        writer_v2.acknowledge().await.unwrap();
+        drop(writer_v2);
         let head_v2 = seed.get(&layout::head(fxfs_cell)).await.unwrap();
         assert_eq!(
             u32::from_le_bytes(head_v2.bytes[..4].try_into().unwrap()),
             FORMAT_STORAGE_V2,
             "storage=2 must write v36 bucket Head"
         );
-        // Simulate crash without flushing/uploading the latest ordered WAL commit cleanly.
-        let fxfs_uploader = fxfs.uploader;
-        let fxfs_local = fxfs.local;
-        drop(fxfs_uploader);
-        host_fs::may_block(|| drop(fxfs_local));
 
-        // 3. Ratchet bucket + host to storage=3.
-        let v3_gates = formats::Gates {
-            storage: STORAGE_DISK_KIND,
+        // 3. Ratchet bucket + host to `STORAGE_WAL` (7).
+        let wal_gates = formats::Gates {
+            storage: layout::STORAGE_WAL,
             removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
         };
         seed.put(
             layout::FORMATS,
-            v3_gates.encode().into(),
+            wal_gates.encode().into(),
             bucket_cell::bucket::PutMode::Overwrite,
         )
         .await
         .unwrap();
-        host.bucket_host().ratchet().advance(v3_gates).unwrap();
+        host.bucket_host().ratchet().advance(wal_gates).unwrap();
         // Refresh cached foreign bucket ratchets via the production poller path (review 288 #1653).
         poll_cached_gates_on(&host).await;
 
-        // 4. Recover the v19/v36 `Kind::RemovedFxfs` cell after upgrade and verify its data survived.
+        // 4. Take and recover the pre-existing v36 `Kind::RemovedFxfs` cell after upgrade and
+        //    verify its data survived.
+        let fxfs_path = dir.path().join("fxfs-v2");
         let recovered = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
             .for_host()
-            .open(&fxfs_path)
+            .create_kept(&fxfs_path, MIB, CellOf::Named(fxfs_cell), &url)
             .await
             .unwrap();
-        assert_eq!(recovered.kind(), Some(cell::Kind::RemovedFxfs));
         let mut buf = vec![0u8; 4096];
         recovered
             .read(ext, 0, &mut [crate::VolatileSliceMut::from(buf.as_mut_slice())])
@@ -3503,9 +3528,9 @@ mod tests {
         assert_eq!(buf, vec![0x5a; 4096]);
         recovered.close().await;
 
-        // 5. Creating `Kind::Disk` now succeeds, writes cell directory v20 + bucket Head v37,
+        // 5. Creating `Kind::Disk` now succeeds, writes cell directory v20 + bucket Head v40,
         //    and reopens as `Kind::Disk`.
-        let disk_path = dir.path().join("disk-v3");
+        let disk_path = dir.path().join("disk-v7");
         let disk = create_unmade_on(
             &host,
             &disk_path,
@@ -3519,23 +3544,23 @@ mod tests {
         .unwrap();
         upload::blocking(|| disk.made()).unwrap();
         let disk_cell = disk.local.description().cell;
-        let store_v3 =
+        let store_v7 =
             host_fs::may_block(|| host_fs::read_to_string(disk_path.join("store")).unwrap());
         assert!(
-            store_v3.starts_with("cladefs cell directory 20\n"),
-            "storage=3 must write v20 store: {store_v3}"
+            store_v7.starts_with("cladefs cell directory 20\n"),
+            "storage=7 must write v20 store: {store_v7}"
         );
-        assert!(store_v3.contains("\nkind disk\n"), "v20 store must record kind disk: {store_v3}");
+        assert!(store_v7.contains("\nkind disk\n"), "v20 store must record kind disk: {store_v7}");
         // Its head created behind its opening (board 16305).
         disk.uploader.born().await.unwrap();
-        let head_v3 = seed.get(&layout::head(disk_cell)).await.unwrap();
+        let head_v7 = seed.get(&layout::head(disk_cell)).await.unwrap();
         assert_eq!(
-            u32::from_le_bytes(head_v3.bytes[..4].try_into().unwrap()),
-            layout::format_for_storage(layout::STORAGE_DISK_KIND),
-            "storage=3 must write v37 bucket Head"
+            u32::from_le_bytes(head_v7.bytes[..4].try_into().unwrap()),
+            layout::format_for_storage(layout::STORAGE_WAL),
+            "storage=7 must write v40 bucket Head"
         );
         assert_eq!(
-            layout::Head::decode(disk_cell, &head_v3.bytes).unwrap().kind,
+            layout::Head::decode(disk_cell, &head_v7.bytes).unwrap().kind,
             Some(cell::Kind::Disk)
         );
         disk.close().await;
@@ -3814,9 +3839,27 @@ mod tests {
             STORAGE_DISK_KIND,
             "reopened ephemeral disk in storage-3 bucket must report storage 3"
         );
+
+        // Live ratchet 3 -> 4 updates an already-open cell without reopening.
+        let v4_gates = formats::Gates {
+            storage: STORAGE_BLOCK_DEVICE_JOURNAL,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        };
+        eph_seed
+            .put(layout::FORMATS, v4_gates.encode().into(), bucket_cell::bucket::PutMode::Overwrite)
+            .await
+            .unwrap();
+        poll_cached_gates_on(&host).await;
+        assert_eq!(
+            reopened_eph.storage_version(),
+            STORAGE_BLOCK_DEVICE_JOURNAL,
+            "open cell must reflect live storage 3->4 ratchet without reopening"
+        );
         reopened_eph.close().await;
 
-        // 2. Bucket-backed writable cell opened at storage 3 updates live to 4 on ratchet.
+        // 2. Bucket-backed writable open against a foreign storage-3 bucket must consult that
+        //    bucket's ratchet (not the host home ratchet at CURRENT_STORAGE) and refuse with
+        //    FormatGated requiring STORAGE_WAL (7) until ratcheted (board 16921).
         let live_path = dir.path().join("live-disk");
         let live_url = bucket_for_on(&host, &live_path).unwrap();
         ensure_bucket_dir(&live_url);
@@ -3825,27 +3868,37 @@ mod tests {
             .put(layout::FORMATS, v3_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
             .await
             .unwrap();
+        let err = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
+            .for_host()
+            .create_kind(&live_path, MIB, new(), cell::Kind::Disk)
+            .await
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(
+            err.format_gated(),
+            Some(("storage", layout::STORAGE_WAL, STORAGE_DISK_KIND)),
+            "foreign storage-3 bucket must refuse writable open with FormatGated, got {err:#}"
+        );
+
+        let wal_gates = formats::Gates {
+            storage: layout::STORAGE_WAL,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        };
+        live_seed
+            .put(
+                layout::FORMATS,
+                wal_gates.encode().into(),
+                bucket_cell::bucket::PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+        poll_cached_gates_on(&host).await;
         let live_cell = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
             .for_host()
             .create_kind(&live_path, MIB, new(), cell::Kind::Disk)
             .await
             .unwrap();
-        assert_eq!(live_cell.storage_version(), STORAGE_DISK_KIND);
-
-        let v4_gates = formats::Gates {
-            storage: STORAGE_BLOCK_DEVICE_JOURNAL,
-            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
-        };
-        live_seed
-            .put(layout::FORMATS, v4_gates.encode().into(), bucket_cell::bucket::PutMode::Overwrite)
-            .await
-            .unwrap();
-        poll_cached_gates_on(&host).await;
-        assert_eq!(
-            live_cell.storage_version(),
-            STORAGE_BLOCK_DEVICE_JOURNAL,
-            "open writable cell must reflect live storage 3->4 ratchet without reopening"
-        );
+        assert_eq!(live_cell.storage_version(), layout::STORAGE_WAL);
         live_cell.close().await;
 
         tokio::task::spawn_blocking(move || drop(host)).await.unwrap();

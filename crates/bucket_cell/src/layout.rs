@@ -2613,7 +2613,8 @@ impl Record {
                 Fsync::Replicated => true,
                 Fsync::Wal => {
                     record.epoch == 0
-                        || (record.opened.is_none()
+                        || (record.epoch == 1
+                            && record.opened.is_none()
                             && record.legacy.is_none()
                             && record.paths_from <= 1)
                 }
@@ -3949,6 +3950,13 @@ mod tests {
             decoded(&converted_post_state, Some(Fsync::Wal)),
             Ok(Some(Fsync::Wal)),
             "Fsync::Wal remains valid once state clears legacy on a converted 38 head"
+        );
+        let promoted_ephemeral =
+            Head { epoch: 2, opened: None, legacy: None, paths: Paths::NEW, ..made.clone() };
+        assert_eq!(
+            decoded(&promoted_ephemeral, Some(Fsync::Wal)),
+            Ok(Some(Fsync::Wal)),
+            "Fsync::Wal is valid when taking a promoted ephemeral cell (epoch >= 2, opened None)"
         );
         assert_eq!(decoded(&converted, None), Ok(None));
 

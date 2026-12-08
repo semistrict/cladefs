@@ -78,6 +78,9 @@ struct Kept {
     /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
     /// so that they evict.
     cache_bytes: Option<u64>,
+    /// Suppress the background startup WAL drainer on shadow daemons (`reopen.rs`) so boot-time
+    /// part-cache snapshots see untouched disk state before cells open.
+    skip_wal_drainer: bool,
 }
 
 impl Kept {
@@ -88,6 +91,7 @@ impl Kept {
         ephemeral: false,
         more_shards: 0,
         cache_bytes: None,
+        skip_wal_drainer: false,
     };
 
     /// Local disk part cache without peer sharing.
@@ -264,6 +268,9 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     node_local::env::set_vars(env_vars);
     let daemon = cladefs::cladefsd::Daemon::new();
     set_daemon(daemon.clone());
+    if kept.skip_wal_drainer {
+        daemon.skip_wal_drainer();
+    }
     if let Some(bucket) = shared {
         daemon.use_bucket(bucket);
     }
@@ -2534,7 +2541,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     let mut inherited = Vec::new();
     // Set once `host_fs::lose` permanently destroys a host's WAL volume (board 16921, review 979
     // #5525): only then may `try_take_with_wal_drop` fall back to `force_drop_wal`.
-    let mut disk_lost = false;
+    let disk_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
     for round in 0..ROUNDS {
         restart(std::mem::take(&mut killed)).await;
         // The disks failing once the cell is made: its making is not what the profile tries.
@@ -2563,7 +2570,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         if peers && madsim::rand::thread_rng().gen_bool(0.5) {
             meanwhile.extend(reshuffle_peers(&manager, 3));
         }
-        let allow_wal_drop = disk_lost;
+        let allow_wal_drop = disk_lost.load(std::sync::atomic::Ordering::Acquire);
         let host = (round % 3) as usize;
         if let Some(cell) = cell {
             let taking = async move {
@@ -2597,6 +2604,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                 host,
                 told: &told,
                 restarts: &restarts,
+                disk_lost: &disk_lost,
             };
             meanwhile.extend(workloads::during(&at));
         }
@@ -2645,7 +2653,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                     if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
                         log::info!("host {}: its disk lost", host + 1);
                         host_fs::lose(nodes[host].id());
-                        disk_lost = true;
+                        disk_lost.store(true, std::sync::atomic::Ordering::Release);
                     }
                     killed.push(nodes[host].clone());
                 }
@@ -2685,7 +2693,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         Ok::<_, cladefs::Errno>(())
     });
     healing.await.unwrap().map_err(|errno| format!("lifting the limits: {errno:?}"))?;
-    let allow_wal_drop = disk_lost;
+    let allow_wal_drop = disk_lost.load(std::sync::atomic::Ordering::Acquire);
     manager
         .spawn(
             async move { try_take_with_wal_drop(1, cell, token_of(ROUNDS), allow_wal_drop).await },

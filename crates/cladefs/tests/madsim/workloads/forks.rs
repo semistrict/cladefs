@@ -551,6 +551,8 @@ struct Plan {
     after: Duration,
     /// Where its host's kill and start again run, which the heal waits for.
     restarts: Arc<super::Restarts>,
+    /// Set when `abandoned` permanently wipes a host's disk and WAL (`host_fs::lose`).
+    disk_lost: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Plan {
@@ -732,6 +734,7 @@ impl Plan {
             let dies = Duration::from_micros(1u64 << rng.gen_range(10..19u32));
             (dies, Duration::from_millis(rng.gen_range(200..1500)), rng.gen_range(0..300))
         };
+        let disk_lost = Arc::clone(&self.disk_lost);
         self.restarts.spawn(async move {
             madsim::time::sleep(dies).await;
             // Its disk lost only if down still: another step's restart may have started it again as
@@ -739,6 +742,7 @@ impl Plan {
             match node_local::kill(id).await {
                 true => {
                     host_fs::lose(id);
+                    disk_lost.store(true, std::sync::atomic::Ordering::Release);
                     log::info!("host {}: killed as it forked, its disk lost", target + 1);
                 }
                 false => {
@@ -1072,6 +1076,7 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
                 forks: forks.clone(),
                 after,
                 restarts: round.restarts.clone(),
+                disk_lost: round.disk_lost.clone(),
             };
             round.manager.spawn(async move {
                 madsim::time::sleep(begun).await;

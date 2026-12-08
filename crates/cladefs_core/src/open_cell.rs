@@ -1675,6 +1675,13 @@ impl OpenCell {
         self.commit_with(root, Commit::Ordered).await
     }
 
+    /// Commits a local ordering barrier without waiting for POSIX WAL attachment or cold upload
+    /// (for tests exercising unborn/offline local commits before `<C>head` lands).
+    #[cfg(test)]
+    pub(crate) async fn commit_barrier(&self, root: Option<&[u8]>) -> Result<()> {
+        self.commit_request(root, None, CommitRequest::Barrier).await
+    }
+
     /// Like [`OpenCell::commit_ordered`], atomically setting the cell's durable capacity to
     /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689).
     pub async fn commit_ordered_with_capacity(

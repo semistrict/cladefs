@@ -2098,7 +2098,7 @@ async fn uploader_with_upload_closed_false_wakes_when_background_framing_complet
 #[tokio::test(flavor = "multi_thread")]
 async fn routed_member_cell_upload_must_respect_member_storage_gate() {
     use bucket_cell::bucket::Bucket as _;
-    use bucket_cell::layout::{self, FORMAT_STORAGE_V1};
+    use bucket_cell::layout;
     use bucket_cell::object_bucket::{Resolve, RoutedBucket};
     use std::collections::BTreeMap;
 
@@ -2170,12 +2170,50 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
         relocate: false,
         ..test_opts()
     };
+    // Board 16921: writable opens require `STORAGE_WAL` (7); even though the home bucket is on
+    // `CURRENT_STORAGE`, opening a cell in storage-1 member bucket 2 must consult the member
+    // bucket's gate and refuse with `FormatGated`.
+    let err = open(recovering, cell_opts.clone(), routed.clone(), (1, upload_opts.clone()), &host)
+        .await
+        .map(drop)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Failure::Bucket(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_WAL,
+                gated: 1,
+            })
+        ),
+        "storage-1 member bucket must refuse writable open with FormatGated, got {err:?}"
+    );
+
+    // Once member bucket 2 is ratcheted to `STORAGE_WAL`, opening and uploading both a small
+    // segment and a large own-extent succeed and encode at layout 40 (`format_for_storage`).
+    let wal_gates = formats::Gates {
+        storage: layout::STORAGE_WAL,
+        removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+    };
+    member
+        .put(layout::FORMATS, wal_gates.encode().into(), bucket_cell::bucket::PutMode::Overwrite)
+        .await
+        .unwrap();
+    member.ratchet().advance(wal_gates).unwrap();
+    assert_eq!(routed.storage_for(MEMBER_CELL).await.unwrap(), layout::STORAGE_WAL);
+
+    let dir2 = blocking(|| {
+        let sub = tmp.path().join("ratcheted");
+        host_fs::create_dir(&sub).unwrap();
+        let dir = crate::HostDir::new_on(&local_host, &sub).unwrap();
+        LocalCell::make(&dir, description, Some("memory:///member-ratchet"), None).unwrap();
+        dir
+    });
+    let recovering = blocking(|| LocalCell::recover_unmade(dir2).unwrap());
     let (cell, uploader) =
-        open(recovering, cell_opts, routed.clone(), (1, upload_opts), &host).await.unwrap();
+        open(recovering, cell_opts, routed.clone(), (2, upload_opts), &host).await.unwrap();
     blocking(|| cell.made().unwrap());
 
-    // Write both a small extent (stored in a segment object) and a large extent (stored in an
-    // own-extent object), commit, and upload both to the storage-1 member bucket.
     let small = ExtentId::new(MEMBER_CELL.id, 1);
     let large = ExtentId::new(MEMBER_CELL.id, 2);
     cell.write(small, 0, &[0x11u8; BLOCK]).await.unwrap();
@@ -2186,8 +2224,7 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
     uploader.close().await;
     cell.close().await.unwrap();
 
-    // Every segment footer and own-extent footer uploaded into the storage-1 member bucket must be
-    // encoded at v35 (`FORMAT_STORAGE_V1`), not v36.
+    let expected_format = layout::format_for_storage(layout::STORAGE_WAL);
     let all = member.list(&MEMBER_CELL.prefix()).await.unwrap();
     let mut checked_segments = 0usize;
     let mut checked_own = 0usize;
@@ -2200,9 +2237,9 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
                 let footer = &obj.bytes[range.start as usize..range.end as usize];
                 let version: u32 = layout::decode(&footer[..4]).unwrap();
                 assert_eq!(
-                    version, FORMAT_STORAGE_V1,
-                    "segment {} uploaded into storage-1 member bucket has footer v{version} \
-                     instead of v{FORMAT_STORAGE_V1}",
+                    version, expected_format,
+                    "segment {} uploaded into ratcheted member bucket has footer v{version} \
+                     instead of v{expected_format}",
                     meta.key
                 );
                 checked_segments += 1;
@@ -2214,9 +2251,9 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
                 let footer = &obj.bytes[range.start as usize..range.end as usize];
                 let version: u32 = layout::decode(&footer[..4]).unwrap();
                 assert_eq!(
-                    version, FORMAT_STORAGE_V1,
-                    "own-extent {} uploaded into storage-1 member bucket has footer v{version} \
-                     instead of v{FORMAT_STORAGE_V1}",
+                    version, expected_format,
+                    "own-extent {} uploaded into ratcheted member bucket has footer v{version} \
+                     instead of v{expected_format}",
                     meta.key
                 );
                 checked_own += 1;

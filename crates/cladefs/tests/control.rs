@@ -181,7 +181,7 @@ fn cells_through_the_control_api() {
             uploaded: 1,
             pending_upload_bytes: 0,
             oldest_pending_ms: 0,
-            fsync: FsyncLevel::Ordered.into(),
+            fsync: FsyncLevel::Wal.into(),
             ephemeral: false,
             // Never placed: the daemon's placement's, CLADEFSD_TOKEN (board 13879).
             placement_token: 1,

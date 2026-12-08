@@ -51,14 +51,18 @@ fn daemon(dir: &Path) -> (KillOnDrop, PathBuf) {
 
 /// The cell `cell`, closed by `daemon` as its VM process went, then `daemon` killed: its VM's
 /// next connection waiting for that close (the cell table's `writers_wait_for_closing`), the
-/// daemon then dying, as a crash kills it, nothing flushed past what its close did; and the
-/// daemon started again for the next round.
-fn closed_then_crashed(dir: &Path, daemon: &mut (KillOnDrop, PathBuf), cell: CellId) {
+/// daemon then dying, as a crash kills it, nothing flushed past what its close did.
+fn kill_after_close(daemon: &mut (KillOnDrop, PathBuf), cell: CellId) {
     let waited = CellClient::connect_cell(&daemon.1, cell).unwrap();
     daemon.0.0.kill().unwrap();
     daemon.0.0.wait().unwrap();
     drop(waited);
     std::fs::remove_file(&daemon.1).unwrap();
+}
+
+/// [`kill_after_close`], then restarting the daemon for the next round.
+fn closed_then_crashed(dir: &Path, daemon: &mut (KillOnDrop, PathBuf), cell: CellId) {
+    kill_after_close(daemon, cell);
     *daemon = self::daemon(dir);
 }
 
@@ -114,8 +118,22 @@ async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
             last.push((extent, data));
         }
         drop(client);
-        closed_then_crashed(dir.path(), &mut daemon, cell);
-        let opened = OpenCell::open(&path).await.unwrap();
+        kill_after_close(&mut daemon, cell);
+        // Attach the crashed daemon's POSIX WAL directly in this separate process so all 20
+        // WAL-backed ordered commits replay and upload cleanly before restarting the daemon.
+        let wal = local_cell::posix_wal::PosixWal::open(
+            dir.path().join("wal"),
+            local_cell::posix_wal::WalOptions {
+                segment_bytes: 64 << 10,
+                preallocate_segments: 1,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut opening = cladefs::Opening::here().unwrap();
+        opening.keeping.wal = Some(wal);
+        let opened = opening.open(&path).await.unwrap();
         for (extent, data) in &last {
             let mut read = vec![0; data.len()];
             let found = opened.read(*extent, 0, &mut [VolatileSliceMut::from(&mut read[..])]).await;
@@ -123,6 +141,7 @@ async fn ordered_commits_are_whole_in_another_process_once_their_vm_goes() {
         }
         sequence = opened.info().unwrap().next_sequence.max(sequence);
         opened.close().await;
+        daemon = self::daemon(dir.path());
     }
 }
 

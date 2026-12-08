@@ -56,6 +56,8 @@ pub(crate) struct Round<'a> {
     pub told: &'a Arc<Told>,
     /// Where its steps' kills and starts again run, which the heal waits for.
     pub restarts: &'a Arc<Restarts>,
+    /// Set whenever a workload step permanently destroys a host's disk and WAL (`host_fs::lose`).
+    pub disk_lost: &'a Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The attrition healed, its last host (1) having taken the cell, as its families see it.

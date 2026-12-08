@@ -219,7 +219,16 @@ impl Session {
         // Its interval never runs out: the writer asks for what it commits.
         let never: Clock = Arc::new(|_| futures::future::pending().boxed());
         let spawn: Spawn = Arc::new(|task| drop(shuttle::future::spawn(task)));
-        let options = Options { token: holder, ..Options::default() };
+        let wal = shuttle::future::block_on(crate::posix_wal::PosixWal::open_with_store(
+            crate::posix_wal::MemWalStore::new(),
+            crate::posix_wal::WalOptions {
+                segment_bytes: 1 << 20,
+                preallocate_segments: 0,
+                max_bytes: None,
+            },
+        ))
+        .unwrap();
+        let options = Options { token: holder, wal: Some(wal), ..Options::default() };
         let uploader = Shared::new_on(
             None,
             options,
