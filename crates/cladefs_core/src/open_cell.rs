@@ -1402,13 +1402,13 @@ impl OpenCell {
         if !self.fetcher.keeps_parts() || self.local.keys().is_revoked() || self.is_public() {
             return;
         }
-        let _ = crate::evidence::start_cell_prediction(
+        drop(crate::evidence::start_cell_prediction(
             &self.host,
             self.cell(),
             self.bucket.clone(),
             self.local.keys().clone(),
             self.fetcher.runtime(),
-        );
+        ));
     }
 
     /// Opens a persistent boot read-evidence handle for this disk cell (recording logical reads
