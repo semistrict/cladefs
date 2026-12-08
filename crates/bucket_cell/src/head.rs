@@ -570,6 +570,18 @@ pub async fn take(
                 // A cell never opened, nothing to carry: its first claim opens it at once.
                 next.opened = Some(epoch);
             } else {
+                if !taking.for_promotion
+                    && next.opened.is_none()
+                    && next.legacy.is_none()
+                    && next.paths.from <= 1
+                    && let Some((state_epoch, _)) = head.state
+                {
+                    // Backfill `opened` for cells promoted by an earlier layout-39/40 build whose
+                    // cutover wrote a state without setting `Record::opened`, so persisting
+                    // `level = Some(Fsync::Wal)` decodes cleanly on unmodified storage-7 builds
+                    // (review 981 #5537).
+                    next.opened = Some(state_epoch);
+                }
                 #[cfg(feature = "full")]
                 {
                     opens_later = !taking.for_promotion;
@@ -1246,5 +1258,64 @@ mod tests {
         let final_head = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();
         assert_eq!(final_head.epoch, replacement_epoch, "replacement writer must remain unfenced");
         assert_eq!(final_head.holder, 4);
+    }
+
+    /// Review 981 #5537: taking a cell promoted by an earlier layout-39/40 build (whose cutover
+    /// wrote a state at epoch 1 with `Record::opened == None`) under `Fsync::Wal` backfills
+    /// `opened = Some(state_epoch)` so the resulting layout-40 record decodes cleanly under
+    /// unmodified storage-7 decoders (mixed-version / rollback safe).
+    #[test]
+    fn wal_take_on_legacy_promoted_cell_backfills_opened_for_rollback_compat() {
+        let bucket = SimBucket::new();
+        let wal_id = layout::new_wal_uuid_v7();
+        let legacy_promoted_record = Head {
+            format: layout::FORMAT.current,
+            epoch: 1,
+            holder: 7,
+            token: 5,
+            kind: Some(Kind::Disk),
+            opened: None,
+            legacy: None,
+            paths: layout::Paths::NEW,
+            ..Head::default()
+        };
+        let record_bytes = layout::Record::of(&legacy_promoted_record).encode();
+        bucket.served(bucket::create(&*bucket, &layout::head(CELL), record_bytes)).0.unwrap();
+        let state = layout::EpochState {
+            epoch: 1,
+            end: 1,
+            closed_end: 0,
+            runs: Vec::new(),
+            ..layout::EpochState::default()
+        };
+        let (_, state_bytes) = state.encode_for_storage(layout::STORAGE_WAL).unwrap();
+        bucket.served(bucket::create(&*bucket, &layout::state(CELL, 1, 0), state_bytes)).0.unwrap();
+
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let taken = bucket
+            .served(take(
+                &*bucket,
+                CELL,
+                found,
+                &Taking {
+                    holder: 8,
+                    token: 6,
+                    kind: Some(Kind::Disk),
+                    wal: Some(wal_id),
+                    level: Some(layout::Fsync::Wal),
+                    ..Taking::default()
+                },
+            ))
+            .0
+            .unwrap();
+        assert_eq!(taken.head.epoch, 2);
+        assert_eq!(taken.head.opened, Some(1));
+        assert_eq!(taken.head.level, Some(layout::Fsync::Wal));
+
+        // Raw record bytes must round-trip through the strict unmodified `Record::decode`.
+        let raw = bucket.served(bucket::get(&*bucket, &layout::head(CELL))).0.unwrap().unwrap();
+        let decoded = layout::Record::decode(CELL, &raw.bytes).unwrap();
+        assert_eq!(decoded.opened, Some(1));
+        assert_eq!(decoded.level, Some(layout::Fsync::Wal));
     }
 }

@@ -534,7 +534,10 @@ impl Versions {
             std::env::set_var("CLADEFSD_TOKEN", "1");
         }
         let dir = tempfile::tempdir().unwrap();
-        crate::Daemon::process().configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
+        let daemon = crate::Daemon::process();
+        if daemon.wal().is_none() {
+            daemon.configure_wal(&dir.path().join("wal"), 64 << 10, 1).unwrap();
+        }
         let socket = dir.path().join("cladefsd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         std::thread::spawn(move || serve(listener));

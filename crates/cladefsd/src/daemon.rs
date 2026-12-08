@@ -544,12 +544,27 @@ impl Daemon {
 
     /// Installs the opened POSIX WAL and its directory descriptor for periodic `fstatvfs` sampling
     /// (board 16717, board 16921). Must be called on a blocking thread / inside
-    /// `host_fs::blocking_async`.
-    pub(super) fn set_wal(&self, wal: Arc<local_cell::posix_wal::PosixWal>, dir: &Path) {
-        self.host.set_wal(Arc::clone(&wal));
-        let _ = self.wal.set(wal);
+    /// `host_fs::blocking_async`. Fails hard if a WAL is already installed (review 981 #5538).
+    pub(super) fn set_wal(
+        &self,
+        wal: Arc<local_cell::posix_wal::PosixWal>,
+        dir: &Path,
+    ) -> Result<(), String> {
+        self.host.set_wal(Arc::clone(&wal))?;
+        if let Err(attempted) = self.wal.set(wal) {
+            let existing = self.wal.get().expect("OnceLock::set failed so WAL is present");
+            if existing.id() != attempted.id() {
+                return Err(format!(
+                    "daemon POSIX WAL already installed ({}); refusing second WAL ({})",
+                    bucket_cell::layout::format_wal_uuid(existing.id()),
+                    bucket_cell::layout::format_wal_uuid(attempted.id()),
+                ));
+            }
+            return Ok(());
+        }
         match host_fs::File::open(dir) {
             Ok(file) => {
+                // OnceLock: only reached on the single winning `self.wal.set` above.
                 let _ = self.wal_dir.set(file);
                 self.sample_wal_device();
             }
@@ -560,14 +575,21 @@ impl Daemon {
                 );
             }
         }
+        Ok(())
     }
 
     /// Installs an in-memory POSIX WAL on this unbooted test daemon (board 16921).
+    /// Idempotent so shared `Daemon::process()` test setup helpers can call it more than once.
     #[cfg(test)]
     pub(super) fn set_test_wal(&self) {
+        if self.wal.get().is_some() {
+            return;
+        }
         let wal = local_cell::posix_wal::PosixWal::open_in_memory();
-        self.host.set_wal(Arc::clone(&wal));
-        let _ = self.wal.set(wal);
+        // Idempotent test-only helper: a concurrent test thread may race on `Daemon::process()`.
+        if self.wal.set(Arc::clone(&wal)).is_ok() {
+            let _ = self.host.set_wal(wal);
+        }
     }
 
     /// Refreshes the cached `fstatvfs` space sample of `[wal].dir` from the disk governor thread.
@@ -738,8 +760,12 @@ impl Daemon {
         segment_bytes: u64,
         preallocate_segments: usize,
     ) -> Result<(), String> {
-        if self.wal.get().is_some() {
-            return Ok(());
+        if let Some(existing) = self.wal.get() {
+            return Err(format!(
+                "POSIX WAL already configured on this daemon ({}); refusing second WAL at {}",
+                bucket_cell::layout::format_wal_uuid(existing.id()),
+                dir.display(),
+            ));
         }
         let options = local_cell::posix_wal::WalOptions {
             segment_bytes,
@@ -750,8 +776,7 @@ impl Daemon {
         let wal = self
             .block_on(local_cell::posix_wal::PosixWal::open(dir, options))
             .map_err(|err| format!("opening POSIX WAL at {}: {err}", dir.display()))?;
-        self.set_wal(wal, dir);
-        Ok(())
+        self.set_wal(wal, dir)
     }
 
     /// Opens a part-cache explicitly over `dirs` with aggregate `capacity` (for white-box tests).

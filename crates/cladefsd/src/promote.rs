@@ -415,21 +415,28 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     }
 }
 
-/// Checks that `cell`'s owning bucket storage format ratchet supports v36 `Head::promoting`
-/// BEFORE writing any local prepare markers or tokens (board 15048, review 241 finding 1248,
-/// board 15200).
+/// Checks that this host has a configured POSIX WAL and that `cell`'s owning bucket storage
+/// format ratchet satisfies `STORAGE_WAL` (7) BEFORE writing any local prepare markers or bucket
+/// head (board 15048, review 241 #1248, board 15200, board 16921, review 981 #5536).
 async fn check_storage_gate(
+    daemon: &Daemon,
     bucket: &RoutedBucket,
     cell: bucket_cell::layout::CellId,
     context: &str,
 ) -> Result<(), Status> {
+    if daemon.wal().is_none() {
+        return Err(saying(
+            Errno::ENOTSUP,
+            format!("{context}: local POSIX WAL is not configured"),
+        ));
+    }
     let storage = bucket.storage_for(cell).await.map_err(|err| bucket_err_status(context, err))?;
-    if storage < bucket_cell::layout::STORAGE_PROMOTING_HEAD {
+    if storage < bucket_cell::layout::STORAGE_WAL {
         return Err(bucket_err_status(
             context,
             bucket_cell::Error::FormatGated {
                 family: "storage",
-                needed: bucket_cell::layout::STORAGE_PROMOTING_HEAD,
+                needed: bucket_cell::layout::STORAGE_WAL,
                 gated: storage,
             },
         ));
@@ -525,8 +532,13 @@ async fn prepare_inner(
     }
 
     let bucket = open_bucket(daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("preparing promotion of {}", meta.cell))
-        .await?;
+    check_storage_gate(
+        daemon,
+        &bucket,
+        meta.cell,
+        &format!("preparing promotion of {}", meta.cell),
+    )
+    .await?;
     let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1388,7 +1400,7 @@ async fn promote_live_memory_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
+    check_storage_gate(&daemon, &bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1712,7 +1724,7 @@ async fn promote_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
+    check_storage_gate(&daemon, &bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -2005,5 +2017,78 @@ mod unit_tests {
             frees_only >= 10_000 * 96,
             "final segment with 10k frees and 0 new extents must reserve proportional footer budget"
         );
+    }
+
+    /// Review 981 #5536: `prepare_on` and `promote_on` must refuse promoting into an unratcheted
+    /// storage-6 bucket (`< STORAGE_WAL`) with `FailedPrecondition` (`FormatGated`) BEFORE writing
+    /// any local `promote-prepared` marker or bucket `Head` (so cells are never stranded).
+    #[test]
+    fn promote_and_prepare_refuse_storage_v6_bucket_without_writing() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = crate::Daemon::new();
+        daemon.set_test_wal();
+        daemon.host.set_token(1);
+        let url = "memory:///promote-storage-v6-gate";
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let bucket = Arc::new(bucket_cell::object_bucket::ObjectBucket::new(store, "").unrouted());
+        daemon.block_on(async {
+            let gates = formats::Gates {
+                storage: bucket_cell::layout::STORAGE_WAL - 1,
+                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+            };
+            bucket_cell::Bucket::put(
+                &*bucket,
+                bucket_cell::layout::FORMATS,
+                gates.encode().into(),
+                bucket_cell::bucket::PutMode::Create,
+            )
+            .await
+            .unwrap();
+            bucket_cell::Bucket::ratchet(&*bucket).load(gates).unwrap();
+            bucket_cell::identity::format(&*bucket, &bucket_cell::identity::Details::default())
+                .await
+                .unwrap();
+        });
+        cladefs_core::host_cell::use_bucket_on(&daemon.host, url, Arc::clone(&bucket));
+        let mut cfg = cladefs_config::Config::default();
+        cfg.bucket.url = Some(url.to_owned());
+        daemon.host.configure(&cfg).unwrap();
+        crate::storage::use_bucket_on(&daemon, Arc::clone(&bucket));
+        let disk_root = dir.path().join("disk0");
+        std::fs::create_dir(&disk_root).unwrap();
+        daemon.configure_disks(&[disk_root]).unwrap();
+
+        let cell_path = dir.path().join("disk0").join("eph-v6");
+        let cell_id = daemon.block_on(async {
+            cladefs_core::OpenCell::create_ephemeral_closed_on(
+                &daemon.host,
+                &cell_path,
+                1 << 20,
+                0,
+                bucket_cell::cell::Kind::Disk,
+                &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+
+        let prep_err = daemon
+            .block_on(super::prepare_on(&daemon, cell_path.clone(), 0))
+            .expect_err("prepare into storage-6 bucket must fail FormatGated");
+        assert_eq!(prep_err.code(), tonic::Code::FailedPrecondition, "{prep_err}");
+        assert!(prep_err.message().contains("storage"), "{prep_err}");
+
+        let promo_err = daemon
+            .block_on(super::promote_on(&daemon, cell_path.clone(), 0))
+            .expect_err("promote into storage-6 bucket must fail FormatGated");
+        assert_eq!(promo_err.code(), tonic::Code::FailedPrecondition, "{promo_err}");
+        assert!(promo_err.message().contains("storage"), "{promo_err}");
+
+        // Neither local promotion markers nor a bucket head may have been written.
+        assert!(local_cell::host_ephemeral(&cell_path).unwrap());
+        assert!(!cell_path.join("promote-prepared").exists());
+        assert!(daemon.block_on(bucket_cell::head::get(&*bucket, cell_id)).unwrap().is_none());
     }
 }

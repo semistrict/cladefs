@@ -36,9 +36,10 @@ fn serve_from(url: &str) -> (tempfile::TempDir, PathBuf) {
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     let sockets = tempfile::tempdir().unwrap();
-    cladefs::cladefsd::Daemon::process()
-        .configure_wal(&sockets.path().join("wal"), 64 << 10, 1)
-        .unwrap();
+    let daemon = cladefs::cladefsd::Daemon::process();
+    if daemon.wal().is_none() {
+        daemon.configure_wal(&sockets.path().join("wal"), 64 << 10, 1).unwrap();
+    }
     let socket = sockets.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || cladefs::cladefsd::serve(listener));

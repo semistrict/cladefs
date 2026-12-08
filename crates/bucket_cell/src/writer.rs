@@ -1924,7 +1924,12 @@ impl<B: Bucket> Writer<B> {
         self.write_state(true, |head| head).await?;
         let mut held = self.held.lock().await;
         self.reconcile_wal_if_uncertain(&mut held).await?;
-        let next = layout::Head { token: final_token, promoting: None, ..held.head.clone() };
+        let next = layout::Head {
+            token: final_token,
+            promoting: None,
+            opened: held.head.opened.or(Some(self.epoch)),
+            ..held.head.clone()
+        };
         match head::swap(&*self.bucket, self.cell, &held, next).await {
             Ok(swapped) => *held = swapped,
             Err(error) => return Err(self.stop(error)),

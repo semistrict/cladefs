@@ -226,7 +226,9 @@ pub(super) async fn boot_embedded(
         let daemon = Arc::clone(daemon);
         let wal = Arc::clone(&opened_wal);
         let dir = wal_dir.clone();
-        host_fs::blocking_async(move || daemon.set_wal(wal, &dir)).await;
+        host_fs::blocking_async(move || daemon.set_wal(wal, &dir))
+            .await
+            .map_err(anyhow::Error::msg)?;
     }
 
     if governed {

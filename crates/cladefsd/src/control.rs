@@ -3559,7 +3559,7 @@ mod tests {
             let d = Arc::clone(&daemon);
             let w = Arc::clone(&wal);
             let dir = wal_dir.clone();
-            move || d.set_wal(w, &dir)
+            move || d.set_wal(w, &dir).unwrap()
         });
         daemon
             .host

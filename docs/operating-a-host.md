@@ -777,10 +777,11 @@ preallocate_segments = 2
   from the latest cold-uploaded bucket state.
 - **Rolling upgrades & rollbacks:** Every writable bucket-backed cell opened by this release
   persists `head.level = Fsync::Wal` in its taking record (`<C>head`). Before starting a rolling
-  upgrade from an earlier `storage = 7` release (and on any node that may receive a rollback),
-  ratchet the bucket to `storage >= 7` (`cladefsctl ratchet <URL>`) and configure `[wal].dir` on
-  older-release hosts first so mixed old/new nodes and rollbacks can open cells written by this
-  release without hitting `WalUnavailable`.
+  upgrade from an earlier `storage = 7` release (and on any host that may receive a rollback),
+  ratchet the home bucket and any member buckets receiving writes or ephemeral promotions to
+  `storage >= 7` (`cladefsctl ratchet <URL>`) and keep `[wal].dir` configured on earlier-release
+  hosts — an earlier `storage = 7` daemon rolled back without `[wal].dir` refuses every
+  `head.level = Fsync::Wal` cell with `WalUnavailable`.
 
 ## Alerts
 

@@ -228,8 +228,23 @@ impl Host {
     }
 
     /// Installs this host's opened POSIX WAL (called once during daemon boot; board 16921).
-    pub fn set_wal(&self, wal: Arc<local_cell::posix_wal::PosixWal>) {
-        let _ = self.wal.set(wal);
+    /// Fails hard if a different WAL is already installed (no silent ignore; review 981 #5538).
+    pub fn set_wal(&self, wal: Arc<local_cell::posix_wal::PosixWal>) -> Result<(), String> {
+        match self.wal.set(wal) {
+            Ok(()) => Ok(()),
+            Err(attempted) => {
+                let existing = self.wal.get().expect("OnceLock::set failed so WAL is present");
+                if existing.id() == attempted.id() {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "POSIX WAL already installed ({}); refusing second WAL ({})",
+                        bucket_cell::layout::format_wal_uuid(existing.id()),
+                        bucket_cell::layout::format_wal_uuid(attempted.id()),
+                    ))
+                }
+            }
+        }
     }
 
     /// Returns this host's explicitly configured POSIX WAL, if installed.
