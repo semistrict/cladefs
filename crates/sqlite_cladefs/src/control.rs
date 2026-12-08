@@ -119,8 +119,16 @@ pub fn take(
         force_drop_wal: flags & DROP_WAL != 0,
         ..CreateCellRequest::default()
     };
-    match call(socket, "taking a cell", async |client| client.create_cell(request).await) {
+    match call(socket, "taking a cell", async |client| client.create_cell(request.clone()).await) {
         Ok(_) => Ok(()),
+        // A copy here: placed at `token` (PlaceCell, which checks no WAL: its opening does, and
+        // refuses one another host's WAL holds, EBUSY). Asked to drop that WAL, the copy goes
+        // first, as only a taking from the bucket can drop it.
+        Err(libc::EEXIST) if flags & DROP_WAL != 0 => {
+            drop_copy(socket, cell)?;
+            call(socket, "taking a cell", async |client| client.create_cell(request).await)?;
+            Ok(())
+        }
         Err(libc::EEXIST) => {
             let request = PlaceCellRequest { token, tenant: cell.tenant, cell: cell.id };
             call(socket, "placing a cell", async |client| client.place_cell(request).await)?;
