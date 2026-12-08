@@ -550,8 +550,7 @@ impl Daemon {
         wal: Arc<local_cell::posix_wal::PosixWal>,
         dir: &Path,
     ) -> Result<(), String> {
-        self.host.set_wal(Arc::clone(&wal))?;
-        if let Err(attempted) = self.wal.set(wal) {
+        if let Err(attempted) = self.wal.set(Arc::clone(&wal)) {
             let existing = self.wal.get().expect("OnceLock::set failed so WAL is present");
             if existing.id() != attempted.id() {
                 return Err(format!(
@@ -561,6 +560,13 @@ impl Daemon {
                 ));
             }
             return Ok(());
+        }
+        // Mirror onto `self.host` when it does not already hold a WAL (production daemons own a
+        // 1:1 `Host`; `Daemon::with_host(Host::process())` test harnesses intentionally share one
+        // `Host` across multiple daemons while `cladefsd::cells::keeping` reads `daemon.wal()`).
+        if self.host.wal().is_none() {
+            // Race between two `Daemon::with_host(Host::process())` test instances is benign.
+            let _ = self.host.set_wal(wal);
         }
         match host_fs::File::open(dir) {
             Ok(file) => {

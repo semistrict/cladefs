@@ -2025,7 +2025,9 @@ mod unit_tests {
     #[test]
     fn promote_and_prepare_refuse_storage_v6_bucket_without_writing() {
         use std::sync::Arc;
+        use std::time::Duration;
 
+        let step = Duration::from_secs(10);
         let dir = tempfile::tempdir().unwrap();
         let daemon = crate::Daemon::new();
         daemon.set_test_wal();
@@ -2033,62 +2035,77 @@ mod unit_tests {
         let url = "memory:///promote-storage-v6-gate";
         let store = Arc::new(object_store::memory::InMemory::new());
         let bucket = Arc::new(bucket_cell::object_bucket::ObjectBucket::new(store, "").unrouted());
-        daemon.block_on(async {
-            let gates = formats::Gates {
-                storage: bucket_cell::layout::STORAGE_WAL - 1,
-                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
-            };
-            bucket_cell::Bucket::put(
-                &*bucket,
-                bucket_cell::layout::FORMATS,
-                gates.encode().into(),
-                bucket_cell::bucket::PutMode::Create,
-            )
-            .await
-            .unwrap();
-            bucket_cell::Bucket::ratchet(&*bucket).load(gates).unwrap();
-            bucket_cell::identity::format(&*bucket, &bucket_cell::identity::Details::default())
+        let gates = formats::Gates {
+            storage: bucket_cell::layout::STORAGE_WAL - 1,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(step, async {
+                bucket_cell::Bucket::put(
+                    &*bucket,
+                    bucket_cell::layout::FORMATS,
+                    gates.encode().into(),
+                    bucket_cell::bucket::PutMode::Create,
+                )
                 .await
                 .unwrap();
-        });
-        cladefs_core::host_cell::use_bucket_on(&daemon.host, url, Arc::clone(&bucket));
-        let mut cfg = cladefs_config::Config::default();
-        cfg.bucket.url = Some(url.to_owned());
-        daemon.host.configure(&cfg).unwrap();
-        crate::storage::use_bucket_on(&daemon, Arc::clone(&bucket));
-        let disk_root = dir.path().join("disk0");
-        std::fs::create_dir(&disk_root).unwrap();
-        daemon.configure_disks(&[disk_root]).unwrap();
+                bucket_cell::Bucket::ratchet(&*bucket).load(gates).unwrap();
+                bucket_cell::identity::format(&*bucket, &bucket_cell::identity::Details::default())
+                    .await
+                    .unwrap();
+            })
+            .await
+            .expect("bucket format timed out");
 
-        let cell_path = dir.path().join("disk0").join("eph-v6");
-        let cell_id = daemon.block_on(async {
-            cladefs_core::OpenCell::create_ephemeral_closed_on(
-                &daemon.host,
-                &cell_path,
-                1 << 20,
-                0,
-                bucket_cell::cell::Kind::Disk,
-                &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+            let mut cfg = cladefs_config::Config::default();
+            cfg.bucket.url = Some(url.to_owned());
+            daemon.host.configure(&cfg).unwrap();
+            cladefs_core::host_cell::use_bucket_on(&daemon.host, url, Arc::clone(&bucket));
+
+            let cell_path = dir.path().join("eph-v6");
+            let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+            let cell_id = tokio::time::timeout(
+                step,
+                cladefs_core::OpenCell::create_ephemeral_closed_on(
+                    &daemon.host,
+                    &cell_path,
+                    1 << 20,
+                    0,
+                    bucket_cell::cell::Kind::Disk,
+                    &keeping,
+                ),
             )
             .await
-            .unwrap()
+            .expect("create_ephemeral_closed_on timed out")
+            .unwrap();
+
+            let prep_err =
+                tokio::time::timeout(step, super::prepare_on(&daemon, cell_path.clone(), 0))
+                    .await
+                    .expect("prepare_on timed out")
+                    .expect_err("prepare into storage-6 bucket must fail FormatGated");
+            assert_eq!(prep_err.code(), tonic::Code::FailedPrecondition, "{prep_err}");
+            assert!(prep_err.message().contains("storage"), "{prep_err}");
+
+            let promo_err =
+                tokio::time::timeout(step, super::promote_on(&daemon, cell_path.clone(), 0))
+                    .await
+                    .expect("promote_on timed out")
+                    .expect_err("promote into storage-6 bucket must fail FormatGated");
+            assert_eq!(promo_err.code(), tonic::Code::FailedPrecondition, "{promo_err}");
+            assert!(promo_err.message().contains("storage"), "{promo_err}");
+
+            // Neither local promotion markers nor a bucket head may have been written.
+            assert!(local_cell::host_ephemeral(&cell_path).unwrap());
+            assert!(!cell_path.join("promote-prepared").exists());
+            assert!(
+                tokio::time::timeout(step, bucket_cell::head::get(&*bucket, cell_id))
+                    .await
+                    .expect("head::get timed out")
+                    .unwrap()
+                    .is_none()
+            );
         });
-
-        let prep_err = daemon
-            .block_on(super::prepare_on(&daemon, cell_path.clone(), 0))
-            .expect_err("prepare into storage-6 bucket must fail FormatGated");
-        assert_eq!(prep_err.code(), tonic::Code::FailedPrecondition, "{prep_err}");
-        assert!(prep_err.message().contains("storage"), "{prep_err}");
-
-        let promo_err = daemon
-            .block_on(super::promote_on(&daemon, cell_path.clone(), 0))
-            .expect_err("promote into storage-6 bucket must fail FormatGated");
-        assert_eq!(promo_err.code(), tonic::Code::FailedPrecondition, "{promo_err}");
-        assert!(promo_err.message().contains("storage"), "{promo_err}");
-
-        // Neither local promotion markers nor a bucket head may have been written.
-        assert!(local_cell::host_ephemeral(&cell_path).unwrap());
-        assert!(!cell_path.join("promote-prepared").exists());
-        assert!(daemon.block_on(bucket_cell::head::get(&*bucket, cell_id)).unwrap().is_none());
     }
 }
