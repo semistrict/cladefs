@@ -206,3 +206,68 @@ fn the_control_functions_refuse_what_means_nothing() {
     let missing = cladefs::CellId { tenant: 0, id: u64::MAX >> 8 }.to_string();
     assert_eq!(take(&a.control, &missing, 2, 0), libc::ENOENT);
 }
+
+#[test]
+fn a_cell_closed_opens_again_at_once_by_a_name_granted_anew() {
+    let (_dir, a, _b) = hosts();
+    let cell = create(&a.control, 1 << 30, 0).unwrap().to_string();
+    let first = a.open(&cell).unwrap();
+    first.execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, text TEXT)").unwrap();
+    insert(&first, 0..3).unwrap();
+    // A program's object closed and reopened at once, as a cluster resumes one where it was closed:
+    // its last connection gone, a name granted anew, written again.
+    drop(first);
+    for round in 1..=3_i64 {
+        let started = std::time::Instant::now();
+        let again = a.open(&cell).unwrap();
+        insert(&again, round * 10..round * 10 + 3).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        drop(again);
+    }
+    let last = a.open(&cell).unwrap();
+    assert_eq!(ids(&last).unwrap(), vec![0, 1, 2, 10, 11, 12, 20, 21, 22, 30, 31, 32]);
+
+    // Two connections, the earlier left open while a later one writes, as an object's instance
+    // gone may linger: the later one's writes go through once the earlier holds no transaction.
+    let lingering = a.open(&cell).unwrap();
+    assert_eq!(ids(&lingering).unwrap().len(), 12);
+    insert(&last, 40..41).unwrap();
+    drop(lingering);
+}
+
+#[test]
+fn a_cell_held_stays_open_between_its_connections() {
+    use common::by_name;
+    let (_dir, a, _b) = hosts();
+    let id = create(&a.control, 1 << 30, 0).unwrap();
+    let cell = id.to_string();
+    let name = grant(&a.vms, &cell).unwrap();
+    assert_eq!(by_name(c"sqlite_cladefs_hold", "not granted"), libc::ENOENT);
+    assert_eq!(by_name(c"sqlite_cladefs_release", &name), libc::ENOENT, "nothing held yet");
+
+    // Held, then written and closed: the cell stays open, so another opening of it is refused,
+    // and a connection opening it again finds it open.
+    assert_eq!(by_name(c"sqlite_cladefs_hold", &name), 0);
+    assert_eq!(by_name(c"sqlite_cladefs_hold", &name), 0, "held again, held once");
+    let writer = open(&name).unwrap();
+    writer.execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY, text TEXT)").unwrap();
+    insert(&writer, 0..3).unwrap();
+    drop(writer);
+    let elsewhere = cladefs::CellClient::connect_cell(&a.vms, id);
+    assert!(elsewhere.is_err(), "a cell held open was opened again elsewhere");
+    let again = open(&name).unwrap();
+    assert_eq!(ids(&again).unwrap(), vec![0, 1, 2]);
+    drop(again);
+
+    // Let go, with no connection left: the cell goes, and opens elsewhere.
+    assert_eq!(by_name(c"sqlite_cladefs_release", &name), 0);
+    assert_eq!(by_name(c"sqlite_cladefs_release", &name), libc::ENOENT);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match cladefs::CellClient::connect_cell(&a.vms, id) {
+            Ok(client) => break drop(client),
+            Err(error) if std::time::Instant::now() > deadline => panic!("never let go: {error:#}"),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+}

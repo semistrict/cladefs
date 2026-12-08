@@ -142,6 +142,8 @@ pub struct Cells {
     grants: Mutex<Grants>,
     /// A slot for each name something opens, has open or closes.
     cells: Mutex<HashMap<String, Arc<Slot>>>,
+    /// The databases held open by name, as a connection holds one ([`Cells::hold`]).
+    held: Mutex<HashMap<String, Arc<Database>>>,
 }
 
 /// What [`Cells::grant`] / [`Cells::grant_read_only`] granted.
@@ -210,7 +212,7 @@ fn random_name() -> Result<String, Error> {
 impl Cells {
     /// The cells' databases, opened with `options`.
     pub fn new(options: Options) -> Self {
-        Self { options, grants: Mutex::default(), cells: Mutex::default() }
+        Self { options, grants: Mutex::default(), cells: Mutex::default(), held: Mutex::default() }
     }
 
     /// The name the database on SQLite cell `cell`, which the daemon listening at `socket` serves,
@@ -249,6 +251,38 @@ impl Cells {
         let Some(grant) = grants.by_name.remove(name) else { return false };
         grants.names.remove(&grant);
         true
+    }
+
+    /// Holds the cell granted as `name` open, as a connection of its database does, until
+    /// [`Cells::release`]: its database's connections that close and open meanwhile find it open,
+    /// so that none waits for the daemon to let it go and open it again (a cell whose commits
+    /// wait for the host's WAL lets go only once they are uploaded). Holding it again holds it
+    /// still, once. Blocks while the cell opens: off any thread an async runtime drives.
+    pub fn hold(&self, name: &str) -> Result<(), Error> {
+        if self.held.lock().unwrap().contains_key(name) {
+            return Ok(());
+        }
+        let database = <Self as Databases>::open(self, name)?;
+        let mut held = self.held.lock().unwrap();
+        match held.entry(name.to_owned()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(database);
+                Ok(())
+            }
+            // Held by another call meanwhile: one hold, as ever.
+            std::collections::hash_map::Entry::Occupied(_) => {
+                drop(held);
+                <Self as Databases>::close(self, database)
+            }
+        }
+    }
+
+    /// Lets go of a hold [`Cells::hold`] took: whether there was one. The cell goes once its
+    /// connections are closed too.
+    pub fn release(&self, name: &str) -> Result<bool, Error> {
+        let Some(database) = self.held.lock().unwrap().remove(name) else { return Ok(false) };
+        <Self as Databases>::close(self, database)?;
+        Ok(true)
     }
 
     /// `name`'s slot, made if it has none.

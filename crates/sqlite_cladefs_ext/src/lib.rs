@@ -210,3 +210,27 @@ pub unsafe extern "C" fn sqlite_cladefs_delete(
     // SAFETY: as the caller promises.
     unsafe { sqlite_cladefs::extension::delete(control, cell) }
 }
+
+/// Holds a granted cell open, as a connection does (`include/sqlite_cladefs.h`).
+///
+/// # Safety
+///
+/// `name` must be a C string.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_hold(name: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::hold(name) }
+}
+
+/// Lets go of a hold `sqlite_cladefs_hold` took (`include/sqlite_cladefs.h`).
+///
+/// # Safety
+///
+/// `name` must be a C string.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_release(name: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::release(name) }
+}
