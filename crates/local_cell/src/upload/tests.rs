@@ -3249,7 +3249,6 @@ async fn posix_wal_commit_crash_foreign_refusal_reattach_and_detach() {
 #[tokio::test(flavor = "multi_thread")]
 async fn posix_wal_force_drop_wal_clears_marker_and_takes_over() {
     use crate::posix_wal::{PosixWal, WalOptions};
-    use bucket_cell::layout::Fsync;
 
     let memory = bucket_cell::fetch::Memory::new();
     let runtime = Runtime {
@@ -3332,7 +3331,7 @@ async fn posix_wal_force_drop_wal_clears_marker_and_takes_over() {
 #[tokio::test(flavor = "multi_thread")]
 async fn posix_wal_gated_until_storage_v7_and_detaches_while_open() {
     use crate::posix_wal::{PosixWal, WalOptions};
-    use bucket_cell::layout::{Fsync, STORAGE_WAL};
+    use bucket_cell::layout::STORAGE_WAL;
 
     let memory = bucket_cell::fetch::Memory::new();
     let runtime = Runtime {
@@ -3918,7 +3917,7 @@ async fn checkpoint_every_zero_does_not_spin_idle_uploader() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wal_max_bytes_nudges_idle_pinning_cell_uploader() {
     use crate::posix_wal::{PosixWal, WalOptions};
-    use bucket_cell::layout::{CellId, Fsync};
+    use bucket_cell::layout::CellId;
 
     let memory = bucket_cell::fetch::Memory::new();
     let runtime = Runtime {

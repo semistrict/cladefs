@@ -4015,15 +4015,12 @@ mod tests {
         // refused (`Error::WalHeld`) rather than silently dropping acknowledged WAL commits.
         let refused =
             kept_in(dir.path().join("refused"), (1 << 30, Some(cell)), &bucket.clone(), idle())
-                .await;
+                .await
+                .map(drop)
+                .unwrap_err();
         assert!(
-            matches!(
-                refused,
-                Err(crate::Error::Upload(local_cell::upload::Failure::Bucket(
-                    bucket_cell::Error::WalHeld { .. }
-                )))
-            ),
-            "expected foreign takeover without force_drop_wal to fail with WalHeld, got {refused:?}"
+            format!("{refused:#}").contains("has un-uploaded commits in WAL "),
+            "expected foreign takeover without force_drop_wal to fail with WalHeld, got {refused:#}"
         );
         let taken = kept_in(
             dir.path().join("taken"),
@@ -4198,15 +4195,12 @@ mod tests {
             let bucket = Arc::new(bucket.unrouted());
             let err = kept_in(dir.path().join("store"), (1 << 30, None), &bucket, idle())
                 .await
+                .map(drop)
                 .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    crate::Error::Upload(local_cell::upload::Failure::Bucket(
-                        bucket_cell::Error::FormatGated { .. }
-                    ))
-                ),
-                "storage {storage}: expected FormatGated, got {err:?}"
+            assert_eq!(
+                err.format_gated(),
+                Some(("storage", bucket_cell::layout::STORAGE_WAL, storage)),
+                "storage {storage}: expected FormatGated, got {err:#}"
             );
         }
     }
