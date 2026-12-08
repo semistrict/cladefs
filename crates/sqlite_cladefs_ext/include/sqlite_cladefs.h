@@ -97,6 +97,9 @@ int sqlite_cladefs_create(const char *control, uint64_t tenant, uint64_t capacit
  * copy at `token`, if it has one. ESTALE for a token no later than the last writer's. A copy this
  * host kept while another wrote the cell opens as the bucket holds the cell, its own commits after
  * them; one whose own commits another writer moved past refuses to open (ESTALE): drop it then.
+ * A copy here is placed without a look at the WAL its head names: its opening refuses one another
+ * host's WAL holds (EBUSY, from sqlite_cladefs_hold). With SQLITE_CLADEFS_DROP_WAL, a copy here is
+ * dropped first, and the cell taken from the bucket, that WAL's commits lost.
  * `flags`: SQLITE_CLADEFS_WAL, SQLITE_CLADEFS_DROP_WAL. */
 int sqlite_cladefs_take(const char *control, const char *cell, uint64_t token, uint64_t capacity,
                         uint32_t flags);

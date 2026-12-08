@@ -257,23 +257,17 @@ impl Cells {
     /// [`Cells::release`]: its database's connections that close and open meanwhile find it open,
     /// so that none waits for the daemon to let it go and open it again (a cell whose commits
     /// wait for the host's WAL lets go only once they are uploaded). Holding it again holds it
-    /// still, once. Blocks while the cell opens: off any thread an async runtime drives.
+    /// still, once, by the live opening. Blocks while the cell opens: off any thread an async
+    /// runtime drives.
     pub fn hold(&self, name: &str) -> Result<(), Error> {
-        if self.held.lock().unwrap().contains_key(name) {
-            return Ok(());
-        }
+        // Opened anew each time, as a connection is: a held opening that lost its daemon (a
+        // restart) is replaced by the live one, which the program's next connection opens, rather
+        // than kept as if it held the cell.
         let database = <Self as Databases>::open(self, name)?;
-        let mut held = self.held.lock().unwrap();
-        match held.entry(name.to_owned()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(database);
-                Ok(())
-            }
-            // Held by another call meanwhile: one hold, as ever.
-            std::collections::hash_map::Entry::Occupied(_) => {
-                drop(held);
-                <Self as Databases>::close(self, database)
-            }
+        let earlier = self.held.lock().unwrap().insert(name.to_owned(), database);
+        match earlier {
+            Some(earlier) => <Self as Databases>::close(self, earlier),
+            None => Ok(()),
         }
     }
 
