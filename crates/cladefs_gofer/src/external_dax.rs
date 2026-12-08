@@ -295,6 +295,10 @@ impl GoferCustomStage {
         if st.released || len == 0 {
             return Ok(());
         }
+        let alive = dax.read_guard.read().unwrap_or_else(|e| e.into_inner());
+        if !*alive {
+            return Ok(());
+        }
         let host_ps = self.host_ps;
         if !offset.is_multiple_of(host_ps)
             || !len.is_multiple_of(host_ps)
@@ -553,10 +557,15 @@ impl ExternalDaxState {
     }
 
     fn map_anon_zero(&self, disk_at: u64, len: u64) -> Result<()> {
+        let alive = self.read_guard.read().unwrap_or_else(|e| e.into_inner());
+        if !*alive {
+            bail!("external DAX window detached or revoked");
+        }
         let prot =
             if self.read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
         let dst = (self.phys_base + disk_at) as usize;
-        // SAFETY: `[dst..dst+len]` is host-page-aligned inside our exclusive `memory64` window.
+        // SAFETY: Under `read_guard.read()` with `*alive == true`, `[dst..dst+len]` is
+        // host-page-aligned inside our live exclusive `memory64` window.
         let rc = unsafe {
             libc::mmap(
                 self.base_ptr.add(dst).cast::<c_void>(),
@@ -583,8 +592,13 @@ impl ExternalDaxState {
                 .read(hp, &mut buf[..read_len])
                 .with_context(|| format!("blocks.read({hp:#x}, {read_len})"))?;
         }
+        let alive = self.read_guard.read().unwrap_or_else(|e| e.into_inner());
+        if !*alive {
+            bail!("external DAX window detached or revoked");
+        }
         let dst = (self.phys_base + hp) as usize;
-        // SAFETY: Map RW anonymous page, copy bytes, then restore RO protection if read-only.
+        // SAFETY: Under `read_guard.read()` with `*alive == true`, map RW anonymous page inside
+        // our live exclusive `memory64` window, copy bytes, then restore RO if read-only.
         unsafe {
             let rc = libc::mmap(
                 self.base_ptr.add(dst).cast::<c_void>(),
@@ -616,6 +630,9 @@ impl ExternalDaxState {
 
     fn handle_fault(&self, dax_offset: u64) -> Result<()> {
         let _guard = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*self.read_guard.read().unwrap_or_else(|e| e.into_inner()) {
+            bail!("external DAX window detached or revoked");
+        }
         let lin_off =
             self.ram_limit.checked_add(dax_offset).context("DAX fault linear offset overflow")?;
         if lin_off < self.phys_base {
@@ -1229,10 +1246,12 @@ impl DaxDevice for ExternalDaxDisk {
         {
             first_err = Some(err);
         }
-        // Quiesce and permanently disable host-side readers BEFORE detaching V8/cladefsd DAX
-        // mappings so no host `memcpy` can race `detach_dax` or `WasmMemory` drop.
+        // Quiesce and permanently disable host-side readers AND cold-page demand faults BEFORE
+        // detaching V8/cladefsd DAX mappings so no host `memcpy` or `handle_fault` `mmap(MAP_FIXED)`
+        // can race `detach_dax` or `WasmMemory` drop (lock order: `fault_lock -> read_guard`).
         *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(state) = &self.state {
+            let _fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
             *state.read_guard.write().unwrap_or_else(|e| e.into_inner()) = false;
         }
         mem.detach_dax();
@@ -1262,6 +1281,7 @@ impl Drop for ExternalDaxDisk {
     fn drop(&mut self) {
         *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(state) = &self.state {
+            let _fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
             *state.read_guard.write().unwrap_or_else(|e| e.into_inner()) = false;
         }
         if let Some(client) = &self.client
@@ -1517,6 +1537,15 @@ mod tests {
         );
         let revoked_err = state.read_disk_bytes(16 * 1024, &mut cold_read).unwrap_err();
         assert_eq!(revoked_err.raw_os_error(), Some(libc::EIO));
+        // A late `handle_fault` (e.g. a host reader that released `read_guard` and blocked on
+        // `fault_lock` while teardown ran) must fail without remapping `PROT_NONE`.
+        let late_dax_off = phys_base - ram_bytes + 16 * 1024;
+        assert!(state.handle_fault(late_dax_off).is_err());
+        let still_revoked = vma_line_for(mapped_addr);
+        assert!(
+            still_revoked.contains("---p"),
+            "expected late handle_fault not to remap revoked VMA, got: {still_revoked}"
+        );
 
         drop(state);
         blocks.close().unwrap();

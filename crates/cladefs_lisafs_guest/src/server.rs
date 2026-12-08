@@ -970,6 +970,31 @@ impl Session {
 
     fn handle_internal_fiemap(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
         const FS_IOC_FIEMAP: u64 = 0xC020_660B;
+        const STATX_ATTR_DAX: u64 = 0x0020_0000;
+        const STATX_BASIC_STATS: u32 = 0x0000_07ff;
+
+        /// Linux UAPI `struct statx` (256 bytes, identical across x86_64 and aarch64).
+        #[repr(C)]
+        struct LinuxStatx {
+            stx_mask: u32,
+            stx_blksize: u32,
+            stx_attributes: u64,
+            stx_nlink: u32,
+            stx_uid: u32,
+            stx_gid: u32,
+            stx_mode: u16,
+            _spare0: u16,
+            stx_ino: u64,
+            stx_size: u64,
+            stx_blocks: u64,
+            stx_attributes_mask: u64,
+            _rest: [u8; 192],
+        }
+        const _: () = {
+            assert!(std::mem::size_of::<LinuxStatx>() == 256);
+            assert!(std::mem::offset_of!(LinuxStatx, stx_attributes) == 0x08);
+            assert!(std::mem::offset_of!(LinuxStatx, stx_attributes_mask) == 0x38);
+        };
 
         #[repr(C)]
         struct LinuxFiemap {
@@ -1014,6 +1039,32 @@ impl Session {
         let st = unsafe { st.assume_init() };
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(libc::EINVAL);
+        }
+
+        // Fail closed unless the kernel explicitly reports `STATX_ATTR_DAX` on this inode:
+        // XFS with `dax=always` can silently disable DAX and fall back to the guest page cache
+        // on non-DAX devices, in which case host-side DAX bypass reads would observe stale bytes.
+        let mut stx = std::mem::MaybeUninit::<LinuxStatx>::zeroed();
+        // SAFETY: `raw_fd` is valid, `""` is NUL-terminated, and `stx` is a 256-byte `struct statx`.
+        let stx_rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                raw_fd as libc::c_int,
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH as libc::c_int,
+                STATX_BASIC_STATS as libc::c_uint,
+                stx.as_mut_ptr(),
+            )
+        };
+        if stx_rc != 0 {
+            return Err(libc::EOPNOTSUPP);
+        }
+        // SAFETY: `statx` succeeded and initialized `stx`.
+        let stx = unsafe { stx.assume_init() };
+        let dax_active = (stx.stx_attributes_mask & STATX_ATTR_DAX) != 0
+            && (stx.stx_attributes & STATX_ATTR_DAX) != 0;
+        if !dax_active {
+            return Err(libc::EOPNOTSUPP);
         }
 
         let hdr_size = std::mem::size_of::<LinuxFiemap>();
@@ -3031,8 +3082,8 @@ mod tests {
             libc::EINVAL
         );
 
-        // Readable regular file either returns valid FIEMAP extents (ext4/xfs) or EOPNOTSUPP
-        // (tmpfs/overlay).
+        // Readable regular file must fail closed with EOPNOTSUPP on non-DAX filesystems
+        // (STATX_ATTR_DAX absent) or return valid FIEMAP extents if running on a DAX filesystem.
         let mut req = Writer::new();
         FiemapReq { fd: rw_fd, start: 0, max_extents: 16 }.encode(&mut req);
         let (mid, body) = session.dispatch(MID_INTERNAL_FIEMAP, req.as_slice());
@@ -3045,10 +3096,7 @@ mod tests {
             assert!(resp.extents.iter().map(|e| e.length).sum::<u64>() >= 8192);
         } else {
             let err = decode_errno((mid, body));
-            assert!(
-                err == libc::EOPNOTSUPP || err == libc::ENOTTY || err == libc::EINVAL,
-                "unexpected FIEMAP errno {err}"
-            );
+            assert_eq!(err, libc::EOPNOTSUPP, "expected fail-closed EOPNOTSUPP on non-DAX file");
         }
     }
 }
