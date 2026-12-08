@@ -79,6 +79,10 @@ a workspace of its own, never as a `bazel_dep`.
 - **Build it:** `bazel run //tools/workerd [-- BAZEL_ARGS...]` checks the submodule out at its pinned
   commit and builds `//src/workerd/server:workerd` with workerd's Bazel (`-- --config=hotbed` on
   hotbed's REAPI). Nothing else may depend on it.
+- **Test it on cells:** `bazel run //tools/workerd:test [-- BAZEL_ARGS...]` (Linux) builds this
+  tree's `cladefsd` and `libsqlite_cladefs_ext.so` and runs workerd's cluster suite with each node
+  beside a cladefsd of its own, its objects' databases in SQLite cells (`ClusterConfig.cells`;
+  `--test_filter=RE` narrows it). The process running it needs `/dev/userfaultfd`.
 - **Change workerd:** in a worktree of semistrict/workerd, on `cladefs` rebased onto Cloudflare's
   main. Every commit pinned gets a permanent tag in the fork, `cladefs-pin-<first 12 of its SHA>`,
   pushed before the pin moves: a rebase force-pushes `cladefs`, and the pin's fetch by SHA
