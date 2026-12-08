@@ -80,9 +80,14 @@ a workspace of its own, never as a `bazel_dep`.
   commit and builds `//src/workerd/server:workerd` with workerd's Bazel (`-- --config=hotbed` on
   hotbed's REAPI). Nothing else may depend on it.
 - **Change workerd:** in a worktree of semistrict/workerd, on `cladefs` rebased onto Cloudflare's
-  main; move the pin with `git -C vendor/workerd checkout <commit>`, then `git add vendor/workerd`
-  by name. As with Firecracker, a checked-out submodule left at another commit shows as modified:
-  never `git add -A`.
+  main. Every commit pinned gets a permanent tag in the fork, `cladefs-pin-<first 12 of its SHA>`,
+  pushed before the pin moves: a rebase force-pushes `cladefs`, and the pin's fetch by SHA
+  (`--depth 1`) needs the commit kept on a tag for every older cladefs commit to build. Move the pin
+  with `git -C vendor/workerd checkout <commit>`, then `git add vendor/workerd` by name.
+- **A stale checkout:** after the pin moves, a worktree that built workerd once shows
+  `modified: vendor/workerd`. `git submodule update --init` skips it (`update = none`): resync with
+  `git submodule update --checkout vendor/workerd` (or another `bazel run //tools/workerd`), never
+  `git add -A`.
 
 ## Frozen formats and storage-version ratchets: old versions stay readable, new versions wait for the ratchet
 
