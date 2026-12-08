@@ -6387,7 +6387,11 @@ pub(crate) mod tests {
             let first = fetcher(crate::fetch::Memory::new());
             let read = first.read(large, location, 0, location.len, crate::fetch::Priority::Demand);
             assert_eq!(read.await.unwrap(), vec![7; 4096]);
-            assert_eq!(gets() - before, 2, "the tail's GET and the part's");
+            assert_eq!(
+                gets() - before,
+                1,
+                "small parent segment fits in the single suffix tail GET (board 16871)"
+            );
             let fetched = gets();
             let second = fetcher(crate::fetch::Memory::new());
             let served = second.stored_part(&location.key, 0).await.unwrap().unwrap();

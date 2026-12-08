@@ -1201,12 +1201,12 @@ impl Tails {
     /// and moved up to demand if it waits behind it and `priority` is demand.
     fn get(&mut self, key: &str, priority: Priority) -> Option<Flight<Option<Arc<Tail>>>> {
         let kept = self.kept.get_mut(key)?;
-        match &kept.flight {
+        match &mut kept.flight {
             TailState::Reading(flight, ahead) => {
-                if let Some((budget, ticket)) =
-                    ahead.as_ref().filter(|_| priority == Priority::Demand)
+                if priority == Priority::Demand
+                    && let Some((budget, ticket)) = ahead.take()
                 {
-                    budget.promote(*ticket);
+                    budget.promote(ticket);
                 }
                 flight.upgrade()
             }
@@ -4576,7 +4576,7 @@ impl<B: Bucket> Fetching<B> {
         let (ticket, given) = budget.enter(priority, TAIL);
         let ahead = (priority == Priority::Ahead).then_some((budget, ticket));
         let tail = async move {
-            let fetched = shared.read_tail(&key_owned, given).await;
+            let fetched = shared.read_tail(&key_owned, given, read, priority).await;
             let mut tails = shared.memory.tails.lock().unwrap();
             match &fetched {
                 Ok(Some((tail, size))) => {
@@ -4599,12 +4599,19 @@ impl<B: Bucket> Fetching<B> {
 
     /// The tail of the object at `key`, if there is one, and the bytes it takes in memory: the
     /// cache's copy of it, or one read from the bucket, once `given` gives it its place in the
-    /// budget, and kept in the cache then.
+    /// budget, and kept in the cache then. Any complete CRC-verified parts already carried in the
+    /// suffix GET are persisted to `PartCache` and—when the tail read is `Priority::Demand` (or
+    /// was promoted to demand while in flight)—admitted into `PartMemory` under a pre-GET
+    /// `forget_gen` so small segments need no second serial GET without polluting `PartMemory` on
+    /// `Priority::Ahead` reads (board 16871).
     async fn read_tail(
         &self,
         key: &str,
         given: impl Future<Output = Slot>,
+        read: u64,
+        priority: Priority,
     ) -> Result<Option<(Arc<Tail>, u64)>, Error> {
+        let forget_gen = self.memory.recent.forget_gen();
         let tail = match self.kept_tail(key).await? {
             Some(tail) => {
                 trace::note(Some(Source::PartCache));
@@ -4614,9 +4621,11 @@ impl<B: Bucket> Fetching<B> {
             None => {
                 let slot = given.await;
                 trace::note(Some(Source::Bucket));
-                let read = object::tail_counted(&*self.bucket, key).await;
+                let fetched = object::tail_with_parts(&*self.bucket, key).await;
                 drop(slot);
-                let Some((tail, gets, wire_bytes)) = read? else { return Ok(None) };
+                let Some(object::TailRead { tail, parts, gets, wire_bytes }) = fetched? else {
+                    return Ok(None);
+                };
                 for _ in 0..gets {
                     self.memory.record_bucket_get(BucketGetKind::Tail, 0);
                 }
@@ -4624,7 +4633,36 @@ impl<B: Bucket> Fetching<B> {
                     .bytes
                     .fetch_add(wire_bytes, Ordering::Relaxed);
                 self.memory.found_tail(Source::Bucket);
-                self.keep_tail(key, &tail).await;
+                if self.cache.is_some() && !parts.is_empty() {
+                    let admit_memory = {
+                        let tails = self.memory.tails.lock().unwrap();
+                        tails
+                            .kept
+                            .peek(key)
+                            .filter(|entry| entry.read == read)
+                            .map_or(priority == Priority::Demand, |entry| {
+                                matches!(entry.flight, TailState::Reading(_, None))
+                            })
+                    };
+                    if admit_memory {
+                        for (part, stored, bytes) in &parts {
+                            let stored_bytes: Arc<[u8]> = Arc::from(bytes.as_slice());
+                            self.memory.recent.put_bucket_if_not_unpacked(
+                                key,
+                                *part,
+                                Fetched::Stored {
+                                    bytes: stored_bytes,
+                                    verified: *stored,
+                                    as_is_lease: Arc::new(std::sync::OnceLock::new()),
+                                },
+                                forget_gen,
+                            );
+                        }
+                    }
+                    self.keep_tail_with_parts(key, &tail, &parts).await;
+                } else {
+                    self.keep_tail(key, &tail).await;
+                }
                 tail
             }
         };
@@ -4659,6 +4697,34 @@ impl<B: Bucket> Fetching<B> {
         if let Some(Err(err)) = self.cached(|cache| cache.keep_tail(key, tail)).await {
             log::warn!("cladefs: keeping the tail of {key} in the cache: {err}");
         }
+    }
+
+    /// Keeps `tail` and every CRC-verified part captured inside the suffix GET in `PartCache` in a
+    /// single blocking disk turn (board 16871).
+    async fn keep_tail_with_parts(
+        &self,
+        key: &str,
+        tail: &object::Tail,
+        parts: &[(u64, extent_frame::Stored, Vec<u8>)],
+    ) {
+        // `cached` returns `Option<()>` (`None` when no PartCache is configured); errors inside
+        // the closure are logged explicitly above.
+        let _ = self
+            .cached(|cache| {
+                if let Err(err) = cache.keep_tail(key, tail) {
+                    log::warn!("cladefs: keeping the tail of {key} in the cache: {err}");
+                    return;
+                }
+                for (part, stored, bytes) in parts {
+                    if let Err(err) = cache.keep_part_verified(key, *part, bytes, stored, tail) {
+                        log::warn!(
+                            "cladefs: keeping suffix-captured part {part} of {key} in the cache: \
+                             {err}"
+                        );
+                    }
+                }
+            })
+            .await;
     }
 }
 
@@ -4698,6 +4764,25 @@ mod tests {
     /// Bytes that compress.
     fn pattern(len: u64) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8 ^ (i / PART) as u8).collect()
+    }
+
+    /// Multi-part bytes whose parts each compress with Zstd to `> TAIL` (~80 KiB each), so
+    /// suffix tail GETs do not carry the parts themselves while Zstd encoding still applies.
+    fn compressible_parts(parts: u64) -> Vec<u8> {
+        const NOISE_PREFIX: usize = 80 << 10;
+        let mut out = Vec::with_capacity((parts * PART) as usize);
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        for part in 0..parts {
+            for _ in 0..NOISE_PREFIX {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.push(state as u8);
+            }
+            let fill = (part as u8).wrapping_mul(37).wrapping_add(1);
+            out.resize(out.len() + (PART as usize - NOISE_PREFIX), fill);
+        }
+        out
     }
 
     /// Bytes that don't, from a xorshift generator: their objects' parts are stored raw, each at
@@ -5420,28 +5505,29 @@ mod tests {
     /// decompressed, and kept compressed.
     #[test]
     fn compressed_parts_are_fetched_and_kept_so() {
-        let data = pattern(2 * PART);
+        let mut data = pattern(PART);
+        data.extend(noise(PART));
         let bucket = bucket(&data);
         let parts = extent_frame::Parts::of(&whole(&data), &extent_frame::NoKeys).unwrap();
-        let stored = parts.stored[1];
+        let stored = parts.stored[0];
         assert_eq!(stored.encoding, extent_frame::Encoding::Zstd);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
         let fetcher =
             Rc::new(Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone())));
         let mut reads = Reads::new();
-        let read = reads.read(&fetcher, location(2 * PART), PART + 5, 10, Priority::Demand);
+        let read = reads.read(&fetcher, location(2 * PART), 5, 10, Priority::Demand);
         let range = stored.range();
         assert_eq!(
             complete_all(&bucket, &mut reads),
             [format!("get {KEY} last {TAIL}"), format!("get {KEY} {}..{}", range.start, range.end)]
         );
-        let want = Some(Ok(data[(PART + 5) as usize..][..10].to_vec()));
+        let want = Some(Ok(data[5..15].to_vec()));
         assert_eq!(reads.result(read), want);
         assert_eq!(cache.bytes(), stored.len + tail_len(&data));
         assert!(stored.len < PART / 100, "{} bytes stored", stored.len);
 
-        let read = reads.read(&fetcher, location(2 * PART), PART + 5, 10, Priority::Demand);
+        let read = reads.read(&fetcher, location(2 * PART), 5, 10, Priority::Demand);
         assert_eq!(bucket.waiting(), 0);
         assert_eq!(reads.result(read), want);
     }
@@ -5611,10 +5697,9 @@ mod tests {
         let fetcher = Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache));
         let lookup = |key: &str, extent| bucket.served(fetcher.lookup(key, extent));
 
-        let stored =
-            extent_frame::Parts::of(&bytes, &extent_frame::NoKeys).unwrap().stored[0].range();
-        let read =
-            [format!("get {checkpoint} last {TAIL}"), format!("get {checkpoint} {stored:?}")];
+        // Small checkpoint fits inside the initial suffix GET, so its extent table part is cached
+        // alongside the tail in a single bucket GET (board 16871).
+        let read = [format!("get {checkpoint} last {TAIL}")];
         assert_eq!(lookup(&checkpoint, EXTENT), (Ok(Some(location.clone())), read.to_vec()));
         assert_eq!(lookup(&checkpoint, EXTENT), (Ok(Some(location)), Vec::new()));
         assert_eq!(lookup(&checkpoint, ExtentId::new(1, 0)), (Ok(None), Vec::new()));
@@ -5758,7 +5843,7 @@ mod tests {
     /// bucket GET and without polluting `PartMemory` ahead of demand.
     #[test]
     fn demand_reads_of_parts_read_ahead_take_what_was_fetched() {
-        let data = pattern(4 * PART);
+        let data = compressible_parts(4);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 64 * PART).unwrap());
@@ -5934,7 +6019,9 @@ mod tests {
             }
             asked
         };
-        assert_eq!(read_all(), 2 * OBJECTS as usize);
+        // Small 100-byte objects fit in the initial suffix GET (board 16871): 1 GET per object on
+        // the first pass, 0 on the second.
+        assert_eq!(read_all(), OBJECTS as usize);
         assert_eq!(read_all(), 0);
     }
 
@@ -6085,7 +6172,7 @@ mod tests {
         let mut reads = Reads::new();
         let want = Some(Ok(data[(PART - 5) as usize..][..10].to_vec()));
         let read = reads.read(base, location(2 * PART), PART - 5, 10, Priority::Demand);
-        assert_eq!(complete_all(&bucket, &mut reads).len(), 3);
+        assert_eq!(complete_all(&bucket, &mut reads).len(), 1);
         assert_eq!(reads.result(read), want);
         std::fs::remove_file(cache.path(KEY)).unwrap();
 
@@ -6958,7 +7045,7 @@ mod tests {
     /// demand read arrives.
     #[test]
     fn concurrent_demand_reads_coalesce_zstd_unpack_and_ahead_stays_stored() {
-        let data = pattern(2 * PART);
+        let data = compressible_parts(2);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
@@ -7009,7 +7096,7 @@ mod tests {
     /// order.
     #[test]
     fn concurrent_local_demand_and_peer_stored_part_coalesce_single_get() {
-        let data = pattern(2 * PART);
+        let data = compressible_parts(2);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
@@ -7114,7 +7201,7 @@ mod tests {
     /// memory retention.
     #[test]
     fn fetch_ahead_populates_part_cache_without_polluting_part_memory() {
-        let data = pattern(3 * PART);
+        let data = compressible_parts(3);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
@@ -7214,7 +7301,7 @@ mod tests {
     /// peer-owned parts to their rendezvous peer rather than bypassing peers.
     #[test]
     fn fetch_ahead_range_coalesces_adjacent_missing_parts_and_respects_peers() {
-        let data = pattern(6 * PART);
+        let data = compressible_parts(6);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
@@ -7309,7 +7396,7 @@ mod tests {
         drop(slot2);
 
         // 2. BucketGetKind + CoalescedKind + parts_by_priority.
-        let data = pattern(4 * PART);
+        let data = compressible_parts(4);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
@@ -7546,8 +7633,11 @@ mod tests {
     /// skip CRC verification and return stale bytes from the old part.
     #[test]
     fn stale_stored_part_in_memory_is_rejected_after_tail_replacement() {
-        let data_a = vec![0x11u8; PART as usize];
-        let data_b = vec![0x22u8; PART as usize];
+        let prefix = noise(80 << 10);
+        let mut data_a = prefix.clone();
+        data_a.resize(PART as usize, 0x11u8);
+        let mut data_b = prefix;
+        data_b.resize(PART as usize, 0x22u8);
         let contents = layout::Contents { extents: vec![(EXTENT, 0, PART)], ..Default::default() };
         let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
         let footer_bytes = layout::encode_segment_footer(&footer);
@@ -8394,5 +8484,107 @@ mod tests {
             assert_eq!(res.parts, 2);
             assert!(cache.holds_all(KEY), "late-join retry must leave all parts cached on disk");
         }
+    }
+
+    /// Board 16871: a cold read of a small segment (`<= TAIL`) issues only the single suffix GET
+    /// and serves part 0 directly from `PartMemory` (and persists it into `PartCache` across a
+    /// restart) without issuing a redundant second serial part GET.
+    #[test]
+    fn small_segment_reuses_suffix_payload_in_one_get() {
+        let data = noise(4096);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
+        let mem = memory();
+        let fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone())));
+        let mut reads = Reads::new();
+        let read = reads.read(&fetcher, location(data.len() as u64), 0, 4096, Priority::Demand);
+        assert_eq!(complete_all(&bucket, &mut reads), [format!("get {KEY} last {TAIL}")]);
+        assert_eq!(reads.result(read), Some(Ok(data.clone())));
+        assert!(cache.holds(KEY, 0), "suffix-captured part 0 must be persisted in PartCache");
+
+        // Fresh process memory with the same PartCache reads with zero bucket GETs.
+        let restarted =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone())));
+        let read2 = reads.read(&restarted, location(data.len() as u64), 100, 256, Priority::Demand);
+        assert_eq!(complete_all(&bucket, &mut reads), Vec::<String>::new());
+        assert_eq!(reads.result(read2), Some(Ok(data[100..356].to_vec())));
+    }
+
+    /// Board 16871: concurrent `forget_kept` during `read_tail` must not admit suffix-captured
+    /// parts of the forgotten cell into `PartMemory`.
+    #[test]
+    fn suffix_captured_parts_respect_forget_gen() {
+        let data = noise(4096);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
+        let mem = memory();
+        let fetcher = Rc::new(Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache)));
+        let mut reads = Reads::new();
+        let f = fetcher.clone();
+        let (tail_res, _) = reads.spawned(async move { f.shared.tail(KEY).await });
+        assert_eq!(bucket.describe(0), format!("get {KEY} last {TAIL}"));
+        mem.forget_kept(keys::Scope::Cell(test_cell(1)));
+        bucket.complete(0, Fault::None);
+        reads.run();
+        assert!(tail_res.borrow().as_ref().is_some_and(|(r, _)| r.is_ok()));
+        // Tail completed after forget_gen advanced, so part 0 must not enter `PartMemory`.
+        assert_eq!(
+            mem.recent_bytes(),
+            0,
+            "forgotten cell's suffix-captured part must not enter RAM"
+        );
+    }
+
+    /// Board 16871: a `Priority::Ahead` tail read of a small segment persists suffix-captured
+    /// parts into `PartCache` without polluting `PartMemory`.
+    #[test]
+    fn ahead_tail_suffix_parts_populate_part_cache_not_part_memory() {
+        let data = noise(4096);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
+        let mem = memory();
+        let fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone())));
+        let mut reads = Reads::new();
+        let fetched = reads.fetch_ahead(&fetcher, location(data.len() as u64), 0, 4096);
+        assert_eq!(complete_all(&bucket, &mut reads), [format!("get {KEY} last {TAIL}")]);
+        assert_eq!(*fetched.borrow(), Some(Ok(0)));
+        assert!(cache.holds(KEY, 0), "Priority::Ahead suffix part must populate PartCache");
+        assert_eq!(
+            mem.recent_bytes(),
+            0,
+            "Priority::Ahead suffix part must not pollute PartMemory"
+        );
+    }
+
+    /// Board 16871: a corrupt suffix payload fails CRC verification in `object::tail_with_parts`
+    /// and is never admitted into `PartMemory` or `PartCache`, so the demand read still fails with
+    /// `Error::Corrupt`.
+    #[test]
+    fn corrupt_suffix_payload_is_rejected_and_not_cached() {
+        let data = noise(4096);
+        let bucket = bucket(&data);
+        let mut flipped = whole(&data);
+        flipped[17] ^= 1;
+        block_on(Direct(bucket.clone()).put(KEY, flipped.into(), PutMode::Overwrite)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 8 * PART).unwrap());
+        let mem = memory();
+        let fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone())));
+        let mut reads = Reads::new();
+        let read = reads.read(&fetcher, location(data.len() as u64), 0, 64, Priority::Demand);
+        let asked = complete_all(&bucket, &mut reads);
+        assert_eq!(asked.len(), 2, "corrupt suffix part must not be cached; part GET must run");
+        assert_eq!(
+            reads.result(read),
+            Some(Err(Error::Corrupt(format!("part 0 of {KEY}, by its CRC"))))
+        );
+        assert!(!cache.holds(KEY, 0), "corrupt part must never enter PartCache");
+        assert_eq!(mem.recent_bytes(), 0, "corrupt part must never enter PartMemory");
     }
 }
