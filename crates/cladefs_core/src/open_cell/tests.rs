@@ -5334,8 +5334,7 @@ async fn inspect_closed_cell_mid_take_ignores_late_unstated_segment() {
     // Create a layout-39 cell, commit 1, and close cleanly so a checkpoint + state lands covering
     // commit 1.
     let path = dir.path().join("cell");
-    let opts =
-        local_cell::upload::Options { token: 1, ..host_cell::keeping_on(&host).unwrap() };
+    let opts = local_cell::upload::Options { token: 1, ..host_cell::keeping_on(&host).unwrap() };
     let open1 = Opening::keeping_on(Arc::clone(&host), opts.clone())
         .create_kept(&path, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), bucket_url)
         .await

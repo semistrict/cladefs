@@ -185,11 +185,7 @@ pub(super) async fn boot_embedded(
 
     // Always open the host-shared POSIX WAL (board 16717, board 16921). When `[wal].dir` is not
     // configured explicitly, place it deterministically at `<disks[0].path>/wal`.
-    let wal_dir = config
-        .wal
-        .dir
-        .clone()
-        .unwrap_or_else(|| config.disks[0].path.join("wal"));
+    let wal_dir = config.wal.dir.clone().unwrap_or_else(|| config.disks[0].path.join("wal"));
     let mut opts = local_cell::posix_wal::WalOptions::default();
     if let Some(bytes) = config.wal.segment_bytes {
         opts.segment_bytes = bytes.bytes();
@@ -2234,10 +2230,8 @@ mod tests {
         let old_bucket = Arc::new(ObjectBucket::new(old_store, "").unrouted());
         let daemon_old = Daemon::new();
         daemon_old.block_on(async {
-            let gates = formats::Gates {
-                storage: 6,
-                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
-            };
+            let gates =
+                formats::Gates { storage: 6, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
             bucket_cell::Bucket::put(
                 &*old_bucket,
                 bucket_cell::layout::FORMATS,

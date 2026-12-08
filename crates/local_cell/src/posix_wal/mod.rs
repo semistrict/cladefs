@@ -470,11 +470,8 @@ impl PosixWal {
     /// that do not boot a full `cladefsd` daemon (board 16921).
     #[cfg(any(test, feature = "testing"))]
     pub fn open_in_memory() -> Arc<Self> {
-        let options = WalOptions {
-            segment_bytes: 1 << 20,
-            preallocate_segments: 0,
-            max_bytes: None,
-        };
+        let options =
+            WalOptions { segment_bytes: 1 << 20, preallocate_segments: 0, max_bytes: None };
         futures::executor::block_on(Self::open_with_store(MemWalStore::new(), options))
             .expect("in-memory PosixWal open is infallible")
     }

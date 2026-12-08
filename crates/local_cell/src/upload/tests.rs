@@ -339,8 +339,7 @@ async fn rounds_relocate_out_of_sparse_segments_no_kept_state_reads() {
 #[tokio::test(flavor = "multi_thread")]
 async fn writers_relocate_at_their_checkpoint_rounds() {
     let hour = Duration::from_secs(3600);
-    let cell =
-        Doc27::open(Options { interval: hour, checkpoint_every: 2, ..test_opts() }).await;
+    let cell = Doc27::open(Options { interval: hour, checkpoint_every: 2, ..test_opts() }).await;
     cell.segment(0..8, &[]).await;
     cell.segment(8..9, &[0, 1, 2, 3, 4, 5]).await;
     let moved = |cell: &Doc27| [6, 7].iter().all(|&sequence| cell.in_bucket(sequence).is_none());
@@ -2373,12 +2372,8 @@ async fn open_with_head_cancellable_runtime_shutdown_after_start_wakes_upload_wa
     let bucket = Arc::new(ObjectBucket::new(gated.clone(), "").unrouted());
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
-    let options = Options {
-        token: 5,
-        interval: Duration::from_secs(3600),
-        relocate: true,
-        ..test_opts()
-    };
+    let options =
+        Options { token: 5, interval: Duration::from_secs(3600), relocate: true, ..test_opts() };
 
     let (cell, uploader) = open_with_head_cancellable(
         recovering,
@@ -2873,12 +2868,8 @@ async fn live_fork_version_reuses_writer_state_without_reading_checkpoints_or_se
     LocalCell::make(&dir, description, Some("memory:///board-16540"), None).unwrap();
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
-    let options = Options {
-        token: 5,
-        interval: Duration::from_secs(3600),
-        relocate: false,
-        ..test_opts()
-    };
+    let options =
+        Options { token: 5, interval: Duration::from_secs(3600), relocate: false, ..test_opts() };
     let (cell, uploader) =
         open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
             .await
@@ -3510,12 +3501,8 @@ async fn cancelling_open_cancellable_after_started_send_stops_uploader_and_relea
         LocalCell::recover_unmade(dir).unwrap()
     });
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
-    let options = Options {
-        token: 5,
-        interval: Duration::from_secs(3600),
-        relocate: false,
-        ..test_opts()
-    };
+    let options =
+        Options { token: 5, interval: Duration::from_secs(3600), relocate: false, ..test_opts() };
 
     {
         let mut fut = Box::pin(open_first_cancellable(
@@ -3809,12 +3796,8 @@ async fn failed_local_fork_preserves_deleted_bucket_error() {
     let parent_desc = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: parent };
     LocalCell::make(&parent_dir, parent_desc, Some("memory:///fork-err"), None).unwrap();
     lifecycle::create(&*bucket, parent, 1).await.unwrap();
-    let base_options = Options {
-        token: 1,
-        interval: Duration::from_secs(3600),
-        relocate: false,
-        ..test_opts()
-    };
+    let base_options =
+        Options { token: 1, interval: Duration::from_secs(3600), relocate: false, ..test_opts() };
     let (parent_cell, parent_uploader) = open(
         LocalCell::recover_unmade(parent_dir).unwrap(),
         crate::Options::default(),

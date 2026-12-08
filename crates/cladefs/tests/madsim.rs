@@ -2682,9 +2682,9 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     healing.await.unwrap().map_err(|errno| format!("lifting the limits: {errno:?}"))?;
     let allow_wal_drop = profile.bursts || profile.lose;
     manager
-        .spawn(async move {
-            try_take_with_wal_drop(1, cell, token_of(ROUNDS), allow_wal_drop).await
-        })
+        .spawn(
+            async move { try_take_with_wal_drop(1, cell, token_of(ROUNDS), allow_wal_drop).await },
+        )
         .await
         .unwrap()?;
     found(&told)?;

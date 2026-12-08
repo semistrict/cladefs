@@ -3288,7 +3288,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         bucket_cell::Error::Fenced
                             | bucket_cell::Error::Stale
                             | bucket_cell::Error::Deleted
-                            | bucket_cell::Error::Shredded
+                            | bucket_cell::Error::NoCell
                             | bucket_cell::Error::Lost(_)
                             | bucket_cell::Error::Corrupt(_)
                     )
@@ -5278,206 +5278,197 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut local_covered_by_wal = local_epoch_before_replay <= cold_acked;
         let cell_id = writer.cell();
         if head_wal == Some(wal.id()) {
-                let entries = wal.recovered_entries(cell_id);
-                let wal_seqs: BTreeSet<u64> = entries.iter().map(|e| e.commit_seq).collect();
-                local_covered_by_wal = local_epoch_before_replay <= cold_acked
-                    || (cold_acked.saturating_add(1)..=local_epoch_before_replay)
-                        .all(|seq| wal_seqs.contains(&seq));
+            let entries = wal.recovered_entries(cell_id);
+            let wal_seqs: BTreeSet<u64> = entries.iter().map(|e| e.commit_seq).collect();
+            local_covered_by_wal = local_epoch_before_replay <= cold_acked
+                || (cold_acked.saturating_add(1)..=local_epoch_before_replay)
+                    .all(|seq| wal_seqs.contains(&seq));
 
-                let ring_view = keys.of(cell_id.id);
-                let mut reader = wal.recovered_reader();
-                let mut max_wal_seq: u64 = 0;
-                if let Some(reset_part) = wal.recovered_reset(cell_id) {
-                    reader.verify_reset(&reset_part, &ring_view).await.map_err(|err| {
-                        Failure::Local(Arc::new(err.into_anyhow().context(format!(
-                            "authenticating POSIX WAL reset boundary (cell {cell_id})"
-                        ))))
-                    })?;
-                    // Now that the cell's DEK has authenticated the Reset boundary, pre-reset
-                    // segments strictly older than `reset_part.seg_seq` are safe to reclaim while
-                    // `reset_part.seg_seq` remains pinned until cold catch-up (review 916 #5348,
-                    // #5349).
-                    wal.mark_reset_verified(cell_id, reset_part).await;
-                    max_wal_seq = max_wal_seq.max(reset_part.commit_seq);
+            let ring_view = keys.of(cell_id.id);
+            let mut reader = wal.recovered_reader();
+            let mut max_wal_seq: u64 = 0;
+            if let Some(reset_part) = wal.recovered_reset(cell_id) {
+                reader.verify_reset(&reset_part, &ring_view).await.map_err(|err| {
+                    Failure::Local(Arc::new(err.into_anyhow().context(format!(
+                        "authenticating POSIX WAL reset boundary (cell {cell_id})"
+                    ))))
+                })?;
+                // Now that the cell's DEK has authenticated the Reset boundary, pre-reset
+                // segments strictly older than `reset_part.seg_seq` are safe to reclaim while
+                // `reset_part.seg_seq` remains pinned until cold catch-up (review 916 #5348,
+                // #5349).
+                wal.mark_reset_verified(cell_id, reset_part).await;
+                max_wal_seq = max_wal_seq.max(reset_part.commit_seq);
+            }
+            let mut applied_seq = local_epoch_before_replay.max(cold_acked);
+            let mut replayed_end: u64 = 0;
+            let mut replayed_count: usize = 0;
+            for entry in entries {
+                max_wal_seq = max_wal_seq.max(entry.commit_seq);
+                if entry.commit_seq <= applied_seq {
+                    continue;
                 }
-                let mut applied_seq = local_epoch_before_replay.max(cold_acked);
-                let mut replayed_end: u64 = 0;
-                let mut replayed_count: usize = 0;
-                for entry in entries {
-                    max_wal_seq = max_wal_seq.max(entry.commit_seq);
-                    if entry.commit_seq <= applied_seq {
-                        continue;
+                if entry.streamed {
+                    // Streamed large commit: read the final `CommitTail` first so any
+                    // capacity growth and tail frees are staged before streaming bounded
+                    // `FreeSlice` / `ExtentSlice` parts (review 899 #5294, #5299; review 916
+                    // #5347, #5353).
+                    let Some((tail_part, slice_parts)) = entry.parts.split_last() else {
+                        return Err(Failure::msg(format!(
+                            "corrupt empty streamed POSIX WAL entry (cell {cell_id}, seq {})",
+                            entry.commit_seq
+                        )));
+                    };
+                    let crate::posix_wal::WalCommitPayload::CommitTail {
+                        frees,
+                        root,
+                        capacity,
+                        next_sequence: _,
+                    } = reader.decrypt_stream_part(tail_part, &ring_view).await.map_err(|err| {
+                        Failure::Local(Arc::new(err.into_anyhow().context(format!(
+                            "decrypting POSIX WAL stream tail (cell {cell_id}, seq {})",
+                            entry.commit_seq
+                        ))))
+                    })?
+                    else {
+                        return Err(Failure::msg(format!(
+                            "POSIX WAL stream end (cell {cell_id}, seq {}) is not CommitTail",
+                            entry.commit_seq
+                        )));
+                    };
+                    let _growth = open_cell.replay_wal_stage_capacity(capacity).map_err(|err| {
+                        Failure::Local(Arc::new(
+                            err.context("staging capacity for streamed WAL replay"),
+                        ))
+                    })?;
+                    let mut had_extents_or_frees = !frees.is_empty();
+                    if !frees.is_empty() {
+                        open_cell.replay_wal_stage_frees(&frees).map_err(|err| {
+                            Failure::Local(Arc::new(
+                                err.context("staging tail frees for streamed WAL replay"),
+                            ))
+                        })?;
                     }
-                    if entry.streamed {
-                        // Streamed large commit: read the final `CommitTail` first so any
-                        // capacity growth and tail frees are staged before streaming bounded
-                        // `FreeSlice` / `ExtentSlice` parts (review 899 #5294, #5299; review 916
-                        // #5347, #5353).
-                        let Some((tail_part, slice_parts)) = entry.parts.split_last() else {
-                            return Err(Failure::msg(format!(
-                                "corrupt empty streamed POSIX WAL entry (cell {cell_id}, seq {})",
-                                entry.commit_seq
-                            )));
-                        };
-                        let crate::posix_wal::WalCommitPayload::CommitTail {
-                            frees,
-                            root,
-                            capacity,
-                            next_sequence: _,
-                        } = reader.decrypt_stream_part(tail_part, &ring_view).await.map_err(
-                            |err| {
-                                Failure::Local(Arc::new(err.into_anyhow().context(format!(
-                                    "decrypting POSIX WAL stream tail (cell {cell_id}, seq {})",
-                                    entry.commit_seq
-                                ))))
-                            },
-                        )?
-                        else {
-                            return Err(Failure::msg(format!(
-                                "POSIX WAL stream end (cell {cell_id}, seq {}) is not CommitTail",
-                                entry.commit_seq
-                            )));
-                        };
-                        let _growth =
-                            open_cell.replay_wal_stage_capacity(capacity).map_err(|err| {
-                                Failure::Local(Arc::new(
-                                    err.context("staging capacity for streamed WAL replay"),
-                                ))
-                            })?;
-                        let mut had_extents_or_frees = !frees.is_empty();
-                        if !frees.is_empty() {
-                            open_cell.replay_wal_stage_frees(&frees).map_err(|err| {
-                                Failure::Local(Arc::new(
-                                    err.context("staging tail frees for streamed WAL replay"),
-                                ))
-                            })?;
-                        }
-                        for part in slice_parts {
-                            let part_payload = reader
-                                .decrypt_stream_part(part, &ring_view)
-                                .await
-                                .map_err(|err| {
+                    for part in slice_parts {
+                        let part_payload =
+                            reader.decrypt_stream_part(part, &ring_view).await.map_err(|err| {
                                 Failure::Local(Arc::new(err.into_anyhow().context(format!(
                                     "decrypting POSIX WAL stream part {} (cell \
                                                  {cell_id}, seq {})",
                                     part.part_idx, entry.commit_seq
                                 ))))
                             })?;
-                            match part_payload {
-                                crate::posix_wal::WalCommitPayload::FreeSlice { frees } => {
-                                    if !frees.is_empty() {
-                                        had_extents_or_frees = true;
-                                        open_cell.replay_wal_stage_frees(&frees).map_err(
-                                            |err| {
-                                                Failure::Local(Arc::new(
-                                                    err.context("staging POSIX WAL free slice"),
-                                                ))
-                                            },
-                                        )?;
-                                    }
+                        match part_payload {
+                            crate::posix_wal::WalCommitPayload::FreeSlice { frees } => {
+                                if !frees.is_empty() {
+                                    had_extents_or_frees = true;
+                                    open_cell.replay_wal_stage_frees(&frees).map_err(|err| {
+                                        Failure::Local(Arc::new(
+                                            err.context("staging POSIX WAL free slice"),
+                                        ))
+                                    })?;
                                 }
-                                crate::posix_wal::WalCommitPayload::ExtentSlice {
-                                    extent,
-                                    offset,
-                                    data,
-                                } => {
-                                    if !data.is_empty() {
-                                        had_extents_or_frees = true;
-                                    }
-                                    open_cell
-                                        .replay_wal_extent_slice(extent, offset, &data)
-                                        .await
-                                        .map_err(|err| {
-                                            Failure::Local(Arc::new(
-                                                err.context("replaying POSIX WAL extent slice"),
-                                            ))
-                                        })?;
+                            }
+                            crate::posix_wal::WalCommitPayload::ExtentSlice {
+                                extent,
+                                offset,
+                                data,
+                            } => {
+                                if !data.is_empty() {
+                                    had_extents_or_frees = true;
                                 }
-                                _ => {
-                                    return Err(Failure::msg(format!(
-                                        "POSIX WAL stream part {} (cell {cell_id}, seq {}) is \
+                                open_cell
+                                    .replay_wal_extent_slice(extent, offset, &data)
+                                    .await
+                                    .map_err(|err| {
+                                        Failure::Local(Arc::new(
+                                            err.context("replaying POSIX WAL extent slice"),
+                                        ))
+                                    })?;
+                            }
+                            _ => {
+                                return Err(Failure::msg(format!(
+                                    "POSIX WAL stream part {} (cell {cell_id}, seq {}) is \
                                          neither FreeSlice nor ExtentSlice",
-                                        part.part_idx, entry.commit_seq
-                                    )));
-                                }
+                                    part.part_idx, entry.commit_seq
+                                )));
                             }
                         }
-                        replayed_end = open_cell
-                            .replay_wal_commit_tail(
-                                &[],
-                                root.as_deref(),
-                                capacity,
-                                had_extents_or_frees,
-                            )
-                            .await
-                            .map_err(|err| {
-                                Failure::Local(Arc::new(
-                                    err.context("committing replayed streamed POSIX WAL commit"),
-                                ))
-                            })?;
-                    } else {
-                        let payload =
-                            reader.decrypt_entry(&entry, &ring_view).await.map_err(|err| {
-                                Failure::Local(Arc::new(err.into_anyhow().context(format!(
-                                    "decrypting POSIX WAL entry (cell {cell_id}, seq {})",
-                                    entry.commit_seq
-                                ))))
-                            })?;
-                        replayed_end =
-                            open_cell.replay_wal_commit(&payload).await.map_err(|err| {
-                                Failure::Local(Arc::new(err.context("replaying POSIX WAL commit")))
-                            })?;
                     }
-                    applied_seq = applied_seq.max(entry.commit_seq);
-                    replayed_count += 1;
-                }
-                if replayed_count > 0 {
-                    log::info!(
-                        "cladefs: replayed {replayed_count} POSIX WAL commit(s) for cell \
-                         {cell_id} (local_epoch={replayed_end}, wal_seq={max_wal_seq})"
-                    );
-                }
-                let final_local_epoch = open_cell
-                    .last_commit()
-                    .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
-                let pending_through = replayed_end.max(final_local_epoch);
-                if pending_through > cold_acked {
-                    wal_head.note_replayed_through(pending_through);
-                    if max_wal_seq > 0 {
-                        *self.replayed_wal_map.lock().unwrap() =
-                            Some((pending_through, max_wal_seq));
-                    }
-                    // Kick uploader immediately so local/replayed WAL commits upload to cold storage.
-                    self.progress().wanted = true;
-                    self.wake.notify_one();
+                    replayed_end = open_cell
+                        .replay_wal_commit_tail(
+                            &[],
+                            root.as_deref(),
+                            capacity,
+                            had_extents_or_frees,
+                        )
+                        .await
+                        .map_err(|err| {
+                            Failure::Local(Arc::new(
+                                err.context("committing replayed streamed POSIX WAL commit"),
+                            ))
+                        })?;
                 } else {
-                    // Cold object storage already holds every commit from both LocalCell and this
-                    // WAL: clear `Record::wal = None` immediately and release the WAL's segments.
-                    match wal_head.maybe_detach(&writer, &**bucket, cold_acked).await {
-                        Ok(_) => {
-                            let release_seq = cold_acked.max(max_wal_seq);
-                            if release_seq > 0 {
-                                wal.release_cell_through(cell_id, release_seq).await;
-                            }
-                            wal.discard_recovered_cell(cell_id).await;
+                    let payload =
+                        reader.decrypt_entry(&entry, &ring_view).await.map_err(|err| {
+                            Failure::Local(Arc::new(err.into_anyhow().context(format!(
+                                "decrypting POSIX WAL entry (cell {cell_id}, seq {})",
+                                entry.commit_seq
+                            ))))
+                        })?;
+                    replayed_end = open_cell.replay_wal_commit(&payload).await.map_err(|err| {
+                        Failure::Local(Arc::new(err.context("replaying POSIX WAL commit")))
+                    })?;
+                }
+                applied_seq = applied_seq.max(entry.commit_seq);
+                replayed_count += 1;
+            }
+            if replayed_count > 0 {
+                log::info!(
+                    "cladefs: replayed {replayed_count} POSIX WAL commit(s) for cell \
+                         {cell_id} (local_epoch={replayed_end}, wal_seq={max_wal_seq})"
+                );
+            }
+            let final_local_epoch = open_cell
+                .last_commit()
+                .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
+            let pending_through = replayed_end.max(final_local_epoch);
+            if pending_through > cold_acked {
+                wal_head.note_replayed_through(pending_through);
+                if max_wal_seq > 0 {
+                    *self.replayed_wal_map.lock().unwrap() = Some((pending_through, max_wal_seq));
+                }
+                // Kick uploader immediately so local/replayed WAL commits upload to cold storage.
+                self.progress().wanted = true;
+                self.wake.notify_one();
+            } else {
+                // Cold object storage already holds every commit from both LocalCell and this
+                // WAL: clear `Record::wal = None` immediately and release the WAL's segments.
+                match wal_head.maybe_detach(&writer, &**bucket, cold_acked).await {
+                    Ok(_) => {
+                        let release_seq = cold_acked.max(max_wal_seq);
+                        if release_seq > 0 {
+                            wal.release_cell_through(cell_id, release_seq).await;
                         }
-                        Err(err) => {
-                            log::warn!(
-                                "cladefs: clearing empty POSIX WAL marker for cell {cell_id}: {err}"
-                            );
-                        }
+                        wal.discard_recovered_cell(cell_id).await;
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "cladefs: clearing empty POSIX WAL marker for cell {cell_id}: {err}"
+                        );
                     }
                 }
-            } else if head_wal.is_none() && wal.has_recovered(cell_id) {
-                // `<C>head.wal == None`: entries on disk for this cell were pre-CAS un-acked
-                // writes or stale live entries superseded by `--force-drop-wal`; discard safely
-                // under the exclusive cell opening lock without replaying (review 916 #5351).
-                log::info!(
-                    "cladefs: discarding stale POSIX WAL entries for cell {cell_id} (head.wal is \
-                     None)"
-                );
-                wal.discard_cell_on_open(cell_id).await;
             }
+        } else if head_wal.is_none() && wal.has_recovered(cell_id) {
+            // `<C>head.wal == None`: entries on disk for this cell were pre-CAS un-acked
+            // writes or stale live entries superseded by `--force-drop-wal`; discard safely
+            // under the exclusive cell opening lock without replaying (review 916 #5351).
+            log::info!(
+                "cladefs: discarding stale POSIX WAL entries for cell {cell_id} (head.wal is \
+                     None)"
+            );
+            wal.discard_cell_on_open(cell_id).await;
+        }
 
         // If local storage holds recovered commits that were never confirmed in this WAL,
         // require cold object storage to acknowledge them before certifying any later WAL
