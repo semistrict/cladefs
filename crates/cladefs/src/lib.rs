@@ -51,4 +51,4 @@ pub use cladefs_core::{
     userfaultfd_accessible,
 };
 pub use cladefs_fs::{OpenCellDevice, Storage};
-pub use cladefs_wire::{CellClient, DaemonConnection, DaemonDevice, Unmapped};
+pub use cladefs_wire::{CellClient, DaemonConnection, DaemonDevice, Ending, Unmapped};

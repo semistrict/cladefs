@@ -23,13 +23,21 @@ cladefs_rust_shared_library(
     deps = ["//crates/sqlite_cladefs"] + all_crate_deps(normal = True),
 )
 
-cladefs_rust_test(
-    name = "extension_test",
-    srcs = ["tests/extension.rs"],
-    aliases = MADSIM_TOKIO_ALIAS,
-    data = [":sqlite_cladefs_ext"],
-    env = {"SQLITE_CLADEFS_EXT": "$(rootpath :sqlite_cladefs_ext)"},
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    target_compatible_with = ["@platforms//os:linux"],
-    deps = ["//crates/cladefs:cladefs_for_test"] + all_crate_deps(normal_dev = True),
-)
+# Each its own process: each serves a daemon of the process's own, under the environment it sets.
+[
+    cladefs_rust_test(
+        name = test + "_test",
+        srcs = ["tests/" + test + ".rs"] + glob(["tests/common/**/*.rs"]),
+        aliases = MADSIM_TOKIO_ALIAS,
+        crate_root = "tests/" + test + ".rs",
+        data = [":sqlite_cladefs_ext"],
+        env = {"SQLITE_CLADEFS_EXT": "$(rootpath :sqlite_cladefs_ext)"},
+        proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+        target_compatible_with = ["@platforms//os:linux"],
+        deps = ["//crates/cladefs:cladefs_for_test"] + all_crate_deps(normal_dev = True),
+    )
+    for test in [
+        "extension",
+        "restart",
+    ]
+]

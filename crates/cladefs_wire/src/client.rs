@@ -1118,6 +1118,12 @@ impl CellClient {
         self.client.lost.happened()
     }
 
+    /// cladefs: that its connection ended, which a process holding no more of the cell waits for
+    /// to know the daemon let the cell go, or tells of the daemon's going ([`Ending`]).
+    pub fn ending(&self) -> Ending {
+        self.client.ending.clone()
+    }
+
     /// Has `lost` called once the daemon goes, closing the connection: at once if it went already.
     /// Nothing the cell asks is served from then on, its window's faults included, and it doesn't
     /// connect again: a VMM stops its VM, which can't go on, visibly to its host (TASK-50.2).
@@ -1925,6 +1931,38 @@ struct Client {
     /// Whether the daemon went, closing the connection, and what is told of it
     /// ([`DaemonConnection::on_lost`], TASK-50.2).
     lost: Occurrence,
+    /// cladefs: that the connection ended, whichever end closed it ([`CellClient::ending`]).
+    ending: Ending,
+}
+
+/// cladefs: that a cell's connection to the daemon ended, its receiving thread done, which a
+/// process waits for to know the daemon let the cell go (board 16879): the daemon closes a
+/// connection once it has made its cell's last commits durable and marked it going, after which
+/// another connection's opening of the cell waits for it rather than being refused (`EBUSY`).
+/// It holds nothing of the connection, nor of its cell.
+#[derive(Clone, Default)]
+pub struct Ending(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Ending {
+    /// The connection ended.
+    fn end(&self) {
+        let (ended, told) = &*self.0;
+        *ended.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.notify_all();
+    }
+
+    /// Whether the connection ended: closed by this process and then by the daemon, or by the
+    /// daemon alone, as it goes.
+    pub fn ended(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits for the connection to end.
+    pub fn wait(&self) {
+        let (ended, told) = &*self.0;
+        let ended = ended.lock().unwrap_or_else(|e| e.into_inner());
+        drop(told.wait_while(ended, |ended| !*ended).unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 impl Client {
@@ -1951,6 +1989,7 @@ impl Client {
             receiver_entered: Default::default(),
             refused: OnceLock::new(),
             lost: Occurrence::new(),
+            ending: Ending::default(),
         });
         let receiving = client.clone();
         // cladefs: outside the simulation: a VM process's client's receiving thread.
@@ -2177,6 +2216,10 @@ impl Client {
                         "cladefs: DAX stage release incomplete during receiver cleanup; pinning \
                          daemon connection until VM exit"
                     );
+                }
+                // cladefs: ended, the daemon's end closed, whatever this end keeps of it.
+                client.ending.end();
+                if !released {
                     std::mem::forget(client);
                 }
             }

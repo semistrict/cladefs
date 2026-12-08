@@ -9,22 +9,12 @@
 
 #![cfg(target_os = "linux")]
 
-use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
-use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+mod common;
+
+use common::{load, open, rows, sqlite_cell};
+use rusqlite::{ErrorCode, params};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-
-/// The extension's shared library: where Bazel's build says (`SQLITE_CLADEFS_EXT`), or, in Cargo's,
-/// beside this test, as Cargo builds the package's library for its tests.
-fn library() -> PathBuf {
-    if let Some(path) = std::env::var_os("SQLITE_CLADEFS_EXT") {
-        return PathBuf::from(path);
-    }
-    let exe = std::env::current_exe().unwrap();
-    let path = exe.parent().unwrap().join("libsqlite_cladefs_ext.so");
-    assert!(path.exists(), "no {}: SQLITE_CLADEFS_EXT names none either", path.display());
-    path
-}
 
 /// A daemon on a thread of this process, as a host runs its own, a bucket in its memory, and its
 /// control API: its VM socket, a client of its control API, and the directory both are in.
@@ -49,50 +39,17 @@ fn serve() -> (tempfile::TempDir, PathBuf, cladefs::testing::Control) {
     (dir, socket, control)
 }
 
-/// A new SQLite cell of the default tenant's, as a program makes one (CreateCell).
-fn sqlite_cell(control: &cladefs::testing::Control) -> cladefs::CellId {
-    let request = CreateCellRequest {
-        capacity: 1 << 30,
-        kind: CellKind::Sqlite as i32,
-        ..Default::default()
-    };
-    let made = control.call(async |client| client.create_cell(request).await).unwrap();
-    cladefs::CellId { tenant: made.tenant, id: made.cell }
-}
-
-/// The database `name` on the VFS `cladefs`, by its URI, with the daemon's `socket` if given.
-fn open(name: &str, socket: Option<&Path>) -> rusqlite::Result<Connection> {
-    let uri = match socket {
-        Some(socket) => format!("file:{name}?vfs=cladefs&socket={}", socket.display()),
-        None => format!("file:{name}?vfs=cladefs"),
-    };
-    let connection = Connection::open_with_flags(uri, OpenFlags::default())?;
-    connection.execute_batch("PRAGMA mmap_size = 1073741824")?;
-    Ok(connection)
-}
-
-/// How many rows the log holds.
-fn rows(connection: &Connection) -> i64 {
-    connection.query_row("SELECT count(*) FROM log", [], |row| row.get(0)).unwrap()
-}
-
 #[test]
 fn a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension() {
     let (_dir, socket, control) = serve();
-    let cell = sqlite_cell(&control);
+    let cell = sqlite_cell(&control, None);
     let name = cell.to_string();
 
     // No VFS before the extension is loaded; loaded into this program's SQLite, by its default
     // entry point, then by the one named after its file, again, which finds it registered.
     assert!(open(&name, Some(&socket)).is_err(), "a VFS `cladefs` before loading the extension");
-    for entry in [None, Some("sqlite3_sqlitecladefsext_init")] {
-        let loader = Connection::open_in_memory().unwrap();
-        // SAFETY: the extension's library, built with this test.
-        unsafe {
-            loader.load_extension_enable().unwrap();
-            loader.load_extension(library(), entry).unwrap();
-        }
-    }
+    load(None);
+    load(Some("sqlite3_sqlitecladefsext_init"));
 
     // Written in transactions, read by a second connection, which shares the cell's one opening:
     // a second opening of it would be refused (EBUSY).
@@ -112,9 +69,9 @@ fn a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension() {
         transaction.commit().unwrap();
     }
     let reader = open(&name, Some(&socket)).unwrap();
-    assert_eq!(rows(&reader), 800);
+    assert_eq!(rows(&reader).unwrap(), 800);
     reader.execute("INSERT INTO log VALUES (800, 'echo', x'00')", []).unwrap();
-    assert_eq!(rows(&writer), 801);
+    assert_eq!(rows(&writer).unwrap(), 801);
     // WAL mode is refused: SQLite keeps to the rollback journal.
     let mode: String = writer.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)).unwrap();
     assert_eq!(mode, "delete");
@@ -138,7 +95,7 @@ fn a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension() {
         })
         .collect();
     let connections: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
-    assert_eq!(rows(&connections[0]), 805);
+    assert_eq!(rows(&connections[0]).unwrap(), 805);
     let sum: i64 = connections[0]
         .query_row("SELECT sum(length(output)) FROM log WHERE id < 800", [], |row| row.get(0))
         .unwrap();

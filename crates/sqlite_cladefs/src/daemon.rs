@@ -23,7 +23,7 @@ use crate::vfs::{Databases, Name};
 use crate::{Database, Options};
 use anyhow::{Context as _, Error, ensure};
 use block_device::{Contents, Run, Window};
-use cladefs::{CellClient, CellId, DaemonDevice, MappingContents, WindowMapping};
+use cladefs::{CellClient, CellId, DaemonDevice, Ending, MappingContents, WindowMapping};
 use std::collections::HashMap;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -53,12 +53,18 @@ pub fn open(
 
 /// The database on `cell`, a SQLite cell already open on the daemon (as a caller that made it by
 /// ID, `libcladefs::Daemon::create_embedded`, has it), mapped as [`open`] maps it.
+///
+/// Refused on a host whose pages no window of the cell's blocks maps (`window_fits_host`): a
+/// database there would read every page from the daemon over the socket, a copy of each in
+/// SQLite's cache, rather than the daemon's cache's in place, which it once did, saying so only at
+/// the info level (board 16879).
 pub fn over(cell: Arc<CellClient>, window: u64, options: Options) -> Result<Arc<Database>, Error> {
     let block = u64::from(cladefs::Storage::BLOCK_SIZE);
-    if let Err(error) = cladefs::pages::window_fits_host(block, cladefs::pages::page_size()) {
-        log::info!("sqlite_cladefs: a database with no window, reading from the daemon: {error:#}");
-        return Database::open(DeviceHolder::new(DaemonDevice::new(cell)?), options);
-    }
+    cladefs::pages::window_fits_host(block, cladefs::pages::page_size())
+        .map_err(Error::new)
+        .context(
+            "a SQLite cell's database reads the daemon's pages in a window, which none maps",
+        )?;
     // The window first, holding the cell alone: one whose making fails lets the cell go, then
     // its memory (`Drop`). The device after it, which a block device drops before its window,
     // opened or not (block_device's `Window`): so that a failed opening unmaps the window too,
@@ -70,15 +76,22 @@ pub fn over(cell: Arc<CellClient>, window: u64, options: Options) -> Result<Arc<
 }
 
 /// The database on the existing cell `cell` that the daemon listening at `socket` serves, mapped as
-/// [`open`] maps it, into a window as large as the cell's capacity.
-pub fn open_cell(socket: &Path, cell: CellId, options: Options) -> Result<Arc<Database>, Error> {
+/// [`open`] maps it, into a window as large as the cell's capacity; and its connection's
+/// [`Ending`].
+fn open_cell(
+    socket: &Path,
+    cell: CellId,
+    options: Options,
+) -> Result<(Opened, Arc<Database>), Error> {
     let opened =
         cladefs::DaemonConnection::connect(socket).and_then(|daemon| daemon.open_cell(cell));
     let client = opened
         .map_err(Error::new)
         .with_context(|| format!("opening cell {cell} on the daemon at {}", socket.display()))?;
+    let ending = client.ending();
     let window = client.capacity().next_multiple_of(cladefs::pages::page_size());
-    over(Arc::new(client), window, options)
+    let database = over(Arc::new(client), window, options)?;
+    Ok((Opened { database: Arc::downgrade(&database), ending: Some(ending) }, database))
 }
 
 /// The databases on the cells the daemon serves, as one VFS serves them ([`Databases`], board
@@ -86,20 +99,39 @@ pub fn open_cell(socket: &Path, cell: CellId, options: Options) -> Result<Arc<Da
 /// parameter the socket of the daemon its tenant's processes connect to (`file:TENANT/CELL?socket=
 /// PATH`); its journals are named after it (`TENANT/CELL-journal`).
 ///
-/// A cell is opened once in the process ([`open_cell`]), however many connections open its
-/// database: the first opens it, the others find it. The last to close it lets the cell go, as a VM
-/// process does as it goes: its commits durable on the host, uploaded behind (SyncCell waits for
-/// them in the bucket), and the cell free for a writer elsewhere.
+/// A cell is opened once in the process, however many connections open its database: the first
+/// opens it, the others find it; and opened again once it lost its daemon (a restart), whatever
+/// connections still hold it. The last to close it lets the cell go, as a VM process does as it
+/// goes, waiting for the daemon to: its commits durable on the host, uploaded behind (SyncCell
+/// waits for them in the bucket), and the cell free for a writer elsewhere.
 pub struct Cells {
     options: Options,
     /// A slot for each cell something opens, has open or closes.
     cells: Mutex<HashMap<CellId, Arc<Slot>>>,
 }
 
-/// A cell's database, while open, which opening it and closing it hold the slot through, one at a
+/// A cell's opening, which opening its database and closing it hold the slot through, one at a
 /// time: so that a database is never closed under one opening it, nor opened twice.
 #[derive(Default)]
-struct Slot(Mutex<Weak<Database>>);
+struct Slot(Mutex<Opened>);
+
+/// A cell's opening in the process: its database, while connections have it open, and its
+/// connection's [`Ending`].
+#[derive(Default)]
+struct Opened {
+    database: Weak<Database>,
+    ending: Option<Ending>,
+}
+
+impl Opened {
+    /// The database open, if its connection to the daemon has not ended: one whose connection
+    /// ended while connections had it open lost its daemon, which went or was restarted, and
+    /// fails what they ask from then on.
+    fn live(&self) -> Option<Arc<Database>> {
+        let ended = self.ending.as_ref().is_none_or(Ending::ended);
+        self.database.upgrade().filter(|_| !ended)
+    }
+}
 
 impl Cells {
     /// The cells' databases, opened with `options`.
@@ -117,23 +149,25 @@ impl Cells {
     /// meanwhile.
     fn forget(&self, cell: CellId, slot: Arc<Slot>) {
         let mut cells = self.cells.lock().unwrap();
-        if Arc::strong_count(&slot) == 2 && slot.0.lock().unwrap().strong_count() == 0 {
+        if Arc::strong_count(&slot) == 2 && slot.0.lock().unwrap().database.strong_count() == 0 {
             cells.remove(&cell);
         }
     }
 
     /// The database on `cell`, under `slot`, opened once more as `name`: opening the cell if
-    /// nothing has it open.
+    /// nothing has it open, or what has it lost its daemon. The connections holding a database
+    /// that lost its daemon fail at their next lock, before any journal of theirs is opened, so
+    /// that none reaches the journals of the new opening, which go by the same names.
     fn open_in(&self, slot: &Slot, cell: CellId, name: &Name<'_>) -> Result<Arc<Database>, Error> {
-        let mut held = slot.0.lock().unwrap();
-        let database = match held.upgrade() {
+        let mut opened = slot.0.lock().unwrap();
+        let database = match opened.live() {
             Some(database) => database,
             None => {
                 let socket = name.parameter("socket").with_context(|| {
                     format!("opening cell {cell}: its URI names no daemon socket (`?socket=PATH`)")
                 })?;
-                let database = open_cell(Path::new(&socket), cell, self.options)?;
-                *held = Arc::downgrade(&database);
+                let (opening, database) = open_cell(Path::new(&socket), cell, self.options)?;
+                *opened = opening;
                 database
             }
         };
@@ -164,13 +198,19 @@ impl Databases for Cells {
         let cell = cell_of(&name).expect("a database opened by a cell's name");
         let slot = self.slot(cell);
         {
-            let mut held = slot.0.lock().unwrap();
+            let mut opened = slot.0.lock().unwrap();
             database.close_database();
-            if database.opens() == 0 {
-                *held = Weak::new();
-                // The last: its window and cell go with it, under the slot, so that the next to
-                // open the cell opens it once the daemon has let this opening go.
+            // The slot's opening, or one that lost its daemon, which a new opening replaced.
+            let current = opened.database.ptr_eq(&Arc::downgrade(&database));
+            if database.opens() == 0 && current {
+                // The last: its window and cell go with it, under the slot; and the daemon closes
+                // the connection, which it marked going, so that the next to open the cell waits
+                // for it to let the cell go, rather than being refused (`EBUSY`).
+                let ending = std::mem::take(&mut *opened).ending;
                 drop(database);
+                if let Some(ending) = ending {
+                    ending.wait();
+                }
             }
         }
         self.forget(cell, slot);
@@ -181,7 +221,7 @@ impl Databases for Cells {
         // A name no cell's is no database's.
         let cell = cell_of(name).ok()?;
         let slot = self.cells.lock().unwrap().get(&cell)?.clone();
-        slot.0.lock().unwrap().upgrade()
+        slot.0.lock().unwrap().database.upgrade()
     }
 }
 
