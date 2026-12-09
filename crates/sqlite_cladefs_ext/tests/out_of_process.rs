@@ -218,6 +218,7 @@ fn verify_close_does_not_sigkill(dir: &Path) {
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(daemon.drain(Duration::from_secs(10))).unwrap();
+    assert_eq!(daemon.closed_reaching_pages(), 0);
 }
 
 fn verify_daemon_drain_does_not_sigkill(dir: &Path) {
@@ -234,6 +235,7 @@ fn verify_daemon_drain_does_not_sigkill(dir: &Path) {
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(first.drain(Duration::from_secs(10))).unwrap();
+    assert_eq!(first.closed_reaching_pages(), 0);
     let drain_exit = child.try_wait().unwrap();
     assert!(drain_exit.is_none(), "extension process died during daemon drain: {drain_exit:?}");
 
@@ -254,6 +256,7 @@ fn verify_daemon_drain_does_not_sigkill(dir: &Path) {
     assert!(status.success(), "child process failed after daemon restart: {status:?}");
 
     runtime.block_on(second.drain(Duration::from_secs(10))).unwrap();
+    assert_eq!(second.closed_reaching_pages(), 0);
 }
 
 #[test]

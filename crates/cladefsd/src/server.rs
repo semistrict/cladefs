@@ -4699,8 +4699,12 @@ impl Peer {
     /// for it, and counted ([`wedged`]) until it exits; what is held for it, waited for still, is no
     /// room on its way from then on, which shrinks and relief wait for (board 8535).
     async fn gone(&self, reaching: bool) {
+        let reaching_unlet = reaching && !self.let_go.load(Ordering::Acquire);
+        if reaching_unlet {
+            self.daemon.closed_reaching_pages.fetch_add(1, Ordering::Relaxed);
+        }
         let Some(process) = &self.process else { return };
-        if reaching && !self.let_go.load(Ordering::Acquire) {
+        if reaching_unlet {
             if let Ok(exited) = tokio::time::timeout(EXITING, self.exited()).await {
                 if let Err(err) = exited {
                     log::error!("cladefsd: waiting for a VM process to exit: {err}");

@@ -1547,10 +1547,11 @@ impl CellClient {
 
 impl Drop for CellClient {
     fn drop(&mut self) {
-        // Long-lived host processes (e.g. `sqlite_cladefs` / `libsqlite_cladefs_ext.so`) keep
-        // running after closing a cell: unmap the in-process DAX window on `cladefsd` and flush
-        // its `Made::Ack` before releasing the stage and closing the socket, so `Peer::gone` sees
-        // no mapped pages and does not SIGKILL the process after `EXITING` (board 16949).
+        // Long-lived host processes (e.g. `sqlite_cladefs` / `libsqlite_cladefs_ext.so` and
+        // `CustomStage` embedders such as `cladefs_gofer`) keep running after closing a cell:
+        // unmap the window on `cladefsd` and flush its `Made::Ack` before releasing the stage and
+        // closing the socket, so `Peer::gone` sees no mapped pages and does not SIGKILL the
+        // process after `EXITING` (board 16949).
         let in_process = *self.in_process_window.get_mut();
         if in_process != 0
             && !self.daemon_lost()
@@ -1560,6 +1561,14 @@ impl Drop for CellClient {
             log::warn!(
                 "cladefs: unmapping in-process DAX window ({in_process} bytes) on drop: {err:?}"
             );
+        }
+        let has_custom = matches!(*self.faults.get_mut().unwrap(), Some(FaultHandle::External));
+        if has_custom
+            && !self.daemon_lost()
+            && let Err(err) = self.detach_custom_window()
+            && !self.daemon_lost()
+        {
+            log::warn!("cladefs: detaching custom DAX window on drop: {err:?}");
         }
         // cladefs: the window lets go of the daemon's pages first, which the daemon frees once the
         // connection goes, for other VMs' extents, and makes none of the changes the daemon sent
