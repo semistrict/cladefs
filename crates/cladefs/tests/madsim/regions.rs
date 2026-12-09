@@ -1777,11 +1777,13 @@ async fn peer_parts() -> (u64, u64) {
     (given, served)
 }
 
-/// Like [`cut_version`], writing incompressible extents larger than the 64 KiB suffix tail GET so
-/// `read_tail` fetches only the object trailer/table and reading each extent fetches parts through
-/// the region's consistent-hash peer owners (board 16871).
+/// Like [`cut_version`], writing incompressible extents larger than both the 64 KiB suffix tail
+/// GET (board 16871) and the 512 KiB small-segment coalescing threshold (board 16875) so
+/// `read_tail` fetches only the object trailer/table and background relocation does not coalesce
+/// all extents down to ~4 × 1 MiB parts, ensuring reading each extent fetches parts through the
+/// region's consistent-hash peer owners regardless of seed.
 async fn cut_large_version(round: u64, count: u64) -> Option<(u64, u64, Blocks)> {
-    const EXTENT_BYTES: usize = 128 << 10;
+    const EXTENT_BYTES: usize = 520 << 10;
     let guest = guest().await;
     let cell = guest.open_new(0, 64 << 20).await.ok()?;
     let first = guest.next_sequence().await.ok()?;

@@ -58,6 +58,7 @@ fn daemon(dir: &Path, bucket: &Path, peers: Option<&[String]>) -> Daemon {
     cfg.telemetry.metrics = Some(metrics.clone());
     cfg.telemetry.stats_file = Some(stats.clone());
     cfg.disk.part_cache = true;
+    cfg.wal.segment_bytes = Some(cladefs::config::ByteSize(64 << 10));
     cfg.disks.push(cladefs::config::DiskEntryConfig {
         id: Some("disk0".to_owned()),
         path: disk,

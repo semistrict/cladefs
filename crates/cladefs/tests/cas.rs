@@ -86,6 +86,7 @@ impl Daemon {
         cfg.cas.enabled = true;
         cfg.cas.flush_ms = Some(flush_ms);
         cfg.cas.manifest_secs = Some(1);
+        cfg.wal.segment_bytes = Some(cladefs::config::ByteSize(64 << 10));
         if let Some((peers, me)) = peers {
             cfg.peers.address = Some(peers[me].clone());
             cfg.peers.peers = peers.to_vec();
@@ -755,15 +756,16 @@ fn large_blob_past_48mib_streams_peer_first_and_from_bucket() {
     const RSS_CEILING: u64 = 512 << 20; // strictly < half the 1 GiB blob size
     let dir = tempfile::tempdir().unwrap();
     let bucket = dir.path().join("bucket");
-    // Deterministically block bucket pack creation (works even as root) while verifying peer-first
-    // streaming so the background uploader cannot race the peer assertions (review 861 #5049).
-    let packs_blocker = bucket.join("_cas/packs");
-    std::fs::create_dir_all(packs_blocker.parent().unwrap()).unwrap();
-    std::fs::write(&packs_blocker, b"block-dir-creation").unwrap();
-
     let peers = addresses(2);
     let writer = Daemon::start(&dir.path().join("writer"), &bucket, Some((&peers, 0)), NEVER);
     let peer = Daemon::start(&dir.path().join("peer"), &bucket, Some((&peers, 1)), NEVER);
+
+    // Deterministically block bucket pack creation (works even as root) while verifying peer-first
+    // streaming so the background uploader cannot race the peer assertions (review 861 #5049).
+    // Placed after `writer` initializes the fresh bucket's storage-7 `formats` gate.
+    let packs_blocker = bucket.join("_cas/packs");
+    std::fs::create_dir_all(packs_blocker.parent().unwrap()).unwrap();
+    std::fs::write(&packs_blocker, b"block-dir-creation").unwrap();
 
     // Fast deterministic incompressible 1 MiB chunk generator (base pattern + per-chunk header).
     let base_pattern: Vec<u8> = noise(0x55aa_1234_5678_9abc, CHUNK);
