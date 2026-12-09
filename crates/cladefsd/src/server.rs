@@ -817,10 +817,11 @@ impl Counted {
         // #3081).
         #[cfg(not(madsim))]
         let wire_opening = {
-            let (guard, pending_wire) = crate::embedded::WireOpeningGuard::begin();
-            // Sample `EMBEDDED_OPENING` before `embedded_work.count()` and `count_open_fds()` so
-            // an embedded opening finishing concurrently is counted in at least one snapshot
-            // (review 489 #3088).
+            let (mut guard, pending_wire) = crate::embedded::WireOpeningGuard::begin();
+            // Sample `EMBEDDED_OPENING` before `embedded_work.count()` and `recent_open_fds()` so
+            // an embedded opening finishing concurrently is counted in at least one of
+            // `embedded_opening`, `FDS_ADDED_SINCE_COUNT`, or `/proc/self/fd` (review 489 #3088,
+            // review 1002 #5597).
             let embedded_opening = crate::embedded::opening_count();
             let embedded_now = tenant.daemon.embedded_work.count();
             if embedded_now > 0 || embedded_opening > 0 {
@@ -851,6 +852,7 @@ impl Counted {
                     }
                 }
             }
+            guard.admitted();
             Some(guard)
         };
         *total += 1;

@@ -12901,6 +12901,54 @@ fn embedded_cells_are_charged_the_files_they_hold() {
     drop(cells);
 }
 
+/// Review 1002 finding 5597: embedded and wire openings that were still in flight during a
+/// `/proc/self/fd` recount must hand their reserved FD charge off to `recent_open_fds` when their
+/// guards drop, while refused (unadmitted) guards charge nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn recent_open_fds_charges_openings_finishing_after_recount() {
+    let (mut embedded_guard, _) = crate::embedded::OpeningGuard::begin();
+    embedded_guard.admitted();
+    let (mut wire_guard, _) = crate::embedded::WireOpeningGuard::begin();
+    wire_guard.admitted();
+    let (refused_embedded, _) = crate::embedded::OpeningGuard::begin();
+    let (refused_wire, _) = crate::embedded::WireOpeningGuard::begin();
+
+    // Force a fresh recount while all four guards are still in flight (their files are not in
+    // `/proc/self/fd` yet, and `FDS_ADDED_SINCE_COUNT` is reset to 0).
+    let baseline = crate::embedded::recent_open_fds(0).unwrap();
+
+    // Refused guards drop without adding any FD charge.
+    drop(refused_embedded);
+    drop(refused_wire);
+    let after_refused = crate::embedded::recent_open_fds(usize::MAX).unwrap();
+    assert_eq!(
+        after_refused, baseline,
+        "refused openings must not add to recent_open_fds after a recount"
+    );
+
+    // Admitted guards finishing inside the cache window must keep their FDs charged until the
+    // next recount so the cached live count never under-counts past the 25% headroom.
+    drop(embedded_guard);
+    drop(wire_guard);
+    let expected = crate::embedded::EMBEDDED_CELL_FDS
+        + usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
+    let after_admitted = crate::embedded::recent_open_fds(usize::MAX).unwrap();
+    assert!(
+        after_admitted >= baseline + expected,
+        "admitted openings finishing after a recount must add at least {expected} to \
+         recent_open_fds (baseline={baseline}, got={after_admitted})"
+    );
+
+    // A would-be refusal against the conservative burst estimate recounts once against
+    // `/proc/self/fd`, dropping the unbacked charge immediately (review 1002 #5598).
+    let recounted = crate::embedded::recent_open_fds(baseline).unwrap();
+    assert_eq!(
+        recounted, baseline,
+        "would-be refusal must recount `/proc/self/fd` instead of refusing on stale estimate"
+    );
+}
+
 /// Board 13871 (review 487 #3068, #3070; review 488 #3084): embedded cell openings enforce live
 /// process open-file headroom under `RLIMIT_NOFILE` (even when the old daemon-only static estimate
 /// of `OWN_OPEN_FILES + 16` would have admitted), refuse cleanly with `EMFILE` before allocating
@@ -12975,9 +13023,8 @@ fn embedded_cell_open_refuses_cleanly_before_exhausting_rlimit_nofile() {
     );
 
     // 2. Create one cell, cut a version, then verify a refused `fork_embedded` returns EMFILE
-    //    without publishing any orphan child directory under tenant 0. The fillers closed, the
-    //    count that saw them stands until `FDS_RECOUNT` has passed: waited out.
-    std::thread::sleep(crate::embedded::FDS_RECOUNT);
+    //    without publishing any orphan child directory under tenant 0. Closing the fillers must
+    //    allow openings again immediately without waiting out `FDS_RECOUNT` (review 1002 #5598).
     let first = futures::executor::block_on(daemon.create_embedded(
         0,
         1 << 20,

@@ -57,10 +57,13 @@ pub(crate) const EMBEDDED_CELL_OPEN_FDS: usize = 4;
 #[cfg(not(madsim))]
 static FDS_COUNTED: Mutex<Option<(std::time::Instant, usize)>> = Mutex::new(None);
 
-/// cladefs: the embedded openings admitted since the last count ([`recent_open_fds`]), each
-/// charged [`EMBEDDED_CELL_FDS`] until the next: the process's, as [`FDS_COUNTED`] is.
+/// cladefs: upper bound on file descriptors opened by embedded and wire openings that finished
+/// after the last `/proc/self/fd` count ([`recent_open_fds`], review 1002 finding 5597): each
+/// admitted [`OpeningGuard`] and [`WireOpeningGuard`] hands its reserved FD budget here in `Drop`
+/// *before* decrementing its in-flight counter, so no opening can fall between `in_flight` and
+/// `/proc/self/fd` across a recount. Process-wide, as [`FDS_COUNTED`] is.
 #[cfg(not(madsim))]
-static ADMITTED_SINCE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static FDS_ADDED_SINCE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// cladefs: how long a count of the process's open files stands ([`recent_open_fds`]).
 #[cfg(not(madsim))]
@@ -77,11 +80,28 @@ static EMBEDDED_OPENING: AtomicUsize = AtomicUsize::new(0);
 static WIRE_OPENING: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(not(madsim))]
-struct OpeningGuard;
+pub(crate) struct OpeningGuard {
+    admitted: bool,
+}
+
+#[cfg(not(madsim))]
+impl OpeningGuard {
+    pub(crate) fn begin() -> (Self, usize) {
+        let in_flight = EMBEDDED_OPENING.fetch_add(1, Ordering::SeqCst) + 1;
+        (Self { admitted: false }, in_flight)
+    }
+
+    pub(crate) fn admitted(&mut self) {
+        self.admitted = true;
+    }
+}
 
 #[cfg(not(madsim))]
 impl Drop for OpeningGuard {
     fn drop(&mut self) {
+        if self.admitted {
+            FDS_ADDED_SINCE_COUNT.fetch_add(EMBEDDED_CELL_FDS, Ordering::SeqCst);
+        }
         EMBEDDED_OPENING.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -91,20 +111,32 @@ impl Drop for OpeningGuard {
 /// openings never double-spend the remaining live FD headroom (review 488 #3081, review 489
 /// #3087).
 #[cfg(not(madsim))]
-pub(crate) struct WireOpeningGuard;
+pub(crate) struct WireOpeningGuard {
+    admitted: bool,
+}
 
 #[cfg(not(madsim))]
 impl WireOpeningGuard {
     /// Reserves one pending wire connection and returns `(guard, total_pending)`.
     pub(crate) fn begin() -> (Self, usize) {
         let pending = WIRE_OPENING.fetch_add(1, Ordering::SeqCst) + 1;
-        (Self, pending)
+        (Self { admitted: false }, pending)
+    }
+
+    /// Marks the wire connection admitted so dropping this guard hands its FD budget off to
+    /// [`FDS_ADDED_SINCE_COUNT`] until the next `/proc/self/fd` recount.
+    pub(crate) fn admitted(&mut self) {
+        self.admitted = true;
     }
 }
 
 #[cfg(not(madsim))]
 impl Drop for WireOpeningGuard {
     fn drop(&mut self) {
+        if self.admitted {
+            let per_conn = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
+            FDS_ADDED_SINCE_COUNT.fetch_add(per_conn, Ordering::SeqCst);
+        }
         WIRE_OPENING.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -159,34 +191,36 @@ pub(crate) fn count_open_fds() -> Result<usize, Errno> {
 
 #[cfg(not(madsim))]
 fn recount_open_fds(counted: &mut Option<(std::time::Instant, usize)>) -> Result<usize, Errno> {
-    // Those admitted from here on are charged until the next count: those before, it saw
-    // or will see open.
-    ADMITTED_SINCE_COUNT.store(0, Ordering::SeqCst);
+    // Reset before walking `/proc/self/fd`: any opening that dropped its guard before this store
+    // already opened its files (so `count_open_fds` sees them); any still in flight will add its
+    // charge to `FDS_ADDED_SINCE_COUNT` after this store when its guard drops (review 1002 #5597).
+    FDS_ADDED_SINCE_COUNT.store(0, Ordering::SeqCst);
     let count = count_open_fds()?;
     *counted = Some((std::time::Instant::now(), count));
     Ok(count)
 }
 
-/// cladefs: at least the process's open files: its last count ([`count_open_fds`]), at most
-/// [`FDS_RECOUNT`] old, and [`EMBEDDED_CELL_FDS`] for each embedded opening admitted since. A count
-/// walks every open file (`/proc/self/fd`): one each opening took a process holding 50,000 cells to
-/// 10 openings a second (board 16889). If the conservative burst charge would exceed `limit` while
-/// openings were admitted since the last count, recounts once so a fast burst does not hit a false
-/// `EMFILE`.
+/// cladefs: upper bound on the process's open files (plus daemon openings finished since the last
+/// count): its last count ([`count_open_fds`]), at most [`FDS_RECOUNT`] old, plus
+/// [`FDS_ADDED_SINCE_COUNT`] handed off by every embedded and wire opening that completed since. A
+/// count walks every open file (`/proc/self/fd`): one each opening took a process holding 50,000
+/// cells to 10 openings a second (board 16889). Before refusing against a cached count or a
+/// non-zero completion charge, recounts once so closed files and fast bursts do not hit a false
+/// `EMFILE` (review 1002 #5598).
 #[cfg(not(madsim))]
 pub(crate) fn recent_open_fds(limit: usize) -> Result<usize, Errno> {
     let mut counted = FDS_COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
     let now = std::time::Instant::now();
-    let count = match *counted {
-        Some((at, count)) if now.saturating_duration_since(at) < FDS_RECOUNT => count,
-        _ => recount_open_fds(&mut counted)?,
+    let (count, fresh) = match *counted {
+        Some((at, count)) if now.saturating_duration_since(at) < FDS_RECOUNT => (count, false),
+        _ => (recount_open_fds(&mut counted)?, true),
     };
-    let since = ADMITTED_SINCE_COUNT.load(Ordering::SeqCst);
-    let estimate = count.saturating_add(since.saturating_mul(EMBEDDED_CELL_FDS));
-    if estimate > limit && since > 0 {
+    let added = FDS_ADDED_SINCE_COUNT.load(Ordering::SeqCst);
+    let estimate = count.saturating_add(added);
+    if estimate > limit && (!fresh || added > 0) {
         let count = recount_open_fds(&mut counted)?;
-        let since = ADMITTED_SINCE_COUNT.load(Ordering::SeqCst);
-        return Ok(count.saturating_add(since.saturating_mul(EMBEDDED_CELL_FDS)));
+        let added = FDS_ADDED_SINCE_COUNT.load(Ordering::SeqCst);
+        return Ok(count.saturating_add(added));
     }
     Ok(estimate)
 }
@@ -222,14 +256,14 @@ pub(crate) fn nofile_budget() -> Result<Option<(usize, usize)>, Errno> {
 /// #3081).
 #[cfg(not(madsim))]
 fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
-    let in_flight = EMBEDDED_OPENING.fetch_add(1, Ordering::SeqCst) + 1;
-    let guard = OpeningGuard;
+    let (mut guard, in_flight) = OpeningGuard::begin();
     let Some((files, budget)) = nofile_budget()? else {
+        guard.admitted();
         return Ok(guard);
     };
-    // Sample `WIRE_OPENING` before `count_open_fds()` so a wire opening that acquires its cell FDs
-    // and drops its reservation concurrently is counted in at least one of the two snapshots
-    // (review 489 #3088).
+    // Sample `WIRE_OPENING` before `recent_open_fds()` so a wire opening that acquires its cell FDs
+    // and drops its reservation concurrently is counted in at least one of `wire_opening`,
+    // `FDS_ADDED_SINCE_COUNT`, or `/proc/self/fd` (review 489 #3088, review 1002 #5597).
     let wire_opening = WIRE_OPENING.load(Ordering::SeqCst);
     let per_conn = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
     let reserved = in_flight
@@ -251,7 +285,7 @@ fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
         );
         return Err(Errno::EMFILE);
     }
-    ADMITTED_SINCE_COUNT.fetch_add(1, Ordering::SeqCst);
+    guard.admitted();
     Ok(guard)
 }
 
