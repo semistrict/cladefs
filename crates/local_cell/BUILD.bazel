@@ -53,6 +53,7 @@ cladefs_rust_library(
     name = "local_cell_keys_testing",
     srcs = glob(["src/**/*.rs"]),
     aliases = MADSIM_TOKIO_ALIAS,
+    crate_features = ["in-memory-wal"],
     crate_name = "local_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     tags = ["manual"],
@@ -74,7 +75,10 @@ cladefs_rust_library(
     name = "local_cell_testing",
     srcs = glob(["src/**/*.rs"]),
     aliases = MADSIM_TOKIO_ALIAS,
-    crate_features = ["testing"],
+    crate_features = [
+        "in-memory-wal",
+        "testing",
+    ],
     crate_name = "local_cell",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = _TEST_DEPS + all_crate_deps(normal = True),
@@ -86,6 +90,7 @@ cladefs_rust_library(
     aliases = MADSIM_TOKIO_ALIAS,
     crate_features = [
         "audit",
+        "in-memory-wal",
         "unkept",
     ],
     crate_name = "local_cell",
@@ -100,6 +105,7 @@ cladefs_rust_library(
     crate_features = [
         "shuttle",
         "audit",
+        "in-memory-wal",
         "unkept",
     ],
     crate_name = "local_cell",
@@ -116,6 +122,7 @@ cladefs_rust_test(
     crate = ":local_cell_for_test",
     crate_features = [
         "audit",
+        "in-memory-wal",
         "unkept",
     ],
     data = [

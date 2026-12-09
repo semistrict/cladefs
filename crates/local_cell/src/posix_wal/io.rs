@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 const LOCK_FILE: &str = "wal.lock";
 const SUPERBLOCK_FILE: &str = "wal.sb";
 const SUPERBLOCK_TMP_FILE: &str = "wal.sb.tmp";
+#[cfg(all(target_os = "linux", not(madsim)))]
+const RWF_PROBE_TMP_FILE: &str = "wal.rwf_probe.tmp";
 const PREALLOC_PREFIX: &str = "prealloc-";
 const SEG_TMP_SUFFIX: &str = ".tmp";
 
@@ -213,6 +215,8 @@ impl OsWalStore {
         if removed_any_tmp {
             host_fs::aio::sync_dir(&dir).await?;
         }
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        Self::probe_rwf_dsync_linux(&dir, has_published_segments).await?;
         spares.sort();
         Ok(Self {
             dir,
@@ -230,6 +234,43 @@ impl OsWalStore {
     #[cfg(test)]
     pub(crate) fn spare_count(&self) -> usize {
         self.spares.lock().unwrap().len()
+    }
+
+    /// Probes `O_DIRECT` + `pwritev2(RWF_DSYNC)` support once at store open so an unsupported
+    /// kernel or filesystem fails hard up front instead of falling back silently on the write path
+    /// (review 992 #5568). When `has_published_segments` is true and the volume is already full
+    /// (`ENOSPC`), skips the 4 KiB probe write so deferred-active recovery can still drain it.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    async fn probe_rwf_dsync_linux(dir: &Path, has_published_segments: bool) -> io::Result<()> {
+        let probe_path = dir.join(RWF_PROBE_TMP_FILE);
+        // Clean up any leftover probe file from a prior crash; ignore NotFound.
+        let _ = host_fs::aio::remove_file(&probe_path).await;
+        let file = match Self::open_direct(&probe_path, true).await {
+            Ok(file) => file,
+            Err(err) if has_published_segments && super::is_space_error(&err) => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let mut buf = direct::Buffer::new(SECTOR_SIZE);
+        buf.bytes_mut().fill(0);
+        let probe_res = host_fs::blocking_async(move || {
+            Self::write_aligned_dsync_linux(file.as_inner(), SECTOR_SIZE as u64, 0, buf.bytes())
+        })
+        .await;
+        // Always unlink the temporary probe file; ignore NotFound if creation failed.
+        let _ = host_fs::aio::remove_file(&probe_path).await;
+        match probe_res {
+            Ok(()) => Ok(()),
+            Err(err) if has_published_segments && super::is_space_error(&err) => Ok(()),
+            Err(err) => Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "POSIX WAL directory {} does not support O_DIRECT pwritev2(RWF_DSYNC): {err}",
+                    dir.display()
+                ),
+            )),
+        }
     }
 
     /// Writes `segment_bytes` aligned zero bytes to `file` using `O_DIRECT` (bypassing the host
@@ -266,10 +307,16 @@ impl OsWalStore {
         Ok(())
     }
 
-    /// Pre-extends `file` to `segment_bytes` via `fallocate` (falling back to `set_len`) and on
-    /// Linux materializes the extents via one-time `O_DIRECT` zeroing so foreground WAL appends
-    /// never pay unwritten-extent B-tree split overhead.
-    async fn preextend_file(file: &host_fs::aio::File, segment_bytes: u64) -> io::Result<()> {
+    /// Pre-extends `file` to `segment_bytes` via `fallocate` (falling back to `set_len`). When
+    /// `materialize` is true on Linux (boot-time `seq == 1` and background `replenish_spares`),
+    /// also writes aligned zeros via `O_DIRECT` once so XFS/ext4 convert unwritten extents ahead
+    /// of foreground commits; foreground roll fallback (`materialize = false`) pays only
+    /// `fallocate` so guest `fsync`s never stall on 64 MiB of zero writes (review 992 #5567).
+    async fn preextend_file(
+        file: &host_fs::aio::File,
+        segment_bytes: u64,
+        materialize: bool,
+    ) -> io::Result<()> {
         #[cfg(all(target_os = "linux", not(madsim)))]
         {
             use std::os::fd::AsRawFd as _;
@@ -298,13 +345,17 @@ impl OsWalStore {
             if !fallocated {
                 file.set_len(segment_bytes).await?;
             }
-            return host_fs::blocking_async(|| {
-                Self::prezero_file_sync(file.as_inner(), segment_bytes)
-            })
-            .await;
+            if materialize {
+                host_fs::blocking_async(|| Self::prezero_file_sync(file.as_inner(), segment_bytes))
+                    .await?;
+            }
+            Ok(())
         }
         #[cfg(not(all(target_os = "linux", not(madsim))))]
-        file.set_len(segment_bytes).await
+        {
+            let _ = materialize;
+            file.set_len(segment_bytes).await
+        }
     }
 
     async fn sync_file_data(file: &host_fs::aio::File) -> io::Result<()> {
@@ -382,7 +433,8 @@ impl OsWalStore {
         .await
     }
     /// Single-syscall `O_DIRECT` `pwritev2(..., RWF_DSYNC)` on Linux for an already 4 KiB-aligned
-    /// buffer, falling back to `pwrite` + `fdatasync` if `RWF_DSYNC` is unsupported.
+    /// buffer. Fails hard on any kernel error (support is verified once in `OsWalStore::open`; no
+    /// silent fallback to two-syscall `pwrite` + `fdatasync`, review 992 #5568).
     #[cfg(all(target_os = "linux", not(madsim)))]
     // sync host_fs: called only inside `blocking_async` on non-madsim Linux.
     fn write_aligned_dsync_linux(
@@ -411,9 +463,13 @@ impl OsWalStore {
             ));
         }
         if !(data.as_ptr() as usize).is_multiple_of(SECTOR_SIZE) {
-            let mut tail = direct::Tail::default();
-            direct::write_at(file, &mut tail, data, offset)?;
-            return file.sync_data();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unaligned WAL direct buffer pointer {:p} (sector={SECTOR_SIZE})",
+                    data.as_ptr()
+                ),
+            ));
         }
         let fd = file.as_raw_fd();
         let mut written = 0usize;
@@ -441,11 +497,6 @@ impl OsWalStore {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
-            }
-            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)) {
-                let mut tail = direct::Tail::default();
-                direct::write_at(file, &mut tail, &data[written..], offset + written as u64)?;
-                return file.sync_data();
             }
             return Err(err);
         }
@@ -747,9 +798,13 @@ impl WalStore for OsWalStore {
             };
 
             // Step 1: open/create stage file, ensure pre-extended size, write sector 0 header.
+            // Materialize extents here only for the boot-time `seq == 1` segment (spares are
+            // never reused for `seq == 1`); foreground rolls (`seq > 1`) that outpace background
+            // spare replenishment pay only `fallocate` so guest `fsync`s never stall on 64 MiB of
+            // synchronous zero writes (review 992 #5567).
             let staged_file = Self::open_direct(&stage_path, true).await?;
             if staged_file.metadata().await?.len() != segment_bytes {
-                Self::preextend_file(&staged_file, segment_bytes).await?;
+                Self::preextend_file(&staged_file, segment_bytes, seq == 1).await?;
             }
             Self::write_aligned_async(&staged_file, segment_bytes, 0, &hdr_bytes).await?;
 
@@ -861,7 +916,7 @@ impl WalStore for OsWalStore {
                 // `self.io_fence` so background spare replenishment never stalls foreground `fsync`.
                 {
                     let file = Self::open_direct(&path, true).await?;
-                    if let Err(err) = Self::preextend_file(&file, segment_bytes).await {
+                    if let Err(err) = Self::preextend_file(&file, segment_bytes, true).await {
                         drop(file);
                         // Best-effort cleanup of a partial spare on allocation/ENOSPC error.
                         let _ = host_fs::aio::remove_file(&path).await;

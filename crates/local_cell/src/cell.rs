@@ -3407,20 +3407,15 @@ impl<D: Dir> LocalCell<D> {
                 Located::Data { file, offset, len } => {
                     let len = *len as usize;
                     thread_local! {
-                        // Per thread: a spare read scratch buffer, zeroed whenever its cell
-                        // changes; no host's state.
-                        static READ_SCRATCH: std::cell::RefCell<(Option<u64>, Aligned)> =
-                            const { std::cell::RefCell::new((None, Aligned::empty())) };
+                        // Per thread: a bounded spare direct-I/O read scratch buffer; no host's
+                        // state (`file.read_at` overwrites `dst[..len]` completely on `Ok(())`,
+                        // review 992 #5569).
+                        static READ_SCRATCH: std::cell::RefCell<Aligned> =
+                            const { std::cell::RefCell::new(Aligned::empty()) };
                     }
-                    const MAX_READ_SCRATCH: usize = (2 << 20) + crate::framed::ALIGNMENT;
-                    let cell_id = self.cell.id;
+                    const MAX_READ_SCRATCH: usize = (256 << 10) + crate::framed::ALIGNMENT;
                     READ_SCRATCH.with(|slot| match slot.try_borrow_mut() {
-                        Ok(mut entry) => {
-                            let (last_cell, aligned) = &mut *entry;
-                            if *last_cell != Some(cell_id) {
-                                aligned.clear();
-                                *last_cell = Some(cell_id);
-                            }
+                        Ok(mut aligned) => {
                             aligned.ensure_capacity(len);
                             let dst = &mut aligned.as_mut_slice()[..len];
                             file.read_at(dst, *offset)?;

@@ -59,7 +59,11 @@ shuttle = ["dep:shuttle", "audit"]
 audit = []
 # cladefs: tests' panics holding a lock shared beyond one cell (shared::testing, TASK-149.24): cladefs's
 # tests have it.
-testing = []
+testing = ["in-memory-wal"]
+# cladefs: exposes `PosixWal::open_in_memory` for tests and test-harness builds without turning on
+# `testing`'s lock-hook panics (which TASK-320 forbids in release builds, review 992 #5572). Never
+# enabled on production binaries.
+in-memory-wal = []
 # cladefs: cells kept in no bucket, encrypted under a DEK of the tests' (`LocalCell::create`,
 # `LocalCell::open`, `Opening::new`, `UNKEPT_DEK`, TASK-411.28): for tests, benches and
 # simulations, as every cell is encrypted and one kept nowhere has no record to keep its DEK in.
