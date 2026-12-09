@@ -25,6 +25,16 @@ extern "C" {
 /* The bytes a name takes: 26 digits of base 32 (Crockford's, lower case) and a NUL. */
 #define SQLITE_CLADEFS_NAME_BYTES 27
 
+/* Boots the cladefs daemon this process embeds from the cladefsd configuration at `config` (its
+ * TOML file, `cladefsd --config`'s): its disks, WAL, bucket and memory budget, and the sockets the
+ * configuration names, its control socket among them, which the control functions below reach it
+ * at. Its cells open in this process, with no connection, window or thread of their own: as a
+ * process holding a database per object, thousands of them, needs. The process is that host's daemon then: no cladefsd serves the same disks. Once
+ * a process. 0, or an errno: EINVAL (a path no C string, a configuration refused), EEXIST (this
+ * process booted one already), EIO (the boot failed; its error logged). A cell it serves is
+ * granted with sqlite_cladefs_grant_embedded. */
+int sqlite_cladefs_boot(const char *config);
+
 /* Grants the SQLite cell `cell` ("TENANT/CELL", base 32, as the daemon writes it), served by the
  * daemon listening at the VM socket `socket` (its tenant's), writing the name its database opens by
  * in `name` (`len` >= SQLITE_CLADEFS_NAME_BYTES): the name it was granted by, if it was.
@@ -51,8 +61,28 @@ int sqlite_cladefs_grant(const char *socket, const char *cell, char *name, size_
  * 0, or an errno: EINVAL, ERANGE, EIO. */
 int sqlite_cladefs_grant_readonly(const char *socket, const char *cell, char *name, size_t len);
 
-/* Takes back `name` (from `sqlite_cladefs_grant` or `sqlite_cladefs_grant_readonly`): no database
- * opens by it from then on; those open keep it. 0, or ENOENT (no such name), EINVAL. */
+/* sqlite_cladefs_grant_embedded's flag: the cell's commits are ordered as SQLite makes them, and
+ * durable once sqlite_cladefs_durable says, so that many cells' commits share the host WAL's
+ * syncs, a commit at a time waiting for none: acknowledge none before. */
+#define SQLITE_CLADEFS_DEFERRED 1u
+
+/* Grants, as sqlite_cladefs_grant does, the SQLite cell `cell` of the daemon this process embeds
+ * (sqlite_cladefs_boot): its database opens in this process, with no connection, window or thread
+ * of its own. `flags`: 0 or SQLITE_CLADEFS_DEFERRED. 0, or an errno as sqlite_cladefs_grant's,
+ * EINVAL for a flag unknown too. */
+int sqlite_cladefs_grant_embedded(const char *cell, uint32_t flags, char *name, size_t len);
+
+/* Waits, on the embedded daemon's runtime, for the commits so far of the database open as `name`
+ * (granted SQLITE_CLADEFS_DEFERRED) to be durable, then calls `done(arg, 0)`, or `done(arg, errno)`
+ * if they failed: once, from a thread of the daemon's, so that `done` must not block, nor call
+ * SQLite or these functions. 0 once the wait is started, or an errno, `done` never called: EINVAL
+ * (`name` no C string, `done` NULL), ENOENT (no database open by it), EOPNOTSUPP (its commits are
+ * durable as made), ESRCH (no daemon embedded). */
+int sqlite_cladefs_durable(const char *name, void (*done)(void *arg, int err), void *arg);
+
+/* Takes back `name` (from `sqlite_cladefs_grant`, `sqlite_cladefs_grant_readonly`, or
+ * `sqlite_cladefs_grant_embedded`): no database opens by it from then on; those open keep it.
+ * 0, or ENOENT (no such name), EINVAL. */
 int sqlite_cladefs_revoke(const char *name);
 
 /* Holds open the cell granted as `name`, as a connection does: its database's connections that

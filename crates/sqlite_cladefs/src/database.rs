@@ -16,12 +16,15 @@
 //!
 //! **Commits.** A transaction is committed as SQLite syncs the database's file, finishes commit
 //! phase two (`SQLITE_FCNTL_COMMIT_PHASETWO`, including under `locking_mode=EXCLUSIVE` with
-//! `synchronous=OFF`, board 8400), or lowers a write lock: the block device's flush.
+//! `synchronous=OFF`, board 8400), or lowers a write lock: the block device's flush. A database
+//! deferring durability ([`Database::open_deferring`]) commits once ordered there, its commits
+//! durable once [`Database::durable`]'s wait returns: its user acknowledges none before.
 
 use crate::locks::{Level, Locks};
 use anyhow::{Error, bail};
 use block_device::{BlockDevice, Options, Window};
 use extent_device::{DeviceHolder, ExtentId};
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -59,20 +62,43 @@ struct Held {
     memory: HashMap<String, MemoryFile>,
 }
 
+/// What makes a database's commits so far durable, deferred from its commits: a new wait each
+/// call.
+pub type Durable = Arc<dyn Fn() -> BoxFuture<'static, Result<(), Error>> + Send + Sync>;
+
 /// A SQLite cell's database. See the module docs.
 pub struct Database {
     blocks: Arc<BlockDevice>,
     held: Mutex<Held>,
+    /// What makes its commits durable, if it defers that ([`Database::open_deferring`]).
+    durable: Option<Durable>,
 }
 
 impl Database {
-    fn new(blocks: Arc<BlockDevice>) -> Arc<Self> {
-        Arc::new(Self { blocks, held: Mutex::default() })
+    fn new(blocks: Arc<BlockDevice>, durable: Option<Durable>) -> Arc<Self> {
+        Arc::new(Self { blocks, held: Mutex::default(), durable })
     }
 
     /// The database on `device`, made empty if the device's root is.
     pub fn open(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
-        Ok(Self::new(BlockDevice::open(device, options)?))
+        Ok(Self::new(BlockDevice::open(device, options)?, None))
+    }
+
+    /// The database on `device`, as [`Database::open`] opens it, on a device whose commits are
+    /// ordered once made and durable once `durable`'s wait returns (`OpenCellDevice`'s
+    /// `deferring_durability`): what [`Database::durable`] waits for.
+    pub fn open_deferring(
+        device: DeviceHolder,
+        options: Options,
+        durable: Durable,
+    ) -> Result<Arc<Self>, Error> {
+        Ok(Self::new(BlockDevice::open(device, options)?, Some(durable)))
+    }
+
+    /// A wait for its commits so far to be durable, if it defers that ([`Database::open_deferring`]);
+    /// none if each is durable as it is made.
+    pub fn durable(&self) -> Option<BoxFuture<'static, Result<(), Error>>> {
+        self.durable.as_ref().map(|durable| durable())
     }
 
     /// The database on `device`, as [`Database::open`] opens it, its file mapped into `window`.
@@ -81,13 +107,13 @@ impl Database {
         window: Box<dyn Window>,
         options: Options,
     ) -> Result<Arc<Self>, Error> {
-        Ok(Self::new(BlockDevice::open_mapped(device, window, options)?))
+        Ok(Self::new(BlockDevice::open_mapped(device, window, options)?, None))
     }
 
     /// Opens a read-only view of the last committed database on `device`, mutating nothing
     /// (board 16957).
     pub fn open_read_only(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
-        Ok(Self::new(BlockDevice::open_read_only(device, options)?))
+        Ok(Self::new(BlockDevice::open_read_only(device, options)?, None))
     }
 
     /// Opens a read-only view of the last committed database on `device`, mapped into `window`
@@ -97,7 +123,7 @@ impl Database {
         window: Box<dyn Window>,
         options: Options,
     ) -> Result<Arc<Self>, Error> {
-        Ok(Self::new(BlockDevice::open_mapped_read_only(device, window, options)?))
+        Ok(Self::new(BlockDevice::open_mapped_read_only(device, window, options)?, None))
     }
 
     /// Whether the database was opened strictly read-only.

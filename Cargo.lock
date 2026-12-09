@@ -4769,6 +4769,7 @@ dependencies = [
  "futures",
  "host_fs",
  "libc",
+ "libcladefs",
  "local_cell",
  "log",
  "madsim-tokio",

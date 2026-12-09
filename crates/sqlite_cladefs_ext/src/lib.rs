@@ -101,6 +101,54 @@ pub unsafe extern "C" fn sqlite_cladefs_grant_readonly(
     unsafe { sqlite_cladefs::extension::grant_readonly(socket, cell, name, len) }
 }
 
+/// Boots the daemon this process embeds, from cladefsd's configuration at `config`
+/// (`include/sqlite_cladefs.h`, `sqlite_cladefs::extension::boot`).
+///
+/// # Safety
+///
+/// `config` must be a C string.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_boot(config: *const c_char) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::boot(config) }
+}
+
+/// Grants a SQLite cell of the daemon this process embeds to the VFS, writing the name its database
+/// opens by (`include/sqlite_cladefs.h`, `sqlite_cladefs::extension::grant_embedded`).
+///
+/// # Safety
+///
+/// `cell` must be a C string, and `name` hold `len` writable bytes.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_grant_embedded(
+    cell: *const c_char,
+    flags: u32,
+    name: *mut c_char,
+    len: usize,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::grant_embedded(cell, flags, name, len) }
+}
+
+/// Waits for a deferred database's commits to be durable, calling `done` then
+/// (`include/sqlite_cladefs.h`, `sqlite_cladefs::extension::durable`).
+///
+/// # Safety
+///
+/// `name` must be a C string; `done` callable from any thread with `arg`, valid until it is.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite_cladefs_durable(
+    name: *const c_char,
+    done: sqlite_cladefs::extension::Done,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: as the caller promises.
+    unsafe { sqlite_cladefs::extension::durable(name, done, arg) }
+}
+
 /// Takes back a name [`sqlite_cladefs_grant`] gave (`include/sqlite_cladefs.h`).
 ///
 /// # Safety
