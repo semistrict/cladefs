@@ -170,8 +170,12 @@ impl Device for OpenCellDevice {
         };
         match res {
             Ok(()) => {
-                if let Some(began) = began {
-                    self.cell.guest_read(extent, offset, len, began);
+                match began {
+                    Some(began) if self.cached => self.cell.guest_read(extent, offset, len, began),
+                    // Around the extent cache: what its prediction fetches ahead it reads from the
+                    // host's part cache, never read into memory for it (board 16958).
+                    Some(began) => self.cell.guest_read_around_cache(extent, offset, len, began),
+                    None => {}
                 }
                 Ok(())
             }

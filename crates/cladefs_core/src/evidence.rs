@@ -11,7 +11,8 @@
 //! into the host's cache as soon as it is read, as read-ahead: behind the guests' reads, from the
 //! peers that own its parts first, many at once; and read from there into memory, as the guest's
 //! page-ins would read it ([`prefetch`]): the host's cache is on disk, which the guest would
-//! otherwise wait on a part at a time (board 6225). Its guest's boot is what the guest reads of the version in
+//! otherwise wait on a part at a time (board 6225); of a host-mounted image, whose device reads
+//! around the extent cache, into the host's cache alone (board 16958). Its guest's boot is what the guest reads of the version in
 //! its first [`RECORDED_FOR`]: every `READ`, `MAP` and fault of the version's extents the daemon
 //! serves it ([`Evidence::read`]), as TASK-702.1 found a warm host's guest faults on none of what
 //! its `MAP`s install; and, of an image this process mounts (a FUSE disk file's), every read of its
@@ -19,10 +20,11 @@
 //! of a version, ephemeral or not, a VM's or a container's, predicts from the boots of the forks of
 //! the version before it, never from its own cell's, which no later fork is. Of the first fork the
 //! host opens of the version in an interval, the boot is written as a recording as it grows, every
-//! [`WRITTEN_EVERY`]: a container's host may be gone seconds after it served. At the window's end,
-//! or as the cell closes or drops, if that comes first, which a close waits for, the boot is
-//! measured against the prediction (`stats`), and written once more: by a task of its own on the
-//! host's bucket runtime, never in the guest's way.
+//! [`WRITTEN_EVERY`]: a container's host may be gone seconds after it served. Every boot is
+//! measured against the prediction (`stats`) as it grows, every [`WRITTEN_EVERY`] too, and at the
+//! window's end, or as the cell closes or drops, if that comes first, which a close waits for,
+//! measured and written once more: by a task of its own on the host's bucket runtime, never in the
+//! guest's way.
 //!
 //! A persistent disk cell's own boot, of its image's logical chunks, as its extents change under
 //! them, is [`DiskEvidence`]'s, which records and predicts it the same way.
@@ -186,8 +188,66 @@ pub struct Evidence {
     boot: Arc<Boot>,
     /// What ends the boot, measures it and writes it.
     ending: Ending,
-    /// What fetches the prediction ahead of the guest, done, and what stops it as the cell goes.
-    prefetching: (Shared<BoxFuture<'static, ()>>, futures::future::AbortHandle),
+    /// What fetches the prediction ahead of the guest, and reads it into memory.
+    prefetching: Prefetching,
+}
+
+/// What reads a fork's prediction ahead of its guest, in two tasks, which stop as its cell goes:
+/// one fetching it into the host's part cache, from the opening; and one reading it from there into
+/// memory, the extent cache, once the guest reads through it, as a VM's guest does, and a device's
+/// this process mounts a filesystem on does not: it reads around the extent cache, from the part
+/// cache, its kernel caching what it reads (`OpenCell::read_uncached`, board 8260), and what the
+/// extent cache held of it none of its reads would read (board 16958: 440 MiB of a container's
+/// boot read into memory for nothing). A fork is opened before its reader is known, its prediction
+/// fetched meanwhile: `cladefsctl fork-version`'s, seconds before its image is mounted.
+struct Prefetching {
+    /// Its fetch into the part cache, done.
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
+    fetched: Shared<BoxFuture<'static, ()>>,
+    /// Its reading into memory, done, once begun.
+    #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
+    paged: Shared<BoxFuture<'static, ()>>,
+    /// What begins its reading into memory: once.
+    paging: Arc<tokio::sync::Notify>,
+    /// Whether it began.
+    began: AtomicBool,
+    stop: [futures::future::AbortHandle; 2],
+}
+
+impl Prefetching {
+    /// Reads `predicted` ahead as `reading` says, on `runtime` ([`Prefetching`]).
+    fn spawn(runtime: &tokio::runtime::Handle, predicted: Predicted, reading: Reading) -> Self {
+        let reading = Arc::new(reading);
+        let paging = Arc::new(tokio::sync::Notify::new());
+        let spawn = |prefetch: BoxFuture<'static, ()>| {
+            let (prefetch, stop) = futures::future::abortable(prefetch);
+            (runtime.spawn(prefetch).map(drop).boxed().shared(), stop)
+        };
+        let fetching = prefetch(predicted.clone(), reading.clone(), Ahead::Fetched);
+        let (fetched, stop_fetching) = spawn(fetching.boxed());
+        let begun = paging.clone();
+        let reading_in = async move {
+            begun.notified().await;
+            prefetch(predicted, reading, Ahead::PagedIn).await;
+        };
+        let (paged, stop_paging) = spawn(reading_in.boxed());
+        let stop = [stop_fetching, stop_paging];
+        Self { fetched, paged, paging, began: AtomicBool::new(false), stop }
+    }
+
+    /// Begins its reading into memory, if it has not: as the guest reads through the extent cache.
+    fn page_in(&self) {
+        if !self.began.load(Ordering::Relaxed) && !self.began.swap(true, Ordering::Relaxed) {
+            // A permit kept for its task, if it waits for none yet.
+            self.paging.notify_one();
+        }
+    }
+}
+
+impl Drop for Prefetching {
+    fn drop(&mut self) {
+        self.stop.iter().for_each(futures::future::AbortHandle::abort);
+    }
 }
 
 impl Evidence {
@@ -209,9 +269,7 @@ impl Evidence {
         let runtime = reading.fetcher.runtime().clone();
         let predict = || predict(&runtime, bucket.clone(), of, ring.clone());
         let (predicted, recorded) = host_ctx.evidence.kept(of, predict, true);
-        let (prefetch, stop_prefetching) =
-            futures::future::abortable(prefetch(predicted.clone(), reading));
-        let prefetched = runtime.spawn(prefetch).map(drop).boxed().shared();
+        let prefetching = Prefetching::spawn(&runtime, predicted.clone(), reading);
         let boot = Arc::new(Boot::new(of, own.id, MOST_UNITS));
         let writing = recorded.then(|| Writing::new(bucket, ring, of));
         let ending = Ending::spawn(&runtime, boot.clone(), predicted.clone(), writing);
@@ -224,7 +282,7 @@ impl Evidence {
             forked: kept,
             boot,
             ending,
-            prefetching: (prefetched, stop_prefetching),
+            prefetching,
         }
     }
 
@@ -247,11 +305,19 @@ impl Evidence {
         &self.forked
     }
 
-    /// Its prefetch, done: all it predicted read ahead, or stopped: for the daemon's tests.
+    /// Its prefetch into the host's part cache, done: all it predicted fetched ahead, or stopped:
+    /// for the daemon's tests.
     #[cfg(any(test, feature = "testing"))]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn prefetched(&self) -> Shared<BoxFuture<'static, ()>> {
-        self.prefetching.0.clone()
+        self.prefetching.fetched.clone()
+    }
+
+    /// Its reading of what it predicted into memory, done, once its guest read through the extent
+    /// cache: for the daemon's tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn paged(&self) -> Shared<BoxFuture<'static, ()>> {
+        self.prefetching.paged.clone()
     }
 
     /// Whether it takes what the guest reads now into its boot: within its window.
@@ -260,8 +326,13 @@ impl Evidence {
     }
 
     /// Takes the guest's read of `len` bytes at `offset` in `extent`, begun at `began`, into its
-    /// boot: of the version's extents alone, within the window.
-    pub fn read(&self, extent: ExtentId, offset: u64, len: u64, began: Instant) {
+    /// boot: of the version's extents alone, within the window. Read through the extent cache, as a
+    /// VM's guest reads, it has what is predicted read into memory ahead of the guest too, from the
+    /// part cache; read around it, a device's, not ([`Prefetching`]).
+    pub fn read(&self, extent: ExtentId, offset: u64, len: u64, began: Instant, cached: bool) {
+        if cached {
+            self.prefetching.page_in();
+        }
         self.boot.read(extent, offset, len, began);
     }
 
@@ -269,12 +340,6 @@ impl Evidence {
     /// cell closes. Dropped, it has it ended behind it, waiting for nothing.
     pub async fn close(self) {
         self.ending.close().await;
-    }
-}
-
-impl Drop for Evidence {
-    fn drop(&mut self) {
-        self.prefetching.1.abort();
     }
 }
 
@@ -294,20 +359,29 @@ fn predict(
     reading.map(|read| read.ok().flatten()).boxed().shared()
 }
 
+/// How far a unit is read ahead of the guest ([`ahead`]).
+#[derive(Clone, Copy)]
+enum Ahead {
+    /// Fetched into the host's part cache.
+    Fetched,
+    /// And read from there into memory, the extent cache.
+    PagedIn,
+}
+
 /// Reads what `predicted` predicts the guest of a fork of its version reads ahead of it, once it
-/// is read, as `reading` says, in its order, [`PREFETCHED_AT_ONCE`] units at once: of the extents
-/// the fork's cell holds whose data is in the bucket, the parts fetched into the host's cache
-/// behind the guests' reads, then read from there into memory ([`ahead`]). Nothing without a
-/// host's cache, which would have it read into memory at the guest's priority. Bounded by the
-/// prediction, which is what the tenant's newest boots read of the version in their windows, and
-/// by the host's fetch budget, under which it goes behind the reads waiting.
-async fn prefetch(predicted: Predicted, reading: Reading) {
+/// is read, as `reading` says, as far as `how` says, in its order, [`PREFETCHED_AT_ONCE`] units at
+/// once: of the extents the fork's cell holds whose data is in the bucket, the parts fetched into
+/// the host's cache behind the guests' reads, and read from there into memory ([`ahead`]). Nothing
+/// without a host's cache, which would have it read into memory at the guest's priority. Bounded by
+/// the prediction, which is what the tenant's newest boots read of the version in their windows,
+/// and by the host's fetch budget, under which it goes behind the reads waiting.
+async fn prefetch(predicted: Predicted, reading: Arc<Reading>, how: Ahead) {
     let Some(prediction) = predicted.await else { return };
     if !reading.fetcher.keeps_parts() {
         return;
     }
     let units = futures::stream::iter(prediction.units.iter().copied());
-    let read = units.map(|unit| ahead(&reading, unit)).buffer_unordered(PREFETCHED_AT_ONCE);
+    let read = units.map(|unit| ahead(&reading, unit, how)).buffer_unordered(PREFETCHED_AT_ONCE);
     let [fetched, paged_in] = (read.fold([0, 0], |[all, ins], [fetched, paged_in]| {
         std::future::ready([all + fetched, ins + paged_in])
     }))
@@ -319,12 +393,11 @@ async fn prefetch(predicted: Predicted, reading: Reading) {
 }
 
 /// Reads `unit` ahead of the guest as `reading` says, if the fork's cell holds its extent sealed,
-/// its data in the bucket: its parts fetched into the host's cache, then read into memory from
-/// there, as a page-in of the guest's would; which also leaves them unpacked in the host's part
-/// memory, which a host-mounted image's reads, bypassing the extent cache, read them from. How
+/// its data in the bucket: its parts fetched into the host's cache, joining their fetches if under
+/// way, and, if `how` says, read into memory from there, as a page-in of the guest's would. How
 /// many parts it fetched itself, and read in.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-async fn ahead(reading: &Reading, unit: Unit) -> [u64; 2] {
+async fn ahead(reading: &Reading, unit: Unit, how: Ahead) -> [u64; 2] {
     let Reading { local, arenas, fetcher } = reading;
     let Ok(Some(Place::Bucket(location))) = local.place(unit.extent) else { return [0, 0] };
     let Ok(Some((len, false))) = local.extent(unit.extent) else { return [0, 0] };
@@ -344,6 +417,9 @@ async fn ahead(reading: &Reading, unit: Unit) -> [u64; 2] {
         }
     };
     stats::add(Counter::Prefetches, fetched);
+    if let Ahead::Fetched = how {
+        return [fetched, 0];
+    }
     let paged_in = match arenas.cached(local, fetcher.clone(), unit.extent, len).await {
         Ok(cached) => cached.read_ahead(offset, UNIT).await,
         Err(errno) => {
@@ -516,9 +592,10 @@ impl Boot {
         units
     }
 
-    /// Ends it at the window's end, or once `stopped` goes, by its ending task alone: written as
-    /// `writing` says, if given, every [`WRITTEN_EVERY`] it took more; then measured against
-    /// `predicted`, the prediction its cell has then, if any, and written once more.
+    /// Ends it at the window's end, or once `stopped` goes, by its ending task alone: measured
+    /// against `predicted`, once read, and written as `writing` says, if given, every
+    /// [`WRITTEN_EVERY`] it took more; then measured against the prediction its cell has then, if
+    /// any, and written once more.
     async fn run(
         self: Arc<Self>,
         mut stopped: tokio::sync::oneshot::Receiver<()>,
@@ -526,6 +603,7 @@ impl Boot {
         mut writing: Option<Writing>,
     ) {
         let ends = tokio::time::Instant::now() + RECORDED_FOR;
+        let mut counted = Counted::default();
         loop {
             let now = tokio::time::Instant::now();
             let next = (now + WRITTEN_EVERY).min(ends);
@@ -534,8 +612,10 @@ impl Boot {
             if waited.await.is_ok() || next >= ends {
                 break;
             }
+            let units = self.units();
+            counted.grown(predicted.peek(), &units);
             if let Some(written) = writing.as_mut()
-                && !written.write(self.of, &self.units()).await
+                && !written.write(self.of, &units).await
             {
                 writing = None;
             }
@@ -543,20 +623,48 @@ impl Boot {
         self.ended.store(true, Ordering::Relaxed);
         let units = self.units();
         self.units.lock().unwrap().clear();
-        measure(predicted.peek().cloned().flatten().as_deref(), &units);
+        counted.end(predicted.peek().cloned().flatten().as_deref(), &units);
         if let Some(mut writing) = writing {
             writing.write(self.of, &units).await;
         }
     }
 }
 
-/// Counts how well `predicted`, if a prediction was read, predicted `read`, a boot's units
-/// ([`measured`]).
-fn measure(predicted: Option<&Prediction>, read: &[Unit]) {
-    let [hits, unread, unpredicted] = measured(predicted, read);
-    stats::add(Counter::PredictedRead, hits);
-    stats::add(Counter::PredictedUnread, unread);
-    stats::add(Counter::ReadUnpredicted, unpredicted);
+/// What of a boot's measure the host's counters hold so far ([`measured`]): counted as the boot
+/// grows, every [`WRITTEN_EVERY`], once its prediction is read, as a container's host may be gone
+/// before its window ends (board 16958); what was predicted and not read only as it ends, when it
+/// is known.
+#[derive(Default)]
+struct Counted {
+    hits: u64,
+    unpredicted: u64,
+}
+
+impl Counted {
+    /// Counts what of `read`, the boot's units so far, `predicted` predicted and did not, if its
+    /// prediction is read: of no recordings, or unread, none was predicted.
+    fn grown(&mut self, predicted: Option<&Option<Arc<Prediction>>>, read: &[Unit]) {
+        if let Some(predicted) = predicted {
+            let [hits, _, unpredicted] = measured(predicted.as_deref(), read);
+            self.add(hits, unpredicted);
+        }
+    }
+
+    /// Counts the rest of the measure of the boot that read `read`, against `predicted`, the
+    /// prediction it has as it ends, if any.
+    fn end(&mut self, predicted: Option<&Prediction>, read: &[Unit]) {
+        let [hits, unread, unpredicted] = measured(predicted, read);
+        self.add(hits, unpredicted);
+        stats::add(Counter::PredictedUnread, unread);
+    }
+
+    /// Counts up to `hits` and `unpredicted`, which only grow as a boot reads more of its units.
+    fn add(&mut self, hits: u64, unpredicted: u64) {
+        stats::add(Counter::PredictedRead, hits.saturating_sub(self.hits));
+        stats::add(Counter::ReadUnpredicted, unpredicted.saturating_sub(self.unpredicted));
+        self.hits = self.hits.max(hits);
+        self.unpredicted = self.unpredicted.max(unpredicted);
+    }
 }
 
 /// How well `predicted`, if a prediction was read, predicted `read`, a boot's units: how many of
