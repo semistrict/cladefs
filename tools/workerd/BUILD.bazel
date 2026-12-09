@@ -32,3 +32,18 @@ sh_binary(
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
 )
+
+# workerd's density benchmark (boards 16889, 16894): how many Durable Objects one instance holds
+# live at once, and what each costs, in workerd's default storage and on cells of a cladefsd built
+# here, all optimized: `bazel run -c opt //tools/workerd:density [-- BAZEL_ARGS... [--
+# OPTIONS...]]` (a debug build is refused). cladefsd is built by workerd.sh, as it ships (static,
+# musl), as its optimized glibc build is refused. Linux only; manual.
+sh_binary(
+    name = "density",
+    srcs = ["workerd.sh"],
+    args = ["density"],
+    data = ["//crates/sqlite_cladefs_ext"],
+    env = {"SQLITE_CLADEFS_EXT": "$(rootpath //crates/sqlite_cladefs_ext)"},
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
