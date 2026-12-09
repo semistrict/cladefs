@@ -243,8 +243,11 @@ impl OsWalStore {
     #[cfg(all(target_os = "linux", not(madsim)))]
     async fn probe_rwf_dsync_linux(dir: &Path, has_published_segments: bool) -> io::Result<()> {
         let probe_path = dir.join(RWF_PROBE_TMP_FILE);
-        // Clean up any leftover probe file from a prior crash; ignore NotFound.
-        let _ = host_fs::aio::remove_file(&probe_path).await;
+        match host_fs::aio::remove_file(&probe_path).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         let file = match Self::open_direct(&probe_path, true).await {
             Ok(file) => file,
             Err(err) if has_published_segments && super::is_space_error(&err) => {
@@ -258,11 +261,14 @@ impl OsWalStore {
             Self::write_aligned_dsync_linux(file.as_inner(), SECTOR_SIZE as u64, 0, buf.bytes())
         })
         .await;
-        // Always unlink the temporary probe file; ignore NotFound if creation failed.
-        let _ = host_fs::aio::remove_file(&probe_path).await;
-        match probe_res {
+        let remove_res = match host_fs::aio::remove_file(&probe_path).await {
             Ok(()) => Ok(()),
-            Err(err) if has_published_segments && super::is_space_error(&err) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+        match probe_res {
+            Ok(()) => remove_res,
+            Err(err) if has_published_segments && super::is_space_error(&err) => remove_res,
             Err(err) => Err(io::Error::new(
                 err.kind(),
                 format!(
