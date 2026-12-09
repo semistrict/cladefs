@@ -135,7 +135,7 @@ See [docs/architecture.md](docs/architecture.md) for the full mechanics.
 - **Host-local versions and O(1) forks:** make a version of a cell locally and fork it in constant
   time on any number of hosts.
 - **VM snapshots:** pause a VM, make a version of its disk cell and memory-image cell locally with
-  no bucket round trip, and restore that VM snapshot on any host ([docs/manual.md](docs/manual.md)).
+  no bucket round trip, and restore that VM snapshot on any host ([docs/operating.md](docs/operating.md)).
 - **Ephemeral cells with live hand-over:** host-local forks over a bucket version for disposable
   sandbox writes that never touch the bucket, with pre-copy live migration to another host
   ([doc-25](<docs/design/doc-25 - Ephemeral-cells-host-local-children-of-a-version-migrated-live.md>)).
@@ -252,7 +252,7 @@ device (`/dev/vext0`):
 scripts/test-guest-kernel.sh   # this host, Linux with KVM; scripts/test-host.sh runs it on a test host
 ```
 
-[docs/testing.md](docs/testing.md) has the other suites, and [docs/manual.md](docs/manual.md)
+[docs/testing.md](docs/testing.md) has the other suites, and [docs/operating.md](docs/operating.md)
 covers `/dev/userfaultfd` access, operating `cladefsd`, and integrating a VM manager.
 
 ## What is where
@@ -277,7 +277,7 @@ covers `/dev/userfaultfd` access, operating `cladefsd`, and integrating a VM man
 
 - [CONTEXT.md](CONTEXT.md): the glossary. One word per concept.
 - [docs/architecture.md](docs/architecture.md): requests, the DAX window, the extent daemon, ephemeral cells and whom it trusts.
-- [docs/manual.md](docs/manual.md): operator and integrator manual — host setup, memory and disk governance, buckets, encryption and shredding, VM manager integration, storage interfaces, observability, and upgrades.
+- [docs/operating.md](docs/operating.md): operator and integrator manual — host setup, memory and disk governance, buckets, encryption and shredding, VM manager integration, storage interfaces, observability, and upgrades.
 - [docs/code.md](docs/code.md): where the code comes from, crate by crate; the Firecracker series; the guest's kernel; updating from Fuchsia.
 - [docs/testing.md](docs/testing.md): the test suites, the qualification of a candidate, the nightly measurement, benchmarks.
 - [docs/memory-ordering.md](docs/memory-ordering.md): atomic protocols and `loom` models.
