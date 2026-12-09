@@ -1872,6 +1872,20 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     let counted = stats::stats().since(&before);
     let measured = (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted);
     assert_eq!(measured, (1, 2, 1));
+
+    // A third, whose guest reads nothing in its boot's window, as a VM resumed after it, whose reads
+    // through the extent cache go untold then: the window's end reads what is predicted into
+    // memory, its cell read around the extent cache by none (review 1003). All three units of the
+    // first boot's, which the host keeps its prediction of: this fork holds the freed extent.
+    crate::cache::evict_least_used(None, |_| false);
+    let third = fork("third").await;
+    let here = Opening::here().unwrap();
+    let keeping = local_cell::upload::Options { cache: Some(cache.clone()), ..here.keeping };
+    let before = stats::stats();
+    let three = OpenCell::open_with(&third, Opening { keeping, ..here }).await.unwrap();
+    three.evidence().unwrap().paged().await;
+    assert_eq!(stats::stats().since(&before).prefetch_page_ins, 3);
+    three.close().await;
     version.close().await;
 }
 

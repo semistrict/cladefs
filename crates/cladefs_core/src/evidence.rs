@@ -199,7 +199,10 @@ pub struct Evidence {
 /// cache, its kernel caching what it reads (`OpenCell::read_uncached`, board 8260), and what the
 /// extent cache held of it none of its reads would read (board 16958: 440 MiB of a container's
 /// boot read into memory for nothing). A fork is opened before its reader is known, its prediction
-/// fetched meanwhile: `cladefsctl fork-version`'s, seconds before its image is mounted.
+/// fetched meanwhile: `cladefsctl fork-version`'s, seconds before its image is mounted. Its guest's
+/// reads are told only within the boot's window ([`RECORDED_FOR`]), but a socket's `READ`s: so the
+/// reading into memory also begins as the window ends, unless the cell was read around the extent
+/// cache by then, for a guest that reads it later (review 1003: a VM resumed after it).
 struct Prefetching {
     /// Its fetch into the part cache, done.
     #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
@@ -207,18 +210,27 @@ struct Prefetching {
     /// Its reading into memory, done, once begun.
     #[cfg_attr(not(any(test, feature = "testing")), allow(dead_code))]
     paged: Shared<BoxFuture<'static, ()>>,
-    /// What begins its reading into memory: once.
-    paging: Arc<tokio::sync::Notify>,
+    /// What begins its reading into memory, and whether its cell was read around the extent cache.
+    paging: Arc<Paging>,
+    stop: [futures::future::AbortHandle; 2],
+}
+
+/// What begins a fork's prediction's reading into memory ([`Prefetching`]).
+#[derive(Default)]
+struct Paging {
+    /// Begins it: once.
+    begin: tokio::sync::Notify,
     /// Whether it began.
     began: AtomicBool,
-    stop: [futures::future::AbortHandle; 2],
+    /// Whether the cell was read around the extent cache.
+    around: AtomicBool,
 }
 
 impl Prefetching {
     /// Reads `predicted` ahead as `reading` says, on `runtime` ([`Prefetching`]).
     fn spawn(runtime: &tokio::runtime::Handle, predicted: Predicted, reading: Reading) -> Self {
         let reading = Arc::new(reading);
-        let paging = Arc::new(tokio::sync::Notify::new());
+        let paging = Arc::new(Paging::default());
         let spawn = |prefetch: BoxFuture<'static, ()>| {
             let (prefetch, stop) = futures::future::abortable(prefetch);
             (runtime.spawn(prefetch).map(drop).boxed().shared(), stop)
@@ -227,19 +239,30 @@ impl Prefetching {
         let (fetched, stop_fetching) = spawn(fetching.boxed());
         let begun = paging.clone();
         let reading_in = async move {
-            begun.notified().await;
-            prefetch(predicted, reading, Ahead::PagedIn).await;
+            // Begun, or the window over: elapsed, which goes on to see whether to begin it.
+            let _ = tokio::time::timeout(RECORDED_FOR, begun.begin.notified()).await;
+            if begun.began.load(Ordering::Relaxed) || !begun.around.load(Ordering::Relaxed) {
+                prefetch(predicted, reading, Ahead::PagedIn).await;
+            }
         };
         let (paged, stop_paging) = spawn(reading_in.boxed());
         let stop = [stop_fetching, stop_paging];
-        Self { fetched, paged, paging, began: AtomicBool::new(false), stop }
+        Self { fetched, paged, paging, stop }
     }
 
-    /// Begins its reading into memory, if it has not: as the guest reads through the extent cache.
-    fn page_in(&self) {
-        if !self.began.load(Ordering::Relaxed) && !self.began.swap(true, Ordering::Relaxed) {
+    /// Takes a read of the guest's, through the extent cache if `cached`: which begins its reading
+    /// into memory, if it has not; or around it, which keeps its window's end from beginning it.
+    fn read(&self, cached: bool) {
+        let paging = &self.paging;
+        if !cached {
+            if !paging.around.load(Ordering::Relaxed) {
+                paging.around.store(true, Ordering::Relaxed);
+            }
+        } else if !paging.began.load(Ordering::Relaxed)
+            && !paging.began.swap(true, Ordering::Relaxed)
+        {
             // A permit kept for its task, if it waits for none yet.
-            self.paging.notify_one();
+            paging.begin.notify_one();
         }
     }
 }
@@ -328,11 +351,9 @@ impl Evidence {
     /// Takes the guest's read of `len` bytes at `offset` in `extent`, begun at `began`, into its
     /// boot: of the version's extents alone, within the window. Read through the extent cache, as a
     /// VM's guest reads, it has what is predicted read into memory ahead of the guest too, from the
-    /// part cache; read around it, a device's, not ([`Prefetching`]).
+    /// part cache; read around it, a device's, not, nor at the window's end ([`Prefetching`]).
     pub fn read(&self, extent: ExtentId, offset: u64, len: u64, began: Instant, cached: bool) {
-        if cached {
-            self.prefetching.page_in();
-        }
+        self.prefetching.read(cached);
         self.boot.read(extent, offset, len, began);
     }
 
