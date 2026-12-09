@@ -12879,11 +12879,9 @@ fn embedded_cells_are_charged_the_files_they_hold() {
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) }, 0);
     assert!(orig.rlim_max >= 2048, "test requires a hard limit >= 2048, got {}", orig.rlim_max);
     let _restore = RestoreNofile(orig);
-    // SAFETY: this test process's soft limit, restored by `_restore`.
-    assert_eq!(
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: 2048, ..orig }) },
-        0
-    );
+    let soft_2048 = libc::rlimit { rlim_cur: 2048, ..orig };
+    // SAFETY: Temporarily sets this test process's soft FD limit to 2048; `_restore` restores it.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &soft_2048) }, 0);
     const CELLS: usize = 120;
     assert!(CELLS * crate::embedded::EMBEDDED_CELL_FDS > 1536, "past what 16 a cell admits");
     let cells: Vec<_> = (0..CELLS)
