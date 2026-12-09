@@ -193,6 +193,11 @@ impl BenchEnv {
         let recovering = LocalCell::recover_unmade(dir).unwrap();
         let uploading = local_cell::upload::Options {
             interval,
+            ack_coalesce: if interval < Duration::from_secs(1) {
+                Duration::ZERO
+            } else {
+                local_cell::upload::ACK_COALESCE
+            },
             upload_closed: false,
             held: Some(HeldParts::new()),
             wal: Some(Arc::clone(&self.wal)),
@@ -452,12 +457,15 @@ async fn bench_burst_idle() {
     let (cell, uploader) = env.open_cell(1, Duration::from_millis(50)).await;
     let payload = pattern(7, BLOCK);
 
-    // Initial write + wait for cold upload to catch up.
+    // Initial write + wait for background cold upload to catch up (without calling SyncCell,
+    // which explicitly detaches head.wal for host handoff).
     cell.write(ExtentId::new(1, 1), 0, &payload).await.unwrap();
     cell.commit_ordered(None).await.unwrap();
     let ep = cell.last_commit().unwrap();
     uploader.make_wal_durable(ep).await.unwrap();
-    uploader.uploaded(ep).await.unwrap();
+    while uploader.status().unwrap().uploaded < ep {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     // Allow background `maybe_detach` to run if it detaches eagerly on catch-up.
     tokio::time::sleep(Duration::from_millis(120)).await;
 
@@ -480,8 +488,10 @@ async fn bench_burst_idle() {
         total_burst_wall += dt;
         lats.push(dt);
 
-        // Wait for cold upload + background detach window before next burst (not timed).
-        uploader.uploaded(ep).await.unwrap();
+        // Wait for background cold upload + detach window before next burst (not timed).
+        while uploader.status().unwrap().uploaded < ep {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
     let cpu = cpu_micros() - cpu0;
