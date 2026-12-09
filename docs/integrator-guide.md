@@ -204,8 +204,9 @@ placing it, holding a fencing token, or touching its head (board 16957):
   reclaiming segments needed by the snapshot even as a writer overwrites and checkpoints ahead of
   it. The daemon refreshes the pin automatically every ~3 min 20 s (10-minute bucket-clock TTL) and
   deletes it on close. If a reader host crashes, `cladefs-gc` reaps the expired pin after 10
-  minutes. If a reader host loses bucket connectivity for longer than 10 minutes and `cladefs-gc`
-  reaps its pin, the daemon halts that open (`ESTALE`) rather than serving reclaimed data; close and
+  minutes. If a reader host cannot confirm a refresh within its 9-minute local lease deadline (a
+  1-minute safety margin before the 10-minute collector TTL) or observes its pin reaped, the daemon
+  halts that open (`ESTALE`) and stops refreshing rather than serving reclaimed data; close and
   reopen once connectivity returns. Buckets not yet ratcheted to storage version 8 refuse read-only
   opens with `ENOTSUP`.
 

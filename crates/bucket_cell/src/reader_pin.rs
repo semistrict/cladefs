@@ -26,8 +26,23 @@ use std::time::Duration;
 /// collector considers it stale and reaps it (10 minutes, matching `mirror::PIN_STALE`).
 pub const PIN_STALE: u64 = 10 * 60 * 1000;
 
+/// Safety margin subtracted from [`PIN_STALE`] for the reader's local monotonic lease deadline
+/// (1 minute, bounding clock-rate skew and in-flight refresh RPC latency between the reader host
+/// and the bucket/collector).
+pub const PIN_MARGIN: Duration = Duration::from_secs(60);
+
+/// Maximum duration, in milliseconds by the reader host's monotonic clock from the start of the
+/// last confirmed pin write (`acquire` or `refresh`), during which the reader considers its pin
+/// live and may refresh it (9 minutes). Once elapsed, the reader halts (`ESTALE`) and stops
+/// refreshing so it can never resurrect a pin the collector has already decided to reap
+/// (review 1006 #5606).
+pub const PIN_LIVE_MS: u64 = PIN_STALE - 60 * 1000;
+
+/// [`PIN_LIVE_MS`] as a [`Duration`].
+pub const PIN_LIVE: Duration = Duration::from_millis(PIN_LIVE_MS);
+
 /// How often a live read-only open refreshes its pin by the host's monotonic clock (~3m20s,
-/// giving three renewal opportunities within [`PIN_STALE`]).
+/// giving two scheduled renewal opportunities plus transient retries within [`PIN_LIVE`]).
 pub const PIN_REFRESH: Duration = Duration::from_millis(PIN_STALE / 3);
 
 /// Whether the reader pin listed in `meta` has gone unrefreshed past [`PIN_STALE`] by `bucket`'s
@@ -64,10 +79,14 @@ impl ReaderPin {
         }
         let format = layout::format_for_storage(storage);
         for _ in 0..4 {
+            #[cfg(feature = "full")]
+            crate::buggify::maybe_yield("reader_pin::acquire").await;
             let run = bucket.random_u64();
             let key = layout::reader_pin(cell, at, run);
             let bytes = layout::encode(&Reference::of_format(run, format));
             if let Created::Created(version) = bucket::create(bucket, &key, bytes.clone()).await? {
+                #[cfg(feature = "full")]
+                crate::buggify::probe("reader_pin_acquired");
                 return Ok(Self { cell, at, key, bytes, version });
             }
         }
@@ -94,18 +113,33 @@ impl ReaderPin {
     /// Returns `Ok(true)` if renewed, or `Ok(false)` if the pin was already reaped (e.g. after an
     /// outage longer than [`PIN_STALE`]) or overwritten.
     pub async fn refresh(&mut self, bucket: &impl Bucket) -> Result<bool, Refused> {
+        #[cfg(feature = "full")]
+        crate::buggify::maybe_yield("reader_pin::refresh").await;
         match bucket::update(bucket, &self.key, self.bytes.clone(), &self.version).await? {
             Updated::Updated(version) => {
+                #[cfg(feature = "full")]
+                crate::buggify::probe("reader_pin_refreshed");
                 self.version = version;
                 Ok(true)
             }
-            Updated::Changed => Ok(false),
+            Updated::Changed => {
+                #[cfg(feature = "full")]
+                crate::buggify::probe("reader_pin_reaped");
+                Ok(false)
+            }
         }
     }
 
     /// Unconditionally deletes this open's own pin object. Safe even if it lands late because
     /// every open draws a fresh random run ID.
     pub async fn release(self, bucket: &impl Bucket) -> Result<(), Refused> {
-        bucket::delete(bucket, &self.key).await
+        #[cfg(feature = "full")]
+        crate::buggify::maybe_yield("reader_pin::release").await;
+        let res = bucket::delete(bucket, &self.key).await;
+        #[cfg(feature = "full")]
+        if res.is_ok() {
+            crate::buggify::probe("reader_pin_released");
+        }
+        res
     }
 }

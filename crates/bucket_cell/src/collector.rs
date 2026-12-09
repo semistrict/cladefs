@@ -1764,6 +1764,11 @@ async fn referenced(bucket: &impl Bucket, cell: CellId) -> Result<BTreeSet<(Cell
     Ok(ats.map(|at| (cell, at)).collect())
 }
 
+/// Maximum simulated hold injected under BUGGIFY to widen collector/reader-pin race windows
+/// between `first_listing`, `active_referenced`, and `fates()` (board 16957).
+#[cfg(feature = "full")]
+const READER_PIN_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Returns whether `objects` holds any expired [`Kind::ReaderPin`] (board 16957).
 fn has_stale_reader_pins(bucket: &impl Bucket, objects: &BTreeMap<String, Meta>) -> bool {
     objects.iter().any(|(key, meta)| {
@@ -1808,6 +1813,15 @@ async fn active_referenced(
         if parent == cell
             && let Some(listed_stale) = stale_by_at.remove(&at)
         {
+            // Widen the window between `first_listing` and the fresh `refs/<at>/` relist so
+            // mid-pass pin refreshes and new pins exercise `relistStalePins` under simulation.
+            #[cfg(feature = "full")]
+            {
+                crate::buggify::maybe_yield("collector::before_relist_reader_pins").await;
+                if crate::buggify!(0.3) {
+                    crate::buggify::hold(READER_PIN_HOLD).await;
+                }
+            }
             let fresh = bucket::list(bucket, &layout::origin(cell, at)).await?;
             let mut origin_active = false;
             let mut fresh_keys = BTreeSet::new();
@@ -1835,6 +1849,16 @@ async fn active_referenced(
             }
         } else {
             active.insert((parent, at));
+        }
+    }
+    #[cfg(feature = "full")]
+    if !reapable.is_empty() {
+        crate::buggify::probe("collector_reaping_reader_pins");
+        // Widen the `GcRelistRefs -> GcApply` window so simulations test that readers obey their
+        // local `PIN_LIVE` lease deadline instead of resurrecting a pin scheduled for deletion.
+        crate::buggify::maybe_yield("collector::before_reap_reader_pins").await;
+        if crate::buggify!(0.3) {
+            crate::buggify::hold(READER_PIN_HOLD).await;
         }
     }
     // Any stale pin whose origin prefix disappeared since `first_listing` is already gone.

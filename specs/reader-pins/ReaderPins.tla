@@ -34,17 +34,22 @@
 (* - endZeroOriginPin: opening an `end == 0` fork acquires a ReaderPin on  *)
 (*   `(origin.parent, origin.at)` (review 1004 #5602).                     *)
 (* - relistStalePins: collector re-lists `refs/<at>/` after reading head   *)
-(*   so a pin stale at `first_listing` that refreshed mid-pass is kept.    *)
+(*   so a pin that refreshed after `first_listing` is not judged stale     *)
+(*   from cached `first_listing` metadata.                                 *)
 (* - haltOnReap: a reader whose refresh sees `Changed` halts (`ESTALE`).   *)
 (* - staleBreaksSkip: `has_stale_reader_pins` breaks `Looked::Unchanged`   *)
 (*   even though pin refresh omits `modified`/`version` from the digest.   *)
+(* - readerDeadline: the reader tracks its own last confirmed write time   *)
+(*   and halts (`ESTALE`) without sending a late refresh once its local    *)
+(*   lease expires, preventing resurrection of a pin the collector has     *)
+(*   already decided to reap (review 1006 #5606 / #5607).                  *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
     Readers,        \* e.g. {1} or {1, 2}
     MaxSeg,         \* e.g. 2 (parent starts at 1, can advance to 2; child starts at 0)
-    MaxTime,        \* e.g. 2 (PinStale = 1: modified < clock means stale)
+    MaxTime,        \* e.g. 2 (PinStale = 2: modified + 2 <= clock means stale)
     MaxRuns,        \* e.g. 2 (distinct random pin run IDs)
     Rules           \* subset of AllRules
 
@@ -53,13 +58,14 @@ AllRules == {
     "endZeroOriginPin",
     "relistStalePins",
     "haltOnReap",
-    "staleBreaksSkip"
+    "staleBreaksSkip",
+    "readerDeadline"
 }
 
 ASSUME Rules \subseteq AllRules
 
 Cells == {"parent", "child"}
-PinStale == 1
+PinStale == 2
 NoCell == "none"
 
 On(r) == r \in Rules
@@ -93,6 +99,7 @@ VARIABLES
     r_need_seg,     \* [Readers -> 0..MaxSeg]: segment needed by snapshot (0 = none)
     r_pin_run,      \* [Readers -> 0..MaxRuns]: 0 if no pin acquired
     r_pin_ver,      \* [Readers -> 0..3]: expected version for conditional refresh
+    r_last_refresh, \* [Readers -> 0..MaxTime]: reader's local last-confirmed pin write time
     r_saw_reaped,   \* [Readers -> BOOLEAN]: refresh observed pin missing
     r_refreshed,    \* [Readers -> BOOLEAN]: witness for reachability
 
@@ -102,7 +109,7 @@ VARIABLES
     gc_cell,        \* Cells \cup {NoCell}
     gc_ckpt,        \* 0..MaxSeg
     gc_deleted,     \* BOOLEAN
-    gc_first_stale, \* SUBSET (1..MaxRuns): pin runs stale at first_listing
+    gc_first_pins,  \* set of [run |-> 1..MaxRuns, modified |-> 0..MaxTime] from first_listing
     gc_first_runs,  \* SUBSET (1..MaxRuns): pin runs present at first_listing
     gc_active_ats,  \* SUBSET (1..MaxSeg): ats kept alive after relist
     gc_reap_runs,   \* SUBSET (1..MaxRuns): pin runs decided to reap
@@ -115,15 +122,16 @@ VARIABLES
 
     \* Verification witnesses
     skipped_while_stale,  \* BOOLEAN: collector skipped a cell that had a stale pin
-    reaped_fresh_pin,     \* BOOLEAN: collector reaped a pin that was fresh at relist
+    reaped_fresh_pin,     \* BOOLEAN: collector reaped a pin that was fresh at relist or apply
     skipped_after_refresh,\* BOOLEAN: reachability witness (skip succeeded after refresh)
     reclaimed_after_crash \* BOOLEAN: reachability witness (crashed pin reaped & seg collected)
 
 vars == <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
           pins, next_run, clock,
           r_pc, r_cell, r_head_ver, r_state_n, r_end,
-          r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
-          gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+          r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+          r_saw_reaped, r_refreshed,
+          gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
           gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
           skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
           reclaimed_after_crash>>
@@ -132,6 +140,15 @@ PinSet(c) == {p \in pins : p.cell = c}
 PinRuns(c) == {p.run : p \in PinSet(c)}
 IsStale(p) == p.modified + PinStale <= clock
 HasStalePin(c) == \E p \in PinSet(c) : IsStale(p)
+
+\* Whether reader r's local lease has expired according to its own last confirmed pin write time
+\* (independent of `pins` in the bucket, so a collector deleting a newly-refreshed pin is never
+\* excused as "expired"; review 1006 #5607).
+\* Note: if r acquired NO pin (r_pin_run[r] = 0), it is NOT expired — so a missing pin bug
+\* (NoEndZeroOriginPin) is caught immediately when GC deletes its needed segment.
+ReaderSelfExpired(r) ==
+    /\ r_pin_run[r] > 0
+    /\ r_last_refresh[r] + PinStale <= clock
 
 DigestOf(c) == [
     valid |-> TRUE,
@@ -175,13 +192,14 @@ Init ==
     /\ r_need_seg = [r \in Readers |-> 0]
     /\ r_pin_run = [r \in Readers |-> 0]
     /\ r_pin_ver = [r \in Readers |-> 0]
+    /\ r_last_refresh = [r \in Readers |-> 0]
     /\ r_saw_reaped = [r \in Readers |-> FALSE]
     /\ r_refreshed = [r \in Readers |-> FALSE]
     /\ gc_pc = "idle"
     /\ gc_cell = NoCell
     /\ gc_ckpt = 0
     /\ gc_deleted = FALSE
-    /\ gc_first_stale = {}
+    /\ gc_first_pins = {}
     /\ gc_first_runs = {}
     /\ gc_active_ats = {}
     /\ gc_reap_runs = {}
@@ -206,8 +224,9 @@ WriterCommit(c) ==
           /\ segs' = [segs EXCEPT ![c] = @ \cup {nextSeg}]
     /\ UNCHANGED <<head_ver, deleted, child_ref, pins, next_run, clock,
                    r_pc, r_cell, r_head_ver, r_state_n, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_saw_reaped, r_refreshed,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
@@ -219,8 +238,9 @@ DeleteCell(c) ==
     /\ head_ver' = [head_ver EXCEPT ![c] = 2]
     /\ UNCHANGED <<state_n, end, ckpt, segs, child_ref, pins, next_run, clock,
                    r_pc, r_cell, r_head_ver, r_state_n, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_saw_reaped, r_refreshed,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
@@ -233,8 +253,9 @@ Tick ==
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    pins, next_run,
                    r_pc, r_cell, r_head_ver, r_state_n, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_saw_reaped, r_refreshed,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
@@ -257,11 +278,12 @@ ReaderReadTrusted(r, c) ==
           /\ r_need_seg' = [r_need_seg EXCEPT ![r] = needSeg]
           /\ r_pin_run' = [r_pin_run EXCEPT ![r] = 0]
           /\ r_pin_ver' = [r_pin_ver EXCEPT ![r] = 0]
+          /\ r_last_refresh' = [r_last_refresh EXCEPT ![r] = 0]
           /\ r_saw_reaped' = [r_saw_reaped EXCEPT ![r] = FALSE]
           /\ r_refreshed' = [r_refreshed EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    pins, next_run, clock,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
@@ -280,29 +302,31 @@ ReaderAcquirePin(r) ==
               /\ next_run' = next_run + 1
               /\ r_pin_run' = [r_pin_run EXCEPT ![r] = next_run]
               /\ r_pin_ver' = [r_pin_ver EXCEPT ![r] = 1]
+              /\ r_last_refresh' = [r_last_refresh EXCEPT ![r] = clock]
               /\ r_pc' = [r_pc EXCEPT ![r] = "pinned"]
           ELSE
               /\ r_pc' = [r_pc EXCEPT ![r] = "open"]
-              /\ UNCHANGED <<pins, next_run, r_pin_run, r_pin_ver>>
+              /\ UNCHANGED <<pins, next_run, r_pin_run, r_pin_ver, r_last_refresh>>
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref, clock,
                    r_cell, r_head_ver, r_state_n, r_end,
                    r_need_cell, r_need_seg, r_saw_reaped, r_refreshed,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
 
-\* Step 3: Post-pin verification (`states::read_trusted`).
+\* Step 3: Post-pin verification (`states::read_trusted` + local lease deadline).
 \* Under postPinStateCheck, checks head_ver AND state_n; without it, checks only head_ver.
 ReaderPostPinCheck(r) ==
     /\ r_pc[r] = "pinned"
     /\ LET c == r_cell[r]
            headOk == ~deleted[c] /\ head_ver[c] = r_head_ver[r]
            stateOk == IF On("postPinStateCheck") THEN state_n[c] = r_state_n[r] ELSE TRUE
-       IN IF headOk /\ stateOk THEN
+           leaseOk == IF On("readerDeadline") THEN ~ReaderSelfExpired(r) ELSE TRUE
+       IN IF headOk /\ stateOk /\ leaseOk THEN
               /\ r_pc' = [r_pc EXCEPT ![r] = "open"]
               /\ UNCHANGED <<pins, r_cell, r_head_ver, r_state_n, r_end,
-                             r_need_cell, r_need_seg, r_pin_run, r_pin_ver>>
+                             r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh>>
           ELSE
               \* Release unverified pin and return to idle (retry).
               /\ pins' = {p \in pins : p.run # r_pin_run[r]}
@@ -315,37 +339,45 @@ ReaderPostPinCheck(r) ==
               /\ r_need_seg' = [r_need_seg EXCEPT ![r] = 0]
               /\ r_pin_run' = [r_pin_run EXCEPT ![r] = 0]
               /\ r_pin_ver' = [r_pin_ver EXCEPT ![r] = 0]
+              /\ r_last_refresh' = [r_last_refresh EXCEPT ![r] = 0]
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    next_run, clock, r_saw_reaped, r_refreshed,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
 
-\* Background PinKeeper conditional refresh (`PutMode::Update`).
+\* Background PinKeeper conditional refresh (`PutMode::Update`) with local lease deadline.
 ReaderRefresh(r) ==
     /\ r_pc[r] = "open"
     /\ r_pin_run[r] > 0
     /\ r_pin_ver[r] < 3
     /\ LET matching == {p \in pins : p.run = r_pin_run[r] /\ p.ver = r_pin_ver[r]}
-       IN IF matching # {} THEN
-              LET old == CHOOSE p \in matching : TRUE
-                  upd == [old EXCEPT !.modified = clock, !.ver = @ + 1]
-              IN /\ pins' = (pins \ {old}) \cup {upd}
-                 /\ r_pin_ver' = [r_pin_ver EXCEPT ![r] = @ + 1]
-                 /\ r_refreshed' = [r_refreshed EXCEPT ![r] = TRUE]
-                 /\ UNCHANGED <<r_pc, r_saw_reaped>>
-          ELSE
+       IN IF matching = {} THEN
               \* Pin was reaped (`Updated::Changed`): halt under haltOnReap.
               /\ r_saw_reaped' = [r_saw_reaped EXCEPT ![r] = TRUE]
               /\ r_pc' = IF On("haltOnReap")
                          THEN [r_pc EXCEPT ![r] = "halted"]
                          ELSE r_pc
-              /\ UNCHANGED <<pins, r_pin_ver, r_refreshed>>
+              /\ UNCHANGED <<pins, r_pin_ver, r_last_refresh, r_refreshed>>
+          ELSE IF On("readerDeadline") /\ ReaderSelfExpired(r) THEN
+              \* Local lease deadline reached: halt without sending a late refresh that could
+              \* resurrect a pin an in-flight collector pass already decided to reap
+              \* (review 1006 #5606 / #5607).
+              /\ r_pc' = [r_pc EXCEPT ![r] = "halted"]
+              /\ UNCHANGED <<pins, r_pin_ver, r_last_refresh, r_refreshed, r_saw_reaped>>
+          ELSE
+              LET old == CHOOSE p \in matching : TRUE
+                  upd == [old EXCEPT !.modified = clock, !.ver = @ + 1]
+              IN /\ pins' = (pins \ {old}) \cup {upd}
+                 /\ r_pin_ver' = [r_pin_ver EXCEPT ![r] = @ + 1]
+                 /\ r_last_refresh' = [r_last_refresh EXCEPT ![r] = clock]
+                 /\ r_refreshed' = [r_refreshed EXCEPT ![r] = TRUE]
+                 /\ UNCHANGED <<r_pc, r_saw_reaped>>
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    next_run, clock, r_cell, r_head_ver, r_state_n, r_end,
                    r_need_cell, r_need_seg, r_pin_run,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
@@ -363,10 +395,11 @@ ReaderClose(r) ==
     /\ r_need_seg' = [r_need_seg EXCEPT ![r] = 0]
     /\ r_pin_run' = [r_pin_run EXCEPT ![r] = 0]
     /\ r_pin_ver' = [r_pin_ver EXCEPT ![r] = 0]
+    /\ r_last_refresh' = [r_last_refresh EXCEPT ![r] = 0]
     /\ r_saw_reaped' = [r_saw_reaped EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    next_run, clock, r_refreshed,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
@@ -378,8 +411,9 @@ ReaderCrash(r) ==
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    pins, next_run, clock,
                    r_cell, r_head_ver, r_state_n, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
-                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_saw_reaped, r_refreshed,
+                   gc_pc, gc_cell, gc_ckpt, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
@@ -397,17 +431,18 @@ GcFirstList(c) ==
               /\ skipped_while_stale' = (skipped_while_stale \/ staleNow)
               /\ skipped_after_refresh' = (skipped_after_refresh \/
                                            (\E r \in Readers : r_refreshed[r] /\ r_pc[r] = "open"))
-              /\ UNCHANGED <<gc_pc, gc_cell, gc_first_stale, gc_first_runs>>
+              /\ UNCHANGED <<gc_pc, gc_cell, gc_first_pins, gc_first_runs>>
           ELSE
               /\ gc_pc' = "read_head"
               /\ gc_cell' = c
-              /\ gc_first_stale' = {p.run : p \in {q \in PinSet(c) : IsStale(q)}}
+              /\ gc_first_pins' = {[run |-> p.run, modified |-> p.modified] : p \in PinSet(c)}
               /\ gc_first_runs' = PinRuns(c)
               /\ UNCHANGED <<skipped_while_stale, skipped_after_refresh>>
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    pins, next_run, clock,
                    r_pc, r_cell, r_head_ver, r_state_n, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
+                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_saw_reaped, r_refreshed,
                    gc_ckpt, gc_deleted, gc_active_ats, gc_reap_runs, gc_saw_new_ref,
                    skip_digest, reaped_fresh_pin, reclaimed_after_crash>>
 
@@ -420,8 +455,9 @@ GcReadHead ==
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    pins, next_run, clock,
                    r_pc, r_cell, r_head_ver, r_state_n, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
-                   gc_cell, gc_first_stale, gc_first_runs,
+                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_saw_reaped, r_refreshed,
+                   gc_cell, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,
                    skipped_while_stale, reaped_fresh_pin, skipped_after_refresh,
                    reclaimed_after_crash>>
@@ -433,7 +469,9 @@ GcRelistRefs ==
            nowPins == PinSet(c)
            reapPins == IF On("relistStalePins")
                        THEN {p \in nowPins : IsStale(p)}
-                       ELSE {p \in nowPins : IsStale(p) \/ p.run \in gc_first_stale}
+                       ELSE {p \in nowPins :
+                               IsStale(p) \/
+                               (\E fp \in gc_first_pins : fp.run = p.run /\ IsStale(fp))}
            freshPins == nowPins \ reapPins
            childAts == IF c = "parent" /\ child_ref THEN {1} ELSE {}
        IN /\ gc_active_ats' = childAts \cup {p.at : p \in freshPins}
@@ -441,12 +479,15 @@ GcRelistRefs ==
           /\ gc_saw_new_ref' = ~(PinRuns(c) \subseteq gc_first_runs)
           /\ reaped_fresh_pin' = (reaped_fresh_pin \/
                                   (\E p \in reapPins : ~IsStale(p)))
+          /\ gc_first_pins' = {}
+          /\ gc_first_runs' = {}
           /\ gc_pc' = "apply"
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, segs, child_ref,
                    pins, next_run, clock,
                    r_pc, r_cell, r_head_ver, r_state_n, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
-                   gc_cell, gc_ckpt, gc_deleted, gc_first_stale, gc_first_runs,
+                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_saw_reaped, r_refreshed,
+                   gc_cell, gc_ckpt, gc_deleted,
                    skip_digest, skipped_while_stale, skipped_after_refresh,
                    reclaimed_after_crash>>
 
@@ -458,6 +499,7 @@ GcApply ==
            keepSegs == keepLive \cup (segs[c] \cap gc_active_ats)
            deletedAny == (segs[c] \ keepSegs) # {}
            dead == gc_deleted /\ gc_active_ats = {}
+           reapingFreshNow == \E p \in pins : p.run \in gc_reap_runs /\ ~IsStale(p)
            nextPins == {p \in pins : p.run \notin gc_reap_runs}
            nextSegs == [segs EXCEPT ![c] = keepSegs]
            nextChildRef == IF c = "child" /\ dead THEN FALSE ELSE child_ref
@@ -471,20 +513,22 @@ GcApply ==
           /\ segs' = nextSegs
           /\ child_ref' = nextChildRef
           /\ skip_digest' = [skip_digest EXCEPT ![c] = recordedDigest]
+          /\ reaped_fresh_pin' = (reaped_fresh_pin \/ reapingFreshNow)
           /\ reclaimed_after_crash' = (reclaimed_after_crash \/ (reapedCrashed /\ deletedAny))
           /\ gc_pc' = "idle"
           /\ gc_cell' = NoCell
           /\ gc_ckpt' = 0
           /\ gc_deleted' = FALSE
-          /\ gc_first_stale' = {}
+          /\ gc_first_pins' = {}
           /\ gc_first_runs' = {}
           /\ gc_active_ats' = {}
           /\ gc_reap_runs' = {}
           /\ gc_saw_new_ref' = FALSE
     /\ UNCHANGED <<head_ver, state_n, end, ckpt, deleted, next_run, clock,
                    r_pc, r_cell, r_head_ver, r_state_n, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_saw_reaped, r_refreshed,
-                   skipped_while_stale, reaped_fresh_pin, skipped_after_refresh>>
+                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_saw_reaped, r_refreshed,
+                   skipped_while_stale, skipped_after_refresh>>
 
 Next ==
     \/ \E c \in Cells : WriterCommit(c)
@@ -515,30 +559,24 @@ TypeOK ==
     /\ child_ref \in BOOLEAN
     /\ next_run \in 1..(MaxRuns + 1)
     /\ clock \in 0..MaxTime
+    /\ r_last_refresh \in [Readers -> 0..MaxTime]
     /\ gc_pc \in {"idle", "read_head", "relist_refs", "apply"}
     /\ skipped_while_stale \in BOOLEAN
     /\ reaped_fresh_pin \in BOOLEAN
 
-\* Whether reader r's pin has expired (or was reaped after expiring):
-\* Note: if r acquired NO pin (r_pin_run[r] = 0), it is NOT expired — so a missing pin bug
-\* (NoEndZeroOriginPin) is caught immediately when GC deletes its needed segment!
-ReaderPinExpired(r) ==
-    /\ r_pin_run[r] > 0
-    /\ LET mine == {p \in pins : p.run = r_pin_run[r]}
-       IN mine = {} \/ (\E p \in mine : IsStale(p))
-
-\* Core safety: every live, unhalted reader whose pin has NOT expired MUST still find its
-\* recovered snapshot's segment present in the bucket!
+\* Core safety: every live, unhalted reader whose local lease has NOT expired MUST still find its
+\* recovered snapshot's segment present in the bucket (independent of whether its pin was deleted
+\* by a racing collector pass; review 1006 #5607).
 LiveReaderSegmentsPresent ==
     \A r \in Readers :
-        (r_pc[r] = "open" /\ r_need_seg[r] > 0 /\ ~ReaderPinExpired(r)) =>
+        (r_pc[r] = "open" /\ r_need_seg[r] > 0 /\ ~ReaderSelfExpired(r)) =>
             r_need_seg[r] \in segs[r_need_cell[r]]
 
 \* Fail-closed: once a reader's refresh observes its pin reaped, it must halt (never stay open).
 NoUnhaltedAfterReapDetected ==
     \A r \in Readers : r_saw_reaped[r] => r_pc[r] # "open"
 
-\* Refresh-race safety: a pin that was fresh at relist is never reaped.
+\* Refresh-race safety: a pin that is fresh at relist or apply is never reaped.
 RefreshedPinNeverReaped == ~reaped_fresh_pin
 
 \* Skip-invalidation safety: collector never skips a cell that holds a stale reader pin.
