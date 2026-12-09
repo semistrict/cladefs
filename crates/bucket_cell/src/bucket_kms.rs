@@ -920,7 +920,12 @@ pub fn for_home_bucket<B: Bucket>(
                      {why}"
                 )
             })?;
-            Ok(HostKms::Bucket(Arc::new(BucketKms::new(bucket, keys))))
+            let kms = Arc::new(BucketKms::new(bucket, keys));
+            // Its bucket's identity, as its registry entry, which boot checked against the
+            // bucket's identity, names it, as a member bucket's is (`ByBucket`): the first key it
+            // unwraps, a fork's, reads no identity object (board 16958).
+            kms.identify(entry.id);
+            Ok(HostKms::Bucket(kms))
         }
         (None, None) => from_vars(vars, bucket),
     }
