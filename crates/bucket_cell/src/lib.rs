@@ -95,6 +95,7 @@ pub mod faults;
 pub mod fetch;
 pub mod gates;
 pub mod gc_metrics;
+pub mod reader_pin;
 #[cfg(feature = "full")]
 pub(crate) mod gcs;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]

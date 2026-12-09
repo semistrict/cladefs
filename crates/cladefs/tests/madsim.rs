@@ -3688,6 +3688,310 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     }
 }
 
+/// Board 16957: read-only SQLite cell opens across multiple hosts alongside an active writer,
+/// concurrent GC passes, background `ReaderPin` refresh, reader-host crash + expiry reaping, and
+/// transient vs. prolonged bucket outages.
+#[madsim::test]
+async fn read_only_sqlite_pins_gc_crash_and_fault_recovery() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::collector::Collector;
+    use bucket_cell::layout::{self, Kind};
+    use bucket_cell::object_bucket::ObjectBucket;
+    use bucket_cell::reader_pin::PIN_STALE;
+    use cladefs::Errno;
+    use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest, SyncCellRequest};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct AheadBucket {
+        inner: ObjectBucket,
+        ahead_ms: Arc<AtomicU64>,
+    }
+
+    impl bucket_cell::Bucket for AheadBucket {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<bucket_cell::bucket::Object, bucket_cell::bucket::Error> {
+            self.inner.get(key).await
+        }
+        async fn get_range(
+            &self,
+            key: &str,
+            range: bucket_cell::bucket::ByteRange,
+        ) -> Result<Vec<u8>, bucket_cell::bucket::Error> {
+            self.inner.get_range(key, range).await
+        }
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<bucket_cell::bucket::Meta, bucket_cell::bucket::Error> {
+            self.inner.head(key).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            bytes: bucket_cell::Bytes,
+            mode: bucket_cell::bucket::PutMode,
+        ) -> Result<bucket_cell::bucket::Version, bucket_cell::bucket::Error> {
+            self.inner.put(key, bytes, mode).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), bucket_cell::bucket::Error> {
+            self.inner.delete(key).await
+        }
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<bucket_cell::bucket::Meta>, bucket_cell::bucket::Error> {
+            self.inner.list(prefix).await
+        }
+        async fn list_delimited(
+            &self,
+            prefix: &str,
+            page: bucket_cell::bucket::Page<'_>,
+        ) -> Result<bucket_cell::bucket::Listing, bucket_cell::bucket::Error> {
+            self.inner.list_delimited(prefix, page).await
+        }
+        fn now(&self) -> u64 {
+            self.inner.now().saturating_add(self.ahead_ms.load(Ordering::Relaxed))
+        }
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+    }
+
+    let (bucket, faults, objects) = world_of_objects();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts(3, &bucket);
+    let handle = madsim::runtime::Handle::current();
+    let node_ids: Vec<_> = nodes.iter().map(madsim::runtime::NodeHandle::id).collect();
+    let node = |host: usize| handle.get_node(node_ids[host]).unwrap();
+    let manager = manager();
+
+    // Create a SQLite cell on host 1 at token 10.
+    let made = manager
+        .spawn(async move {
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    capacity: 1 << 24,
+                    kind: CellKind::Sqlite as i32,
+                    token: Some(10),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+        })
+        .await
+        .unwrap();
+    let cell = cladefs::CellId { tenant: made.tenant, id: made.cell };
+
+    // Host 1 writes extent 1 and uploads it.
+    let ext1 = cladefs::ExtentId { cell: cell.id, sequence: 1 };
+    let ext2 = cladefs::ExtentId { cell: cell.id, sequence: 2 };
+    let writer_guest = node(0)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_sqlite_cell(cell).await.unwrap(), cell.id);
+            g.write(ext1, 0, &block_of(1, 1)).await.unwrap();
+            g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            g
+        })
+        .await
+        .unwrap();
+    manager
+        .spawn(async move {
+            connect(1)
+                .await
+                .sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+    let ahead_ms = Arc::new(AtomicU64::new(0));
+    let gc_bucket = AheadBucket {
+        inner: ObjectBucket::new(objects.clone(), ""),
+        ahead_ms: ahead_ms.clone(),
+    };
+    let head_before = bucket_cell::head::read(&gc_bucket, cell).await.unwrap();
+
+    // Hosts 2 and 3 (never placed the cell) open it read-only concurrently.
+    let reader2_guest = node(1)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_sqlite_cell_read_only(cell).await.unwrap(), cell.id);
+            assert_eq!(g.read(ext1, 0, 4096).await.unwrap(), block_of(1, 1));
+            assert_eq!(g.write(ext2, 0, &block_of(9, 2)).await, Err(Errno::EROFS));
+            g
+        })
+        .await
+        .unwrap();
+    let reader3_guest = node(2)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_sqlite_cell_read_only(cell).await.unwrap(), cell.id);
+            assert_eq!(g.read(ext1, 0, 4096).await.unwrap(), block_of(1, 1));
+            g
+        })
+        .await
+        .unwrap();
+
+    // Head is completely untouched; two ReaderPins exist in the bucket.
+    let head_after = bucket_cell::head::read(&gc_bucket, cell).await.unwrap();
+    assert_eq!(head_before.version(), head_after.version());
+    assert!(bucket_cell::head::unchanged(
+        head_before.head().unwrap().as_ref(),
+        head_after.head().unwrap().as_ref()
+    ));
+    async fn list_pins(
+        b: &AheadBucket,
+        cell: cladefs::CellId,
+    ) -> Vec<bucket_cell::bucket::Meta> {
+        b.list(&cell.prefix())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
+            .collect()
+    }
+    let pins_initial = list_pins(&gc_bucket, cell).await;
+    assert_eq!(pins_initial.len(), 2, "two live reader pins expected: {pins_initial:?}");
+
+    // Writer frees ext1, writes ext2, and uploads; collector runs while both pins are fresh.
+    let writer_guest = node(0)
+        .spawn(async move {
+            writer_guest.free(ext1).await.unwrap();
+            writer_guest.write(ext2, 0, &block_of(2, 2)).await.unwrap();
+            writer_guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+            writer_guest
+        })
+        .await
+        .unwrap();
+    let mut gc = Collector::new();
+    let _ = gc.collect(&gc_bucket, 1).await.unwrap();
+
+    // Advance virtual time past PIN_STALE while both readers stay alive: PinKeeper refreshes
+    // their pins (changing their object versions) and keeps the snapshot readable.
+    madsim::time::sleep(Duration::from_secs(7 * 60)).await;
+    let pins_refreshed = list_pins(&gc_bucket, cell).await;
+    assert_eq!(pins_refreshed.len(), 2);
+    assert!(
+        pins_refreshed.iter().all(|now| {
+            pins_initial
+                .iter()
+                .find(|old| old.key == now.key)
+                .is_some_and(|old| old.version != now.version)
+        }),
+        "PinKeeper must refresh both reader pins over 7 minutes"
+    );
+    let _ = gc.collect(&gc_bucket, 2).await.unwrap();
+    let reader2_guest = node(1)
+        .spawn(async move {
+            assert_eq!(reader2_guest.read(ext1, 0, 4096).await.unwrap(), block_of(1, 1));
+            reader2_guest
+        })
+        .await
+        .unwrap();
+
+    // Crash host 2 (orphaning its pin) and cleanly close host 3 (deleting its pin immediately).
+    drop(reader2_guest);
+    handle.kill(node_ids[1]);
+    node(2)
+        .spawn(async move {
+            reader3_guest.close();
+        })
+        .await
+        .unwrap();
+    madsim::time::sleep(Duration::from_secs(1)).await;
+    let pins_after_close = list_pins(&gc_bucket, cell).await;
+    assert_eq!(
+        pins_after_close.len(),
+        1,
+        "host 3 pin deleted on close, host 2 crashed pin still present"
+    );
+
+    // Advance bucket clock past PIN_STALE: GC reaps the crashed host's orphaned pin.
+    ahead_ms.fetch_add(PIN_STALE + 1, Ordering::Relaxed);
+    let _ = gc.collect(&gc_bucket, 3).await.unwrap();
+    assert!(
+        list_pins(&gc_bucket, cell).await.is_empty(),
+        "crashed host's stale reader pin must be reaped by GC"
+    );
+
+    // Host 3 reopens read-only at the newer uploaded state (sees ext2) and exercises transient
+    // and prolonged bucket outages during pin refresh.
+    let reader3_new = node(2)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_sqlite_cell_read_only(cell).await.unwrap(), cell.id);
+            assert_eq!(g.read(ext2, 0, 4096).await.unwrap(), block_of(2, 2));
+            g
+        })
+        .await
+        .unwrap();
+    let pins_before_outage = list_pins(&gc_bucket, cell).await;
+    assert_eq!(pins_before_outage.len(), 1);
+
+    // Transient outage (4 min > PIN_REFRESH): PinKeeper retries and recovers once bucket returns.
+    faults.set(bucket_cell::faults::Odds {
+        fail_before: 1.0,
+        fail_after: 0.0,
+        out_of_reach: 0.0,
+        out_for: Duration::ZERO,
+    });
+    madsim::time::sleep(Duration::from_secs(4 * 60)).await;
+    faults.set(bucket_cell::faults::Odds::NONE);
+    madsim::time::sleep(Duration::from_secs(15)).await;
+    let pins_after_transient = list_pins(&gc_bucket, cell).await;
+    assert_eq!(pins_after_transient.len(), 1);
+    assert_ne!(
+        pins_after_transient[0].version, pins_before_outage[0].version,
+        "PinKeeper must refresh pin after transient bucket outage heals"
+    );
+    let reader3_new = node(2)
+        .spawn(async move {
+            assert_eq!(reader3_new.read(ext2, 0, 4096).await.unwrap(), block_of(2, 2));
+            reader3_new
+        })
+        .await
+        .unwrap();
+
+    // Prolonged outage: bucket unreachable while GC reaps the expired pin directly. Once the
+    // bucket returns, PinKeeper sees Ok(false) and halts the snapshot with EIO.
+    faults.set(bucket_cell::faults::Odds {
+        fail_before: 1.0,
+        fail_after: 0.0,
+        out_of_reach: 0.0,
+        out_for: Duration::ZERO,
+    });
+    ahead_ms.fetch_add(PIN_STALE + 1, Ordering::Relaxed);
+    let _ = gc.collect(&gc_bucket, 4).await.unwrap();
+    assert!(list_pins(&gc_bucket, cell).await.is_empty(), "GC reaped expired pin during outage");
+    madsim::time::sleep(Duration::from_secs(4 * 60)).await;
+    faults.set(bucket_cell::faults::Odds::NONE);
+    madsim::time::sleep(Duration::from_secs(15)).await;
+    node(2)
+        .spawn(async move {
+            assert_eq!(
+                reader3_new.read(ext2, 0, 4096).await,
+                Err(Errno::ESTALE),
+                "reaped reader pin must halt the read-only snapshot with ESTALE"
+            );
+            reader3_new.close();
+        })
+        .await
+        .unwrap();
+
+    node(0)
+        .spawn(async move {
+            writer_guest.close();
+        })
+        .await
+        .unwrap();
+}
+
 // cladefs: the workload families ported from local_cell::sim, one module each (AGENTS.md, one
 // simulator; boards 14565-14568). Last in the file, so that the macros above are theirs too.
 #[path = "madsim/workloads/mod.rs"]
