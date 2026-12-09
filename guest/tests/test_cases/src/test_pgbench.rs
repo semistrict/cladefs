@@ -77,6 +77,8 @@ impl TestPgbench {
 pub enum Storage {
     /// cladefs: ext4 with DAX on writable virtio-pmem, on a copy of a base image (TASK-131.5).
     Ext4DaxPmem,
+    /// cladefs: XFS with DAX on writable virtio-pmem, on a copy of a base image.
+    XfsDaxPmem,
     /// cladefs: ext4 with DAX on a block-device cell's virtio-extent disk (board 14870).
     Ext4DaxDisk,
     /// cladefs: XFS with DAX on a block-device cell's virtio-extent disk (board 14870).
@@ -87,6 +89,8 @@ pub enum Storage {
     /// cladefs: as `Ext4BlkUnsafe`, each flush a host fsync (cache_type Writeback): its durable
     /// counterpart (TASK-91.8).
     Ext4BlkWriteback,
+    /// cladefs: XFS on a virtio-blk disk with each flush a host fsync (cache_type Writeback).
+    XfsBlkWriteback,
     /// cladefs: as `Ext4BlkWriteback`, the copy on a loop device, as a VM host's local disk images
     /// are (TASK-350.1).
     Ext4LoopWriteback,
@@ -269,22 +273,22 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         Cell { cell: cladefs::CellId, cladefsd: &'a Path, window: u64 },
         /// `cell` served as a block device over its virtio-extent DAX window (board 14870).
         DiskCell { cell: cladefs::CellId, cladefsd: &'a Path, window: u64, fstype: &'static str },
-        /// The image at `image`, on writable virtio-pmem, which the guest mounts ext4 on, with DAX.
-        Pmem(&'a Path),
+        /// The image at `image`, on writable virtio-pmem, which the guest mounts `fstype` on, with DAX.
+        Pmem(&'a Path, &'static str),
         /// cladefs: the image at `image`, on a writable virtio-blk disk whose flushes go as `cache`
-        /// has them, which the guest mounts ext4 on (TASK-91.8).
-        Blk(&'a Path, DiskCache),
+        /// has them, which the guest mounts `fstype` on (TASK-91.8).
+        Blk(&'a Path, DiskCache, &'static str),
         /// cladefs: as `Blk`, the disk on a loop device over the image (TASK-350.1).
         Loop(&'a Path, DiskCache),
     }
 
-    /// cladefs: the device a case's ext4 images are on (TASK-91.8).
+    /// cladefs: the device a case's images are on (TASK-91.8).
     #[derive(Clone, Copy)]
     enum Image {
         /// Writable virtio-pmem, with DAX.
-        Pmem,
+        Pmem(&'static str),
         /// A writable virtio-blk disk, its flushes as the cache has them.
-        Blk(DiskCache),
+        Blk(DiskCache, &'static str),
         /// cladefs: the same on a loop device (TASK-350.1).
         Loop(DiskCache),
     }
@@ -293,8 +297,8 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         /// The device of `image`.
         fn device(self, image: &Path) -> Device<'_> {
             match self {
-                Image::Pmem => Device::Pmem(image),
-                Image::Blk(cache) => Device::Blk(image, cache),
+                Image::Pmem(fstype) => Device::Pmem(image, fstype),
+                Image::Blk(cache, fstype) => Device::Blk(image, cache, fstype),
                 Image::Loop(cache) => Device::Loop(image, cache),
             }
         }
@@ -319,13 +323,19 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                     vm.env(&CString::new(format!("CLADEFS_PGBENCH_FSTYPE={fstype}"))?);
                 }
             }
-            Device::Pmem(image) => {
+            Device::Pmem(image, fstype) => {
                 let device = vm.pmem("pgbench", image)?;
                 vm.env(&CString::new(format!("CLADEFS_PGBENCH_PMEM={device}"))?);
+                if fstype != "ext4" {
+                    vm.env(&CString::new(format!("CLADEFS_PGBENCH_FSTYPE={fstype}"))?);
+                }
             }
-            Device::Blk(image, cache) => {
+            Device::Blk(image, cache, fstype) => {
                 let device = vm.disk_cached("pgbench", image, cache)?;
                 vm.env(&CString::new(format!("CLADEFS_PGBENCH_BLK={device}"))?);
+                if fstype != "ext4" {
+                    vm.env(&CString::new(format!("CLADEFS_PGBENCH_FSTYPE={fstype}"))?);
+                }
             }
             Device::Loop(image, cache) => {
                 let device = vm.loop_disk("pgbench", image, cache, LoopIo::Buffered)?;
@@ -597,12 +607,16 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             let root = setup_rootfs(test_setup)?;
             match self.storage {
                 Storage::Ext4DaxDisk | Storage::XfsDaxDisk => self.run_cells(test_setup, &root),
-                Storage::Ext4DaxPmem => Self::run_images(test_setup, &root, Image::Pmem),
+                Storage::Ext4DaxPmem => Self::run_images(test_setup, &root, Image::Pmem("ext4")),
+                Storage::XfsDaxPmem => Self::run_images(test_setup, &root, Image::Pmem("xfs")),
                 Storage::Ext4BlkUnsafe => {
-                    Self::run_images(test_setup, &root, Image::Blk(DiskCache::Unsafe))
+                    Self::run_images(test_setup, &root, Image::Blk(DiskCache::Unsafe, "ext4"))
                 }
                 Storage::Ext4BlkWriteback => {
-                    Self::run_images(test_setup, &root, Image::Blk(DiskCache::Writeback))
+                    Self::run_images(test_setup, &root, Image::Blk(DiskCache::Writeback, "ext4"))
+                }
+                Storage::XfsBlkWriteback => {
+                    Self::run_images(test_setup, &root, Image::Blk(DiskCache::Writeback, "xfs"))
                 }
                 Storage::Ext4LoopWriteback => {
                     Self::run_images(test_setup, &root, Image::Loop(DiskCache::Writeback))

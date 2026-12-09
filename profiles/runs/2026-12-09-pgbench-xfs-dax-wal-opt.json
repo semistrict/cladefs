@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "id": "2026-12-09-pgbench-xfs-dax-wal-opt",
+  "recorded_at": "2026-12-09T15:16:00Z",
+  "kind": "benchmark",
+  "title": "pgbench XFS DAX disk (PR #28 WAL + flush/plaintext optimizations) vs stock XFS virtio-pmem & virtio-blk",
+  "tags": ["wal", "pgbench", "xfs", "dax", "pmem", "virtio-blk", "pr-28", "optimized"],
+  "source": {
+    "commit": "42b990eee7",
+    "branch": "t3/require-local-wal",
+    "dirty": true,
+    "pr": 28,
+    "board_task": 16921,
+    "baseline_id": "2026-12-08-wal-pr28-optimized"
+  },
+  "environment": {
+    "host": "vultr-cdg-c174",
+    "arch": "amd64",
+    "os": "linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 32,
+    "filesystem": "xfs (/dev/vext0)",
+    "isolated_bench": false,
+    "build_config": "bazel --config=musl-x86_64 + CLADEFS_GUEST_KERNEL_BUILD=release"
+  },
+  "command": "CLADEFS_GUEST_KERNEL_BUILD=release CLADEFS_PGBENCH_SCALE=50 CLADEFS_PGBENCH_RUNS=5 CLADEFS_PGBENCH_RUN_SECS=30 CLADEFS_PGBENCH_CLIENTS=4 CLADEFS_PGBENCH_JOBS=2 scripts/test-e2e.sh pgbench-xfs-dax-disk pgbench-xfs-dax-pmem pgbench-xfs-blk-writeback",
+  "cases": [
+    {
+      "suite": "pgbench-e2e",
+      "name": "pgbench-xfs-dax-disk/pr28-after-opt",
+      "parameters": {
+        "scale": 50,
+        "clients": 4,
+        "jobs": 2,
+        "runs": 5,
+        "run_secs": 30,
+        "durability": "posix-wal-rwf-dsync",
+        "encrypted": true,
+        "bucket_latency_ms": 25
+      },
+      "metrics": [
+        { "name": "tps_median", "value": 1904.7, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "tps_run1", "value": 2192.5, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "tps_run5", "value": 1908.1, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_avg_median", "value": 2.100, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "load_time", "value": 20.3, "unit": "s", "direction": "lower_is_better" },
+        { "name": "crash_recovery_time", "value": 8.6, "unit": "s", "direction": "lower_is_better" },
+        { "name": "commit_wait_mean", "value": 412.3, "unit": "us", "direction": "lower_is_better" },
+        { "name": "local_cell_flush_count", "value": 410.0, "unit": "count", "direction": "lower_is_better" },
+        { "name": "flush_sum_wait", "value": 317.2, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "flush_sum_data", "value": 6430.6, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "flush_sum_logs", "value": 1196.7, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "local_lag_p50", "value": 1.0, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "local_lag_p99", "value": 4.0, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "local_lag_max", "value": 284.5, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "peak_anon_mib", "value": 1202.6, "unit": "MiB", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "pgbench-e2e",
+      "name": "pgbench-xfs-dax-disk/pr28-before-opt",
+      "parameters": {
+        "scale": 50,
+        "clients": 4,
+        "jobs": 2,
+        "runs": 5,
+        "run_secs": 30,
+        "durability": "posix-wal-rwf-dsync",
+        "encrypted": true,
+        "bucket_latency_ms": 25
+      },
+      "metrics": [
+        { "name": "tps_median", "value": 1890.4, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "tps_run1", "value": 2268.5, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "tps_run5", "value": 1783.7, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_avg_median", "value": 2.116, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "load_time", "value": 20.0, "unit": "s", "direction": "lower_is_better" },
+        { "name": "crash_recovery_time", "value": 8.0, "unit": "s", "direction": "lower_is_better" },
+        { "name": "commit_wait_mean", "value": 443.4, "unit": "us", "direction": "lower_is_better" },
+        { "name": "local_cell_flush_count", "value": 4649.0, "unit": "count", "direction": "lower_is_better" },
+        { "name": "flush_sum_wait", "value": 5292.8, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "flush_sum_data", "value": 10366.0, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "flush_sum_logs", "value": 4795.8, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "local_lag_p50", "value": 32.0, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "local_lag_p99", "value": 64.0, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "local_lag_max", "value": 418.9, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "peak_anon_mib", "value": 1237.7, "unit": "MiB", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "pgbench-e2e",
+      "name": "pgbench-xfs-dax-pmem/stock",
+      "parameters": {
+        "scale": 50,
+        "clients": 4,
+        "jobs": 2,
+        "runs": 5,
+        "run_secs": 30,
+        "durability": "virtio-pmem-host-fsync",
+        "encrypted": false
+      },
+      "metrics": [
+        { "name": "tps_median", "value": 296.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_avg_median", "value": 13.50, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "load_time", "value": 97.6, "unit": "s", "direction": "lower_is_better" },
+        { "name": "crash_recovery_time", "value": 76.1, "unit": "s", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "pgbench-e2e",
+      "name": "pgbench-xfs-blk-writeback/stock",
+      "parameters": {
+        "scale": 50,
+        "clients": 4,
+        "jobs": 2,
+        "runs": 5,
+        "run_secs": 30,
+        "durability": "virtio-blk-writeback-host-fsync",
+        "encrypted": false
+      },
+      "metrics": [
+        { "name": "tps_median", "value": 330.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_avg_median", "value": 12.11, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "load_time", "value": 19.4, "unit": "s", "direction": "lower_is_better" },
+        { "name": "crash_recovery_time", "value": 14.3, "unit": "s", "direction": "lower_is_better" }
+      ]
+    },
+    {
+      "suite": "pgbench-e2e",
+      "name": "pgbench-xfs-dax-disk/main-ordered-async",
+      "parameters": {
+        "scale": 50,
+        "clients": 4,
+        "jobs": 2,
+        "runs": 5,
+        "run_secs": 30,
+        "durability": "async-ordered-50ms-loss-window",
+        "encrypted": true,
+        "bucket_latency_ms": 25
+      },
+      "metrics": [
+        { "name": "tps_median", "value": 3616.0, "unit": "ops/s", "direction": "higher_is_better" },
+        { "name": "latency_avg_median", "value": 1.11, "unit": "ms", "direction": "lower_is_better" },
+        { "name": "load_time", "value": 11.5, "unit": "s", "direction": "lower_is_better" }
+      ]
+    }
+  ],
+  "notes": "Quiet 5x30s runs on vultr-cdg-c174 (scale=50, -c 4 -j 2): pr28-after-opt runs 1-5 = 2192.5 / 1904.7 / 1889.5 / 1843.4 / 1908.1 TPS (99.90% durable <=50ms, 97.00% <=1ms, 410 flushes for 406 closes); pr28-before-opt runs 1-5 = 2268.5 / 1915.0 / 1890.4 / 1853.5 / 1783.7 TPS (4,649 flushes for 400 closes). Under host I/O contention (3x30s A/B), before-opt dropped to 1,073 TPS median (43.5 s load, 16.07 s max lag) vs after-opt 1,189 TPS median (30.1 s load, 0.65 s max lag). Stock baselines: virtio-pmem DAX = 350/296/303/293/232 TPS (median 296), virtio-blk Writeback = 344/316/292/344/330 TPS (median 330). Pre-WAL main (9569084ae, async Ordered ~50 ms loss window) = 3161/3616/3673/3690/3577 TPS (median 3616)."
+}

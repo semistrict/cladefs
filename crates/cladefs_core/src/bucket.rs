@@ -3817,7 +3817,10 @@ mod tests {
                     for _ in 0..32 {
                         sequence += 1;
                         write(&open_cell, sequence, &data).await;
-                        open_cell.commit_ordered(None).await.unwrap();
+                        // Local ordering barrier without duplicating 2 GiB into the in-memory test
+                        // `PosixWal`: this test bounds cold-upload memory while the backlog waits
+                        // on disk in `LocalCell`'s WAL segments.
+                        open_cell.commit_barrier(None).await.unwrap();
                     }
                     let committing = open_cell.clone();
                     waiting.push(tokio::spawn(async move { committing.commit(None).await }));

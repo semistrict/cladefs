@@ -4080,13 +4080,13 @@ pub(crate) const FLUSH_BACKOFF_MAX: std::time::Duration = std::time::Duration::f
 /// One turn of [`flush_behind`]: distinguishes transient flush errors on a still-healthy cell from
 /// fatal/halted states or panics (board 15249).
 async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
-    if !open_cell.flush_pending() {
+    if !open_cell.background_flush_pending() {
         open_cell.flush_turned();
         return FlushOutcome::Ok;
     }
     let flushed = async {
         let _turn = daemon.flush_turns.acquire().await.expect("never closed");
-        match open_cell.flush_pending() {
+        match open_cell.background_flush_pending() {
             true => open_cell.flush().await,
             false => Ok(()),
         }

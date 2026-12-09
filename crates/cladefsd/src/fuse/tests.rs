@@ -252,8 +252,10 @@ fn failed_commits_keep_writes_and_halted_cells_serve_nothing() {
     assert_eq!(flush(&daemon, fh), Err(Errno::EIO));
     assert_eq!(fsync(&daemon, fh), Err(Errno::EIO));
     release(&daemon, fh);
-    let kept = daemon.fuse.slot(cell).lock().unwrap().disk.clone();
-    assert!(kept.is_some(), "the image is kept open, its commit having failed");
+    assert!(
+        daemon.fuse.slot(cell).lock().unwrap().disk.is_some(),
+        "the image is kept open, its commit having failed"
+    );
     fail::remove("cladefsd::fuse_commit");
 
     let fh = open(&daemon, volume, Access::Write).unwrap();
@@ -261,6 +263,9 @@ fn failed_commits_keep_writes_and_halted_cells_serve_nothing() {
     assert_eq!(flush(&daemon, fh), Ok(()));
     release(&daemon, fh);
     assert!(daemon.fuse.slot(cell).lock().unwrap().disk.is_none(), "committed, then let go of");
+    // Wait for `EmbeddedCell::drop`'s background close to finish uploading and detaching the
+    // daemon's POSIX WAL before a separate `Daemon` opens the cell directory.
+    daemon.block_on(daemon.embedded_work.done());
     let path = cell_dir(&daemon, cell).unwrap();
     assert!(image(&path, 8192, data.len()) == data, "what the file wrote was committed");
 

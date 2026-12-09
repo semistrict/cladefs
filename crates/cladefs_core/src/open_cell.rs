@@ -279,6 +279,10 @@ pub struct OpenCell {
     /// ([`OpenCell::flush_turned`]): how a commit's lag is told in turns, which the daemon's
     /// load stretches, rather than in time (TASK-110).
     flush_turns: std::sync::atomic::AtomicU64,
+    /// Highest local commit epoch that was ordered without a synchronous POSIX WAL barrier (e.g.
+    /// `CommitRequest::Barrier` or a cancelled/failed `make_wal_durable`) and therefore still
+    /// needs `flush_behind` to make it locally durable within 50 ms.
+    unwalled_flush_through: std::sync::atomic::AtomicU64,
     /// Monotonic counter bumped whenever `OpenCell::free` replaces a live `DaxWindow` extent
     /// mapping with zeros (hotbed review 270 finding 1489).
     window_freed: std::sync::atomic::AtomicU64,
@@ -1886,6 +1890,28 @@ impl OpenCell {
         self.local.flush_pending()
     }
 
+    /// Whether [`cladefsd::server::flush_behind`] should run a background `LocalCell::flush()`
+    /// turn for this cell.
+    ///
+    /// Bucket-backed cells whose commits go through synchronous POSIX WAL barriers skip the
+    /// redundant 50 ms per-cell raw/log `fdatasync` storm (`Uploader::gather()` still flushes and
+    /// frames each segment when it closes or on `interval`/sync/close). Ephemeral cells,
+    /// un-WALed `Barrier` commits, and requeued transient flush failures continue flushing every
+    /// 50 ms.
+    pub fn background_flush_pending(&self) -> bool {
+        if !self.local.flush_pending() {
+            return false;
+        }
+        if self.local.flush_requeued() {
+            return true;
+        }
+        if self.waits_for_wal() {
+            return self.unwalled_flush_through.load(std::sync::atomic::Ordering::Acquire)
+                > self.local.durable_epoch();
+        }
+        true
+    }
+
     /// cladefs: counts a turn its daemon took at making its commits local, whether or not it
     /// flushed: a commit made before a turn began is local once the turn ends (TASK-110).
     pub fn flush_turned(&self) {
@@ -1952,9 +1978,45 @@ impl OpenCell {
         stats::add_since(Counter::CommitStoreNs, committing);
         let waiting = std::time::Instant::now();
         let waited = match request {
-            CommitRequest::Barrier => self.within_lag().await,
+            CommitRequest::Barrier => {
+                self.unwalled_flush_through
+                    .fetch_max(self.local.ordered_epoch(), std::sync::atomic::Ordering::AcqRel);
+                self.within_lag().await
+            }
             CommitRequest::Commit(Commit::Uploaded) => self.make_uploaded().await,
-            CommitRequest::Commit(Commit::Ordered) => self.make_wal_durable().await,
+            CommitRequest::Commit(Commit::Ordered) => {
+                if self.waits_for_wal() {
+                    struct FallbackFlush<'a> {
+                        cell: &'a OpenCell,
+                        epoch: u64,
+                        armed: bool,
+                    }
+                    impl Drop for FallbackFlush<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                self.cell.unwalled_flush_through.fetch_max(
+                                    self.epoch,
+                                    std::sync::atomic::Ordering::AcqRel,
+                                );
+                            }
+                        }
+                    }
+                    let mut fallback = FallbackFlush {
+                        cell: self,
+                        epoch: self.local.ordered_epoch(),
+                        armed: true,
+                    };
+                    let res = self.make_wal_durable().await;
+                    if res.is_ok() {
+                        fallback.armed = false;
+                    }
+                    res
+                } else {
+                    self.unwalled_flush_through
+                        .fetch_max(self.local.ordered_epoch(), std::sync::atomic::Ordering::AcqRel);
+                    self.make_wal_durable().await
+                }
+            }
         };
         stats::add_since(Counter::CommitWaitNs, waiting);
         waited

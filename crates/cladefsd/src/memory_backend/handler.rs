@@ -382,14 +382,6 @@ const DISK_FLUSH_COALESCE_BYTES: usize = 2 << 20;
 #[cfg(target_os = "linux")]
 const DISK_FLUSH_COALESCE_COMMITS: usize = 64;
 
-/// Minimum adaptive group-commit linger window for concurrent urgent disk commits.
-#[cfg(target_os = "linux")]
-const URGENT_ADAPTIVE_MIN_LINGER: Duration = Duration::from_micros(250);
-
-/// Maximum adaptive group-commit linger window for concurrent urgent disk commits.
-#[cfg(target_os = "linux")]
-const URGENT_ADAPTIVE_MAX_LINGER: Duration = Duration::from_millis(1);
-
 /// Maximum capacity of a single pooled async-commit snapshot buffer kept for reuse.
 #[cfg(target_os = "linux")]
 const MAX_POOLED_DISK_BUF_BYTES: usize = 1 << 20;
@@ -12835,51 +12827,6 @@ struct DiskOutcome {
     error: Option<String>,
 }
 
-/// Per-disk adaptive group-commit linger tracker for urgent commits:
-/// - 0 ms linger when serial/idle (`!recent_concurrency`).
-/// - Short EWMA-RTT linger (`(ewma_flush_us / 8).clamp(250 µs, 1 ms)`) when concurrent commits
-///   have recently overlapped on this disk, coalescing trailing commits inside
-///   [`flush_queued_batch`] (deduplicating hot overwritten pages before `BlockDevice::flush`) and
-///   returning to 0 ms as soon as concurrency subsides.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug)]
-struct UrgentDiskBatcher {
-    ewma_flush_us: u64,
-    recent_concurrency: bool,
-}
-
-#[cfg(target_os = "linux")]
-impl Default for UrgentDiskBatcher {
-    fn default() -> Self {
-        Self { ewma_flush_us: 2_000, recent_concurrency: false }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl UrgentDiskBatcher {
-    fn linger(&self, cap: Duration) -> Option<Duration> {
-        if !self.recent_concurrency {
-            return None;
-        }
-        let target_us = (self.ewma_flush_us / 8).clamp(
-            URGENT_ADAPTIVE_MIN_LINGER.as_micros() as u64,
-            URGENT_ADAPTIVE_MAX_LINGER.as_micros() as u64,
-        );
-        let dur = Duration::from_micros(target_us).min(cap);
-        if dur.is_zero() { None } else { Some(dur) }
-    }
-
-    fn note_concurrent(&mut self) {
-        self.recent_concurrency = true;
-    }
-
-    fn observe(&mut self, batch_commits: usize, has_more_for_disk: bool, elapsed: Duration) {
-        let sample_us = (elapsed.as_micros() as u64).max(100);
-        self.ewma_flush_us = (self.ewma_flush_us.saturating_mul(3).saturating_add(sample_us)) / 4;
-        self.recent_concurrency = batch_commits > 1 || has_more_for_disk;
-    }
-}
-
 /// Shared state between `Vm` and the pooled async flush worker of [`CommitWorker`].
 #[cfg(target_os = "linux")]
 struct FlushState<B = CellBlocks> {
@@ -12888,7 +12835,6 @@ struct FlushState<B = CellBlocks> {
     queued_bytes: usize,
     urgent_flush: usize,
     urgent_queued: usize,
-    urgent_batchers: HashMap<u64, UrgentDiskBatcher>,
     next_seq: u64,
     enqueued_seq: HashMap<u64, u64>,
     flushed_seq: HashMap<u64, u64>,
@@ -12941,7 +12887,6 @@ impl<B> Default for FlushState<B> {
             queued_bytes: 0,
             urgent_flush: 0,
             urgent_queued: 0,
-            urgent_batchers: HashMap::new(),
             next_seq: 1,
             enqueued_seq: HashMap::new(),
             flushed_seq: HashMap::new(),
@@ -13143,11 +13088,6 @@ impl<B> FlushShared<B> {
         s.enqueued_seq.insert(commit.disk_id, seq);
         s.queued_bytes = s.queued_bytes.saturating_add(len);
         if urgent {
-            if s.in_flight == Some(commit.disk_id)
-                || s.queue.iter().any(|(c, _, _, _)| c.disk_id == commit.disk_id)
-            {
-                s.urgent_batchers.entry(commit.disk_id).or_default().note_concurrent();
-            }
             s.urgent_queued += 1;
         }
         let is_partial = !commit.flush;
@@ -13211,21 +13151,19 @@ impl<B> FlushState<B> {
         {
             return None;
         }
-        let (front, since, _, front_urgent) = self.queue.front()?;
+        let (front, since, _, _) = self.queue.front()?;
         if !front.flush {
             // Stream non-final chunks of a multi-chunk commit immediately into `BlockDevice` to
             // recycle their copy buffers without stalling on the 5 ms coalesce window.
             return None;
         }
-        let window = if self.urgent_queued > 0 {
-            if !*front_urgent {
-                // Never delay an urgent commit behind a non-urgent disk's coalesce window.
-                return None;
-            }
-            self.urgent_batchers.get(&front.disk_id).and_then(|b| b.linger(coalesce_window))?
-        } else {
-            coalesce_window
-        };
+        if self.urgent_queued > 0 {
+            // Never linger when an urgent durable commit is waiting: start flushing immediately
+            // while still coalescing any concurrent commits that arrive while a flush is already
+            // in flight (avoiding artificial 250-1000 us timer stalls on idle-pool flushes).
+            return None;
+        }
+        let window = coalesce_window;
         let deadline = *since + window;
         deadline.checked_duration_since(now).filter(|d| !d.is_zero())
     }
@@ -14182,7 +14120,7 @@ where
         let mut batch: Vec<QueuedCommit<B>> = Vec::new();
         let mut next_delay: Option<Instant> = None;
         loop {
-            let (disk_id, max_seq, had_urgent, batch_flushes, batch_aborts) = {
+            let (disk_id, max_seq, batch_flushes, batch_aborts) = {
                 let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let now = Instant::now();
                 if s.queue.is_empty() {
@@ -14208,7 +14146,7 @@ where
                         s.in_flight_bytes = 0;
                         s.in_flight_ranges.clear();
                         s.in_flight_discard_ops.clear();
-                        (target, 0, false, false, true)
+                        (target, 0, false, true)
                     } else {
                         #[cfg(test)]
                         {
@@ -14246,7 +14184,7 @@ where
                     {
                         s.waiting_linger = false;
                     }
-                    let Some((target, mut batch_bytes, max_seq, had_urgent)) =
+                    let Some((target, mut batch_bytes, max_seq, _had_urgent)) =
                         s.pop_target_batch(&mut batch)
                     else {
                         s.worker_active = false;
@@ -14332,16 +14270,13 @@ where
                             }
                         }
                     }
-                    (target, max_seq, had_urgent, batch_flushes, batch_aborts)
+                    (target, max_seq, batch_flushes, batch_aborts)
                 }
             };
-            let batch_len = batch.len();
-            let flush_started = Instant::now();
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut f = self.run_flush.lock().unwrap_or_else(PoisonError::into_inner);
                 (f)(coalesce_buf, &batch)
             }));
-            let flush_elapsed = flush_started.elapsed();
             match res {
                 Ok(res) => {
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -14384,15 +14319,6 @@ where
                                 s.unflushed_group.remove(&disk_id);
                                 let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
                                 s.flushed_seq.insert(disk_id, prev.max(max_seq));
-                                if had_urgent {
-                                    let has_more =
-                                        s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
-                                    s.urgent_batchers.entry(disk_id).or_default().observe(
-                                        batch_len,
-                                        has_more,
-                                        flush_elapsed,
-                                    );
-                                }
                                 s.recompute_cached_pending_discards(disk_id);
                             } else if !s.failed_disks.contains(&disk_id) {
                                 s.outcomes.entry(disk_id).or_default().stats.add(&stats);
@@ -14847,7 +14773,6 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
         s.outcomes.remove(&disk_id);
         s.enqueued_seq.remove(&disk_id);
         s.flushed_seq.remove(&disk_id);
-        s.urgent_batchers.remove(&disk_id);
     }
 
     fn has_pending(&self, disk_id: u64) -> bool {
@@ -18919,12 +18844,12 @@ mod commit_worker_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn urgent_disk_adaptive_linger_coalesces_concurrent_commits_and_resets_when_serial() {
+    fn urgent_disk_commits_bypass_coalesce_linger_immediately() {
         let mut state: FlushState<()> = FlushState::default();
         let t0 = Instant::now();
         let cap = Duration::from_secs(1);
 
-        // First serial urgent commit: recent_concurrency is false -> 0 ms linger.
+        // An urgent commit never lingers when the flush worker is idle.
         state.queue.push_back((
             QueuedCommit {
                 disk_id: 7,
@@ -18943,21 +18868,6 @@ mod commit_worker_tests {
         state.queued_bytes = 4;
         assert_eq!(state.linger_remaining(t0, cap), None);
 
-        // Concurrent overlap arms adaptive linger based on EWMA flush RTT (clamped to 250us..1ms).
-        let batcher = state.urgent_batchers.entry(7).or_default();
-        batcher.observe(2, false, Duration::from_millis(8));
-        // EWMA = (2000*3 + 8000)/4 = 3500 us -> 3500/8 = 437 us.
-        assert_eq!(state.linger_remaining(t0, cap), Some(Duration::from_micros(437)));
-
-        // An explicit drain/fence (`urgent_flush > 0`) bypasses adaptive linger immediately.
-        state.urgent_flush = 1;
-        assert_eq!(state.linger_remaining(t0, cap), None);
-        state.urgent_flush = 0;
-        assert_eq!(state.linger_remaining(t0, cap), Some(Duration::from_micros(437)));
-
-        // Once linger expires, flush proceeds immediately.
-        assert_eq!(state.linger_remaining(t0 + Duration::from_millis(1), cap), None);
-
         // A non-urgent commit at the front of the queue never stalls a queued urgent commit behind it.
         state.queue.push_front((
             QueuedCommit {
@@ -18975,10 +18885,6 @@ mod commit_worker_tests {
         ));
         assert_eq!(state.linger_remaining(t0, cap), None);
         state.queue.pop_front();
-
-        // When concurrency subsides (single-commit batch with no more queued for this disk),
-        // recent_concurrency resets to false and linger drops immediately back to 0 ms.
-        state.urgent_batchers.get_mut(&7).unwrap().observe(1, false, Duration::from_millis(8));
         assert_eq!(state.linger_remaining(t0, cap), None);
     }
 

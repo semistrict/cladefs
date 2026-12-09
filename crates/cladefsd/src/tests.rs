@@ -3716,8 +3716,17 @@ fn hundreds_of_writers_flush_on_threads_they_share() {
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
     let paths: Vec<_> = (0..CELLS).map(|n| dir.path().join(format!("store-{n}"))).collect();
+    // Ephemeral cells have no POSIX WAL and therefore rely on `flush_behind` every 50 ms to make
+    // their ordered commits locally durable on shared daemon threads.
     let cells: Vec<_> = (paths.iter())
-        .map(|path| Arc::new(CellClient::connect(&socket, path, 1 << 30).unwrap()))
+        .map(|path| {
+            Arc::new(
+                cladefs_wire::DaemonConnection::connect(&socket)
+                    .unwrap()
+                    .open_disk_ephemeral(path, 1 << 30)
+                    .unwrap(),
+            )
+        })
         .collect();
     // The daemon's side of each cell, which says whether its commits wait to be made durable;
     // and the guest whose commits' lag is measured.

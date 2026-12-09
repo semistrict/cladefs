@@ -5657,3 +5657,54 @@ async fn inspect_closed_cell_rejects_late_state_when_take_races_between_record_a
          state when a take races between record GET and state listing"
     );
 }
+
+/// WAL-durable `Commit::Ordered` commits skip the redundant 50 ms `background_flush_pending()`
+/// per-cell flush storm, while un-WALed `CommitRequest::Barrier` commits still request a
+/// background flush until `OpenCell::flush()` makes them locally durable.
+#[tokio::test]
+async fn background_flush_pending_skips_wal_durable_ordered_commits_but_flushes_barriers() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = crate::Host::new();
+    let wal = local_cell::posix_wal::PosixWal::open_in_memory();
+    host.set_wal(wal).unwrap();
+    let bucket_url = "memory://background-flush-wal";
+    let bucket = Arc::new(
+        bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "background-flush-wal",
+        )
+        .unrouted(),
+    );
+    host_cell::use_bucket_on(&host, bucket_url, bucket);
+
+    let cell_dir = dir.path().join("cell");
+    let opts = local_cell::upload::Options { token: 1, ..host_cell::keeping_on(&host).unwrap() };
+    let cell = Opening::keeping_on(Arc::clone(&host), opts)
+        .create_kept(&cell_dir, 64 << 20, CellOf::New(host_cell::DEFAULT_TENANT), bucket_url)
+        .await
+        .unwrap();
+    assert!(cell.waits_for_wal());
+
+    let e1 = ExtentId { cell: cell.cell().id, sequence: 1 };
+    let data = vec![0xABu8; OpenCell::BLOCK_SIZE as usize];
+    cell.write(e1, 0, &[VolatileSlice::from(&data[..])]).await.unwrap();
+    cell.commit_ordered(Some(b"wal-ordered")).await.unwrap();
+    assert!(cell.flush_pending(), "per-cell log is not yet flushed after WAL-only commit");
+    assert!(
+        !cell.background_flush_pending(),
+        "WAL-durable ordered commit must not trigger 50 ms background LocalCell::flush"
+    );
+
+    // An explicit Barrier commit (no synchronous WAL write) must trigger background_flush_pending.
+    let e2 = ExtentId { cell: cell.cell().id, sequence: 2 };
+    cell.write(e2, 0, &[VolatileSlice::from(&data[..])]).await.unwrap();
+    cell.commit_barrier(Some(b"barrier-unwalled")).await.unwrap();
+    assert!(
+        cell.background_flush_pending(),
+        "un-WALed Barrier commit must remain eligible for background flush_behind"
+    );
+    cell.flush().await.unwrap();
+    assert!(!cell.background_flush_pending());
+
+    cell.close().await;
+}

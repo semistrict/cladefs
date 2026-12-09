@@ -19,14 +19,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A cell's commits, as they become durable: each `T`, what a flush needs of it, from the time
 /// it is ordered until a flush takes it.
 pub(crate) struct Durability<T> {
-    /// The epochs of the last commit ordered, and of the last durable.
+    /// The epochs of the last commit ordered, of the last durable in per-cell storage, and of the
+    /// last commit whose durability lag was already recorded (either by `PosixWal` or by a
+    /// per-cell `LocalCell::flush`).
     ordered: u64,
     durable: u64,
+    lag_recorded: u64,
     /// The commits no flush has taken yet, oldest first: the last of those ordered. Those between
     /// them and the last durable, a flush has taken, and is making durable.
     queue: VecDeque<T>,
-    /// cladefs: when each commit not yet durable was ordered, oldest first: how long each waits to
-    /// be made durable, [`Lags`], is measured from then.
+    /// cladefs: when each commit not yet recorded in [`Lags`] was ordered, oldest first:
+    /// `ordered - lag_recorded == ordered_at.len()`.
     ordered_at: VecDeque<std::time::Instant>,
     /// Whether commits were put back after a transient flush failure and still await a retry
     /// (board 15015, review 245): callers flush that backlog before admitting new epochs.
@@ -115,10 +118,35 @@ impl<T> Durability<T> {
         Self {
             ordered: epoch,
             durable: epoch,
+            lag_recorded: epoch,
             queue: VecDeque::new(),
             ordered_at: VecDeque::new(),
             requeued: false,
         }
+    }
+
+    /// Epoch of the latest ordered commit.
+    pub fn ordered(&self) -> u64 {
+        self.ordered
+    }
+
+    /// Records durability lag for commits up to `through` already persisted in the host-shared
+    /// POSIX WAL so `local_lag_within_50ms` reflects true WAL durability rather than waiting for
+    /// a later segment-close `LocalCell::flush`.
+    pub fn note_wal_durable(&mut self, through: u64, host: Option<&crate::Host>) {
+        let target = through.min(self.ordered);
+        if target <= self.lag_recorded {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut lags = host.map(|host| host.durability_lags.lock().unwrap());
+        for _ in self.lag_recorded..target {
+            let ordered = self.ordered_at.pop_front().expect("a commit ordered is timed");
+            if let Some(lags) = lags.as_deref_mut() {
+                lags.record(now - ordered);
+            }
+        }
+        self.lag_recorded = target;
     }
 
     /// Orders `commit`, of `epoch`, the next.
@@ -176,13 +204,16 @@ impl<T> Durability<T> {
     /// The commits up to `last`, a flush's, are durable.
     pub fn finish(&mut self, last: u64, host: Option<&crate::Host>) {
         debug_assert!(last > self.durable && last <= self.ordered, "flushes finish in order");
-        let now = std::time::Instant::now();
-        let mut lags = host.map(|host| host.durability_lags.lock().unwrap());
-        for _ in self.durable..last {
-            let ordered = self.ordered_at.pop_front().expect("a commit ordered is timed");
-            if let Some(lags) = lags.as_deref_mut() {
-                lags.record(now - ordered);
+        if last > self.lag_recorded {
+            let now = std::time::Instant::now();
+            let mut lags = host.map(|host| host.durability_lags.lock().unwrap());
+            for _ in self.lag_recorded..last {
+                let ordered = self.ordered_at.pop_front().expect("a commit ordered is timed");
+                if let Some(lags) = lags.as_deref_mut() {
+                    lags.record(now - ordered);
+                }
             }
+            self.lag_recorded = last;
         }
         self.durable = last;
         self.requeued = false;
@@ -593,6 +624,37 @@ mod tests {
         dir.fail_after(Some(2));
         first.sync(&dir).unwrap();
         assert!(dir.has_failed());
+    }
+
+    /// `note_wal_durable` records durability lag once when a commit hits the POSIX WAL so a later
+    /// segment-close `finish()` never double-counts or underflows `ordered_at`.
+    #[test]
+    fn note_wal_durable_records_lag_once_without_double_counting_on_finish() {
+        let host = crate::Host::new();
+        let mut dur = Durability::new(0);
+        dur.push(1, ());
+        dur.push(2, ());
+        dur.push(3, ());
+
+        dur.note_wal_durable(2, Some(&host));
+        assert_eq!(host.durability_lags.lock().unwrap().count, 2);
+        assert_eq!(dur.ordered_at.len(), 1);
+
+        // Idempotent repeat and out-of-range clamping.
+        dur.note_wal_durable(2, Some(&host));
+        assert_eq!(host.durability_lags.lock().unwrap().count, 2);
+
+        // Flushing epoch 1 (already recorded via WAL) must not pop from `ordered_at` again.
+        dur.finish(1, Some(&host));
+        assert_eq!(host.durability_lags.lock().unwrap().count, 2);
+        assert_eq!(dur.ordered_at.len(), 1);
+        assert_eq!(dur.local(), 1);
+
+        // Flushing through epoch 3 records only the remaining unrecorded commit (epoch 3).
+        dur.finish(3, Some(&host));
+        assert_eq!(host.durability_lags.lock().unwrap().count, 3);
+        assert!(dur.ordered_at.is_empty());
+        assert_eq!(dur.local(), 3);
     }
 
     /// cladefs: a flush's syncs under Shuttle (the `shuttle` feature), whose waits that can't end

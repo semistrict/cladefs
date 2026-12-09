@@ -616,6 +616,7 @@ impl OpenCell {
             versions_ops: CellRwLock::new("versions_ops", ()),
             changes: CellMutex::new("changes", WindowChanges::default()),
             flush_turns: Default::default(),
+            unwalled_flush_through: Default::default(),
             window_freed: Default::default(),
             halt,
             fetcher,

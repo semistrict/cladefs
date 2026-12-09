@@ -621,6 +621,9 @@ impl Bucket {
         use bucket_cell::s3_server::{BUCKET, S3Server};
         // Its log on standard error, as `host`'s, set once.
         let _ = crate::logging::to_stderr();
+        if crate::Daemon::process().wal().is_none() {
+            crate::Daemon::process().set_test_wal();
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let server = runtime.block_on(async { S3Server::start(None) });
         let proxy = FaultProxy::start(server.address()).unwrap();

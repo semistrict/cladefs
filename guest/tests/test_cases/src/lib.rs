@@ -280,6 +280,11 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxPmem)),
         ),
         TestCase::new(
+            "pgbench-xfs-dax-pmem",
+            &[Tag::Bench, Tag::PerfSingle],
+            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxPmem)),
+        ),
+        TestCase::new(
             "pgbench-ext4-blk-unsafe",
             &[Tag::PerfSingle],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4BlkUnsafe)),
@@ -288,6 +293,11 @@ pub fn test_cases() -> Vec<TestCase> {
             "pgbench-ext4-blk-writeback",
             &[Tag::PerfSingle],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4BlkWriteback)),
+        ),
+        TestCase::new(
+            "pgbench-xfs-blk-writeback",
+            &[Tag::PerfSingle],
+            Box::new(TestPgbench::on(PgbenchStorage::XfsBlkWriteback)),
         ),
         TestCase::new(
             "pgbench-ext4-loop-writeback",

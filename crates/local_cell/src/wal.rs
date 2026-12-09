@@ -1614,6 +1614,12 @@ impl Queue {
         self.checkpoint_growth
     }
 
+    /// Whether any untaken closed segment has commits past `durable` and therefore needs a
+    /// `LocalCell::flush()` before it can be taken for upload.
+    pub fn has_unflushed(&self, durable: u64) -> bool {
+        self.segments.iter().any(|queued| !queued.taken && footer_last(&queued.footer) > durable)
+    }
+
     /// Takes the segments not yet taken, in order, `limit` of them at most: up to the first of
     /// commits past `durable`, the last commit durable, or `framing` says is being framed, whose
     /// framed file is what is uploaded.

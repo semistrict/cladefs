@@ -2654,6 +2654,12 @@ impl<D: Dir> Uploader<D> {
         !self.is_at_version()
     }
 
+    /// Highest local commit epoch confirmed durable on the host-shared POSIX WAL (both synced to
+    /// the WAL and attached via `<C>head.wal == Some(wal_id)`).
+    pub fn wal_durable_through(&self) -> u64 {
+        self.shared.wal_durable_through.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Returns the POSIX WAL UUIDv7 currently recorded on this cell's bucket head, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.shared
@@ -3003,6 +3009,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         // and an atomic `CommitTail` end-of-commit marker.
                         let crate::cell::WalCaptureKind::Data {
                             extents,
+                            plaintext,
                             frees,
                             root,
                             capacity,
@@ -3070,22 +3077,32 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 batch_bytes = 0;
                             }
                         }
-                        for (extent, len) in extents {
+                        for (ext_idx, (extent, len)) in extents.into_iter().enumerate() {
+                            let cached = plaintext.get(ext_idx).and_then(|p| p.as_deref());
                             let mut off: u64 = 0;
                             while off < len {
                                 let chunk_len = usize::try_from((len - off).min(slice_max as u64))
                                     .unwrap_or(slice_max);
-                                let mut buf = vec![0u8; chunk_len];
-                                if let Err(err) = blocking(|| cell.read_kept(extent, off, &mut buf))
+                                let buf = if let Some(plain) = cached
+                                    && let Some(slice) =
+                                        plain.get(off as usize..off as usize + chunk_len)
                                 {
-                                    if self.progress().head_acknowledged >= cap.epoch {
-                                        already_cold = true;
-                                        break;
+                                    slice.to_vec()
+                                } else {
+                                    let mut buf = vec![0u8; chunk_len];
+                                    if let Err(err) =
+                                        blocking(|| cell.read_kept(extent, off, &mut buf))
+                                    {
+                                        if self.progress().head_acknowledged >= cap.epoch {
+                                            already_cold = true;
+                                            break;
+                                        }
+                                        return Err(Failure::Local(Arc::new(
+                                            err.context("reading sealed extent for POSIX WAL"),
+                                        )));
                                     }
-                                    return Err(Failure::Local(Arc::new(
-                                        err.context("reading sealed extent for POSIX WAL"),
-                                    )));
-                                }
+                                    buf
+                                };
                                 let slice_payload =
                                     crate::posix_wal::WalCommitPayload::ExtentSlice {
                                         extent,
@@ -3173,25 +3190,62 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     let plain = match cap.kind {
                         crate::cell::WalCaptureKind::Data {
                             extents,
+                            plaintext,
                             frees,
                             root,
                             capacity,
                             next_sequence,
                         } => {
-                            // Read all extents of this commit inside ONE `blocking` scope directly
-                            // into a single pre-sized fixint bincode buffer, avoiding per-extent
-                            // `Vec` allocations, `WalCommitPayload::Data` boxing, and a second
-                            // serialization copy.
-                            let encoded = blocking(|| {
+                            // Encode directly into one pre-sized fixint bincode buffer. When every
+                            // extent's plaintext was captured on write, skip `blocking()` and
+                            // `cell.read_kept()` (avoiding pages::Cache lock + AES-XTS decrypt).
+                            let all_cached = plaintext.len() == extents.len()
+                                && plaintext
+                                    .iter()
+                                    .zip(extents.iter())
+                                    .all(|(p, &(_, l))| p.as_ref().is_some_and(|b| b.len() as u64 == l));
+                            let encoded = if all_cached {
+                                let mut idx = 0usize;
                                 crate::posix_wal::format::encode_data_payload_direct(
                                     &extents,
                                     &frees,
                                     root.as_deref(),
                                     capacity,
                                     next_sequence,
-                                    |extent, dst| cell.read_kept(extent, 0, dst),
+                                    |_extent, dst| -> Result<(), anyhow::Error> {
+                                        let src = plaintext[idx]
+                                            .as_deref()
+                                            .expect("all_cached verified above");
+                                        idx += 1;
+                                        dst.copy_from_slice(src);
+                                        Ok(())
+                                    },
                                 )
-                            });
+                            } else {
+                                blocking(|| {
+                                    let mut idx = 0usize;
+                                    crate::posix_wal::format::encode_data_payload_direct(
+                                        &extents,
+                                        &frees,
+                                        root.as_deref(),
+                                        capacity,
+                                        next_sequence,
+                                        |extent, dst| {
+                                            let cached =
+                                                plaintext.get(idx).and_then(|p| p.as_deref());
+                                            idx += 1;
+                                            if let Some(src) = cached
+                                                && src.len() == dst.len()
+                                            {
+                                                dst.copy_from_slice(src);
+                                                Ok(())
+                                            } else {
+                                                cell.read_kept(extent, 0, dst)
+                                            }
+                                        },
+                                    )
+                                })
+                            };
                             match encoded {
                                 Ok(plain) => plain,
                                 Err(crate::posix_wal::format::DirectEncodeError::Read(err)) => {
@@ -3306,6 +3360,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // Discard captures and advance durability watermark ONLY after BOTH WAL sync AND head
             // attach succeed (review 899 #5283).
             cell.discard_wal_captures_through(through);
+            cell.note_wal_durable(through);
             self.wal_durable_through.fetch_max(through, std::sync::atomic::Ordering::AcqRel);
             Ok(())
         }
@@ -5783,7 +5838,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // still try taking any already-durable earlier WAL prefix first so uploads can release
         // local storage before retrying the flush (review 257 #1405).
         let mut flush_err: Option<Failure> = None;
-        if cell.flush_pending()
+        if cell.flush_pending() && (cell.flush_requeued() || cell.has_unflushed_closed_wal())
             && let Err(err) = cell.flush().await
         {
             if transient_resource(&err) || is_eio(&err) {
@@ -5835,7 +5890,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                     false => cell.start_close_for_upload(true).await?,
                 };
-                cell.flush().await?;
+                if cell.flush_pending()
+                    && (closed_now || cell.flush_requeued() || cell.has_unflushed_closed_wal())
+                {
+                    cell.flush().await?;
+                }
                 let more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
                 Ok::<_, anyhow::Error>((closed_now, more_ready))
             }
