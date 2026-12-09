@@ -2718,6 +2718,8 @@ pub(super) async fn fork_local_with_fsync(
     // The version first: refused, nothing is minted (a version of a bucket no root records,
     // `NotFound`, board 15163).
     let (from, kept, _) = kept_version_detailed(daemon, (cell, version), capacity, tenant).await?;
+    // What its child's guest will read, fetched as the fork is made (board 16958).
+    kept.open_cell.prefetch_forks_prediction(child_tenant);
     let failed = Arc::downgrade(&kept);
     let minted = match new_managed_cell(daemon, disk, child_tenant).await {
         Ok(minted) => minted,
@@ -3016,6 +3018,8 @@ pub(super) async fn fork_ephemeral_of_version_in(
         log::warn!("cladefsd: version {version:x} of {cell} for an ephemeral fork: {:?}", err.errno)
     })?;
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
+    // What its child's guest will read, fetched as the fork is made (board 16958).
+    kept.open_cell.prefetch_forks_prediction(tenant);
     let forked = kept.open_cell.fork_ephemeral_in(&parent_dir, tenant).await.map_err(|err| {
         error_of(
             format_args!("forking {} ephemerally in {}", from.display(), parent_dir.display()),
@@ -3043,6 +3047,8 @@ pub(super) async fn fork_ephemeral_of_version(
         log::warn!("cladefsd: version {version:x} of {cell} for an ephemeral fork: {errno:?}")
     })?;
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
+    // What its child's guest will read, fetched as the fork is made (board 16958).
+    kept.open_cell.prefetch_forks_prediction(tenant);
     let forked = kept.open_cell.fork_ephemeral(&to, tenant).await.map_err(|err| {
         errno_of(format_args!("forking {} ephemerally to {}", from.display(), to.display()), err)
     });
