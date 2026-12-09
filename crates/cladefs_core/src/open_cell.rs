@@ -1849,6 +1849,21 @@ impl OpenCell {
         }
     }
 
+    /// Synchronously clears `<C>head.wal = None` if cold object storage has already acknowledged
+    /// every WAL-durable commit, used by `SyncCell` so another host can immediately take the cell
+    /// without waiting for `Options::wal_detach_idle` (board 16921).
+    pub fn detach_wal_if_caught_up(
+        &self,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + use<> {
+        let detaching = self.uploader.as_ref().map(|uploader| uploader.detach_wal_if_caught_up());
+        async move {
+            match detaching {
+                Some(detaching) => detaching.await.map_err(upload_errno),
+                None => Ok(()),
+            }
+        }
+    }
+
     /// cladefs: what the open cell's uploader has done, and has left to do, if it has one
     /// (TASK-50.5).
     pub fn upload_status(&self) -> Result<Option<local_cell::upload::UploadStatus>> {
