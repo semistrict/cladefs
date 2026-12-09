@@ -2,70 +2,68 @@
 # Copyright 2026 The cladefs Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""The full-stack simulation over its seeds (scripts/test.sh's madsim part, board 2912): the
-simulated crates' tests/madsim.rs, each seed a process of its own (TASK-685.15), the regression
-seeds first (crates/cladefs/tests/madsim-seeds, TASK-685.8), then COUNT fresh ones from FIRST.
-The first fresh seed runs twice, its runs compared (`MADSIM_TEST_CHECK_DETERMINISM`): a seed that
-does not replay is a failure as any other, as a simulation whose seed doesn't decide it finds
-nothing it can show again (board 7583). Then the rule searches, `*_needs_*`, once: each runs its
-own seeds (board 14565).
+"""The full-stack simulation over its seeds (scripts/test.sh's madsim part, board 2912): builds the
+simulated crates' `madsim_test` targets via Bazel (`--config=madsim`: host glibc + lld on Linux,
+native on macOS), then runs each test in an isolated subprocess per seed: the
+regression seeds first (crates/cladefs/tests/madsim-seeds, TASK-685.8), then COUNT fresh ones from
+FIRST. The first fresh seed runs twice, its runs compared (`MADSIM_TEST_CHECK_DETERMINISM`): a
+seed that does not replay is a failure as any other, as a simulation whose seed doesn't decide it
+finds nothing it can show again (board 7583). Then `cold_base::*` once, and the rule searches,
+`*_needs_*`, once: each runs its own seeds (board 14565).
 
-Every seed runs, whatever an earlier one found, all its tests (nextest's profile madsim, whose
-JUnit report gives each failure's output). A failure crates/cladefs/tests/madsim-known lists, an
-open bug's, by its test and the start of its panic's message, is said as known, with its board
-task, and passes the run: the simulation stays in CI while the bugs it found are worked on. A
-rule search's failure is held to the list as a seed's is (board 16476). Any other fails the
-run: another test's, another panic's, a hang, a crash. Each is said with the command that
-replays it.
+Every seed runs, whatever an earlier one found, all its tests. A failure
+crates/cladefs/tests/madsim-known lists, an open bug's, by its test and the start of its panic's
+message, is said as known, with its board task, and passes the run: the simulation stays in CI
+while the bugs it found are worked on. A rule search's failure is held to the list as a seed's is
+(board 16476). Any other fails the run: another test's, another panic's, a hang, a crash. Each is
+said with the command that replays it.
 
-Usage: scripts/madsim-seeds.py --first FIRST --count COUNT [NEXTEST-OPTION...]
-
-NEXTEST-OPTIONs go to every run, each an option, its value after `=`; none that selects tests or
-stops a run early (`REFUSED`).
-
-Run as scripts/test.sh runs it, with RUSTFLAGS="--cfg madsim" and the madsim build's own
-CARGO_TARGET_DIR.
+Usage: scripts/madsim-seeds.py --first FIRST --count COUNT [OPTIONS]
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
-from dataclasses import dataclass
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REGRESSIONS = ROOT / "crates" / "cladefs" / "tests" / "madsim-seeds"
 KNOWN = ROOT / "crates" / "cladefs" / "tests" / "madsim-known"
-# The crates the simulation runs, each its tests/madsim.rs; the deterministic cold_base scenarios
-# (`cold_base::*`, hardcoded RNG seeds and no buggify) run once rather than per-seed, and each rule
-# search (`*_needs_*`) runs its own seeds once, apart ([`COLD_BASE`], [`SEARCHES`]).
-CRATES = ["-p", "node_local", "-p", "host_fs", "-p", "bucket_cell", "-p", "local_cell",
-          "-p", "cladefs", "--test", "madsim"]
-SIMULATED = [*CRATES, "-E", "not test(/_needs_/) & not test(/^cold_base::/)"]
-COLD_BASE = [*CRATES, "-E", "test(/^cold_base::/)"]
-SEARCHES = [*CRATES, "-E", "test(/_needs_/)"]
-# What the caller's nextest arguments may not do, as each phase selects its own tests and the run
-# passes on known failures alone (reviews 747, 749, 750): stop before every selected test has run
-# (fail-fast's flags), run none (`--no-run`), or select tests (a filterset, a partition, ignored
-# tests, a test name, what follows `--`). An option's value goes after `=`. For one test, run
-# nextest itself.
+
+# The simulated crates' Bazel test targets and their canonical binary names (matching
+# crates/cladefs/tests/madsim-known).
+TARGETS = (
+    ("node_local::madsim", "//crates/node_local:madsim_test"),
+    ("host_fs::madsim", "//crates/host_fs:madsim_test"),
+    ("bucket_cell::madsim", "//crates/bucket_cell:madsim_test"),
+    ("local_cell::madsim", "//crates/local_cell:madsim_test"),
+    ("cladefs::madsim", "//crates/cladefs:madsim_test"),
+)
+
+# Phase test-name selectors: deterministic `cold_base::*` scenarios run once, `*_needs_*` rule
+# searches run their own seeds once, and every other test runs for each seed.
+SIMULATED = "simulated"
+COLD_BASE = "cold_base"
+SEARCHES = "searches"
+
+# Flags that select a subset of tests or stop a run early are refused: each phase selects its own
+# tests and every one must run (reviews 747, 749, 750).
 REFUSED = ("--fail-fast", "--ff", "--max-fail", "--no-run", "-E", "--filterset", "--filter-expr",
            "--partition", "--run-ignored", "--ignore-default-filter", "--")
+
 # The test binary madsim-known's tests are of.
 BINARY = "cladefs::madsim"
-PROFILE = "madsim"
-# The cargo profile its build is of (Cargo.toml's `madsim`, board 16640): the dev profile, every
-# dependency optimized: with the copies of whole slices beside it, a seed's suite about a fifth
-# faster and the searches a quarter, measured on one node (board 16640).
-CARGO_PROFILE = "madsim"
-# Where nextest writes the profile's JUnit report: its store, the workspace's target/nextest,
-# whatever CARGO_TARGET_DIR says.
-JUNIT = ROOT / "target" / "nextest" / PROFILE / "junit.xml"
-# nextest's status when tests failed; any other but 0 is an error of the run itself.
-TESTS_FAILED = 100
+# Per-test timeout matching .config/nextest.toml's `[profile.madsim]`.
+TEST_TIMEOUT_SECS = 300
+
+
+def default_bazel_config():
+    """Returns the Bazel `--config` for madsim (overrideable via CLADEFS_MADSIM_BAZEL_CONFIG)."""
+    return os.environ.get("CLADEFS_MADSIM_BAZEL_CONFIG") or "madsim"
 
 
 def regression_seeds(text):
@@ -120,7 +118,7 @@ def panic_of(output):
 @dataclass(frozen=True)
 class Failure:
     """A test's failure at a seed, or a rule search's (seed None): its panic's message, if it
-    panicked, else what nextest says of it (a hang ended, a crash); and the bug it is, if
+    panicked, else what the runner says of it (a hang ended, a crash); and the bug it is, if
     madsim-known lists it."""
 
     seed: int | None
@@ -146,41 +144,97 @@ class Failure:
         return f"{said}: {self.replay()}"
 
 
-def failures(report, seed, listed, checked=False):
-    """The failures of the JUnit report `report`, of the run at `seed`, its determinism checked
-    if `checked`, each known as `listed` says, or not."""
-    found = []
-    for case in ET.fromstring(report).iter("testcase"):
-        failed = case.find("failure")
-        if failed is None:
-            failed = case.find("error")
-        if failed is None:
+def build_binaries(config):
+    """Builds all madsim_test targets once via Bazel and returns `[(binary_name, Path)]`."""
+    labels = [label for _, label in TARGETS]
+    build_cmd = ["bazel", "build", f"--config={config}", *labels]
+    status = subprocess.run(build_cmd, cwd=ROOT).returncode
+    if status != 0:
+        sys.exit(f"madsim: bazel build --config={config} failed ({status})")
+
+    query_expr = "set(" + " ".join(labels) + ")"
+    cquery_cmd = [
+        "bazel", "cquery", f"--config={config}",
+        "--output=starlark",
+        "--starlark:expr=str(target.label) + '\\t' + target.files_to_run.executable.path",
+        query_expr,
+    ]
+    queried = subprocess.run(cquery_cmd, cwd=ROOT, capture_output=True, text=True)
+    if queried.returncode != 0:
+        sys.stderr.write(queried.stderr)
+        sys.exit(f"madsim: bazel cquery --config={config} failed ({queried.returncode})")
+
+    by_label = {}
+    for line in queried.stdout.splitlines():
+        if "\t" not in line:
             continue
-        binary, test = case.get("classname"), case.get("name")
-        output = "\n".join(filter(None, (failed.text, case.findtext("system-out"),
-                                         case.findtext("system-err"))))
-        panic = panic_of(output)
-        message = panic if panic is not None else (failed.get("message") or failed.get("type")
-                                                   or "failed")
-        bug = None
-        if panic is not None and binary == BINARY:
-            bug = next((entry for entry in listed if entry.matches(test, panic)), None)
-        found.append(Failure(seed, binary, test, message, bug, checked))
-    return found
+        raw_label, raw_path = line.split("\t", 1)
+        # Normalize `@@//crates/...` or `@//crates/...` to `//crates/...`.
+        norm_label = re.sub(r"^@+", "", raw_label.strip())
+        path = Path(raw_path.strip())
+        if not path.is_absolute():
+            path = ROOT / path
+        by_label[norm_label] = path
+
+    built = []
+    for binary_name, label in TARGETS:
+        path = by_label.get(label)
+        if path is None or not path.exists():
+            sys.exit(f"madsim: bazel cquery did not resolve executable for {label}")
+        built.append((binary_name, path))
+    return built
 
 
-def run(seed, args, checked=False, selection=None):
-    """The simulation's tests at `seed`, nextest given `args` too, each run twice and its runs
-    compared if `checked`; or, `seed` None, the rule searches, each over its own seeds: their
-    failures' JUnit report, or None if all passed. Exits as nextest did if it failed but for tests
-    failing."""
-    JUNIT.unlink(missing_ok=True)
-    if selection is None:
-        selection = SEARCHES if seed is None else SIMULATED
-    command = ["cargo", "nextest", "run", "--locked", "--manifest-path", str(ROOT / "Cargo.toml"),
-               "--cargo-profile", CARGO_PROFILE, "--profile", PROFILE,
-               *selection, *args]
+def list_tests(binaries):
+    """Lists runnable (non-ignored) libtest cases across all built madsim test binaries."""
+    discovered = []
+    for binary_name, path in binaries:
+        proc = subprocess.run([str(path), "--list", "--format", "terse"],
+                              cwd=ROOT, capture_output=True, text=True)
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            sys.exit(f"madsim: failed to list tests in {binary_name} ({path}): exit {proc.returncode}")
+        for line in proc.stdout.splitlines():
+            if line.endswith(": test"):
+                discovered.append((binary_name, path, line[:-len(": test")]))
+    return discovered
+
+
+def select_tests(discovered, selection):
+    """Filters `discovered` tests for `SIMULATED`, `COLD_BASE`, or `SEARCHES`."""
+    if selection == SIMULATED:
+        return [item for item in discovered
+                if "_needs_" not in item[2] and not item[2].startswith("cold_base::")]
+    if selection == COLD_BASE:
+        return [item for item in discovered if item[2].startswith("cold_base::")]
+    if selection == SEARCHES:
+        return [item for item in discovered if "_needs_" in item[2]]
+    raise ValueError(f"unknown selection: {selection!r}")
+
+
+def classify_failure(seed, binary_name, test_name, output, returncode, timed_out, timeout_secs,
+                     listed, checked=False):
+    """Turns a failed test subprocess result into a `Failure` classified against `listed`."""
+    panic = panic_of(output)
+    if panic is not None:
+        message = panic
+    elif timed_out:
+        message = f"test timed out after {timeout_secs}s"
+    elif returncode < 0:
+        message = f"terminated by signal {-returncode}"
+    else:
+        message = f"exited with status {returncode}"
+    bug = None
+    if panic is not None and binary_name == BINARY:
+        bug = next((entry for entry in listed if entry.matches(test_name, panic)), None)
+    return Failure(seed, binary_name, test_name, message, bug, checked)
+
+
+def phase_env(seed, checked):
+    """Builds the subprocess environment for a seed or rule-search phase."""
     env = dict(os.environ)
+    env.setdefault("CLADEFSD_HEADROOM", "0")
+    env.setdefault("CLADEFSD_PEER_TLS", "crates/cladefs/tests/peer-tls")
     if seed is None:
         # A rule search draws its own seeds, none inherited from the caller's environment.
         env.pop("MADSIM_TEST_SEED", None)
@@ -189,23 +243,65 @@ def run(seed, args, checked=False, selection=None):
         env["MADSIM_TEST_SEED"] = str(seed)
     if checked:
         env["MADSIM_TEST_CHECK_DETERMINISM"] = "1"
-    status = subprocess.run(command, env=env).returncode
-    if status == 0:
-        return None
-    where = "the rule searches" if seed is None else f"seed {seed}"
-    if status != TESTS_FAILED or not JUNIT.exists():
-        sys.exit(f"madsim: {where}: cargo nextest failed ({status}), not a test")
-    return JUNIT.read_text()
+    return env
+
+
+def run_phase(tests, seed, listed, checked=False, jobs=None, timeout_secs=TEST_TIMEOUT_SECS):
+    """Runs every `(binary_name, path, test_name)` in its own subprocess and returns all
+    `Failure`s found (never stopping early)."""
+    if not tests:
+        return []
+    env = phase_env(seed, checked)
+    workers = max(1, jobs if jobs is not None else (os.cpu_count() or 4))
+
+    def run_one(item):
+        binary_name, path, test_name = item
+        try:
+            proc = subprocess.run(
+                [str(path), "--exact", "--nocapture", test_name],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_secs,
+            )
+            return binary_name, test_name, proc.returncode, proc.stdout + proc.stderr, False
+        except subprocess.TimeoutExpired as exc:
+            out = (exc.stdout or b"") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err = (exc.stderr or b"") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            if isinstance(out, bytes):
+                out = out.decode("utf-8", errors="replace")
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", errors="replace")
+            return binary_name, test_name, -1, out + err, True
+
+    failed = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_one, item) for item in tests]
+        for fut in as_completed(futures):
+            binary_name, test_name, rc, output, timed_out = fut.result()
+            if timed_out or rc != 0:
+                failed.append(
+                    classify_failure(
+                        seed, binary_name, test_name, output, rc, timed_out, timeout_secs,
+                        listed, checked,
+                    )
+                )
+    failed.sort(key=lambda f: (f.binary, f.test))
+    return failed
 
 
 def refused(args):
     """The first of `args` that [`REFUSED`] names, alone or with its value attached
-    (`--max-fail=2`, `-Etest(..)`), or any word not an option, a test name as like as not: an
-    option's value goes with it, after `=`."""
+    (`--max-fail=2`, `-Etest(..)`), or any word not an option: each phase selects its own tests
+    and every one must run."""
     for arg in args:
+        if arg == "--no-fail-fast":
+            continue
         if not arg.startswith("-") or arg.startswith("-E") or any(
                 arg == flag or arg.startswith(f"{flag}=") for flag in REFUSED):
             return arg
+        return arg
     return None
 
 
@@ -253,6 +349,14 @@ def main(argv):
     parser.add_argument("--no-searches", action="store_true",
                         help="skip the `*_needs_*` rule searches")
     parser.add_argument("--shard", help="run only shard K/N of the phases (1-indexed)")
+    parser.add_argument("--config", help="Bazel --config override (default: madsim)")
+    parser.add_argument("-j", "--jobs", type=int,
+                        default=int(os.environ.get("CLADEFS_MADSIM_JOBS") or (os.cpu_count() or 4)),
+                        help="parallel test subprocesses per phase")
+    parser.add_argument("--timeout", type=int, default=TEST_TIMEOUT_SECS,
+                        help="per-test timeout in seconds")
+    parser.add_argument("--no-fail-fast", action="store_true",
+                        help="accepted for compatibility (every phase always runs all tests)")
     options, args = parser.parse_known_args(argv)
     shard = None
     if options.shard is not None:
@@ -262,7 +366,8 @@ def main(argv):
             sys.exit(f"madsim: {err}")
     if (arg := refused(args)) is not None:
         sys.exit(f"madsim: {arg}: each phase selects its own tests and every one must run; "
-                 "run nextest itself for fewer")
+                 "run bazel test directly for fewer")
+
     listed = known(KNOWN.read_text())
     # Deduplicate regression seeds against `first..first+count` so seeds listed in madsim-seeds
     # don't run twice when the fresh range covers them.
@@ -274,8 +379,7 @@ def main(argv):
             seeds.append(seed)
     seeds += [seed for seed in range(options.first, options.first + options.count) if seed not in seen]
     checked = seeds.index(options.first) if options.count > 0 and options.first in seeds else None
-    found = []
-    # Each deduplicated seed, then cold_base once, then the rule searches once (unless --no-searches).
+
     cold_seed = options.first if options.count > 0 else (seeds[0] if seeds else 1)
     phases = [(seed, at == checked, SIMULATED) for at, seed in enumerate(seeds)]
     phases.append((cold_seed, False, COLD_BASE))
@@ -284,17 +388,28 @@ def main(argv):
     if shard is not None:
         index, total = shard
         phases = phases[index - 1::total]
-        ran_seeds = [seed for seed, _, sel in phases if sel is SIMULATED]
+        ran_seeds = [seed for seed, _, sel in phases if sel == SIMULATED]
     else:
         ran_seeds = seeds
+
+    config = options.config or default_bazel_config()
+    binaries = build_binaries(config)
+    discovered = list_tests(binaries)
+    by_selection = {
+        SIMULATED: select_tests(discovered, SIMULATED),
+        COLD_BASE: select_tests(discovered, COLD_BASE),
+        SEARCHES: select_tests(discovered, SEARCHES),
+    }
+
+    found = []
     for seed, is_checked, selection in phases:
-        report = run(seed, args, is_checked, selection)
-        if report is None:
-            continue
-        failed = failures(report, seed, listed, is_checked)
-        if not failed:
-            where = "the rule searches" if seed is None else f"seed {seed}"
-            sys.exit(f"madsim: {where}: tests failed, but the JUnit report names none")
+        tests = by_selection[selection]
+        failed = run_phase(tests, seed, listed, checked=is_checked, jobs=options.jobs,
+                           timeout_secs=options.timeout)
+        where = "rule searches" if seed is None else (
+            f"cold_base (seed {seed})" if selection == COLD_BASE else f"seed {seed}"
+        )
+        print(f"madsim: {where}: {len(tests) - len(failed)}/{len(tests)} passed", file=sys.stderr)
         for failure in failed:
             print(f"madsim: {failure}", file=sys.stderr)
             if failure.known:

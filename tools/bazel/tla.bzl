@@ -30,12 +30,14 @@ def tla_spec_test(
         data = srcs + [
             "//scripts:check-tla.sh",
             "//scripts:lib/user-cache.sh",
+            "//vendor:tlx_bin",
         ],
+        env = {
+            "TLX_BIN": "$(rootpath //vendor:tlx_bin)",
+        },
         env_inherit = [
             "HOME",
             "XDG_CACHE_HOME",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
             "PATH",
             "TLX",
             "TLX_SRC",
