@@ -43,6 +43,29 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 #[cfg(not(madsim))]
 pub(crate) const EMBEDDED_CELL_FDS: usize = 16;
 
+/// cladefs: the files an embedded cell, once open, is charged in the static share of the process's
+/// `RLIMIT_NOFILE` budget: what an open SQLite cell holds, 2.0-2.6 measured at 10,000-50,000 cells
+/// in one process (workerd's density benchmark, board 16889; logs opened lazily since main's
+/// 600f83663), with room for a flush's. Charged [`EMBEDDED_CELL_FDS`], an opening's headroom, a
+/// process of a million files admitted 49,152 cells holding 98,000 between them. A burst past it
+/// meets the live count ([`recent_open_fds`]), and a flush's `EMFILE` is transient (board 15015).
+#[cfg(not(madsim))]
+pub(crate) const EMBEDDED_CELL_OPEN_FDS: usize = 4;
+
+/// cladefs: the process's open files as last counted, and when ([`recent_open_fds`]): a count of
+/// the whole process's, whose files are its own whatever daemon holds them, so a static.
+#[cfg(not(madsim))]
+static FDS_COUNTED: Mutex<Option<(std::time::Instant, usize)>> = Mutex::new(None);
+
+/// cladefs: the embedded openings admitted since the last count ([`recent_open_fds`]), each
+/// charged [`EMBEDDED_CELL_FDS`] until the next: the process's, as [`FDS_COUNTED`] is.
+#[cfg(not(madsim))]
+static ADMITTED_SINCE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// cladefs: how long a count of the process's open files stands ([`recent_open_fds`]).
+#[cfg(not(madsim))]
+pub(crate) const FDS_RECOUNT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Concurrent in-flight embedded cell opens on this process, used so a parallel burst near
 /// `RLIMIT_NOFILE` cannot overshoot the reserved 25% FD headroom (board 13871).
 #[cfg(not(madsim))]
@@ -134,6 +157,40 @@ pub(crate) fn count_open_fds() -> Result<usize, Errno> {
     Ok(count)
 }
 
+#[cfg(not(madsim))]
+fn recount_open_fds(counted: &mut Option<(std::time::Instant, usize)>) -> Result<usize, Errno> {
+    // Those admitted from here on are charged until the next count: those before, it saw
+    // or will see open.
+    ADMITTED_SINCE_COUNT.store(0, Ordering::SeqCst);
+    let count = count_open_fds()?;
+    *counted = Some((std::time::Instant::now(), count));
+    Ok(count)
+}
+
+/// cladefs: at least the process's open files: its last count ([`count_open_fds`]), at most
+/// [`FDS_RECOUNT`] old, and [`EMBEDDED_CELL_FDS`] for each embedded opening admitted since. A count
+/// walks every open file (`/proc/self/fd`): one each opening took a process holding 50,000 cells to
+/// 10 openings a second (board 16889). If the conservative burst charge would exceed `limit` while
+/// openings were admitted since the last count, recounts once so a fast burst does not hit a false
+/// `EMFILE`.
+#[cfg(not(madsim))]
+pub(crate) fn recent_open_fds(limit: usize) -> Result<usize, Errno> {
+    let mut counted = FDS_COUNTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    let count = match *counted {
+        Some((at, count)) if now.saturating_duration_since(at) < FDS_RECOUNT => count,
+        _ => recount_open_fds(&mut counted)?,
+    };
+    let since = ADMITTED_SINCE_COUNT.load(Ordering::SeqCst);
+    let estimate = count.saturating_add(since.saturating_mul(EMBEDDED_CELL_FDS));
+    if estimate > limit && since > 0 {
+        let count = recount_open_fds(&mut counted)?;
+        let since = ADMITTED_SINCE_COUNT.load(Ordering::SeqCst);
+        return Ok(count.saturating_add(since.saturating_mul(EMBEDDED_CELL_FDS)));
+    }
+    Ok(estimate)
+}
+
 /// Current number of concurrent in-flight embedded cell openings (review 487 #3069).
 #[cfg(not(madsim))]
 pub(crate) fn opening_count() -> usize {
@@ -174,16 +231,18 @@ fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
     // and drops its reservation concurrently is counted in at least one of the two snapshots
     // (review 489 #3088).
     let wire_opening = WIRE_OPENING.load(Ordering::SeqCst);
-    let open = count_open_fds()?;
     let per_conn = usize::try_from(crate::cell_open_files()).unwrap_or(usize::MAX);
-    let needed = open
-        .saturating_add(in_flight.saturating_mul(EMBEDDED_CELL_FDS))
+    let reserved = in_flight
+        .saturating_mul(EMBEDDED_CELL_FDS)
         .saturating_add(wire_opening.saturating_mul(per_conn));
+    let open = recent_open_fds(budget.saturating_sub(reserved))?;
+    let needed = open.saturating_add(reserved);
     let wire_total = *daemon.connected.lock().unwrap();
     let embedded_now = daemon.embedded_work.count();
     let static_used = wire_total
         .saturating_mul(per_conn)
-        .saturating_add(embedded_now.saturating_add(in_flight).saturating_mul(EMBEDDED_CELL_FDS));
+        .saturating_add(embedded_now.saturating_mul(EMBEDDED_CELL_OPEN_FDS))
+        .saturating_add(in_flight.saturating_mul(EMBEDDED_CELL_FDS));
     if needed > budget || static_used > budget {
         log::warn!(
             "cladefsd: refusing embedded cell opening: {open} open FDs ({embedded_now} embedded, \
@@ -192,6 +251,7 @@ fn admit_embedded_fds(daemon: &Daemon) -> Result<OpeningGuard, Errno> {
         );
         return Err(Errno::EMFILE);
     }
+    ADMITTED_SINCE_COUNT.fetch_add(1, Ordering::SeqCst);
     Ok(guard)
 }
 

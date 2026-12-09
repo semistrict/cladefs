@@ -828,16 +828,18 @@ impl Counted {
                 let budget = crate::embedded::nofile_budget()
                     .map_err(|err| format!("reading RLIMIT_NOFILE: {err}"))?;
                 if let Some((files, budget)) = budget {
-                    let open = crate::embedded::count_open_fds()
-                        .map_err(|err| format!("counting open files: {err}"))?;
                     let reserved = embedded_opening
                         .saturating_mul(crate::embedded::EMBEDDED_CELL_FDS)
                         .saturating_add(pending_wire.saturating_mul(per_conn));
+                    let open = crate::embedded::recent_open_fds(budget.saturating_sub(reserved))
+                        .map_err(|err| format!("counting open files: {err}"))?;
                     let static_used =
                         total.saturating_add(1).saturating_mul(per_conn).saturating_add(
-                            embedded_now
-                                .saturating_add(embedded_opening)
-                                .saturating_mul(crate::embedded::EMBEDDED_CELL_FDS),
+                            (embedded_now.saturating_mul(crate::embedded::EMBEDDED_CELL_OPEN_FDS))
+                                .saturating_add(
+                                    embedded_opening
+                                        .saturating_mul(crate::embedded::EMBEDDED_CELL_FDS),
+                                ),
                         );
                     if open.saturating_add(reserved) > budget || static_used > budget {
                         return Err(format!(
@@ -4181,9 +4183,17 @@ async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
 
 /// Wait strategy between turns of [`flush_behind_with`] (board 15980, review 559 #3599).
 pub(crate) trait FlushWait {
+    /// Waits `duration`, a turn's: whether to go on (`stopped` not told).
     fn wait(
         &mut self,
         duration: std::time::Duration,
+        stopped: &mut tokio::sync::oneshot::Receiver<()>,
+    ) -> impl std::future::Future<Output = bool> + Send;
+
+    /// Sleeps until `ordered` is told, a commit ordered, with no timer: whether to go on.
+    fn ordered(
+        &mut self,
+        ordered: event_listener::EventListener,
         stopped: &mut tokio::sync::oneshot::Receiver<()>,
     ) -> impl std::future::Future<Output = bool> + Send;
 }
@@ -4198,6 +4208,17 @@ impl FlushWait for RealFlushWait {
     ) -> bool {
         tokio::time::timeout(duration, stopped).await.is_err()
     }
+
+    async fn ordered(
+        &mut self,
+        ordered: event_listener::EventListener,
+        stopped: &mut tokio::sync::oneshot::Receiver<()>,
+    ) -> bool {
+        tokio::select! {
+            () = ordered => true,
+            _ = stopped => false,
+        }
+    }
 }
 
 /// Core retry loop of [`flush_behind`] parameterized by its wait step so tests can drive retry
@@ -4210,7 +4231,20 @@ pub(crate) async fn flush_behind_with<W: FlushWait>(
     mut waiter: W,
 ) {
     let mut wait = FLUSH_EVERY;
-    while waiter.wait(wait, &mut stopped).await {
+    loop {
+        // Idle, nothing to make local: asleep until a commit is ordered, with no timer, as a host
+        // holds thousands of cells most of which commit now and then (board 16889). Listened for
+        // before the look, so that none ordered after it is missed.
+        if wait == FLUSH_EVERY {
+            let ordered = open_cell.listen_ordered();
+            if !open_cell.flush_pending() && !waiter.ordered(ordered, &mut stopped).await {
+                break;
+            }
+        }
+        // Then a turn's wait, gathering the commits ordered meanwhile, as before.
+        if !waiter.wait(wait, &mut stopped).await {
+            break;
+        }
         match flush_turn(&daemon, &open_cell).await {
             FlushOutcome::Ok => wait = FLUSH_EVERY,
             FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),
