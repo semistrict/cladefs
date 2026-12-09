@@ -1824,12 +1824,19 @@ impl<D: Dir> Uploader<D> {
             // sync of it before, with nothing to upload, waits for that too, so that a cell told
             // synced another host takes.
             shared.born_writer().await?;
-            uploaded.await?;
-            // Also clear any attached `<C>head.wal` once cold storage caught up so an explicit
-            // `SyncCell` / `uploaded` barrier immediately allows another host to take the cell
-            // without waiting for `Options::wal_detach_idle` (board 16921).
-            shared.detach_wal_if_caught_up().await
+            uploaded.await
         }
+    }
+
+    /// Synchronously clears `<C>head.wal = None` if cold object storage has already acknowledged
+    /// every WAL-durable commit for this cell, so an explicit `SyncCell` handoff barrier allows
+    /// another host to take the cell immediately without waiting for [`Options::wal_detach_idle`]
+    /// (board 16921).
+    pub fn detach_wal_if_caught_up(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), Failure>> + Send + use<D> {
+        let shared = self.shared.clone();
+        async move { shared.detach_wal_if_caught_up().await }
     }
 
     /// What waiting for the commits up to `epoch` uploaded waits for, if they aren't, their
