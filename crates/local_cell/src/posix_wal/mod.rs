@@ -1037,11 +1037,13 @@ impl PosixWal {
 
     /// Enqueues already-encrypted [`EntryWire`] records (including bounded [`ChunkKind::StreamPart`]
     /// and [`ChunkKind::StreamEnd`] batches for large commits; review 899 #5299) into the
-    /// group-commit writer and awaits durability.
+    /// local in-process group-commit writer and awaits durability.
     ///
-    /// On a Tokio/MadSim runtime, a single persistent worker task (holding `Weak<PosixWal>` while
-    /// idle so dropping the WAL exits it cleanly) drains queued batches without spawning a new
-    /// task per commit. Outside a Tokio runtime, the caller runs the inline leader drain loop.
+    /// When uncontended, the caller writes and syncs its own entries inline without allocating a
+    /// `oneshot` or spawning a task. Concurrent callers arriving while that write is in flight
+    /// enqueue into `queue.pending`; once the inline write finishes (or if the inline writer is
+    /// cancelled mid-await), leadership hands off once (`allow_handoff: false`) to a spawned
+    /// `run_leader_loop` task on the active Tokio runtime (or inline outside Tokio).
     pub async fn append_sealed_entries(
         self: &Arc<Self>,
         entries: Vec<EntryWire>,
@@ -1360,21 +1362,11 @@ impl PosixWal {
                 // Seal this segment BEFORE dispatching write/sync so if the worker future is
                 // dropped/cancelled mid-I/O, the replacement worker sees `roll_on_next == true`
                 // and rolls to a fresh segment instead of reusing `write_offset` (review 932
-                // #5397). Under `madsim`, keep `write_aligned` and `sync_data` as separate `.await`
-                // steps so crash tests can interleave power loss between them; on production Linux,
-                // fuse them into one `pwritev2(RWF_DSYNC)` syscall with zero bounce copy.
+                // #5397). `WalSegmentFile::write_aligned_and_sync` fuses write+sync into one
+                // `pwritev2(RWF_DSYNC)` on production Linux and uses the trait default's separate
+                // `write_aligned` + `sync_data` under `madsim` / `MemWalStore` (review 992 #5571).
                 st.roll_on_next = true;
-                #[cfg(madsim)]
-                {
-                    let bytes = frame.bytes().to_vec();
-                    drop(frame);
-                    active_file.write_aligned(write_offset, bytes).await?;
-                    active_file.sync_data().await?;
-                }
-                #[cfg(not(madsim))]
-                {
-                    active_file.write_aligned_and_sync(write_offset, frame).await?;
-                }
+                active_file.write_aligned_and_sync(write_offset, frame).await?;
                 st.roll_on_next = false;
 
                 let active_seq = st.active_seq;
