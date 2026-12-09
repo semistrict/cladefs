@@ -218,6 +218,17 @@ fn main() {
         );
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
+    #[cfg(target_os = "linux")]
+    cladefs::cladefsd::Daemon::process().configure_wal(&root.join("wal"), 64 << 20, 2).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let wal = local_cell::upload::wait_on(local_cell::posix_wal::PosixWal::open(
+            root.join("wal"),
+            local_cell::posix_wal::WalOptions::default(),
+        ))
+        .unwrap();
+        local_cell::Host::process().set_wal(wal).unwrap();
+    }
     println!("Databases under {}, scale {scale}.", root.display());
     println!();
     println!("| config | workload | ops | seconds | ops/s | p50 µs | p99 µs |");

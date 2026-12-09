@@ -37,8 +37,8 @@ use extent_keys::{KeyId, Salt, Secret};
 use format::{
     BATCH_HEADER_LEN, BatchHeader, ChunkKind, ENTRY_HEADER_LEN, EntryWire, MAX_BATCH_FRAME_BYTES,
     MAX_CHUNK_PLAINTEXT_BYTES, PredecessorInfo, SECTOR_SIZE, SegmentHeader, Superblock,
-    align_up_sector, encode_batch_frame, open_entry_chunk, scan_batch_frame_meta,
-    seal_entry_chunks, seal_reset_entry, seal_stream_entry, validate_segment_bytes,
+    align_up_sector, encode_batch_frame_aligned, open_entry_chunk, scan_batch_frame_meta,
+    seal_entry_chunks_owned, seal_reset_entry, seal_stream_entry, validate_segment_bytes,
 };
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -466,9 +466,9 @@ impl PosixWal {
         Self::open_with_store(store, options).await
     }
 
-    /// Opens a fresh in-memory [`PosixWal`] backed by [`MemWalStore`] for standalone unit tests
-    /// that do not boot a full `cladefsd` daemon (board 16921).
-    #[cfg(any(test, feature = "testing"))]
+    /// Opens a fresh in-memory [`PosixWal`] backed by [`MemWalStore`] for standalone tests and
+    /// benchmarks that do not boot a full `cladefsd` daemon (board 16921).
+    #[doc(hidden)]
     pub fn open_in_memory() -> Arc<Self> {
         let options =
             WalOptions { segment_bytes: 1 << 20, preallocate_segments: 0, max_bytes: None };
@@ -670,6 +670,12 @@ impl PosixWal {
         self.max_bytes
     }
 
+    /// Returns true when `[wal].max_bytes` is configured and live WAL usage has crossed 50% of
+    /// budget, signalling callers to skip idle detach delays and release segments promptly.
+    pub fn near_budget(&self) -> bool {
+        self.max_bytes.is_some_and(|max| self.budget_used_bytes() >= max / 2)
+    }
+
     /// Total pre-extended bytes currently allocated across live (closed + active) WAL segments.
     pub fn allocated_bytes(&self) -> u64 {
         let meta = self.meta.lock().unwrap();
@@ -793,6 +799,28 @@ impl PosixWal {
     /// for `WalCommitPayload::ExtentSlice` serialization metadata within one segment.
     pub fn max_stream_slice_bytes(&self) -> usize {
         self.max_chunk_bytes.saturating_sub(256)
+    }
+
+    /// Encrypts an owned encoded commit payload in place (when single-chunk) into [`EntryWire`]
+    /// chunk(s) bound to this WAL's UUIDv7 and segment chunk limit.
+    pub fn seal_commit_owned(
+        &self,
+        cell: CellId,
+        head_epoch: u64,
+        commit_seq: u64,
+        (dek, key_id): (&Secret, KeyId),
+        plaintext: Vec<u8>,
+    ) -> Result<Vec<EntryWire>, FormatError> {
+        seal_entry_chunks_owned(
+            self.wal_id,
+            cell,
+            head_epoch,
+            commit_seq,
+            (dek, key_id),
+            Salt::random(),
+            plaintext,
+            self.max_chunk_bytes,
+        )
     }
 
     /// Seals one authenticated [`ChunkKind::Reset`] boundary record bound to this WAL's UUIDv7.
@@ -1002,14 +1030,14 @@ impl PosixWal {
         }
         for item in items {
             let plain = item.payload.encode()?;
-            let chunks = seal_entry_chunks(
+            let chunks = seal_entry_chunks_owned(
                 self.wal_id,
                 item.cell,
                 item.head_epoch,
                 item.commit_seq,
                 (item.dek, item.key_id),
                 Salt::random(),
-                &plain,
+                plain,
                 self.max_chunk_bytes,
             )?;
             entries.extend(chunks);
@@ -1019,11 +1047,11 @@ impl PosixWal {
 
     /// Enqueues already-encrypted [`EntryWire`] records (including bounded [`ChunkKind::StreamPart`]
     /// and [`ChunkKind::StreamEnd`] batches for large commits; review 899 #5299) into the
-    /// leader-election group-commit writer and awaits durability.
+    /// group-commit writer and awaits durability.
     ///
-    /// Spawns the async leader drain loop onto the active Tokio/MadSim runtime so dropping any
-    /// caller's future never abandons queued followers while still allowing MadSim to interleave
-    /// concurrent cells and crash the node mid-write or mid-sync.
+    /// On a Tokio/MadSim runtime, a single persistent worker task (holding `Weak<PosixWal>` while
+    /// idle so dropping the WAL exits it cleanly) drains queued batches without spawning a new
+    /// task per commit. Outside a Tokio runtime, the caller runs the inline leader drain loop.
     pub async fn append_sealed_entries(
         self: &Arc<Self>,
         entries: Vec<EntryWire>,
@@ -1050,49 +1078,72 @@ impl PosixWal {
                 .into());
             }
         }
-        let (tx, rx) = oneshot::channel();
-        let is_leader = {
+        // Local in-process group commit: when no other writer is active (`!q.leader_active`), this
+        // caller writes and syncs its own entries inline without allocating a `oneshot` or
+        // spawning a task. Concurrent callers arriving while our write is in flight enqueue into
+        // `q.pending` and wait on a `oneshot`; once our own write is durable, we hand off any
+        // queued followers to `run_leader_loop` so this caller returns immediately and followers
+        // flush in a cancellation-safe task. If this inline writer is cancelled mid-await while
+        // followers wait, `LeaderGuard::drop` performs that handoff once (`allow_handoff: true`).
+        enum Role {
+            Writer(Vec<EntryWire>),
+            Waiter(oneshot::Receiver<Result<(), WalError>>),
+        }
+        let role = {
             let mut q = self.queue.lock().unwrap();
             if q.closed {
                 return Err(WalError::Closed);
             }
-            q.pending.push(PendingAppend { entries, done: tx });
             if !q.leader_active {
                 q.leader_active = true;
-                true
+                Role::Writer(entries)
             } else {
-                false
+                let (tx, rx) = oneshot::channel();
+                q.pending.push(PendingAppend { entries, done: tx });
+                Role::Waiter(rx)
             }
         };
-
-        if is_leader {
-            // Construct the armed `LeaderGuard` BEFORE spawning so even if the runtime drops the
-            // task before its very first poll, leadership is still released and waiters are never
-            // stranded (review 916 #5364).
-            let guard = LeaderGuard { wal: Arc::clone(self), armed: true };
-            let wal = Arc::clone(self);
+        let entries = match role {
+            Role::Writer(entries) => entries,
+            Role::Waiter(rx) => {
+                return match rx.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(err),
+                    Err(oneshot::Canceled) => {
+                        if self.queue.lock().unwrap().closed {
+                            Err(WalError::Closed)
+                        } else {
+                            Err(WalError::Sync("WAL group-commit writer cancelled".into()))
+                        }
+                    }
+                };
+            }
+        };
+        let mut guard = LeaderGuard { wal: Arc::clone(self), armed: true, allow_handoff: true };
+        let my_result = self.write_and_sync_entries(&entries).await;
+        let has_pending = {
+            let mut q = self.queue.lock().unwrap();
+            if q.pending.is_empty() {
+                q.leader_active = false;
+                guard.armed = false;
+                false
+            } else {
+                true
+            }
+        };
+        if has_pending {
+            guard.armed = false;
+            let handoff = LeaderGuard { wal: Arc::clone(self), armed: true, allow_handoff: false };
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let wal = Arc::clone(self);
                 rt.spawn(async move {
-                    wal.run_leader_loop(guard).await;
+                    wal.run_leader_loop(handoff).await;
                 });
             } else {
-                wal.run_leader_loop(guard).await;
+                Arc::clone(self).run_leader_loop(handoff).await;
             }
         }
-
-        match rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(err),
-            // Oneshot sender dropped because either the WAL closed or an inline leader was
-            // cancelled before responding; map directly to a typed error.
-            Err(oneshot::Canceled) => {
-                if self.queue.lock().unwrap().closed {
-                    Err(WalError::Closed)
-                } else {
-                    Err(WalError::Sync("WAL group-commit leader cancelled".into()))
-                }
-            }
-        }
+        my_result
     }
 
     /// Cancellation-safe async leader drain loop: coalesces concurrent pending appends into
@@ -1224,6 +1275,18 @@ impl PosixWal {
         Ok(true)
     }
 
+    /// Writes a single uncontended caller's entries directly without allocating `PendingAppend`.
+    async fn write_and_sync_entries(
+        self: &Arc<Self>,
+        entries: &[EntryWire],
+    ) -> Result<(), WalError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let flat: Vec<&EntryWire> = entries.iter().collect();
+        self.write_and_sync_flat(&flat).await
+    }
+
     /// Writes all entries of `batch` into one or more 4 KiB-aligned batch frames (each bounded to
     /// `MAX_BATCH_FRAME_BYTES`), rolling segments automatically when full, and syncs data before
     /// returning.
@@ -1241,7 +1304,10 @@ impl PosixWal {
                 flat.push(entry);
             }
         }
+        self.write_and_sync_flat(&flat).await
+    }
 
+    async fn write_and_sync_flat(self: &Arc<Self>, flat: &[&EntryWire]) -> Result<(), WalError> {
         let mut rolled = false;
         let mut reset_any = false;
         let published_active;
@@ -1261,7 +1327,7 @@ impl PosixWal {
                 // assembly nor startup scan ever allocates multi-hundred-MiB frames (review 916
                 // #5354).
                 let frame_budget = remaining_bytes.min(MAX_BATCH_FRAME_BYTES as u64);
-                let mut group: Vec<EntryWire> = Vec::new();
+                let mut group: Vec<&EntryWire> = Vec::new();
                 let mut payload_bytes: usize = 0;
                 while idx < flat.len() && group.len() < format::MAX_BATCH_RECORDS as usize {
                     let entry_len = flat[idx].encoded_len()?;
@@ -1274,7 +1340,7 @@ impl PosixWal {
                         break;
                     }
                     payload_bytes += entry_len;
-                    group.push(flat[idx].clone());
+                    group.push(flat[idx]);
                     idx += 1;
                 }
 
@@ -1294,22 +1360,31 @@ impl PosixWal {
 
                 let batch_seq = st.next_batch_seq;
                 let (frame, header_crc) =
-                    encode_batch_frame(self.wal_id, st.active_seq, batch_seq, &group)?;
+                    encode_batch_frame_aligned(self.wal_id, st.active_seq, batch_seq, &group)?;
                 let write_offset = st.active_sector * SECTOR_SIZE as u64;
-                let frame_sectors = (frame.len() / SECTOR_SIZE) as u64;
+                let frame_sectors = (frame.bytes().len() / SECTOR_SIZE) as u64;
                 let active_file = Arc::clone(
                     st.active_file.as_ref().expect("ensure_active_segment initialized active_file"),
                 );
 
-                // Seal this segment BEFORE dispatching `write_aligned` / `sync_data` so if the
-                // leader future is dropped/cancelled mid-I/O (e.g., runtime shutdown while a
-                // `spawn_blocking` write is still in flight), the replacement leader sees
-                // `roll_on_next == true` and rolls to a fresh segment instead of reusing
-                // `write_offset` (review 932 #5397). Keep `write_aligned` and `sync_data` as
-                // separate `.await` steps so MadSim can interleave crashes between them.
+                // Seal this segment BEFORE dispatching write/sync so if the worker future is
+                // dropped/cancelled mid-I/O, the replacement worker sees `roll_on_next == true`
+                // and rolls to a fresh segment instead of reusing `write_offset` (review 932
+                // #5397). Under `madsim`, keep `write_aligned` and `sync_data` as separate `.await`
+                // steps so crash tests can interleave power loss between them; on production Linux,
+                // fuse them into one `pwritev2(RWF_DSYNC)` syscall with zero bounce copy.
                 st.roll_on_next = true;
-                active_file.write_aligned(write_offset, frame).await?;
-                active_file.sync_data().await?;
+                #[cfg(madsim)]
+                {
+                    let bytes = frame.bytes().to_vec();
+                    drop(frame);
+                    active_file.write_aligned(write_offset, bytes).await?;
+                    active_file.sync_data().await?;
+                }
+                #[cfg(not(madsim))]
+                {
+                    active_file.write_aligned_and_sync(write_offset, frame).await?;
+                }
                 st.roll_on_next = false;
 
                 let active_seq = st.active_seq;
@@ -1366,12 +1441,13 @@ impl PosixWal {
                     // `active_cells_max_commit` above.
                     let meta = &mut *meta;
                     for (cell, head_epoch, part) in synced_parts {
-                        let _completed_parts = index_wal_part(
+                        let _completed = index_wal_part(
                             cell,
                             head_epoch,
                             part,
                             &mut meta.live_partials,
                             &mut meta.recovered,
+                            false,
                         );
                     }
                     meta.active_used_bytes =
@@ -1683,18 +1759,37 @@ impl PosixWal {
     }
 }
 
-/// Owned RAII guard constructed BEFORE spawning the group-commit leader task so dropping the task
-/// even before its first poll releases `leader_active` and fails queued waiters cleanly without
-/// spawning recursively into a shutting-down runtime (review 899 #5300, review 916 #5364).
+/// Owned RAII guard constructed BEFORE starting or spawning a group-commit flush so dropping the
+/// task even before its first poll releases `leader_active` and fails queued waiters cleanly
+/// without spawning recursively into a shutting-down runtime (review 899 #5300, review 916 #5364).
 struct LeaderGuard {
     wal: Arc<PosixWal>,
     armed: bool,
+    allow_handoff: bool,
 }
 
 impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if !self.armed {
             return;
+        }
+        // If followers are waiting when an inline writer's future is cancelled, hand off draining
+        // to a spawned `run_leader_loop` ONCE (`allow_handoff: false`) so no follower is stranded
+        // and runtime shutdown never spawns recursively.
+        if self.allow_handoff {
+            let has_pending = {
+                let q = self.wal.queue.lock().unwrap();
+                !q.pending.is_empty() && !q.closed
+            };
+            if has_pending && let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let wal = Arc::clone(&self.wal);
+                let handoff =
+                    LeaderGuard { wal: Arc::clone(&wal), armed: true, allow_handoff: false };
+                rt.spawn(async move {
+                    wal.run_leader_loop(handoff).await;
+                });
+                return;
+            }
         }
         let stranded = {
             let mut q = self.wal.queue.lock().unwrap();
@@ -1704,7 +1799,7 @@ impl Drop for LeaderGuard {
         for item in stranded {
             // Stranded waiter may already have dropped its future; ignore send error.
             let _ = item.done.send(Err(WalError::Sync(
-                "WAL group-commit leader cancelled before flushing batch".into(),
+                "WAL group-commit writer cancelled before flushing batch".into(),
             )));
         }
     }
@@ -1736,12 +1831,14 @@ fn index_wal_part(
     part: RecoveredPart,
     partials: &mut BTreeMap<(CellId, u64, u64), PartialMulti>,
     recovered: &mut HashMap<CellId, BTreeMap<u64, RecoveredEntry>>,
+    collect_completed: bool,
 ) -> Option<Vec<RecoveredPart>> {
     let key = (cell, head_epoch, part.commit_seq);
     match part.kind {
         ChunkKind::Full => {
             partials.remove(&key);
             let parts = vec![part];
+            let ret = if collect_completed { Some(parts.clone()) } else { None };
             recovered.entry(cell).or_default().insert(
                 part.commit_seq,
                 RecoveredEntry {
@@ -1750,10 +1847,10 @@ fn index_wal_part(
                     commit_seq: part.commit_seq,
                     key_id: part.key_id,
                     streamed: false,
-                    parts: parts.clone(),
+                    parts,
                 },
             );
-            Some(parts)
+            ret
         }
         ChunkKind::First => {
             partials.insert(
@@ -2216,9 +2313,14 @@ async fn scan_segments(
                 // Pin segments ONLY once a commit completes (`Full`, `Last`, `StreamEnd`) so
                 // interrupted partial multi-part/streamed commits never block FIFO reclamation on
                 // startup (review 916 #5350).
-                if let Some(completed_parts) =
-                    index_wal_part(meta.cell, meta.head_epoch, part, &mut partials, &mut recovered)
-                {
+                if let Some(completed_parts) = index_wal_part(
+                    meta.cell,
+                    meta.head_epoch,
+                    part,
+                    &mut partials,
+                    &mut recovered,
+                    true,
+                ) {
                     pin_parts_in_segments(
                         meta.cell,
                         meta.commit_seq,

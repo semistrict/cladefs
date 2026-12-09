@@ -283,6 +283,19 @@ fn main() {
         std::env::set_var("CLADEFSD_BUCKET", format!("file://{}/", root.join("bucket").display()));
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
+    #[cfg(target_os = "linux")]
+    cladefs::cladefsd::Daemon::process()
+        .configure_wal(&root.join("posix-wal"), 64 << 20, 2)
+        .unwrap();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let wal = local_cell::upload::wait_on(local_cell::posix_wal::PosixWal::open(
+            root.join("posix-wal"),
+            local_cell::posix_wal::WalOptions::default(),
+        ))
+        .unwrap();
+        local_cell::Host::process().set_wal(wal).unwrap();
+    }
     println!("Under {}.", root.display());
     for blocks in [1, 5] {
         fsyncs(&root, count, blocks);

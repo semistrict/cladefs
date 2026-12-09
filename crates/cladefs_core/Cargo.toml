@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [features]
-testing = ["extent_keys/testing", "local_cell/testing"]
+testing = ["extent_keys/testing"]
 shuttle = ["dep:shuttle"]
 failpoints = ["fail/failpoints"]
 loom = ["dep:loom"]

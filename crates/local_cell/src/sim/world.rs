@@ -1010,6 +1010,7 @@ impl World {
             relocate: false,
             fetching: None,
             wal: Some(self.hosts[host].wal.clone()),
+            wal_detach_idle: Duration::ZERO,
             force_drop_wal: false,
             require_wal: None,
         };

@@ -143,6 +143,7 @@ mod bench {
         cladefs::guest_thread_started();
 
         let dir = tempfile::tempdir().unwrap();
+        cladefsd::Daemon::process().configure_wal(&dir.path().join("wal"), 64 << 20, 2).unwrap();
         let socket = dir.path().join("cladefsd.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         std::thread::spawn(move || cladefsd::serve(listener));

@@ -3405,9 +3405,37 @@ impl<D: Dir> LocalCell<D> {
             let out = &mut buf[at..at + len];
             match part {
                 Located::Data { file, offset, len } => {
-                    let mut data = Aligned::new(*len as usize);
-                    file.read_at(data.as_mut_slice(), *offset)?;
-                    out.copy_from_slice(data.as_slice());
+                    let len = *len as usize;
+                    thread_local! {
+                        // Per thread: a spare read scratch buffer, zeroed whenever its cell
+                        // changes; no host's state.
+                        static READ_SCRATCH: std::cell::RefCell<(Option<u64>, Aligned)> =
+                            const { std::cell::RefCell::new((None, Aligned::empty())) };
+                    }
+                    const MAX_READ_SCRATCH: usize = (2 << 20) + crate::framed::ALIGNMENT;
+                    let cell_id = self.cell.id;
+                    READ_SCRATCH.with(|slot| match slot.try_borrow_mut() {
+                        Ok(mut entry) => {
+                            let (last_cell, aligned) = &mut *entry;
+                            if *last_cell != Some(cell_id) {
+                                aligned.clear();
+                                *last_cell = Some(cell_id);
+                            }
+                            aligned.ensure_capacity(len);
+                            let dst = &mut aligned.as_mut_slice()[..len];
+                            file.read_at(dst, *offset)?;
+                            out.copy_from_slice(dst);
+                            aligned.shrink_if_over(MAX_READ_SCRATCH);
+                            Ok::<(), Error>(())
+                        }
+                        // Borrowed already, by a nested read on this thread: a buffer of its own.
+                        Err(_) => {
+                            let mut data = Aligned::new(len);
+                            file.read_at(data.as_mut_slice(), *offset)?;
+                            out.copy_from_slice(data.as_slice());
+                            Ok(())
+                        }
+                    })?;
                 }
                 Located::Packed { part, skip, .. } => {
                     let bytes = self.read_packed(part)?;
