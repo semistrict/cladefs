@@ -2670,6 +2670,76 @@ impl WalHeadController {
         }
     }
 
+    /// Synchronously clears `Record::wal = None` when an explicit durability barrier
+    /// (`Uploader::uploaded` / `SyncCell`) completes and cold storage has already acknowledged
+    /// every WAL commit, waiting for any in-flight attach/detach transition to settle first so
+    /// another host can take the cell immediately without waiting for `Options::wal_detach_idle`
+    /// (board 16921).
+    pub async fn detach_if_caught_up<B: Bucket>(
+        &self,
+        writer: &Writer<B>,
+        cold_acked: u64,
+    ) -> Result<bool, bucket_cell::Error> {
+        loop {
+            let listener = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.cold_acked = inner.cold_acked.max(cold_acked);
+                let wait_in_flight = bucket_cell::rules().wal_detach_waits_in_flight;
+                if matches!(inner.state, AttachState::Attaching | AttachState::Detaching) {
+                    Some(self.changed.listen())
+                } else if inner.closing
+                    || inner.state == AttachState::Detached
+                    || (wait_in_flight && inner.in_flight > 0)
+                    || inner.cold_acked < inner.max_wal_commit
+                {
+                    return Ok(false);
+                } else {
+                    inner.state = AttachState::Detaching;
+                    None
+                }
+            };
+            if let Some(listener) = listener {
+                listener.await;
+                continue;
+            }
+            struct DetachBarrierCancelGuard<'a> {
+                ctrl: &'a WalHeadController,
+                armed: bool,
+            }
+            impl Drop for DetachBarrierCancelGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let mut inner = self.ctrl.inner.lock().unwrap();
+                        if inner.state == AttachState::Detaching {
+                            inner.state = AttachState::Unknown;
+                            inner.needs_reset = true;
+                        }
+                        self.ctrl.changed.notify(usize::MAX);
+                    }
+                }
+            }
+            let mut guard = DetachBarrierCancelGuard { ctrl: self, armed: true };
+            let res = writer.set_wal(None).await;
+            guard.armed = false;
+            let mut inner = self.inner.lock().unwrap();
+            return match res {
+                Ok(swapped) => {
+                    inner.state = AttachState::Detached;
+                    inner.attached_wal = None;
+                    inner.needs_reset = true;
+                    self.changed.notify(usize::MAX);
+                    Ok(swapped)
+                }
+                Err(err) => {
+                    inner.state = AttachState::Unknown;
+                    inner.needs_reset = true;
+                    self.changed.notify(usize::MAX);
+                    Err(err)
+                }
+            };
+        }
+    }
+
     /// Blocks new appends, waits for every in-flight append and state transition to drain, and
     /// clears `Record::wal = None` on clean close once all WAL-backed commits are confirmed
     /// acknowledged in cold storage (review 899 #5288, #5306).

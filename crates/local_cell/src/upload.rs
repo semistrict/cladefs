@@ -1824,7 +1824,11 @@ impl<D: Dir> Uploader<D> {
             // sync of it before, with nothing to upload, waits for that too, so that a cell told
             // synced another host takes.
             shared.born_writer().await?;
-            uploaded.await
+            uploaded.await?;
+            // Also clear any attached `<C>head.wal` once cold storage caught up so an explicit
+            // `SyncCell` / `uploaded` barrier immediately allows another host to take the cell
+            // without waiting for `Options::wal_detach_idle` (board 16921).
+            shared.detach_wal_if_caught_up().await
         }
     }
 
@@ -3292,6 +3296,48 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             self.wake.notify_one();
         }
         res
+    }
+
+    /// Synchronously clears `<C>head.wal = None` after an explicit `Uploader::uploaded` /
+    /// `SyncCell` barrier once cold storage has acknowledged all WAL commits, so another host can
+    /// immediately take the cell without waiting for `Options::wal_detach_idle` (board 16921).
+    pub(crate) async fn detach_wal_if_caught_up(&self) -> Result<(), Failure> {
+        let Some(wal_head) = self.wal_head.get().cloned() else {
+            return Ok(());
+        };
+        let Some(writer) = self.writer() else {
+            return Ok(());
+        };
+        let cold_acked = self.progress().head_acknowledged;
+        match wal_head.detach_if_caught_up(&writer, cold_acked).await {
+            Ok(true) => {
+                if let Some(wal) = &self.options.wal
+                    && cold_acked > 0
+                {
+                    wal.release_cell_through(self.cell().description().cell, cold_acked).await;
+                }
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(err) => {
+                let failure = Failure::from(err);
+                if matches!(
+                    &failure,
+                    Failure::Bucket(
+                        bucket_cell::Error::Fenced
+                            | bucket_cell::Error::Stale
+                            | bucket_cell::Error::Deleted
+                            | bucket_cell::Error::NoCell
+                            | bucket_cell::Error::Lost(_)
+                            | bucket_cell::Error::Corrupt(_)
+                    )
+                ) {
+                    self.fail(&writer, failure.clone());
+                    self.wake.notify_one();
+                }
+                Err(failure)
+            }
+        }
     }
 
     /// cladefs: holds `ring`, the cell's keys, among the host's, which its fetchers read under,
