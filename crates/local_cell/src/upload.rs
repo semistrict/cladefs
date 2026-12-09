@@ -3078,7 +3078,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                         }
                         for (ext_idx, (extent, len)) in extents.into_iter().enumerate() {
-                            let cached = plaintext.get(ext_idx).and_then(|p| p.as_deref());
+                            let cached = plaintext
+                                .get(ext_idx)
+                                .and_then(|p| p.as_deref())
+                                .map(crate::cell::WalPlaintextBuf::as_slice);
                             let mut off: u64 = 0;
                             while off < len {
                                 let chunk_len = usize::try_from((len - off).min(slice_max as u64))
@@ -3199,6 +3202,25 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             // Encode directly into one pre-sized fixint bincode buffer. When every
                             // extent's plaintext was captured on write, skip `blocking()` and
                             // `cell.read_kept()` (avoiding pages::Cache lock + AES-XTS decrypt).
+                            // Match each lookup by `ExtentId` (fast O(1) cursor with fallback scan)
+                            // so encoding never relies solely on callback call order (review 1000
+                            // finding 5592).
+                            let lookup_cached = |cursor: &mut usize, extent| -> Option<&[u8]> {
+                                if extents.get(*cursor).is_some_and(|&(id, _)| id == extent) {
+                                    let found = plaintext
+                                        .get(*cursor)
+                                        .and_then(|p| p.as_deref())
+                                        .map(crate::cell::WalPlaintextBuf::as_slice);
+                                    *cursor += 1;
+                                    return found;
+                                }
+                                extents
+                                    .iter()
+                                    .position(|&(id, _)| id == extent)
+                                    .and_then(|pos| plaintext.get(pos))
+                                    .and_then(|p| p.as_deref())
+                                    .map(crate::cell::WalPlaintextBuf::as_slice)
+                            };
                             let all_cached = plaintext.len() == extents.len()
                                 && plaintext
                                     .iter()
@@ -3212,11 +3234,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     root.as_deref(),
                                     capacity,
                                     next_sequence,
-                                    |_extent, dst| -> Result<(), anyhow::Error> {
-                                        let src = plaintext[idx]
-                                            .as_deref()
+                                    |extent, dst| -> Result<(), anyhow::Error> {
+                                        let src = lookup_cached(&mut idx, extent)
+                                            .filter(|s| s.len() == dst.len())
                                             .expect("all_cached verified above");
-                                        idx += 1;
                                         dst.copy_from_slice(src);
                                         Ok(())
                                     },
@@ -3231,10 +3252,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                         capacity,
                                         next_sequence,
                                         |extent, dst| {
-                                            let cached =
-                                                plaintext.get(idx).and_then(|p| p.as_deref());
-                                            idx += 1;
-                                            if let Some(src) = cached
+                                            if let Some(src) = lookup_cached(&mut idx, extent)
                                                 && src.len() == dst.len()
                                             {
                                                 dst.copy_from_slice(src);

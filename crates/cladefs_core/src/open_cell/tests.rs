@@ -5694,8 +5694,15 @@ async fn background_flush_pending_skips_wal_durable_ordered_commits_but_flushes_
         !cell.background_flush_pending(),
         "WAL-durable ordered commit must not trigger 50 ms background LocalCell::flush"
     );
+    // End-to-end WAL durability lag check (review 1000 finding 5593): `note_wal_durable` records
+    // the WAL-backed commit's lag immediately on `commit_ordered` before any `LocalCell::flush()`,
+    // and flushing later must not double-count it.
+    let lags_after_wal = host.local().durability_lags();
+    assert_eq!(lags_after_wal.count, 1, "WAL-durable commit must record lag immediately");
+    assert_eq!(lags_after_wal.within_turn, 1);
 
-    // An explicit Barrier commit (no synchronous WAL write) must trigger background_flush_pending.
+    // An explicit Barrier commit (no synchronous WAL write) must trigger background_flush_pending,
+    // and flushing records only the Barrier commit's lag (total 2, not 3).
     let e2 = ExtentId { cell: cell.cell().id, sequence: 2 };
     cell.write(e2, 0, &[VolatileSlice::from(&data[..])]).await.unwrap();
     cell.commit_barrier(Some(b"barrier-unwalled")).await.unwrap();
@@ -5703,8 +5710,18 @@ async fn background_flush_pending_skips_wal_durable_ordered_commits_but_flushes_
         cell.background_flush_pending(),
         "un-WALed Barrier commit must remain eligible for background flush_behind"
     );
+    assert_eq!(
+        host.local().durability_lags().count,
+        1,
+        "un-flushed Barrier commit must not record lag before flush()"
+    );
     cell.flush().await.unwrap();
     assert!(!cell.background_flush_pending());
+    assert_eq!(
+        host.local().durability_lags().count,
+        2,
+        "flush() must record only the Barrier commit without double-counting the WAL commit"
+    );
 
     cell.close().await;
 }

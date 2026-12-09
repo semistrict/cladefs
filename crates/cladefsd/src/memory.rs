@@ -199,6 +199,7 @@ pub(super) fn governed_bytes_on(daemon: &Daemon) -> u64 {
     daemon.host.slabs().arenas_bytes()
         + held_parts_on(daemon).bytes()
         + local_cell::hot_budget::hot_bytes_on(daemon.host.local())
+        + daemon.host.local().wal_plaintext_bytes()
         + fetch_mem.recent_bytes()
         + fetch_mem.tails_bytes()
         + daemon.host.local().pages().bytes()
@@ -274,6 +275,11 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
     if cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host) > room {
         cladefs_core::host_cell::evict_decoded_on(&daemon.host, room);
     }
+    let room = room.saturating_sub(cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host));
+    daemon
+        .host
+        .local()
+        .set_wal_plaintext_cap(room.min(local_cell::WAL_PLAINTEXT_HOST_BUDGET as u64));
 }
 
 fn weighted_tenants(daemon: &Daemon) -> Vec<(u64, u64)> {

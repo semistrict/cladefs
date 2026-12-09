@@ -48,6 +48,10 @@ pub(crate) struct LeftUnmadeEntry {
 #[cfg(not(all(unix, not(madsim))))]
 pub(crate) struct LeftUnmadeEntry;
 
+/// Default host-wide cap on uncommitted/queued extent plaintext buffered for the POSIX WAL fast
+/// path across all open cells on a [`Host`] (governed by `cladefsd::memory::governed_bytes_on`).
+pub const WAL_PLAINTEXT_HOST_BUDGET: usize = 8 << 20;
+
 /// Explicit per-host state for `local_cell` (board 10962): owns the `bucket_cell::Host`, page
 /// cache, directory locks/claims, disk footprints, uploader count, bucket Tokio runtime,
 /// durability lag histogram, staged commit buffer budget, failed-making unmade set, unpacked
@@ -62,6 +66,8 @@ pub struct Host {
     pub(crate) bucket_threads: std::sync::atomic::AtomicUsize,
     pub(crate) durability_lags: Mutex<crate::durability::Lags>,
     pub(crate) hot_budget: Arc<crate::hot_budget::HotBudget>,
+    wal_plaintext_bytes: std::sync::atomic::AtomicUsize,
+    wal_plaintext_cap: std::sync::atomic::AtomicUsize,
     pub(crate) left_unmade: Mutex<HashMap<PathBuf, Arc<LeftUnmadeEntry>>>,
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
@@ -90,6 +96,8 @@ impl Host {
             bucket_threads: std::sync::atomic::AtomicUsize::new(0),
             durability_lags: Mutex::new(crate::durability::Lags::new()),
             hot_budget: crate::hot_budget::HotBudget::new(),
+            wal_plaintext_bytes: std::sync::atomic::AtomicUsize::new(0),
+            wal_plaintext_cap: std::sync::atomic::AtomicUsize::new(WAL_PLAINTEXT_HOST_BUDGET),
             left_unmade: Mutex::new(HashMap::new()),
             unpacked,
             deferred: Mutex::new(HashMap::new()),
@@ -175,6 +183,33 @@ impl Host {
     /// Total bytes held in staged commit buffers on this host.
     pub fn hot_bytes(&self) -> u64 {
         crate::hot_budget::hot_bytes_on(self)
+    }
+
+    /// Total bytes currently buffered in POSIX WAL plaintext pass-through caches across all open
+    /// cells on this host (governed by `cladefsd::memory::governed_bytes_on`).
+    pub fn wal_plaintext_bytes(&self) -> u64 {
+        self.wal_plaintext_bytes.load(std::sync::atomic::Ordering::Acquire) as u64
+    }
+
+    /// Updates the host-wide cap on POSIX WAL plaintext pass-through caches (clamped to
+    /// [`WAL_PLAINTEXT_HOST_BUDGET`]).
+    pub fn set_wal_plaintext_cap(&self, cap: u64) {
+        let clamped = usize::try_from(cap).unwrap_or(usize::MAX).min(WAL_PLAINTEXT_HOST_BUDGET);
+        self.wal_plaintext_cap.store(clamped, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn try_reserve_wal_plaintext(&self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let cap = self.wal_plaintext_cap.load(Ordering::Relaxed);
+        self.wal_plaintext_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(bytes).filter(|&next| next <= cap)
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn release_wal_plaintext(&self, bytes: usize) {
+        self.wal_plaintext_bytes.fetch_sub(bytes, std::sync::atomic::Ordering::Release);
     }
 
     /// This host's bucket Tokio runtime.

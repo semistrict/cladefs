@@ -312,8 +312,51 @@ pub struct LocalCell<D: Dir> {
 /// Per-extent cap on cached plaintext moved into [`WalCaptureKind::Data::plaintext`].
 const WAL_PLAINTEXT_CACHE_MAX_EXTENT: usize = 512 << 10;
 /// Aggregate per-cell cap on plaintext buffered across uncommitted writes or queued
-/// [`WalCapture`]s.
-const WAL_PLAINTEXT_CACHE_BUDGET: usize = 4 << 20;
+/// [`WalCapture`]s (further bounded host-wide by [`crate::WAL_PLAINTEXT_HOST_BUDGET`] and the
+/// daemon memory governor).
+const WAL_PLAINTEXT_CACHE_BUDGET: usize = 2 << 20;
+
+/// Governor-accounted plaintext buffer carried from [`LocalCell::write_with`] to
+/// `Uploader::make_wal_durable`. Dropping the last [`Arc`] returns its bytes to
+/// [`crate::Host::wal_plaintext_bytes`].
+pub(crate) struct WalPlaintextBuf {
+    bytes: Vec<u8>,
+    host: Option<Arc<crate::Host>>,
+}
+
+impl std::fmt::Debug for WalPlaintextBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalPlaintextBuf").field("len", &self.bytes.len()).finish()
+    }
+}
+
+impl WalPlaintextBuf {
+    fn try_reserve(host: Option<&Arc<crate::Host>>, bytes: Vec<u8>) -> Option<Arc<Self>> {
+        let len = bytes.len();
+        if let Some(h) = host
+            && !h.try_reserve_wal_plaintext(len)
+        {
+            return None;
+        }
+        Some(Arc::new(Self { bytes, host: host.cloned() }))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl Drop for WalPlaintextBuf {
+    fn drop(&mut self) {
+        if let Some(host) = &self.host {
+            host.release_wal_plaintext(self.bytes.len());
+        }
+    }
+}
 
 #[derive(Default)]
 struct WalCaptureQueue {
@@ -345,7 +388,7 @@ impl WalCaptureQueue {
 
 #[derive(Default)]
 struct WalPlaintextCache {
-    entries: HashMap<ExtentId, Arc<[u8]>>,
+    entries: HashMap<ExtentId, Arc<WalPlaintextBuf>>,
     /// Extents that received a non-fresh, non-zero-offset, or second write before commit and must
     /// fall back to `read_kept` instead of using any cached plaintext.
     tainted: HashSet<ExtentId>,
@@ -360,7 +403,7 @@ impl WalPlaintextCache {
         self.tainted.insert(extent);
     }
 
-    fn insert(&mut self, extent: ExtentId, data: Vec<u8>) {
+    fn insert(&mut self, extent: ExtentId, data: Vec<u8>, host: Option<&Arc<crate::Host>>) {
         if self.tainted.contains(&extent) || data.is_empty() {
             return;
         }
@@ -372,14 +415,51 @@ impl WalPlaintextCache {
         if self.bytes.saturating_add(len) > WAL_PLAINTEXT_CACHE_BUDGET {
             return;
         }
+        let Some(buf) = WalPlaintextBuf::try_reserve(host, data) else {
+            return;
+        };
         self.bytes = self.bytes.saturating_add(len);
-        self.entries.insert(extent, Arc::from(data));
+        self.entries.insert(extent, buf);
     }
 
-    fn take_all(&mut self) -> HashMap<ExtentId, Arc<[u8]>> {
+    /// Drains cached plaintext and taints ONLY for the extents and frees committed by this commit.
+    /// When `clear_unused_taints` is true (zero in-flight writes and no remaining open extents),
+    /// also clears residual taints from earlier freed/abandoned open extents so `tainted` stays
+    /// bounded without ever clearing taints for concurrent writes during `set_capacity`
+    /// (hotbed review #1000 finding 5590).
+    fn take_for(
+        &mut self,
+        extents: &[(ExtentId, u64)],
+        frees: &[ExtentId],
+        clear_unused_taints: bool,
+    ) -> Vec<Option<Arc<WalPlaintextBuf>>> {
+        for &extent in frees {
+            if let Some(prev) = self.entries.remove(&extent) {
+                self.bytes = self.bytes.saturating_sub(prev.len());
+            }
+            self.tainted.remove(&extent);
+        }
+        let plaintext = extents
+            .iter()
+            .map(|&(extent, len)| {
+                let was_tainted = self.tainted.remove(&extent);
+                let cached = self.entries.remove(&extent);
+                if let Some(ref prev) = cached {
+                    self.bytes = self.bytes.saturating_sub(prev.len());
+                }
+                if was_tainted { None } else { cached.filter(|p| p.len() as u64 == len) }
+            })
+            .collect();
+        if clear_unused_taints {
+            self.clear_all();
+        }
+        plaintext
+    }
+
+    fn clear_all(&mut self) {
         self.tainted.clear();
+        self.entries.clear();
         self.bytes = 0;
-        std::mem::take(&mut self.entries)
     }
 }
 
@@ -408,7 +488,7 @@ impl WalCapture {
 pub(crate) enum WalCaptureKind {
     Data {
         extents: Vec<(ExtentId, u64)>,
-        plaintext: Vec<Option<Arc<[u8]>>>,
+        plaintext: Vec<Option<Arc<WalPlaintextBuf>>>,
         frees: Vec<ExtentId>,
         root: Option<Vec<u8>>,
         capacity: Option<u64>,
@@ -4264,7 +4344,7 @@ impl<D: Dir> LocalCell<D> {
         self.frame_behind(state, closed);
         due?;
         if self.wal_capture.load(std::sync::atomic::Ordering::Acquire) {
-            self.record_wal_capture(epoch, &records);
+            self.record_wal_capture(state, epoch, &records);
         }
         let Unreferenced { doomed } = state.unreferenced.take();
         self.queue_flush(state, epoch, records, doomed);
@@ -4279,7 +4359,12 @@ impl<D: Dir> LocalCell<D> {
 
     /// Captures the commit metadata from `records` into `self.wal_captures` (called under
     /// `state` lock right before `queue_flush` so commits enter the queue in strict epoch order).
-    fn record_wal_capture(&self, epoch: u64, records: &[(SegmentId, u64, Contents)]) {
+    fn record_wal_capture(
+        &self,
+        state: &State<D::File>,
+        epoch: u64,
+        records: &[(SegmentId, u64, Contents)],
+    ) {
         let mut extents: Vec<(ExtentId, u64)> = Vec::new();
         let mut frees: Vec<ExtentId> = Vec::new();
         let mut root: Option<Vec<u8>> = None;
@@ -4307,18 +4392,20 @@ impl<D: Dir> LocalCell<D> {
                 version = Some(cut);
             }
         }
-        let mut cached_plain = self.wal_plaintext.lock().unwrap().take_all();
+        let writes_idle = !state.gate.is_writing() && !state.uncommitted.has_open();
         let kind = match version {
             Some(cut) if extents.is_empty() && frees.is_empty() && root.is_none() => {
+                if writes_idle {
+                    self.wal_plaintext.lock().unwrap().clear_all();
+                }
                 WalCaptureKind::Version { cut, capacity, next_sequence }
             }
             _ => {
-                let plaintext = extents
-                    .iter()
-                    .map(|&(extent, len)| {
-                        cached_plain.remove(&extent).filter(|p| p.len() as u64 == len)
-                    })
-                    .collect();
+                let plaintext = if extents.is_empty() && frees.is_empty() && !writes_idle {
+                    Vec::new()
+                } else {
+                    self.wal_plaintext.lock().unwrap().take_for(&extents, &frees, writes_idle)
+                };
                 WalCaptureKind::Data { extents, plaintext, frees, root, capacity, next_sequence }
             }
         };
@@ -6503,7 +6590,7 @@ impl<D: Dir> LocalCell<D> {
             // Publish cached plaintext BEFORE `write.finish()` releases the in-flight write gate
             // so a concurrent commit cannot pass the gate before `wal_plaintext` sees `plain`.
             if let Some(plain) = captured {
-                self.wal_plaintext.lock().unwrap().insert(extent, plain);
+                self.wal_plaintext.lock().unwrap().insert(extent, plain, self.dir.host());
             }
             write.finish();
             Ok(())
@@ -8210,6 +8297,7 @@ mod tests {
                 .zip(plaintext.iter())
                 .find(|&(&(id, _), _)| id == target)
                 .and_then(|(_, p)| p.as_deref())
+                .map(WalPlaintextBuf::as_slice)
         };
         assert_eq!(plain_for(ext_fresh), Some(fresh_bytes.as_slice()));
         assert_eq!(plain_for(ext_overwrite), None, "overwritten extent must fall back to read_kept");
@@ -8269,7 +8357,124 @@ mod tests {
         let WalCaptureKind::Data { ref plaintext, .. } = after_caps[0].kind else {
             panic!("expected Data capture");
         };
-        assert_eq!(plaintext[0].as_deref(), Some(after_bytes.as_slice()));
+        assert_eq!(
+            plaintext[0].as_deref().map(WalPlaintextBuf::as_slice),
+            Some(after_bytes.as_slice())
+        );
         cell.close().await.unwrap();
+    }
+
+    /// Hotbed review #1000 finding 5590: `LocalCell::set_capacity` commits without waiting for
+    /// in-flight writes and must NOT clear `WalPlaintextCache` taints for open/in-flight extents.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_capacity_does_not_clear_in_flight_wal_plaintext_taint() {
+        let cell_id = CellId { tenant: 7, id: 5590 };
+        let dir = crate::MemDir::new();
+        let description = Description { block_size: 4096, capacity: 4 << 20, cell: cell_id };
+        let cell = Arc::new(LocalCell::create(dir, description, Options::default()).unwrap());
+        cell.enable_wal_capture();
+
+        let ext = ExtentId::new(cell_id.id, 1);
+        // Write A begins (fresh, offset 0, len 8192) and pauses inside its `fill` callback.
+        let (a_entered_tx, a_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (a_release_tx, a_release_rx) = std::sync::mpsc::channel::<()>();
+        let cell_a = Arc::clone(&cell);
+        let write_a = tokio::spawn(async move {
+            let mut entered = Some(a_entered_tx);
+            let mut release = Some(a_release_rx);
+            cell_a
+                .write_with(ext, 0, 8192, 8192, move |_at, buf| {
+                    buf.fill(0xAA);
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.take() {
+                        let _ = rx.recv();
+                    }
+                })
+                .await
+                .unwrap();
+        });
+        a_entered_rx.await.unwrap();
+
+        // Overlapping write B arrives on the same extent (tainting `ext`) and finishes.
+        cell.write(ext, 0, &vec![0xBB; 4096]).await.unwrap();
+
+        // `set_capacity` commits while write A is still in flight; it must preserve `ext`'s taint.
+        cell.set_capacity(8 << 20).await.unwrap();
+
+        // Now release write A to finish and attempt inserting its 8192 bytes into `wal_plaintext`.
+        a_release_tx.send(()).unwrap();
+        write_a.await.unwrap();
+
+        // Next commit seals `ext`: cached plaintext MUST be `None` so `make_wal_durable` falls
+        // back to `read_kept` instead of writing stale write A bytes.
+        cell.commit(Some(b"after-resize")).await.unwrap();
+        let epoch = cell.last_commit().unwrap();
+        let caps = cell.peek_wal_captures_batch(epoch - 1, epoch, 8 << 20);
+        assert_eq!(caps.len(), 1);
+        let WalCaptureKind::Data { ref extents, ref plaintext, .. } = caps[0].kind else {
+            panic!("expected Data capture");
+        };
+        assert_eq!(extents, &[(ext, 8192)]);
+        assert!(
+            plaintext[0].is_none(),
+            "review 1000 #5590: set_capacity must not clear taint for concurrent overlapping writes"
+        );
+        cell.close().await.unwrap();
+    }
+
+    /// Hotbed review #1000 finding 5591: `WalPlaintextBuf` reservations are accounted against
+    /// `local_cell::Host::wal_plaintext_bytes`, respect the governor cap, and release on discard.
+    #[test]
+    fn wal_plaintext_host_budget_accounts_and_caps_across_cells() {
+        let host = crate::Host::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cell_dir = crate::HostDir::new_on(&host, dir.path()).unwrap();
+        let cell_id = CellId { tenant: 7, id: 5591 };
+        let description = Description { block_size: 4096, capacity: 8 << 20, cell: cell_id };
+        let cell = LocalCell::create(cell_dir, description, Options::default()).unwrap();
+        cell.enable_wal_capture();
+
+        futures::executor::block_on(async {
+            assert_eq!(host.wal_plaintext_bytes(), 0);
+            host.set_wal_plaintext_cap(16 * 1024);
+
+            let e1 = ExtentId::new(cell_id.id, 1);
+            let e2 = ExtentId::new(cell_id.id, 2);
+            cell.write(e1, 0, &vec![0x11; 12 * 1024]).await.unwrap();
+            assert_eq!(host.wal_plaintext_bytes(), 12 * 1024);
+
+            // Second write (8 KiB) would push total to 20 KiB > 16 KiB host cap: skipped cleanly.
+            cell.write(e2, 0, &vec![0x22; 8 * 1024]).await.unwrap();
+            assert_eq!(host.wal_plaintext_bytes(), 12 * 1024);
+
+            // Moving into `wal_captures` keeps the 12 KiB reservation accounted on `Host` until
+            // `discard_wal_captures_through` drops the `WalPlaintextBuf`.
+            cell.commit(Some(b"capped")).await.unwrap();
+            assert_eq!(host.wal_plaintext_bytes(), 12 * 1024);
+            let caps = cell.peek_wal_captures_batch(0, 1, 8 << 20);
+            let WalCaptureKind::Data { ref extents, ref plaintext, .. } = caps[0].kind else {
+                panic!("expected Data capture");
+            };
+            let has_plain = |target: ExtentId| {
+                extents
+                    .iter()
+                    .zip(plaintext.iter())
+                    .find(|&(&(id, _), _)| id == target)
+                    .is_some_and(|(_, p)| p.is_some())
+            };
+            assert!(has_plain(e1));
+            assert!(!has_plain(e2), "write exceeding host wal_plaintext_cap must not be cached");
+            drop(caps);
+
+            cell.discard_wal_captures_through(1);
+            assert_eq!(
+                host.wal_plaintext_bytes(),
+                0,
+                "discarding wal captures must release all host wal_plaintext_bytes"
+            );
+            cell.close().await.unwrap();
+        });
     }
 }
