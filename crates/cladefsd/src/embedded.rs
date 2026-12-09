@@ -722,8 +722,10 @@ async fn embed_into(
     embedded: Arc<EmbeddedCell>,
     hold: Hold,
 ) -> Result<Arc<EmbeddedCell>, Errno> {
-    // Closed before its hold lets its path go, if it fails here.
-    let open_cell = Arc::new(cells::open_cell_at(daemon, path, new, Some(&arena)).await?);
+    // Closed before its hold lets its path go, if it fails here. Read around the extent cache, by
+    // its device (`EmbeddedCell::device`), but in tests' extent-cached devices (board 16958).
+    let opening = cells::open_cell_around_cache_at(daemon, path, new, Some(&arena));
+    let open_cell = Arc::new(opening.await?);
     embed_with_open_cell(daemon, embedded, hold, open_cell).await
 }
 

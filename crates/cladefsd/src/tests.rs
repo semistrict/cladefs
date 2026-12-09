@@ -4640,15 +4640,13 @@ fn forks_read_their_prediction_into_memory_from_the_part_cache() {
     }
     client.commit(None).unwrap();
     let version = client.make_version().unwrap();
-    // Its cell's prefetch, done, as `done` says of its evidence: awaited holding nothing of the
-    // daemon's.
-    let awaited = |path: &Path, done: fn(&cladefs_core::evidence::Evidence) -> _| {
+    // Its cell's prefetch, done: awaited holding nothing of the daemon's.
+    let prefetched = |path: &Path| {
         let held = crate::cells::table().writer(&crate::cells::cell_dir_key(path)).unwrap();
-        let prefetching = done(held.cell().unwrap().evidence().unwrap());
+        let prefetching = held.cell().unwrap().evidence().unwrap().prefetched();
         drop(held);
         futures::executor::block_on(prefetching);
     };
-    let prefetched = |path: &Path| awaited(path, cladefs_core::evidence::Evidence::prefetched);
 
     // The first fork's guest reads both units, which the host fetches into its part cache; its
     // cell, closed, records them. Opened again, it prefetches them, in memory already.
@@ -4662,25 +4660,21 @@ fn forks_read_their_prediction_into_memory_from_the_part_cache() {
     prefetched(&first);
     drop(again);
 
-    // Its pages evicted, as memory pressure evicts them, the next fork's prefetch fetches nothing,
-    // and reads them into memory from the part cache once its guest reads through the extent cache
-    // (board 16958): its guest's later reads page nothing in.
+    // Its pages evicted, as memory pressure evicts them, the next fork's prefetch reads them into
+    // memory from the part cache, fetching nothing; its guest's reads page nothing in.
     cladefs_core::cache::evict_least_used(None, |_| false);
     let before = cladefs_core::stats::stats();
     let second = dir.path().join("second");
     let two = CellClient::connect_forked(&socket, &second, version, 0).unwrap();
     prefetched(&second);
     let counted = cladefs_core::stats::stats().since(&before);
-    assert_eq!((counted.prefetches, counted.prefetch_page_ins), (0, 0), "none read in unread");
+    assert_eq!((counted.prefetches, counted.prefetch_page_ins), (0, 2));
     assert_eq!(
         read(&two, extent, UNIT + 4096, 512),
         Ok(data[UNIT as usize + 4096..][..512].to_vec())
     );
-    awaited(&second, cladefs_core::evidence::Evidence::paged);
-    let paged = cladefs_core::stats::stats();
-    assert_eq!(paged.since(&before).prefetches, 0);
     assert_eq!(read(&two, extent, 8192, 512), Ok(data[8192..][..512].to_vec()));
-    assert_eq!(cladefs_core::stats::stats().since(&paged).page_ins, 0);
+    assert_eq!(cladefs_core::stats::stats().since(&before).page_ins, 2);
     drop((two, client));
 }
 

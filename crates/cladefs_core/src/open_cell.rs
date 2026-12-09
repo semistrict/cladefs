@@ -1243,31 +1243,13 @@ impl OpenCell {
         self.evidence.as_ref().is_some_and(crate::evidence::Evidence::records)
     }
 
-    /// cladefs: says its guest read `len` bytes at `offset` in `extent`, begun at `began`, through
-    /// the extent cache: by a `READ`, a `MAP` or a fault, or through an extent-cached device of its
-    /// image (`cladefs_fs::OpenCellDevice::new_cached`); which its boot takes, if it is within it
-    /// ([`OpenCell::records_reads`], TASK-702.2), and which has its prediction read into memory
-    /// ahead of it (`crate::evidence::Evidence::read`).
+    /// cladefs: says its guest read `len` bytes at `offset` in `extent`, begun at `began`, by a
+    /// `READ`, a `MAP` or a fault, or through a device of its image this process mounts
+    /// (`cladefs_fs::OpenCellDevice`, board 16943), which its boot takes, if it is within it
+    /// ([`OpenCell::records_reads`], TASK-702.2).
     pub fn guest_read(&self, extent: ExtentId, offset: u64, len: u64, began: std::time::Instant) {
         if let Some(evidence) = &self.evidence {
-            evidence.read(extent, offset, len, began, true);
-        }
-    }
-
-    /// cladefs: says its guest read `len` bytes at `offset` in `extent`, begun at `began`, around
-    /// the extent cache ([`OpenCell::read_uncached`]), through a device of its image this process
-    /// mounts a filesystem on (`cladefs_fs::OpenCellDevice`, a FUSE disk file's, board 16943):
-    /// which its boot takes, as [`OpenCell::guest_read`]'s, and which leaves its prediction fetched
-    /// into the host's part cache alone, which those reads read (board 16958).
-    pub fn guest_read_around_cache(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        len: u64,
-        began: std::time::Instant,
-    ) {
-        if let Some(evidence) = &self.evidence {
-            evidence.read(extent, offset, len, began, false);
+            evidence.read(extent, offset, len, began);
         }
     }
 
