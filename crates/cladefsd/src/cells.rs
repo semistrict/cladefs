@@ -2718,8 +2718,6 @@ pub(super) async fn fork_local_with_fsync(
     // The version first: refused, nothing is minted (a version of a bucket no root records,
     // `NotFound`, board 15163).
     let (from, kept, _) = kept_version_detailed(daemon, (cell, version), capacity, tenant).await?;
-    // What its child's guest will read, fetched as the fork is made (board 16958).
-    kept.open_cell.prefetch_forks_prediction(child_tenant);
     let failed = Arc::downgrade(&kept);
     let minted = match new_managed_cell(daemon, disk, child_tenant).await {
         Ok(minted) => minted,
@@ -2768,6 +2766,9 @@ pub(super) async fn fork_local_with_fsync(
                 return Err(Errno::EINVAL.into());
             }
         }
+        // What its child's guest will read, fetched as the fork is made, once its asking is found
+        // sound (board 16958, review 1012).
+        kept.open_cell.prefetch_forks_prediction(child_tenant);
         // A fork failing by its cell, its host's disk full (hotbed review 500 #3138).
         fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
         let opened = attached_detailed(daemon, &path, async |keeping| {
