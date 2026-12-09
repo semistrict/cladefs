@@ -527,9 +527,11 @@ impl Boot {
     ) {
         let ends = tokio::time::Instant::now() + RECORDED_FOR;
         loop {
-            let next = (tokio::time::Instant::now() + WRITTEN_EVERY).min(ends);
-            // Told to end, by its sender's going.
-            if tokio::time::timeout_at(next, &mut stopped).await.is_ok() || next >= ends {
+            let now = tokio::time::Instant::now();
+            let next = (now + WRITTEN_EVERY).min(ends);
+            // Told to end, by its sender's going. A timeout, not `timeout_at`, which madsim lacks.
+            let waited = tokio::time::timeout(next.saturating_duration_since(now), &mut stopped);
+            if waited.await.is_ok() || next >= ends {
                 break;
             }
             if let Some(written) = writing.as_mut()
