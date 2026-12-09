@@ -2674,7 +2674,40 @@ impl<D: Dir> Uploader<D> {
     /// request future under the 4 KiB TASK-707 size cap.
     pub fn make_wal_durable(&self, through: u64) -> BoxFuture<'static, Result<(), Failure>> {
         let shared = self.shared.clone();
-        async move { shared.make_wal_durable(through).await }.boxed()
+        async move { shared.make_wal_durable_with_hint(through, None).await }.boxed()
+    }
+
+    /// Like [`Self::make_wal_durable`], optionally borrowing the exact plaintext slices of a
+    /// freshly sealed extent in commit `through` so the WAL encoder copies them directly instead
+    /// of reading and AES-XTS decrypting the extent back from `LocalCell`.
+    pub fn make_wal_durable_with_hint<'a>(
+        &self,
+        through: u64,
+        plaintext_hint: Option<(storage_device::ExtentId, &'a [&'a [u8]])>,
+    ) -> BoxFuture<'a, Result<(), Failure>> {
+        let shared = self.shared.clone();
+        async move { shared.make_wal_durable_with_hint(through, plaintext_hint).await }.boxed()
+    }
+
+    /// WAL-first fast path for single-extent ordered commits on an already-attached WAL:
+    /// runs `PosixWal::append_prebuilt_frame` (`pwritev2(RWF_DSYNC)`) inline, fires `on_durable`
+    /// the instant the WAL write is crash-durable on disk, and then completes `LocalCell`'s
+    /// AES-XTS encryption and `pages` cache write. Returns `Ok(None)` with zero side effects when
+    /// preconditions are not met so the caller falls back cleanly.
+    #[cfg(not(madsim))]
+    pub fn write_and_commit_wal_durable<'a, 'cb>(
+        &self,
+        extent: storage_device::ExtentId,
+        slices: &'a [&'a [u8]],
+        root: Option<&'a [u8]>,
+        on_durable: Option<&'a mut (dyn FnMut() + Send + 'cb)>,
+    ) -> BoxFuture<'a, Result<Option<u64>, (crate::WriteCommitPhase, Failure)>>
+    where
+        'cb: 'a,
+    {
+        let shared = self.shared.clone();
+        async move { shared.write_and_commit_wal_durable(extent, slices, root, on_durable).await }
+            .boxed()
     }
 
     /// What has the uploader, once it stops, or as it is stopping, stop at once (TASK-216): as a
@@ -2827,7 +2860,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     /// Makes all local commits up through `through` durable on `options.wal` and ensures
     /// `<C>head.wal == Some(wal.id())` before acknowledging `fsync` (board 16717).
-    async fn make_wal_durable(&self, through: u64) -> Result<(), Failure> {
+    async fn make_wal_durable_with_hint(
+        &self,
+        through: u64,
+        plaintext_hint: Option<(storage_device::ExtentId, &[&[u8]])>,
+    ) -> Result<(), Failure> {
         /// Upper bound on buffered plaintext bytes per WAL append batch so large commits and long
         /// capture queues remain strictly bounded in memory (review 899 #5299).
         const WAL_STREAM_BATCH_BYTES: usize = 2 << 20;
@@ -2912,191 +2949,141 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let Some(_append_guard) = wal_head.begin_append() else {
             return Err(Failure::msg("the uploader stopped"));
         };
-        let res = async {
-            let _lock = self.wal_append_lock.lock().await;
-            // Wait for any already-started `Detaching` CAS to finish before reading `needs_reset`
-            // so a concurrent detach cannot flip `needs_reset = true` AFTER we append this commit
-            // without a leading `Reset` (holding `_append_guard` blocks any new detach).
-            wal_head.wait_not_detaching().await;
-            if let Some(err) = self.failed() {
-                return Err(err);
-            }
-            if self.progress().head_acknowledged >= through
-                || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire) >= through
-            {
-                return Ok(());
-            }
-
-            let cell = self.cell();
-            let cell_id = writer.cell();
-            let head_epoch = writer.epoch();
-            let mut reset_prior = wal_head.needs_reset();
-            let mut synced_through = if reset_prior {
-                0
-            } else {
-                self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire)
-            };
-
-            let mut cursor = synced_through.max(self.progress().head_acknowledged);
-            if reset_prior {
-                cursor = self.progress().head_acknowledged;
-            }
-            let mut encrypting: Option<(Arc<extent_keys::Secret>, extent_keys::KeyId)> = None;
-            let block_size = usize::try_from(cell.description().block_size.max(1)).unwrap_or(4096);
-            let slice_max = (wal.max_stream_slice_bytes() / block_size).max(1) * block_size;
-            let max_frees_per_slice = (wal.max_stream_slice_bytes() / 16).max(1);
-            let mut pending_entries: Vec<crate::posix_wal::format::EntryWire> = Vec::new();
-            let mut pending_last_epoch: u64 = 0;
-            let mut pending_bytes: usize = 0;
-
-            // Page through captured commits in bounded `WAL_STREAM_BATCH_BYTES` windows WITHOUT
-            // removing them from `wal_captures` so retries after failed/cancelled appends remain
-            // lossless while keeping memory strictly bounded even for metadata-heavy backlogs
-            // (review 899 #5283, review 916 #5353, #5359).
-            loop {
-                let captures =
-                    cell.peek_wal_captures_batch(cursor, through, WAL_STREAM_BATCH_BYTES);
-                if captures.is_empty() {
-                    break;
+        let res =
+            async {
+                let _lock = self.wal_append_lock.lock().await;
+                // Wait for any already-started `Detaching` CAS to finish before reading `needs_reset`
+                // so a concurrent detach cannot flip `needs_reset = true` AFTER we append this commit
+                // without a leading `Reset` (holding `_append_guard` blocks any new detach).
+                wal_head.wait_not_detaching().await;
+                if let Some(err) = self.failed() {
+                    return Err(err);
                 }
-                for cap in captures {
-                    cursor = cursor.max(cap.epoch);
-                    if self.progress().head_acknowledged >= cap.epoch || cap.epoch <= synced_through
-                    {
-                        continue;
+                if self.progress().head_acknowledged >= through
+                    || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire)
+                        >= through
+                {
+                    return Ok(());
+                }
+
+                let cell = self.cell();
+                let cell_id = writer.cell();
+                let head_epoch = writer.epoch();
+                let mut reset_prior = wal_head.needs_reset();
+                let mut synced_through = if reset_prior {
+                    0
+                } else {
+                    self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire)
+                };
+
+                let mut cursor = synced_through.max(self.progress().head_acknowledged);
+                if reset_prior {
+                    cursor = self.progress().head_acknowledged;
+                }
+                let mut encrypting: Option<(Arc<extent_keys::Secret>, extent_keys::KeyId)> = None;
+                let block_size =
+                    usize::try_from(cell.description().block_size.max(1)).unwrap_or(4096);
+                let slice_max = (wal.max_stream_slice_bytes() / block_size).max(1) * block_size;
+                let max_frees_per_slice = (wal.max_stream_slice_bytes() / 16).max(1);
+                let mut pending_entries: Vec<crate::posix_wal::format::EntryWire> = Vec::new();
+                let mut pending_last_epoch: u64 = 0;
+                let mut pending_bytes: usize = 0;
+
+                // Page through captured commits in bounded `WAL_STREAM_BATCH_BYTES` windows WITHOUT
+                // removing them from `wal_captures` so retries after failed/cancelled appends remain
+                // lossless while keeping memory strictly bounded even for metadata-heavy backlogs
+                // (review 899 #5283, review 916 #5353, #5359).
+                loop {
+                    let captures =
+                        cell.peek_wal_captures_batch(cursor, through, WAL_STREAM_BATCH_BYTES);
+                    if captures.is_empty() {
+                        break;
                     }
-                    let (dek, key_id) = match encrypting.as_ref() {
-                        Some(pair) => pair,
-                        None => {
-                            let pair = writer.keys().try_encrypting().map_err(Failure::from)?;
-                            encrypting.insert(pair)
+                    for cap in captures {
+                        cursor = cursor.max(cap.epoch);
+                        if self.progress().head_acknowledged >= cap.epoch
+                            || cap.epoch <= synced_through
+                        {
+                            continue;
                         }
-                    };
-                    let (dek, key_id) = (dek.as_ref(), *key_id);
-                    let large_data = match &cap.kind {
-                        crate::cell::WalCaptureKind::Data { extents, frees, root, .. } => {
-                            let ext_bytes: u64 =
-                                extents.iter().fold(0u64, |acc, &(_, l)| acc.saturating_add(l));
-                            let meta_bytes = (frees.len() as u64)
-                                .saturating_mul(16)
-                                .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
-                                .saturating_add(256);
-                            ext_bytes.saturating_add(meta_bytes) > slice_max as u64
-                        }
-                        crate::cell::WalCaptureKind::Version { .. } => false,
-                    };
-
-                    if large_data {
-                        // Flush any accumulated small commits before streaming this large commit.
-                        if !pending_entries.is_empty() {
-                            wal.append_sealed_entries(std::mem::take(&mut pending_entries))
-                                .await
-                                .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
-                            if reset_prior {
-                                reset_prior = false;
-                                wal_head.note_reset_synced();
+                        let (dek, key_id) = match encrypting.as_ref() {
+                            Some(pair) => pair,
+                            None => {
+                                let pair = writer.keys().try_encrypting().map_err(Failure::from)?;
+                                encrypting.insert(pair)
                             }
-                            synced_through = synced_through.max(pending_last_epoch);
-                            self.wal_synced_through
-                                .fetch_max(pending_last_epoch, std::sync::atomic::Ordering::AcqRel);
-                            pending_last_epoch = 0;
-                            pending_bytes = 0;
-                        }
-
-                        // Stream large commit as bounded `FreeSlice` parts (applied before writes on
-                        // replay, #5347/#5353), bounded block-aligned `ExtentSlice` parts (#5299),
-                        // and an atomic `CommitTail` end-of-commit marker.
-                        let crate::cell::WalCaptureKind::Data {
-                            extents,
-                            frees,
-                            root,
-                            capacity,
-                            next_sequence,
-                        } = cap.kind
-                        else {
-                            unreachable!("large_data only true for Data");
                         };
-                        let stream_salt = extent_keys::Salt::random();
-                        let mut part_idx: u32 = 0;
-                        let mut batch_entries = Vec::new();
-                        let mut batch_bytes: usize = 0;
-                        let mut already_cold = false;
-                        if reset_prior {
-                            let reset_wire = wal
-                                .seal_reset_entry(
-                                    cell_id,
-                                    head_epoch,
-                                    cap.epoch,
-                                    (dek, key_id),
-                                    extent_keys::Salt::random(),
-                                )
-                                .map_err(|err| {
-                                    Failure::Local(Arc::new(
-                                        crate::posix_wal::WalError::from(err).into_anyhow(),
-                                    ))
-                                })?;
-                            batch_entries.push(reset_wire);
-                        }
-                        for free_chunk in frees.chunks(max_frees_per_slice) {
-                            let free_payload = crate::posix_wal::WalCommitPayload::FreeSlice {
-                                frees: free_chunk.to_vec(),
-                            };
-                            let wire = wal
-                                .seal_stream_entry(
-                                    cell_id,
-                                    head_epoch,
-                                    cap.epoch,
-                                    (dek, key_id),
-                                    stream_salt,
-                                    crate::posix_wal::format::ChunkKind::StreamPart,
-                                    part_idx,
-                                    &free_payload,
-                                )
-                                .map_err(|err| {
-                                    Failure::Local(Arc::new(
-                                        crate::posix_wal::WalError::from(err).into_anyhow(),
-                                    ))
-                                })?;
-                            part_idx = part_idx.checked_add(1).ok_or_else(|| {
-                                Failure::msg("POSIX WAL stream part_idx overflow")
-                            })?;
-                            batch_entries.push(wire);
-                            batch_bytes = batch_bytes.saturating_add(
-                                free_chunk.len().saturating_mul(16).saturating_add(64),
-                            );
-                            if batch_bytes >= WAL_STREAM_BATCH_BYTES {
-                                wal.append_sealed_entries(std::mem::take(&mut batch_entries))
+                        let (dek, key_id) = (dek.as_ref(), *key_id);
+                        let large_data = match &cap.kind {
+                            crate::cell::WalCaptureKind::Data { extents, frees, root, .. } => {
+                                let ext_bytes: u64 =
+                                    extents.iter().fold(0u64, |acc, &(_, l)| acc.saturating_add(l));
+                                let meta_bytes = (frees.len() as u64)
+                                    .saturating_mul(16)
+                                    .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
+                                    .saturating_add(256);
+                                ext_bytes.saturating_add(meta_bytes) > slice_max as u64
+                            }
+                            crate::cell::WalCaptureKind::Version { .. } => false,
+                        };
+
+                        if large_data {
+                            // Flush any accumulated small commits before streaming this large commit.
+                            if !pending_entries.is_empty() {
+                                wal.append_sealed_entries(std::mem::take(&mut pending_entries))
                                     .await
                                     .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                                 if reset_prior {
                                     reset_prior = false;
                                     wal_head.note_reset_synced();
                                 }
-                                batch_bytes = 0;
+                                synced_through = synced_through.max(pending_last_epoch);
+                                self.wal_synced_through.fetch_max(
+                                    pending_last_epoch,
+                                    std::sync::atomic::Ordering::AcqRel,
+                                );
+                                pending_last_epoch = 0;
+                                pending_bytes = 0;
                             }
-                        }
-                        for (extent, len) in extents {
-                            let mut off: u64 = 0;
-                            while off < len {
-                                let chunk_len = usize::try_from((len - off).min(slice_max as u64))
-                                    .unwrap_or(slice_max);
-                                let mut buf = vec![0u8; chunk_len];
-                                if let Err(err) = blocking(|| cell.read_kept(extent, off, &mut buf))
-                                {
-                                    if self.progress().head_acknowledged >= cap.epoch {
-                                        already_cold = true;
-                                        break;
-                                    }
-                                    return Err(Failure::Local(Arc::new(
-                                        err.context("reading sealed extent for POSIX WAL"),
-                                    )));
-                                }
-                                let slice_payload =
-                                    crate::posix_wal::WalCommitPayload::ExtentSlice {
-                                        extent,
-                                        offset: off,
-                                        data: buf,
-                                    };
+
+                            // Stream large commit as bounded `FreeSlice` parts (applied before writes on
+                            // replay, #5347/#5353), bounded block-aligned `ExtentSlice` parts (#5299),
+                            // and an atomic `CommitTail` end-of-commit marker.
+                            let crate::cell::WalCaptureKind::Data {
+                                extents,
+                                frees,
+                                root,
+                                capacity,
+                                next_sequence,
+                            } = cap.kind
+                            else {
+                                unreachable!("large_data only true for Data");
+                            };
+                            let stream_salt = extent_keys::Salt::random();
+                            let mut part_idx: u32 = 0;
+                            let mut batch_entries = Vec::new();
+                            let mut batch_bytes: usize = 0;
+                            let mut already_cold = false;
+                            if reset_prior {
+                                let reset_wire = wal
+                                    .seal_reset_entry(
+                                        cell_id,
+                                        head_epoch,
+                                        cap.epoch,
+                                        (dek, key_id),
+                                        extent_keys::Salt::random(),
+                                    )
+                                    .map_err(|err| {
+                                        Failure::Local(Arc::new(
+                                            crate::posix_wal::WalError::from(err).into_anyhow(),
+                                        ))
+                                    })?;
+                                batch_entries.push(reset_wire);
+                            }
+                            for free_chunk in frees.chunks(max_frees_per_slice) {
+                                let free_payload = crate::posix_wal::WalCommitPayload::FreeSlice {
+                                    frees: free_chunk.to_vec(),
+                                };
                                 let wire = wal
                                     .seal_stream_entry(
                                         cell_id,
@@ -3106,7 +3093,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                         stream_salt,
                                         crate::posix_wal::format::ChunkKind::StreamPart,
                                         part_idx,
-                                        &slice_payload,
+                                        &free_payload,
                                     )
                                     .map_err(|err| {
                                         Failure::Local(Arc::new(
@@ -3117,8 +3104,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     Failure::msg("POSIX WAL stream part_idx overflow")
                                 })?;
                                 batch_entries.push(wire);
-                                batch_bytes = batch_bytes.saturating_add(chunk_len);
-                                off += chunk_len as u64;
+                                batch_bytes = batch_bytes.saturating_add(
+                                    free_chunk.len().saturating_mul(16).saturating_add(64),
+                                );
                                 if batch_bytes >= WAL_STREAM_BATCH_BYTES {
                                     wal.append_sealed_entries(std::mem::take(&mut batch_entries))
                                         .await
@@ -3132,90 +3120,354 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     batch_bytes = 0;
                                 }
                             }
-                            if already_cold {
-                                break;
+                            let hint = plaintext_hint.filter(|_| cap.epoch == through).map(
+                                |(ext, slices)| {
+                                    let len: usize = slices.iter().map(|s| s.len()).sum();
+                                    (ext, slices, len)
+                                },
+                            );
+                            for (extent, len) in extents {
+                                let use_hint = hint.filter(|&(hint_ext, _, hint_len)| {
+                                    extent == hint_ext && len == hint_len as u64
+                                });
+                                let mut off: u64 = 0;
+                                while off < len {
+                                    let chunk_len =
+                                        usize::try_from((len - off).min(slice_max as u64))
+                                            .unwrap_or(slice_max);
+                                    let encoded = if let Some((_, hint_slices, _)) = use_hint {
+                                        crate::posix_wal::format::encode_extent_slice_direct::<
+                                            anyhow::Error,
+                                        >(
+                                            extent,
+                                            off,
+                                            chunk_len,
+                                            |dst| {
+                                                let mut remaining_skip = off as usize;
+                                                let mut written = 0usize;
+                                                for &s in hint_slices {
+                                                    if remaining_skip >= s.len() {
+                                                        remaining_skip -= s.len();
+                                                        continue;
+                                                    }
+                                                    let avail = &s[remaining_skip..];
+                                                    remaining_skip = 0;
+                                                    let take = avail.len().min(dst.len() - written);
+                                                    dst[written..written + take]
+                                                        .copy_from_slice(&avail[..take]);
+                                                    written += take;
+                                                    if written == dst.len() {
+                                                        break;
+                                                    }
+                                                }
+                                                debug_assert_eq!(written, dst.len());
+                                                Ok(())
+                                            },
+                                        )
+                                    } else {
+                                        blocking(|| {
+                                            crate::posix_wal::format::encode_extent_slice_direct(
+                                                extent,
+                                                off,
+                                                chunk_len,
+                                                |dst| cell.read_kept(extent, off, dst),
+                                            )
+                                        })
+                                    };
+                                    let plain = match encoded {
+                                        Ok(plain) => plain,
+                                        Err(crate::posix_wal::format::DirectEncodeError::Read(
+                                            err,
+                                        )) => {
+                                            if self.progress().head_acknowledged >= cap.epoch {
+                                                already_cold = true;
+                                                break;
+                                            }
+                                            return Err(Failure::Local(Arc::new(
+                                                err.context("reading sealed extent for POSIX WAL"),
+                                            )));
+                                        }
+                                        Err(
+                                            crate::posix_wal::format::DirectEncodeError::Format(
+                                                err,
+                                            ),
+                                        ) => {
+                                            return Err(Failure::Local(Arc::new(
+                                                crate::posix_wal::WalError::from(err).into_anyhow(),
+                                            )));
+                                        }
+                                    };
+                                    let wire = wal
+                                        .seal_stream_entry_owned(
+                                            cell_id,
+                                            head_epoch,
+                                            cap.epoch,
+                                            (dek, key_id),
+                                            stream_salt,
+                                            crate::posix_wal::format::ChunkKind::StreamPart,
+                                            part_idx,
+                                            plain,
+                                        )
+                                        .map_err(|err| {
+                                            Failure::Local(Arc::new(
+                                                crate::posix_wal::WalError::from(err).into_anyhow(),
+                                            ))
+                                        })?;
+                                    part_idx = part_idx.checked_add(1).ok_or_else(|| {
+                                        Failure::msg("POSIX WAL stream part_idx overflow")
+                                    })?;
+                                    batch_entries.push(wire);
+                                    batch_bytes = batch_bytes.saturating_add(chunk_len);
+                                    off += chunk_len as u64;
+                                    if batch_bytes >= WAL_STREAM_BATCH_BYTES {
+                                        wal.append_sealed_entries(std::mem::take(
+                                            &mut batch_entries,
+                                        ))
+                                        .await
+                                        .map_err(
+                                            |err| Failure::Local(Arc::new(err.into_anyhow())),
+                                        )?;
+                                        if reset_prior {
+                                            reset_prior = false;
+                                            wal_head.note_reset_synced();
+                                        }
+                                        batch_bytes = 0;
+                                    }
+                                }
+                                if already_cold {
+                                    break;
+                                }
                             }
-                        }
-                        if already_cold {
+                            if already_cold {
+                                continue;
+                            }
+                            let tail_payload = crate::posix_wal::WalCommitPayload::CommitTail {
+                                frees: Vec::new(),
+                                root,
+                                capacity,
+                                next_sequence,
+                            };
+                            let tail_wire = wal
+                                .seal_stream_entry(
+                                    cell_id,
+                                    head_epoch,
+                                    cap.epoch,
+                                    (dek, key_id),
+                                    stream_salt,
+                                    crate::posix_wal::format::ChunkKind::StreamEnd,
+                                    part_idx,
+                                    &tail_payload,
+                                )
+                                .map_err(|err| {
+                                    Failure::Local(Arc::new(
+                                        crate::posix_wal::WalError::from(err).into_anyhow(),
+                                    ))
+                                })?;
+                            batch_entries.push(tail_wire);
+                            wal.append_sealed_entries(batch_entries)
+                                .await
+                                .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                            if reset_prior {
+                                reset_prior = false;
+                                wal_head.note_reset_synced();
+                            }
+                            synced_through = synced_through.max(cap.epoch);
+                            self.wal_synced_through
+                                .fetch_max(cap.epoch, std::sync::atomic::Ordering::AcqRel);
                             continue;
                         }
-                        let tail_payload = crate::posix_wal::WalCommitPayload::CommitTail {
-                            frees: Vec::new(),
-                            root,
-                            capacity,
-                            next_sequence,
-                        };
-                        let tail_wire = wal
-                            .seal_stream_entry(
-                                cell_id,
-                                head_epoch,
-                                cap.epoch,
-                                (dek, key_id),
-                                stream_salt,
-                                crate::posix_wal::format::ChunkKind::StreamEnd,
-                                part_idx,
-                                &tail_payload,
-                            )
-                            .map_err(|err| {
-                                Failure::Local(Arc::new(
-                                    crate::posix_wal::WalError::from(err).into_anyhow(),
-                                ))
-                            })?;
-                        batch_entries.push(tail_wire);
-                        wal.append_sealed_entries(batch_entries)
-                            .await
-                            .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
-                        if reset_prior {
-                            reset_prior = false;
-                            wal_head.note_reset_synced();
-                        }
-                        synced_through = synced_through.max(cap.epoch);
-                        self.wal_synced_through
-                            .fetch_max(cap.epoch, std::sync::atomic::Ordering::AcqRel);
-                        continue;
-                    }
 
-                    let plain = match cap.kind {
-                        crate::cell::WalCaptureKind::Data {
-                            extents,
-                            frees,
-                            root,
-                            capacity,
-                            next_sequence,
-                        } => {
-                            // Read all extents of this commit inside ONE `blocking` scope directly
-                            // into a single pre-sized fixint bincode buffer, avoiding per-extent
-                            // `Vec` allocations, `WalCommitPayload::Data` boxing, and a second
-                            // serialization copy.
-                            let encoded = blocking(|| {
-                                crate::posix_wal::format::encode_data_payload_direct(
-                                    &extents,
-                                    &frees,
-                                    root.as_deref(),
-                                    capacity,
-                                    next_sequence,
-                                    |extent, dst| cell.read_kept(extent, 0, dst),
-                                )
-                            });
-                            match encoded {
-                                Ok(plain) => plain,
-                                Err(crate::posix_wal::format::DirectEncodeError::Read(err)) => {
-                                    if self.progress().head_acknowledged >= cap.epoch {
-                                        continue;
+                        let plain = match cap.kind {
+                            crate::cell::WalCaptureKind::Data {
+                                extents,
+                                frees,
+                                root,
+                                capacity,
+                                next_sequence,
+                            } => {
+                                let hint = plaintext_hint.filter(|_| cap.epoch == through).map(
+                                    |(ext, slices)| {
+                                        let len: usize = slices.iter().map(|s| s.len()).sum();
+                                        (ext, slices, len)
+                                    },
+                                );
+                                let all_hinted = hint.is_some_and(|(hint_ext, _, hint_len)| {
+                                    extents.iter().all(|&(ext, len)| {
+                                        ext == hint_ext && len == hint_len as u64
+                                    })
+                                });
+                                let copy_hint = |slices: &[&[u8]], dst: &mut [u8]| {
+                                    let mut off = 0usize;
+                                    for &s in slices {
+                                        dst[off..off + s.len()].copy_from_slice(s);
+                                        off += s.len();
                                     }
-                                    return Err(Failure::Local(Arc::new(
-                                        err.context("reading sealed extent for POSIX WAL"),
-                                    )));
+                                    debug_assert_eq!(off, dst.len());
+                                };
+                                // Fused single-buffer hot path: when syncing this single target commit
+                                // with no leading reset or buffered batch, encode + AES-GCM seal +
+                                // CRC32C directly into one pooled `direct::Buffer` and write it with
+                                // zero intermediate `Vec<u8>` allocations or payload copies.
+                                if !reset_prior
+                                    && pending_entries.is_empty()
+                                    && cap.epoch == through
+                                {
+                                    let salt = extent_keys::Salt::random();
+                                    let max_chunk = wal.max_chunk_bytes();
+                                    let max_frame = wal.max_single_frame_bytes();
+                                    let prebuilt = if all_hinted {
+                                        let (_, hint_slices, _) =
+                                            hint.expect("all_hinted implies Some");
+                                        crate::posix_wal::format::PrebuiltFullFrame::build_data::<
+                                            anyhow::Error,
+                                        >(
+                                            wal.id(),
+                                            cell_id,
+                                            head_epoch,
+                                            cap.epoch,
+                                            (dek, key_id),
+                                            salt,
+                                            max_chunk,
+                                            max_frame,
+                                            &extents,
+                                            &frees,
+                                            root.as_deref(),
+                                            capacity,
+                                            next_sequence,
+                                            |_extent, dst| {
+                                                copy_hint(hint_slices, dst);
+                                                Ok(())
+                                            },
+                                        )
+                                    } else {
+                                        blocking(|| {
+                                            crate::posix_wal::format::PrebuiltFullFrame::build_data(
+                                                wal.id(),
+                                                cell_id,
+                                                head_epoch,
+                                                cap.epoch,
+                                                (dek, key_id),
+                                                salt,
+                                                max_chunk,
+                                                max_frame,
+                                                &extents,
+                                                &frees,
+                                                root.as_deref(),
+                                                capacity,
+                                                next_sequence,
+                                                |extent, dst| {
+                                                    if let Some((hint_ext, hint_slices, hint_len)) =
+                                                        hint
+                                                        && extent == hint_ext
+                                                        && dst.len() == hint_len
+                                                    {
+                                                        copy_hint(hint_slices, dst);
+                                                        return Ok(());
+                                                    }
+                                                    cell.read_kept(extent, 0, dst)
+                                                },
+                                            )
+                                        })
+                                    };
+                                    match prebuilt {
+                                        Ok(Some(frame)) => {
+                                            wal.append_prebuilt_frame(frame).await.map_err(
+                                                |err| Failure::Local(Arc::new(err.into_anyhow())),
+                                            )?;
+                                            synced_through = synced_through.max(cap.epoch);
+                                            self.wal_synced_through.fetch_max(
+                                                cap.epoch,
+                                                std::sync::atomic::Ordering::AcqRel,
+                                            );
+                                            continue;
+                                        }
+                                        Ok(None) => {}
+                                        Err(crate::posix_wal::format::DirectEncodeError::Read(
+                                            err,
+                                        )) => {
+                                            if self.progress().head_acknowledged >= cap.epoch {
+                                                continue;
+                                            }
+                                            return Err(Failure::Local(Arc::new(
+                                                err.context("reading sealed extent for POSIX WAL"),
+                                            )));
+                                        }
+                                        Err(
+                                            crate::posix_wal::format::DirectEncodeError::Format(
+                                                err,
+                                            ),
+                                        ) => {
+                                            return Err(Failure::Local(Arc::new(
+                                                crate::posix_wal::WalError::from(err).into_anyhow(),
+                                            )));
+                                        }
+                                    }
                                 }
-                                Err(crate::posix_wal::format::DirectEncodeError::Format(err)) => {
-                                    return Err(Failure::Local(Arc::new(
-                                        crate::posix_wal::WalError::from(err).into_anyhow(),
-                                    )));
+                                let encoded = if all_hinted {
+                                    let (_, hint_slices, _) =
+                                        hint.expect("all_hinted implies Some");
+                                    crate::posix_wal::format::encode_data_payload_direct::<
+                                        anyhow::Error,
+                                    >(
+                                        &extents,
+                                        &frees,
+                                        root.as_deref(),
+                                        capacity,
+                                        next_sequence,
+                                        |_extent, dst| {
+                                            copy_hint(hint_slices, dst);
+                                            Ok(())
+                                        },
+                                    )
+                                } else {
+                                    // Read extents inside ONE `blocking` scope directly into a single
+                                    // pre-sized fixint bincode buffer, copying any matching hinted
+                                    // extent directly without `read_kept` or AES-XTS decryption.
+                                    blocking(|| {
+                                        crate::posix_wal::format::encode_data_payload_direct(
+                                            &extents,
+                                            &frees,
+                                            root.as_deref(),
+                                            capacity,
+                                            next_sequence,
+                                            |extent, dst| {
+                                                if let Some((hint_ext, hint_slices, hint_len)) =
+                                                    hint
+                                                    && extent == hint_ext
+                                                    && dst.len() == hint_len
+                                                {
+                                                    copy_hint(hint_slices, dst);
+                                                    return Ok(());
+                                                }
+                                                cell.read_kept(extent, 0, dst)
+                                            },
+                                        )
+                                    })
+                                };
+                                match encoded {
+                                    Ok(plain) => plain,
+                                    Err(crate::posix_wal::format::DirectEncodeError::Read(err)) => {
+                                        if self.progress().head_acknowledged >= cap.epoch {
+                                            continue;
+                                        }
+                                        return Err(Failure::Local(Arc::new(
+                                            err.context("reading sealed extent for POSIX WAL"),
+                                        )));
+                                    }
+                                    Err(crate::posix_wal::format::DirectEncodeError::Format(
+                                        err,
+                                    )) => {
+                                        return Err(Failure::Local(Arc::new(
+                                            crate::posix_wal::WalError::from(err).into_anyhow(),
+                                        )));
+                                    }
                                 }
                             }
-                        }
-                        crate::cell::WalCaptureKind::Version { cut, capacity, next_sequence } => {
-                            crate::posix_wal::WalCommitPayload::Version {
+                            crate::cell::WalCaptureKind::Version {
+                                cut,
+                                capacity,
+                                next_sequence,
+                            } => crate::posix_wal::WalCommitPayload::Version {
                                 cut,
                                 capacity,
                                 next_sequence,
@@ -3225,77 +3477,182 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 Failure::Local(Arc::new(
                                     crate::posix_wal::WalError::from(err).into_anyhow(),
                                 ))
-                            })?
+                            })?,
+                        };
+                        let approx_bytes = plain.len();
+                        if reset_prior && pending_entries.is_empty() {
+                            let reset_wire = wal
+                                .seal_reset_entry(
+                                    cell_id,
+                                    head_epoch,
+                                    cap.epoch,
+                                    (dek, key_id),
+                                    extent_keys::Salt::random(),
+                                )
+                                .map_err(|err| {
+                                    Failure::Local(Arc::new(
+                                        crate::posix_wal::WalError::from(err).into_anyhow(),
+                                    ))
+                                })?;
+                            pending_entries.push(reset_wire);
                         }
-                    };
-                    let approx_bytes = plain.len();
-                    if reset_prior && pending_entries.is_empty() {
-                        let reset_wire = wal
-                            .seal_reset_entry(
-                                cell_id,
-                                head_epoch,
-                                cap.epoch,
-                                (dek, key_id),
-                                extent_keys::Salt::random(),
-                            )
+                        let chunks = wal
+                            .seal_commit_owned(cell_id, head_epoch, cap.epoch, (dek, key_id), plain)
                             .map_err(|err| {
                                 Failure::Local(Arc::new(
                                     crate::posix_wal::WalError::from(err).into_anyhow(),
                                 ))
                             })?;
-                        pending_entries.push(reset_wire);
-                    }
-                    let chunks = wal
-                        .seal_commit_owned(cell_id, head_epoch, cap.epoch, (dek, key_id), plain)
-                        .map_err(|err| {
-                            Failure::Local(Arc::new(
-                                crate::posix_wal::WalError::from(err).into_anyhow(),
-                            ))
-                        })?;
-                    pending_entries.extend(chunks);
-                    pending_last_epoch = pending_last_epoch.max(cap.epoch);
-                    pending_bytes = pending_bytes.saturating_add(approx_bytes);
-                    if pending_bytes >= WAL_STREAM_BATCH_BYTES {
-                        wal.append_sealed_entries(std::mem::take(&mut pending_entries))
-                            .await
-                            .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
-                        if reset_prior {
-                            reset_prior = false;
-                            wal_head.note_reset_synced();
+                        pending_entries.extend(chunks);
+                        pending_last_epoch = pending_last_epoch.max(cap.epoch);
+                        pending_bytes = pending_bytes.saturating_add(approx_bytes);
+                        if pending_bytes >= WAL_STREAM_BATCH_BYTES {
+                            wal.append_sealed_entries(std::mem::take(&mut pending_entries))
+                                .await
+                                .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                            if reset_prior {
+                                reset_prior = false;
+                                wal_head.note_reset_synced();
+                            }
+                            synced_through = synced_through.max(pending_last_epoch);
+                            self.wal_synced_through
+                                .fetch_max(pending_last_epoch, std::sync::atomic::Ordering::AcqRel);
+                            pending_last_epoch = 0;
+                            pending_bytes = 0;
                         }
-                        synced_through = synced_through.max(pending_last_epoch);
-                        self.wal_synced_through
-                            .fetch_max(pending_last_epoch, std::sync::atomic::Ordering::AcqRel);
-                        pending_last_epoch = 0;
-                        pending_bytes = 0;
                     }
                 }
-            }
 
-            if !pending_entries.is_empty() {
-                wal.append_sealed_entries(pending_entries)
-                    .await
-                    .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
-                if reset_prior {
-                    wal_head.note_reset_synced();
+                if !pending_entries.is_empty() {
+                    wal.append_sealed_entries(pending_entries)
+                        .await
+                        .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                    if reset_prior {
+                        wal_head.note_reset_synced();
+                    }
+                    self.wal_synced_through
+                        .fetch_max(pending_last_epoch, std::sync::atomic::Ordering::AcqRel);
                 }
-                self.wal_synced_through
-                    .fetch_max(pending_last_epoch, std::sync::atomic::Ordering::AcqRel);
-            }
 
-            if self.progress().head_acknowledged >= through {
+                if self.progress().head_acknowledged >= through {
+                    cell.discard_wal_captures_through(through);
+                    return Ok(());
+                }
+
+                // Step 2: guarantee `<C>head.wal == Some(wal.id())` BEFORE acknowledging `fsync`!
+                // (Zero bucket requests once already attached; coalesced CAS on first WAL commit.)
+                if let Err(err) = wal_head.ensure_attached(&writer, wal.id(), through).await {
+                    let failure = Failure::from(err);
+                    if matches!(
+                        &failure,
+                        Failure::Bucket(
+                            bucket_cell::Error::Fenced
+                                | bucket_cell::Error::Stale
+                                | bucket_cell::Error::Deleted
+                                | bucket_cell::Error::NoCell
+                                | bucket_cell::Error::Lost(_)
+                                | bucket_cell::Error::Corrupt(_)
+                        )
+                    ) {
+                        self.fail(&writer, failure.clone());
+                        self.wake.notify_one();
+                    }
+                    return Err(failure);
+                }
+                // Discard captures and advance durability watermark ONLY after BOTH WAL sync AND head
+                // attach succeed (review 899 #5283).
                 cell.discard_wal_captures_through(through);
-                return Ok(());
+                self.wal_durable_through.fetch_max(through, std::sync::atomic::Ordering::AcqRel);
+                cell.note_wal_durable(through);
+                Ok(())
             }
+            .await;
+        drop(_append_guard);
+        if wal_head.can_detach() {
+            self.wake.notify_one();
+        }
+        res
+    }
 
-            // Step 2: guarantee `<C>head.wal == Some(wal.id())` BEFORE acknowledging `fsync`!
-            // (Zero bucket requests once already attached; coalesced CAS on first WAL commit.)
-            wal_head.ensure_attached(&writer, wal.id(), through).await?;
-            // Discard captures and advance durability watermark ONLY after BOTH WAL sync AND head
-            // attach succeed (review 899 #5283).
-            cell.discard_wal_captures_through(through);
-            self.wal_durable_through.fetch_max(through, std::sync::atomic::Ordering::AcqRel);
-            Ok(())
+    #[cfg(not(madsim))]
+    async fn write_and_commit_wal_durable<'a, 'cb>(
+        &self,
+        extent: storage_device::ExtentId,
+        slices: &[&[u8]],
+        root: Option<&[u8]>,
+        mut on_durable: Option<&'a mut (dyn FnMut() + Send + 'cb)>,
+    ) -> Result<Option<u64>, (crate::WriteCommitPhase, Failure)>
+    where
+        'cb: 'a,
+    {
+        let Some(wal) = self.options.wal.clone() else {
+            return Ok(None);
+        };
+        if let Some(err) = self.failed() {
+            return Err((crate::WriteCommitPhase::Commit, err));
+        }
+        if self.wal_cold_floor.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return Ok(None);
+        }
+        if wal.max_bytes().is_some_and(|max| wal.budget_used_bytes() >= max) {
+            return Ok(None);
+        }
+        let Some(wal_head) = self.wal_head.get().cloned() else {
+            return Ok(None);
+        };
+        let Some(writer) = self.writer() else {
+            return Ok(None);
+        };
+        let Some(_append_guard) = wal_head.begin_append() else {
+            return Err((crate::WriteCommitPhase::Commit, Failure::msg("the uploader stopped")));
+        };
+        let res = async {
+            let _lock = self.wal_append_lock.lock().await;
+            wal_head.wait_not_detaching().await;
+            if let Some(err) = self.failed() {
+                return Err((crate::WriteCommitPhase::Commit, err));
+            }
+            if !wal_head.is_ready_for_wal(wal.id()) {
+                return Ok(None);
+            }
+            let (dek, key_id) = writer
+                .keys()
+                .try_encrypting()
+                .map_err(|err| (crate::WriteCommitPhase::Commit, Failure::from(err)))?;
+            let synced_through = self
+                .wal_synced_through
+                .load(std::sync::atomic::Ordering::Acquire)
+                .max(self.progress().head_acknowledged);
+            let on_wal_synced = |epoch: u64| {
+                wal_head.note_attached_commit(epoch);
+                self.wal_synced_through.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+                self.wal_durable_through.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+                if let Some(cb) = on_durable.take() {
+                    cb();
+                }
+            };
+            match self
+                .cell()
+                .write_and_commit_overlapped_wal(
+                    extent,
+                    slices,
+                    root,
+                    &wal,
+                    writer.cell(),
+                    writer.epoch(),
+                    (dek.as_ref(), key_id),
+                    synced_through,
+                    on_wal_synced,
+                )
+                .await
+            {
+                Ok(crate::cell::OverlappedWal::Committed(epoch)) => {
+                    self.cell().discard_wal_captures_through(epoch);
+                    Ok(Some(epoch))
+                }
+                Ok(crate::cell::OverlappedWal::Fallback) => Ok(None),
+                Err((phase, err)) => Err((phase, Failure::Local(Arc::new(err)))),
+            }
         }
         .await;
         drop(_append_guard);
@@ -5826,9 +6183,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // still try taking any already-durable earlier WAL prefix first so uploads can release
         // local storage before retrying the flush (review 257 #1405).
         let mut flush_err: Option<Failure> = None;
-        if cell.flush_pending()
-            && let Err(err) = cell.flush().await
-        {
+        let pre_flush_res: Option<Result<(), anyhow::Error>> = if self.options.wal.is_some() {
+            if cell.flush_requeued() || cell.has_unflushed_unprotected_closed_wal() {
+                Some(cell.flush().await)
+            } else if cell.has_unflushed_framed_wal() {
+                Some(cell.flush_framed().await.map(|_| ()))
+            } else {
+                None
+            }
+        } else if cell.flush_pending() {
+            Some(cell.flush().await)
+        } else {
+            None
+        };
+        if let Some(Err(err)) = pre_flush_res {
             if transient_resource(&err) || is_eio(&err) {
                 flush_err = Some(err.into());
             } else {
@@ -5843,6 +6211,27 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             mut waiting_for_background_framer,
             mut deferred_retry,
         } = cell.take_closed_or_pending(room).await?;
+        if self.options.wal.is_some()
+            && closed.is_empty()
+            && !waiting_for_background_framer
+            && !deferred_retry
+            && flush_err.is_none()
+            && cell.has_unflushed_framed_wal()
+        {
+            match cell.flush_framed().await {
+                Ok(true) => {
+                    let next = cell.take_closed_or_pending(room).await?;
+                    closed = next.closed;
+                    waiting_for_background_framer = next.waiting_for_background_framer;
+                    deferred_retry = next.deferred_retry;
+                }
+                Ok(false) => {}
+                Err(err) if transient_resource(&err) || is_eio(&err) => {
+                    flush_err = Some(err.into());
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
         if let Some(err) = flush_err {
             if closed.is_empty() {
                 return Err(err);
@@ -5878,8 +6267,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                     false => cell.start_close_for_upload(true).await?,
                 };
-                cell.flush().await?;
-                let more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
+                if self.options.wal.is_some() {
+                    if cell.has_unflushed_unprotected_closed_wal() {
+                        cell.flush().await?;
+                    } else if closed_now && cell.has_unflushed_framed_wal() {
+                        cell.flush_framed().await?;
+                    }
+                } else {
+                    cell.flush().await?;
+                }
+                let mut more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
+                if self.options.wal.is_some()
+                    && more_ready.closed.is_empty()
+                    && !more_ready.waiting_for_background_framer
+                    && !more_ready.deferred_retry
+                {
+                    if cell.has_unflushed_framed_wal() && cell.flush_framed().await? {
+                        more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
+                    } else if cell.has_unflushed_closed_wal() {
+                        cell.flush().await?;
+                        more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
+                    }
+                }
                 Ok::<_, anyhow::Error>((closed_now, more_ready))
             }
             .await;

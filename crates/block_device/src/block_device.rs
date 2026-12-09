@@ -430,7 +430,7 @@ async fn free(device: &dyn Device, extents: &[ExtentId]) -> Vec<ExtentId> {
 
 /// Payload written alongside a `Root` commit in [`BlockDevice::commit_root_inner`].
 enum CommitPayload<'a> {
-    Tree { plan: &'a Plan, capacity: Option<u64> },
+    Tree { plan: &'a Plan, capacity: Option<u64>, preserve_journal: bool },
     Journal { plan: &'a crate::pages::JournalPlan },
 }
 
@@ -1985,7 +1985,23 @@ impl BlockDevice {
     /// Commits what changed since the last flush (including any batches written via
     /// [`BlockDevice::stage`]), durably, under a single root commit: nothing if nothing did.
     pub fn flush(&self) -> Result<(), Error> {
-        self.flush_inner_sync(None)
+        self.flush_inner_sync(None, None)
+    }
+
+    /// Like [`BlockDevice::flush`], invoking `on_durable` immediately after the new root commit
+    /// becomes durable on the underlying extent device (while `self.inner` is still locked),
+    /// before local writeback, in-memory tree/journal apply, and dying-extent reclamation finish.
+    pub fn flush_with_post_commit(
+        &self,
+        on_durable: impl FnOnce() + storage_device::DeviceSend,
+    ) -> Result<(), Error> {
+        let mut on_durable = Some(on_durable);
+        let mut cb = || {
+            if let Some(f) = on_durable.take() {
+                f();
+            }
+        };
+        self.flush_inner_sync(None, Some(&mut cb))
     }
 
     /// Async variant of [`BlockDevice::flush`] for non-blocking executors (`wasm32`, board 15939).
@@ -1996,7 +2012,7 @@ impl BlockDevice {
     /// Like [`BlockDevice::flush`], atomically committing a new cell `capacity` alongside the new
     /// block-device root in the same extent-store commit (board 15661, hotbed review 429 #2689).
     pub fn flush_with_capacity(&self, capacity: u64) -> Result<(), Error> {
-        self.flush_inner_sync(Some(capacity))
+        self.flush_inner_sync(Some(capacity), None)
     }
 
     /// Async variant of [`BlockDevice::flush_with_capacity`] (board 15939).
@@ -2004,11 +2020,15 @@ impl BlockDevice {
         self.flush_inner_async(Some(capacity)).await
     }
 
-    fn flush_inner_sync(&self, capacity: Option<u64>) -> Result<(), Error> {
+    fn flush_inner_sync(
+        &self,
+        capacity: Option<u64>,
+        on_durable: Option<storage_device::DurableCallback<'_>>,
+    ) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
-        if !block_on(self.flush_commit_async(inner, capacity))? {
+        if !block_on(self.flush_commit_async(inner, capacity, on_durable))? {
             return Ok(());
         }
         // Run `window.map` outside `block_on` so sync `Window` implementations that call
@@ -2028,7 +2048,7 @@ impl BlockDevice {
         );
         let mut inner = self.lock_async().await?;
         let inner = &mut *inner;
-        if !self.flush_commit_async(inner, capacity).await? {
+        if !self.flush_commit_async(inner, capacity, None).await? {
             return Ok(());
         }
         self.maybe_free_dying_async(inner).await;
@@ -2051,37 +2071,43 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         capacity: Option<u64>,
+        mut on_durable: Option<storage_device::DurableCallback<'_>>,
     ) -> Result<bool, Error> {
         // Reclaim any dying batch deferred while earlier `runs_async` snapshots were active
         // before returning early on a clean flush or checking `MAX_LISTED` (review 387 #2328).
         self.maybe_free_dying_async(inner).await;
         let changed = inner.pages.changed();
         if !changed && inner.staged.is_none() && capacity.is_none() {
+            if let Some(cb) = on_durable.take() {
+                cb();
+            }
             return Ok(false);
         }
         let device = &**self.device;
         let version = format_version(device).max(inner.min_write_version);
         let t_plan = crate::Timer::start();
         let mut applied_journal = false;
-        if !changed && inner.staged.is_none() && (version >= 3 || inner.pages.journal().is_empty())
+        if !changed
+            && inner.staged.is_none()
+            && (version >= 3 || inner.pages.journal_entries().is_empty())
         {
             // Capacity-only commit on an otherwise clean device: preserve both the committed
             // radix tree and any committed delta journal without writing new extents (review 452
             // #2892).
-            let current_root = inner.pages.root();
-            let current_journal = inner.pages.journal();
             let empty = inner.pages.empty_plan(version);
             inner.flush_stats.flushes += 1;
             self.commit_root_inner_async(
                 inner,
-                &current_root,
-                &current_journal,
                 &[],
                 version,
-                CommitPayload::Tree { plan: &empty, capacity },
+                CommitPayload::Tree { plan: &empty, capacity, preserve_journal: true },
+                None,
             )
             .await
             .context("flushing the block device")?;
+            if let Some(cb) = on_durable.take() {
+                cb();
+            }
             inner.min_write_version = inner.min_write_version.max(version);
             applied_journal = true;
         } else if changed && inner.staged.is_none() && capacity.is_none() {
@@ -2101,7 +2127,7 @@ impl BlockDevice {
                 inner.flush_stats.flushes += 1;
                 inner.flush_stats.journal_flushes += 1;
                 inner.flush_stats.plan_rest_ns += plan_ns;
-                self.commit_journal_root_async(inner, &jplan, version)
+                self.commit_journal_root_async(inner, &jplan, version, on_durable.take())
                     .await
                     .context("flushing the block device")?;
                 inner.min_write_version = inner.min_write_version.max(version);
@@ -2113,7 +2139,7 @@ impl BlockDevice {
             }
         }
         if !applied_journal {
-            let mut plan = if changed || !inner.pages.journal().is_empty() {
+            let mut plan = if changed || !inner.pages.journal_entries().is_empty() {
                 let (cell, mut next) = (device.cell(), inner.mint);
                 let mint = || {
                     let seq = next;
@@ -2141,7 +2167,7 @@ impl BlockDevice {
                 plan.dead.extend(staged.dead.iter().copied());
             }
             if let Err(err) = self
-                .commit_root_async(inner, &plan, version, capacity)
+                .commit_root_async(inner, &plan, version, capacity, on_durable.take())
                 .await
                 .context("flushing the block device")
             {
@@ -2149,7 +2175,7 @@ impl BlockDevice {
                 return Err(err);
             }
             inner.min_write_version = inner.min_write_version.max(version);
-            if changed || !inner.pages.journal().is_empty() {
+            if changed || !inner.pages.journal_entries().is_empty() {
                 let t_apply = crate::Timer::start();
                 inner.pages.apply(plan);
                 self.tree_epoch.fetch_add(1, Ordering::Release);
@@ -2215,14 +2241,14 @@ impl BlockDevice {
         plan: &Plan,
         version: u32,
         capacity: Option<u64>,
+        on_durable: Option<storage_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         self.commit_root_inner_async(
             inner,
-            &plan.root,
-            &[],
             &plan.dead,
             version,
-            CommitPayload::Tree { plan, capacity },
+            CommitPayload::Tree { plan, capacity, preserve_journal: false },
+            on_durable,
         )
         .await
     }
@@ -2233,14 +2259,14 @@ impl BlockDevice {
         inner: &mut Inner,
         jplan: &crate::pages::JournalPlan,
         version: u32,
+        on_durable: Option<storage_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         self.commit_root_inner_async(
             inner,
-            &jplan.root,
-            &jplan.next_journal,
             &jplan.dead,
             version,
             CommitPayload::Journal { plan: jplan },
+            on_durable,
         )
         .await
     }
@@ -2248,11 +2274,10 @@ impl BlockDevice {
     async fn commit_root_inner_async(
         &self,
         inner: &mut Inner,
-        tree: &TreeRoot,
-        journal: &[JournalEntry],
         plan_dead: &[ExtentId],
         version: u32,
         payload: CommitPayload<'_>,
+        on_durable: Option<storage_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         let device = &**self.device;
         // The last root's list among them: the root this commits names it not.
@@ -2280,15 +2305,11 @@ impl BlockDevice {
             (inner.dying_lists, inner.list) = (carried_lists, named);
             bail!("{} extents dying, past the {MAX_LISTED} a list holds", root_dying.len());
         }
-        let mut root = Root {
-            dying: root_dying.clone(),
-            tree: tree.clone(),
-            journal: journal.to_vec(),
-            ..Root::default()
-        };
         // Too many dying extents for the root, listed in an extent of their own, written with it.
         let mut list = None;
-        if root_dying.len() > DYING_KEPT {
+        let (dying_slice, dying_list): (&[ExtentId], Option<(ExtentId, u64)>) = if root_dying.len()
+            > DYING_KEPT
+        {
             let Some(next_mint) = inner.mint.checked_add(1).filter(|&n| n < u64::MAX) else {
                 // Restore pending reclamation state before failing on sequence exhaustion
                 // (review 310 finding 1813, review 452 finding 2889).
@@ -2298,16 +2319,47 @@ impl BlockDevice {
             };
             let extent = ExtentId::new(device.cell(), inner.mint);
             inner.mint = next_mint;
-            (root.dying, root.dying_list) = (Vec::new(), Some((extent, root_dying.len() as u64)));
             list = Some((extent, format::encode_list(&root_dying, device.block_size() as usize)));
-        }
-        root.minted = inner.mint;
-        let encoded = match root.encode_as(version) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
-                (inner.dying_lists, inner.list) = (carried_lists, named);
-                return Err(error);
+            (&[], Some((extent, root_dying.len() as u64)))
+        } else {
+            (&root_dying, None)
+        };
+        let encoded = {
+            let (tree, journal, skip_mask, extra_journal): (
+                &TreeRoot,
+                &[JournalEntry],
+                u64,
+                Option<&JournalEntry>,
+            ) = match payload {
+                CommitPayload::Tree { plan, preserve_journal: false, .. } => {
+                    (&plan.root, &[], 0, None)
+                }
+                CommitPayload::Tree { preserve_journal: true, .. } => {
+                    (inner.pages.committed_root(), inner.pages.journal_entries(), 0, None)
+                }
+                CommitPayload::Journal { plan } => (
+                    inner.pages.committed_root(),
+                    inner.pages.journal_entries(),
+                    plan.cancelled_mask,
+                    Some(&plan.entry),
+                ),
+            };
+            match Root::encode_parts_as(
+                inner.mint,
+                dying_slice,
+                dying_list,
+                tree,
+                journal,
+                skip_mask,
+                extra_journal,
+                version,
+            ) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
+                    (inner.dying_lists, inner.list) = (carried_lists, named);
+                    return Err(error);
+                }
             }
         };
         let t_write = crate::Timer::start();
@@ -2365,10 +2417,15 @@ impl BlockDevice {
                 listed.context("writing the dying extents' list").map_err(Failure::Writing)?;
             }
             match payload {
-                CommitPayload::Tree { plan, capacity } => {
-                    plan.write_with_capacity(device, Some(&encoded), capacity).await
+                CommitPayload::Tree { plan, capacity, .. } => {
+                    plan.write_with_capacity_and_cb(device, Some(&encoded), capacity, on_durable)
+                        .await
                 }
-                CommitPayload::Journal { plan } => plan.write(device, &encoded).await,
+                CommitPayload::Journal { plan } => {
+                    let dirty_buf =
+                        guard.inner.as_deref().expect("commit guard inner").pages.dirty_buf();
+                    plan.write(device, dirty_buf, &encoded, on_durable).await
+                }
             }
         }
         .await;
@@ -3272,8 +3329,9 @@ mod tests {
         let tree_top_before = blocks.inner.lock_sync().pages.root().top;
         assert!(blocks.inner.lock_sync().pages.journal().is_empty());
 
-        // Single-block in-place overwrite: must go to the delta journal as 1 raw extent of
-        // exactly BLOCK bytes (no radix nodes, no owners trailer), leaving tree.top unchanged.
+        // Single-block in-place overwrite: must go to the delta journal as 1 extent carrying its
+        // raw data block plus its 1-block owners trailer (for zero-copy promotion at checkpoint),
+        // leaving tree.top unchanged.
         let before_extents: BTreeSet<_> = blocks.device().extents().into_iter().collect();
         blocks.write(BLOCK as u64 * 3, &vec![0x21; BLOCK]).unwrap();
         blocks.flush().unwrap();
@@ -3282,10 +3340,11 @@ mod tests {
         assert_eq!(journal.len(), 1);
         let delta_ext = journal[0].extent;
         assert!(!before_extents.contains(&delta_ext));
+        let owner_bytes = format::owner_bytes(1, BLOCK).unwrap();
         assert_eq!(
             blocks.device().extent_len(delta_ext),
-            Some(BLOCK as u64),
-            "delta extent must hold raw data blocks only (no owners trailer)"
+            Some((BLOCK + owner_bytes) as u64),
+            "delta extent must hold raw data blocks plus its owners trailer for zero-copy promotion"
         );
         let after_extents: BTreeSet<_> = blocks.device().extents().into_iter().collect();
         assert_eq!(after_extents.difference(&before_extents).count(), 1);
@@ -3399,6 +3458,96 @@ mod tests {
         let mut check122 = vec![0u8; BLOCK];
         reopened.read(c2 * BLOCK as u64, &mut check122).unwrap();
         assert_eq!(check122, vec![0xCD; BLOCK]);
+    }
+
+    #[test]
+    fn delta_journal_zero_copy_promotion_cancellation_and_post_commit_cb() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let device = FakeDevice::new(4 << 20, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.resize(512 * BLOCK as u64).unwrap();
+        blocks.flush().unwrap();
+
+        let cb_calls = Arc::new(AtomicUsize::new(0));
+        let bump = || {
+            let cb_calls = Arc::clone(&cb_calls);
+            move || {
+                cb_calls.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+
+        // 1. Ascending contiguous writes (exercises zero-copy `dirty_buf` slice path) produce a
+        //    self-owned delta-journal extent (`has_owners == true`) and invoke `on_durable` once.
+        blocks.write(0, &vec![0x11u8; 4 * BLOCK]).unwrap();
+        blocks.flush_with_post_commit(bump()).unwrap();
+        assert_eq!(cb_calls.load(Ordering::Relaxed), 1);
+        let j1 = blocks.inner.lock_sync().pages.journal()[0].extent;
+
+        // 2. Out-of-order writes (chunk 12 before chunk 8 -> exercises `data_in_dirty_buf == false`
+        //    fallback) + another entry at chunk 20..22.
+        blocks.write(12 * BLOCK as u64, &vec![0x22u8; 2 * BLOCK]).unwrap();
+        blocks.write(8 * BLOCK as u64, &vec![0x33u8; 2 * BLOCK]).unwrap();
+        blocks.flush_with_post_commit(bump()).unwrap();
+        assert_eq!(cb_calls.load(Ordering::Relaxed), 2);
+        let j2 = blocks.inner.lock_sync().pages.journal()[1].extent;
+
+        blocks.write(20 * BLOCK as u64, &vec![0x44u8; 2 * BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        let j3 = blocks.inner.lock_sync().pages.journal()[2].extent;
+        assert_eq!(blocks.inner.lock_sync().pages.journal().len(), 3);
+
+        // 3. Overwrite all blocks of middle entry `j2` in one flush to exercise `cancelled_mask`
+        //    in-place compaction + `journal_owner` remapping of `j3` while keeping `j1` intact.
+        blocks.write(8 * BLOCK as u64, &vec![0x55u8; 2 * BLOCK]).unwrap();
+        blocks.write(12 * BLOCK as u64, &vec![0x66u8; 2 * BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        {
+            let inner = blocks.inner.lock_sync();
+            let exts: Vec<ExtentId> = inner.pages.journal().iter().map(|e| e.extent).collect();
+            assert_eq!(exts.len(), 3, "cancelled j2 replaced by new entry");
+            assert_eq!(exts[0], j1);
+            assert_eq!(exts[1], j3);
+            assert!(!exts.contains(&j2));
+        }
+
+        // 4. Trigger a full radix-tree checkpoint (write > MAX_JOURNAL_BLOCKS_PER_ENTRY blocks)
+        //    with `on_durable` callback: self-owned journal extents (`j1`, `j3`) must be promoted
+        //    zero-copy into the radix tree (still present in `device.extents()`!) and `on_durable`
+        //    must fire once on the checkpoint path too.
+        blocks
+            .write(
+                100 * BLOCK as u64,
+                &vec![0x77u8; (format::MAX_JOURNAL_BLOCKS_PER_ENTRY as usize + 4) * BLOCK],
+            )
+            .unwrap();
+        blocks.flush_with_post_commit(bump()).unwrap();
+        assert_eq!(cb_calls.load(Ordering::Relaxed), 3);
+        assert!(blocks.inner.lock_sync().pages.journal().is_empty());
+        let live_extents = {
+            let inner = blocks.inner.lock_sync();
+            block_on(inner.pages.extents(&**blocks.device)).unwrap()
+        };
+        assert!(live_extents.contains(&j1), "j1 should be promoted zero-copy into the radix tree");
+        assert!(live_extents.contains(&j3), "j3 should be promoted zero-copy into the radix tree");
+        assert!(!live_extents.contains(&j2), "cancelled j2 must not be live in radix tree");
+
+        // 5. Reopen from snapshot, verify structural integrity and every written region.
+        let reopened =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        reopened.check().unwrap();
+        assert_eq!(reopened.device().extents(), reopened.extents().unwrap());
+        let mut buf = vec![0u8; 4 * BLOCK];
+        reopened.read(0, &mut buf).unwrap();
+        assert_eq!(buf, vec![0x11u8; 4 * BLOCK]);
+        let mut buf2 = vec![0u8; 2 * BLOCK];
+        reopened.read(8 * BLOCK as u64, &mut buf2).unwrap();
+        assert_eq!(buf2, vec![0x55u8; 2 * BLOCK]);
+        reopened.read(12 * BLOCK as u64, &mut buf2).unwrap();
+        assert_eq!(buf2, vec![0x66u8; 2 * BLOCK]);
+        reopened.read(20 * BLOCK as u64, &mut buf2).unwrap();
+        assert_eq!(buf2, vec![0x44u8; 2 * BLOCK]);
     }
 
     #[test]

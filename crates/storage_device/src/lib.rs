@@ -126,6 +126,12 @@ pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
 pub type DeviceFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
+/// cladefs: target-conditional post-durable callback for [`Device::write_slices_with_post_durable`].
+#[cfg(not(target_family = "wasm"))]
+pub type DurableCallback<'a> = &'a mut (dyn FnMut() + Send);
+#[cfg(target_family = "wasm")]
+pub type DurableCallback<'a> = &'a mut dyn FnMut();
+
 #[cfg_attr(not(target_family = "wasm"), async_trait)]
 #[cfg_attr(target_family = "wasm", async_trait(?Send))]
 /// Device is an abstract representation of an underlying block device.
@@ -218,6 +224,24 @@ pub trait Device: DeviceSend + DeviceSync {
             at += slice.len();
         }
         self.write_with_opts(extent, offset, buffer.as_ref(), write_opts).await
+    }
+
+    /// Like [`Device::write_slices_with_opts`], invoking `on_durable` immediately after the
+    /// commit barrier becomes durable on disk (before local writeback/apply completes), when
+    /// supported. Defaults to running `on_durable` after [`Device::write_slices_with_opts`].
+    async fn write_slices_with_post_durable(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        slices: &[&[u8]],
+        write_opts: WriteOptions<'_>,
+        on_durable: Option<DurableCallback<'_>>,
+    ) -> Result<(), Error> {
+        self.write_slices_with_opts(extent, offset, slices, write_opts).await?;
+        if let Some(cb) = on_durable {
+            cb();
+        }
+        Ok(())
     }
 
     /// The cell whose extents the filesystem on the device mints: the first half of their IDs.

@@ -134,8 +134,13 @@ pub struct OsWalStore {
     spares: Arc<Mutex<Vec<PathBuf>>>,
     /// Counter for fresh spare filenames.
     next_spare_id: std::sync::atomic::AtomicU64,
-    /// Serializes mutating WAL disk operations (`write_aligned`, `sync_data`, segment creation,
-    /// and segment removal/recycling) across concurrent tasks (review 932 #5397).
+    /// Deduplicates concurrent background `replenish_spares` tasks so rapid segment rolls never
+    /// zero multiple 64 MiB spare files in parallel against foreground `RWF_DSYNC` commits.
+    replenishing: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes mutating WAL disk operations on active/creating segments (`write_aligned`,
+    /// `sync_data`, and segment creation) across concurrent tasks (review 932 #5397). Closed
+    /// segment removal/recycling operates on disjoint older files under `PosixWal::reclaim_lock`
+    /// and does not take this fence so foreground `fsync` never stalls behind `sync_dir`.
     io_fence: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -223,6 +228,7 @@ impl OsWalStore {
             lock: Arc::new(lock),
             spares: Arc::new(Mutex::new(spares)),
             next_spare_id: std::sync::atomic::AtomicU64::new(max_spare.saturating_add(1)),
+            replenishing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             io_fence: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -857,7 +863,6 @@ impl WalStore for OsWalStore {
     fn remove_segment(&self, seq: u64) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
             let path = self.dir.join(segment_filename(seq));
-            let _guard = self.io_fence.lock().await;
             match host_fs::aio::remove_file(&path).await {
                 Ok(()) => host_fs::aio::sync_dir(&self.dir).await,
                 // Finish the directory sync barrier even when retrying after a previous unlink
@@ -884,17 +889,14 @@ impl WalStore for OsWalStore {
         let src = self.dir.join(segment_filename(seq));
         let dest = self.dir.join(format!("{PREALLOC_PREFIX}{id:020}.wal"));
         Box::pin(async move {
-            let recycled = {
-                let _guard = self.io_fence.lock().await;
-                if host_fs::aio::exists(&src).await?
-                    && host_fs::aio::metadata(&src).await?.len() == segment_bytes
-                {
-                    host_fs::aio::rename(&src, &dest).await?;
-                    host_fs::aio::sync_dir(&self.dir).await?;
-                    true
-                } else {
-                    false
-                }
+            let recycled = if host_fs::aio::exists(&src).await?
+                && host_fs::aio::metadata(&src).await?.len() == segment_bytes
+            {
+                host_fs::aio::rename(&src, &dest).await?;
+                host_fs::aio::sync_dir(&self.dir).await?;
+                true
+            } else {
+                false
             };
             if recycled {
                 self.spares.lock().unwrap().push(dest);
@@ -911,6 +913,16 @@ impl WalStore for OsWalStore {
         target_spares: usize,
     ) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
+            if self.replenishing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(());
+            }
+            struct Reset(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    self.0.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _reset = Reset(Arc::clone(&self.replenishing));
             loop {
                 let current = self.spares.lock().unwrap().len();
                 if current >= target_spares {

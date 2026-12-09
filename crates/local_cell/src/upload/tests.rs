@@ -4054,3 +4054,150 @@ async fn wal_max_bytes_nudges_idle_pinning_cell_uploader() {
     uploader_a.close().await;
     cell_a.close().await.unwrap();
 }
+
+/// Verifies the WAL-first overlapped commit fast path (`write_and_commit_wal_durable`), its
+/// fallback preconditions, lossless `wal_captures` preservation on transient WAL sync error,
+/// `flush_framed` zero-raw-sync retirement, and full crash recovery from the POSIX WAL.
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread")]
+async fn wal_first_overlapped_commit_fallbacks_retry_and_flush_framed() {
+    use crate::posix_wal::{MemWalStore, PosixWal, WalOptions};
+    use bucket_cell::layout::CellId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let memory = bucket_cell::fetch::Memory::new();
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::Host::new(
+            bucket_cell::keys::testing::host_kms(),
+            memory.keys().clone(),
+        ),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let store = MemWalStore::new();
+    let wal_opts =
+        WalOptions { segment_bytes: 128 * 1024, preallocate_segments: 0, max_bytes: None };
+    let wal = PosixWal::open_with_store(store.clone(), wal_opts).await.unwrap();
+
+    let cell_id = CellId { tenant: 0, id: 202 };
+    let dir = MemDir::new();
+    LocalCell::make(
+        &dir,
+        Description { block_size: 4096, capacity: 1 << 30, cell: cell_id },
+        Some("memory:///cells"),
+        Some(bucket_cell::cell::Kind::Disk),
+    )
+    .unwrap();
+    lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
+
+    let opts = Options {
+        token: 5,
+        interval: Duration::from_secs(3600),
+        filling_wait: Duration::from_secs(30),
+        upload_closed: false,
+        wal: Some(wal.clone()),
+        ..Options::default()
+    };
+    let (cell, uploader) = open(
+        LocalCell::recover_unmade(dir).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, opts),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell.made().unwrap();
+
+    // Commit 1 via sequential path attaches `<C>head.wal = Some(wal.id())` so subsequent
+    // overlapped commits hit the attached fast path.
+    let e1 = ExtentId::new(cell_id.id, 1);
+    cell.write(e1, 0, &vec![0x11u8; 4096]).await.unwrap();
+    cell.commit_ordered(Some(b"r1")).await.unwrap();
+    uploader.make_wal_durable(cell.last_commit().unwrap()).await.unwrap();
+
+    // 1. Happy path: multi-slice write + commit invokes `on_durable` once, updates LocalCell,
+    //    and records WAL durability (`!cell.durable_pending()`).
+    let e2 = ExtentId::new(cell_id.id, 2);
+    let part_a = vec![0x22u8; 4096];
+    let part_b = vec![0x33u8; 4096];
+    let slices: [&[u8]; 2] = [&part_a, &part_b];
+    let cb_hits = Arc::new(AtomicUsize::new(0));
+    let mut cb = || {
+        cb_hits.fetch_add(1, Ordering::Relaxed);
+    };
+    let epoch2 = uploader
+        .write_and_commit_wal_durable(e2, &slices, Some(b"r2"), Some(&mut cb))
+        .await
+        .unwrap()
+        .expect("attached single-extent commit must take overlapped WAL fast path");
+    assert_eq!(cb_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(epoch2, cell.last_commit().unwrap());
+    assert!(!cell.durable_pending());
+    let mut got = vec![0u8; 8192];
+    cell.read(e2, 0, &mut got).unwrap();
+    assert_eq!(&got[..4096], &part_a[..]);
+    assert_eq!(&got[4096..], &part_b[..]);
+    assert_eq!(cell.root().unwrap(), b"r2");
+
+    // 2. Fallback when payload exceeds single-frame size -> returns Ok(None) untouched.
+    let e3_big = ExtentId::new(cell_id.id, 3);
+    let big = vec![0x44u8; 160 * 1024];
+    let big_slices: [&[u8]; 1] = [&big];
+    assert_eq!(
+        uploader
+            .write_and_commit_wal_durable(e3_big, &big_slices, Some(b"r-big"), None)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(cell.last_commit().unwrap(), epoch2);
+
+    // 3. Fallback when an extent is already open -> returns Ok(None) without losing the open write.
+    let e3_open = ExtentId::new(cell_id.id, 3);
+    cell.write(e3_open, 0, &vec![0x55u8; 4096]).await.unwrap();
+    let e4 = ExtentId::new(cell_id.id, 4);
+    let p4 = vec![0x66u8; 4096];
+    let s4: [&[u8]; 1] = [&p4];
+    assert_eq!(
+        uploader.write_and_commit_wal_durable(e4, &s4, Some(b"r-skip"), None).await.unwrap(),
+        None
+    );
+    cell.commit_ordered(Some(b"r3")).await.unwrap();
+    uploader.make_wal_durable(cell.last_commit().unwrap()).await.unwrap();
+
+    // 4. Transient WAL sync failure on the overlapped path preserves the commit in `wal_captures`
+    //    so a subsequent `make_wal_durable` retries and succeeds losslessly.
+    let e5 = ExtentId::new(cell_id.id, 5);
+    let p5 = vec![0x77u8; 4096];
+    let s5: [&[u8]; 1] = [&p5];
+    store.fail_next_sync("injected transient wal sync error");
+    let err = uploader
+        .write_and_commit_wal_durable(e5, &s5, Some(b"r5"), Some(&mut cb))
+        .await
+        .expect_err("injected WAL error must fail overlapped commit");
+    assert_eq!(err.0, crate::WriteCommitPhase::Commit);
+    assert_eq!(cb_hits.load(Ordering::Relaxed), 1, "on_durable must not fire on WAL failure");
+    let epoch5 = cell.last_commit().unwrap();
+    uploader.make_wal_durable(epoch5).await.unwrap();
+    assert!(!cell.durable_pending());
+
+    // 5. Close segment + wait for background framing to reach `Phase::Closed`, then `flush_framed()`
+    //    retires WAL-durable framed commits cleanly without raw/log sync and uploads every extent
+    //    (`e1`, `e2`, `e3_open`, `e5`) to the bucket.
+    cell.close_now().await.unwrap();
+    let framed = cell.flush_framed().await.unwrap();
+    assert!(framed, "WAL-durable framed segment must retire via flush_framed");
+    assert!(!cell.flush_pending(), "flush_framed must advance durability.local()");
+    uploader.uploaded(epoch5).await.unwrap();
+
+    let recovered = bucket_cell::recovery::recover(&*bucket, cell_id, None).await.unwrap();
+    assert_eq!(recovered.state.root.as_deref(), Some(&b"r5"[..]));
+    assert!(recovered.state.extents.contains_key(&e2));
+    assert!(recovered.state.extents.contains_key(&e5));
+
+    uploader.close().await;
+    cell.close().await.unwrap();
+}

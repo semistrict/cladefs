@@ -1897,10 +1897,122 @@ impl OpenCell {
         self.make_uploaded().await
     }
 
-    /// Whether commits ordered are not local yet: waiting for [`OpenCell::flush`], or taken
-    /// by a flush in flight, which it waits for.
+    /// Writes `slices` at offset 0 of `extent` and immediately commits `root` (and optional
+    /// `capacity`) at `Commit::Ordered` durability (POSIX WAL when `waits_for_wal()`).
+    ///
+    /// Holding `LocalCell`'s commit lock and write gate across both steps guarantees `slices` are
+    /// the exact plaintext of `extent`, allowing the WAL encoder to copy them directly without
+    /// reading and AES-XTS decrypting `extent` back from `LocalCell`.
+    pub async fn write_and_commit_ordered(
+        &self,
+        extent: ExtentId,
+        slices: &[&[u8]],
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
+        self.write_and_commit_ordered_with_cb(extent, slices, root, capacity, None).await
+    }
+
+    pub async fn write_and_commit_ordered_with_cb(
+        &self,
+        extent: ExtentId,
+        slices: &[&[u8]],
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        #[cfg_attr(madsim, allow(unused_mut))] mut on_durable: Option<&mut (dyn FnMut() + Send)>,
+    ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
+        let span = trace::Span::start("store.commit");
+        span.set_cell(self.cell());
+        let level = if self.waits_for_wal() { "wal" } else { "ordered" };
+        span.set(trace::LEVEL, level);
+        let mut phase = local_cell::WriteCommitPhase::Write;
+        let res = span
+            .run_async(async {
+                let admitted = self.admit(Changing::Contents)?;
+                if capacity.is_some() {
+                    phase = local_cell::WriteCommitPhase::Commit;
+                    let _ = self.admit(Changing::Capacity)?;
+                    phase = local_cell::WriteCommitPhase::Write;
+                }
+                let _opening = self.opening.read(&self.halt).await?;
+                let started = std::time::Instant::now();
+                #[cfg(not(madsim))]
+                if capacity.is_none()
+                    && let Some(uploader) = self.uploader.as_ref()
+                    && uploader.waits_for_wal()
+                {
+                    phase = local_cell::WriteCommitPhase::Commit;
+                    self.within_lag().await?;
+                    phase = local_cell::WriteCommitPhase::Write;
+                    let overlapped = std::time::Instant::now();
+                    let cb_opt = on_durable.as_deref_mut();
+                    match uploader.write_and_commit_wal_durable(extent, slices, root, cb_opt).await
+                    {
+                        Ok(Some(_epoch)) => {
+                            stats::add_since(Counter::CommitWaitNs, overlapped);
+                            stats::count_since(Counter::Commits, Counter::CommitNs, started);
+                            return Ok(());
+                        }
+                        Ok(None) => {}
+                        Err((err_phase, err)) => {
+                            phase = err_phase;
+                            return Err(upload_errno(err));
+                        }
+                    }
+                }
+                let committing = std::time::Instant::now();
+                let res = admitted
+                    .local()
+                    .write_and_commit_ordered(extent, slices, root, capacity)
+                    .await
+                    .map_err(|(err_phase, err)| {
+                        phase = err_phase;
+                        errno(err)
+                    })?;
+                stats::add_since(Counter::CommitStoreNs, committing);
+                phase = local_cell::WriteCommitPhase::Commit;
+                let waiting = std::time::Instant::now();
+                let waited = async {
+                    if let Some(uploader) = self.uploader.as_ref()
+                        && uploader.waits_for_wal()
+                    {
+                        let hint = res.exact_plaintext.then_some((extent, slices));
+                        upload_wait(res.epoch)
+                            .run_async(uploader.make_wal_durable_with_hint(res.epoch, hint))
+                            .await
+                            .map_err(upload_errno)?;
+                    }
+                    self.within_lag().await
+                }
+                .await;
+                stats::add_since(Counter::CommitWaitNs, waiting);
+                stats::count_since(Counter::Commits, Counter::CommitNs, started);
+                if waited.is_ok()
+                    && let Some(cb) = on_durable
+                {
+                    cb();
+                }
+                waited
+            })
+            .await;
+        res.map_err(|e| (phase, e))
+    }
+
+    /// Whether commits ordered are not yet durable on the host (local disk or POSIX WAL): waiting
+    /// for [`OpenCell::flush`], or taken by a flush in flight, which it waits for.
     pub fn flush_pending(&self) -> bool {
-        self.local.flush_pending()
+        if self.waits_for_wal() { self.local.durable_pending() } else { self.local.flush_pending() }
+    }
+
+    /// Whether periodic background local flushing (`flush_behind`) still has work for this cell.
+    /// Commits already durable (or currently mid-append within `grace`) on the host-shared POSIX
+    /// WAL do not need periodic open-segment `fdatasync`s while the open segment is still filling.
+    pub fn background_flush_pending(&self, grace: std::time::Duration) -> bool {
+        if self.waits_for_wal() {
+            self.local.background_flush_pending_wal(grace)
+        } else {
+            self.local.flush_pending()
+        }
     }
 
     /// cladefs: a listener told once a commit is ordered after it was made

@@ -1255,6 +1255,13 @@ impl<F> Uncommitted<F> {
         self.open.is_empty() && self.changes.is_empty() && self.capacity.is_none()
     }
 
+    /// Returns `true` if no extents are open, no capacity change is staged, and every staged
+    /// change (if any) is `Change::Free`.
+    #[cfg(not(madsim))]
+    pub fn only_frees(&self) -> bool {
+        self.open.is_empty() && self.capacity.is_none() && self.changes.len() == self.freed_count
+    }
+
     /// cladefs: how many extents open are in raw files of their own, each holding one open
     /// (board 12555).
     pub fn own(&self) -> usize {

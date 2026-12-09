@@ -38,7 +38,7 @@ use format::{
     BATCH_HEADER_LEN, BatchHeader, ChunkKind, ENTRY_HEADER_LEN, EntryWire, MAX_BATCH_FRAME_BYTES,
     MAX_CHUNK_PLAINTEXT_BYTES, PredecessorInfo, SECTOR_SIZE, SegmentHeader, Superblock,
     align_up_sector, encode_batch_frame_aligned, open_entry_chunk, scan_batch_frame_meta,
-    seal_entry_chunks_owned, seal_reset_entry, seal_stream_entry, validate_segment_bytes,
+    seal_entry_chunks_owned, seal_reset_entry, validate_segment_bytes,
 };
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
@@ -701,6 +701,24 @@ impl PosixWal {
         self.preallocate_segments.min(max_segs.saturating_sub(live_segs))
     }
 
+    /// Cap on how many released closed segments [`Self::reclaim_eligible_segments`] recycles into
+    /// the spare pool (zero-cost `rename` of already-materialized files) instead of unlinking and
+    /// later paying 64 MiB of `O_DIRECT` zero writes in `replenish_spares`.
+    fn effective_recycle_target(&self) -> usize {
+        if self.preallocate_segments == 0 {
+            return 0;
+        }
+        let desired = self.preallocate_segments.max(6);
+        let Some(max_bytes) = self.max_bytes else {
+            return desired;
+        };
+        let max_segs = usize::try_from(max_bytes / self.segment_bytes).unwrap_or(usize::MAX);
+        let meta = self.meta.lock().unwrap();
+        let live_segs =
+            meta.closed_segments.len().saturating_add(usize::from(meta.has_active_segment));
+        desired.min(max_segs.saturating_sub(live_segs))
+    }
+
     /// Registers a per-cell cold-upload flush callback invoked whenever this WAL approaches or
     /// reaches [`Self::max_bytes`] and `cell` is pinning the oldest closed segment.
     pub fn register_flush_waker(
@@ -785,6 +803,14 @@ impl PosixWal {
         self.max_chunk_bytes
     }
 
+    /// Maximum single aligned batch frame byte size accepted by this WAL's segments.
+    pub fn max_single_frame_bytes(&self) -> usize {
+        usize::try_from(
+            self.segment_bytes.saturating_sub(SECTOR_SIZE as u64).min(MAX_BATCH_FRAME_BYTES as u64),
+        )
+        .unwrap_or(MAX_BATCH_FRAME_BYTES)
+    }
+
     /// Maximum extent slice data length for one [`ChunkKind::StreamPart`] record, leaving headroom
     /// for `WalCommitPayload::ExtentSlice` serialization metadata within one segment.
     pub fn max_stream_slice_bytes(&self) -> usize {
@@ -840,7 +866,7 @@ impl PosixWal {
         payload: &WalCommitPayload,
     ) -> Result<EntryWire, FormatError> {
         let plain = payload.encode()?;
-        seal_stream_entry(
+        format::seal_stream_entry_owned(
             self.wal_id,
             cell,
             head_epoch,
@@ -849,7 +875,35 @@ impl PosixWal {
             salt,
             kind,
             part_idx,
-            &plain,
+            plain,
+            self.max_chunk_bytes,
+        )
+    }
+
+    /// Seals one already-encoded owned [`ChunkKind::StreamPart`] or [`ChunkKind::StreamEnd`]
+    /// payload in place without copying.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_stream_entry_owned(
+        &self,
+        cell: CellId,
+        head_epoch: u64,
+        commit_seq: u64,
+        (dek, key_id): (&Secret, KeyId),
+        salt: Salt,
+        kind: ChunkKind,
+        part_idx: u32,
+        plaintext: Vec<u8>,
+    ) -> Result<EntryWire, FormatError> {
+        format::seal_stream_entry_owned(
+            self.wal_id,
+            cell,
+            head_epoch,
+            commit_seq,
+            (dek, key_id),
+            salt,
+            kind,
+            part_idx,
+            plaintext,
             self.max_chunk_bytes,
         )
     }
@@ -1267,6 +1321,215 @@ impl PosixWal {
         Ok(true)
     }
 
+    /// Appends one pre-encoded, pre-sealed [`format::PrebuiltFullFrame`] directly into the active
+    /// WAL segment when uncontended (zero intermediate `Vec<u8>` allocations or payload copies),
+    /// or extracts its [`EntryWire`] into the group-commit queue when another writer is active.
+    pub async fn append_prebuilt_frame(
+        self: &Arc<Self>,
+        frame: format::PrebuiltFullFrame,
+    ) -> Result<(), WalError> {
+        let aligned = frame.buf.bytes().len() as u64;
+        let max_single_frame = self.max_single_frame_bytes() as u64;
+        if aligned > max_single_frame {
+            return Err(FormatError::Corrupt(format!(
+                "WAL entry requires {aligned} aligned bytes, exceeding single-frame limit \
+                 {max_single_frame}"
+            ))
+            .into());
+        }
+        enum Role {
+            Writer(format::PrebuiltFullFrame),
+            Waiter(oneshot::Receiver<Result<(), WalError>>),
+        }
+        let role = {
+            let mut q = self.queue.lock().unwrap();
+            if q.closed {
+                return Err(WalError::Closed);
+            }
+            if !q.leader_active {
+                q.leader_active = true;
+                Role::Writer(frame)
+            } else {
+                let wire = frame.into_entry_wire()?;
+                let (tx, rx) = oneshot::channel();
+                q.pending.push(PendingAppend { entries: vec![wire], done: tx });
+                Role::Waiter(rx)
+            }
+        };
+        let frame = match role {
+            Role::Writer(frame) => frame,
+            Role::Waiter(rx) => {
+                return match rx.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(err),
+                    Err(oneshot::Canceled) => {
+                        if self.queue.lock().unwrap().closed {
+                            Err(WalError::Closed)
+                        } else {
+                            Err(WalError::Sync("WAL group-commit writer cancelled".into()))
+                        }
+                    }
+                };
+            }
+        };
+        let mut guard = LeaderGuard { wal: Arc::clone(self), armed: true, allow_handoff: true };
+        let my_result = self.write_and_sync_prebuilt(frame).await;
+        let has_pending = {
+            let mut q = self.queue.lock().unwrap();
+            if q.pending.is_empty() {
+                q.leader_active = false;
+                guard.armed = false;
+                false
+            } else {
+                true
+            }
+        };
+        if has_pending {
+            guard.armed = false;
+            let handoff = LeaderGuard { wal: Arc::clone(self), armed: true, allow_handoff: false };
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let wal = Arc::clone(self);
+                rt.spawn(async move {
+                    wal.run_leader_loop(handoff).await;
+                });
+            } else {
+                Arc::clone(self).run_leader_loop(handoff).await;
+            }
+        }
+        my_result
+    }
+
+    async fn write_and_sync_prebuilt(
+        self: &Arc<Self>,
+        mut frame: format::PrebuiltFullFrame,
+    ) -> Result<(), WalError> {
+        let mut rolled = false;
+        let published_active;
+        let frame_bytes = frame.buf.bytes().len() as u64;
+        let frame_sectors = (frame.buf.bytes().len() / SECTOR_SIZE) as u64;
+        {
+            let mut st = self.active.lock().await;
+            published_active = self.ensure_active_segment(&mut st).await?;
+            if st.roll_on_next {
+                self.roll_segment(&mut st).await?;
+                rolled = true;
+            }
+            let remaining_bytes = self
+                .segment_bytes
+                .saturating_sub(st.active_sector.saturating_mul(SECTOR_SIZE as u64));
+            if frame_bytes > remaining_bytes {
+                if remaining_bytes >= self.segment_bytes.saturating_sub(SECTOR_SIZE as u64) {
+                    return Err(FormatError::Corrupt(
+                        "WAL entry exceeds empty segment capacity".into(),
+                    )
+                    .into());
+                }
+                self.roll_segment(&mut st).await?;
+                rolled = true;
+            }
+            let batch_seq = st.next_batch_seq;
+            let active_seq = st.active_seq;
+            let header_crc = frame.stamp_batch_header(self.wal_id, active_seq, batch_seq)?;
+            let write_offset = st.active_sector * SECTOR_SIZE as u64;
+            let active_file = Arc::clone(
+                st.active_file.as_ref().expect("ensure_active_segment initialized active_file"),
+            );
+            let format::PrebuiltFullFrame {
+                buf,
+                cell,
+                head_epoch,
+                commit_seq,
+                key_id,
+                salt,
+                entry_len,
+                ..
+            } = frame;
+            st.roll_on_next = true;
+            active_file.write_aligned_and_sync(write_offset, buf).await?;
+            st.roll_on_next = false;
+
+            st.active_sector += frame_sectors;
+            st.active_last_crc = header_crc;
+            st.next_batch_seq = st.next_batch_seq.saturating_add(1);
+            let slot = st.active_cells_max.entry(cell).or_insert(0);
+            *slot = (*slot).max(commit_seq);
+
+            let part = RecoveredPart {
+                seg_seq: active_seq,
+                entry_offset: write_offset + BATCH_HEADER_LEN as u64,
+                entry_len,
+                commit_seq,
+                kind: ChunkKind::Full,
+                part_idx: 0,
+                key_id,
+                salt,
+            };
+            {
+                let mut meta = self.meta.lock().unwrap();
+                let meta = &mut *meta;
+                let _completed = index_wal_part(
+                    cell,
+                    head_epoch,
+                    part,
+                    &mut meta.live_partials,
+                    &mut meta.recovered,
+                    false,
+                );
+                meta.active_used_bytes =
+                    st.active_sector.saturating_sub(1).saturating_mul(SECTOR_SIZE as u64);
+                meta.total_batches_synced = meta.total_batches_synced.saturating_add(1);
+                meta.total_entries_synced = meta.total_entries_synced.saturating_add(1);
+            }
+        }
+        self.finish_post_sync(published_active, false, rolled).await;
+        Ok(())
+    }
+
+    async fn finish_post_sync(
+        self: &Arc<Self>,
+        published_active: bool,
+        reset_any: bool,
+        rolled: bool,
+    ) {
+        if reset_any || published_active {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let wal = Arc::clone(self);
+                handle.spawn(async move {
+                    wal.reclaim_eligible_segments().await;
+                });
+            } else {
+                self.reclaim_eligible_segments().await;
+            }
+        }
+        if rolled {
+            if let Some(max_bytes) = self.max_bytes
+                && self.budget_used_bytes() >= max_bytes / 2
+            {
+                let _nudged = self.nudge_pinning_cells();
+            }
+            // Only replenish up to 1 fresh spare via `prezero_file_sync` on a roll: steady-state
+            // rolls rely on `reclaim_eligible_segments` recycling already-materialized closed
+            // segments in 40 us via `rename` instead of writing 64 MiB/s of zeros against active
+            // `RWF_DSYNC` commits.
+            let target = self.effective_spare_target().min(1);
+            if target > 0 {
+                let store = self.store.clone();
+                let seg_bytes = self.segment_bytes;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        if let Err(err) = store.replenish_spares(seg_bytes, target).await {
+                            log::warn!(
+                                "cladefs: replenishing spare POSIX WAL segments failed: {err}"
+                            );
+                        }
+                    });
+                } else if let Err(err) = store.replenish_spares(seg_bytes, target).await {
+                    log::warn!("cladefs: replenishing spare POSIX WAL segments failed: {err}");
+                }
+            }
+        }
+    }
+
     /// Writes a single uncontended caller's entries directly without allocating `PendingAppend`.
     async fn write_and_sync_entries(
         self: &Arc<Self>,
@@ -1459,48 +1722,7 @@ impl PosixWal {
             }
         }
 
-        if reset_any || published_active {
-            // Reclaim eligible closed segments asynchronously off the fsync critical path so
-            // group-commit replies never stall behind `reclaim_lock` or `unlink`/`sync_dir`
-            // (PR #12 review).
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let wal = Arc::clone(self);
-                handle.spawn(async move {
-                    wal.reclaim_eligible_segments().await;
-                });
-            } else {
-                self.reclaim_eligible_segments().await;
-            }
-        }
-
-        if rolled {
-            if let Some(max_bytes) = self.max_bytes
-                && self.budget_used_bytes() >= max_bytes / 2
-            {
-                // Proactively wake cells pinning the oldest closed segment once WAL usage crosses
-                // 50% of `max_bytes` so cold uploads drain before writers hit the hard budget.
-                let _nudged = self.nudge_pinning_cells();
-            }
-            let target = self.effective_spare_target();
-            if target > 0 {
-                let store = self.store.clone();
-                let seg_bytes = self.segment_bytes;
-                // Pre-allocate spares asynchronously when a Tokio/MadSim runtime is available;
-                // otherwise replenish inline.
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        // Best-effort background spare preallocation; segment roll falls back to direct create.
-                        if let Err(err) = store.replenish_spares(seg_bytes, target).await {
-                            log::warn!(
-                                "cladefs: replenishing spare POSIX WAL segments failed: {err}"
-                            );
-                        }
-                    });
-                } else if let Err(err) = store.replenish_spares(seg_bytes, target).await {
-                    log::warn!("cladefs: replenishing spare POSIX WAL segments failed: {err}");
-                }
-            }
-        }
+        self.finish_post_sync(published_active, reset_any, rolled).await;
         Ok(())
     }
 
@@ -1666,7 +1888,7 @@ impl PosixWal {
                 }
                 oldest.seq
             };
-            let target_spares = self.effective_spare_target();
+            let target_spares = self.effective_recycle_target();
             match self
                 .store
                 .recycle_or_remove_segment(next_seq, self.segment_bytes, target_spares)
@@ -2822,6 +3044,22 @@ impl WalHeadController {
             self.inner.lock().unwrap().state,
             AttachState::Attached | AttachState::Detaching | AttachState::Unknown
         )
+    }
+
+    /// Returns `true` if the bucket head is currently `Attached` to `wal_id` and no leading
+    /// `Reset` entry is required before appending a new commit.
+    pub fn is_ready_for_wal(&self, wal_id: [u8; 16]) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.state == AttachState::Attached
+            && inner.attached_wal == Some(wal_id)
+            && !inner.needs_reset
+    }
+
+    /// Advances `max_wal_commit` for an already-attached WAL commit (caller holds an
+    /// `AppendGuard` and verified [`Self::is_ready_for_wal`]).
+    pub fn note_attached_commit(&self, commit_epoch: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.max_wal_commit = inner.max_wal_commit.max(commit_epoch);
     }
 
     /// Returns the currently attached WAL UUIDv7 if `<C>head.wal` is (or may be) set.

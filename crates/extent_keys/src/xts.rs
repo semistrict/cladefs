@@ -5,26 +5,38 @@
 //! cladefs's own: AES-256-XTS (IEEE 1619-2007, without ciphertext stealing), the cipher a cell's
 //! raw files are encrypted with a sector at a time (backlog doc-16, TASK-411.5): an open segment's,
 //! and a large extent's own, read back by offset until they are framed, need a cipher that keeps
-//! lengths and reads any sector alone. aws-lc-rs has none; this is Fuchsia's `storage_xts` (as
-//! Fxfs's own `fxfs-crypto` uses it) over RustCrypto's `aes`, both already in the workspace.
+//! lengths and reads any sector alone. Under `feature = "crypto"`, this uses `aws-lc-sys`'s
+//! hardware-accelerated `EVP_aes_256_xts()`; otherwise it falls back to Fuchsia's `storage_xts`
+//! over RustCrypto's `aes`.
 
 use crate::{Salt, Secret};
+#[cfg(not(feature = "crypto"))]
 use aes::Aes256;
+#[cfg(not(feature = "crypto"))]
 use aes::cipher::{BlockCipherDecrypt as _, BlockCipherEncrypt as _, KeyInit as _};
+#[cfg(not(feature = "crypto"))]
 use storage_xts::{Tweak, XtsInPlaceProcessor};
+#[cfg(any(test, not(feature = "crypto")))]
 use zerocopy::IntoBytes as _;
+#[cfg(feature = "crypto")]
+use zeroize::Zeroizing;
 
 /// The bytes of a sector: what [`Xts::encrypt`] and [`Xts::decrypt`] take whole, each numbered by
 /// its place, which is its tweak.
 pub const SECTOR: usize = 4096;
 
 /// The bytes of an AES block, which a data unit's length is a multiple of.
+#[cfg(any(test, not(feature = "crypto")))]
 const BLOCK: usize = 16;
 
 /// AES-256-XTS under a key of two halves, AES-256's each: one encrypts the data, the other the
-/// tweak, each data unit's number (IEEE 1619-2007, 5.1). Its key schedules are zeroed when dropped.
+/// tweak, each data unit's number (IEEE 1619-2007, 5.1). Its key material is zeroed when dropped.
 pub struct Xts {
+    #[cfg(feature = "crypto")]
+    key: Zeroizing<[u8; 64]>,
+    #[cfg(not(feature = "crypto"))]
     data: Aes256,
+    #[cfg(not(feature = "crypto"))]
     tweak: Aes256,
 }
 
@@ -33,6 +45,14 @@ impl Xts {
     /// the key that encrypts the tweak (Key2), which must differ.
     pub fn new(data: &Secret, tweak: &Secret) -> Self {
         assert_ne!(data.expose(), tweak.expose(), "XTS's two keys are the same");
+        #[cfg(feature = "crypto")]
+        {
+            let mut key = Zeroizing::new([0u8; 64]);
+            key[..32].copy_from_slice(data.expose());
+            key[32..].copy_from_slice(tweak.expose());
+            Self { key }
+        }
+        #[cfg(not(feature = "crypto"))]
         Self { data: Aes256::new(data.expose().into()), tweak: Aes256::new(tweak.expose().into()) }
     }
 
@@ -53,6 +73,83 @@ impl Xts {
         self.sectors(first, sectors, false);
     }
 
+    #[cfg(feature = "crypto")]
+    fn sectors(&self, first: u64, sectors: &mut [u8], encrypt: bool) {
+        assert!(
+            sectors.len().is_multiple_of(SECTOR),
+            "{} bytes are not whole sectors",
+            sectors.len()
+        );
+        if sectors.is_empty() {
+            return;
+        }
+        use aws_lc_sys::{
+            EVP_CIPHER_CTX, EVP_CIPHER_CTX_cleanup, EVP_CIPHER_CTX_init, EVP_CipherInit_ex,
+            EVP_CipherUpdate, EVP_aes_256_xts,
+        };
+        use std::ffi::c_int;
+        use std::mem::MaybeUninit;
+
+        struct StackCtx(MaybeUninit<EVP_CIPHER_CTX>);
+        impl Drop for StackCtx {
+            fn drop(&mut self) {
+                // SAFETY: initialized by `EVP_CIPHER_CTX_init` before constructing `StackCtx`;
+                // `EVP_CIPHER_CTX_cleanup` zeroes and releases internal cipher state once.
+                unsafe {
+                    EVP_CIPHER_CTX_cleanup(self.0.as_mut_ptr());
+                }
+            }
+        }
+
+        let enc: c_int = c_int::from(encrypt);
+        let mut raw = MaybeUninit::<EVP_CIPHER_CTX>::uninit();
+        // SAFETY: `raw` is valid stack storage for `EVP_CIPHER_CTX`; `EVP_CIPHER_CTX_init`
+        // initializes it before constructing `StackCtx` so `Drop` always cleans up initialized
+        // state; `self.key` is 64 bytes as required by `EVP_aes_256_xts()`; each `sector` is
+        // `SECTOR` bytes (fits `c_int`, multiple of 16) and `EVP_aes_256_xts` supports in-place
+        // encryption/decryption (`out == in`).
+        unsafe {
+            EVP_CIPHER_CTX_init(raw.as_mut_ptr());
+            let mut ctx = StackCtx(raw);
+            let ptr = ctx.0.as_mut_ptr();
+            let init = EVP_CipherInit_ex(
+                ptr,
+                EVP_aes_256_xts(),
+                std::ptr::null_mut(),
+                self.key.as_ptr(),
+                std::ptr::null(),
+                enc,
+            );
+            assert_eq!(init, 1, "aws-lc AES-256-XTS key init failed");
+            for (at, sector) in sectors.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
+                let iv = (u128::from(first) + at as u128).to_le_bytes();
+                let iv_ok = EVP_CipherInit_ex(
+                    ptr,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    iv.as_ptr(),
+                    -1,
+                );
+                assert_eq!(iv_ok, 1, "aws-lc AES-256-XTS IV init failed");
+                let mut out_len: c_int = 0;
+                let upd = EVP_CipherUpdate(
+                    ptr,
+                    sector.as_mut_ptr(),
+                    &mut out_len,
+                    sector.as_ptr(),
+                    SECTOR as c_int,
+                );
+                assert_eq!(
+                    (upd, out_len as usize),
+                    (1, SECTOR),
+                    "aws-lc AES-256-XTS update failed"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(feature = "crypto"))]
     fn sectors(&self, first: u64, sectors: &mut [u8], encrypt: bool) {
         assert!(
             sectors.len().is_multiple_of(SECTOR),
@@ -60,39 +157,81 @@ impl Xts {
             sectors.len()
         );
         for (at, sector) in sectors.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
-            self.unit(u128::from(first + at as u64), sector, encrypt);
+            self.unit(u128::from(first) + at as u128, sector, encrypt);
         }
     }
 
     /// Encrypts or decrypts `unit`, numbered `number`, in place: in a buffer aligned as
     /// `storage_xts` takes it, if `unit` is not.
+    #[cfg(any(test, not(feature = "crypto")))]
     fn unit(&self, number: u128, unit: &mut [u8], encrypt: bool) {
         assert!(
             unit.len().is_multiple_of(BLOCK),
             "a unit of {} bytes is not whole blocks",
             unit.len()
         );
-        if !unit.as_ptr().cast::<u128>().is_aligned() {
-            // On the stack for a sector or less, as raw files' are.
-            let (mut sector, mut more) = ([0u128; SECTOR / BLOCK], Vec::new());
-            let aligned = match unit.len() <= SECTOR {
-                true => &mut sector[..unit.len() / BLOCK],
-                false => {
-                    more.resize(unit.len() / BLOCK, 0u128);
-                    &mut more[..]
-                }
+        #[cfg(feature = "crypto")]
+        {
+            if unit.is_empty() {
+                return;
+            }
+            use aws_lc_sys::{
+                EVP_CIPHER_CTX, EVP_CIPHER_CTX_cleanup, EVP_CIPHER_CTX_init, EVP_CipherInit_ex,
+                EVP_CipherUpdate, EVP_aes_256_xts,
             };
-            aligned.as_mut_bytes().copy_from_slice(unit);
-            self.unit(number, aligned.as_mut_bytes(), encrypt);
-            unit.copy_from_slice(aligned.as_bytes());
-            return;
+            use std::ffi::c_int;
+            use std::mem::MaybeUninit;
+            let iv = number.to_le_bytes();
+            let mut ctx = MaybeUninit::<EVP_CIPHER_CTX>::uninit();
+            // SAFETY: stack `EVP_CIPHER_CTX` initialized and cleaned up within this call; `self.key`
+            // is 64 bytes, `iv` is 16 bytes, `unit` is a whole number of 16-byte blocks.
+            unsafe {
+                EVP_CIPHER_CTX_init(ctx.as_mut_ptr());
+                let ptr = ctx.as_mut_ptr();
+                let init = EVP_CipherInit_ex(
+                    ptr,
+                    EVP_aes_256_xts(),
+                    std::ptr::null_mut(),
+                    self.key.as_ptr(),
+                    iv.as_ptr(),
+                    c_int::from(encrypt),
+                );
+                let mut out_len: c_int = 0;
+                let upd = EVP_CipherUpdate(
+                    ptr,
+                    unit.as_mut_ptr(),
+                    &mut out_len,
+                    unit.as_ptr(),
+                    c_int::try_from(unit.len()).expect("XTS unit fits c_int"),
+                );
+                EVP_CIPHER_CTX_cleanup(ptr);
+                assert_eq!((init, upd, out_len as usize), (1, 1, unit.len()));
+            }
         }
-        let mut tweak = Tweak::new(number);
-        self.tweak.encrypt_block(tweak.as_mut_bytes().try_into().expect("a tweak is a block"));
-        let processor = XtsInPlaceProcessor::new(tweak, unit);
-        match encrypt {
-            true => self.data.encrypt_with_backend(processor),
-            false => self.data.decrypt_with_backend(processor),
+        #[cfg(not(feature = "crypto"))]
+        {
+            if !unit.as_ptr().cast::<u128>().is_aligned() {
+                // On the stack for a sector or less, as raw files' are.
+                let (mut sector, mut more) = ([0u128; SECTOR / BLOCK], Vec::new());
+                let aligned = match unit.len() <= SECTOR {
+                    true => &mut sector[..unit.len() / BLOCK],
+                    false => {
+                        more.resize(unit.len() / BLOCK, 0u128);
+                        &mut more[..]
+                    }
+                };
+                aligned.as_mut_bytes().copy_from_slice(unit);
+                self.unit(number, aligned.as_mut_bytes(), encrypt);
+                unit.copy_from_slice(aligned.as_bytes());
+                return;
+            }
+            let mut tweak = Tweak::new(number);
+            self.tweak.encrypt_block(tweak.as_mut_bytes().try_into().expect("a tweak is a block"));
+            let processor = XtsInPlaceProcessor::new(tweak, unit);
+            match encrypt {
+                true => self.data.encrypt_with_backend(processor),
+                false => self.data.decrypt_with_backend(processor),
+            }
         }
     }
 }
@@ -249,5 +388,42 @@ mod tests {
         assert_eq!(&unaligned[1..], aligned.as_bytes());
         xts.decrypt(9, &mut unaligned[1..]);
         assert_eq!(&unaligned[1..], &plain[..]);
+    }
+
+    /// Cross-checks `Xts` (`aws-lc-sys` `EVP_aes_256_xts` when `crypto` is enabled) against
+    /// `storage_xts` + RustCrypto `aes` across multiple sectors and edge tweaks (including
+    /// `u64::MAX` rollover into the upper 64 bits of the 128-bit IEEE 1619 tweak).
+    #[test]
+    fn sectors_match_storage_xts_reference() {
+        use aes::Aes256;
+        use aes::cipher::{BlockCipherEncrypt as _, KeyInit as _};
+        use storage_xts::{Tweak, XtsInPlaceProcessor};
+
+        let (data, tweak) = (Secret::random(), Secret::random());
+        let xts = Xts::new(&data, &tweak);
+        let ref_data = Aes256::new(data.expose().into());
+        let ref_tweak = Aes256::new(tweak.expose().into());
+
+        for first in [0u64, 1, 7, u64::MAX - 1, u64::MAX] {
+            let plain: Vec<u8> =
+                (0..(3 * SECTOR)).map(|i| (i.wrapping_mul(31) ^ 0x5A) as u8).collect();
+            let mut got = plain.clone();
+            xts.encrypt(first, &mut got);
+
+            let mut expected = vec![0u128; (3 * SECTOR) / BLOCK];
+            expected.as_mut_bytes().copy_from_slice(&plain);
+            for at in 0..3usize {
+                let sector_num = u128::from(first) + at as u128;
+                let mut tw = Tweak::new(sector_num);
+                ref_tweak.encrypt_block(tw.as_mut_bytes().try_into().unwrap());
+                let start = at * (SECTOR / BLOCK);
+                let end = start + (SECTOR / BLOCK);
+                let slice = expected[start..end].as_mut_bytes();
+                ref_data.encrypt_with_backend(XtsInPlaceProcessor::new(tw, slice));
+            }
+            assert_eq!(got, expected.as_bytes(), "encrypt mismatch at first={first}");
+            xts.decrypt(first, &mut got);
+            assert_eq!(got, plain, "decrypt mismatch at first={first}");
+        }
     }
 }

@@ -1424,6 +1424,12 @@ impl<F: File> Segments<F> {
         matches!(self.tracked.get(&number), Some(Segment { phase: Phase::Framing { .. }, .. }))
     }
 
+    /// Whether segment `number` has already been framed and made durable on disk (`Phase::Closed`),
+    /// so its commits no longer need their raw segment or per-segment log synced.
+    pub fn is_framed_durable(&self, number: SegmentId) -> bool {
+        matches!(self.tracked.get(&number), Some(Segment { phase: Phase::Closed, .. }))
+    }
+
     /// cladefs: why segment `number`'s framing failed, if it did.
     pub fn framing_failure(&self, number: SegmentId) -> Option<&str> {
         match self.tracked.get(&number) {
