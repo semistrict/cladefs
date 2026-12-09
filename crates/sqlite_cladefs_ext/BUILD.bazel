@@ -40,6 +40,7 @@ cladefs_rust_shared_library(
         deps = ["//crates/cladefs:cladefs_for_test"] + all_crate_deps(normal_dev = True),
     )
     for test in [
+        "embedded",
         "extension",
         "out_of_process",
         "read_only",

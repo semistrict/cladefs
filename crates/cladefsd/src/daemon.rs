@@ -637,6 +637,14 @@ impl Daemon {
         }
     }
 
+    /// cladefs: runs `future` on this daemon's runtime, waited for by no one: what a process
+    /// embedding the daemon starts of it from a thread of no runtime's, whose outcome `future`
+    /// reports itself (a C caller's callback, board 16889).
+    #[cfg(not(madsim))]
+    pub fn spawn_detached(&self, future: impl Future<Output = ()> + Send + 'static) {
+        drop(self.spawn(future));
+    }
+
     /// Spawns `future` on this daemon's runtime (outside `madsim`) or on the current `madsim`
     /// node's runtime (under `madsim`).
     pub(super) fn spawn<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>

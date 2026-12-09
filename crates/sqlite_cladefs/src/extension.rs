@@ -245,14 +245,63 @@ unsafe fn grant_with(
     let (socket, cell) = unsafe { (text(socket), text(cell)) };
     let (Some(socket), Some(cell)) = (socket, cell) else { return libc::EINVAL };
     let Ok(cell) = cell.parse::<cladefs::CellId>() else { return libc::EINVAL };
+    let path = std::path::Path::new(socket);
+    // SAFETY: as the caller promises.
+    unsafe {
+        granting(cell, name, len, || match read_only {
+            true => CELLS.grant_read_only(path, cell),
+            false => CELLS.grant(path, cell),
+        })
+    }
+}
+
+/// `grant_embedded`'s flag: the cell's commits are ordered as SQLite makes them, and durable once
+/// [`durable`] says, so that many cells' commits share the host WAL's syncs; the program
+/// acknowledges none before (`SQLITE_CLADEFS_DEFERRED`).
+pub const DEFERRED: u32 = 1;
+
+/// Grants, as [`grant`] does, the SQLite cell `cell` of the daemon this process embeds ([`boot`]):
+/// its database opens in this process, with no connection, window or thread of its own; with
+/// [`DEFERRED`] in `flags`, its commits durable once [`durable`] says. 0, or an errno as
+/// [`grant`]'s, `EINVAL` for a flag unknown too.
+///
+/// # Safety
+///
+/// `cell` must be a C string, and `name` hold `len` writable bytes.
+#[cfg(not(madsim))]
+pub unsafe fn grant_embedded(
+    cell: *const c_char,
+    flags: u32,
+    name: *mut c_char,
+    len: usize,
+) -> c_int {
+    say_on_stderr();
+    if flags & !DEFERRED != 0 {
+        return libc::EINVAL;
+    }
+    // SAFETY: as the caller promises.
+    let Some(cell) = (unsafe { text(cell) }) else { return libc::EINVAL };
+    let Ok(cell) = cell.parse::<cladefs::CellId>() else { return libc::EINVAL };
+    let deferred = flags & DEFERRED != 0;
+    // SAFETY: as the caller promises.
+    unsafe { granting(cell, name, len, || CELLS.grant_embedded(cell, deferred)) }
+}
+
+/// Writes the name `grant` gives `cell` in `name`, which holds `len` bytes: 0, or an errno.
+///
+/// # Safety
+///
+/// `name` must hold `len` writable bytes, or be null.
+unsafe fn granting(
+    cell: cladefs::CellId,
+    name: *mut c_char,
+    len: usize,
+    grant: impl FnOnce() -> Result<String, Error>,
+) -> c_int {
     if name.is_null() || len < NAME_BYTES {
         return libc::ERANGE;
     }
-    let granted = match read_only {
-        true => CELLS.grant_read_only(std::path::Path::new(socket), cell),
-        false => CELLS.grant(std::path::Path::new(socket), cell),
-    };
-    match granted {
+    match grant() {
         Ok(granted) => {
             // SAFETY: `name` holds `len` bytes, at least the name's and its NUL.
             unsafe {
@@ -263,6 +312,113 @@ unsafe fn grant_with(
         }
         Err(error) => {
             log::error!("sqlite_cladefs: granting cell {cell}: {error:#}");
+            libc::EIO
+        }
+    }
+}
+
+/// What [`durable`] calls once the commits it waits for are durable, or failed: with its `arg`,
+/// and 0 or the errno of the failure; from a thread of the daemon's, so that it must not block,
+/// nor call SQLite or the extension.
+pub type Done = Option<unsafe extern "C" fn(arg: *mut c_void, errno: c_int)>;
+
+/// Waits, on the embedded daemon's runtime, for the commits so far of the database open as `name`
+/// (granted [`DEFERRED`]) to be durable, then calls `done(arg, 0)`, or `done(arg, errno)` if they
+/// failed (`EIO` too for a wait that panicked), once, from a thread of the daemon's: the program
+/// acknowledges those commits then. 0 once the wait is started, or an errno, `done` never called:
+/// `EINVAL` for a name that is no C string or no `done`, `ENOENT` for a database not open,
+/// `EOPNOTSUPP` for one whose commits are durable as made (no deferred grant), `ESRCH` for no
+/// daemon embedded.
+///
+/// # Safety
+///
+/// `name` must be a C string; `done`, callable from any thread with `arg`, which must be valid
+/// until it is.
+#[cfg(not(madsim))]
+pub unsafe fn durable(name: *const c_char, done: Done, arg: *mut c_void) -> c_int {
+    // SAFETY: as the caller promises.
+    let (Some(name), Some(done)) = (unsafe { text(name) }, done) else { return libc::EINVAL };
+    let Some(daemon) = libcladefs::Daemon::current().filter(libcladefs::Daemon::is_booted) else {
+        return libc::ESRCH;
+    };
+    // One look: the database found, and its wait, if it defers durability; never a second look
+    // that, the database closed meanwhile, would say "durable as made" of one that is not.
+    let Some(database) = <Cells as crate::Databases>::find(&CELLS, name) else {
+        return libc::ENOENT;
+    };
+    let Some(wait) = database.durable() else { return libc::EOPNOTSUPP };
+    drop(database);
+    /// `arg`, sent to the daemon's thread that calls `done` with it, as the caller promised.
+    struct Arg(*mut c_void);
+    // SAFETY: the caller promises `done` takes `arg` from any thread.
+    unsafe impl Send for Arg {}
+    let arg = Arg(arg);
+    daemon.spawn(async move {
+        // A wait that panicked answers too: `done` is called once, whatever ends the wait.
+        let waited = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(wait)).await;
+        let errno = match waited {
+            Ok(Ok(())) => 0,
+            Ok(Err(error)) => {
+                log::error!("sqlite_cladefs: making a cell's commits durable: {error:#}");
+                errno_of(&error)
+            }
+            Err(_) => {
+                log::error!("sqlite_cladefs: a wait making a cell's commits durable panicked");
+                libc::EIO
+            }
+        };
+        let arg = arg;
+        // SAFETY: as the caller promised: `done` takes `arg`, valid until this call.
+        unsafe { done(arg.0, errno) };
+    });
+    0
+}
+
+/// The errno `error` carries: the daemon's, said over a socket or embedded; else `EIO`.
+fn errno_of(error: &Error) -> c_int {
+    error
+        .chain()
+        .find_map(|cause| {
+            (cause.downcast_ref::<cladefs::Error>().and_then(cladefs::Error::errno))
+                .or_else(|| cause.downcast_ref::<cladefs::Errno>().copied())
+        })
+        .map_or(libc::EIO, |errno| errno.raw())
+}
+
+/// Boots the daemon this process embeds (libcladefs) from the cladefsd configuration at `config`
+/// (a TOML file, `cladefsd --config`'s): its disks, WAL, bucket and memory budget, and the sockets
+/// it names, its control socket among them, which the control functions here reach it at. Its cells
+/// granted with no socket ([`grant`]) open in this process then, with no connection, window or
+/// thread of their own. Once a process, which runs no other daemon. 0, or an errno: `EINVAL` for a
+/// path that is no C string or a configuration refused, `EEXIST` if this process made its daemon
+/// already, `EIO` for a boot that failed (its error logged).
+///
+/// # Safety
+///
+/// `config` must be a C string.
+#[cfg(not(madsim))]
+pub unsafe fn boot(config: *const c_char) -> c_int {
+    say_on_stderr();
+    // SAFETY: as the caller promises.
+    let Some(path) = (unsafe { text(config) }) else { return libc::EINVAL };
+    let config = match libcladefs::Config::from_file(path) {
+        Ok(config) => config,
+        Err(error) => {
+            log::error!("sqlite_cladefs: reading the daemon's configuration {path}: {error:#}");
+            return libc::EINVAL;
+        }
+    };
+    let daemon = match libcladefs::Daemon::new() {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            log::error!("sqlite_cladefs: embedding a daemon: {error:#}");
+            return libc::EEXIST;
+        }
+    };
+    match futures::executor::block_on(daemon.boot(config)) {
+        Ok(()) => 0,
+        Err(error) => {
+            log::error!("sqlite_cladefs: booting the embedded daemon from {path}: {error:#}");
             libc::EIO
         }
     }
@@ -472,10 +628,7 @@ pub unsafe fn hold(name: *const c_char) -> c_int {
             // The daemon's refusal, as it said it: `ESTALE` for this host's copy of the cell left
             // behind by another writer's commits past its own (doc-14), which the program drops
             // and takes again; else EIO.
-            let errno = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<cladefs::Error>()?.errno())
-                .map_or(libc::EIO, |errno| errno.raw());
+            let errno = errno_of(&error);
             log::error!("sqlite_cladefs: holding a cell open: {error:#}");
             errno
         }

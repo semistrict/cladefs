@@ -4723,6 +4723,7 @@ dependencies = [
  "extent_keys",
  "futures",
  "libc",
+ "libcladefs",
  "local_cell",
  "log",
  "madsim-tokio",

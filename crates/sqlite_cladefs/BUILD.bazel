@@ -25,6 +25,7 @@ _PROD_DEPS = [
         "//crates/base32_id",
         "//crates/bucket_cell",
         "//crates/cladefs",
+        "//crates/libcladefs",
     ],
     "//conditions:default": [],
 })
@@ -36,6 +37,7 @@ _TEST_LIB_DEPS = [
     "@platforms//os:linux": [
         "//crates/base32_id",
         "//crates/cladefs:cladefs_for_test",
+        "//crates/libcladefs:libcladefs_for_test",
     ],
     "//conditions:default": [],
 })

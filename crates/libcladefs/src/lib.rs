@@ -297,6 +297,12 @@ impl Daemon {
         })
     }
 
+    /// Runs `future` on the daemon's runtime, waited for by no one: its outcome is its own to
+    /// report, as a C caller's callback reports it.
+    pub fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.daemon.spawn_detached(future);
+    }
+
     /// Runs `future` to completion on the daemon's runtime from a synchronous thread.
     pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
         self.daemon.block_on(future)
