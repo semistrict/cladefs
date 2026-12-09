@@ -238,7 +238,16 @@ impl ReadOnlyCell {
         let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
 
         for attempt in 0..MAX_OPEN_RETRIES {
-            let read = bucket_cell::head::read(&*bucket, cell).await.map_err(refused_err)?;
+            let read = match bucket_cell::states::read_trusted(&*bucket, cell).await {
+                Ok(read) => read,
+                Err(bucket_cell::Error::Raced) => {
+                    if attempt + 1 < MAX_OPEN_RETRIES {
+                        bucket.pause(attempt as u32 + 1).await;
+                    }
+                    continue;
+                }
+                Err(err) => return Err(bucket_err(err)),
+            };
             let Some(found) = read.head().map_err(bucket_err)? else {
                 return Err(Errno::ENOENT.into());
             };
@@ -274,31 +283,41 @@ impl ReadOnlyCell {
             if !bucket_cell::head::unchanged(Some(&found), recovered.head.as_ref()) {
                 continue;
             }
-            if found.of_states() {
-                let still_same = match read.version() {
-                    Some(version) => bucket_cell::states::unchanged(&*bucket, cell, version)
-                        .await
-                        .map_err(bucket_err)?,
-                    None => false,
-                };
-                if !still_same {
-                    continue;
-                }
-            }
-            // Pin the recovered segment before returning so no collector pass can reap objects
-            // belonging to `recovered.state` while this open is alive.
-            let pin = if recovered.end() > 0 {
-                let at = recovered.end() - 1;
-                let pin = ReaderPin::acquire(&*bucket, cell, at).await.map_err(bucket_err)?;
-                // Re-verify the head after the pin write landed: because the collector lists
-                // `refs/` AFTER reading the live head, an unchanged head guarantees every
-                // concurrent collector pass either sees our pin or already kept `<= at`.
-                let after = match bucket_cell::head::read(&*bucket, cell).await {
+            fail::fail_point!("read_only::before_pin");
+            // Pin the recovered state before returning so no collector pass can reap objects
+            // belonging to `recovered.state` while this open is alive:
+            // - If `recovered.end() > 0`, pin `(cell, recovered.end() - 1)`: keeps `cell`'s own
+            //   segments up to `at` and keeps `cell` non-dead (preserving any parent origin
+            //   reference even if `cell` is later deleted).
+            // - If `recovered.end() == 0` and `cell` is a fork (`found.origin()`), pin
+            //   `(origin.parent, origin.at)` directly so deleting the untouched fork cannot let
+            //   the collector retire its reference and reclaim the parent's origin segments
+            //   (review 1004 #5602).
+            let pin_target = if recovered.end() > 0 {
+                Some((cell, recovered.end() - 1))
+            } else {
+                found.origin().map(|origin| (origin.parent, origin.at))
+            };
+            let pin = if let Some((pin_cell, at)) = pin_target {
+                let pin = ReaderPin::acquire(&*bucket, pin_cell, at).await.map_err(bucket_err)?;
+                // Re-verify the trusted head (including newest `EpochState` for format 39+ cells)
+                // after the pin write landed (review 1004 #5601): because the collector reads the
+                // trusted head BEFORE listing `refs/`, an unchanged trusted head guarantees every
+                // concurrent collector pass either saw our pin or saw no newer checkpoint/deletion
+                // that could reclaim `recovered.state`.
+                let after = match bucket_cell::states::read_trusted(&*bucket, cell).await {
                     Ok(after) => after,
+                    Err(bucket_cell::Error::Raced) => {
+                        let _ = pin.release(&*bucket).await;
+                        if attempt + 1 < MAX_OPEN_RETRIES {
+                            bucket.pause(attempt as u32 + 1).await;
+                        }
+                        continue;
+                    }
                     Err(err) => {
                         // Best-effort cleanup of unverified pin; GC reaps after PIN_STALE if lost.
                         let _ = pin.release(&*bucket).await;
-                        return Err(refused_err(err));
+                        return Err(bucket_err(err));
                     }
                 };
                 let after_head = match after.head() {
@@ -346,11 +365,8 @@ impl ReadOnlyCell {
                 }
             };
 
-            let halt = Halt::new_on(
-                &host,
-                std::path::Path::new(&format!("read-only:{cell}")),
-                cell,
-            );
+            let halt =
+                Halt::new_on(&host, std::path::Path::new(&format!("read-only:{cell}")), cell);
             // Close the TOCTOU window between registering `halt` in `host.halts` and concurrent
             // `bucket::forget_on` / `on_kms_revoked_on`, which publish refusal + revoke rings and
             // execute a `SeqCst` fence before scanning `host.halts`.
@@ -371,8 +387,9 @@ impl ReadOnlyCell {
                 keys: ring,
                 pin_lost: AtomicBool::new(false),
             });
-            let pin_keeper =
-                pin.map(|p| PinKeeper::start(&runtime.handle, Arc::clone(&bucket), p, Arc::clone(&snapshot)));
+            let pin_keeper = pin.map(|p| {
+                PinKeeper::start(&runtime.handle, Arc::clone(&bucket), p, Arc::clone(&snapshot))
+            });
 
             return Ok(Self {
                 host,
@@ -761,13 +778,280 @@ fn bucket_err(err: bucket_cell::Error) -> Error {
     failure_err(failure)
 }
 
-fn refused_err(err: bucket_cell::bucket::Refused) -> Error {
-    bucket_err(bucket_cell::Error::from(err))
-}
-
 fn failure_err(failure: local_cell::upload::Failure) -> Error {
     match crate::bucket::errno(&failure) {
         Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
         None => Error::from(failure),
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+mod tests {
+    use super::*;
+    use bucket_cell::batch::{Commit, SegmentBuilder};
+    use bucket_cell::collector::Collector;
+    use bucket_cell::layout::{self, CellId, Kind as LayoutKind, NewVersion};
+    use bucket_cell::object_bucket::ObjectBucket;
+    use bucket_cell::writer::{Open, Writer};
+    use std::collections::BTreeSet;
+
+    async fn setup_bucket_and_host()
+    -> (Arc<crate::Host>, Arc<RoutedBucket>, Arc<bucket_cell::keys::CachingKms>) {
+        let host = crate::Host::new();
+        let kms = bucket_cell::keys::CachingKms::new(Arc::new(extent_keys::testing::KnownKms));
+        crate::bucket::set_kms_on(&host, Arc::new(extent_keys::testing::KnownKms)).unwrap();
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+        (host, bucket, kms)
+    }
+
+    async fn open_sqlite_writer(
+        bucket: &Arc<RoutedBucket>,
+        cell: CellId,
+        kms: &Arc<bucket_cell::keys::CachingKms>,
+    ) -> Writer<RoutedBucket> {
+        bucket_cell::lifecycle::create(&**bucket, cell, 0).await.unwrap();
+        let read = bucket_cell::head::read(&**bucket, cell).await.unwrap();
+        let taking = bucket_cell::head::Taking {
+            holder: 1,
+            token: 1,
+            kind: Some(Kind::Sqlite),
+            ..bucket_cell::head::Taking::default()
+        };
+        let (held, keys) =
+            bucket_cell::keys::taking(&**bucket, kms, cell, read, taking).await.unwrap();
+        let ring = bucket_cell::keys::ring(&**bucket, &keys, cell, &held.head, true).await.unwrap();
+        Writer::holding(Arc::clone(bucket), cell, held, None, ring, Open::Eager).await.unwrap()
+    }
+
+    async fn write_commit(
+        writer: &Writer<RoutedBucket>,
+        commit: Commit,
+        version: Option<NewVersion>,
+    ) -> u64 {
+        let builder = SegmentBuilder::from(commit);
+        let closed = match version {
+            Some(ver) => builder.cut(ver, &mut writer.chain()),
+            None => builder.close(&mut writer.chain()),
+        };
+        let framed = closed.frame_as(writer.keys().encrypting(), writer.framing());
+        let seg = writer.add_segment(framed).unwrap();
+        writer.upload(seg).await.unwrap();
+        writer.acknowledge().await.unwrap();
+        writer.state().through.expect("segment acknowledged")
+    }
+
+    async fn read_bytes(ro: &ReadOnlyCell, extent: ExtentId, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let mut slices = [VolatileSliceMut::from(&mut buf[..])];
+        ro.read(extent, 0, &mut slices).await.unwrap();
+        buf
+    }
+
+    /// Review 1004 #5601: on an epoch-state (format 39+) cell, if the writer commits a newer
+    /// `EpochState` + checkpoint and GC deletes the old segments between `recover_under_from` and
+    /// `ReaderPin::acquire`, the post-pin `states::read_trusted` re-check must catch the advanced
+    /// state (even though the taking record object itself did not change), release the stale pin,
+    /// retry, and open cleanly at the newer state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_pin_recheck_catches_epoch_state_advance_and_gc_before_pin() {
+        let _scenario = fail::FailScenario::setup();
+        let (host, bucket, kms) = setup_bucket_and_host().await;
+        let cell = CellId { tenant: 0, id: (1 << 48) | 10 };
+        let writer = Arc::new(open_sqlite_writer(&bucket, cell, &kms).await);
+        let ext = ExtentId::new(cell.id, 1);
+        let old_data = vec![0x11u8; 4096];
+        let new_data = vec![0x22u8; 4096];
+        write_commit(
+            &writer,
+            Commit { tag: 1, extents: vec![(ext, old_data)], ..Commit::default() },
+            None,
+        )
+        .await;
+        writer.checkpoint().await.unwrap();
+
+        // Inject a writer overwrite + new EpochState + checkpoint + GC pass once, right before
+        // `ReaderPin::acquire` runs on attempt 0.
+        let writer_cb = Arc::clone(&writer);
+        let bucket_cb = Arc::clone(&bucket);
+        let new_data_cb = new_data.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let handle = tokio::runtime::Handle::current();
+        fail::cfg_callback("read_only::before_pin", move || {
+            if fired_cb.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let writer_cb = Arc::clone(&writer_cb);
+            let bucket_cb = Arc::clone(&bucket_cb);
+            let new_data_cb = new_data_cb.clone();
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                handle.block_on(async move {
+                    write_commit(
+                        &writer_cb,
+                        Commit { tag: 2, extents: vec![(ext, new_data_cb)], ..Commit::default() },
+                        None,
+                    )
+                    .await;
+                    writer_cb.checkpoint().await.unwrap();
+                    let mut gc = Collector::new();
+                    let report = gc.collect(&*bucket_cb, 1).await.unwrap();
+                    assert!(
+                        report.deleted > 0,
+                        "GC must delete superseded old segment before pin lands"
+                    );
+                });
+            })
+            .join()
+            .unwrap();
+        })
+        .unwrap();
+
+        let ro = ReadOnlyCell::open(
+            Arc::clone(&host),
+            Arc::clone(&bucket),
+            cell,
+            Kind::Sqlite,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        fail::remove("read_only::before_pin");
+        assert!(fired.load(Ordering::SeqCst), "failpoint must have fired");
+
+        // Must have retried and opened at the new state whose bytes are intact.
+        assert_eq!(read_bytes(&ro, ext, 4096).await, new_data);
+
+        ro.close().await;
+        let leftover_pins: Vec<_> = bucket_cell::Bucket::list(&*bucket, &cell.prefix())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| matches!(layout::kind(&m.key), LayoutKind::ReaderPin { .. }))
+            .collect();
+        assert!(
+            leftover_pins.is_empty(),
+            "stale and active reader pins must all be cleaned up: {leftover_pins:?}"
+        );
+    }
+
+    /// Review 1004 #5602: a read-only open of a forked cell with `end == 0` (no segments of its
+    /// own) must acquire a `ReaderPin` under `(origin.parent, origin.at)` so that deleting the
+    /// fork and running GC on both child and parent cannot reclaim the parent's origin segments
+    /// while the reader stays open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_zero_fork_pins_parent_origin_and_survives_child_deletion() {
+        let (host, bucket, kms) = setup_bucket_and_host().await;
+        let parent = CellId { tenant: 0, id: (1 << 48) | 20 };
+        let child = CellId { tenant: 0, id: (1 << 48) | 21 };
+
+        let writer = open_sqlite_writer(&bucket, parent, &kms).await;
+        let ext = ExtentId::new(parent.id, 1);
+        let orig_data = vec![0x42u8; 4096];
+        let at = write_commit(
+            &writer,
+            Commit { tag: 1, extents: vec![(ext, orig_data.clone())], ..Commit::default() },
+            Some(NewVersion { id: 7, keep_last: None }),
+        )
+        .await;
+        writer.checkpoint().await.unwrap();
+        let origin = bucket_cell::layout::Origin { parent, at, epoch: writer.epoch() };
+
+        // Fork `child` from version 7 and claim it as `Kind::Sqlite` without writing any segments
+        // (`end == 0`, matching production `ForkCell` before any commit).
+        let mut inheriting = bucket_cell::keys::inheriting(
+            &kms,
+            writer.keys(),
+            layout::Child { cell: child, owner: 0 },
+        )
+        .await
+        .unwrap();
+        bucket_cell::lifecycle::fork_version_keyed(
+            &*bucket,
+            child,
+            7,
+            origin,
+            (0, Some(&mut inheriting)),
+            bucket_cell::keys::Parents::Held(writer.keys()),
+        )
+        .await
+        .unwrap();
+        let child_read = bucket_cell::head::read(&*bucket, child).await.unwrap();
+        let child_taking = bucket_cell::head::Taking {
+            holder: 2,
+            token: 1,
+            kind: Some(Kind::Sqlite),
+            ..bucket_cell::head::Taking::default()
+        };
+        let (child_held, child_keys) =
+            bucket_cell::keys::taking(&*bucket, &kms, child, child_read, child_taking)
+                .await
+                .unwrap();
+        let child_ring =
+            bucket_cell::keys::ring(&*bucket, &child_keys, child, &child_held.head, true)
+                .await
+                .unwrap();
+        let child_writer =
+            Writer::holding(Arc::clone(&bucket), child, child_held, None, child_ring, Open::Eager)
+                .await
+                .unwrap();
+        assert_eq!(child_writer.state().through, None, "child must have end == 0");
+        drop(child_writer);
+
+        // Open `child` read-only: pin must land under `parent` at `origin.at`.
+        let ro = ReadOnlyCell::open(
+            Arc::clone(&host),
+            Arc::clone(&bucket),
+            child,
+            Kind::Sqlite,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let pin_key = ro.pin_key().expect("end-0 fork must hold a reader pin under its parent");
+        assert!(
+            matches!(
+                layout::kind(pin_key),
+                LayoutKind::ReaderPin { parent: p, at: a } if p == parent && a == at
+            ),
+            "unexpected pin key for end-0 fork: {pin_key}"
+        );
+        let pin_key = pin_key.to_owned();
+
+        // Delete `child`, drop version 7 on `parent`, overwrite `ext` and checkpoint on `parent`,
+        // then run GC across the whole bucket (retiring `child`'s reference and sweeping `parent`).
+        bucket_cell::lifecycle::delete(&*bucket, child, 3, 1).await.unwrap();
+        writer.drop_versions(&BTreeSet::from([7])).await.unwrap();
+        write_commit(
+            &writer,
+            Commit { tag: 2, extents: vec![(ext, vec![0x99u8; 4096])], ..Commit::default() },
+            None,
+        )
+        .await;
+        writer.checkpoint().await.unwrap();
+
+        let mut gc = Collector::new();
+        let _ = gc.collect(&*bucket, 1).await.unwrap();
+        let _ = gc.collect(&*bucket, 2).await.unwrap();
+
+        // Despite child deletion and parent overwrite+checkpoint+GC, our reader pin on `parent`
+        // kept `origin.at` alive and `ro.read` still returns the original bytes!
+        assert!(
+            bucket_cell::bucket::get(&*bucket, &pin_key).await.unwrap().is_some(),
+            "parent reader pin must remain alive while end-0 fork reader is open"
+        );
+        assert_eq!(read_bytes(&ro, ext, 4096).await, orig_data);
+
+        // Closing `ro` deletes the parent reader pin so the next GC pass reclaims the origin.
+        ro.close().await;
+        assert!(
+            bucket_cell::bucket::get(&*bucket, &pin_key).await.unwrap().is_none(),
+            "closing end-0 fork reader must delete parent reader pin"
+        );
+        let after = gc.collect(&*bucket, 3).await.unwrap();
+        assert!(after.deleted > 0, "GC must reclaim origin segments after pin release");
     }
 }

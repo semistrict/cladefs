@@ -3811,10 +3811,8 @@ async fn read_only_sqlite_pins_gc_crash_and_fault_recovery() {
         .unwrap();
 
     let ahead_ms = Arc::new(AtomicU64::new(0));
-    let gc_bucket = AheadBucket {
-        inner: ObjectBucket::new(objects.clone(), ""),
-        ahead_ms: ahead_ms.clone(),
-    };
+    let gc_bucket =
+        AheadBucket { inner: ObjectBucket::new(objects.clone(), ""), ahead_ms: ahead_ms.clone() };
     let head_before = bucket_cell::head::read(&gc_bucket, cell).await.unwrap();
 
     // Hosts 2 and 3 (never placed the cell) open it read-only concurrently.
@@ -3845,10 +3843,7 @@ async fn read_only_sqlite_pins_gc_crash_and_fault_recovery() {
         head_before.head().unwrap().as_ref(),
         head_after.head().unwrap().as_ref()
     ));
-    async fn list_pins(
-        b: &AheadBucket,
-        cell: cladefs::CellId,
-    ) -> Vec<bucket_cell::bucket::Meta> {
+    async fn list_pins(b: &AheadBucket, cell: cladefs::CellId) -> Vec<bucket_cell::bucket::Meta> {
         b.list(&cell.prefix())
             .await
             .unwrap()

@@ -571,14 +571,7 @@ impl BlockDevice {
             }
         };
         inner.pages.set_region(Some((base, bytes)));
-        Ok(Self::made(
-            device,
-            options,
-            true,
-            inner,
-            ReclaimState::default(),
-            Some((window, bytes)),
-        ))
+        Ok(Self::made(device, options, true, inner, ReclaimState::default(), Some((window, bytes))))
     }
 
     /// Opens the last committed root on `device` for reading without mutating `device` or freeing

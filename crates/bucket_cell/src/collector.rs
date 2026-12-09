@@ -6144,12 +6144,14 @@ mod tests {
             assert!(bucket::get(&*bucket, &seg0_key).await.unwrap().is_some());
             assert!(bucket::get(&*bucket, &pin_key).await.unwrap().is_some());
 
-            // Refresh before PIN_STALE, then advance past the original expiry: still fresh.
+            // Refresh before PIN_STALE, then advance past the original expiry: still fresh, AND
+            // refreshing the pin must not defeat the `Looked::Unchanged` skip (review 1004 #5603).
             bucket.0.advance(PIN_STALE / 2);
             assert!(pin.refresh(&*bucket).await.unwrap(), "refresh before expiry must succeed");
             bucket.0.advance(PIN_STALE * 3 / 4);
             let pass2 = collector.collect(&*bucket, 2).await.unwrap();
             assert_eq!(pass2.deleted, 0, "refreshed reader pin must still keep seg0 alive");
+            assert_eq!(pass2.skipped, 1, "live reader pin refresh must keep unchanged skip");
             assert!(bucket::get(&*bucket, &seg0_key).await.unwrap().is_some());
 
             // Race check: pin appears stale at `first_listing`, then refreshes right before

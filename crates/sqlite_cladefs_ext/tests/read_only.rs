@@ -105,9 +105,7 @@ fn head_snapshot(bucket: &Path) -> (PathBuf, Vec<u8>, SystemTime) {
 }
 
 fn reader_pins(bucket: &Path) -> Vec<PathBuf> {
-    walk_files(bucket, &|p| {
-        p.components().any(|c| c.as_os_str() == "reader-pins")
-    })
+    walk_files(bucket, &|p| p.components().any(|c| c.as_os_str() == "reader-pins"))
 }
 
 fn count_cell_dirs(disk: &Path) -> usize {
@@ -148,8 +146,7 @@ fn read_only_sqlite_opens_without_placement_or_head_writes() {
         let tx = writer_conn.unchecked_transaction().unwrap();
         for id in 0..200i64 {
             let payload = vec![(id % 251) as u8; 512];
-            tx.execute("INSERT INTO log VALUES (?1, 'batch-1', ?2)", params![id, payload])
-                .unwrap();
+            tx.execute("INSERT INTO log VALUES (?1, 'batch-1', ?2)", params![id, payload]).unwrap();
         }
         tx.commit().unwrap();
     }
@@ -181,9 +178,8 @@ fn read_only_sqlite_opens_without_placement_or_head_writes() {
     assert_eq!(rows(&r1_conn_b).unwrap(), 200);
     assert_eq!(rows(&r2_conn).unwrap(), 200);
     assert_eq!(rows(&writer_ro_conn).unwrap(), 200);
-    let checksum: i64 = r1_conn
-        .query_row("SELECT sum(length(payload)) FROM log", [], |row| row.get(0))
-        .unwrap();
+    let checksum: i64 =
+        r1_conn.query_row("SELECT sum(length(payload)) FROM log", [], |row| row.get(0)).unwrap();
     assert_eq!(checksum, 200 * 512);
 
     assert_eq!(count_cell_dirs(&reader1_disk), 0, "reader1 must not create a local cell dir");
@@ -213,21 +209,13 @@ fn read_only_sqlite_opens_without_placement_or_head_writes() {
         "CREATE TABLE forbidden (id INTEGER PRIMARY KEY)",
     ] {
         let err = r1_conn.execute(sql, []).expect_err("mode=ro write must fail");
-        assert_eq!(
-            err.sqlite_error_code(),
-            Some(ErrorCode::ReadOnly),
-            "{sql} with mode=ro: {err}"
-        );
+        assert_eq!(err.sqlite_error_code(), Some(ErrorCode::ReadOnly), "{sql} with mode=ro: {err}");
     }
     let r1_without_mode_ro = open(&r1_name).unwrap();
     let err = r1_without_mode_ro
         .execute("INSERT INTO log VALUES (9998, 'denied', x'00')", [])
         .expect_err("read-only grant without mode=ro must still refuse writes");
-    assert_eq!(
-        err.sqlite_error_code(),
-        Some(ErrorCode::ReadOnly),
-        "write without mode=ro: {err}"
-    );
+    assert_eq!(err.sqlite_error_code(), Some(ErrorCode::ReadOnly), "write without mode=ro: {err}");
     drop(r1_without_mode_ro);
 
     // AC #3: While reader1 and reader2 read concurrently, the writer host commits & uploads 150
@@ -237,8 +225,7 @@ fn read_only_sqlite_opens_without_placement_or_head_writes() {
         let tx = writer_conn.unchecked_transaction().unwrap();
         for id in 200..350i64 {
             let payload = vec![(id % 251) as u8; 512];
-            tx.execute("INSERT INTO log VALUES (?1, 'batch-2', ?2)", params![id, payload])
-                .unwrap();
+            tx.execute("INSERT INTO log VALUES (?1, 'batch-2', ?2)", params![id, payload]).unwrap();
         }
         tx.commit().unwrap();
     }
@@ -322,9 +309,7 @@ fn read_only_sqlite_opens_without_placement_or_head_writes() {
     let taker_name = grant(&taker_sock, &cell.to_string()).unwrap();
     let taker_conn = open(&taker_name).unwrap();
     assert_eq!(rows(&taker_conn).unwrap(), 350);
-    taker_conn
-        .execute("INSERT INTO log VALUES (350, 'taken-at-same-token', x'ab')", [])
-        .unwrap();
+    taker_conn.execute("INSERT INTO log VALUES (350, 'taken-at-same-token', x'ab')", []).unwrap();
     assert_eq!(rows(&taker_conn).unwrap(), 351);
     drop(taker_conn);
     sync_cell(&taker_ctl, cell);

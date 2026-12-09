@@ -1270,9 +1270,7 @@ impl CellClient {
         let fault_thread = stage.serve(faults_of.clone())?;
         let wrapped = Arc::new(WindowStage::Platform(stage));
         self.client.set_stage(wrapped.clone()).map_err(Error::new)?;
-        if let Err(err) =
-            self.client.request_blocking(&Request::Window { size, copying, budget })
-        {
+        if let Err(err) = self.client.request_blocking(&Request::Window { size, copying, budget }) {
             self.client.clear_stage();
             wrapped.release();
             return Err(Error::from(err));
@@ -2805,9 +2803,9 @@ impl TransferShape {
     /// The area a cell opened so needs.
     fn of(opening: &Opening) -> Self {
         match opening {
-            Opening::ExistingSqlite | Opening::ReadOnlySqlite | Opening::Create(_, Kind::Sqlite) => {
-                Self::SQLITE
-            }
+            Opening::ExistingSqlite
+            | Opening::ReadOnlySqlite
+            | Opening::Create(_, Kind::Sqlite) => Self::SQLITE,
             _ => Self::VM,
         }
     }

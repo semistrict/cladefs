@@ -223,10 +223,11 @@ impl Database {
     /// end unless told not to (`synchronous=OFF`), and the transaction is committed then.
     pub fn unlock(&self, held: &mut Level, want: Level) -> Result<(), Error> {
         let mut locks = self.held.lock().unwrap();
-        let committed = match !self.is_read_only() && *held > Level::Shared && self.blocks.check().is_ok() {
-            true => self.blocks.flush(),
-            false => Ok(()),
-        };
+        let committed =
+            match !self.is_read_only() && *held > Level::Shared && self.blocks.check().is_ok() {
+                true => self.blocks.flush(),
+                false => Ok(()),
+            };
         locks.locks.unlock(held, want);
         committed
     }

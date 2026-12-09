@@ -95,7 +95,6 @@ pub mod faults;
 pub mod fetch;
 pub mod gates;
 pub mod gc_metrics;
-pub mod reader_pin;
 #[cfg(feature = "full")]
 pub(crate) mod gcs;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
@@ -109,6 +108,7 @@ mod heap;
 pub mod host;
 #[cfg(feature = "full")]
 pub mod host_disk;
+pub mod reader_pin;
 pub mod states;
 #[cfg(target_arch = "wasm32")]
 use getrandom as _;

@@ -3367,9 +3367,13 @@ impl Connection {
                 let (prepared, window) = ro.prepare_dax_window(*size, stage).map_err(|err| {
                     log::warn!("cladefsd: creating a read-only window: {err:#}");
                     match err.errno() {
-                        Some(errno @ (Errno::ENOMEM | Errno::EROFS | Errno::EPERM | Errno::EACCES | Errno::ESTALE)) => {
-                            errno
-                        }
+                        Some(
+                            errno @ (Errno::ENOMEM
+                            | Errno::EROFS
+                            | Errno::EPERM
+                            | Errno::EACCES
+                            | Errno::ESTALE),
+                        ) => errno,
                         _ => Errno::EINVAL,
                     }
                 })?;
@@ -3610,7 +3614,9 @@ impl Connection {
                 crate::storage::opened_cache(self.daemon()),
             ))
             .await
-            .map_err(|err| cells::errno_of(format_args!("opening SQLite cell {cell} read-only"), err))?;
+            .map_err(|err| {
+                cells::errno_of(format_args!("opening SQLite cell {cell} read-only"), err)
+            })?;
             let capacity = match ro.info() {
                 Ok(info) => info.capacity,
                 Err(errno) => {
@@ -6108,7 +6114,7 @@ mod malformed_ack_tests {
             peer: Arc::clone(&peer),
             wire_opening: Mutex::new(None),
             open_cell: OnceLock::new(),
-        read_only_cell: OnceLock::new(),
+            read_only_cell: OnceLock::new(),
             reads: OnceLock::new(),
             phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
             window: SharedLock::new("connection window", Mutex::new(None)),
