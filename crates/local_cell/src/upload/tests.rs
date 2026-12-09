@@ -3205,6 +3205,7 @@ async fn posix_wal_commit_crash_foreign_refusal_reattach_and_detach() {
         token: 6,
         interval: Duration::from_millis(50),
         wal: Some(wal_a_reattached.clone()),
+        wal_detach_idle: Duration::from_millis(50),
         ..Options::default()
     };
     let (cell_c, uploader_c) = open(
@@ -3454,6 +3455,7 @@ async fn posix_wal_gated_until_storage_v7_and_detaches_while_open() {
                 interval: Duration::MAX,
                 upload_closed: false,
                 wal: Some(wal.clone()),
+                wal_detach_idle: Duration::from_millis(50),
                 ..Options::default()
             },
         ),

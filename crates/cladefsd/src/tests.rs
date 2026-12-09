@@ -9262,11 +9262,11 @@ fn durable_commits_through_the_daemon() {
 async fn the_cells_page_cache_is_sized_to_what_the_governor_leaves() {
     let allowance = 8 << 30;
     crate::memory::govern(allowance).await;
+    let wal_cap = local_cell::Host::process().wal_plaintext_cap();
+    assert_eq!(wal_cap, local_cell::WAL_PLAINTEXT_HOST_BUDGET as u64);
+    let left = allowance - wal_cap;
     let sized = local_cell::pages::shared().options();
-    assert_eq!(
-        (sized.background, sized.hard, sized.most),
-        (allowance / 10, allowance / 5, allowance)
-    );
+    assert_eq!((sized.background, sized.hard, sized.most), (left / 10, left / 5, left));
 }
 
 /// The cell `version` is of.

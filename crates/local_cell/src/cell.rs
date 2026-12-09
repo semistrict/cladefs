@@ -380,7 +380,8 @@ impl WalCaptureQueue {
     fn discard_through(&mut self, through: u64) {
         while self.queue.front().is_some_and(|c| c.epoch <= through) {
             if let Some(popped) = self.queue.pop_front() {
-                self.plaintext_bytes = self.plaintext_bytes.saturating_sub(popped.plaintext_bytes());
+                self.plaintext_bytes =
+                    self.plaintext_bytes.saturating_sub(popped.plaintext_bytes());
             }
         }
     }
@@ -8300,7 +8301,11 @@ mod tests {
                 .map(WalPlaintextBuf::as_slice)
         };
         assert_eq!(plain_for(ext_fresh), Some(fresh_bytes.as_slice()));
-        assert_eq!(plain_for(ext_overwrite), None, "overwritten extent must fall back to read_kept");
+        assert_eq!(
+            plain_for(ext_overwrite),
+            None,
+            "overwritten extent must fall back to read_kept"
+        );
         assert_eq!(plain_for(ext_offset), None, "non-zero offset write must not cache plaintext");
         assert_eq!(plain_for(ext_freed), None, "freed-then-rewritten open extent must be tainted");
         cell.discard_wal_captures_through(1);

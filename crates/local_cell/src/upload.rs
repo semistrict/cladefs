@@ -3222,10 +3222,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     .map(crate::cell::WalPlaintextBuf::as_slice)
                             };
                             let all_cached = plaintext.len() == extents.len()
-                                && plaintext
-                                    .iter()
-                                    .zip(extents.iter())
-                                    .all(|(p, &(_, l))| p.as_ref().is_some_and(|b| b.len() as u64 == l));
+                                && plaintext.iter().zip(extents.iter()).all(|(p, &(_, l))| {
+                                    p.as_ref().is_some_and(|b| b.len() as u64 == l)
+                                });
                             let encoded = if all_cached {
                                 let mut idx = 0usize;
                                 crate::posix_wal::format::encode_data_payload_direct(
@@ -5856,7 +5855,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // still try taking any already-durable earlier WAL prefix first so uploads can release
         // local storage before retrying the flush (review 257 #1405).
         let mut flush_err: Option<Failure> = None;
-        if cell.flush_pending() && (cell.flush_requeued() || cell.has_unflushed_closed_wal())
+        if cell.flush_pending()
+            && (cell.flush_requeued() || cell.has_unflushed_closed_wal())
             && let Err(err) = cell.flush().await
         {
             if transient_resource(&err) || is_eio(&err) {

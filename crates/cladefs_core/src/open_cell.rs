@@ -1994,10 +1994,9 @@ impl OpenCell {
                     impl Drop for FallbackFlush<'_> {
                         fn drop(&mut self) {
                             if self.armed {
-                                self.cell.unwalled_flush_through.fetch_max(
-                                    self.epoch,
-                                    std::sync::atomic::Ordering::AcqRel,
-                                );
+                                self.cell
+                                    .unwalled_flush_through
+                                    .fetch_max(self.epoch, std::sync::atomic::Ordering::AcqRel);
                             }
                         }
                     }
