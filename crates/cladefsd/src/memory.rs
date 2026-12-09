@@ -261,6 +261,12 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
         }
         None => room,
     };
+    // Reserve up to `WAL_PLAINTEXT_HOST_BUDGET` (at most 1/8 of remaining room so tight-budget
+    // hosts still leave room for pages) BEFORE sizing the page cache, so a warm page cache cannot
+    // starve the WAL plaintext pass-through cap to 0 or overrun `allowance` (hotbed review #1001).
+    let wal_cap = (room / 8).min(local_cell::WAL_PLAINTEXT_HOST_BUDGET as u64);
+    daemon.host.local().set_wal_plaintext_cap(wal_cap);
+    let room = room.saturating_sub(daemon.host.local().wal_plaintext_bytes().max(wal_cap));
     let pages = daemon.host.local().pages();
     // Sized to what it may hold, as Linux's page cache to the memory free (TASK-433.8, board 6001).
     pages.size_to(room);
@@ -275,11 +281,6 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
     if cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host) > room {
         cladefs_core::host_cell::evict_decoded_on(&daemon.host, room);
     }
-    let room = room.saturating_sub(cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host));
-    daemon
-        .host
-        .local()
-        .set_wal_plaintext_cap(room.min(local_cell::WAL_PLAINTEXT_HOST_BUDGET as u64));
 }
 
 fn weighted_tenants(daemon: &Daemon) -> Vec<(u64, u64)> {
@@ -1414,5 +1415,29 @@ mod tests {
         const CAP: u64 = 8 << 20;
         futures::executor::block_on(super::govern_on(&daemon, CAP));
         assert_eq!(daemon.memory.governed.load(std::sync::atomic::Ordering::Relaxed), CAP);
+    }
+
+    /// Hotbed review #1001: `trim_derived_caches` must carve out the WAL plaintext cap before
+    /// sizing the page cache so a warm page cache cannot starve `wal_plaintext_cap` to 0 or let
+    /// `pages + wal_plaintext` overrun `allowance`.
+    #[cfg(not(madsim))]
+    #[test]
+    fn trim_derived_caches_reserves_wal_plaintext_cap_before_pages() {
+        let daemon = crate::Daemon::new();
+        let allowance: u64 = 128 << 20;
+        let expected_wal_cap = local_cell::WAL_PLAINTEXT_HOST_BUDGET as u64;
+        super::trim_derived_caches(&daemon, allowance);
+        assert_eq!(daemon.host.local().wal_plaintext_cap(), expected_wal_cap);
+        let pages_cap = daemon.host.local().pages().options().most;
+        assert!(
+            pages_cap + expected_wal_cap <= allowance,
+            "pages cap ({pages_cap}) + wal_plaintext_cap ({expected_wal_cap}) must fit within \
+             allowance ({allowance})"
+        );
+        // Tight allowance (16 MiB) scales WAL cap to room/8 (2 MiB) instead of starving pages.
+        let tight: u64 = 16 << 20;
+        super::trim_derived_caches(&daemon, tight);
+        assert_eq!(daemon.host.local().wal_plaintext_cap(), 2 << 20);
+        assert!(daemon.host.local().pages().options().most + (2 << 20) <= tight);
     }
 }

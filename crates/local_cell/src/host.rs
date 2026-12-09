@@ -198,6 +198,11 @@ impl Host {
         self.wal_plaintext_cap.store(clamped, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Current host-wide cap on POSIX WAL plaintext pass-through caches.
+    pub fn wal_plaintext_cap(&self) -> u64 {
+        self.wal_plaintext_cap.load(std::sync::atomic::Ordering::Relaxed) as u64
+    }
+
     pub(crate) fn try_reserve_wal_plaintext(&self, bytes: usize) -> bool {
         use std::sync::atomic::Ordering;
         let cap = self.wal_plaintext_cap.load(Ordering::Relaxed);
