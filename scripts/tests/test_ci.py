@@ -714,15 +714,29 @@ class BazelAction(unittest.TestCase):
         action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()
         repo_pos = action.index("bazel-repo-v2-")
         disk_pos = action.index("bazel-disk-v2-")
+        post_prune_pos = action.index("uses: ./.github/actions/bazel-prune")
         install_pos = action.index("install-bazelisk.sh")
         prune_pos = action.index("prune-disk-cache.py")
-        # Repo cache restores before install-bazelisk.sh so warm jobs skip downloading Bazelisk.
+        # Repo cache restores before install-bazelisk.sh so warm jobs skip downloading Bazelisk;
+        # bazel-prune registers AFTER both actions/cache steps so its post hook runs in LIFO order
+        # AFTER Bazel finishes and BEFORE actions/cache tars and uploads the caches.
         self.assertLess(repo_pos, install_pos)
+        self.assertLess(repo_pos, post_prune_pos)
+        self.assertLess(disk_pos, post_prune_pos)
         self.assertLess(disk_pos, prune_pos)
+        self.assertIn("common --repo_contents_cache=\n", action)
+
+        # Separate repo groups prevent fast subset jobs from locking out musl/firecracker/go/guest.
+        for group_case in ["go) repo_group=go", "guest) repo_group=guest",
+                           "firecracker) repo_group=firecracker",
+                           "musl-release-*|release-*) repo_group=musl",
+                           "*) repo_group=workspace"]:
+            self.assertIn(group_case, action)
 
         repo_key = re.search(r"key: (bazel-repo-v2-.+)", action).group(1)
         self.assertNotIn(".bazelrc", repo_key)
         self.assertIn("go/go.mod", repo_key)
+        self.assertIn("vendor/firecracker.lock", repo_key)
 
         disk_block = re.search(
             r"key: (bazel-disk-v2-.+?)\n\s+restore-keys:\s*\|\n((?:\s+bazel-disk-v2-.+\n)+)",
@@ -735,6 +749,12 @@ class BazelAction(unittest.TestCase):
             disk_restore_keys,
             ["bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-"],
         )
+
+        # Post-job pruner action runs on node24 with post-if: success() matching actions/cache.
+        prune_action = (ROOT / ".github" / "actions" / "bazel-prune" / "action.yml").read_text()
+        self.assertIn("using: node24", prune_action)
+        self.assertIn("post: post.js", prune_action)
+        self.assertIn("post-if: success()", prune_action)
 
     def test_ci_curl_downloads_retry_all_errors_with_timeouts(self):
         for rel in [
@@ -873,3 +893,72 @@ class BazelAction(unittest.TestCase):
         self.assertFalse(ac_tie.exists())
         self.assertTrue(cas_mid.exists())
         self.assertTrue(cas_new.exists())
+
+    def test_prune_repo_cache_removes_contents_dir_and_evicts_oldest_entries_whole(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        pruner = ROOT / ".github" / "actions" / "bazel" / "prune-disk-cache.py"
+
+        # Stray unpacked Bazel 9 repo contents cache must always be removed.
+        stray_contents = tmp / "contents" / "some_repo" / "big"
+        stray_contents.parent.mkdir(parents=True)
+        stray_contents.write_bytes(b"z" * 1000)
+
+        def write_repo_entry(digest, size, file_mtime, id_mtime=1):
+            d = tmp / "content_addressable" / "sha256" / digest
+            d.mkdir(parents=True, exist_ok=True)
+            f = d / "file"
+            f.write_bytes(b"a" * size)
+            os.utime(f, (file_mtime, file_mtime))
+            marker = d / "id-canonical"
+            marker.write_bytes(b"")
+            os.utime(marker, (id_mtime, id_mtime))
+            return d
+
+        old_entry = write_repo_entry("aaaa", 50, file_mtime=100, id_mtime=999)
+        mid_entry = write_repo_entry("bbbb", 50, file_mtime=200, id_mtime=1)
+        new_entry = write_repo_entry("cccc", 50, file_mtime=300, id_mtime=1)
+
+        # Total 150 > 120, target 100: evict whole old_entry directory (keyed by `file` mtime,
+        # not id-canonical's mtime) and delete stray contents/.
+        done = subprocess.run(
+            ["python3", str(pruner), "--repo-cache", str(tmp),
+             "--max-bytes", "120", "--target-bytes", "100"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((tmp / "contents").exists())
+        self.assertFalse(old_entry.exists())
+        self.assertTrue((mid_entry / "file").exists())
+        self.assertTrue((mid_entry / "id-canonical").exists())
+        self.assertTrue((new_entry / "file").exists())
+
+        # Verify bazel-prune/post.js invokes the pruner on both disk and repo caches.
+        if shutil.which("node"):
+            disk = tmp / "disk"
+            d_old = disk / "cas" / "old"
+            d_new = disk / "cas" / "new"
+            d_old.parent.mkdir(parents=True)
+            d_old.write_bytes(b"d" * 60)
+            d_new.write_bytes(b"d" * 60)
+            os.utime(d_old, (10, 10))
+            os.utime(d_new, (20, 20))
+            post_js = ROOT / ".github" / "actions" / "bazel-prune" / "post.js"
+            done = subprocess.run(
+                ["node", str(post_js)],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "INPUT_DISK_CACHE": str(disk),
+                    "INPUT_DISK_MAX_BYTES": "100",
+                    "INPUT_DISK_TARGET_BYTES": "60",
+                    "INPUT_REPO_CACHE": str(tmp),
+                    "INPUT_REPO_MAX_BYTES": "80",
+                    "INPUT_REPO_TARGET_BYTES": "50",
+                },
+                capture_output=True, text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertFalse(d_old.exists())
+            self.assertTrue(d_new.exists())
+            self.assertFalse(mid_entry.exists())
+            self.assertTrue(new_entry.exists())

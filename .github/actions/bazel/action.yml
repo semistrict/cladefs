@@ -6,13 +6,18 @@
 # repository + disk caches via ~/.bazelrc for CI jobs.
 #
 # Cache layout (v2):
-# - Repository + Bazelisk cache (`bazel-repo-v2-*`) is shared across workspace jobs per (OS, arch)
-#   and excludes `.bazelrc` from its key so flag tweaks stay warm and every job's hits keep it hot
-#   in GitHub's 10 GiB repository cache quota. `go` and `guest` use separate repo-group keys so
-#   small subset jobs cannot lock out Rust workspace crates on a fresh key.
+# - Repository + Bazelisk cache (`bazel-repo-v2-*`) is shared per (OS, arch, repo-group) and
+#   excludes `.bazelrc` from its key so flag tweaks stay warm. Separate groups (`workspace`,
+#   `musl`, `firecracker`, `go`, `guest`) prevent fast subset jobs from locking out extra
+#   archives (`@musl_toolchains_hub`, `@firecracker_crates`, etc.), while falling back to
+#   `workspace` on cold start. `--repo_contents_cache=` disables Bazel 9's multi-GiB unpacked
+#   `contents/` directory inside `repo` so only compact compressed archives are cached.
 # - Disk cache (`bazel-disk-v2-*`) is scoped strictly to `inputs.cache-key` (no cross-job fallback
-#   that would restore e.g. 3 GiB of musl outputs into a glibc madsim job and snowball cache size)
-#   and pruned synchronously before Bazel starts to stay bounded within the 10 GiB quota.
+#   that would restore 3 GiB of musl outputs into a glibc madsim job and snowball cache size).
+# - `.github/actions/bazel-prune` is registered immediately after both `actions/cache` steps so
+#   its `post` hook prunes both `disk` (1.25 GiB -> 1.0 GiB uncompressed, ~400-550 MiB compressed)
+#   and `repo` (1.0 GiB -> 768 MiB) in LIFO order AFTER Bazel finishes and BEFORE `actions/cache`
+#   saves, keeping all jobs comfortably inside GitHub's 10 GiB repository cache quota.
 name: bazel
 description: Install pinned Bazelisk and restore Bazel repository/disk caches
 inputs:
@@ -34,6 +39,8 @@ runs:
         case "$CACHE_KEY" in
           go) repo_group=go ;;
           guest) repo_group=guest ;;
+          firecracker) repo_group=firecracker ;;
+          musl-release-*|release-*) repo_group=musl ;;
           *) repo_group=workspace ;;
         esac
         echo "repo-group=$repo_group" >> "$GITHUB_OUTPUT"
@@ -43,7 +50,7 @@ runs:
         path: |
           ~/.cache/cladefs-bazel/repo
           ~/.cache/bazelisk
-        key: bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'go/go.mod', 'tools/bazel/**') }}
+        key: bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'go/go.mod', 'vendor/firecracker.lock', 'tools/bazel/**') }}
         restore-keys: |
           bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-meta.outputs.repo-group }}-
           bazel-repo-v2-${{ runner.os }}-${{ runner.arch }}-workspace-
@@ -55,6 +62,8 @@ runs:
         key: bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'MODULE.bazel.lock', 'Cargo.lock', 'tools/bazel/**') }}
         restore-keys: |
           bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-
+    - name: Register post-job Bazel cache pruner
+      uses: ./.github/actions/bazel-prune
     - name: Install pinned Bazelisk v1.30.0
       shell: bash
       run: '"$GITHUB_ACTION_PATH/install-bazelisk.sh"'
@@ -64,7 +73,9 @@ runs:
         set -euo pipefail
         mkdir -p "$HOME/.cache/cladefs-bazel/repo" "$HOME/.cache/cladefs-bazel/disk"
         python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" "$HOME/.cache/cladefs-bazel/disk"
+        python3 "$GITHUB_ACTION_PATH/prune-disk-cache.py" --repo-cache "$HOME/.cache/cladefs-bazel/repo"
         cat >> "$HOME/.bazelrc" <<EOF
         common --repository_cache=$HOME/.cache/cladefs-bazel/repo
+        common --repo_contents_cache=
         build --disk_cache=$HOME/.cache/cladefs-bazel/disk
         EOF
