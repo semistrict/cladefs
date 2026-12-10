@@ -962,10 +962,22 @@ fn incompressible_files(seed: u64, count: u64) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// Of `reads`, a boot's GETs, each object's and range, those that read bytes an earlier one did.
+/// Whether the object at `key`, a key of the bench's bucket's, never changes once written: a
+/// segment's, an extent's or a checkpoint's, whose bytes a host fetches once and keeps in its part
+/// cache. A cell's head and states, and the bucket's records, are read again by the protocols
+/// that read them, as they may have changed.
+fn immutable(key: &str) -> bool {
+    use bucket_cell::layout::Kind;
+    let key = key.strip_prefix(Bench::PREFIX).unwrap_or(key);
+    let kind = bucket_cell::layout::kind(key);
+    matches!(kind, Kind::Segment { .. } | Kind::Extent { .. } | Kind::Checkpoint { .. })
+}
+
+/// Of `reads`, a boot's GETs, each object's and range, those of immutable objects ([`immutable`])
+/// that read bytes an earlier one did.
 fn fetched_twice(reads: &[(String, std::ops::Range<u64>)]) -> Vec<(String, std::ops::Range<u64>)> {
     let mut by_object: BTreeMap<&str, Vec<std::ops::Range<u64>>> = BTreeMap::new();
-    for (key, range) in reads {
+    for (key, range) in reads.iter().filter(|(key, _)| immutable(key)) {
         by_object.entry(key).or_default().push(range.clone());
     }
     let mut twice = Vec::new();
@@ -1066,11 +1078,28 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
         drop(daemon);
         drop(mnt);
         drop(fd);
-        // No byte of an object fetched twice in a boot: the fork-version's prefetch, the
-        // opening's and the guest's reads join each other's fetches or find what they fetched in
-        // the part cache (board 16968: a boot that downloaded every predicted part twice).
-        let twice = fetched_twice(&bench.server.reads()[read_before..]);
-        assert!(twice.is_empty(), "{name}: fetched twice: {twice:?}");
+        let reads = &bench.server.reads()[read_before..];
+        let twice = fetched_twice(reads);
+        let bytes: u64 = twice.iter().map(|(_, range)| range.end - range.start).sum();
+        for (key, range) in &twice {
+            println!("| {name:<8} | fetched again: {key} {}..{}", range.start, range.end);
+        }
+        // The first few such objects' GETs, in order: which fetched them first, and which again.
+        let mut shown: Vec<&str> = twice.iter().map(|(key, _)| key.as_str()).collect();
+        shown.dedup();
+        for key in shown.into_iter().take(3) {
+            let all =
+                reads.iter().filter(|(k, _)| k.as_str() == key).map(|(_, r)| format!("{r:?}"));
+            println!("| {name:<8} | {key} read as {}", all.collect::<Vec<_>>().join(", "));
+        }
+        println!("| {name:<8} | {} GETs fetched bytes again, {bytes} bytes |", twice.len());
+        // And how often it read the objects that change: each again a round trip (board 16980).
+        let mut mutable: BTreeMap<&str, usize> = BTreeMap::new();
+        for (key, _) in reads.iter().filter(|(key, _)| !immutable(key)) {
+            *mutable.entry(key.as_str()).or_default() += 1;
+        }
+        let again = mutable.iter().filter(|(_, n)| **n > 1).map(|(k, n)| format!("{k} {n}x"));
+        println!("| {name:<8} | read more than once: {} |", again.collect::<Vec<_>>().join(", "));
         println!(
             "| {name:<8} | fork {:>5} ms | mount {:>5} ms | runtime {:>6} ms | {:>5} parts ahead | {} |",
             fork_dur.as_millis(),
@@ -1080,20 +1109,24 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
             delta.summary(),
         );
         println!("|          | {} | {} |", counted.join(", "), downloaded.unwrap_or("-"));
-        (read_dur, prefetches)
+        (read_dur, prefetches, twice.len())
     };
 
     println!("\n=== Ephemeral forks of a version booting (RTT = {rtt_ms} ms, {files} files) ===");
-    let (first, first_ahead) = boot("first", 2);
+    let (first, first_ahead, first_twice) = boot("first", 2);
     let recorded = bench.evidence();
     assert!(!recorded.is_empty(), "the first boot's recording must survive its host's kill");
-    let (second, second_ahead) = boot("second", 3);
+    let (second, second_ahead, second_twice) = boot("second", 3);
     println!(
         "runtime read: {} ms -> {} ms; parts fetched ahead: {first_ahead} -> {second_ahead}; recordings: {}",
         first.as_millis(),
         second.as_millis(),
         recorded.len(),
     );
+    // No byte of an object fetched twice in a boot: the fork-version's prefetch, the opening's
+    // and the guest's reads join each other's fetches or find what they fetched in the part cache
+    // (board 16968: a boot that downloaded every predicted part twice).
+    assert_eq!((first_twice, second_twice), (0, 0), "GETs that fetched bytes again, by boot");
     assert_eq!(first_ahead, 0, "the first boot has no prediction");
     assert!(second_ahead > files, "the second boot fetches its runtime's parts ahead");
     assert!(
