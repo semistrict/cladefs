@@ -1968,10 +1968,23 @@ struct HydratingFlight {
     ticket: Option<u64>,
     readers: usize,
     flight: Flight<Hydrated>,
-    /// Whether its whole-object GET is on the wire: given its place, past its recheck, its bytes
-    /// coming. Only then does a part's read wait for it ([`WHOLE_WAITED_MAX`]): never behind a
-    /// place in the budget, which `Ahead` waits for behind every `Demand` (board 16982).
-    downloading: Arc<AtomicBool>,
+    /// Its whole-object GET's state as part reads see it ([`OnWire`]).
+    wire: Arc<OnWire>,
+}
+
+/// What part reads of its object see of a whole-object hydration's GET, under the `hydrating`
+/// lock (board 16982).
+#[derive(Default)]
+struct OnWire {
+    /// Whether the GET is on the wire: given its place, past its recheck, its bytes coming. Only
+    /// then does a part's read wait for it ([`WHOLE_WAITED_MAX`]): never behind a place in the
+    /// budget, which `Ahead` waits for behind every `Demand`.
+    downloading: AtomicBool,
+    /// Whether a part's read waits for it, trusting its tail that the object is within the
+    /// whole-GET ceiling: if the GET finds it past, the tail and the object disagree, and the
+    /// hydration fails as corrupt rather than give way to range GETs that would wait for that
+    /// read's flight, as it waits for them (review 1035).
+    waited: AtomicBool,
 }
 
 /// The largest object, by its tail, whose whole-object GET on the wire a part's read waits for
@@ -2824,11 +2837,11 @@ impl<B: Bucket> Fetcher<B> {
                 new = true;
                 let budget = self.shared.budgets.of(key);
                 let (shared, key_owned) = (self.shared.clone(), key.to_owned());
-                let downloading = Arc::new(AtomicBool::new(false));
-                let on_wire = downloading.clone();
-                let flight = async move { shared.hydrate_object_now(&key_owned, &on_wire).await };
+                let wire = Arc::new(OnWire::default());
+                let watched = wire.clone();
+                let flight = async move { shared.hydrate_object_now(&key_owned, &watched).await };
                 let flight = fly(flight);
-                HydratingFlight { budget, ticket: None, readers: 0, flight, downloading }
+                HydratingFlight { budget, ticket: None, readers: 0, flight, wire }
             });
             entry.readers += 1;
             entry.flight.clone()
@@ -3668,7 +3681,7 @@ impl<B: Bucket> Fetching<B> {
         let whole = {
             let mut hydrating = self.memory.hydrating.lock().unwrap();
             hydrating.get_mut(key).and_then(|entry| {
-                let on_wire = entry.downloading.load(Ordering::Acquire);
+                let on_wire = entry.wire.downloading.load(Ordering::Acquire);
                 let waits = on_wire && size <= WHOLE_WAITED_MAX.min(ceiling);
                 if !waits {
                     log::debug!(
@@ -3678,6 +3691,7 @@ impl<B: Bucket> Fetching<B> {
                 }
                 waits.then(|| {
                     entry.readers += 1;
+                    entry.wire.waited.store(true, Ordering::Release);
                     entry.flight.clone()
                 })
             })
@@ -4053,7 +4067,7 @@ impl<B: Bucket> Fetching<B> {
     async fn hydrate_object_now(
         self: &Arc<Self>,
         key: &str,
-        downloading: &AtomicBool,
+        wire: &OnWire,
     ) -> Result<Hydrated, Error> {
         let Some(cache) = &self.cache else { return Ok(Hydrated::default()) };
         if cache.holds_all(key) {
@@ -4087,7 +4101,7 @@ impl<B: Bucket> Fetching<B> {
             let _hydrating = self.memory.hydrating.lock().unwrap();
             let partly = self.partly_had(cache, key);
             if !partly {
-                downloading.store(true, Ordering::Release);
+                wire.downloading.store(true, Ordering::Release);
             }
             partly
         };
@@ -4119,6 +4133,21 @@ impl<B: Bucket> Fetching<B> {
         };
         self.memory.record_bucket_get(BucketGetKind::Whole, bytes.len() as u64);
         if (bytes.len() as u64) > cap {
+            // Off the wire for part reads, under their lock: none joins it from here. One that
+            // joined trusted a tail of it saying it is within the ceiling, which it is not: corrupt,
+            // and failed so, as range GETs would wait for that read's flight (review 1035).
+            let waited = {
+                let _hydrating = self.memory.hydrating.lock().unwrap();
+                wire.downloading.store(false, Ordering::Release);
+                wire.waited.load(Ordering::Acquire)
+            };
+            if waited {
+                drop(bytes);
+                drop(slot);
+                return Err(Error::Corrupt(format!(
+                    "{key}: past {cap} bytes, though a tail of it says it is within them"
+                )));
+            }
             // Object exceeds the bounded whole-GET ceiling: drop the buffer and slot before
             // falling back to bounded `MAX_COALESCED_BYTES` range GETs (review 372 #2211).
             drop(bytes);
@@ -5875,6 +5904,42 @@ mod tests {
             assert!(asked.contains(&whole), "{asked:?}");
             assert_eq!(asked.len(), 2, "the whole-object GET and the read's tail GET: {asked:?}");
         }
+    }
+
+    /// review 1035: an object whose tail says it is within the whole-GET ceiling, but which is
+    /// past it (a crafted object, whose tail is read from its end), fails its whole-object
+    /// hydration as corrupt once a part's read waits for it, rather than giving way to range GETs
+    /// that wait for that read's flight as it waits for them: neither hangs.
+    #[test]
+    fn a_whole_hydration_of_an_object_past_what_its_tail_says_fails_rather_than_hangs() {
+        // Incompressible: its parts past its tail's 64 KiB, so that the read's tail carries none.
+        let data = pattern(2 * PART);
+        let framed = whole(&data);
+        // A 32 MiB budget: the whole-GET ceiling, past which the object is, behind junk.
+        let budget = Budget::new(Limits { requests: 8, bytes: 32 << 20 });
+        let mut object = vec![0x5a; (33 << 20) as usize];
+        object.extend_from_slice(&framed);
+        let bucket = holding(object);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 128 << 20).unwrap());
+        let fetcher = Rc::new(Fetcher::new(bucket.clone(), budget, memory(), Some(cache)));
+        let mut reads = Reads::new();
+
+        let f = fetcher.clone();
+        let (hydrated, _) = reads.spawned(async move { f.hydrate_object(KEY).await });
+        assert_eq!(bucket.waiting(), 1, "the whole-object GET");
+        let read = reads.read(&fetcher, location(2 * PART), 9, 64, Priority::Demand);
+        // The read's tail first: it then waits for the whole-object GET.
+        let whole = format!("get {KEY} 0..{}", (32u64 << 20) + 1);
+        let tail = (0..bucket.waiting()).find(|&at| bucket.describe(at) != whole).unwrap();
+        bucket.complete(tail, Fault::None);
+        reads.run();
+        assert_eq!(bucket.waiting(), 1, "the read waits for the whole-object GET");
+        complete_all(&bucket, &mut reads);
+
+        let hydrated = hydrated.borrow().clone();
+        assert!(matches!(hydrated, Some(Err(Error::Corrupt(_)))), "{hydrated:?}");
+        assert!(matches!(reads.result(read), Some(Err(_))), "the read ends, refused");
     }
 
     /// Review 372 finding 2212: `Cache::keep_part_checked` refuses mismatched length or CRC in
