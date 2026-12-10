@@ -25,7 +25,6 @@
 //! [`check_version`]: crate::protocol::check_version
 
 use bincode::Options as _;
-use formats::TypeFingerprint;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::{CacheType, Config};
