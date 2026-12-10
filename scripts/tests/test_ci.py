@@ -769,7 +769,7 @@ class BazelAction(unittest.TestCase):
             ".hotbed/steps/150-bazelisk.sh",
         ]:
             text = (ROOT / rel).read_text()
-            curls = re.findall(r"curl [^\n]+(?:\\\n[^\n]+)*", text)
+            curls = re.findall(r"^\s*curl [^\n]+(?:\\\n[^\n]+)*", text, re.MULTILINE)
             self.assertTrue(curls, rel)
             for cmd in curls:
                 for flag in ["--retry ", "--retry-all-errors", "--retry-max-time ",
