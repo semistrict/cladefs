@@ -17,19 +17,19 @@ inputs:
   disk_max_bytes:
     description: Maximum uncompressed bytes before pruning disk cache
     required: false
-    default: '1342177280'
+    default: '939524096'
   disk_target_bytes:
     description: Target uncompressed bytes after pruning disk cache
     required: false
-    default: '1073741824'
+    default: '805306368'
   repo_max_bytes:
     description: Maximum bytes before pruning repository cache
     required: false
-    default: '1073741824'
+    default: '671088640'
   repo_target_bytes:
     description: Target bytes after pruning repository cache
     required: false
-    default: '805306368'
+    default: '536870912'
 
 runs:
   using: node24

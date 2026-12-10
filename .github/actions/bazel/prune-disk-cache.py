@@ -27,10 +27,10 @@ import stat
 from pathlib import Path
 
 EXCLUDED_DISK_TOP_LEVEL = {"tmp", "gc"}
-DEFAULT_DISK_MAX_BYTES = 1280 * 1024 * 1024   # 1.25 GiB uncompressed (~450-550 MiB compressed)
-DEFAULT_DISK_TARGET_BYTES = 1024 * 1024 * 1024  # 1.0 GiB uncompressed (~350-450 MiB compressed)
-DEFAULT_REPO_MAX_BYTES = 1024 * 1024 * 1024   # 1.0 GiB compressed archives
-DEFAULT_REPO_TARGET_BYTES = 768 * 1024 * 1024  # 768 MiB compressed archives
+DEFAULT_DISK_MAX_BYTES = 896 * 1024 * 1024    # 896 MiB uncompressed (~300-380 MiB compressed)
+DEFAULT_DISK_TARGET_BYTES = 768 * 1024 * 1024  # 768 MiB uncompressed (~250-330 MiB compressed)
+DEFAULT_REPO_MAX_BYTES = 640 * 1024 * 1024    # 640 MiB compressed archives
+DEFAULT_REPO_TARGET_BYTES = 512 * 1024 * 1024  # 512 MiB compressed archives
 
 
 def prune_disk_cache(root: Path, max_bytes: int, target_bytes: int) -> tuple[int, int, int]:

@@ -726,11 +726,15 @@ class BazelAction(unittest.TestCase):
         self.assertLess(disk_pos, prune_pos)
         self.assertIn("common --repo_contents_cache=\n", action)
 
-        # Separate repo groups prevent fast subset jobs from locking out musl/firecracker/go/guest.
+        # Separate repo groups prevent fast subset jobs from locking out musl/firecracker/go/guest,
+        # and on Linux only clippy-extra writes the shared workspace repo cache (other workspace
+        # jobs restore read-only via actions/cache/restore so they never lock out madsim/shuttle).
         for group_case in ["go) repo_group=go", "guest) repo_group=guest",
                            "firecracker) repo_group=firecracker",
                            "musl-release-*|release-*) repo_group=musl",
-                           "*) repo_group=workspace"]:
+                           "repo_group=workspace",
+                           "if [[ $RUNNER_OS == Linux && $CACHE_KEY != clippy-extra ]]; then",
+                           "uses: actions/cache/restore@"]:
             self.assertIn(group_case, action)
 
         repo_key = re.search(r"key: (bazel-repo-v2-.+)", action).group(1)
@@ -750,11 +754,13 @@ class BazelAction(unittest.TestCase):
             ["bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-"],
         )
 
-        # Post-job pruner action runs on node24 with post-if: success() matching actions/cache.
+        # Post-job pruner action runs on node24 with post-if: success() and matches pruner defaults.
         prune_action = (ROOT / ".github" / "actions" / "bazel-prune" / "action.yml").read_text()
         self.assertIn("using: node24", prune_action)
         self.assertIn("post: post.js", prune_action)
         self.assertIn("post-if: success()", prune_action)
+        for default_val in ["'939524096'", "'805306368'", "'671088640'", "'536870912'"]:
+            self.assertIn(default_val, prune_action)
 
     def test_ci_curl_downloads_retry_all_errors_with_timeouts(self):
         for rel in [
