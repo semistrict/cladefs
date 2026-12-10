@@ -95,7 +95,7 @@ pub const ACK_COALESCE: Duration = Duration::from_millis(1500);
 /// Default idle grace window after cold uploads catch up before detaching `<C>head.wal = None`
 /// on an open cell ([`Options::wal_detach_idle`]): avoids paying a 1-RTT bucket `PUT head`
 /// re-attach stall on bursty idle->write workloads while still detaching idle open cells cleanly.
-pub const WAL_DETACH_IDLE: Duration = Duration::from_secs(5);
+pub const WAL_DETACH_IDLE: Duration = Duration::from_secs(2);
 
 /// cladefs: the mirror in `bucket` of the version `origin` names, begun in the background on the
 /// bucket runtime, its fork to `child` made (doc-23: the first fork of a version into a bucket

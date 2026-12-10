@@ -2219,10 +2219,18 @@ impl Pages {
             }
             (cancelled_mask, dead)
         };
+        /// Minimum data blocks in a delta-journal extent before attaching a trailing 1-block
+        /// owners table for zero-copy radix-tree promotion: smaller 1-3 block commits (such as
+        /// single-page SQLite updates) would otherwise suffer 33-100% trailer space overhead and
+        /// fragment into tiny permanent extents instead of coalescing tightly at checkpoint.
+        const MIN_PROMOTE_JOURNAL_BLOCKS: usize = 4;
+
         let extent = mint()?;
         let entry = JournalEntry { extent, runs };
-        let owner_len =
-            format::owner_bytes(n as u32, bs).filter(|&ob| n + ob / bs <= max_blocks as usize);
+        let owner_len = (n >= MIN_PROMOTE_JOURNAL_BLOCKS)
+            .then(|| format::owner_bytes(n as u32, bs))
+            .flatten()
+            .filter(|&ob| n + ob / bs <= max_blocks as usize);
         let has_owners = owner_len.is_some();
         let data_bytes = n * bs;
         let total_bytes = data_bytes + owner_len.unwrap_or(0);
@@ -2485,7 +2493,7 @@ impl Pages {
                             let live = live_by_idx[idx];
                             if live > 0
                                 && (live as u64) * self.sparse_denom
-                                    >= u64::from(entry.total_blocks())
+                                    >= u64::from(entry.total_blocks()) + 1
                             {
                                 promoted_extents.insert(entry.extent, live);
                                 let mut ext_owners =
@@ -2520,7 +2528,7 @@ impl Pages {
                             let live = live_per_ext.get(&entry.extent).copied().unwrap_or(0);
                             if live > 0
                                 && (live as u64) * self.sparse_denom
-                                    >= u64::from(entry.total_blocks())
+                                    >= u64::from(entry.total_blocks()) + 1
                             {
                                 promoted_extents.insert(entry.extent, live);
                                 let mut ext_owners =

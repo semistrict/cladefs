@@ -3329,9 +3329,8 @@ mod tests {
         let tree_top_before = blocks.inner.lock_sync().pages.root().top;
         assert!(blocks.inner.lock_sync().pages.journal().is_empty());
 
-        // Single-block in-place overwrite: must go to the delta journal as 1 extent carrying its
-        // raw data block plus its 1-block owners trailer (for zero-copy promotion at checkpoint),
-        // leaving tree.top unchanged.
+        // Single-block in-place overwrite: must go to the delta journal as 1 raw extent of
+        // exactly BLOCK bytes (no radix nodes, no owners trailer), leaving tree.top unchanged.
         let before_extents: BTreeSet<_> = blocks.device().extents().into_iter().collect();
         blocks.write(BLOCK as u64 * 3, &vec![0x21; BLOCK]).unwrap();
         blocks.flush().unwrap();
@@ -3340,11 +3339,10 @@ mod tests {
         assert_eq!(journal.len(), 1);
         let delta_ext = journal[0].extent;
         assert!(!before_extents.contains(&delta_ext));
-        let owner_bytes = format::owner_bytes(1, BLOCK).unwrap();
         assert_eq!(
             blocks.device().extent_len(delta_ext),
-            Some((BLOCK + owner_bytes) as u64),
-            "delta extent must hold raw data blocks plus its owners trailer for zero-copy promotion"
+            Some(BLOCK as u64),
+            "delta extent must hold raw data blocks only (no owners trailer)"
         );
         let after_extents: BTreeSet<_> = blocks.device().extents().into_iter().collect();
         assert_eq!(after_extents.difference(&before_extents).count(), 1);
@@ -3503,19 +3501,20 @@ mod tests {
         blocks.write(8 * BLOCK as u64, &vec![0x55u8; 2 * BLOCK]).unwrap();
         blocks.write(12 * BLOCK as u64, &vec![0x66u8; 2 * BLOCK]).unwrap();
         blocks.flush().unwrap();
-        {
+        let j4 = {
             let inner = blocks.inner.lock_sync();
             let exts: Vec<ExtentId> = inner.pages.journal().iter().map(|e| e.extent).collect();
             assert_eq!(exts.len(), 3, "cancelled j2 replaced by new entry");
             assert_eq!(exts[0], j1);
             assert_eq!(exts[1], j3);
             assert!(!exts.contains(&j2));
-        }
+            exts[2]
+        };
 
         // 4. Trigger a full radix-tree checkpoint (write > MAX_JOURNAL_BLOCKS_PER_ENTRY blocks)
-        //    with `on_durable` callback: self-owned journal extents (`j1`, `j3`) must be promoted
-        //    zero-copy into the radix tree (still present in `device.extents()`!) and `on_durable`
-        //    must fire once on the checkpoint path too.
+        //    with `on_durable` callback: self-owned journal extents (`j1`, `j4`, >= 4 blocks) must
+        //    be promoted zero-copy into the radix tree, while tiny < 4-block `j3` packs cleanly
+        //    into the checkpoint extent without owners-trailer bloat, and `on_durable` fires once.
         blocks
             .write(
                 100 * BLOCK as u64,
@@ -3530,7 +3529,8 @@ mod tests {
             block_on(inner.pages.extents(&**blocks.device)).unwrap()
         };
         assert!(live_extents.contains(&j1), "j1 should be promoted zero-copy into the radix tree");
-        assert!(live_extents.contains(&j3), "j3 should be promoted zero-copy into the radix tree");
+        assert!(live_extents.contains(&j4), "j4 should be promoted zero-copy into the radix tree");
+        assert!(!live_extents.contains(&j3), "2-block j3 should coalesce into checkpoint extent");
         assert!(!live_extents.contains(&j2), "cancelled j2 must not be live in radix tree");
 
         // 5. Reopen from snapshot, verify structural integrity and every written region.

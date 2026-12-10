@@ -72,10 +72,9 @@ pub(crate) const MAX_JOURNAL_RUNS_PER_ENTRY: usize = 16;
 pub(crate) const MAX_JOURNAL_BLOCKS_PER_ENTRY: u32 = 16;
 
 /// The most total blocks retained across all entries in the delta journal before checkpointing
-/// (8 MiB at 4 KiB blocks, well within frozen `MAX_JOURNAL_DECODE_BLOCKS`): because delta-journal
-/// extents carry their own owners trailer and are promoted directly into the radix tree without
-/// rewriting their data blocks, deeper journals halve checkpoints while keeping recovery bounded.
-pub(crate) const MAX_JOURNAL_TOTAL_BLOCKS: u32 = 2048;
+/// (2 MiB at 4 KiB blocks, keeping device space within `3x` of small databases while delta-journal
+/// extents are still promoted zero-copy into the radix tree at checkpoint).
+pub(crate) const MAX_JOURNAL_TOTAL_BLOCKS: u32 = 512;
 
 /// Hard decode cap on total blocks across all journal entries in an untrusted v3 root, bounding
 /// recovery memory while permitting future writer-side tuning of `MAX_JOURNAL_TOTAL_BLOCKS`.
