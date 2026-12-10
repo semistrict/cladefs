@@ -23,11 +23,11 @@ use bucket_cell::keys::{self, FIRST, Kek, wrap_dek};
 use bucket_cell::layout::{self, CellId, Head, Keys as _, Origin};
 use bucket_cell::record::Made;
 use bucket_cell::{Error, lifecycle, recovery};
+use extent_device::{Device as _, DeviceHolder};
 use extent_keys::Secret;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use extent_device::{Device as _, DeviceHolder};
 
 /// Default `max_extent_blocks` matching `cladefs_fs::import::disk::DISK_MAX_EXTENT_BLOCKS`
 /// (512 * 4 KiB = 2 MiB, staying under the 4 MiB own-extent threshold so extents pack cleanly

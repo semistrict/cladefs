@@ -9,11 +9,11 @@
 
 use base32_id::Padded;
 use bincode::Options as _;
+use extent_device::ExtentId;
 use formats::TypeFingerprint;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use extent_device::ExtentId;
 
 pub use extent_frame::segment::{
     CellId, Chain, Contents, Continued, Footer, Location, NewVersion, epoch_of, tag, writer_of,

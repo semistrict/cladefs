@@ -38,6 +38,7 @@ use crate::bucket::{self, Bucket, PutMode};
 #[cfg(any(feature = "full", feature = "wasm-client"))]
 use crate::layout::Origin;
 use crate::layout::{self, CellId};
+use extent_device::ExtentId;
 use formats::TypeFingerprint;
 #[cfg(any(feature = "full", feature = "wasm-client"))]
 use futures::StreamExt as _;
@@ -45,7 +46,6 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "full", feature = "wasm-client"))]
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
-use extent_device::ExtentId;
 
 /// How many of a tenant's newest recordings of a version predict its next fork's reads, and are
 /// kept (TASK-702.1's window).

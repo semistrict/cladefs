@@ -35,11 +35,11 @@ use crate::format::{
 };
 use crate::window::{Contents, Extents};
 use anyhow::{Context as _, Error, ensure};
+use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
 use futures::StreamExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
-use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
 
 /// The reads a lookup of many nodes keeps in flight.
 const READS_IN_FLIGHT: usize = 32;
@@ -4084,11 +4084,11 @@ pub(crate) enum Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use extent_device::fake_device::{FakeDevice, Op};
     use futures::executor::block_on;
     use rand::{Rng as _, RngExt as _, SeedableRng as _};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use extent_device::fake_device::{FakeDevice, Op};
 
     const BLOCK: usize = 512;
 

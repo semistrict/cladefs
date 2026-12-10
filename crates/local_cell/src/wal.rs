@@ -1760,8 +1760,8 @@ mod tests {
     use super::*;
     use crate::MemDir;
     use crate::layout::create_cell_dirs;
-    use extent_frame::segment::{Continued, tag};
     use extent_device::ExtentId;
+    use extent_frame::segment::{Continued, tag};
 
     const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);
 

@@ -4,8 +4,8 @@
 
 //! Standalone release-profile probe for TASK-660; see guest/tests/audit/README.md.
 
-use local_cell::{CellId, Description, LocalCell, MemDir, Options};
 use extent_device::ExtentId;
+use local_cell::{CellId, Description, LocalCell, MemDir, Options};
 
 fn main() {
     let description =

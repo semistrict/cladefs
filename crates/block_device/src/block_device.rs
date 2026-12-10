@@ -42,6 +42,7 @@ use crate::format::{self, DYING_KEPT, JournalEntry, MAX_LISTED, MAX_ROOT_BYTES, 
 use crate::pages::{Failure, MAX_CACHED_NODES, Pages, Plan, REMAP_BATCH};
 use crate::window::{Extents, Run, Window};
 use anyhow::{Context as _, Error, bail, ensure};
+use extent_device::{Device, DeviceHolder, ExtentId, MAX_ROOT};
 use futures::executor::block_on;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -50,7 +51,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
-use extent_device::{Device, DeviceHolder, ExtentId, MAX_ROOT};
 
 /// The most sequence numbers an opening frees from either end of what a crash may have left
 /// (Fxfs's `MAX_ORPHANS_SOUGHT`).
@@ -2448,8 +2448,8 @@ impl std::fmt::Debug for BlockDevice {
 mod tests {
     use super::*;
     use crate::window::Contents;
-    use std::sync::atomic::AtomicU64;
     use extent_device::fake_device::{FakeDevice, Op};
+    use std::sync::atomic::AtomicU64;
 
     const BLOCK: usize = 512;
 

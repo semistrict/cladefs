@@ -21,6 +21,8 @@ use bucket_cell::object::{self, Tail};
 use bucket_cell::recovery::State;
 use bucket_cell::{EPOCH_SHIFT, Error};
 use bytes::Bytes;
+use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
+use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
 use extent_frame::Parts;
 use extent_frame::segment::{TAG_SHIFT, epoch_of};
 use futures::StreamExt as _;
@@ -28,8 +30,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
 
 /// Default block size of `cladefs` disk and memory cells (4 KiB).
 pub const BLOCK_SIZE: u32 = 4096;

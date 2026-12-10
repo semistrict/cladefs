@@ -58,10 +58,10 @@ use block_device::{BlockDevice, Contents, Options};
 use cladefs_core::dax::hvf::{GuestRam, HvfRamStage};
 use cladefs_core::error::{Errno, Error};
 use cladefs_core::{CellVersion, MappingContents, WindowMapping};
+use extent_device::DeviceHolder;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
-use extent_device::DeviceHolder;
 #[cfg(target_os = "linux")]
 use {
     crate::Unmapped,

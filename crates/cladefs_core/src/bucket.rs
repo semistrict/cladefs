@@ -24,9 +24,9 @@ use bucket_cell::identity::{Details, Identity, Registry};
 use bucket_cell::keys;
 use bucket_cell::layout::Location;
 use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use extent_device::ExtentId;
 use local_cell::upload::{Failure, Runtime, UPLOAD_BYTES};
 use std::sync::Arc;
-use extent_device::ExtentId;
 
 /// The fencing token of `host`'s placement: configured on `host` (from TOML `[daemon].token` or
 /// CLI `--token`), else `CLADEFSD_TOKEN`. Not 0, which would fence nothing (TASK-45).
@@ -5634,9 +5634,9 @@ mod tests {
         use bucket_cell::layout::{self, CellId, Chain, Contents, KeyArg as _, Location, Segment};
         use bucket_cell::object_bucket::ObjectBucket;
         use bucket_cell::s3_server::S3Server;
+        use extent_device::ExtentId;
         use extent_frame::Secret;
         use std::collections::BTreeSet;
-        use extent_device::ExtentId;
 
         let host = crate::Host::new();
         let state = host.bucket_state();

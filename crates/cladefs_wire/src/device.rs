@@ -13,9 +13,9 @@ use crate::CellClient;
 use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
 use cladefs_core::{Commit, VolatileSlice, VolatileSliceMut, WriteBarriers};
-use std::sync::Arc;
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
 use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
+use std::sync::Arc;
 
 /// The most bytes of transfer buffers alive at once.
 const TRANSFER_BUDGET: usize = 32 << 20;

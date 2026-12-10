@@ -4968,9 +4968,8 @@ fn pagemap_scan_enotty_falls_back_for_disk_commit_reclaim_and_persist() {
     joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
 
     // Verify both the committed disk page and persisted RAM survived cleanly.
-    let dev = extent_device::DeviceHolder::new(
-        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
-    );
+    let dev =
+        extent_device::DeviceHolder::new(cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap());
     let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
     let mut got = vec![0u8; ps as usize];
     assert_eq!(reopened.read(ps, &mut got).unwrap(), ps as usize);
@@ -5170,9 +5169,8 @@ fn disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop() {
     joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
 
     // Reopen `BlockDevice` directly on `disk_cell` and verify every invariant:
-    let dev = extent_device::DeviceHolder::new(
-        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
-    );
+    let dev =
+        extent_device::DeviceHolder::new(cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap());
     let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
     assert_eq!(reopened.size().unwrap(), 12 * ps);
     let mut got = vec![0u8; ps as usize];
@@ -6039,9 +6037,8 @@ fn direct_commit_virtqueue_persists_dirty_runs_and_syncs_state() {
     // (without the VMM closing its socket), preventing a failed snapshot from resuming a dead VQ.
     assert!(joined_within(serving, std::time::Duration::from_secs(30)).is_err());
 
-    let dev = extent_device::DeviceHolder::new(
-        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
-    );
+    let dev =
+        extent_device::DeviceHolder::new(cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap());
     let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
     let mut got = vec![0u8; ps as usize];
     assert_eq!(reopened.read(ps, &mut got).unwrap(), ps as usize);

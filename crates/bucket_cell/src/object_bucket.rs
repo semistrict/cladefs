@@ -6116,8 +6116,8 @@ pub(crate) mod tests {
     use crate::s3_server::S3Server;
     use crate::writer::Writer;
     use crate::{Error as CellError, collector, lifecycle, recovery};
-    use object_store::memory::InMemory;
     use extent_device::ExtentId;
+    use object_store::memory::InMemory;
 
     fn memory() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "cladefs/test"))

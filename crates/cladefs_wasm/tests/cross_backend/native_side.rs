@@ -19,6 +19,8 @@ use bucket_cell::layout::{self, CellId, Origin, PART};
 use bucket_cell::object;
 use bucket_cell::{Writer, checkpoint, head, lifecycle, recovery};
 use dir_bucket::DirBucket;
+use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
+use extent_device::{Device, DeviceHolder, ExtentId, WriteFlags, WriteOptions};
 use extent_frame::segment::{TAG_SHIFT, writer_of};
 use extent_keys::Secret;
 use extent_keys::kms::Kms as _;
@@ -27,8 +29,6 @@ use futures::executor::block_on;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
-use extent_device::{Device, DeviceHolder, ExtentId, WriteFlags, WriteOptions};
 
 const MASTER_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const BASE_CELL: CellId = CellId { tenant: 0, id: (1u64 << 48) | 10 };

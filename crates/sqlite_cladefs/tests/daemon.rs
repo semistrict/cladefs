@@ -12,13 +12,13 @@ mod common;
 use cladefs::cladefsd::control::proto::{
     ForkCellRequest, ListCellsRequest, StatCellRequest, SyncCellRequest,
 };
+use extent_device::DeviceHolder;
 use futures::executor::block_on;
 use rusqlite::{Connection, OpenFlags, params};
 use sqlite_cladefs::{Database, Options, Registration, daemon, register};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use extent_device::DeviceHolder;
 
 /// A daemon on a thread of this process, as a host of the multi-node system runs it: a bucket in
 /// its memory, placement 1. Its socket is in a directory of its own in the system's temporary

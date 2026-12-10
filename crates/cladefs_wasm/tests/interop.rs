@@ -20,10 +20,10 @@ use cladefs_wasm::{
     CladefsCell, GatewayBucketKms, MemoryPartCache, classify_key, decode_kernel_snapshot_header,
     inspect_head, validate_head_transition,
 };
+use extent_device::ExtentId;
 use extent_keys::kms::master::MasterKeys;
 use futures::executor::block_on;
 use std::sync::Arc;
-use extent_device::ExtentId;
 
 const MASTER_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

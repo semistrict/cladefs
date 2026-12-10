@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::MemDir;
-use extent_frame::segment::tag;
 use extent_device::NoExtent;
+use extent_frame::segment::tag;
 
 const BLOCK: usize = 4096;
 const PARENT: CellId = bucket_cell::layout::test_cell(1);

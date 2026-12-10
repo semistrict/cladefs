@@ -21,13 +21,13 @@ use crate::objectid::BlockTaker;
 use crate::passed::{CollectorLease, Passed, Sum, Usage};
 use crate::record::Made;
 use crate::recovery::{Begun, State};
+use extent_device::ExtentId;
 use extent_frame::spent::Spent;
 use extent_frame::table::{self, Appendix, Block, TableFooter};
 use extent_keys::Wrapped;
-use formats::golden::Family as _;
 use formats::TypeFingerprint;
+use formats::golden::Family as _;
 use std::collections::BTreeMap;
-use extent_device::ExtentId;
 
 const CELL: CellId = CellId { tenant: 0x2f, id: (3 << 48) | 7 };
 const PARENT: CellId = CellId { tenant: 0x2f, id: (1 << 48) | 5 };
