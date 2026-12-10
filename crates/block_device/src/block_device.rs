@@ -42,6 +42,7 @@ use crate::format::{self, DYING_KEPT, JournalEntry, MAX_LISTED, MAX_ROOT_BYTES, 
 use crate::pages::{Failure, MAX_CACHED_NODES, Pages, Plan, REMAP_BATCH};
 use crate::window::{Extents, Run, Window};
 use anyhow::{Context as _, Error, bail, ensure};
+use extent_device::{Device, DeviceHolder, ExtentId, MAX_ROOT};
 use futures::executor::block_on;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -50,7 +51,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
-use storage_device::{Device, DeviceHolder, ExtentId, MAX_ROOT};
 
 /// The most sequence numbers an opening frees from either end of what a crash may have left
 /// (Fxfs's `MAX_ORPHANS_SOUGHT`).
@@ -1993,7 +1993,7 @@ impl BlockDevice {
     /// before local writeback, in-memory tree/journal apply, and dying-extent reclamation finish.
     pub fn flush_with_post_commit(
         &self,
-        on_durable: impl FnOnce() + storage_device::DeviceSend,
+        on_durable: impl FnOnce() + extent_device::DeviceSend,
     ) -> Result<(), Error> {
         let mut on_durable = Some(on_durable);
         let mut cb = || {
@@ -2023,7 +2023,7 @@ impl BlockDevice {
     fn flush_inner_sync(
         &self,
         capacity: Option<u64>,
-        on_durable: Option<storage_device::DurableCallback<'_>>,
+        on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
@@ -2071,7 +2071,7 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         capacity: Option<u64>,
-        mut on_durable: Option<storage_device::DurableCallback<'_>>,
+        mut on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<bool, Error> {
         // Reclaim any dying batch deferred while earlier `runs_async` snapshots were active
         // before returning early on a clean flush or checking `MAX_LISTED` (review 387 #2328).
@@ -2241,7 +2241,7 @@ impl BlockDevice {
         plan: &Plan,
         version: u32,
         capacity: Option<u64>,
-        on_durable: Option<storage_device::DurableCallback<'_>>,
+        on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         self.commit_root_inner_async(
             inner,
@@ -2259,7 +2259,7 @@ impl BlockDevice {
         inner: &mut Inner,
         jplan: &crate::pages::JournalPlan,
         version: u32,
-        on_durable: Option<storage_device::DurableCallback<'_>>,
+        on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         self.commit_root_inner_async(
             inner,
@@ -2277,7 +2277,7 @@ impl BlockDevice {
         plan_dead: &[ExtentId],
         version: u32,
         payload: CommitPayload<'_>,
-        on_durable: Option<storage_device::DurableCallback<'_>>,
+        on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         let device = &**self.device;
         // The last root's list among them: the root this commits names it not.
@@ -2411,7 +2411,7 @@ impl BlockDevice {
                         *extent,
                         0,
                         &[bytes.as_slice()],
-                        storage_device::WriteOptions::default(),
+                        extent_device::WriteOptions::default(),
                     )
                     .await;
                 listed.context("writing the dying extents' list").map_err(Failure::Writing)?;
@@ -2505,8 +2505,8 @@ impl std::fmt::Debug for BlockDevice {
 mod tests {
     use super::*;
     use crate::window::Contents;
+    use extent_device::fake_device::{FakeDevice, Op};
     use std::sync::atomic::AtomicU64;
-    use storage_device::fake_device::{FakeDevice, Op};
 
     const BLOCK: usize = 512;
 
@@ -2684,7 +2684,7 @@ mod tests {
     struct CappedAllocDevice(FakeDevice);
 
     impl Device for CappedAllocDevice {
-        fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+        fn allocate_buffer(&self, size: usize) -> extent_device::buffer::BufferFuture<'_> {
             assert!(
                 size <= 64 << 20,
                 "unbounded allocation requested from untrusted root: {size} bytes"
@@ -2704,7 +2704,7 @@ mod tests {
             &'life0 self,
             extent: ExtentId,
             offset: u64,
-            buffer: storage_device::buffer::MutableBufferRef<'life1>,
+            buffer: extent_device::buffer::MutableBufferRef<'life1>,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
         >
@@ -2720,8 +2720,8 @@ mod tests {
             &'life0 self,
             extent: ExtentId,
             offset: u64,
-            buffer: storage_device::buffer::BufferRef<'life1>,
-            write_opts: storage_device::WriteOptions<'life2>,
+            buffer: extent_device::buffer::BufferRef<'life1>,
+            write_opts: extent_device::WriteOptions<'life2>,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
         >
@@ -3762,7 +3762,7 @@ mod tests {
     fn v3_image_never_downgrades_to_v2_on_unversioned_device_and_refuses_storage_3_writer() {
         struct UnversionedDevice(DeviceHolder);
         impl Device for UnversionedDevice {
-            fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+            fn allocate_buffer(&self, size: usize) -> extent_device::buffer::BufferFuture<'_> {
                 self.0.allocate_buffer(size)
             }
             fn block_size(&self) -> u32 {
@@ -3775,7 +3775,7 @@ mod tests {
                 &'life0 self,
                 extent: ExtentId,
                 offset: u64,
-                buffer: storage_device::buffer::MutableBufferRef<'life1>,
+                buffer: extent_device::buffer::MutableBufferRef<'life1>,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
             >
@@ -3790,8 +3790,8 @@ mod tests {
                 &'life0 self,
                 extent: ExtentId,
                 offset: u64,
-                buffer: storage_device::buffer::BufferRef<'life1>,
-                write_opts: storage_device::WriteOptions<'life2>,
+                buffer: extent_device::buffer::BufferRef<'life1>,
+                write_opts: extent_device::WriteOptions<'life2>,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
             >
@@ -4005,7 +4005,7 @@ mod tests {
             committed_capacities: Arc<std::sync::Mutex<Vec<u64>>>,
         }
         impl Device for CapDevice {
-            fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+            fn allocate_buffer(&self, size: usize) -> extent_device::buffer::BufferFuture<'_> {
                 self.inner.allocate_buffer(size)
             }
             fn block_size(&self) -> u32 {
@@ -4018,7 +4018,7 @@ mod tests {
                 &'life0 self,
                 extent: ExtentId,
                 offset: u64,
-                buffer: storage_device::buffer::MutableBufferRef<'life1>,
+                buffer: extent_device::buffer::MutableBufferRef<'life1>,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
             >
@@ -4033,8 +4033,8 @@ mod tests {
                 &'life0 self,
                 extent: ExtentId,
                 offset: u64,
-                buffer: storage_device::buffer::BufferRef<'life1>,
-                write_opts: storage_device::WriteOptions<'life2>,
+                buffer: extent_device::buffer::BufferRef<'life1>,
+                write_opts: extent_device::WriteOptions<'life2>,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
             >
@@ -4177,7 +4177,7 @@ mod tests {
     /// upgrade preserves each crash's `storage_version` and recovers every intermediate state.
     #[test]
     fn recorded_crash_recovery_across_storage_3_to_4_upgrade() {
-        let crashes = storage_device::fake_device::Crashes::every(452, 8);
+        let crashes = extent_device::fake_device::Crashes::every(452, 8);
         let device = FakeDevice::new(1 << 20, BLOCK as u32)
             .calm()
             .with_storage_version(3)
@@ -4374,7 +4374,7 @@ mod tests {
     }
 
     impl Device for GatedReadDevice {
-        fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+        fn allocate_buffer(&self, size: usize) -> extent_device::buffer::BufferFuture<'_> {
             self.inner.allocate_buffer(size)
         }
         fn block_size(&self) -> u32 {
@@ -4387,7 +4387,7 @@ mod tests {
             &'life0 self,
             extent: ExtentId,
             offset: u64,
-            buffer: storage_device::buffer::MutableBufferRef<'life1>,
+            buffer: extent_device::buffer::MutableBufferRef<'life1>,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
         >
@@ -4437,8 +4437,8 @@ mod tests {
             &'life0 self,
             extent: ExtentId,
             offset: u64,
-            buffer: storage_device::buffer::BufferRef<'life1>,
-            write_opts: storage_device::WriteOptions<'life2>,
+            buffer: extent_device::buffer::BufferRef<'life1>,
+            write_opts: extent_device::WriteOptions<'life2>,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
         >

@@ -668,7 +668,8 @@ impl Counts {
         if let Some(path) = path {
             span.set_with(crate::trace::OBJECT_KEY, || path.to_string());
         }
-        Timed { counts: self, request, started: std::time::Instant::now(), span, path }
+        let started = std::time::Instant::now();
+        Timed { counts: self, request, started, span, path, range: None }
     }
 }
 
@@ -681,6 +682,9 @@ struct Timed<'a> {
     span: crate::trace::Span,
     /// cladefs: its object, or the objects under it, as [`Timed::answered`] logs it.
     path: Option<&'a Path>,
+    /// cladefs: the bytes of it a ranged read asked for, which [`Timed::answered`] logs too: what
+    /// says which parts it fetched (board 16968).
+    range: Option<ByteRange>,
 }
 
 impl Timed<'_> {
@@ -718,23 +722,33 @@ impl Timed<'_> {
                 self.counts.turns[self.request as usize].answered();
             }
         }
-        let logged = log::log_enabled!(log::Level::Debug).then(object);
+        let logged = log::log_enabled!(log::Level::Debug).then(|| {
+            let range = match &self.range {
+                Some(ByteRange::Bounded(range)) => format!(" bytes {}..{}", range.start, range.end),
+                Some(ByteRange::Suffix(len)) => format!(" last {len} bytes"),
+                None => String::new(),
+            };
+            (object(), range)
+        });
         let ms = || self.started.elapsed().as_secs_f64() * 1e3;
         match &answered {
             Ok(answer) => {
                 let bytes = bytes(answer) as u64;
                 self.span.set_count(crate::trace::BYTES, bytes);
-                if let Some(object) = &logged {
+                if let Some((object, range)) = &logged {
                     let ms = ms();
-                    log::debug!(kind, object:%, ms, bytes; "object storage: {kind} {object}");
+                    log::debug!(
+                        kind, object:%, ms, bytes; "object storage: {kind} {object}{range}"
+                    );
                 }
             }
             Err(error) => {
                 self.span.fail(error);
-                if let Some(object) = &logged {
+                if let Some((object, range)) = &logged {
                     let ms = ms();
                     log::debug!(
-                        kind, object:%, ms, error:%; "object storage: {kind} {object}: {error}"
+                        kind, object:%, ms, error:%;
+                        "object storage: {kind} {object}{range}: {error}"
                     );
                 }
             }
@@ -2318,12 +2332,14 @@ impl ObjectBucket {
         range: ByteRange,
     ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send {
         let (backend, path) = (self.backend.clone(), self.path(key));
+        let asked = range.clone();
         let range = match range {
             ByteRange::Bounded(range) => GetRange::Bounded(range),
             ByteRange::Suffix(n) => GetRange::Suffix(n),
         };
         let get = async move {
-            let timed = self.counts.request(Request::GetRange, Some(&path));
+            let mut timed = self.counts.request(Request::GetRange, Some(&path));
+            timed.range = Some(asked);
             let got = async {
                 let options = GetOptions { range: Some(range.clone()), ..GetOptions::default() };
                 let result = match backend.get_opts(&path, options).await {
@@ -6116,8 +6132,8 @@ pub(crate) mod tests {
     use crate::s3_server::S3Server;
     use crate::writer::Writer;
     use crate::{Error as CellError, collector, lifecycle, recovery};
+    use extent_device::ExtentId;
     use object_store::memory::InMemory;
-    use storage_device::ExtentId;
 
     fn memory() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "cladefs/test"))
@@ -6174,7 +6190,7 @@ pub(crate) mod tests {
                 layout::TEST_CELL,
                 1,
                 0,
-                storage_device::ExtentId::new(1, 5),
+                extent_device::ExtentId::new(1, 5),
             );
             bucket.put(&extent, vec![6; 11].into(), PutMode::Create).await.unwrap();
             assert_eq!(bucket.get(&segment).await.unwrap().bytes.len(), 50);

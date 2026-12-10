@@ -20,6 +20,7 @@
 
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::testing::heap::{self, Bounded};
+use extent_device::ExtentId;
 use extent_keys::{KeyId, Secret};
 use local_cell::posix_wal::{PosixWal, WalAppendItem, WalCommitPayload, WalOptions};
 use local_cell::{Description, HeldParts, HostDir, LocalCell, Options};
@@ -27,7 +28,6 @@ use object_store::memory::InMemory;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
 
 #[global_allocator]
 static ALLOCATOR: Bounded = Bounded;

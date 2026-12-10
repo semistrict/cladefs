@@ -2344,7 +2344,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(init_src, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -2400,7 +2400,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
         let res = tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(check, None).unwrap();
             let blocks = block_device::BlockDevice::open_read_only(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -2454,7 +2454,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(writer, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -2527,7 +2527,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(init_src, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -2570,7 +2570,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
         let size = tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(check, None).unwrap();
             let blocks = block_device::BlockDevice::open_read_only(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -4687,7 +4687,7 @@ fn forks_read_their_prediction_into_memory_from_the_part_cache() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
     use bucket_cell::evidence::UNIT;
-    use storage_device::Device as _;
+    use extent_device::Device as _;
     host();
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
@@ -4780,8 +4780,10 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
     control(two.open_cell().evidence().unwrap().prefetched());
     assert_eq!(read_through(&two, UNIT + BLOCK as u64), block(UNIT + BLOCK as u64));
     assert_eq!(read_through(&two, 2 * BLOCK as u64), block(2 * BLOCK as u64));
+    // Its prediction's units counted as it goes, as what it read of them is (board 16968).
     let measured = |counted: &cladefs_core::stats::Stats| {
-        (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted)
+        let read = (counted.predicted_read, counted.predicted_unread, counted.read_unpredicted);
+        (counted.predicted_units, read)
     };
     let deadline = std::time::Instant::now() + cladefs_core::evidence::RECORDED_FOR;
     let counted = loop {
@@ -4791,12 +4793,12 @@ fn ephemeral_forks_mounted_here_predict_from_earlier_forks_of_their_version() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert_eq!(measured(&counted), (2, 0, 0));
+    assert_eq!(measured(&counted), (2, (2, 0, 0)));
     assert_eq!(counted.prefetch_page_ins, 0, "nothing read into memory for a device");
     assert!(two.open_cell().records_reads(), "counted before its boot's window ended");
     drop(two);
     control(daemon.embedded_work.done());
-    assert_eq!(measured(&cladefs_core::stats::stats().since(&before)), (2, 0, 0));
+    assert_eq!(measured(&cladefs_core::stats::stats().since(&before)), (2, (2, 0, 0)));
 }
 
 /// Board 7420: a restore's fork, made and opened syncing nothing, is unmade on the disk, as a host
@@ -11691,7 +11693,7 @@ fn closed_disk_cell_resize_grows_block_device() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(seed_cell, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -11736,7 +11738,7 @@ fn closed_disk_cell_resize_grows_block_device() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(check_cell, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -11782,7 +11784,7 @@ fn closed_disk_cell_resize_grows_block_device() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(check_empty, None).unwrap();
             let blocks = block_device::BlockDevice::open_read_only(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -11837,7 +11839,7 @@ fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(seed, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -11893,7 +11895,7 @@ fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(seed_shrink, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -11946,7 +11948,7 @@ fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(verify_open, None).unwrap();
             let _blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -13369,7 +13371,7 @@ fn resize_cell_refuses_open_embedded_disk_cell_via_control_api() {
         let cached_dev = disk_embedded.cached_device().unwrap();
         let blocks = tokio::task::spawn_blocking(move || {
             let bd = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(cached_dev),
+                extent_device::DeviceHolder::new(cached_dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -13430,7 +13432,7 @@ fn resize_cell_refuses_open_embedded_disk_cell_via_control_api() {
         let reopened_dev = reopened.cached_device().unwrap();
         let img_size = tokio::task::spawn_blocking(move || {
             let bd = block_device::BlockDevice::open_read_only(
-                storage_device::DeviceHolder::new(reopened_dev),
+                extent_device::DeviceHolder::new(reopened_dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -13488,7 +13490,7 @@ fn metadata_lookup_does_not_fence_remote_writer() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(init_cell, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();
@@ -13592,7 +13594,7 @@ fn metadata_lookup_does_not_fence_remote_writer() {
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(w2, None).unwrap();
             let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(dev),
+                extent_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
             .unwrap();

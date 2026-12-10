@@ -64,7 +64,7 @@ use bucket_cell::object_bucket::RoutedBucket;
 use bucket_cell::wal::TakenCell;
 use bucket_cell::{Body, Bucket as _, Objects, Recovered, Writer, head, lifecycle};
 use event_listener::Event;
-use fprint::TypeFingerprint;
+use formats::TypeFingerprint;
 use futures::StreamExt as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::FuturesUnordered;
@@ -2683,7 +2683,7 @@ impl<D: Dir> Uploader<D> {
     pub fn make_wal_durable_with_hint<'a>(
         &self,
         through: u64,
-        plaintext_hint: Option<(storage_device::ExtentId, &'a [&'a [u8]])>,
+        plaintext_hint: Option<(extent_device::ExtentId, &'a [&'a [u8]])>,
     ) -> BoxFuture<'a, Result<(), Failure>> {
         let shared = self.shared.clone();
         async move { shared.make_wal_durable_with_hint(through, plaintext_hint).await }.boxed()
@@ -2696,7 +2696,7 @@ impl<D: Dir> Uploader<D> {
     /// preconditions are not met so the caller falls back cleanly.
     pub fn write_and_commit_wal_durable<'a, 'cb>(
         &self,
-        extent: storage_device::ExtentId,
+        extent: extent_device::ExtentId,
         slices: &'a [&'a [u8]],
         root: Option<&'a [u8]>,
         on_durable: Option<&'a mut (dyn FnMut() + Send + 'cb)>,
@@ -2862,7 +2862,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     async fn make_wal_durable_with_hint(
         &self,
         through: u64,
-        plaintext_hint: Option<(storage_device::ExtentId, &[&[u8]])>,
+        plaintext_hint: Option<(extent_device::ExtentId, &[&[u8]])>,
     ) -> Result<(), Failure> {
         /// Upper bound on buffered plaintext bytes per WAL append batch so large commits and long
         /// capture queues remain strictly bounded in memory (review 899 #5299).
@@ -3575,7 +3575,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     async fn write_and_commit_wal_durable<'a, 'cb>(
         &self,
-        extent: storage_device::ExtentId,
+        extent: extent_device::ExtentId,
         slices: &[&[u8]],
         root: Option<&[u8]>,
         mut on_durable: Option<&'a mut (dyn FnMut() + Send + 'cb)>,

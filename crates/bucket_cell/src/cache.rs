@@ -1383,6 +1383,11 @@ impl Shard {
             .is_some_and(|object| object.readable() && object.kept.contains_key(&part))
     }
 
+    fn holds_any(&self, key: &str) -> bool {
+        let kept = self.kept.lock().unwrap();
+        kept.objects.get(key).is_some_and(|object| !object.kept.is_empty())
+    }
+
     fn holds_all(&self, key: &str) -> bool {
         let kept = self.kept.lock().unwrap();
         kept.objects.get(key).is_some_and(|object| {
@@ -2571,6 +2576,12 @@ impl Cache {
         self.shards.iter().any(|s| {
             s.is_initialized() && !s.health.is_offline() && s.holds_readable_part(key, part)
         })
+    }
+
+    /// Whether the cache's index holds any stored part of the object at `key`, on any non-offline
+    /// shard, without touching disk: what a whole-object GET would fetch again (board 16968).
+    pub fn holds_any(&self, key: &str) -> bool {
+        self.shards.iter().any(|s| s.is_initialized() && !s.health.is_offline() && s.holds_any(key))
     }
 
     /// Whether the cache's index holds the tail and every stored part of the object at `key`
@@ -4820,7 +4831,7 @@ mod tests {
         let cache = Arc::new(Cache::open(dir.path(), 4 * PART).unwrap());
         let bucket = Arc::new(Direct(SimBucket::new()));
         let cell = crate::layout::test_cell(1);
-        let extent = storage_device::ExtentId::new(cell.id, 1);
+        let extent = extent_device::ExtentId::new(cell.id, 1);
         let data = noise(PART, 7);
         let (writer, origin) =
             block_on(crate::testing::versioned(&bucket, cell, vec![(extent, data.clone())]));

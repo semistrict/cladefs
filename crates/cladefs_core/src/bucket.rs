@@ -24,9 +24,9 @@ use bucket_cell::identity::{Details, Identity, Registry};
 use bucket_cell::keys;
 use bucket_cell::layout::Location;
 use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use extent_device::ExtentId;
 use local_cell::upload::{Failure, Runtime, UPLOAD_BYTES};
 use std::sync::Arc;
-use storage_device::ExtentId;
 
 /// The fencing token of `host`'s placement: configured on `host` (from TOML `[daemon].token` or
 /// CLI `--token`), else `CLADEFSD_TOKEN`. Not 0, which would fence nothing (TASK-45).
@@ -783,6 +783,19 @@ pub fn bucket_kms() -> Option<Arc<BucketKms<ObjectBucket>>> {
 /// cladefs: `host`'s KMS ([`kms_on`]), chosen once: or why it has none.
 fn host_keys_on(host: &crate::Host) -> &Result<HostKeys, String> {
     host.bucket_state().kms.get_or_init(|| build_host_keys_on(host, None))
+}
+
+/// cladefs: has `host`'s bucket KMS, if it keeps tenants' KEKs in its home bucket, take `identity`
+/// as that bucket's, which the daemon's boot read and verified against the bucket's registry entry
+/// (`identity::verified`): so that the first key it unwraps, a fork's, reads no identity object
+/// (board 16958). Never an identity unverified: a formatting under way may still change its entry's
+/// (review 1013).
+pub fn identify_home_kms_on(host: &crate::Host, identity: u64) {
+    if let Some(Ok(keys)) = host.bucket_state().kms.get()
+        && let Some(kms) = &keys.bucket
+    {
+        kms.identify(identity);
+    }
 }
 
 fn build_host_keys_on(
@@ -5217,7 +5230,7 @@ mod tests {
         first.commit(None).await.unwrap();
         let footers = footers(&bucket, cell);
         let last = footers.last().unwrap();
-        let freed = storage_device::ExtentId::new(cell.id, sealed.sequence);
+        let freed = extent_device::ExtentId::new(cell.id, sealed.sequence);
         let contents = &last.contents;
         let (commits, extents) = (contents.commits.len(), contents.extents.len());
         assert_eq!((commits, extents, &contents.frees), (1, 0, &vec![freed]));
@@ -5634,9 +5647,9 @@ mod tests {
         use bucket_cell::layout::{self, CellId, Chain, Contents, KeyArg as _, Location, Segment};
         use bucket_cell::object_bucket::ObjectBucket;
         use bucket_cell::s3_server::S3Server;
+        use extent_device::ExtentId;
         use extent_frame::Secret;
         use std::collections::BTreeSet;
-        use storage_device::ExtentId;
 
         let host = crate::Host::new();
         let state = host.bucket_state();

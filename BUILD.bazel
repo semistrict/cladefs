@@ -5,6 +5,7 @@
 load("@gazelle//:def.bzl", "gazelle")
 
 exports_files([
+    ".config/nextest.toml",
     "Cargo.toml",
     "Cargo.lock",
     "clippy.toml",
@@ -38,6 +39,56 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# All madsim deterministic simulation test binaries (build/test with --config=madsim).
+test_suite(
+    name = "madsim_tests",
+    tags = ["madsim"],
+    tests = [
+        "//crates/node_local:madsim_test",
+        "//crates/host_fs:madsim_test",
+        "//crates/bucket_cell:madsim_test",
+        "//crates/local_cell:madsim_test",
+        "//crates/cladefs:madsim_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Unit shuttle + loom concurrency test suites (run alongside `--config=sim //crates/local_cell:shuttle_test`).
+test_suite(
+    name = "shuttle_loom_unit_tests",
+    tests = [
+        "//crates/local_cell:local_cell_shuttle_lib_test",
+        "//crates/cladefs_core:cladefs_core_shuttle_test",
+        "//crates/cladefs_core:cladefs_core_loom_test",
+        "//crates/virtio_extent:virtio_extent_loom_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Firecracker VMM + jailer + API unit tests (Linux only, requires vendor/firecracker submodule).
+test_suite(
+    name = "firecracker_tests",
+    tags = ["firecracker"],
+    tests = [
+        "//vendor:vmm_test",
+        "//vendor:jailer_test",
+        "//vendor:firecracker_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Flight School guide verification suite (build //guide:dist alongside these).
+test_suite(
+    name = "guide_tests",
+    tags = ["guide"],
+    tests = [
+        "//guide:check_test",
+        "//guide:tsc_test",
+        "//guide:vitest_test",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 # Repository files indexed and verified by //guide (Flight School).
 filegroup(
     name = "guide_repo_inputs",
@@ -61,11 +112,11 @@ filegroup(
         "//crates/cladefs_wire:crate_files",
         "//crates/cladefsd:crate_files",
         "//crates/cladefs-examples:crate_files",
+        "//crates/extent_device:crate_files",
         "//crates/extent_frame:crate_files",
         "//crates/extent_keys:crate_files",
         "//crates/formats:crate_files",
-        "//crates/fprint:crate_files",
-        "//crates/fprint-macros:crate_files",
+        "//crates/formats_macros:crate_files",
         "//crates/fault_injection:crate_files",
         "//crates/gc_wasm:crate_files",
         "//crates/gcs_proto:crate_files",
@@ -77,8 +128,6 @@ filegroup(
         "//crates/node_local:crate_files",
         "//crates/sqlite_cladefs:crate_files",
         "//crates/sqlite_cladefs_ext:crate_files",
-        "//crates/storage_device:crate_files",
-        "//crates/storage_xts:crate_files",
         "//crates/unkernel_host:crate_files",
         "//crates/v8_wasm:crate_files",
         "//crates/virtio_extent:crate_files",
