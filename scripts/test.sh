@@ -80,8 +80,12 @@ if part clippy; then
                 //crates/cladefs_core:cladefs_core_shuttle_test \
                 //crates/cladefs_core:cladefs_core_loom_test \
                 //crates/virtio_extent:virtio_extent_loom_test
-            # libmachine's crates (doc-30) and machined's: all of clippy's default lints.
-            bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}"
+            # libmachine's crates (doc-30) and machined's: all of clippy's default lints, including
+            # the manual `*_unsigned` rust_test targets behind `hvf_entitlement` wrappers.
+            bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}" \
+                //crates/libmachine:libmachine_test_unsigned \
+                //crates/libmachine-firecracker:libmachine_firecracker_test_unsigned \
+                //crates/machined:machined_unit_test_unsigned
             # The madsim build's (doc-24, board 5652): .rmeta-only clippy under --cfg=madsim.
             bazel build --keep_going --config=madsim-clippy //:madsim_tests
         )
@@ -294,6 +298,7 @@ if part hvf; then
         cd "$root"
         nice -n 19 bazel test --keep_going --nocache_test_results --test_output=all \
             --test_env=CLADEFS_ISOLATED_NOCAPTURE=1 \
+            --test_env=CLADEFS_TEST_NICE=19 \
             --test_env="LIBMACHINE_GUEST_DIR=$arm64_guest" \
             --test_env="CLADEFS_GUEST_KERNEL=${CLADEFS_GUEST_KERNEL:-$arm64_guest/Image}" \
             //crates/libmachine/... //crates/libmachine-agent/... \

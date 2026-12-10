@@ -123,7 +123,6 @@ def linux_entry(name, parts, **overrides):
         "packages": BAZEL_LLD_PACKAGES,
         "extra_args": "",
         "use_bazel": True,
-        "workspaces": "",
         "cache_key": parts,
         "free_disk": False,
         "submodules": False,

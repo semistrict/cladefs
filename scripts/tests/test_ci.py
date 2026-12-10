@@ -110,7 +110,7 @@ class Ci(unittest.TestCase):
         for entry in bazel_pr["linux"]:
             if entry["parts"] != "scripts":
                 self.assertTrue(entry["use_bazel"], entry["name"])
-                self.assertEqual(entry["workspaces"], "", entry["name"])
+                self.assertNotIn("workspaces", entry, entry["name"])
 
         crate_bazel_pr = CI_MATRIX.compute("pull_request", ["crates/v8_wasm/BUILD.bazel"])
         self.assertIn("unit (core)", {e["name"] for e in crate_bazel_pr["linux"]})

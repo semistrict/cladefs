@@ -8,6 +8,11 @@ def _wasm32_opt_transition_impl(_settings, _attr):
     return {
         "//command_line_option:compilation_mode": "opt",
         "//command_line_option:platforms": "@rules_rust//rust/platform:wasm32",
+        # Match Cargo.toml [profile.release] overflow-checks = true (board 8597) and override any
+        # caller-supplied extra_rustc_flags (e.g. -Cpanic=unwind from --config=release).
+        "@rules_rust//rust/settings:extra_rustc_flags": [
+            "-Coverflow-checks=yes",
+        ],
         "//tools/bazel:failpoints": False,
         "//tools/bazel:madsim": False,
     }
@@ -18,6 +23,7 @@ _wasm32_opt_transition = transition(
     outputs = [
         "//command_line_option:compilation_mode",
         "//command_line_option:platforms",
+        "@rules_rust//rust/settings:extra_rustc_flags",
         "//tools/bazel:failpoints",
         "//tools/bazel:madsim",
     ],
@@ -62,7 +68,7 @@ rust_wasm_bindgen_web = rule(
     attrs = {
         "crate_name": attr.string(
             mandatory = True,
-            doc = "Output filename stem (matches Cargo crate name, e.g. gc_wasm or cladefs_wasm).",
+            doc = "Output filename stem (matches Cargo crate name, e.g. gc_wasm).",
         ),
         "out_dir": attr.string(
             default = "src/wasm",

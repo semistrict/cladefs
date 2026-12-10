@@ -310,9 +310,10 @@ crate.from_specs(
     ],
 )
 
-# Hermetic wasm-bindgen CLI pinned to Cargo.lock's exact wasm-bindgen crate version (0.2.129)
-# so `//workers/cladefs-gc:wasm` and `//workers/cladefs-gateway:wasm` never depend on a host
-# wasm-bindgen installation or risk an ABI mismatch.
+# Bazel-built wasm-bindgen CLI pinned to Cargo.lock's exact wasm-bindgen crate version (0.2.129)
+# so `//workers/cladefs-gc:wasm` never depends on a host wasm-bindgen installation or risks an
+# ABI mismatch. (Resolved via crate.from_specs like guest_tests_crates; transitive dependency
+# locking is tracked separately.)
 crate.spec(
     package = "wasm-bindgen-cli",
     repositories = ["wasm_bindgen_crates"],
