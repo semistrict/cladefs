@@ -687,3 +687,189 @@ class AptInstall(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("::warning::ports.ubuntu.com doesn't resolve", out)
         self.assertEqual(asked, "update -o APT::Update::Error-Mode=any\ninstall -y clang lld\n")
+
+
+class BazelAction(unittest.TestCase):
+    """Resilient Bazel fetches and bounded split caches (.github/actions/bazel, .bazelrc):
+    - BCR module downloads try Cloudflare's mirror first and retry transient 502/503/504/429
+      responses across an extended backoff window (PR #26 504 flake on bazel-lib-v3.1.0.tar.gz).
+    - Repository+Bazelisk cache is shared per (OS, arch, repo-group) and excludes `.bazelrc` from
+      its key, while disk caches stay per-job without cross-job fallback and are pruned before
+      Bazel starts so jobs stay within GitHub's 10 GiB cache quota.
+    - Every curl download in .github/actions and .hotbed/steps/150-bazelisk.sh retries all
+      transient transport/HTTP errors (`--retry-all-errors`, Run 48550152988 curl exit 35)."""
+
+    def test_bazelrc_configures_bcr_mirror_and_http_retries(self):
+        bazelrc = (ROOT / ".bazelrc").read_text()
+        for required in [
+            "common --module_mirrors=https://bcr.cloudflaremirrors.com",
+            "common --http_connector_attempts=10",
+            "common --http_connector_retry_max_timeout=15s",
+            "common --experimental_repository_downloader_retries=8",
+            "common --http_timeout_scaling=2.0",
+        ]:
+            self.assertIn(required, bazelrc)
+
+    def test_bazel_action_splits_repo_and_disk_caches_and_reuses_bazelisk(self):
+        action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()
+        repo_pos = action.index("bazel-repo-v2-")
+        disk_pos = action.index("bazel-disk-v2-")
+        install_pos = action.index("install-bazelisk.sh")
+        prune_pos = action.index("prune-disk-cache.py")
+        # Repo cache restores before install-bazelisk.sh so warm jobs skip downloading Bazelisk.
+        self.assertLess(repo_pos, install_pos)
+        self.assertLess(disk_pos, prune_pos)
+
+        repo_key = re.search(r"key: (bazel-repo-v2-.+)", action).group(1)
+        self.assertNotIn(".bazelrc", repo_key)
+        self.assertIn("go/go.mod", repo_key)
+
+        disk_block = re.search(
+            r"key: (bazel-disk-v2-.+?)\n\s+restore-keys:\s*\|\n((?:\s+bazel-disk-v2-.+\n)+)",
+            action,
+        )
+        self.assertIsNotNone(disk_block)
+        disk_restore_keys = [line.strip() for line in disk_block.group(2).splitlines() if line.strip()]
+        # Never fall back across unrelated jobs (which restored 3 GiB musl caches into madsim).
+        self.assertEqual(
+            disk_restore_keys,
+            ["bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key }}-"],
+        )
+
+    def test_ci_curl_downloads_retry_all_errors_with_timeouts(self):
+        for rel in [
+            ".github/actions/bazel/install-bazelisk.sh",
+            ".github/actions/e2fsprogs/build.sh",
+            ".hotbed/steps/150-bazelisk.sh",
+        ]:
+            text = (ROOT / rel).read_text()
+            curls = re.findall(r"curl [^\n]+(?:\\\n[^\n]+)*", text)
+            self.assertTrue(curls, rel)
+            for cmd in curls:
+                for flag in ["--retry ", "--retry-all-errors", "--connect-timeout ", "--max-time "]:
+                    self.assertIn(flag, cmd, f"{rel}: {cmd}")
+
+    def test_install_bazelisk_reuses_verified_cache_and_recovers_from_corruption(self):
+        import hashlib
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        fake_bin = tmp / "fake-bin"
+        fake_bin.mkdir()
+        curl_log = tmp / "curl.log"
+        payload = b"#!/bin/sh\necho fake-bazelisk\n"
+        good_sha = hashlib.sha256(payload).hexdigest()
+        payload_path = tmp / "payload"
+        payload_path.write_bytes(payload)
+
+        fake_curl = fake_bin / "curl"
+        fake_curl.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$*" >> "$CURL_LOG"\n'
+            'out=""\n'
+            'while [[ $# -gt 0 ]]; do\n'
+            '  if [[ $1 == -o ]]; then out="$2"; shift 2; else shift; fi\n'
+            'done\n'
+            'cp "$FAKE_PAYLOAD" "$out"\n'
+        )
+        fake_curl.chmod(0o755)
+
+        cache_dir = tmp / "cache"
+        bin_dir = tmp / "bin"
+        github_path = tmp / "github_path"
+        installer = ROOT / ".github" / "actions" / "bazel" / "install-bazelisk.sh"
+        base_env = {
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "CURL_LOG": str(curl_log),
+            "FAKE_PAYLOAD": str(payload_path),
+            "CLADEFS_BAZELISK_CACHE_DIR": str(cache_dir),
+            "CLADEFS_BAZELISK_BIN_DIR": str(bin_dir),
+            "CLADEFS_BAZELISK_OS": "linux",
+            "CLADEFS_BAZELISK_ARCH": "x86_64",
+            "CLADEFS_BAZELISK_SHA256": good_sha,
+            "GITHUB_PATH": str(github_path),
+        }
+
+        # 1) Cold cache downloads once with retry flags and populates both cache and bin_dir.
+        done = subprocess.run(["/bin/bash", str(installer)], env=base_env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((bin_dir / "bazel").is_file())
+        self.assertEqual(len(curl_log.read_text().splitlines()), 1)
+        self.assertIn("--retry-all-errors", curl_log.read_text())
+        self.assertEqual(github_path.read_text().strip(), str(bin_dir))
+
+        # 2) Warm cache (even with bin_dir wiped, as on a fresh CI runner) makes zero curl calls.
+        shutil.rmtree(bin_dir)
+        done = subprocess.run(["/bin/bash", str(installer)], env=base_env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((bin_dir / "bazel").is_file())
+        self.assertEqual(len(curl_log.read_text().splitlines()), 1)
+
+        # 3) Corrupted cached binary triggers a fresh verified download.
+        cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
+        cached.write_bytes(b"corrupted")
+        shutil.rmtree(bin_dir)
+        done = subprocess.run(["/bin/bash", str(installer)], env=base_env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(curl_log.read_text().splitlines()), 2)
+        self.assertEqual(cached.read_bytes(), payload)
+
+        # 4) Bad checksum on downloaded payload fails hard and does not install bazel.
+        shutil.rmtree(bin_dir)
+        shutil.rmtree(cache_dir)
+        bad_env = dict(base_env, CLADEFS_BAZELISK_SHA256="0" * 64)
+        done = subprocess.run(["/bin/bash", str(installer)], env=bad_env, capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertFalse((bin_dir / "bazel").exists())
+
+    def test_prune_disk_cache_evicts_oldest_entries_and_skips_tmp_and_gc(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        pruner = ROOT / ".github" / "actions" / "bazel" / "prune-disk-cache.py"
+
+        def write_entry(rel, size, mtime):
+            p = tmp / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x" * size)
+            os.utime(p, (mtime, mtime))
+            return p
+
+        # Equal mtime=100: `ac/a` must be evicted before `cas/b` (matching Bazel's GC tie-break).
+        ac_old = write_entry("ac/00/a", 40, 100)
+        cas_old = write_entry("cas/00/b", 40, 100)
+        cas_mid = write_entry("cas/00/c", 40, 200)
+        cas_new = write_entry("cas/00/d", 40, 300)
+        tmp_keep = write_entry("tmp/inflight", 500, 1)
+        gc_keep = write_entry("gc/state", 500, 1)
+
+        # Under cap (160 <= 200; tmp/ and gc/ excluded): nothing deleted.
+        done = subprocess.run(
+            ["python3", str(pruner), str(tmp), "--max-bytes", "200", "--target-bytes", "100"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(all(p.exists() for p in (ac_old, cas_old, cas_mid, cas_new, tmp_keep, gc_keep)))
+
+        # Over cap (160 > 120, target 80): evict ac_old (40) then cas_old (40) -> 80 remaining.
+        done = subprocess.run(
+            ["python3", str(pruner), str(tmp), "--max-bytes", "120", "--target-bytes", "80"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(ac_old.exists())
+        self.assertFalse(cas_old.exists())
+        self.assertTrue(cas_mid.exists())
+        self.assertTrue(cas_new.exists())
+        self.assertTrue(tmp_keep.exists())
+        self.assertTrue(gc_keep.exists())
+
+        # Equal-mtime tie-break check when only one entry needs eviction (120 > 100, target 80).
+        ac_tie = write_entry("ac/00/tie", 40, 200)
+        done = subprocess.run(
+            ["python3", str(pruner), str(tmp), "--max-bytes", "100", "--target-bytes", "80"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(ac_tie.exists())
+        self.assertTrue(cas_mid.exists())
+        self.assertTrue(cas_new.exists())
