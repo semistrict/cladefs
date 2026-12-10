@@ -1257,7 +1257,6 @@ impl<F> Uncommitted<F> {
 
     /// Returns `true` if no extents are open, no capacity change is staged, and every staged
     /// change (if any) is `Change::Free`.
-    #[cfg(not(madsim))]
     pub fn only_frees(&self) -> bool {
         self.open.is_empty() && self.capacity.is_none() && self.changes.len() == self.freed_count
     }
@@ -1624,7 +1623,6 @@ impl<F> Uncommitted<F> {
     }
 
     /// cladefs: the extents freed since the last commit, which the next frees.
-    #[cfg(not(madsim))]
     pub fn frees(&self) -> impl Iterator<Item = ExtentId> + '_ {
         self.changes.iter().filter_map(|change| match change {
             Change::Free(extent) => Some(*extent),
@@ -1655,7 +1653,6 @@ impl<F> Uncommitted<F> {
     /// Like [`Uncommitted::take`], but takes at most `max_frees` `Change::Free` entries (those
     /// already snapshotted into an overlapped WAL frame) and leaves any later concurrently-staged
     /// `Change::Free` entries in `self.changes` for the next commit (review 1014 #5619).
-    #[cfg(not(madsim))]
     pub fn take_with_free_limit(&mut self, max_frees: usize) -> Vec<Change> {
         self.let_go_open();
         self.overwritten = 0;

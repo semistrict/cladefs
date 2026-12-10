@@ -679,7 +679,6 @@ pub struct WriteCommitResult {
 }
 
 /// Outcome of [`LocalCell::write_and_commit_overlapped_wal`].
-#[cfg(not(madsim))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlappedWal {
     /// Commit was written to `LocalCell`, synced on `PosixWal`, and finalized at this epoch.
@@ -3819,7 +3818,7 @@ impl<D: Dir> LocalCell<D> {
             .await
             .map_err(|err| (WriteCommitPhase::Write, err))?;
         let piece = (len.min(MAX_WRITE_PIECE) / SECTOR).max(1) * SECTOR;
-        host_fs::blocking_async(|| -> Result<(), Error> {
+        let write_res = host_fs::blocking_async(|| -> Result<(), Error> {
             let need = len.min(piece) as usize;
             let mut run = |scratch: &mut [u8]| -> Result<(), Error> {
                 let mut at = 0;
@@ -3831,12 +3830,31 @@ impl<D: Dir> LocalCell<D> {
                 }
                 Ok(())
             };
-            self.with_write_scratch(need, &mut run)?;
-            write.finish();
-            Ok(())
+            self.with_write_scratch(need, &mut run)
         })
-        .await
-        .map_err(|err| (WriteCommitPhase::Write, err))?;
+        .await;
+        if let Err(write_err) = write_res {
+            // Drop `write` before locking `state` so `abandon_write` releases `gate.pass()` and
+            // segment/space reservations without deadlocking, then remove an empty
+            // `Packing::Segment` opening we just created so retries leave `uncommitted` clean
+            // (review 1019 #5626).
+            drop(write);
+            let mut state = self.lock();
+            if !was_open
+                && state.extents.get(&extent).is_none()
+                && matches!(state.uncommitted.packing(extent), Some(Packing::Segment))
+            {
+                let removed = state.uncommitted.remove(extent);
+                debug_assert!(matches!(removed, Some((Packing::Segment, _))));
+            }
+            state.gate.release();
+            held.kept();
+            self.idle.notify(usize::MAX);
+            drop(state);
+            drop(committing);
+            return Err((WriteCommitPhase::Write, write_err));
+        }
+        host_fs::blocking_async(|| write.finish()).await;
         let mut state = Writable::rechecked(self.lock(), self.cell)
             .map_err(|err| (WriteCommitPhase::Commit, err))?;
         let effective_capacity = match capacity {
@@ -3889,7 +3907,6 @@ impl<D: Dir> LocalCell<D> {
     /// Returns [`OverlappedWal::Fallback`] with zero state changes whenever any fast-path
     /// precondition does not hold (zero-length or `large_extent` payload, open extents, staged
     /// capacity change, prior unsynced commits, or payload exceeding one single-frame WAL entry).
-    #[cfg(not(madsim))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_and_commit_overlapped_wal(
         &self,
@@ -4491,13 +4508,12 @@ impl<D: Dir> LocalCell<D> {
         root: Option<&[u8]>,
         explicit_capacity: Option<u64>,
         capture_wal: bool,
-        #[cfg_attr(madsim, allow(unused_variables))] wal_frees: Option<&[ExtentId]>,
+        wal_frees: Option<&[ExtentId]>,
     ) -> Result<(), Error> {
         if let Some(target) = explicit_capacity {
             state.space.check_capacity(target)?;
         }
         let (changes, mut capacity) = match wal_frees {
-            #[cfg(not(madsim))]
             Some(expected) => {
                 let changes = state.uncommitted.take_with_free_limit(expected.len());
                 debug_assert!(
@@ -4512,7 +4528,7 @@ impl<D: Dir> LocalCell<D> {
                 );
                 (changes, state.uncommitted.take_capacity())
             }
-            _ => (state.uncommitted.take(), state.uncommitted.take_capacity()),
+            None => (state.uncommitted.take(), state.uncommitted.take_capacity()),
         };
         // cladefs: the frees it makes are its, by its number, from now on: kept as freed by a
         // commit to come until one makes them, whichever commits come between (a relocation's,
@@ -8692,6 +8708,199 @@ mod tests {
         let mut got = vec![0u8; capacity as usize];
         cell.read(ext2, 0, &mut got).unwrap();
         assert_eq!(got, vec![0xBB; capacity as usize]);
+        cell.close().await.unwrap();
+    }
+
+    /// Review 1019 #5626: direct coverage of `LocalCell::write_and_commit_ordered` across fresh
+    /// multi-slice commits (`exact_plaintext == true`), already-open extents (`exact_plaintext ==
+    /// false`), atomic capacity updates, transient `ENOSPC` write failure cleanup + retry, and
+    /// concurrent writes (including `Packing::Own`) racing against the fused commit gate.
+    #[tokio::test]
+    async fn write_and_commit_ordered_handles_fresh_open_capacity_and_transient_errors() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        struct WriteFaultFile {
+            inner: <crate::MemDir as Dir>::File,
+            fail_write_at: Arc<AtomicI32>,
+        }
+
+        impl File for WriteFaultFile {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+                self.inner.read_at(buf, offset)
+            }
+            fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+                let code = self.fail_write_at.load(Ordering::Acquire);
+                if code != 0 {
+                    return Err(io::Error::from_raw_os_error(code));
+                }
+                self.inner.write_at(buf, offset)
+            }
+            fn write_back(&self, offset: u64, len: u64) -> io::Result<()> {
+                self.inner.write_back(offset, len)
+            }
+            fn write_behind(&self, offset: u64, len: u64) -> io::Result<()> {
+                self.inner.write_behind(offset, len)
+            }
+            fn size(&self) -> io::Result<u64> {
+                self.inner.size()
+            }
+            fn sync(&self) -> io::Result<()> {
+                self.inner.sync()
+            }
+            fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+                self.inner.punch(offset, len)
+            }
+            fn truncate(&self, len: u64) -> io::Result<()> {
+                self.inner.truncate(len)
+            }
+            fn allocated(&self) -> io::Result<u64> {
+                self.inner.allocated()
+            }
+        }
+
+        #[derive(Clone)]
+        struct WriteFaultDir {
+            inner: crate::MemDir,
+            fail_write_at: Arc<AtomicI32>,
+        }
+
+        impl Dir for WriteFaultDir {
+            type File = WriteFaultFile;
+
+            fn create(&self, path: &str, data: bool) -> io::Result<Self::File> {
+                Ok(WriteFaultFile {
+                    inner: self.inner.create(path, data)?,
+                    fail_write_at: Arc::clone(&self.fail_write_at),
+                })
+            }
+            fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {
+                Ok(WriteFaultFile {
+                    inner: self.inner.open(path, data)?,
+                    fail_write_at: Arc::clone(&self.fail_write_at),
+                })
+            }
+            fn remove(&self, path: &str) -> io::Result<()> {
+                self.inner.remove(path)
+            }
+            fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn link(&self, from: &str, to: &str) -> io::Result<()> {
+                self.inner.link(from, to)
+            }
+            fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+                self.inner.replace(path, bytes)
+            }
+            fn create_dir(&self, path: &str) -> io::Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn list(&self, path: &str) -> io::Result<Vec<String>> {
+                self.inner.list(path)
+            }
+            fn sync_dir(&self, path: &str) -> io::Result<()> {
+                self.inner.sync_dir(path)
+            }
+            fn barrier(&self) -> io::Result<()> {
+                self.inner.barrier()
+            }
+        }
+
+        let cell_id = CellId { tenant: 9, id: 5626 };
+        let fail_write_at = Arc::new(AtomicI32::new(0));
+        let dir = WriteFaultDir {
+            inner: crate::MemDir::new(),
+            fail_write_at: Arc::clone(&fail_write_at),
+        };
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let options = Options { large_extent: 8192, ..Options::default() };
+        let cell = Arc::new(LocalCell::create(dir, description, options).unwrap());
+
+        // 1. Fresh multi-slice write + commit reports `exact_plaintext == true`.
+        let e1 = ExtentId::new(cell_id.id, 1);
+        let a = vec![0x11u8; 4096];
+        let b = vec![0x22u8; 4096];
+        let res1 = cell.write_and_commit_ordered(e1, &[&a, &b], Some(b"r1"), None).await.unwrap();
+        assert_eq!(res1.epoch, 1);
+        assert!(res1.exact_plaintext);
+        let mut got = vec![0u8; 8192];
+        cell.read(e1, 0, &mut got).unwrap();
+        assert_eq!(&got[..4096], &a[..]);
+        assert_eq!(&got[4096..], &b[..]);
+        assert_eq!(cell.root().unwrap(), b"r1");
+
+        // 2. Writing to an already-open extent reports `exact_plaintext == false` and seals both
+        //    the prior write and the fused overwrite.
+        let e2 = ExtentId::new(cell_id.id, 2);
+        cell.write(e2, 4096, &vec![0x33u8; 4096]).await.unwrap();
+        let c = vec![0x44u8; 4096];
+        let res2 =
+            cell.write_and_commit_ordered(e2, &[&c], Some(b"r2"), Some(2 << 20)).await.unwrap();
+        assert_eq!(res2.epoch, 2);
+        assert!(!res2.exact_plaintext);
+        assert_eq!(cell.description().capacity, 2 << 20);
+        cell.read(e2, 0, &mut got).unwrap();
+        assert_eq!(&got[..4096], &c[..]);
+        assert_eq!(&got[4096..], &vec![0x33u8; 4096][..]);
+
+        // 3. Transient ENOSPC in `write_in_place` abandons the write, cleans up the empty
+        //    `Packing::Segment` opening, leaves the cell healthy, and allows immediate retry.
+        let e3 = ExtentId::new(cell_id.id, 3);
+        let d = vec![0x55u8; 4096];
+        fail_write_at.store(libc::ENOSPC, Ordering::Release);
+        let (phase, err) = cell
+            .write_and_commit_ordered(e3, &[&d], Some(b"r3"), None)
+            .await
+            .expect_err("injected ENOSPC must fail write_and_commit_ordered");
+        assert_eq!(phase, WriteCommitPhase::Write);
+        assert!(
+            err.chain().any(|cause| cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.raw_os_error() == Some(libc::ENOSPC))),
+            "expected ENOSPC, got {err:#}"
+        );
+        assert!(!cell.has_open().unwrap(), "abandoned fresh segment opening must be removed");
+        assert_eq!(cell.last_commit().unwrap(), 2);
+
+        fail_write_at.store(0, Ordering::Release);
+        let res3 = cell.write_and_commit_ordered(e3, &[&d], Some(b"r3"), None).await.unwrap();
+        assert_eq!(res3.epoch, 3);
+        assert!(res3.exact_plaintext);
+        let mut got4 = vec![0u8; 4096];
+        cell.read(e3, 0, &mut got4).unwrap();
+        assert_eq!(got4, d);
+
+        // 4. Concurrent `Packing::Own` write + `free` racing with `write_and_commit_ordered`
+        //    must serialize cleanly without deadlocking `gate` or `committing`.
+        let e_own = ExtentId::new(cell_id.id, 4);
+        let e_fused = ExtentId::new(cell_id.id, 5);
+        let own_bytes = vec![0x66u8; 16384];
+        let fused_bytes = vec![0x77u8; 4096];
+        let c1 = Arc::clone(&cell);
+        let c2 = Arc::clone(&cell);
+        let own_copy = own_bytes.clone();
+        let fused_copy = fused_bytes.clone();
+        let (r_own, r_fused) = tokio::join!(
+            async move {
+                c1.write(e_own, 0, &own_copy).await.unwrap();
+                c1.free(e1).unwrap();
+            },
+            async move {
+                c2.write_and_commit_ordered(e_fused, &[&fused_copy], Some(b"r4"), None)
+                    .await
+                    .unwrap()
+            }
+        );
+        let _ = r_own;
+        assert!(r_fused.epoch >= 4);
+        // Commit any remaining write/free from the concurrent task and verify integrity.
+        cell.commit(Some(b"r5")).await.unwrap();
+        let mut got_own = vec![0u8; 16384];
+        cell.read(e_own, 0, &mut got_own).unwrap();
+        assert_eq!(got_own, own_bytes);
+        cell.read(e_fused, 0, &mut got4).unwrap();
+        assert_eq!(got4, fused_bytes);
+        assert_eq!(cell.extent(e1).unwrap(), None);
+
         cell.close().await.unwrap();
     }
 }

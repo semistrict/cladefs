@@ -219,7 +219,6 @@ impl Device for OpenCellDevice {
         self.write_slices_with_post_durable(extent, offset, slices, write_opts, None).await
     }
 
-    #[cfg_attr(madsim, allow(unused_mut))]
     async fn write_slices_with_post_durable(
         &self,
         extent: ExtentId,
@@ -233,7 +232,6 @@ impl Device for OpenCellDevice {
             (flags - (WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER)).is_empty(),
             "write flags {flags:?}"
         );
-        #[cfg(not(madsim))]
         if self.cached && flags == WriteFlags::POST_BARRIER && offset == 0 {
             let fut = self.cell.write_and_commit_ordered_with_cb(
                 extent,
@@ -242,12 +240,15 @@ impl Device for OpenCellDevice {
                 write_opts.capacity,
                 on_durable.take(),
             );
+            #[cfg(not(madsim))]
             let res = if tokio::runtime::Handle::try_current().is_ok() {
                 fut.await
             } else {
                 let runtime = local_cell::upload::bucket_runtime_on(self.cell.host.local())?;
                 runtime.block_on(fut)
             };
+            #[cfg(madsim)]
+            let res = fut.await;
             match res {
                 Ok(()) => {
                     if let Some(collecting) = &self.collecting {

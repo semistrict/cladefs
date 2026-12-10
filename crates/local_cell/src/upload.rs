@@ -2694,7 +2694,6 @@ impl<D: Dir> Uploader<D> {
     /// the instant the WAL write is crash-durable on disk, and then completes `LocalCell`'s
     /// AES-XTS encryption and `pages` cache write. Returns `Ok(None)` with zero side effects when
     /// preconditions are not met so the caller falls back cleanly.
-    #[cfg(not(madsim))]
     pub fn write_and_commit_wal_durable<'a, 'cb>(
         &self,
         extent: storage_device::ExtentId,
@@ -3574,7 +3573,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         res
     }
 
-    #[cfg(not(madsim))]
     async fn write_and_commit_wal_durable<'a, 'cb>(
         &self,
         extent: storage_device::ExtentId,

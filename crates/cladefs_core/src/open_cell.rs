@@ -1919,7 +1919,7 @@ impl OpenCell {
         slices: &[&[u8]],
         root: Option<&[u8]>,
         capacity: Option<u64>,
-        #[cfg_attr(madsim, allow(unused_mut))] mut on_durable: Option<&mut (dyn FnMut() + Send)>,
+        mut on_durable: Option<&mut (dyn FnMut() + Send)>,
     ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
@@ -1934,20 +1934,24 @@ impl OpenCell {
                     let _ = self.admit(Changing::Capacity)?;
                     phase = local_cell::WriteCommitPhase::Write;
                 }
-                let _opening = self.opening.read(&self.halt).await?;
                 let started = std::time::Instant::now();
-                #[cfg(not(madsim))]
                 if capacity.is_none()
                     && let Some(uploader) = self.uploader.as_ref()
                     && uploader.waits_for_wal()
                 {
+                    // Wait for upload lag BEFORE taking `opening.read` so a stalled bucket upload
+                    // never blocks `make_version` / fork writers on the fair `opening` rwlock
+                    // (review 1019 #5627).
                     phase = local_cell::WriteCommitPhase::Commit;
                     self.within_lag().await?;
                     phase = local_cell::WriteCommitPhase::Write;
+                    let opening = self.opening.read(&self.halt).await?;
                     let overlapped = std::time::Instant::now();
                     let cb_opt = on_durable.as_deref_mut();
-                    match uploader.write_and_commit_wal_durable(extent, slices, root, cb_opt).await
-                    {
+                    let overlapped_res =
+                        uploader.write_and_commit_wal_durable(extent, slices, root, cb_opt).await;
+                    drop(opening);
+                    match overlapped_res {
                         Ok(Some(_epoch)) => {
                             stats::add_since(Counter::CommitWaitNs, overlapped);
                             stats::count_since(Counter::Commits, Counter::CommitNs, started);
@@ -1960,16 +1964,22 @@ impl OpenCell {
                         }
                     }
                 }
-                let committing = std::time::Instant::now();
-                let res = admitted
-                    .local()
-                    .write_and_commit_ordered(extent, slices, root, capacity)
-                    .await
-                    .map_err(|(err_phase, err)| {
-                        phase = err_phase;
-                        errno(err)
-                    })?;
-                stats::add_since(Counter::CommitStoreNs, committing);
+                // Hold `opening.read` ONLY across the local write+commit, releasing it before
+                // waiting for WAL head attach or upload lag (review 1019 #5627).
+                let res = {
+                    let _opening = self.opening.read(&self.halt).await?;
+                    let committing = std::time::Instant::now();
+                    let res = admitted
+                        .local()
+                        .write_and_commit_ordered(extent, slices, root, capacity)
+                        .await
+                        .map_err(|(err_phase, err)| {
+                            phase = err_phase;
+                            errno(err)
+                        })?;
+                    stats::add_since(Counter::CommitStoreNs, committing);
+                    res
+                };
                 phase = local_cell::WriteCommitPhase::Commit;
                 let waiting = std::time::Instant::now();
                 let waited = async {
