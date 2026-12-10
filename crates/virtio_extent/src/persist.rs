@@ -651,6 +651,8 @@ pub enum SnapshotError {
 
 #[cfg(test)]
 mod tests {
+    use formats::TypeFingerprint;
+
     use super::*;
 
     fn sample_state() -> State {
