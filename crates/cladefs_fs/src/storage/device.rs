@@ -219,15 +219,14 @@ impl Device for OpenCellDevice {
         self.write_slices_with_post_durable(extent, offset, slices, write_opts, None).await
     }
 
+    #[cfg_attr(madsim, allow(unused_mut))]
     async fn write_slices_with_post_durable(
         &self,
         extent: ExtentId,
         offset: u64,
         slices: &[&[u8]],
         write_opts: WriteOptions<'_>,
-        #[cfg_attr(madsim, allow(unused_mut))] mut on_durable: Option<
-            storage_device::DurableCallback<'_>,
-        >,
+        mut on_durable: Option<storage_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         let flags = write_opts.flags;
         ensure!(

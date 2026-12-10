@@ -1624,6 +1624,7 @@ impl<F> Uncommitted<F> {
     }
 
     /// cladefs: the extents freed since the last commit, which the next frees.
+    #[cfg(not(madsim))]
     pub fn frees(&self) -> impl Iterator<Item = ExtentId> + '_ {
         self.changes.iter().filter_map(|change| match change {
             Change::Free(extent) => Some(*extent),
@@ -1649,6 +1650,35 @@ impl<F> Uncommitted<F> {
         self.open_bytes = 0;
         self.freed_count = 0;
         std::mem::take(&mut self.changes)
+    }
+
+    /// Like [`Uncommitted::take`], but takes at most `max_frees` `Change::Free` entries (those
+    /// already snapshotted into an overlapped WAL frame) and leaves any later concurrently-staged
+    /// `Change::Free` entries in `self.changes` for the next commit (review 1014 #5619).
+    #[cfg(not(madsim))]
+    pub fn take_with_free_limit(&mut self, max_frees: usize) -> Vec<Change> {
+        self.let_go_open();
+        self.overwritten = 0;
+        self.let_go = 0;
+        self.open_bytes = 0;
+        let mut taken = Vec::with_capacity(self.changes.len());
+        let mut deferred = Vec::new();
+        let mut frees_taken = 0usize;
+        for change in self.changes.drain(..) {
+            if matches!(change, Change::Free(_)) {
+                if frees_taken < max_frees {
+                    frees_taken += 1;
+                    taken.push(change);
+                } else {
+                    deferred.push(change);
+                }
+            } else {
+                taken.push(change);
+            }
+        }
+        self.freed_count = deferred.len();
+        self.changes = deferred;
+        taken
     }
 
     /// cladefs: panics unless what it counts of the open extents, which `extents` holds as the

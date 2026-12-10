@@ -4201,3 +4201,386 @@ async fn wal_first_overlapped_commit_fallbacks_retry_and_flush_framed() {
     uploader.close().await;
     cell.close().await.unwrap();
 }
+
+/// Review 1014 #5619: a concurrent `LocalCell::free` staged after `write_and_commit_overlapped_wal`
+/// snapshots `frees` into the WAL frame (such as `BlockDevice::reclaim_deferred_dying` racing with
+/// an inline flush) must remain staged for the next commit rather than being sealed locally without
+/// a matching WAL free record.
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread")]
+async fn wal_first_overlapped_commit_preserves_concurrent_frees_for_next_epoch() {
+    use crate::posix_wal::{MemWalStore, PosixWal, WalOptions};
+    use bucket_cell::layout::CellId;
+
+    let memory = bucket_cell::fetch::Memory::new();
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::Host::new(
+            bucket_cell::keys::testing::host_kms(),
+            memory.keys().clone(),
+        ),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let store = MemWalStore::new();
+    let wal_opts =
+        WalOptions { segment_bytes: 128 * 1024, preallocate_segments: 0, max_bytes: None };
+    let wal = PosixWal::open_with_store(store, wal_opts).await.unwrap();
+
+    let cell_id = CellId { tenant: 0, id: 203 };
+    let dir = MemDir::new();
+    LocalCell::make(
+        &dir,
+        Description { block_size: 4096, capacity: 1 << 30, cell: cell_id },
+        Some("memory:///cells"),
+        Some(bucket_cell::cell::Kind::Disk),
+    )
+    .unwrap();
+    lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
+
+    let opts = Options {
+        token: 6,
+        interval: Duration::from_secs(3600),
+        filling_wait: Duration::from_secs(30),
+        upload_closed: false,
+        wal: Some(wal.clone()),
+        ..Options::default()
+    };
+    let (cell, uploader) = open(
+        LocalCell::recover_unmade(dir).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, opts.clone()),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell.made().unwrap();
+
+    // Commit e1 and e2 and attach the WAL.
+    let e1 = ExtentId::new(cell_id.id, 1);
+    let e2 = ExtentId::new(cell_id.id, 2);
+    cell.write(e1, 0, &vec![0x11u8; 4096]).await.unwrap();
+    cell.write(e2, 0, &vec![0x22u8; 4096]).await.unwrap();
+    cell.commit_ordered(Some(b"r1")).await.unwrap();
+    uploader.make_wal_durable(cell.last_commit().unwrap()).await.unwrap();
+
+    // Stage free(e1) BEFORE the overlapped WAL frame is built, then race free(e2) inside
+    // `on_durable` (after the WAL frame was synced, right before local `commit_in_with_capture`).
+    cell.free(e1).unwrap();
+    let e3 = ExtentId::new(cell_id.id, 3);
+    let p3 = vec![0x33u8; 4096];
+    let s3: [&[u8]; 1] = [&p3];
+    let cell_for_cb = Arc::clone(&cell);
+    let mut on_durable = || {
+        cell_for_cb.free(e2).unwrap();
+    };
+    let epoch3 = uploader
+        .write_and_commit_wal_durable(e3, &s3, Some(b"r3"), Some(&mut on_durable))
+        .await
+        .unwrap()
+        .expect("expected overlapped WAL fast path");
+    assert_eq!(epoch3, cell.last_commit().unwrap());
+    // `free(e2)` must still be staged in `state.uncommitted` for epoch 4, not swallowed into
+    // epoch 3 without a WAL record.
+    assert!(!cell.at_rest().unwrap(), "concurrent free(e2) must remain staged for next commit");
+
+    // Next overlapped commit snapshots `free(e2)` into WAL epoch 4 and commits it locally.
+    let e4 = ExtentId::new(cell_id.id, 4);
+    let p4 = vec![0x44u8; 4096];
+    let s4: [&[u8]; 1] = [&p4];
+    let epoch4 = uploader
+        .write_and_commit_wal_durable(e4, &s4, Some(b"r4"), None)
+        .await
+        .unwrap()
+        .expect("expected overlapped WAL fast path for epoch 4");
+    assert_eq!(epoch4, epoch3 + 1);
+    assert!(cell.at_rest().unwrap(), "free(e2) must be committed by epoch 4");
+
+    // Simulate a crash before any segment is framed or uploaded to the bucket: abandon the old
+    // cell directory and recover a fresh directory from bucket + POSIX WAL replay.
+    drop(uploader);
+    drop(cell);
+
+    let dir2 = MemDir::new();
+    LocalCell::make(
+        &dir2,
+        Description { block_size: 4096, capacity: 1 << 30, cell: cell_id },
+        Some("memory:///cells"),
+        Some(bucket_cell::cell::Kind::Disk),
+    )
+    .unwrap();
+    let opts2 = Options { token: 7, ..opts };
+    let (replayed, uploader2) = open(
+        LocalCell::recover_unmade(dir2).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, opts2),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    replayed.made().unwrap();
+
+    assert_eq!(replayed.root().unwrap(), b"r4");
+    assert_eq!(replayed.extent(e3).unwrap(), Some((4096, false)));
+    assert_eq!(replayed.extent(e4).unwrap(), Some((4096, false)));
+    assert_eq!(replayed.extent(e1).unwrap(), None, "e1 must stay freed after WAL replay");
+    assert_eq!(
+        replayed.extent(e2).unwrap(),
+        None,
+        "concurrently freed e2 must not leak after WAL replay"
+    );
+    assert_eq!(
+        replayed.info().unwrap().used,
+        8192,
+        "only e3 and e4 (8 KiB) should remain live after WAL replay"
+    );
+    let recovered = bucket_cell::recovery::recover(&*bucket, cell_id, None).await.unwrap();
+    assert_eq!(recovered.state.root.as_deref(), Some(&b"r4"[..]));
+    assert!(recovered.state.extents.contains_key(&e3));
+    assert!(recovered.state.extents.contains_key(&e4));
+    assert!(!recovered.state.extents.contains_key(&e1));
+    assert!(!recovered.state.extents.contains_key(&e2));
+
+    uploader2.close().await;
+    replayed.close().await.unwrap();
+}
+
+/// Review 1014 #5620: transient local I/O errors (`ENOSPC` on `write_at`, `EMFILE` on segment
+/// rotation) on `write_and_commit_overlapped_wal` must never permanently fail the cell; service
+/// resumes immediately once the transient fault window clears.
+#[cfg(not(madsim))]
+#[tokio::test(flavor = "multi_thread")]
+async fn wal_first_overlapped_commit_recovers_from_transient_local_errors() {
+    use crate::dir::{Dir, File};
+    use crate::posix_wal::{MemWalStore, PosixWal, WalOptions};
+    use bucket_cell::layout::CellId;
+    use std::io;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    struct FaultFile {
+        inner: <MemDir as Dir>::File,
+        fail_write_at: Arc<AtomicI32>,
+    }
+
+    impl File for FaultFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            self.inner.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+            let code = self.fail_write_at.load(Ordering::Acquire);
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            self.inner.write_at(buf, offset)
+        }
+        fn write_back(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.inner.write_back(offset, len)
+        }
+        fn write_behind(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.inner.write_behind(offset, len)
+        }
+        fn size(&self) -> io::Result<u64> {
+            self.inner.size()
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+        fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.inner.punch(offset, len)
+        }
+        fn truncate(&self, len: u64) -> io::Result<()> {
+            self.inner.truncate(len)
+        }
+        fn allocated(&self) -> io::Result<u64> {
+            self.inner.allocated()
+        }
+    }
+
+    #[derive(Clone)]
+    struct FaultDir {
+        inner: MemDir,
+        fail_write_at: Arc<AtomicI32>,
+        fail_create: Arc<AtomicI32>,
+    }
+
+    impl Dir for FaultDir {
+        type File = FaultFile;
+
+        fn create(&self, path: &str, data: bool) -> io::Result<Self::File> {
+            let code = self.fail_create.load(Ordering::Acquire);
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            Ok(FaultFile {
+                inner: self.inner.create(path, data)?,
+                fail_write_at: Arc::clone(&self.fail_write_at),
+            })
+        }
+        fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {
+            Ok(FaultFile {
+                inner: self.inner.open(path, data)?,
+                fail_write_at: Arc::clone(&self.fail_write_at),
+            })
+        }
+        fn remove(&self, path: &str) -> io::Result<()> {
+            self.inner.remove(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn link(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.link(from, to)
+        }
+        fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+            self.inner.replace(path, bytes)
+        }
+        fn create_dir(&self, path: &str) -> io::Result<()> {
+            self.inner.create_dir(path)
+        }
+        fn list(&self, path: &str) -> io::Result<Vec<String>> {
+            self.inner.list(path)
+        }
+        fn sync_dir(&self, path: &str) -> io::Result<()> {
+            self.inner.sync_dir(path)
+        }
+        fn barrier(&self) -> io::Result<()> {
+            self.inner.barrier()
+        }
+    }
+
+    let memory = bucket_cell::fetch::Memory::new();
+    let runtime = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::Host::new(
+            bucket_cell::keys::testing::host_kms(),
+            memory.keys().clone(),
+        ),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let store = MemWalStore::new();
+    let wal_opts =
+        WalOptions { segment_bytes: 128 * 1024, preallocate_segments: 0, max_bytes: None };
+    let wal = PosixWal::open_with_store(store, wal_opts).await.unwrap();
+
+    let cell_id = CellId { tenant: 0, id: 204 };
+    let fail_write_at = Arc::new(AtomicI32::new(0));
+    let fail_create = Arc::new(AtomicI32::new(0));
+    let dir = FaultDir {
+        inner: MemDir::new(),
+        fail_write_at: Arc::clone(&fail_write_at),
+        fail_create: Arc::clone(&fail_create),
+    };
+    LocalCell::make(
+        &dir,
+        Description { block_size: 4096, capacity: 1 << 30, cell: cell_id },
+        Some("memory:///cells"),
+        Some(bucket_cell::cell::Kind::Disk),
+    )
+    .unwrap();
+    lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
+
+    let opts = Options {
+        token: 8,
+        interval: Duration::from_secs(3600),
+        filling_wait: Duration::from_secs(30),
+        upload_closed: false,
+        wal: Some(wal.clone()),
+        ..Options::default()
+    };
+    let (cell, uploader) = open(
+        LocalCell::recover_unmade(dir).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (1, opts),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    cell.made().unwrap();
+
+    // Attach the WAL via commit 1.
+    let e1 = ExtentId::new(cell_id.id, 1);
+    cell.write(e1, 0, &vec![0x11u8; 4096]).await.unwrap();
+    cell.commit_ordered(Some(b"r1")).await.unwrap();
+    let epoch1 = cell.last_commit().unwrap();
+    uploader.make_wal_durable(epoch1).await.unwrap();
+
+    // 1. Transient ENOSPC during local `write_in_place` must return ENOSPC before touching the
+    //    WAL, must NOT invoke `on_durable`, and must leave the cell healthy for retry.
+    let e2 = ExtentId::new(cell_id.id, 2);
+    let p2 = vec![0x22u8; 4096];
+    let s2: [&[u8]; 1] = [&p2];
+    let cb_hits = Arc::new(AtomicUsize::new(0));
+    let mut cb = || {
+        cb_hits.fetch_add(1, Ordering::Relaxed);
+    };
+    fail_write_at.store(libc::ENOSPC, Ordering::Release);
+    let (phase, err) = uploader
+        .write_and_commit_wal_durable(e2, &s2, Some(b"r2"), Some(&mut cb))
+        .await
+        .expect_err("injected ENOSPC must fail write_in_place");
+    assert_eq!(phase, crate::WriteCommitPhase::Write);
+    assert!(
+        matches!(
+            &err,
+            Failure::Local(inner)
+                if inner.chain().any(|cause| cause
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.raw_os_error() == Some(libc::ENOSPC)))
+        ),
+        "expected ENOSPC, got {err:?}"
+    );
+    assert_eq!(cb_hits.load(Ordering::Relaxed), 0, "on_durable must not fire on write failure");
+    assert_eq!(cell.last_commit().unwrap(), epoch1, "epoch must stay unchanged after write ENOSPC");
+
+    // Clear ENOSPC: retrying the exact same overlapped commit succeeds and cell stays healthy.
+    fail_write_at.store(0, Ordering::Release);
+    let epoch2 = uploader
+        .write_and_commit_wal_durable(e2, &s2, Some(b"r2"), Some(&mut cb))
+        .await
+        .unwrap()
+        .expect("retry after ENOSPC clears must succeed on overlapped WAL path");
+    assert_eq!(cb_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(epoch2, epoch1 + 1);
+    let mut got = vec![0u8; 4096];
+    cell.read(e2, 0, &mut got).unwrap();
+    assert_eq!(got, p2);
+
+    // 2. Transient EMFILE during `close_if_due` segment rotation after WAL sync must defer
+    //    rotation cleanly (`want_close`) without failing the cell.
+    cell.close_segment().unwrap();
+    fail_create.store(libc::EMFILE, Ordering::Release);
+    let e3 = ExtentId::new(cell_id.id, 3);
+    let p3 = vec![0x33u8; 4096];
+    let s3: [&[u8]; 1] = [&p3];
+    let epoch3 = uploader
+        .write_and_commit_wal_durable(e3, &s3, Some(b"r3"), Some(&mut cb))
+        .await
+        .unwrap()
+        .expect("deferred segment rotation under EMFILE must not fail overlapped WAL commit");
+    assert_eq!(cb_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(epoch3, epoch2 + 1);
+
+    // Clear EMFILE: the next overlapped commit succeeds and completes the deferred rotation.
+    fail_create.store(0, Ordering::Release);
+    let e4 = ExtentId::new(cell_id.id, 4);
+    let p4 = vec![0x44u8; 4096];
+    let s4: [&[u8]; 1] = [&p4];
+    let epoch4 = uploader
+        .write_and_commit_wal_durable(e4, &s4, Some(b"r4"), Some(&mut cb))
+        .await
+        .unwrap()
+        .expect("subsequent commit after EMFILE clears must succeed");
+    assert_eq!(cb_hits.load(Ordering::Relaxed), 3);
+    assert_eq!(epoch4, epoch3 + 1);
+    cell.read(e4, 0, &mut got).unwrap();
+    assert_eq!(got, p4);
+
+    uploader.close().await;
+    cell.close().await.unwrap();
+}
