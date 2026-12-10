@@ -13,6 +13,7 @@ def _wasm32_opt_transition_impl(_settings, _attr):
         "@rules_rust//rust/settings:extra_rustc_flags": [
             "-Coverflow-checks=yes",
         ],
+        "@rules_rust//rust/settings:per_crate_rustc_flag": [],
         "//tools/bazel:failpoints": False,
         "//tools/bazel:madsim": False,
     }
@@ -24,6 +25,7 @@ _wasm32_opt_transition = transition(
         "//command_line_option:compilation_mode",
         "//command_line_option:platforms",
         "@rules_rust//rust/settings:extra_rustc_flags",
+        "@rules_rust//rust/settings:per_crate_rustc_flag",
         "//tools/bazel:failpoints",
         "//tools/bazel:madsim",
     ],
