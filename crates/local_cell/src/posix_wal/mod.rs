@@ -357,8 +357,15 @@ pub const DEFAULT_MAX_INFLIGHT_MEM_BYTES: u64 = 16 << 20;
 /// those bytes against the host's [`crate::hot_budget::HotBudget`] until the WAL write completes
 /// or drops (review 1031 #5656).
 pub(crate) struct WalMemPermit {
-    _sem: tokio::sync::OwnedSemaphorePermit,
-    _budget: crate::hot_budget::HotBudgetGuard,
+    sem: tokio::sync::OwnedSemaphorePermit,
+    budget: crate::hot_budget::HotBudgetGuard,
+}
+
+impl WalMemPermit {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.sem.merge(other.sem);
+        self.budget.merge(other.budget);
+    }
 }
 
 struct PendingAppend {
@@ -1142,6 +1149,29 @@ impl PosixWal {
         if items.is_empty() {
             return Ok(());
         }
+        // Estimate payload size and acquire aggregate in-flight memory admission BEFORE encoding
+        // and encrypting payloads so stalled writers never retain uncharged ciphertext outside
+        // `HotBudget` (review 1036 #5666).
+        let est_bytes: u64 =
+            items.iter().fold(if reset_prior { 256u64 } else { 0u64 }, |acc, item| {
+                let item_bytes = match item.payload {
+                    WalCommitPayload::Data { extents, frees, root, .. } => extents
+                        .iter()
+                        .fold(0u64, |a, (_, d)| a.saturating_add(d.len() as u64))
+                        .saturating_add((frees.len() as u64).saturating_mul(16))
+                        .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
+                        .saturating_add(256),
+                    WalCommitPayload::ExtentSlice { data, .. } => {
+                        (data.len() as u64).saturating_add(128)
+                    }
+                    WalCommitPayload::FreeSlice { frees } => {
+                        (frees.len() as u64).saturating_mul(16).saturating_add(128)
+                    }
+                    WalCommitPayload::Version { .. } | WalCommitPayload::CommitTail { .. } => 256,
+                };
+                acc.saturating_add(item_bytes)
+            });
+        let mem = self.reserve_inflight_mem(est_bytes).await?;
         let mut entries = Vec::with_capacity(items.len().saturating_add(usize::from(reset_prior)));
         if reset_prior && let Some(first) = items.first() {
             entries.push(seal_reset_entry(
@@ -1167,7 +1197,12 @@ impl PosixWal {
             )?;
             entries.extend(chunks);
         }
-        self.append_sealed_entries(entries).await
+        self.append_sealed_entries_with_permit(entries, mem).await
+    }
+
+    /// Configured aggregate in-flight payload memory cap in bytes (review 1036 #5666).
+    pub(crate) fn max_inflight_mem_bytes(&self) -> u64 {
+        u64::from(self.max_inflight_units).saturating_mul(SECTOR_SIZE as u64)
     }
 
     /// Reserves aggregate in-flight WAL payload memory before allocating a frame or queueing
@@ -1188,7 +1223,7 @@ impl PosixWal {
             .await
             .map_err(|_| WalError::Closed)?;
         let budget = self.hot_budget.charge(charge);
-        Ok(WalMemPermit { _sem: sem, _budget: budget })
+        Ok(WalMemPermit { sem, budget })
     }
 
     /// Enqueues already-encrypted [`EntryWire`] records (including bounded [`ChunkKind::StreamPart`]
@@ -1207,12 +1242,29 @@ impl PosixWal {
         if entries.is_empty() {
             return Ok(());
         }
+        let mut total_mem_bytes: u64 = 0;
+        for entry in &entries {
+            total_mem_bytes = total_mem_bytes.saturating_add(entry.encoded_len()? as u64);
+        }
+        let mem = self.reserve_inflight_mem(total_mem_bytes).await?;
+        self.append_sealed_entries_with_permit(entries, mem).await
+    }
+
+    /// Like [`Self::append_sealed_entries`], consuming a [`WalMemPermit`] already reserved BEFORE
+    /// encoding and sealing `entries` (review 1036 #5666).
+    pub(crate) async fn append_sealed_entries_with_permit(
+        self: &Arc<Self>,
+        entries: Vec<EntryWire>,
+        mem: WalMemPermit,
+    ) -> Result<(), WalError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
         // Validate BEFORE queueing that every individual entry fits inside a single empty segment
         // AND `MAX_BATCH_FRAME_BYTES` so an oversized entry can never spin rolling empty segments
         // (review 916 #5354, #5362).
         let max_single_frame =
             self.segment_bytes.saturating_sub(SECTOR_SIZE as u64).min(MAX_BATCH_FRAME_BYTES as u64);
-        let mut total_mem_bytes: u64 = 0;
         for entry in &entries {
             let entry_len = entry.encoded_len()?;
             let raw = BATCH_HEADER_LEN
@@ -1226,9 +1278,7 @@ impl PosixWal {
                 ))
                 .into());
             }
-            total_mem_bytes = total_mem_bytes.saturating_add(entry_len as u64);
         }
-        let mem = self.reserve_inflight_mem(total_mem_bytes).await?;
         // Local in-process group commit: when no other writer is active (`!q.leader_active`), this
         // caller writes and syncs its own entries inline without allocating a `oneshot` or
         // spawning a task. Concurrent callers arriving while our write is in flight enqueue into
@@ -2747,6 +2797,23 @@ impl Drop for WalAppendGuard<'_> {
     }
 }
 
+/// RAII guard returned while [`WalHeadController`] remains in `AttachState::Detaching` after
+/// `writer.set_wal(None)` succeeded, keeping new WAL appends and reattachments blocked until
+/// [`PosixWal::release_cell_through`] finishes for the detached attachment (review 1036 #5665).
+pub struct DetachReleaseGuard {
+    ctrl: Arc<WalHeadController>,
+}
+
+impl Drop for DetachReleaseGuard {
+    fn drop(&mut self) {
+        let mut inner = self.ctrl.inner.lock().unwrap();
+        inner.state = AttachState::Detached;
+        inner.attached_wal = None;
+        inner.needs_reset = true;
+        self.ctrl.changed.notify(usize::MAX);
+    }
+}
+
 impl WalHeadController {
     /// Creates a new controller initialized from the cell's current bucket head (`initial_wal` is
     /// `head.wal`, e.g. `Some(wal_id)` on crash recovery / reattach) and initial cold-acknowledged
@@ -3001,16 +3068,86 @@ impl WalHeadController {
         }
     }
 
+    /// Like [`Self::maybe_detach`], but keeps `AttachState::Detaching` held via the returned
+    /// [`DetachReleaseGuard`] so the caller can run [`PosixWal::release_cell_through`] BEFORE
+    /// publishing `AttachState::Detached` and waking new WAL appenders/reattachments
+    /// (review 1036 #5665).
+    pub async fn maybe_detach_guard<B: Bucket>(
+        self: &Arc<Self>,
+        writer: &Writer<B>,
+        bucket: &B,
+        cold_acked: u64,
+    ) -> Result<Option<(bool, DetachReleaseGuard)>, bucket_cell::Error> {
+        let should_wait = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.cold_acked = inner.cold_acked.max(cold_acked);
+            let wait_in_flight = bucket_cell::rules().wal_detach_waits_in_flight;
+            !inner.closing
+                && matches!(inner.state, AttachState::Attached | AttachState::Unknown)
+                && (!wait_in_flight || inner.in_flight == 0)
+                && inner.cold_acked >= inner.max_wal_commit
+        };
+        if !should_wait {
+            return Ok(None);
+        }
+
+        bucket.rewritable(&layout::head(writer.cell())).await;
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let wait_in_flight = bucket_cell::rules().wal_detach_waits_in_flight;
+            if inner.closing
+                || !matches!(inner.state, AttachState::Attached | AttachState::Unknown)
+                || (wait_in_flight && inner.in_flight > 0)
+                || inner.cold_acked < inner.max_wal_commit
+            {
+                return Ok(None);
+            }
+            inner.state = AttachState::Detaching;
+        }
+
+        struct DetachCancelGuard<'a> {
+            ctrl: &'a WalHeadController,
+            armed: bool,
+        }
+        impl Drop for DetachCancelGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut inner = self.ctrl.inner.lock().unwrap();
+                    if inner.state == AttachState::Detaching {
+                        inner.state = AttachState::Unknown;
+                        inner.needs_reset = true;
+                    }
+                    self.ctrl.changed.notify(usize::MAX);
+                }
+            }
+        }
+        let mut guard = DetachCancelGuard { ctrl: self, armed: true };
+        let res = writer.set_wal(None).await;
+        guard.armed = false;
+        match res {
+            Ok(swapped) => Ok(Some((swapped, DetachReleaseGuard { ctrl: Arc::clone(self) }))),
+            Err(err) => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.state = AttachState::Unknown;
+                inner.needs_reset = true;
+                self.changed.notify(usize::MAX);
+                Err(err)
+            }
+        }
+    }
+
     /// Synchronously clears `Record::wal = None` when an explicit durability barrier
     /// (`Uploader::uploaded` / `SyncCell`) completes and cold storage has already acknowledged
     /// every WAL commit, waiting for any in-flight attach/detach transition to settle first so
     /// another host can take the cell immediately without waiting for `Options::wal_detach_idle`
-    /// (board 16921).
-    pub async fn detach_if_caught_up<B: Bucket>(
-        &self,
+    /// (board 16921). Keeps `AttachState::Detaching` held via [`DetachReleaseGuard`] until the
+    /// caller completes [`PosixWal::release_cell_through`] (review 1036 #5665).
+    pub async fn detach_if_caught_up_guard<B: Bucket>(
+        self: &Arc<Self>,
         writer: &Writer<B>,
         cold_acked: u64,
-    ) -> Result<bool, bucket_cell::Error> {
+    ) -> Result<Option<(bool, DetachReleaseGuard)>, bucket_cell::Error> {
         loop {
             let listener = {
                 let mut inner = self.inner.lock().unwrap();
@@ -3023,7 +3160,7 @@ impl WalHeadController {
                     || (wait_in_flight && inner.in_flight > 0)
                     || inner.cold_acked < inner.max_wal_commit
                 {
-                    return Ok(false);
+                    return Ok(None);
                 } else {
                     inner.state = AttachState::Detaching;
                     None
@@ -3052,16 +3189,10 @@ impl WalHeadController {
             let mut guard = DetachBarrierCancelGuard { ctrl: self, armed: true };
             let res = writer.set_wal(None).await;
             guard.armed = false;
-            let mut inner = self.inner.lock().unwrap();
             return match res {
-                Ok(swapped) => {
-                    inner.state = AttachState::Detached;
-                    inner.attached_wal = None;
-                    inner.needs_reset = true;
-                    self.changed.notify(usize::MAX);
-                    Ok(swapped)
-                }
+                Ok(swapped) => Ok(Some((swapped, DetachReleaseGuard { ctrl: Arc::clone(self) }))),
                 Err(err) => {
+                    let mut inner = self.inner.lock().unwrap();
                     inner.state = AttachState::Unknown;
                     inner.needs_reset = true;
                     self.changed.notify(usize::MAX);

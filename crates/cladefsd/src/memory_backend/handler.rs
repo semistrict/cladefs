@@ -15669,7 +15669,7 @@ fn commit_runs(
         let t = Instant::now();
         let mut off = 0usize;
         for &(at, len) in slices.iter() {
-            write_pages(blocks, at, &bytes[off..off + len], ps)?;
+            write_disk_pages(blocks, at, &bytes[off..off + len], ps)?;
             off += len;
         }
         *write_ns += t.elapsed().as_nanos() as u64;

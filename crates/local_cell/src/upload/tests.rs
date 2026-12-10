@@ -1971,6 +1971,12 @@ async fn overlapped_wal_review_1031_safety_regressions() {
     cap_cell.commit_ordered(Some(b"full")).await.unwrap();
     let full_epoch = cap_cell.last_commit().unwrap();
     cap_up.make_wal_durable(full_epoch).await.unwrap();
+    // Review 1036 #5670: requesting WAL durability for an uncommitted future epoch must fail hard
+    // rather than advancing `wal_durable_through`.
+    assert!(
+        cap_up.make_wal_durable(full_epoch + 1).await.is_err(),
+        "uncommitted future epoch must not be certified as WAL-durable"
+    );
 
     let growth = cap_cell.stage_capacity_growth(16384).unwrap().expect("staged growth");
     let over_p = vec![0xBBu8; 4096];
@@ -2163,6 +2169,31 @@ async fn overlapped_wal_review_1031_safety_regressions() {
         1,
         "explicit detach after replay must release full max_wal_seq (8) and reclaim closed segments"
     );
+
+    // Review 1036 #5665: DetachReleaseGuard must keep `Detaching` active across
+    // `release_cell_through` so concurrent appenders wait until release finishes and see
+    // `needs_reset == true`.
+    let writer =
+        det_up2.shared.born_writer().await.unwrap().expect("read-write uploader has writer");
+    let wal_head_ctrl =
+        Arc::new(crate::posix_wal::WalHeadController::new(Some(det_wal2.id()), 5, 5));
+    let (_swapped, detach_guard) = wal_head_ctrl
+        .detach_if_caught_up_guard(&writer, 5)
+        .await
+        .unwrap()
+        .expect("caught-up detach must return DetachReleaseGuard");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), wal_head_ctrl.wait_not_detaching())
+            .await
+            .is_err(),
+        "wait_not_detaching must block while DetachReleaseGuard is held"
+    );
+    drop(detach_guard);
+    tokio::time::timeout(Duration::from_millis(50), wal_head_ctrl.wait_not_detaching())
+        .await
+        .expect("wait_not_detaching must wake once DetachReleaseGuard drops");
+    assert!(wal_head_ctrl.needs_reset());
+
     det_up2.close().await;
     det_cell2.close().await.unwrap();
     det_wal2.close();

@@ -2876,9 +2876,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if let Some(err) = self.failed() {
             return Err(err);
         }
-        // Fail hard if `LocalCell` itself failed (e.g. post-WAL apply failure), so a broken cell
-        // can never certify a commit via a stale `wal_durable_through` watermark (review 1031 #5653).
-        let _ = self.cell().last_commit().map_err(|err| Failure::Local(Arc::new(err)))?;
+        // Fail hard if `LocalCell` itself failed (e.g. post-WAL apply failure) or if the caller
+        // asks to certify a future epoch that has never committed locally (review 1031 #5653,
+        // review 1036 #5670).
+        let local_epoch = self.cell().last_commit().map_err(|err| Failure::Local(Arc::new(err)))?;
+        if through > local_epoch {
+            return Err(Failure::msg(format!(
+                "cannot make uncommitted epoch {through} WAL-durable (local commit is {local_epoch})"
+            )));
+        }
         if self.progress().head_acknowledged >= through
             || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire) >= through
         {
@@ -2987,19 +2993,27 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let mut encrypting: Option<(Arc<extent_keys::Secret>, extent_keys::KeyId)> = None;
                 let block_size =
                     usize::try_from(cell.description().block_size.max(1)).unwrap_or(4096);
-                let slice_max = (wal.max_stream_slice_bytes() / block_size).max(1) * block_size;
-                let max_frees_per_slice = (wal.max_stream_slice_bytes() / 16).max(1);
+                // Keep per-batch buffered ciphertext within both `WAL_STREAM_BATCH_BYTES` and the
+                // WAL's aggregate in-flight memory cap so a single cell never oversubscribes the
+                // cap or deadlocks waiting on permits while holding permits (review 1036 #5666).
+                let stream_batch_bytes = WAL_STREAM_BATCH_BYTES.min(
+                    usize::try_from(wal.max_inflight_mem_bytes()).unwrap_or(usize::MAX).max(4096),
+                );
+                let slice_limit = wal.max_stream_slice_bytes().min(stream_batch_bytes);
+                let slice_max = (slice_limit / block_size).max(1) * block_size;
+                let max_frees_per_slice = (slice_limit / 16).max(1);
                 let mut pending_entries: Vec<crate::posix_wal::format::EntryWire> = Vec::new();
+                let mut pending_mem: Option<crate::posix_wal::WalMemPermit> = None;
                 let mut pending_last_epoch: u64 = 0;
                 let mut pending_bytes: usize = 0;
 
-                // Page through captured commits in bounded `WAL_STREAM_BATCH_BYTES` windows WITHOUT
+                // Page through captured commits in bounded `stream_batch_bytes` windows WITHOUT
                 // removing them from `wal_captures` so retries after failed/cancelled appends remain
                 // lossless while keeping memory strictly bounded even for metadata-heavy backlogs
                 // (review 899 #5283, review 916 #5353, #5359).
                 loop {
                     let captures =
-                        cell.peek_wal_captures_batch(cursor, through, WAL_STREAM_BATCH_BYTES);
+                        cell.peek_wal_captures_batch(cursor, through, stream_batch_bytes);
                     if captures.is_empty() {
                         break;
                     }
@@ -3018,7 +3032,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                         };
                         let (dek, key_id) = (dek.as_ref(), *key_id);
-                        let large_data = match &cap.kind {
+                        let est_cap_bytes: u64 = match &cap.kind {
                             crate::cell::WalCaptureKind::Data { extents, frees, root, .. } => {
                                 let ext_bytes: u64 =
                                     extents.iter().fold(0u64, |acc, &(_, l)| acc.saturating_add(l));
@@ -3026,17 +3040,25 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     .saturating_mul(16)
                                     .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
                                     .saturating_add(256);
-                                ext_bytes.saturating_add(meta_bytes) > slice_max as u64
+                                ext_bytes.saturating_add(meta_bytes)
                             }
-                            crate::cell::WalCaptureKind::Version { .. } => false,
+                            crate::cell::WalCaptureKind::Version { .. } => 256,
                         };
+                        let large_data = matches!(&cap.kind, crate::cell::WalCaptureKind::Data { .. })
+                            && est_cap_bytes > slice_max as u64;
 
                         if large_data {
                             // Flush any accumulated small commits before streaming this large commit.
                             if !pending_entries.is_empty() {
-                                wal.append_sealed_entries(std::mem::take(&mut pending_entries))
-                                    .await
-                                    .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                                let mem = pending_mem
+                                    .take()
+                                    .expect("non-empty pending_entries always holds a WalMemPermit");
+                                wal.append_sealed_entries_with_permit(
+                                    std::mem::take(&mut pending_entries),
+                                    mem,
+                                )
+                                .await
+                                .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                                 if reset_prior {
                                     reset_prior = false;
                                     wal_head.note_reset_synced();
@@ -3066,9 +3088,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             let stream_salt = extent_keys::Salt::random();
                             let mut part_idx: u32 = 0;
                             let mut batch_entries = Vec::new();
+                            let mut batch_mem: Option<crate::posix_wal::WalMemPermit> = None;
                             let mut batch_bytes: usize = 0;
                             let mut already_cold = false;
                             if reset_prior {
+                                let permit = wal
+                                    .reserve_inflight_mem(256)
+                                    .await
+                                    .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                                match batch_mem.as_mut() {
+                                    Some(m) => m.merge(permit),
+                                    None => batch_mem = Some(permit),
+                                }
                                 let reset_wire = wal
                                     .seal_reset_entry(
                                         cell_id,
@@ -3083,8 +3114,37 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                         ))
                                     })?;
                                 batch_entries.push(reset_wire);
+                                batch_bytes = batch_bytes.saturating_add(256);
                             }
                             for free_chunk in frees.chunks(max_frees_per_slice) {
+                                let chunk_bytes =
+                                    free_chunk.len().saturating_mul(16).saturating_add(64);
+                                if !batch_entries.is_empty()
+                                    && batch_bytes.saturating_add(chunk_bytes) > stream_batch_bytes
+                                {
+                                    let mem = batch_mem
+                                        .take()
+                                        .expect("non-empty batch_entries holds WalMemPermit");
+                                    wal.append_sealed_entries_with_permit(
+                                        std::mem::take(&mut batch_entries),
+                                        mem,
+                                    )
+                                    .await
+                                    .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                                    if reset_prior {
+                                        reset_prior = false;
+                                        wal_head.note_reset_synced();
+                                    }
+                                    batch_bytes = 0;
+                                }
+                                let permit = wal
+                                    .reserve_inflight_mem(chunk_bytes as u64)
+                                    .await
+                                    .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                                match batch_mem.as_mut() {
+                                    Some(m) => m.merge(permit),
+                                    None => batch_mem = Some(permit),
+                                }
                                 let free_payload = crate::posix_wal::WalCommitPayload::FreeSlice {
                                     frees: free_chunk.to_vec(),
                                 };
@@ -3108,21 +3168,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     Failure::msg("POSIX WAL stream part_idx overflow")
                                 })?;
                                 batch_entries.push(wire);
-                                batch_bytes = batch_bytes.saturating_add(
-                                    free_chunk.len().saturating_mul(16).saturating_add(64),
-                                );
-                                if batch_bytes >= WAL_STREAM_BATCH_BYTES {
-                                    wal.append_sealed_entries(std::mem::take(&mut batch_entries))
-                                        .await
-                                        .map_err(|err| {
-                                            Failure::Local(Arc::new(err.into_anyhow()))
-                                        })?;
-                                    if reset_prior {
-                                        reset_prior = false;
-                                        wal_head.note_reset_synced();
-                                    }
-                                    batch_bytes = 0;
-                                }
+                                batch_bytes = batch_bytes.saturating_add(chunk_bytes);
                             }
                             let hint = plaintext_hint.filter(|_| cap.epoch == through).map(
                                 |(ext, slices)| {
@@ -3139,6 +3185,33 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     let chunk_len =
                                         usize::try_from((len - off).min(slice_max as u64))
                                             .unwrap_or(slice_max);
+                                    if !batch_entries.is_empty()
+                                        && batch_bytes.saturating_add(chunk_len)
+                                            > stream_batch_bytes
+                                    {
+                                        let mem = batch_mem
+                                            .take()
+                                            .expect("non-empty batch_entries holds WalMemPermit");
+                                        wal.append_sealed_entries_with_permit(
+                                            std::mem::take(&mut batch_entries),
+                                            mem,
+                                        )
+                                        .await
+                                        .map_err(|err| {
+                                            Failure::Local(Arc::new(err.into_anyhow()))
+                                        })?;
+                                        if reset_prior {
+                                            reset_prior = false;
+                                            wal_head.note_reset_synced();
+                                        }
+                                        batch_bytes = 0;
+                                    }
+                                    let permit = wal
+                                        .reserve_inflight_mem(chunk_len as u64)
+                                        .await
+                                        .map_err(|err| {
+                                            Failure::Local(Arc::new(err.into_anyhow()))
+                                        })?;
                                     let encoded = if let Some((_, hint_slices, _)) = use_hint {
                                         crate::posix_wal::format::encode_extent_slice_direct::<
                                             anyhow::Error,
@@ -3220,23 +3293,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     part_idx = part_idx.checked_add(1).ok_or_else(|| {
                                         Failure::msg("POSIX WAL stream part_idx overflow")
                                     })?;
+                                    match batch_mem.as_mut() {
+                                        Some(m) => m.merge(permit),
+                                        None => batch_mem = Some(permit),
+                                    }
                                     batch_entries.push(wire);
                                     batch_bytes = batch_bytes.saturating_add(chunk_len);
                                     off += chunk_len as u64;
-                                    if batch_bytes >= WAL_STREAM_BATCH_BYTES {
-                                        wal.append_sealed_entries(std::mem::take(
-                                            &mut batch_entries,
-                                        ))
-                                        .await
-                                        .map_err(
-                                            |err| Failure::Local(Arc::new(err.into_anyhow())),
-                                        )?;
-                                        if reset_prior {
-                                            reset_prior = false;
-                                            wal_head.note_reset_synced();
-                                        }
-                                        batch_bytes = 0;
-                                    }
                                 }
                                 if already_cold {
                                     break;
@@ -3244,6 +3307,31 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                             if already_cold {
                                 continue;
+                            }
+                            if !batch_entries.is_empty()
+                                && batch_bytes.saturating_add(256) > stream_batch_bytes
+                            {
+                                let mem = batch_mem
+                                    .take()
+                                    .expect("non-empty batch_entries holds WalMemPermit");
+                                wal.append_sealed_entries_with_permit(
+                                    std::mem::take(&mut batch_entries),
+                                    mem,
+                                )
+                                .await
+                                .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                                if reset_prior {
+                                    reset_prior = false;
+                                    wal_head.note_reset_synced();
+                                }
+                            }
+                            let tail_permit = wal
+                                .reserve_inflight_mem(256)
+                                .await
+                                .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                            match batch_mem.as_mut() {
+                                Some(m) => m.merge(tail_permit),
+                                None => batch_mem = Some(tail_permit),
                             }
                             let tail_payload = crate::posix_wal::WalCommitPayload::CommitTail {
                                 frees: Vec::new(),
@@ -3268,7 +3356,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     ))
                                 })?;
                             batch_entries.push(tail_wire);
-                            wal.append_sealed_entries(batch_entries)
+                            let mem = batch_mem
+                                .take()
+                                .expect("batch_entries holds tail_permit");
+                            wal.append_sealed_entries_with_permit(batch_entries, mem)
                                 .await
                                 .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                             if reset_prior {
@@ -3280,6 +3371,42 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 .fetch_max(cap.epoch, std::sync::atomic::Ordering::AcqRel);
                             continue;
                         }
+
+                        // Flush any accumulated small batch BEFORE reserving memory for the next
+                        // commit when adding it would exceed `stream_batch_bytes` so a single cell
+                        // never deadlocks holding permits while waiting for more (review 1036 #5666).
+                        let reserve_small_bytes = est_cap_bytes.saturating_add(
+                            if reset_prior && pending_entries.is_empty() { 256 } else { 0 },
+                        );
+                        let est_small = usize::try_from(reserve_small_bytes).unwrap_or(usize::MAX);
+                        if !pending_entries.is_empty()
+                            && pending_bytes.saturating_add(est_small) > stream_batch_bytes
+                        {
+                            let mem = pending_mem
+                                .take()
+                                .expect("non-empty pending_entries holds WalMemPermit");
+                            wal.append_sealed_entries_with_permit(
+                                std::mem::take(&mut pending_entries),
+                                mem,
+                            )
+                            .await
+                            .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                            if reset_prior {
+                                reset_prior = false;
+                                wal_head.note_reset_synced();
+                            }
+                            synced_through = synced_through.max(pending_last_epoch);
+                            self.wal_synced_through.fetch_max(
+                                pending_last_epoch,
+                                std::sync::atomic::Ordering::AcqRel,
+                            );
+                            pending_last_epoch = 0;
+                            pending_bytes = 0;
+                        }
+                        let small_permit = wal
+                            .reserve_inflight_mem(reserve_small_bytes)
+                            .await
+                            .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
 
                         let plain = match cap.kind {
                             crate::cell::WalCaptureKind::Data {
@@ -3316,16 +3443,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     && pending_entries.is_empty()
                                     && cap.epoch == through
                                 {
-                                    let est_bytes = extents
-                                        .iter()
-                                        .fold(0u64, |acc, &(_, l)| acc.saturating_add(l))
-                                        .saturating_add((frees.len() as u64).saturating_mul(16))
-                                        .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
-                                        .saturating_add(256);
-                                    let wal_mem =
-                                        wal.reserve_inflight_mem(est_bytes).await.map_err(
-                                            |err| Failure::Local(Arc::new(err.into_anyhow())),
-                                        )?;
                                     let salt = extent_keys::Salt::random();
                                     let max_chunk = wal.max_chunk_bytes();
                                     let max_frame = wal.max_single_frame_bytes();
@@ -3385,7 +3502,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     };
                                     match prebuilt {
                                         Ok(Some(frame)) => {
-                                            wal.append_prebuilt_frame(frame, wal_mem)
+                                            wal.append_prebuilt_frame(frame, small_permit)
                                                 .await
                                                 .map_err(|err| {
                                                     Failure::Local(Arc::new(err.into_anyhow()))
@@ -3397,9 +3514,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                             );
                                             continue;
                                         }
-                                        Ok(None) => {
-                                            drop(wal_mem);
-                                        }
+                                        Ok(None) => {}
                                         Err(crate::posix_wal::format::DirectEncodeError::Read(
                                             err,
                                         )) => {
@@ -3522,12 +3637,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 ))
                             })?;
                         pending_entries.extend(chunks);
+                        match pending_mem.as_mut() {
+                            Some(m) => m.merge(small_permit),
+                            None => pending_mem = Some(small_permit),
+                        }
                         pending_last_epoch = pending_last_epoch.max(cap.epoch);
-                        pending_bytes = pending_bytes.saturating_add(approx_bytes);
-                        if pending_bytes >= WAL_STREAM_BATCH_BYTES {
-                            wal.append_sealed_entries(std::mem::take(&mut pending_entries))
-                                .await
-                                .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
+                        pending_bytes = pending_bytes.saturating_add(approx_bytes.max(est_small));
+                        if pending_bytes >= stream_batch_bytes {
+                            let mem = pending_mem
+                                .take()
+                                .expect("non-empty pending_entries holds WalMemPermit");
+                            wal.append_sealed_entries_with_permit(
+                                std::mem::take(&mut pending_entries),
+                                mem,
+                            )
+                            .await
+                            .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                             if reset_prior {
                                 reset_prior = false;
                                 wal_head.note_reset_synced();
@@ -3542,12 +3667,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
 
                 if !pending_entries.is_empty() {
-                    wal.append_sealed_entries(pending_entries)
+                    let mem = pending_mem
+                        .take()
+                        .expect("non-empty pending_entries holds WalMemPermit");
+                    wal.append_sealed_entries_with_permit(pending_entries, mem)
                         .await
                         .map_err(|err| Failure::Local(Arc::new(err.into_anyhow())))?;
                     if reset_prior {
                         wal_head.note_reset_synced();
                     }
+                    synced_through = synced_through.max(pending_last_epoch);
                     self.wal_synced_through
                         .fetch_max(pending_last_epoch, std::sync::atomic::Ordering::AcqRel);
                 }
@@ -3555,6 +3684,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if self.progress().head_acknowledged >= through {
                     cell.discard_wal_captures_through(through);
                     return Ok(());
+                }
+                // Never certify `through` as WAL-durable if `wal_captures` had a gap or did not
+                // cover `through` (e.g. a future/uncommitted epoch; review 1036 #5670).
+                if synced_through < through {
+                    return Err(Failure::msg(format!(
+                        "POSIX WAL sync only covered epoch {synced_through}, below requested epoch {through}"
+                    )));
                 }
 
                 // Step 2: guarantee `<C>head.wal == Some(wal.id())` BEFORE acknowledging `fsync`!
@@ -3718,11 +3854,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return Ok(());
         };
         let cold_acked = self.progress().head_acknowledged;
-        match wal_head.detach_if_caught_up(&writer, cold_acked).await {
-            Ok(true) => {
-                // Use `wal_release_seq` (matching idle detach) so replayed cells whose local epoch
-                // is lower than their on-volume `max_wal_seq` release the full WAL range instead
-                // of stranding closed segments (review 1031 #5655).
+        match wal_head.detach_if_caught_up_guard(&writer, cold_acked).await {
+            Ok(Some((_swapped, _detach_guard))) => {
+                // Keep `AttachState::Detaching` held across `release_cell_through` via
+                // `_detach_guard` so no new attachment or `Reset` can race into the released
+                // replay sequence range (review 1031 #5655, review 1036 #5665).
                 if let Some(wal) = &self.options.wal
                     && let Some(release_seq) = self.wal_release_seq(cold_acked, false)
                     && release_seq > 0
@@ -3731,7 +3867,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 Ok(())
             }
-            Ok(false) => Ok(()),
+            Ok(None) => Ok(()),
             Err(err) => {
                 let failure = Failure::from(err);
                 if matches!(
@@ -4200,8 +4336,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut checkpoint_work: Option<BoxFuture<'static, ()>> = None;
         let mut state_work: Option<BoxFuture<'static, Result<(), bucket_cell::Error>>> = None;
         let mut drop_work: Option<BoxFuture<'static, Result<(), Failure>>> = None;
-        let mut wal_detach_work: Option<BoxFuture<'static, Result<bool, bucket_cell::Error>>> =
-            None;
+        let mut wal_detach_work: Option<
+            BoxFuture<
+                'static,
+                Result<Option<(bool, crate::posix_wal::DetachReleaseGuard)>, bucket_cell::Error>,
+            >,
+        > = None;
         let mut wal_detach_wait: Option<BoxFuture<'static, ()>> = None;
         let mut wal_detach_ready = false;
         let mut ack_wanted = false;
@@ -4530,13 +4670,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         let writer = writer.clone();
                         let bucket = bucket.clone();
                         let cold_acked = self.progress().head_acknowledged;
-                        wal_detach_work =
-                            Some(
-                                async move {
-                                    wal_head.maybe_detach(&writer, &*bucket, cold_acked).await
-                                }
-                                .boxed(),
-                            );
+                        wal_detach_work = Some(
+                            async move {
+                                wal_head.maybe_detach_guard(&writer, &*bucket, cold_acked).await
+                            }
+                            .boxed(),
+                        );
                     } else if wal_detach_wait.is_none() {
                         wal_detach_wait = Some((self.clock)(self.options.wal_detach_idle));
                     }
@@ -4798,17 +4937,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     wal_detach_work = None;
                     wal_detach_ready = false;
                     match done {
-                        Ok(_) => {
-                            if let Some(wal) = &self.options.wal
-                                && self.wal_head.get().is_none_or(|wh| !wh.keeps_wal_pinned())
-                            {
+                        Ok(Some((_swapped, _detach_guard))) => {
+                            // Keep `AttachState::Detaching` held via `_detach_guard` until
+                            // `release_cell_through` completes so no new WAL attachment can race
+                            // with releasing a replayed sequence range (review 1036 #5665).
+                            if let Some(wal) = &self.options.wal {
                                 let cold_acked = self.progress().head_acknowledged;
-                                if let Some(release_seq) = self.wal_release_seq(cold_acked, false) {
+                                if let Some(release_seq) = self.wal_release_seq(cold_acked, false)
+                                    && release_seq > 0
+                                {
                                     wal.release_cell_through(writer.cell(), release_seq).await;
                                 }
                             }
                             Ok(())
                         }
+                        Ok(None) => Ok(()),
                         Err(err) => Err(writer.stopped().unwrap_or(err).into()),
                     }
                 }
@@ -6011,15 +6154,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     self.wake.notify_one();
                 } else {
                     // Cold object storage already holds every commit from both LocalCell and this
-                    // WAL: clear `Record::wal = None` immediately and release the WAL's segments.
-                    match wal_head.maybe_detach(&writer, &**bucket, cold_acked).await {
-                        Ok(_) => {
+                    // WAL: clear `Record::wal = None` immediately and release the WAL's segments
+                    // while holding `DetachReleaseGuard` (review 1036 #5665).
+                    match wal_head.maybe_detach_guard(&writer, &**bucket, cold_acked).await {
+                        Ok(Some((_swapped, _detach_guard))) => {
                             let release_seq = cold_acked.max(max_wal_seq);
                             if release_seq > 0 {
                                 wal.release_cell_through(cell_id, release_seq).await;
                             }
                             wal.discard_recovered_cell(cell_id).await;
                         }
+                        Ok(None) => {}
                         Err(err) => {
                             log::warn!(
                                 "cladefs: clearing empty POSIX WAL marker for cell {cell_id}: {err}"
@@ -6886,7 +7031,7 @@ enum Happened {
     /// A batch of background scratch-version drops finished (board 16542).
     Dropped(Result<(), Failure>),
     /// A background POSIX WAL head-detach CAS finished (board 16717).
-    WalDetached(Result<bool, bucket_cell::Error>),
+    WalDetached(Result<Option<(bool, crate::posix_wal::DetachReleaseGuard)>, bucket_cell::Error>),
     /// The idle grace window before background POSIX WAL head detachment elapsed.
     WalDetachDue,
     /// The head-swap coalescing window elapsed (hotbed question 535).

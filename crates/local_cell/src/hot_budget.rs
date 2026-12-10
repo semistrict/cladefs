@@ -14,9 +14,18 @@ pub(crate) struct HotBudgetGuard {
     bytes: u64,
 }
 
+impl HotBudgetGuard {
+    pub(crate) fn merge(&mut self, mut other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
+    }
+}
+
 impl Drop for HotBudgetGuard {
     fn drop(&mut self) {
-        self.budget.total.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.bytes > 0 {
+            self.budget.total.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
     }
 }
 
