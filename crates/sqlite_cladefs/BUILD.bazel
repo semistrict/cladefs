@@ -105,6 +105,7 @@ cladefs_rust_test(
     name = "image_test",
     srcs = ["tests/image.rs"],
     aliases = MADSIM_TOKIO_ALIAS,
+    isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     deps = _TEST_DEPS,
 )
