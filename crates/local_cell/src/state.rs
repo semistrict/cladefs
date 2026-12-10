@@ -118,6 +118,10 @@ pub(crate) struct State<F> {
     /// Lock-free snapshot updated on every [`Locked`] release so `/metrics` and lag checks never
     /// contend on `LocalCell::state` (board 7416).
     pub snapshot: Arc<StateSnapshot>,
+    /// Extent currently staged by an in-flight overlapped WAL commit together with whether a
+    /// concurrent [`LocalCell::free`] requested freeing it while the WAL append was in flight
+    /// (review 1031 #5651).
+    pub wal_inflight: Option<(ExtentId, bool)>,
     /// cladefs: the cell as the replay of its footers has it, from its opening on, in the builds
     /// of the tests ([`Replay`], TASK-165.9).
     #[cfg(any(test, feature = "audit"))]
@@ -964,10 +968,29 @@ impl Space {
         self.staged_capacity.map_or(self.capacity, |(_, cap)| cap.max(self.capacity))
     }
 
+    /// Whether a temporary in-memory staged capacity growth is currently active.
+    pub fn has_staged_capacity(&self) -> bool {
+        self.staged_capacity.is_some()
+    }
+
     /// Fails with [`NoSpace`], saying the numbers (TASK-79.105), unless a write may add `grows`
     /// bytes, writes since the last commit, this one's included, wasting `wasted` bytes.
     pub fn check(&self, grows: u64, wasted: u64) -> anyhow::Result<()> {
         let limit = self.write_limit();
+        let used = self.holding.all.bytes + wasted.saturating_sub(limit);
+        if used + self.reserved + grows > limit {
+            return Err(anyhow::Error::new(NoSpace).context(format!(
+                "{used} bytes used, {} reserved and {grows} written past the capacity's {limit}",
+                self.reserved
+            )));
+        }
+        Ok(())
+    }
+
+    /// Like [`Space::check`], but checks against durable `capacity` rather than any temporary
+    /// in-memory `staged_capacity` headroom (review 1031 #5652).
+    pub fn check_durable(&self, grows: u64, wasted: u64) -> anyhow::Result<()> {
+        let limit = self.capacity;
         let used = self.holding.all.bytes + wasted.saturating_sub(limit);
         if used + self.reserved + grows > limit {
             return Err(anyhow::Error::new(NoSpace).context(format!(

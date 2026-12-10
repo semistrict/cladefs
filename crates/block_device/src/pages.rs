@@ -2055,6 +2055,59 @@ impl Pages {
         Ok(())
     }
 
+    /// Zeroes whole aligned `chunks` without allocating space for blocks that are already sparse
+    /// holes (either past `self.cut`, unmapped in the committed tree/journal, or already marked
+    /// discarded), while writing zero pages into `self.dirty` for blocks that currently hold
+    /// committed data so small zero overwrites stay on the v3 delta journal instead of forcing a
+    /// radix-tree checkpoint (review 1031 #5658).
+    pub async fn write_zeros_preserving_holes(
+        &mut self,
+        device: &dyn Device,
+        chunks: Range<u64>,
+    ) -> Result<(), Error> {
+        let block_size = self.block_size();
+        let end = chunks.end.min(self::chunks(self.size, block_size));
+        let chunks = chunks.start..end.max(chunks.start);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let held = chunks.start..chunks.end.min(self.cut);
+        // Complete fallible tree lookups BEFORE mutating `self.dirty`.
+        self.load_chunks(device, held).await?;
+        let mut to_clear: Vec<u64> = Vec::new();
+        let mut to_zero: Vec<u64> = Vec::new();
+        for index in chunks {
+            if index < self.cut && self.committed_chunk(index).is_some() && !self.discarded(index) {
+                to_zero.push(index);
+            } else {
+                to_clear.push(index);
+            }
+        }
+        self.tree.trim();
+        if !to_clear.is_empty() {
+            let mut removed = BTreeMap::new();
+            for index in to_clear {
+                if let Some(off) = self.dirty.remove(&index) {
+                    removed.insert(index, off);
+                }
+            }
+            if !removed.is_empty() {
+                self.free_dirty_slots(removed);
+            }
+        }
+        let bs = block_size as usize;
+        for index in to_zero {
+            if let Some(&off) = self.dirty.get(&index) {
+                self.dirty_buf[off..off + bs].fill(0);
+            } else {
+                let off = self.alloc_dirty_slot(bs, false);
+                self.dirty_buf[off..off + bs].fill(0);
+                self.dirty.insert(index, off);
+            }
+        }
+        Ok(())
+    }
+
     /// Writes `data` at `offset`.
     pub async fn write(
         &mut self,

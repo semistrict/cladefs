@@ -2311,20 +2311,22 @@ impl<D: Dir> Uploader<D> {
     }
 
     /// cladefs: [`Uploader::versions`], unless its writer's head is busy this instant: what a test
-    /// reads without awaiting, its daemon's state taken at one instant (board 15001).
+    /// reads without awaiting, its daemon's state taken at one instant (board 15001). Returns
+    /// `(versions, settled)` where `settled` is `false` while lazy open is still settling
+    /// (review 1031 #5659).
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> Option<Versions> {
+    pub fn try_versions(&self) -> Option<(Versions, bool)> {
         let before = self.shared.head_acknowledged();
-        let uploaded = match self.shared.writer() {
+        let (uploaded, settled) = match self.shared.writer() {
             Some(writer) => writer.try_versions()?,
-            None => Vec::new(),
+            None => (Vec::new(), true),
         };
         let local = self.cell().local_versions(before);
         let after = self.shared.head_acknowledged();
         if before != after {
             return None;
         }
-        Some(Self::combine_versions(uploaded, local))
+        Some((Self::combine_versions(uploaded, local), settled))
     }
 
     /// Combines the versions the head names, `uploaded`, with those its commits cut that it names
@@ -2874,6 +2876,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if let Some(err) = self.failed() {
             return Err(err);
         }
+        // Fail hard if `LocalCell` itself failed (e.g. post-WAL apply failure), so a broken cell
+        // can never certify a commit via a stale `wal_durable_through` watermark (review 1031 #5653).
+        let _ = self.cell().last_commit().map_err(|err| Failure::Local(Arc::new(err)))?;
         if self.progress().head_acknowledged >= through
             || self.wal_durable_through.load(std::sync::atomic::Ordering::Acquire) >= through
         {
@@ -3311,6 +3316,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     && pending_entries.is_empty()
                                     && cap.epoch == through
                                 {
+                                    let est_bytes = extents
+                                        .iter()
+                                        .fold(0u64, |acc, &(_, l)| acc.saturating_add(l))
+                                        .saturating_add((frees.len() as u64).saturating_mul(16))
+                                        .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
+                                        .saturating_add(256);
+                                    let wal_mem =
+                                        wal.reserve_inflight_mem(est_bytes).await.map_err(
+                                            |err| Failure::Local(Arc::new(err.into_anyhow())),
+                                        )?;
                                     let salt = extent_keys::Salt::random();
                                     let max_chunk = wal.max_chunk_bytes();
                                     let max_frame = wal.max_single_frame_bytes();
@@ -3370,9 +3385,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                     };
                                     match prebuilt {
                                         Ok(Some(frame)) => {
-                                            wal.append_prebuilt_frame(frame).await.map_err(
-                                                |err| Failure::Local(Arc::new(err.into_anyhow())),
-                                            )?;
+                                            wal.append_prebuilt_frame(frame, wal_mem)
+                                                .await
+                                                .map_err(|err| {
+                                                    Failure::Local(Arc::new(err.into_anyhow()))
+                                                })?;
                                             synced_through = synced_through.max(cap.epoch);
                                             self.wal_synced_through.fetch_max(
                                                 cap.epoch,
@@ -3380,7 +3397,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                             );
                                             continue;
                                         }
-                                        Ok(None) => {}
+                                        Ok(None) => {
+                                            drop(wal_mem);
+                                        }
                                         Err(crate::posix_wal::format::DirectEncodeError::Read(
                                             err,
                                         )) => {
@@ -3620,10 +3639,33 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 .keys()
                 .try_encrypting()
                 .map_err(|err| (crate::WriteCommitPhase::Commit, Failure::from(err)))?;
-            let synced_through = self
-                .wal_synced_through
-                .load(std::sync::atomic::Ordering::Acquire)
-                .max(self.progress().head_acknowledged);
+            let head_acked = self.progress().head_acknowledged;
+            let synced_through =
+                self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire).max(head_acked);
+            // Enforce upload lag against the PROSPECTIVE resulting commit (`next_epoch` and
+            // `wal_bytes + len`) both here under `wal_append_lock` and inside `prep` under
+            // `committing` + `state`, so `max_lag == 0` and concurrent callers fall back to the
+            // standard path that awaits upload lag for the new epoch before acknowledging
+            // (review 1031 #5654).
+            let max_commit_epoch = head_acked.saturating_add(self.options.max_lag);
+            let max_wal_bytes = self.options.max_lag_bytes;
+            let add_bytes: u64 = slices
+                .iter()
+                .try_fold(0u64, |acc, s| acc.checked_add(s.len() as u64))
+                .unwrap_or(u64::MAX);
+            let cur_epoch = self
+                .cell()
+                .last_commit()
+                .map_err(|err| (crate::WriteCommitPhase::Commit, Failure::Local(Arc::new(err))))?;
+            let cur_wal_bytes = self
+                .cell()
+                .wal_bytes()
+                .map_err(|err| (crate::WriteCommitPhase::Commit, Failure::Local(Arc::new(err))))?;
+            if cur_epoch.saturating_add(1) > max_commit_epoch
+                || cur_wal_bytes.saturating_add(add_bytes) > max_wal_bytes
+            {
+                return Ok(None);
+            }
             let on_wal_synced = |epoch: u64| {
                 wal_head.note_attached_commit(epoch);
                 self.wal_synced_through.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
@@ -3643,6 +3685,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     writer.epoch(),
                     (dek.as_ref(), key_id),
                     synced_through,
+                    max_commit_epoch,
+                    max_wal_bytes,
                     on_wal_synced,
                 )
                 .await
@@ -3676,10 +3720,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let cold_acked = self.progress().head_acknowledged;
         match wal_head.detach_if_caught_up(&writer, cold_acked).await {
             Ok(true) => {
+                // Use `wal_release_seq` (matching idle detach) so replayed cells whose local epoch
+                // is lower than their on-volume `max_wal_seq` release the full WAL range instead
+                // of stranding closed segments (review 1031 #5655).
                 if let Some(wal) = &self.options.wal
-                    && cold_acked > 0
+                    && let Some(release_seq) = self.wal_release_seq(cold_acked, false)
+                    && release_seq > 0
                 {
-                    wal.release_cell_through(self.cell().description().cell, cold_acked).await;
+                    wal.release_cell_through(self.cell().description().cell, release_seq).await;
                 }
                 Ok(())
             }

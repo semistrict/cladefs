@@ -2865,13 +2865,17 @@ impl OpenCell {
 
     /// cladefs: the IDs of the versions [`OpenCell::versions`] says, uploaded or not, unless its
     /// writer's head is busy this instant: what a test reads without awaiting, its daemon's state
-    /// taken at one instant (board 15001).
+    /// taken at one instant (board 15001). Returns `(ids, settled)` where `settled` is `false`
+    /// while lazy open is still settling (review 1031 #5659).
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> Option<BTreeSet<u64>> {
-        let Some(uploader) = self.uploader.as_ref() else { return Some(BTreeSet::new()) };
-        let versions = uploader.try_versions()?;
+    pub fn try_versions(&self) -> Option<(BTreeSet<u64>, bool)> {
+        let Some(uploader) = self.uploader.as_ref() else { return Some((BTreeSet::new(), true)) };
+        let (versions, settled) = uploader.try_versions()?;
         let uploaded = versions.uploaded.into_iter().map(|version| version.id);
-        Some(uploaded.chain(versions.local.into_iter().map(|(_, made)| made.id)).collect())
+        Some((
+            uploaded.chain(versions.local.into_iter().map(|(_, made)| made.id)).collect(),
+            settled,
+        ))
     }
 
     /// cladefs: drops the versions `ids` names: the head names them no more, those not uploaded yet

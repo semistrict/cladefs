@@ -1719,6 +1719,24 @@ impl BlockDevice {
         block_on(inner.pages.discard(&**self.device, chunks))
     }
 
+    /// Zeroes whole aligned blocks at `offset..offset + len` without allocating space for blocks
+    /// that are already sparse holes, while writing zero pages to already-allocated blocks so
+    /// small zero overwrites stay on the v3 delta journal instead of forcing a full radix-tree
+    /// checkpoint (review 1031 #5658).
+    pub fn write_zeros_preserving_holes(&self, offset: u64, len: u64) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
+        let block_size = self.block_size();
+        if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
+            bail!("zeroing {len} bytes at {offset}, not whole blocks of {block_size}");
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("zero range {offset} + {len} overflows u64"))?;
+        let mut inner = self.lock()?;
+        let chunks = offset / block_size..end / block_size;
+        block_on(inner.pages.write_zeros_preserving_holes(&**self.device, chunks))
+    }
+
     /// Async variant of [`BlockDevice::discard`] (board 15939).
     pub async fn discard_async(&self, offset: u64, len: u64) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
@@ -1988,9 +2006,11 @@ impl BlockDevice {
         self.flush_inner_sync(None, None)
     }
 
-    /// Like [`BlockDevice::flush`], invoking `on_durable` immediately after the new root commit
-    /// becomes durable on the underlying extent device (while `self.inner` is still locked),
-    /// before local writeback, in-memory tree/journal apply, and dying-extent reclamation finish.
+    /// Like [`BlockDevice::flush`], invoking `on_durable` as soon as the underlying extent device
+    /// satisfies its configured commit barrier for the new root (WAL-durable on `Fsync::Wal`,
+    /// ordered and within upload lag on `Fsync::Ordered`, while `self.inner` is still locked),
+    /// before local writeback, in-memory tree/journal apply, and dying-extent reclamation finish
+    /// (review 1031 #5660).
     pub fn flush_with_post_commit(
         &self,
         on_durable: impl FnOnce() + extent_device::DeviceSend,
@@ -3504,5 +3524,45 @@ mod tests {
         reopened.read(0, &mut got).unwrap();
         assert_eq!(&got[..BLOCK], &vec![0x11; BLOCK][..]);
         assert_eq!(&got[BLOCK..], &vec![0u8; BLOCK * 2][..]);
+    }
+
+    /// Review 1031 #5658: `write_zeros_preserving_holes` leaves already-sparse holes unallocated
+    /// (zero dirty bytes / zero commit on flush) while zeroing already-allocated blocks on the v3
+    /// delta journal without forcing a radix-tree checkpoint.
+    #[test]
+    fn write_zeros_preserving_holes_keeps_holes_sparse_and_journals_allocated() {
+        let fake = FakeDevice::new(4096, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(fake), Options::default()).unwrap();
+        blocks.resize(BLOCK as u64 * 4).unwrap();
+        blocks.write(0, &vec![0xAB; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        let after_initial = block_on(blocks.device.next_sequence()).unwrap();
+
+        // Zeroing an already-sparse hole (block 1) must allocate nothing and flush as a no-op.
+        blocks.write_zeros_preserving_holes(BLOCK as u64, BLOCK as u64).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(
+            block_on(blocks.device.next_sequence()).unwrap(),
+            after_initial,
+            "zeroing an existing sparse hole must not allocate any extent"
+        );
+        let runs = blocks.runs(BLOCK as u64, BLOCK as u64).unwrap();
+        assert!(
+            runs.iter().all(|(_, c)| matches!(c, Some(Contents::Zeros))),
+            "block 1 must remain a sparse hole: {runs:?}"
+        );
+
+        // Zeroing an already-allocated block (block 0) must overwrite it with zeros via the v3
+        // delta journal (1 raw data extent, no radix-tree checkpoint).
+        blocks.write_zeros_preserving_holes(0, BLOCK as u64).unwrap();
+        blocks.flush().unwrap();
+        let mut got = vec![0xFFu8; BLOCK];
+        blocks.read(0, &mut got).unwrap();
+        assert_eq!(got, vec![0u8; BLOCK]);
+        assert_eq!(
+            block_on(blocks.device.next_sequence()).unwrap(),
+            after_initial + 1,
+            "small zero overwrite of allocated block must stay on delta journal (1 extent)"
+        );
     }
 }

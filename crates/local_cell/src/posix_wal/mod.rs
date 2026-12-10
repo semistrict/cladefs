@@ -349,9 +349,22 @@ pub struct WalAppendItem<'a> {
     pub payload: &'a WalCommitPayload,
 }
 
+/// Default aggregate in-flight WAL payload memory cap across all submitting cells on one host
+/// (16 MiB; review 1031 #5656).
+pub const DEFAULT_MAX_INFLIGHT_MEM_BYTES: u64 = 16 << 20;
+
+/// Admission permit bounding aggregate in-flight WAL payloads across submitting cells and charging
+/// those bytes against the host's [`crate::hot_budget::HotBudget`] until the WAL write completes
+/// or drops (review 1031 #5656).
+pub(crate) struct WalMemPermit {
+    _sem: tokio::sync::OwnedSemaphorePermit,
+    _budget: crate::hot_budget::HotBudgetGuard,
+}
+
 struct PendingAppend {
     entries: Vec<EntryWire>,
     done: oneshot::Sender<Result<(), WalError>>,
+    _mem: WalMemPermit,
 }
 
 struct QueueState {
@@ -448,6 +461,12 @@ pub struct PosixWal {
     next_waker_id: std::sync::atomic::AtomicU64,
     /// Wakes callers waiting in [`PosixWal::wait_for_budget`] when segments reclaim or WAL closes.
     space_notify: Event,
+    /// Aggregate in-flight payload memory admission semaphore (in `SECTOR_SIZE` units) bounding
+    /// queued WAL frames/entries across concurrent cells under disk stall (review 1031 #5656).
+    inflight_mem: Arc<tokio::sync::Semaphore>,
+    max_inflight_units: u32,
+    /// Host memory budget charged while WAL frames/entries are built and queued in memory.
+    hot_budget: Arc<crate::hot_budget::HotBudget>,
 }
 
 impl std::fmt::Debug for PosixWal {
@@ -466,10 +485,66 @@ impl PosixWal {
         Self::open_with_store(store, options).await
     }
 
+    /// Opens or initializes a real POSIX WAL directory at `dir`, charging in-flight queued frames
+    /// and payloads against `host`'s memory budget (review 1031 #5656).
+    pub async fn open_on(
+        host: &crate::Host,
+        dir: impl AsRef<Path>,
+        options: WalOptions,
+    ) -> Result<Arc<Self>, WalError> {
+        let store = OsWalStore::open(dir).await?;
+        Self::open_with_store_on(host, store, options).await
+    }
+
     /// Opens or initializes a [`PosixWal`] over any async [`WalStore`] (e.g. [`MemWalStore`]).
     pub async fn open_with_store<S: WalStore + 'static>(
         store: S,
         options: WalOptions,
+    ) -> Result<Arc<Self>, WalError> {
+        #[cfg(not(madsim))]
+        let budget = Arc::clone(&crate::Host::process().hot_budget);
+        #[cfg(madsim)]
+        let budget = crate::hot_budget::HotBudget::new();
+        Self::open_with_store_budget(store, options, budget, DEFAULT_MAX_INFLIGHT_MEM_BYTES).await
+    }
+
+    /// Opens or initializes a [`PosixWal`] over `store`, charging in-flight queued frames and
+    /// payloads against `host`'s memory budget (review 1031 #5656).
+    pub async fn open_with_store_on<S: WalStore + 'static>(
+        host: &crate::Host,
+        store: S,
+        options: WalOptions,
+    ) -> Result<Arc<Self>, WalError> {
+        Self::open_with_store_budget(
+            store,
+            options,
+            Arc::clone(&host.hot_budget),
+            DEFAULT_MAX_INFLIGHT_MEM_BYTES,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_with_store_on_cap<S: WalStore + 'static>(
+        host: &crate::Host,
+        store: S,
+        options: WalOptions,
+        max_inflight_mem_bytes: u64,
+    ) -> Result<Arc<Self>, WalError> {
+        Self::open_with_store_budget(
+            store,
+            options,
+            Arc::clone(&host.hot_budget),
+            max_inflight_mem_bytes,
+        )
+        .await
+    }
+
+    async fn open_with_store_budget<S: WalStore + 'static>(
+        store: S,
+        options: WalOptions,
+        hot_budget: Arc<crate::hot_budget::HotBudget>,
+        max_inflight_mem_bytes: u64,
     ) -> Result<Arc<Self>, WalError> {
         validate_segment_bytes(options.segment_bytes)?;
         let requested_seg_bytes = options.segment_bytes;
@@ -541,6 +616,9 @@ impl PosixWal {
             recovered.keys().chain(recovered_resets.keys()).copied().collect::<BTreeSet<_>>().len();
         let closed_count = closed_segments.len();
 
+        let max_inflight_units =
+            u32::try_from(max_inflight_mem_bytes.div_ceil(SECTOR_SIZE as u64).max(1))
+                .unwrap_or(u32::MAX);
         let wal = Arc::new(Self {
             wal_id: sb.wal_id,
             segment_bytes,
@@ -580,6 +658,9 @@ impl PosixWal {
             flush_wakers: Mutex::new(HashMap::new()),
             next_waker_id: std::sync::atomic::AtomicU64::new(1),
             space_notify: Event::new(),
+            inflight_mem: Arc::new(tokio::sync::Semaphore::new(max_inflight_units as usize)),
+            max_inflight_units,
+            hot_budget,
         });
         // Reclaim empty closed segments from prior idle boots BEFORE allocating a new active
         // segment so a full volume can free empty segments first (review 899 #5295, review 916
@@ -1089,6 +1170,27 @@ impl PosixWal {
         self.append_sealed_entries(entries).await
     }
 
+    /// Reserves aggregate in-flight WAL payload memory before allocating a frame or queueing
+    /// entries, charging those bytes against the host's [`crate::hot_budget::HotBudget`] until
+    /// dropped (review 1031 #5656).
+    pub(crate) async fn reserve_inflight_mem(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<WalMemPermit, WalError> {
+        let charge = bytes.max(SECTOR_SIZE as u64);
+        let units = u32::try_from(charge.div_ceil(SECTOR_SIZE as u64).max(1))
+            .unwrap_or(u32::MAX)
+            .min(self.max_inflight_units);
+        let sem = self
+            .inflight_mem
+            .clone()
+            .acquire_many_owned(units)
+            .await
+            .map_err(|_| WalError::Closed)?;
+        let budget = self.hot_budget.charge(charge);
+        Ok(WalMemPermit { _sem: sem, _budget: budget })
+    }
+
     /// Enqueues already-encrypted [`EntryWire`] records (including bounded [`ChunkKind::StreamPart`]
     /// and [`ChunkKind::StreamEnd`] batches for large commits; review 899 #5299) into the
     /// local in-process group-commit writer and awaits durability.
@@ -1110,6 +1212,7 @@ impl PosixWal {
         // (review 916 #5354, #5362).
         let max_single_frame =
             self.segment_bytes.saturating_sub(SECTOR_SIZE as u64).min(MAX_BATCH_FRAME_BYTES as u64);
+        let mut total_mem_bytes: u64 = 0;
         for entry in &entries {
             let entry_len = entry.encoded_len()?;
             let raw = BATCH_HEADER_LEN
@@ -1123,7 +1226,9 @@ impl PosixWal {
                 ))
                 .into());
             }
+            total_mem_bytes = total_mem_bytes.saturating_add(entry_len as u64);
         }
+        let mem = self.reserve_inflight_mem(total_mem_bytes).await?;
         // Local in-process group commit: when no other writer is active (`!q.leader_active`), this
         // caller writes and syncs its own entries inline without allocating a `oneshot` or
         // spawning a task. Concurrent callers arriving while our write is in flight enqueue into
@@ -1132,7 +1237,7 @@ impl PosixWal {
         // flush in a cancellation-safe task. If this inline writer is cancelled mid-await while
         // followers wait, `LeaderGuard::drop` performs that handoff once (`allow_handoff: true`).
         enum Role {
-            Writer(Vec<EntryWire>),
+            Writer(Vec<EntryWire>, WalMemPermit),
             Waiter(oneshot::Receiver<Result<(), WalError>>),
         }
         let role = {
@@ -1142,15 +1247,15 @@ impl PosixWal {
             }
             if !q.leader_active {
                 q.leader_active = true;
-                Role::Writer(entries)
+                Role::Writer(entries, mem)
             } else {
                 let (tx, rx) = oneshot::channel();
-                q.pending.push(PendingAppend { entries, done: tx });
+                q.pending.push(PendingAppend { entries, done: tx, _mem: mem });
                 Role::Waiter(rx)
             }
         };
-        let entries = match role {
-            Role::Writer(entries) => entries,
+        let (entries, _mem) = match role {
+            Role::Writer(entries, mem) => (entries, mem),
             Role::Waiter(rx) => {
                 return match rx.await {
                     Ok(Ok(())) => Ok(()),
@@ -1167,6 +1272,7 @@ impl PosixWal {
         };
         let mut guard = LeaderGuard { wal: Arc::clone(self), armed: true, allow_handoff: true };
         let my_result = self.write_and_sync_entries(&entries).await;
+        drop(_mem);
         let has_pending = {
             let mut q = self.queue.lock().unwrap();
             if q.pending.is_empty() {
@@ -1324,9 +1430,10 @@ impl PosixWal {
     /// Appends one pre-encoded, pre-sealed [`format::PrebuiltFullFrame`] directly into the active
     /// WAL segment when uncontended (zero intermediate `Vec<u8>` allocations or payload copies),
     /// or extracts its [`EntryWire`] into the group-commit queue when another writer is active.
-    pub async fn append_prebuilt_frame(
+    pub(crate) async fn append_prebuilt_frame(
         self: &Arc<Self>,
         frame: format::PrebuiltFullFrame,
+        mem: WalMemPermit,
     ) -> Result<(), WalError> {
         let aligned = frame.buf.bytes().len() as u64;
         let max_single_frame = self.max_single_frame_bytes() as u64;
@@ -1338,7 +1445,7 @@ impl PosixWal {
             .into());
         }
         enum Role {
-            Writer(format::PrebuiltFullFrame),
+            Writer(format::PrebuiltFullFrame, WalMemPermit),
             Waiter(oneshot::Receiver<Result<(), WalError>>),
         }
         let role = {
@@ -1348,16 +1455,16 @@ impl PosixWal {
             }
             if !q.leader_active {
                 q.leader_active = true;
-                Role::Writer(frame)
+                Role::Writer(frame, mem)
             } else {
                 let wire = frame.into_entry_wire()?;
                 let (tx, rx) = oneshot::channel();
-                q.pending.push(PendingAppend { entries: vec![wire], done: tx });
+                q.pending.push(PendingAppend { entries: vec![wire], done: tx, _mem: mem });
                 Role::Waiter(rx)
             }
         };
-        let frame = match role {
-            Role::Writer(frame) => frame,
+        let (frame, _mem) = match role {
+            Role::Writer(frame, mem) => (frame, mem),
             Role::Waiter(rx) => {
                 return match rx.await {
                     Ok(Ok(())) => Ok(()),
@@ -1374,6 +1481,7 @@ impl PosixWal {
         };
         let mut guard = LeaderGuard { wal: Arc::clone(self), armed: true, allow_handoff: true };
         let my_result = self.write_and_sync_prebuilt(frame).await;
+        drop(_mem);
         let has_pending = {
             let mut q = self.queue.lock().unwrap();
             if q.pending.is_empty() {
@@ -1959,6 +2067,7 @@ impl PosixWal {
             let mut q = self.queue.lock().unwrap();
             q.closed = true;
         }
+        self.inflight_mem.close();
         self.space_notify.notify(usize::MAX);
     }
 }
@@ -4648,5 +4757,189 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(matches!(err, WalError::Closed), "expected Closed, got {err:?}");
+    }
+
+    /// Review 1031 #5656: queued WAL frames/entries are bounded by the aggregate in-flight memory
+    /// semaphore across submitting cells and charged to `Host::hot_budget` until completion.
+    #[tokio::test]
+    async fn posix_wal_inflight_memory_cap_and_hot_budget_accounting() {
+        use futures::future::BoxFuture;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone)]
+        struct BlockOnce {
+            armed: Arc<AtomicBool>,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        struct BlockedSeg<S> {
+            inner: Arc<S>,
+            gate: BlockOnce,
+        }
+        impl<S: WalSegmentFile + 'static> WalSegmentFile for BlockedSeg<S> {
+            fn write_aligned(
+                &self,
+                offset: u64,
+                data: Vec<u8>,
+            ) -> BoxFuture<'_, std::io::Result<()>> {
+                Box::pin(async move {
+                    if self.gate.armed.swap(false, Ordering::AcqRel) {
+                        self.gate.entered.notify_one();
+                        self.gate.release.notified().await;
+                    }
+                    self.inner.write_aligned(offset, data).await
+                })
+            }
+            fn sync_data(&self) -> BoxFuture<'_, std::io::Result<()>> {
+                self.inner.sync_data()
+            }
+            fn read_range(
+                &self,
+                offset: u64,
+                len: usize,
+            ) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
+                self.inner.read_range(offset, len)
+            }
+        }
+        #[derive(Clone)]
+        struct BlockedStore {
+            inner: MemWalStore,
+            gate: BlockOnce,
+        }
+        impl WalStore for BlockedStore {
+            type Segment = BlockedSeg<<MemWalStore as WalStore>::Segment>;
+            fn load_or_create_superblock(
+                &self,
+                init: Box<dyn FnOnce() -> Result<Superblock, FormatError> + Send>,
+            ) -> BoxFuture<'_, std::io::Result<(Superblock, bool)>> {
+                self.inner.load_or_create_superblock(init)
+            }
+            fn list_segments(&self) -> BoxFuture<'_, std::io::Result<Vec<u64>>> {
+                self.inner.list_segments()
+            }
+            fn open_segment(
+                &self,
+                seq: u64,
+                segment_bytes: u64,
+            ) -> BoxFuture<'_, std::io::Result<Arc<Self::Segment>>> {
+                let gate = self.gate.clone();
+                Box::pin(async move {
+                    let inner = self.inner.open_segment(seq, segment_bytes).await?;
+                    Ok(Arc::new(BlockedSeg { inner, gate }))
+                })
+            }
+            fn create_segment(
+                &self,
+                seq: u64,
+                segment_bytes: u64,
+                header: SegmentHeader,
+            ) -> BoxFuture<'_, std::io::Result<Arc<Self::Segment>>> {
+                let gate = self.gate.clone();
+                Box::pin(async move {
+                    let inner = self.inner.create_segment(seq, segment_bytes, header).await?;
+                    Ok(Arc::new(BlockedSeg { inner, gate }))
+                })
+            }
+            fn remove_segment(&self, seq: u64) -> BoxFuture<'_, std::io::Result<()>> {
+                self.inner.remove_segment(seq)
+            }
+            fn replenish_spares(
+                &self,
+                segment_bytes: u64,
+                target_spares: usize,
+            ) -> BoxFuture<'_, std::io::Result<()>> {
+                self.inner.replenish_spares(segment_bytes, target_spares)
+            }
+        }
+
+        let host = crate::Host::new();
+        assert_eq!(crate::hot_budget::hot_bytes_on(&host), 0);
+        let gate = BlockOnce {
+            armed: Arc::new(AtomicBool::new(true)),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        };
+        let store = BlockedStore { inner: MemWalStore::new(), gate: gate.clone() };
+        let opts = WalOptions {
+            segment_bytes: MIN_SEGMENT_BYTES,
+            preallocate_segments: 0,
+            max_bytes: None,
+        };
+        // 16 KiB aggregate cap (4 sectors): one 8 KiB active fits, concurrent 8 KiB writes wait.
+        let wal = PosixWal::open_with_store_on_cap(&host, store, opts, 16 * 1024).await.unwrap();
+        let make_payload = |cell: u64| WalCommitPayload::Data {
+            extents: vec![(ExtentId::new(cell, 1), vec![cell as u8; 8 * 1024])],
+            frees: Vec::new(),
+            root: Some(b"r".to_vec()),
+            capacity: None,
+            next_sequence: 2,
+        };
+
+        let entered = gate.entered.notified();
+        let w1 = Arc::clone(&wal);
+        let t1 = tokio::spawn(async move {
+            let d = Secret::random();
+            let p = make_payload(1);
+            w1.append_commits(&[WalAppendItem {
+                cell: CellId { tenant: 0, id: 1 },
+                head_epoch: 1,
+                commit_seq: 1,
+                dek: &d,
+                key_id: KeyId { cell: 1, generation: 1 },
+                payload: &p,
+            }])
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered).await.unwrap();
+        let bytes_one = crate::hot_budget::hot_bytes_on(&host);
+        assert!(bytes_one >= 8 * 1024, "active WAL write must charge hot_budget: {bytes_one}");
+
+        let w2 = Arc::clone(&wal);
+        let t2 = tokio::spawn(async move {
+            let d = Secret::random();
+            let p = make_payload(2);
+            w2.append_commits(&[WalAppendItem {
+                cell: CellId { tenant: 0, id: 2 },
+                head_epoch: 1,
+                commit_seq: 1,
+                dek: &d,
+                key_id: KeyId { cell: 2, generation: 1 },
+                payload: &p,
+            }])
+            .await
+        });
+        let w3 = Arc::clone(&wal);
+        let t3 = tokio::spawn(async move {
+            let d = Secret::random();
+            let p = make_payload(3);
+            w3.append_commits(&[WalAppendItem {
+                cell: CellId { tenant: 0, id: 3 },
+                head_epoch: 1,
+                commit_seq: 1,
+                dek: &d,
+                key_id: KeyId { cell: 3, generation: 1 },
+                payload: &p,
+            }])
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        // With a 16 KiB (4-sector) semaphore and each ~8.2 KiB write taking 3 sectors, only ONE
+        // write can hold permits while t1 is blocked (t2 and t3 wait in `reserve_inflight_mem`).
+        let peak = crate::hot_budget::hot_bytes_on(&host);
+        assert!(
+            peak <= 16 * 1024,
+            "aggregate queued WAL memory must stay within cap while stalled, got {peak}"
+        );
+        assert!(!t2.is_finished() && !t3.is_finished());
+
+        gate.release.notify_one();
+        t1.await.unwrap().unwrap();
+        t2.await.unwrap().unwrap();
+        t3.await.unwrap().unwrap();
+        assert_eq!(
+            crate::hot_budget::hot_bytes_on(&host),
+            0,
+            "hot_budget must return to 0 after all WAL writes complete"
+        );
     }
 }

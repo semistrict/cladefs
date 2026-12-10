@@ -212,9 +212,11 @@ pub trait Device: DeviceSend + DeviceSync {
         self.write_with_opts(extent, offset, buffer.as_ref(), write_opts).await
     }
 
-    /// Like [`Device::write_slices_with_opts`], invoking `on_durable` immediately after the
-    /// commit barrier becomes durable on disk (before local writeback/apply completes), when
-    /// supported. Defaults to running `on_durable` after [`Device::write_slices_with_opts`].
+    /// Like [`Device::write_slices_with_opts`], invoking `on_durable` as soon as the device's
+    /// configured commit barrier is satisfied (e.g. WAL-durable on `Fsync::Wal`, or ordered and
+    /// within upload lag on `Fsync::Ordered`), before local writeback/apply completes when
+    /// supported. Defaults to running `on_durable` after [`Device::write_slices_with_opts`]
+    /// (review 1031 #5660).
     async fn write_slices_with_post_durable(
         &self,
         extent: ExtentId,

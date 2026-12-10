@@ -1271,8 +1271,27 @@ fn compare_cells(live: &Held, shadow: &Held, decided: &BTreeMap<CellId, Decided>
         differ("own bytes", held.own.to_string(), again.own.to_string());
         differ("inherited bytes", held.inherited.to_string(), again.inherited.to_string());
         differ("extents", extents(held), extents(again));
-        if let (Some(live), Some(fresh)) = (&held.versions, &again.versions) {
-            differ("versions", format!("{live:?}"), format!("{fresh:?}"));
+        if let (Some((live, live_settled)), Some((fresh, fresh_settled))) =
+            (&held.versions, &again.versions)
+        {
+            match (*live_settled, *fresh_settled) {
+                (true, true) => differ("versions", format!("{live:?}"), format!("{fresh:?}")),
+                (false, true) if !live.is_subset(fresh) => {
+                    differ(
+                        "versions (unsettled subset)",
+                        format!("{live:?}"),
+                        format!("{fresh:?}"),
+                    );
+                }
+                (true, false) if !fresh.is_subset(live) => {
+                    differ(
+                        "versions (fresh unsettled subset)",
+                        format!("{live:?}"),
+                        format!("{fresh:?}"),
+                    );
+                }
+                _ => {}
+            }
         }
     }
     found

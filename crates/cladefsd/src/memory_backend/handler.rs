@@ -17526,48 +17526,31 @@ fn write_disk_pages(
     ps: u64,
 ) -> Result<(), String> {
     let ps_usize = ps as usize;
-    let pages = bytes.len() / ps_usize;
-    if pages < DISK_WRITE_DISCARD_MIN_PAGES {
-        return blocks
-            .write(offset, bytes)
-            .map_err(|err| format!("writing its image at {offset:#x}: {err:#}"));
-    }
     let zero = |page: usize| is_all_zero(&bytes[page * ps_usize..(page + 1) * ps_usize]);
+    let pages = bytes.len() / ps_usize;
     let mut page = 0;
-    let mut non_discard_start: Option<usize> = None;
-    let flush_write = |start: usize, end: usize| -> Result<(), String> {
-        let at = offset + (start * ps_usize) as u64;
-        let run = &bytes[start * ps_usize..end * ps_usize];
-        blocks.write(at, run).map_err(|err| format!("writing its image at {at:#x}: {err:#}"))
-    };
     while page < pages {
-        if zero(page) {
-            let mut end = page + 1;
-            while end < pages && zero(end) {
-                end += 1;
-            }
-            if end - page >= DISK_WRITE_DISCARD_MIN_PAGES {
-                if let Some(start) = non_discard_start.take() {
-                    flush_write(start, page)?;
-                }
-                let at = offset + (page * ps_usize) as u64;
-                let len = ((end - page) * ps_usize) as u64;
-                blocks
-                    .discard(at, len)
-                    .map_err(|err| format!("writing its image at {at:#x}: {err:#}"))?;
-            } else if non_discard_start.is_none() {
-                non_discard_start = Some(page);
-            }
-            page = end;
-        } else {
-            if non_discard_start.is_none() {
-                non_discard_start = Some(page);
-            }
-            page += 1;
+        let zeros = zero(page);
+        let mut end = page + 1;
+        while end < pages && zero(end) == zeros {
+            end += 1;
         }
-    }
-    if let Some(start) = non_discard_start {
-        flush_write(start, pages)?;
+        let at = offset + (page * ps_usize) as u64;
+        let len = ((end - page) * ps_usize) as u64;
+        let written = if zeros {
+            if end - page >= DISK_WRITE_DISCARD_MIN_PAGES {
+                blocks.discard(at, len)
+            } else {
+                // Keep already-sparse holes unallocated (including on full `Fsync::Ordered` cells)
+                // while letting small zero overwrites of existing data stay on the v3 delta
+                // journal instead of forcing a radix-tree checkpoint (review 1031 #5658).
+                blocks.write_zeros_preserving_holes(at, len)
+            }
+        } else {
+            blocks.write(at, &bytes[page * ps_usize..end * ps_usize])
+        };
+        written.map_err(|err| format!("writing its image at {at:#x}: {err:#}"))?;
+        page = end;
     }
     Ok(())
 }
