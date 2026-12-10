@@ -4098,6 +4098,7 @@ async fn wal_first_overlapped_commit_fallbacks_retry_and_flush_framed() {
         filling_wait: Duration::from_secs(30),
         upload_closed: false,
         wal: Some(wal.clone()),
+        fsync: bucket_cell::layout::Fsync::Wal,
         ..Options::default()
     };
     let (cell, uploader) = open(
@@ -4245,6 +4246,7 @@ async fn wal_first_overlapped_commit_preserves_concurrent_frees_for_next_epoch()
         filling_wait: Duration::from_secs(30),
         upload_closed: false,
         wal: Some(wal.clone()),
+        fsync: bucket_cell::layout::Fsync::Wal,
         ..Options::default()
     };
     let (cell, uploader) = open(
@@ -4490,6 +4492,7 @@ async fn wal_first_overlapped_commit_recovers_from_transient_local_errors() {
         filling_wait: Duration::from_secs(30),
         upload_closed: false,
         wal: Some(wal.clone()),
+        fsync: bucket_cell::layout::Fsync::Wal,
         ..Options::default()
     };
     let (cell, uploader) = open(

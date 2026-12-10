@@ -36,7 +36,7 @@ tokio.workspace = true
 # take effect when it says, and the protocol's rules, which it turns off.
 bucket_cell = { workspace = true, features = ["testing"] }
 # Its own tests audit the cell's counts (the `audit` feature).
-local_cell = { path = ".", features = ["audit", "in-memory-wal", "unkept"] }
+local_cell = { path = ".", features = ["audit", "unkept"] }
 # And set its failpoints (TASK-189).
 fail = { version = "0.5.1", features = ["failpoints"] }
 object_store.workspace = true

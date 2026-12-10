@@ -3585,6 +3585,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     where
         'cb: 'a,
     {
+        if !self.waits_for_wal() {
+            return Ok(None);
+        }
         let Some(wal) = self.options.wal.clone() else {
             return Ok(None);
         };
@@ -6183,7 +6186,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // still try taking any already-durable earlier WAL prefix first so uploads can release
         // local storage before retrying the flush (review 257 #1405).
         let mut flush_err: Option<Failure> = None;
-        let pre_flush_res: Option<Result<(), anyhow::Error>> = if self.options.wal.is_some() {
+        let pre_flush_res: Option<Result<(), anyhow::Error>> = if self.waits_for_wal() {
             if cell.flush_requeued() || cell.has_unflushed_unprotected_closed_wal() {
                 Some(cell.flush().await)
             } else if cell.has_unflushed_framed_wal() {
@@ -6211,7 +6214,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             mut waiting_for_background_framer,
             mut deferred_retry,
         } = cell.take_closed_or_pending(room).await?;
-        if self.options.wal.is_some()
+        if self.waits_for_wal()
             && closed.is_empty()
             && !waiting_for_background_framer
             && !deferred_retry
@@ -6267,7 +6270,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                     false => cell.start_close_for_upload(true).await?,
                 };
-                if self.options.wal.is_some() {
+                if self.waits_for_wal() {
                     if cell.has_unflushed_unprotected_closed_wal() {
                         cell.flush().await?;
                     } else if closed_now && cell.has_unflushed_framed_wal() {
@@ -6277,7 +6280,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     cell.flush().await?;
                 }
                 let mut more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
-                if self.options.wal.is_some()
+                if self.waits_for_wal()
                     && more_ready.closed.is_empty()
                     && !more_ready.waiting_for_background_framer
                     && !more_ready.deferred_retry

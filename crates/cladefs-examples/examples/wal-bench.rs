@@ -201,6 +201,7 @@ impl BenchEnv {
             upload_closed: false,
             held: Some(HeldParts::new()),
             wal: Some(Arc::clone(&self.wal)),
+            fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
         };
         let (local, uploader) = local_cell::upload::open(

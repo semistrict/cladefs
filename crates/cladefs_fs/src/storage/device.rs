@@ -234,11 +234,7 @@ impl Device for OpenCellDevice {
             "write flags {flags:?}"
         );
         #[cfg(not(madsim))]
-        if self.cached
-            && flags == WriteFlags::POST_BARRIER
-            && offset == 0
-            && self.cell.waits_for_wal()
-        {
+        if self.cached && flags == WriteFlags::POST_BARRIER && offset == 0 {
             let fut = self.cell.write_and_commit_ordered_with_cb(
                 extent,
                 slices,
