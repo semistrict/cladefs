@@ -67,11 +67,11 @@ build:sim --//tools/bazel:failpoints=true
 build:sim --@rules_rust//rust/settings:extra_rustc_flags=-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 
 # Deterministic full-stack simulation under madsim (doc-24, TASK-685.12).
-# Uses host glibc + lld on Linux (native dlsym(RTLD_NEXT) interposition for madsim, fast lld links)
+# Uses host glibc + hermetic lld on Linux (native dlsym(RTLD_NEXT) interposition for madsim)
 # and native toolchain on macOS; optimized with line-tables debuginfo, failpoints, debug assertions,
-# and overflow checks enabled.
+# and overflow checks enabled. Intentionally omits --stamp so CLADEFS_BUILD_COMMIT stays constant
+# across commits and CI/hotbed disk caches reuse cladefs_core and the simulated stack.
 build:madsim -c opt
-build:madsim --stamp
 build:madsim --strip=never
 build:madsim --//tools/bazel:failpoints=true
 build:madsim --//tools/bazel:madsim=true

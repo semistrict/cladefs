@@ -8,7 +8,9 @@ Jailer, seccompiler, acpi_tables, utils) without modifying the git submodule."""
 load("@firecracker_crates//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@tlx_cargo_manifests//:version.bzl", "TLX_VERSION")
 load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
+load("//tools/bazel:tla.bzl", "opt_binary")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -307,17 +309,17 @@ rust_binary(
 
 # -----------------------------------------------------------------------------
 # tlx TLA+ model checker (vendor/tlx submodule, built natively in Bazel)
-# Always compiled at -Copt-level=3 so model checking stays fast even in default
-# fastbuild Bazel test invocations; links dynamically so tlx-native can dlopen
-# generated C shared libraries.
+# Exposed via //vendor:tlx_opt (which transitions compilation_mode=opt so both
+# tlx and all of @tlx_crates — cranelift, tree-sitter, mimalloc — compile
+# optimized even in default fastbuild `bazel test //specs/...` runs). Links
+# dynamically so tlx-native can dlopen generated C shared libraries.
 # -----------------------------------------------------------------------------
 _TLX_RUSTC_FLAGS = [
-    "-Copt-level=3",
     "--cap-lints=allow",
 ]
 
 _TLX_VERSION_ENV = {
-    "CARGO_PKG_VERSION": "0.2.2",
+    "CARGO_PKG_VERSION": TLX_VERSION,
 }
 
 rust_library(
@@ -510,4 +512,9 @@ rust_binary(
         "@tlx_crates//:libc",
         "@tlx_crates//:mimalloc",
     ],
+)
+
+opt_binary(
+    name = "tlx_opt",
+    src = ":tlx_bin",
 )

@@ -2,9 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests of scripts/madsim-seeds.py (board 2912): builds madsim_test binaries via Bazel (musl on
-Linux), runs every seed with per-test process isolation, passes known failures from madsim-known,
-and fails on any other failure."""
+"""Tests of scripts/madsim-seeds.py (board 2912): builds madsim_test binaries via Bazel (glibc +
+lld on Linux, native on macOS), runs every seed with per-test process-group isolation, passes known
+failures from madsim-known, and fails on any other failure."""
 
 import io
 import json
@@ -430,6 +430,64 @@ class RunTest(unittest.TestCase):
                 seeds.main(["--first", "1", "--count", "1", *given])
             self.assertIn("each phase selects its own tests", str(refused.exception.code), given)
         self.assertFalse((self.dir / "calls").exists())
+
+    def test_unrecognized_flag_reports_unrecognized_option(self):
+        (self.dir / "runs.json").write_text("{}")
+        with self.assertRaises(SystemExit) as rejected:
+            seeds.main(["--first", "1", "--count", "1", "--retries=2"])
+        self.assertIn("unrecognized option", str(rejected.exception.code))
+        self.assertFalse((self.dir / "calls").exists())
+
+    def test_rule_searches_use_search_timeout_not_seed_timeout(self):
+        seen_timeouts = []
+        real_run_phase = seeds.run_phase
+
+        def spy_run_phase(tests, seed, listed, **kwargs):
+            seen_timeouts.append((seed, kwargs["timeout_secs"]))
+            return real_run_phase(tests, seed, listed, **kwargs)
+
+        with mock.patch.object(seeds, "run_phase", side_effect=spy_run_phase):
+            status, said, _, _ = self.run_seeds({})
+        self.assertEqual(status, 0, said)
+        self.assertEqual(seen_timeouts[-1], (None, seeds.SEARCH_TIMEOUT_SECS))
+        for seed, timeout_secs in seen_timeouts[:-1]:
+            self.assertIsNotNone(seed)
+            self.assertEqual(timeout_secs, seeds.TEST_TIMEOUT_SECS)
+
+    def test_timeout_kills_test_process_group_including_grandchildren(self):
+        import time
+
+        pid_file = self.dir / "grandchild.pid"
+        sleeper = self.dir / "spawn_and_hang.sh"
+        sleeper.write_text(
+            "#!/usr/bin/env bash\n"
+            "sleep 60 &\n"
+            f"echo $! > {pid_file}\n"
+            "wait\n"
+        )
+        sleeper.chmod(stat.S_IRWXU)
+
+        failed = seeds.run_phase(
+            [("cladefs::madsim", sleeper, "hang_with_child")],
+            seed=1,
+            listed=[],
+            jobs=1,
+            timeout_secs=1,
+        )
+        self.assertEqual(len(failed), 1)
+        self.assertIn("timed out", failed[0].message)
+        grandchild_pid = int(pid_file.read_text().strip())
+        # Give the kernel a brief window to reap the killed process group member.
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, f"grandchild pid {grandchild_pid} survived timeout")
 
     def test_bazel_build_failure_ends_the_run(self):
         (self.dir / "build_rc").write_text("1")
