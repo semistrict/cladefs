@@ -2655,7 +2655,7 @@ impl<D: Dir> Uploader<D> {
     /// Returns whether guest `fsync` commits on this cell wait for the host-shared POSIX WAL
     /// (`Fsync::Wal`, board 16717) instead of waiting for cold object storage upload.
     pub fn waits_for_wal(&self) -> bool {
-        self.shared.wal_active.load(std::sync::atomic::Ordering::Acquire)
+        self.shared.waits_for_wal()
     }
 
     /// Returns the POSIX WAL UUIDv7 currently recorded on this cell's bucket head, if any.
@@ -3761,6 +3761,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// Why uploading stopped, if it did.
     pub(crate) fn failed(&self) -> Option<Failure> {
         self.progress().failed.clone()
+    }
+
+    /// Whether guest `fsync` commits on this cell wait for the host-shared POSIX WAL
+    /// (`Fsync::Wal`) instead of cold object storage upload.
+    pub(crate) fn waits_for_wal(&self) -> bool {
+        self.wal_active.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The cell's writer, once one took it.
