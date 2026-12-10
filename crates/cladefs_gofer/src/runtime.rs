@@ -27,6 +27,7 @@ use unkernel_host::{CpioBuilder, DaxDevice, UnkernelVm, VmConfig, VsockStream, c
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONSOLE_TAIL: usize = 8192;
 
 /// Configuration for booting an XFS cell inside `unkernel` and running `cladefs-lisafsd`.
@@ -240,7 +241,7 @@ impl GoferVm {
                     "sh",
                     &["-c", &script],
                     None,
-                    Duration::from_secs(15),
+                    STOP_TIMEOUT,
                 )
                 .map(|_| ())
             }
@@ -491,23 +492,46 @@ impl ConsoleReadySignal {
     }
 }
 
+fn read_exact_vsock_timeout(
+    stream: &VsockStream,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = stream.read_timeout(buf, Some(deadline))?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "vsock stream closed before completing read",
+            ));
+        }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
 fn shutdown_guest_rpc(vm: &UnkernelVm, port: u32, generation: u64) -> Result<()> {
-    let mut stream = vm
-        .connect_vsock(port, CONNECT_TIMEOUT)
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    let stream = vm
+        .connect_vsock(port, CONNECT_TIMEOUT.min(STOP_TIMEOUT))
         .with_context(|| format!("connecting to cladefs-lisafsd vsock:{port} for shutdown"))?;
-    stream.write_all(&generation.to_le_bytes()).context("writing shutdown generation")?;
+    stream
+        .write_all_timeout(&generation.to_le_bytes(), Some(deadline))
+        .context("writing shutdown generation")?;
     let hdr = SockHeader { payload_len: 0, mid: MID_INTERNAL_SHUTDOWN }.encode();
-    stream.write_all(&hdr).context("sending MID_INTERNAL_SHUTDOWN")?;
+    stream.write_all_timeout(&hdr, Some(deadline)).context("sending MID_INTERNAL_SHUTDOWN")?;
 
     let mut resp_hdr = [0u8; SOCK_HEADER_LEN];
-    stream.read_exact(&mut resp_hdr).context("reading MID_INTERNAL_SHUTDOWN reply header")?;
+    read_exact_vsock_timeout(&stream, &mut resp_hdr, deadline)
+        .context("reading MID_INTERNAL_SHUTDOWN reply header")?;
     let decoded = SockHeader::decode(&resp_hdr);
     if decoded.payload_len > MAX_ALLOWED_MESSAGE_SIZE {
         bail!("oversized MID_INTERNAL_SHUTDOWN reply ({} bytes)", decoded.payload_len);
     }
     let mut body = vec![0u8; decoded.payload_len as usize];
     if !body.is_empty() {
-        stream.read_exact(&mut body).context("reading MID_INTERNAL_SHUTDOWN reply body")?;
+        read_exact_vsock_timeout(&stream, &mut body, deadline)
+            .context("reading MID_INTERNAL_SHUTDOWN reply body")?;
     }
     match decoded.mid {
         MID_INTERNAL_SHUTDOWN => Ok(()),
