@@ -362,6 +362,7 @@ pub unsafe fn durable(name: *const c_char, done: Done, arg: *mut c_void) -> c_in
                 log::error!("sqlite_cladefs: making a cell's commits durable: {error:#}");
                 errno_of(&error)
             }
+            // Panic payload from `catch_unwind` is reported to the C caller as `EIO`.
             Err(_) => {
                 log::error!("sqlite_cladefs: a wait making a cell's commits durable panicked");
                 libc::EIO
