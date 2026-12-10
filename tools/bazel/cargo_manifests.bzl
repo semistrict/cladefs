@@ -52,6 +52,7 @@ downcast-rs = "1.2"
 errno = "0.3"
 futures-util = "0.3.34"
 getrandom03 = { package = "getrandom", version = "0.3.4" }
+getrandom04 = { package = "getrandom", version = "0.4.3", features = ["wasm_js"] }
 lazy_static = "1.5.1"
 madsim-macros = "0.2.12"
 naive-timer = "0.2"

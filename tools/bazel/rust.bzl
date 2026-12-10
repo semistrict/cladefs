@@ -265,6 +265,7 @@ def cladefs_rust_test(
                 out_path = "signed/" + bin_name,
                 tags = bin_tags,
                 target_compatible_with = ["@platforms//os:macos"],
+                testonly = True,
             )
             native.alias(
                 name = bin_name,
@@ -274,6 +275,7 @@ def cladefs_rust_test(
                 }),
                 tags = bin_tags,
                 target_compatible_with = target_compatible_with,
+                testonly = True,
             )
         py_kwargs = {}
         if shard_count != None:
