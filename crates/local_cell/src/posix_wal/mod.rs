@@ -1149,41 +1149,70 @@ impl PosixWal {
         if items.is_empty() {
             return Ok(());
         }
-        // Estimate payload size and acquire aggregate in-flight memory admission BEFORE encoding
-        // and encrypting payloads so stalled writers never retain uncharged ciphertext outside
-        // `HotBudget` (review 1036 #5666).
-        let est_bytes: u64 =
-            items.iter().fold(if reset_prior { 256u64 } else { 0u64 }, |acc, item| {
-                let item_bytes = match item.payload {
-                    WalCommitPayload::Data { extents, frees, root, .. } => extents
-                        .iter()
-                        .fold(0u64, |a, (_, d)| a.saturating_add(d.len() as u64))
-                        .saturating_add((frees.len() as u64).saturating_mul(16))
-                        .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
-                        .saturating_add(256),
-                    WalCommitPayload::ExtentSlice { data, .. } => {
-                        (data.len() as u64).saturating_add(128)
+        // Stream items in batches bounded by `max_inflight_mem_bytes()` and acquire permits BEFORE
+        // encoding/encrypting so bulk appends never exceed the memory cap and never hold permits
+        // while awaiting additional permits (review 1036 #5666, review 1038 #5676/#5677).
+        let cap_bytes = self.max_inflight_mem_bytes();
+        let mut entries: Vec<EntryWire> = Vec::new();
+        let mut batch_mem: Option<WalMemPermit> = None;
+        let mut batch_charged: u64 = 0;
+
+        for (idx, item) in items.iter().enumerate() {
+            let need_reset = reset_prior && idx == 0;
+            let item_bytes = match item.payload {
+                WalCommitPayload::Data { extents, frees, root, .. } => extents
+                    .iter()
+                    .fold(0u64, |a, (_, d)| a.saturating_add(d.len() as u64))
+                    .saturating_add((frees.len() as u64).saturating_mul(16))
+                    .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
+                    .saturating_add(256),
+                WalCommitPayload::ExtentSlice { data, .. } => {
+                    (data.len() as u64).saturating_add(128)
+                }
+                WalCommitPayload::FreeSlice { frees } => {
+                    (frees.len() as u64).saturating_mul(16).saturating_add(128)
+                }
+                WalCommitPayload::CommitTail { frees, root, .. } => (frees.len() as u64)
+                    .saturating_mul(16)
+                    .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
+                    .saturating_add(256),
+                WalCommitPayload::Version { .. } => 256,
+            }
+            .saturating_add(if need_reset { 256 } else { 0 });
+            let charge = self.inflight_mem_charge(item_bytes);
+
+            let permit = if !entries.is_empty() {
+                if batch_charged.saturating_add(charge) <= cap_bytes {
+                    if let Some(p) = self.try_reserve_inflight_mem(item_bytes)? {
+                        p
+                    } else {
+                        let mem = batch_mem.take().expect("non-empty entries holds WalMemPermit");
+                        self.append_sealed_entries_with_permit(std::mem::take(&mut entries), mem)
+                            .await?;
+                        batch_charged = 0;
+                        self.reserve_inflight_mem(item_bytes).await?
                     }
-                    WalCommitPayload::FreeSlice { frees } => {
-                        (frees.len() as u64).saturating_mul(16).saturating_add(128)
-                    }
-                    WalCommitPayload::Version { .. } | WalCommitPayload::CommitTail { .. } => 256,
-                };
-                acc.saturating_add(item_bytes)
-            });
-        let mem = self.reserve_inflight_mem(est_bytes).await?;
-        let mut entries = Vec::with_capacity(items.len().saturating_add(usize::from(reset_prior)));
-        if reset_prior && let Some(first) = items.first() {
-            entries.push(seal_reset_entry(
-                self.wal_id,
-                first.cell,
-                first.head_epoch,
-                first.commit_seq,
-                (first.dek, first.key_id),
-                Salt::random(),
-            )?);
-        }
-        for item in items {
+                } else {
+                    let mem = batch_mem.take().expect("non-empty entries holds WalMemPermit");
+                    self.append_sealed_entries_with_permit(std::mem::take(&mut entries), mem)
+                        .await?;
+                    batch_charged = 0;
+                    self.reserve_inflight_mem(item_bytes).await?
+                }
+            } else {
+                self.reserve_inflight_mem(item_bytes).await?
+            };
+
+            if need_reset {
+                entries.push(seal_reset_entry(
+                    self.wal_id,
+                    item.cell,
+                    item.head_epoch,
+                    item.commit_seq,
+                    (item.dek, item.key_id),
+                    Salt::random(),
+                )?);
+            }
             let plain = item.payload.encode()?;
             let chunks = seal_entry_chunks_owned(
                 self.wal_id,
@@ -1196,13 +1225,60 @@ impl PosixWal {
                 self.max_chunk_bytes,
             )?;
             entries.extend(chunks);
+            match batch_mem.as_mut() {
+                Some(m) => m.merge(permit),
+                None => batch_mem = Some(permit),
+            }
+            batch_charged = batch_charged.saturating_add(charge);
+            if batch_charged >= cap_bytes {
+                let mem = batch_mem.take().expect("non-empty entries holds WalMemPermit");
+                self.append_sealed_entries_with_permit(std::mem::take(&mut entries), mem).await?;
+                batch_charged = 0;
+            }
         }
-        self.append_sealed_entries_with_permit(entries, mem).await
+        if !entries.is_empty() {
+            let mem = batch_mem.take().expect("non-empty entries holds WalMemPermit");
+            self.append_sealed_entries_with_permit(entries, mem).await?;
+        }
+        Ok(())
     }
 
     /// Configured aggregate in-flight payload memory cap in bytes (review 1036 #5666).
     pub(crate) fn max_inflight_mem_bytes(&self) -> u64 {
         u64::from(self.max_inflight_units).saturating_mul(SECTOR_SIZE as u64)
+    }
+
+    /// Exact sector-rounded charge in bytes that [`Self::reserve_inflight_mem`] consumes from the
+    /// aggregate semaphore pool for `bytes` (review 1038 #5676).
+    pub(crate) fn inflight_mem_charge(&self, bytes: u64) -> u64 {
+        let charge = bytes.max(SECTOR_SIZE as u64);
+        let units = u64::from(
+            u32::try_from(charge.div_ceil(SECTOR_SIZE as u64).max(1))
+                .unwrap_or(u32::MAX)
+                .min(self.max_inflight_units),
+        );
+        units.saturating_mul(SECTOR_SIZE as u64)
+    }
+
+    /// Non-blocking variant of [`Self::reserve_inflight_mem`]: returns `Ok(None)` when acquiring
+    /// more permits would wait, so callers already holding permits for an unflushed batch flush
+    /// first instead of deadlocking (review 1038 #5676).
+    pub(crate) fn try_reserve_inflight_mem(
+        self: &Arc<Self>,
+        bytes: u64,
+    ) -> Result<Option<WalMemPermit>, WalError> {
+        let charge = bytes.max(SECTOR_SIZE as u64);
+        let units = u32::try_from(charge.div_ceil(SECTOR_SIZE as u64).max(1))
+            .unwrap_or(u32::MAX)
+            .min(self.max_inflight_units);
+        match self.inflight_mem.clone().try_acquire_many_owned(units) {
+            Ok(sem) => {
+                let budget = self.hot_budget.charge(charge);
+                Ok(Some(WalMemPermit { sem, budget }))
+            }
+            Err(tokio::sync::TryAcquireError::NoPermits) => Ok(None),
+            Err(tokio::sync::TryAcquireError::Closed) => Err(WalError::Closed),
+        }
     }
 
     /// Reserves aggregate in-flight WAL payload memory before allocating a frame or queueing
@@ -5071,6 +5147,42 @@ mod tests {
             crate::hot_budget::hot_bytes_on(&host),
             0,
             "hot_budget must return to 0 after all WAL writes complete"
+        );
+
+        // Review 1038 #5677: a single bulk `append_commits` call with many items must stream
+        // batches within the configured memory cap rather than retaining all ciphertext at once.
+        gate.armed.store(true, Ordering::SeqCst);
+        let entered_bulk = gate.entered.notified();
+        let w_bulk = Arc::clone(&wal);
+        let t_bulk = tokio::spawn(async move {
+            let d = Secret::random();
+            let payloads: Vec<WalCommitPayload> = (1..=6u64).map(make_payload).collect();
+            let items: Vec<WalAppendItem<'_>> = payloads
+                .iter()
+                .enumerate()
+                .map(|(i, p)| WalAppendItem {
+                    cell: CellId { tenant: 0, id: 10 },
+                    head_epoch: 1,
+                    commit_seq: (i as u64) + 1,
+                    dek: &d,
+                    key_id: KeyId { cell: 10, generation: 1 },
+                    payload: p,
+                })
+                .collect();
+            w_bulk.append_commits(&items).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_bulk).await.unwrap();
+        let bulk_peak = crate::hot_budget::hot_bytes_on(&host);
+        assert!(
+            bulk_peak <= 16 * 1024,
+            "bulk append_commits must stream within 16 KiB cap, got {bulk_peak}"
+        );
+        gate.release.notify_one();
+        t_bulk.await.unwrap().unwrap();
+        assert_eq!(
+            crate::hot_budget::hot_bytes_on(&host),
+            0,
+            "hot_budget must return to 0 after bulk WAL append completes"
         );
     }
 }

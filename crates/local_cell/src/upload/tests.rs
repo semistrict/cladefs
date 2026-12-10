@@ -2112,14 +2112,39 @@ async fn overlapped_wal_review_1031_safety_regressions() {
         det_cell.commit_ordered(None).await.unwrap();
     }
     det_cell.discard_wal_captures_through(5);
+    det_cell.write(ExtentId::new(det_cell_id.id, 6), 0, &vec![6u8; 4096]).await.unwrap();
+    det_cell.commit_ordered(Some(b"gap6")).await.unwrap();
+    // Review 1038 #5678: a later capture must never certify across missing captures 3..=5.
+    assert!(
+        det_up.make_wal_durable(6).await.is_err(),
+        "capture gap 3..=5 must fail hard instead of certifying epoch 6"
+    );
+    // Append WAL entries 6..=8 directly (spanning multiple 64 KiB WAL segments with on-volume
+    // `max_wal_seq = 8`) and attach `det_wal` on the bucket head (cold_acked = 2).
+    let det_writer =
+        det_up.shared.born_writer().await.unwrap().expect("read-write uploader has writer");
+    let (det_dek, det_key_id) = det_writer.keys().try_encrypting().unwrap();
     for seq in 6..=8u64 {
-        det_cell
-            .write(ExtentId::new(det_cell_id.id, seq), 0, &vec![seq as u8; 24 * 1024])
+        let payload = crate::posix_wal::WalCommitPayload::Data {
+            extents: vec![(ExtentId::new(det_cell_id.id, seq), vec![seq as u8; 24 * 1024])],
+            frees: Vec::new(),
+            root: Some(format!("w{seq}").into_bytes()),
+            capacity: None,
+            next_sequence: seq + 1,
+        };
+        det_wal
+            .append_commits(&[crate::posix_wal::WalAppendItem {
+                cell: det_cell_id,
+                head_epoch: det_writer.epoch(),
+                commit_seq: seq,
+                dek: det_dek.as_ref(),
+                key_id: det_key_id,
+                payload: &payload,
+            }])
             .await
             .unwrap();
-        det_cell.commit_ordered(Some(format!("w{seq}").as_bytes())).await.unwrap();
-        det_up.make_wal_durable(det_cell.last_commit().unwrap()).await.unwrap();
     }
+    det_writer.set_wal(Some(det_wal.id())).await.unwrap();
     assert!(det_store.segment_seqs().len() >= 2, "expected rolled closed WAL segment");
     // Crash BEFORE calling `det_up.close()` (which gracefully flushes pending commits to cold):
     // snapshot the WAL store and fence `det_up` by opening `det_up2` with a higher placement token.
@@ -2162,6 +2187,9 @@ async fn overlapped_wal_review_1031_safety_regressions() {
         replayed_local_epoch, 5,
         "3 replayed WAL commits on top of cold epoch 2 => local epoch 5 (< max_wal_seq 8)"
     );
+    // Review 1038 #5679: requesting `make_wal_durable` for an already-durable replayed commit
+    // before cold upload or any new local commit must succeed rather than fail on an empty queue.
+    det_up2.make_wal_durable(replayed_local_epoch).await.unwrap();
     det_up2.uploaded(replayed_local_epoch).await.unwrap();
     det_up2.detach_wal_if_caught_up().await.unwrap();
     assert_eq!(
@@ -2169,6 +2197,60 @@ async fn overlapped_wal_review_1031_safety_regressions() {
         1,
         "explicit detach after replay must release full max_wal_seq (8) and reclaim closed segments"
     );
+
+    // Review 1038 #5676: many tiny metadata-only captures exceeding total semaphore units must
+    // flush cleanly without deadlocking while holding permits.
+    let tiny_host = crate::Host::new();
+    let tiny_wal = PosixWal::open_with_store_on_cap(
+        &tiny_host,
+        MemWalStore::new(),
+        WalOptions { segment_bytes: 64 * 1024, preallocate_segments: 0, max_bytes: None },
+        16 * 1024,
+    )
+    .await
+    .unwrap();
+    let tiny_cell_id = CellId { tenant: 0, id: 214 };
+    let tiny_dir = MemDir::new();
+    LocalCell::make(
+        &tiny_dir,
+        Description { block_size: 4096, capacity: 1 << 20, cell: tiny_cell_id },
+        Some("memory:///cells"),
+        Some(bucket_cell::cell::Kind::Disk),
+    )
+    .unwrap();
+    lifecycle::create(&*bucket, tiny_cell_id, 1).await.unwrap();
+    let (tiny_cell, tiny_up) = open(
+        LocalCell::recover_unmade(tiny_dir).unwrap(),
+        crate::Options::default(),
+        bucket.clone(),
+        (
+            1,
+            Options {
+                token: 15,
+                interval: Duration::from_secs(3600),
+                filling_wait: Duration::from_secs(30),
+                upload_closed: false,
+                wal: Some(tiny_wal.clone()),
+                fsync: bucket_cell::layout::Fsync::Wal,
+                ..Options::default()
+            },
+        ),
+        &runtime,
+    )
+    .await
+    .unwrap();
+    tiny_cell.made().unwrap();
+    for _ in 0..20 {
+        tiny_cell.commit_ordered(None).await.unwrap();
+    }
+    let tiny_epoch = tiny_cell.last_commit().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), tiny_up.make_wal_durable(tiny_epoch))
+        .await
+        .expect("tiny-capture WAL backlog must not deadlock on semaphore permits")
+        .unwrap();
+    tiny_up.close().await;
+    tiny_cell.close().await.unwrap();
+    tiny_wal.close();
 
     // Review 1036 #5665: DetachReleaseGuard must keep `Detaching` active across
     // `release_cell_through` so concurrent appenders wait until release finishes and see

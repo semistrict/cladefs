@@ -1294,6 +1294,12 @@ fn compare_cells(live: &Held, shadow: &Held, decided: &BTreeMap<CellId, Decided>
                 (true, false) if !fresh.is_subset(live) => {
                     differ("versions", format!("{live:?}"), format!("{fresh:?} (unsettled)"));
                 }
+                (false, false) => {
+                    found.push(format!(
+                        "cell {cell}'s versions: {live:?} (unsettled) here, \
+                         {fresh:?} (unsettled) on a fresh daemon"
+                    ));
+                }
                 _ => {}
             }
         }
