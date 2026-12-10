@@ -40,7 +40,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 /// How likely each action is, per step.
 #[derive(Clone, Copy, Debug)]

@@ -39,7 +39,7 @@ mod linux_main {
     use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-    use storage_device::DeviceHolder;
+    use extent_device::DeviceHolder;
 
     const BLOCK_SIZE: usize = 4096;
     const MAGIC: &[u8; 8] = b"CLDFSIM1";

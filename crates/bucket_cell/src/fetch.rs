@@ -58,7 +58,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 /// Whether a read waits for its data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

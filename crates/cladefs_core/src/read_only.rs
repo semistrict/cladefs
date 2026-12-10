@@ -34,7 +34,7 @@ use bucket_cell::recovery::State;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use storage_device::{ExtentId, NoExtent};
+use extent_device::{ExtentId, NoExtent};
 use tokio::sync::Notify;
 
 #[cfg(madsim)]

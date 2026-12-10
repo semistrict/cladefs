@@ -2537,7 +2537,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
 
     fn memory_bucket() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""))
@@ -5635,7 +5635,7 @@ mod tests {
         use crate::object_bucket::ObjectBucket;
         use crate::routed::{Resolve, RoutedBucket};
         use object_store::memory::InMemory;
-        use storage_device::ExtentId;
+        use extent_device::ExtentId;
 
         struct MapResolver(BTreeMap<u16, Arc<ObjectBucket>>);
         impl Resolve<ObjectBucket> for MapResolver {

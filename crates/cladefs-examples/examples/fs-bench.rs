@@ -33,7 +33,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 #[global_allocator]
 static ALLOCATOR: Bounded = Bounded;

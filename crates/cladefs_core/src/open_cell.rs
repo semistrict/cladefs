@@ -55,7 +55,7 @@ use local_cell::{
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
-use storage_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
+use extent_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
 
 /// What an open cell holds, as doc-4's `INFO` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -15,7 +15,7 @@ use bucket_cell::object_bucket::{ObjectBucket, Request, RoutedBucket};
 use bucket_cell::peer::Peers as _;
 use bucket_cell::trace::Source;
 use std::sync::atomic::AtomicBool;
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 const PARTS: u64 = 8;
 const PART: u64 = layout::PART;

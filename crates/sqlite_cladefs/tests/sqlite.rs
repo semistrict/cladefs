@@ -14,8 +14,8 @@ use sqlite_cladefs::{Database, Options, Registration, register};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use storage_device::DeviceHolder;
-use storage_device::fake_device::{Crashes, FakeDevice, Op};
+use extent_device::DeviceHolder;
+use extent_device::fake_device::{Crashes, FakeDevice, Op};
 
 const BLOCK: u32 = 4096;
 /// A window's bytes, as far as a test's database grows.

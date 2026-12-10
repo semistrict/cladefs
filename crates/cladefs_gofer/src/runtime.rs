@@ -433,7 +433,7 @@ mod tests {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::Command;
-    use storage_device::DeviceHolder;
+    use extent_device::DeviceHolder;
 
     fn send_lisafs_sock(sock: &mut UnixStream, mid: Mid, payload: &[u8]) -> (Mid, Vec<u8>) {
         let hdr = SockHeader { payload_len: payload.len() as u32, mid }.encode();

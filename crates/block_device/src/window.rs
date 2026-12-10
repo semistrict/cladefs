@@ -13,7 +13,7 @@
 use anyhow::Error;
 use std::ops::Range;
 use std::ptr::NonNull;
-use storage_device::{Device, ExtentId};
+use extent_device::{Device, ExtentId};
 
 /// What a run of a window maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

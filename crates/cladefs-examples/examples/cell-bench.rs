@@ -70,7 +70,7 @@ use local_cell::{Description, Dir, HeldParts, HostDir, LocalCell, MemDir, Openin
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 const BLOCK: usize = 4096;
 /// The benchmark's cell: of a cell of the default tenant's (TASK-364).

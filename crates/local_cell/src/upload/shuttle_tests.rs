@@ -18,7 +18,7 @@ use shuttle::scheduler::{PctScheduler, RandomScheduler, Scheduler};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::Ordering::SeqCst;
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 const BLOCK: usize = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);

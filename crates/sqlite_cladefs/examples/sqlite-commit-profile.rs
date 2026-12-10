@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
-use storage_device::{Device, DeviceHolder, ExtentId, WriteOptions};
+use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
+use extent_device::{Device, DeviceHolder, ExtentId, WriteOptions};
 
 /// The kinds of request timed.
 const KINDS: [&str; 7] = ["read", "write", "free", "commit_root", "flush", "map", "unmap"];

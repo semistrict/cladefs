@@ -17,7 +17,7 @@ use bincode::Options as _;
 #[cfg(feature = "full")]
 use extent_frame::table::Block;
 use extent_frame::table::{self, Entry, TableFooter};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 pub use extent_frame::table::TABLE_BLOCK;
 

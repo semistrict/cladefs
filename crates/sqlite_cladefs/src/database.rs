@@ -23,7 +23,7 @@ use anyhow::{Error, bail};
 use block_device::{BlockDevice, Options, Window};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use storage_device::{DeviceHolder, ExtentId};
+use extent_device::{DeviceHolder, ExtentId};
 
 /// A file in memory, a journal or a temporary file.
 pub type MemoryFile = Arc<Mutex<Vec<u8>>>;

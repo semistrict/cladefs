@@ -67,7 +67,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 /// The logical alignment of DAX window `MAP`, `UNMAP`, and `PRIVATE` ranges: the cell's block size
 /// (4 KiB), or the host page size if smaller. On hosts with larger pages (such as 16 KiB arm64),

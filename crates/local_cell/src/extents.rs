@@ -33,7 +33,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 /// A cell's extents, in layers. See the module's docs.
 pub(crate) struct Extents {

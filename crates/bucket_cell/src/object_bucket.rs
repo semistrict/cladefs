@@ -6117,7 +6117,7 @@ pub(crate) mod tests {
     use crate::writer::Writer;
     use crate::{Error as CellError, collector, lifecycle, recovery};
     use object_store::memory::InMemory;
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
 
     fn memory() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "cladefs/test"))
@@ -6174,7 +6174,7 @@ pub(crate) mod tests {
                 layout::TEST_CELL,
                 1,
                 0,
-                storage_device::ExtentId::new(1, 5),
+                extent_device::ExtentId::new(1, 5),
             );
             bucket.put(&extent, vec![6; 11].into(), PutMode::Create).await.unwrap();
             assert_eq!(bucket.get(&segment).await.unwrap().bytes.len(), 50);

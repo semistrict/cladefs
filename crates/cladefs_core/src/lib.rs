@@ -85,7 +85,7 @@ pub use open_cell::{
     WindowMapping, WriteBarriers,
 };
 pub use read_only::ReadOnlyCell;
-pub use storage_device::ExtentId;
+pub use extent_device::ExtentId;
 
 /// The git commit this build is of (`scripts/build-commit.sh`, TASK-111.7).
 pub const BUILD_COMMIT: &str = env!("CLADEFS_BUILD_COMMIT");

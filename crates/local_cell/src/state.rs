@@ -39,7 +39,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-use storage_device::{ExtentId, NoExtent};
+use extent_device::{ExtentId, NoExtent};
 
 /// Lock-free atomic snapshot of `LocalCell` fields scraped by `/metrics` and `Uploader` lag checks
 /// so scrapes and lag checks never stall behind a commit holding `LocalCell::state` across disk

@@ -800,7 +800,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::task::{Context, Poll};
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
 
     /// A minute: longer than any pass of these tests.
     const LEASE: u64 = 60_000;

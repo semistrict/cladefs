@@ -44,7 +44,13 @@ def git(directory, *args, check=True):
 
 def recorded_commit():
     with open(ROOT / "Cargo.toml", "rb") as manifest:
-        return tomllib.load(manifest)["workspace"]["metadata"]["fuchsia"]["commit"]
+        return (
+            tomllib.load(manifest)
+            .get("workspace", {})
+            .get("metadata", {})
+            .get("fuchsia", {})
+            .get("commit")
+        )
 
 
 def leading_comment(path, marker):

@@ -18,7 +18,7 @@ use local_cell::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use storage_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
+use extent_device::{ExtentId, NoExtent, OtherCell, SealedExtent};
 
 const BLOCK: usize = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);

@@ -25,7 +25,7 @@ use futures::executor::block_on;
 use object_store::memory::InMemory;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 const EXTENTS: u64 = 4096;
 const CHANGED: u64 = 16;

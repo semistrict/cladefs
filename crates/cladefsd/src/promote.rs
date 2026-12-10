@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 use tokio::sync::watch;
 use tonic::Status;
 

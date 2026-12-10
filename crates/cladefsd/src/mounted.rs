@@ -770,7 +770,7 @@ async fn mount_now(daemon: &Arc<Daemon>, key: Key) -> Result<Disk, cells::CellEr
             max_extent_blocks: cladefs_fs::import::disk::DISK_MAX_EXTENT_BLOCKS,
         };
         let blocks =
-            BlockDevice::open_read_only(storage_device::DeviceHolder::new(device), options)
+            BlockDevice::open_read_only(extent_device::DeviceHolder::new(device), options)
                 .map_err(|err| {
                     log::error!("cladefsd: opening {}'s disk image: {err:#}", open_cell.cell());
                     Errno::EIO

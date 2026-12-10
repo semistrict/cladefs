@@ -16,7 +16,7 @@ use base32_id::Padded;
 use common::noise;
 use extent_frame::{Corrupt, Encoding, PART, Parts};
 use local_cell::{Description, Dir, File as _, LocalCell, MemDir, Options, Place};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 const BLOCK: usize = 4096;
 const MIB: usize = 1 << 20;

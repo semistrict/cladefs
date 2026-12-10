@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 /// cladefs: the bytes of a sector of an open segment, whose raw file an encrypted cell encrypts a
 /// sector at a time, AES-256-XTS, the sector its tweak (doc-16, TASK-411.5, [`crate::raw`]):

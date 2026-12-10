@@ -16,15 +16,11 @@ follows the revision in the root `Cargo.toml`'s
 
 ## Fuchsia, copied
 
-Only `crates/storage_device` remains copied from Fuchsia (Fxfs, `fxfs-posix`, `cladefs_fuse`,
-`storage_units`, `fuchsia-async`, and `fuchsia-sync` were removed when cladefs moved completely to
+None remain. The last four copied Fuchsia crates (`storage_device`, `storage_xts`, `fprint`,
+and `fprint-macros`) were replaced by cladefs's own `extent_device`, `formats` + `formats_macros`,
+and inlined AES-256-XTS in `extent_keys::xts` (Fxfs, `fxfs-posix`, `cladefs_fuse`,
+`storage_units`, `fuchsia-async`, and `fuchsia-sync` were removed earlier when cladefs moved to
 XFS on its custom DAX block device, `hotbed question 673`).
-
-Each crate's `Cargo.toml` cites the Fuchsia directory it is copied from. Files that deviate say how
-in their leading comment:
-
-- `storage_device` has no `FileBackedDevice` and no Fuchsia runtime dependencies: cladefs has its
-  own `OpenCellDevice` (in `crates/cladefs_fs`) and internal sync primitives.
 
 ## `crates/cladefs/src/slabs.rs`: physical memory
 

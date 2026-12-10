@@ -66,7 +66,7 @@ use object_store::{PutOptions, PutPayload};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 /// The extents each segment of garbage holds, and their bytes.
 const EXTENTS: u64 = 4;

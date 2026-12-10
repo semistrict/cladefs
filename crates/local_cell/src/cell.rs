@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use storage_device::{ExtentId, OtherCell, SealedExtent};
+use extent_device::{ExtentId, OtherCell, SealedExtent};
 
 pub(crate) mod ephemeral;
 pub use ephemeral::{

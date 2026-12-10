@@ -22,7 +22,7 @@ use extent_keys::kms::master::MasterKeys;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 struct CountingAlloc;
 

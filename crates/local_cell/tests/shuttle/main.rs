@@ -54,7 +54,7 @@ use shuttle::thread;
 use shuttle::{Config, Runner};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 mod crash;
 mod stalling;

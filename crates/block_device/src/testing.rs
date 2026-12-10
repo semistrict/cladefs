@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::executor::block_on;
-use storage_device::Device;
+use extent_device::Device;
 
 use crate::{Contents, Run, Window};
 

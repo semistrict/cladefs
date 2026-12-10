@@ -3932,7 +3932,7 @@ mod tests {
     use removals::Change;
     use std::cell::RefCell;
     use std::path::PathBuf;
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
 
     const BLOCK: usize = 4096;
 

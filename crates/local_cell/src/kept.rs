@@ -9,7 +9,7 @@
 
 use crate::layout::Extent;
 use std::collections::{BTreeSet, HashMap};
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 /// An extent freed whose data stays, sealed: for the uploader to read, until it releases the
 /// commit that freed it. A free's is kept until the commit that frees it decides.

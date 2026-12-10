@@ -10,7 +10,7 @@ use local_cell::{
     delete_host, host_bucket, host_cell, host_token, place_host,
 };
 use std::path::Path;
-use storage_device::ExtentId;
+use extent_device::ExtentId;
 
 const BLOCK: usize = 4096;
 const CELL: bucket_cell::layout::CellId = bucket_cell::layout::test_cell(7);

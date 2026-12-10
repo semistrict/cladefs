@@ -7,8 +7,8 @@
 
 use block_device::{BlockDevice, Options};
 use rand::{RngExt as _, SeedableRng as _};
-use storage_device::DeviceHolder;
-use storage_device::fake_device::{Crashes, FakeDevice};
+use extent_device::DeviceHolder;
+use extent_device::fake_device::{Crashes, FakeDevice};
 
 const PAGE: usize = 4096;
 const PAGES: usize = 300;

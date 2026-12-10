@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use block_device::{BlockDevice, Options};
 use futures::executor::block_on;
-use storage_device::DeviceHolder;
-use storage_device::fake_device::FakeDevice;
+use extent_device::DeviceHolder;
+use extent_device::fake_device::FakeDevice;
 
 /// Serialize every test body in this binary so parallel runners (e.g. `bazel test` or `cargo test`)
 /// never overlap allocations against the process-global [`HELD`]/[`PEAK`] counters (review 498

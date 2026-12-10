@@ -21,8 +21,8 @@ pub use device::OpenCellDevice;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use storage_device::DeviceHolder;
-use storage_device::fake_device::FakeDevice;
+use extent_device::DeviceHolder;
+use extent_device::fake_device::FakeDevice;
 
 /// The storage a filesystem lives on.
 ///

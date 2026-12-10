@@ -175,7 +175,7 @@ mod tests {
     use crate::{Writer, lifecycle};
     use object_store::memory::InMemory;
     use std::sync::Arc;
-    use storage_device::ExtentId;
+    use extent_device::ExtentId;
 
     fn memory() -> Arc<ObjectBucket> {
         Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""))
