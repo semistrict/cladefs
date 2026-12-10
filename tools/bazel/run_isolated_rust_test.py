@@ -41,6 +41,9 @@ def main() -> int:
         if line.endswith(": test"):
             tests.append(line[: -len(": test")])
 
+    if os.environ.get("CLADEFS_SKIP_FUSE") == "1":
+        tests = [t for t in tests if not t.startswith("fuse::")]
+
     test_filter = os.environ.get("TESTBRIDGE_TEST_ONLY")
     if test_filter:
         pattern = re.compile(test_filter)

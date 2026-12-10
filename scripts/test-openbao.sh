@@ -16,4 +16,12 @@ source "$root/scripts/lib/openbao.sh"
 CLADEFS_BAO="$(openbao_binary)"
 export CLADEFS_BAO CLADEFS_REQUIRE_OPENBAO=1
 "$CLADEFS_BAO" version
-cargo nextest run --manifest-path "$root/Cargo.toml" -p extent_keys -p local_cell -p bucket_cell -p cladefs -E 'test(/openbao/)' "$@"
+source "$root/scripts/lib/bazel-test.sh"
+(
+    cd "$root"
+    bazel_run_filtered_tests 'openbao' \
+        //crates/extent_keys:extent_keys_test \
+        //crates/local_cell:local_cell_test_bin \
+        //crates/bucket_cell:bucket_cell_test_bin \
+        //crates/cladefs:control_test_bin
+)

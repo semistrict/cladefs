@@ -53,5 +53,10 @@ signature="$(printf '%b' "$string" | openssl dgst -sha256 -mac HMAC -macopt "hex
 curl -fsS -X PUT -H "x-ms-date: $date" -H "x-ms-version: $version" -H 'Content-Length: 0' \
     -H "Authorization: SharedKey $account:$signature" "$endpoint/$container?restype=container"
 
-CLADEFS_AZURE_URL="az://$container/test" cargo nextest run --manifest-path "$root/Cargo.toml" \
-    -p bucket_cell --run-ignored only -E 'test(/azurite/)' "$@"
+source "$root/scripts/lib/bazel-test.sh"
+(
+    cd "$root"
+    CLADEFS_AZURE_URL="az://$container/test" \
+        bazel_run_filtered_tests --ignored-only 'azurite' \
+        //crates/bucket_cell:bucket_cell_test_bin
+)
