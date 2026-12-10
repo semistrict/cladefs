@@ -39,10 +39,12 @@ const DEFAULT_RTT_MS: u64 = 100;
 /// runfiles) or directly via `sudo bazel-bin/crates/cladefs/fuse_cold_mount_test`.
 fn resolve_bin(raw: &str) -> PathBuf {
     let p = PathBuf::from(raw);
-    // The daemon and its control from `CLADEFS_BENCH_BIN_DIR`, if set: a release build's, which
-    // the test, whose dev-dependencies turn on `testing`, cannot be (board 16967).
+    // The daemon and its control from `CLADEFS_BENCH_BIN_DIR`, if set, by their commands' names:
+    // a release build's, which the test, whose dev-dependencies turn on `testing`, cannot be
+    // (board 16967). Bazel gives the test its own builds of them, named `<command>_for_test`.
     if let Some(dir) = std::env::var_os("CLADEFS_BENCH_BIN_DIR") {
-        return Path::new(&dir).join(p.file_name().unwrap());
+        let name = p.file_name().unwrap().to_str().unwrap();
+        return Path::new(&dir).join(name.strip_suffix("_for_test").unwrap_or(name));
     }
     if p.exists() {
         return p;
@@ -960,7 +962,6 @@ fn incompressible_files(seed: u64, count: u64) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// The daemon's counter `name`, as `cladefsctl stats` prints it.
 /// Of `reads`, a boot's GETs, each object's and range, those that read bytes an earlier one did.
 fn fetched_twice(reads: &[(String, std::ops::Range<u64>)]) -> Vec<(String, std::ops::Range<u64>)> {
     let mut by_object: BTreeMap<&str, Vec<std::ops::Range<u64>>> = BTreeMap::new();
@@ -981,6 +982,7 @@ fn fetched_twice(reads: &[(String, std::ops::Range<u64>)]) -> Vec<(String, std::
     twice
 }
 
+/// The daemon's counter `name`, as `cladefsctl stats` prints it.
 fn counter(daemon: &RunningDaemon, name: &str) -> u64 {
     let stats = daemon.cladefsctl(&["stats", "--leave-out", "vms"]);
     let line = format!("cladefsd.counters.{name} ");
