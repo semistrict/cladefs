@@ -67,9 +67,9 @@ jobs:
           test='tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it'
           again="PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED CLADEFS_HOSTILE_CASES=$CLADEFS_HOSTILE_CASES"
           mkdir -p hunt
-          echo "# At $GITHUB_SHA: $again bazel test --test_filter=$test //crates/cladefsd:cladefsd_test" > hunt/replay
+          echo "# At $GITHUB_SHA: bazel test --test_env=PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED --test_env=CLADEFS_HOSTILE_CASES=$CLADEFS_HOSTILE_CASES --test_filter=$test //crates/cladefsd:cladefsd_test" > hunt/replay
           status=0
-          bazel_run_filtered_tests "^${test}\$" //crates/cladefsd:cladefsd_test_bin > hunt/test.log 2>&1 || status=$?
+          bazel_run_filtered_tests --nocapture "^${test}\$" //crates/cladefsd:cladefsd_test_bin > hunt/test.log 2>&1 || status=$?
           # What failed alone: a failing case's output is its every connection's log.
           grep -E '^ *(PASS|FAIL|SIG[A-Z]+|ABORT|TIMEOUT) |Fail\(Reason|bytes held, of at most|bazel_run_filtered_tests:' \
             hunt/test.log | cut -c1-2000 || true
@@ -115,7 +115,7 @@ jobs:
         run: |
           source scripts/lib/bazel-test.sh
           mkdir -p hunt
-          bazel_run_filtered_tests --config=sim --ignored-only \
+          bazel_run_filtered_tests --config=sim --ignored-only --nocapture \
             '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
             //crates/cladefsd:cladefsd_test_bin \
             > hunt/soak.log 2>&1 || status=$?

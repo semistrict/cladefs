@@ -240,6 +240,129 @@ class Ci(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(ran_log.read_text().splitlines(), ["cells::open_works"])
 
+    def test_unit_profile_filter_timeout_and_args_check(self):
+        """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,
+        and rejects unrecognized extra args instead of silently ignoring them."""
+        script = TEST_SH.read_text()
+        body = re.search(r"^if part unit; then\n(.*?)^fi$", script,
+                         re.MULTILINE | re.DOTALL).group(1)
+        self.assertIn("-slow", body)
+        self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", body)
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        runner = ROOT / "tools" / "bazel" / "run_isolated_rust_test.py"
+        nextest_toml = ROOT / ".config" / "nextest.toml"
+
+        # 1) Filter real [profile.unit] entries for package(cladefs_core) and binary_id(cladefs::cas).
+        ran_log = tmp / "ran_core.txt"
+        fake_core = tmp / "fake_core"
+        fake_core.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ $1 == --list ]]; then\n"
+            "  printf 'bucket::fork_faults::fail_step: test\\n"
+            "open_cell::tests::holding_follows_the_extents: test\\n"
+            "open_cell::tests::fast_unit: test\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            'printf "%s\\n" "${!#}" >> "$RAN_LOG"\n'
+        )
+        fake_core.chmod(0o755)
+        done = subprocess.run(
+            ["python3", str(runner), str(fake_core)],
+            env={
+                "PATH": os.environ["PATH"],
+                "CLADEFS_UNIT_PROFILE": "1",
+                "CLADEFS_TEST_PACKAGE": "cladefs_core",
+                "CLADEFS_TEST_BINARY": "cladefs_core",
+                "CLADEFS_NEXTEST_TOML": str(nextest_toml),
+                "RAN_LOG": str(ran_log),
+            },
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(ran_log.read_text().splitlines(), ["open_cell::tests::fast_unit"])
+
+        ran_cas = tmp / "ran_cas.txt"
+        fake_cas = tmp / "fake_cas"
+        fake_cas.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ $1 == --list ]]; then\n"
+            "  printf 'large_blob_past_48mib_streams_peer_first_and_from_bucket: test\\n"
+            "small_blob: test\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            'printf "%s\\n" "${!#}" >> "$RAN_LOG"\n'
+        )
+        fake_cas.chmod(0o755)
+        done = subprocess.run(
+            ["python3", str(runner), str(fake_cas)],
+            env={
+                "PATH": os.environ["PATH"],
+                "CLADEFS_UNIT_PROFILE": "1",
+                "CLADEFS_TEST_PACKAGE": "cladefs",
+                "CLADEFS_TEST_BINARY": "cas",
+                "CLADEFS_NEXTEST_TOML": str(nextest_toml),
+                "RAN_LOG": str(ran_cas),
+            },
+            capture_output=True, text=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(ran_cas.read_text().splitlines(), ["small_blob"])
+
+        # 2) Enforce per-test slow-timeout and kill the test's whole process group.
+        short_toml = tmp / "nextest.toml"
+        short_toml.write_text(
+            '[profile.unit]\n'
+            'slow-timeout = { period = "1s", terminate-after = 1 }\n'
+            'default-filter = """not (package(none))"""\n'
+        )
+        child_pid_file = tmp / "child.pid"
+        fake_hang = tmp / "fake_hang"
+        fake_hang.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ $1 == --list ]]; then\n"
+            "  printf 'hangs: test\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            'sleep 30 &\n'
+            'echo $! > "$CHILD_PID_FILE"\n'
+            'wait\n'
+        )
+        fake_hang.chmod(0o755)
+        done = subprocess.run(
+            ["python3", str(runner), str(fake_hang)],
+            env={
+                "PATH": os.environ["PATH"],
+                "CLADEFS_UNIT_PROFILE": "1",
+                "CLADEFS_TEST_PACKAGE": "demo",
+                "CLADEFS_TEST_BINARY": "demo",
+                "CLADEFS_NEXTEST_TOML": str(short_toml),
+                "CHILD_PID_FILE": str(child_pid_file),
+            },
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("TIMEOUT", done.stderr)
+        if child_pid_file.is_file():
+            child_pid = int(child_pid_file.read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+        # 3) bazel_check_test_args accepts --no-fail-fast and rejects unknown filters.
+        helper = ROOT / "scripts" / "lib" / "bazel-test.sh"
+        ok = subprocess.run(
+            ["bash", "-c", f'source "{helper}" && bazel_check_test_args test --no-fail-fast'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        bad = subprocess.run(
+            ["bash", "-c", f'source "{helper}" && bazel_check_test_args test -E "test(foo)"'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("unexpected argument", bad.stderr)
+
     def test_no_build_needs_protoc_or_libclang(self):
         """What lets the job install neither but in the firecracker part: the gRPC API compiled by
         protox, not protoc, and no bindgen, which loads libclang, in cladefs's workspace or the guest

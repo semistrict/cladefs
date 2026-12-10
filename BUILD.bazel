@@ -5,6 +5,7 @@
 load("@gazelle//:def.bzl", "gazelle")
 
 exports_files([
+    ".config/nextest.toml",
     "Cargo.toml",
     "Cargo.lock",
     "clippy.toml",

@@ -108,6 +108,8 @@ fi
 sim='package(local_cell) & test(/^sim::/)'
 if part workspace; then
     if [[ $(uname) == Linux ]]; then
+        source "$root/scripts/lib/bazel-test.sh"
+        bazel_check_test_args "scripts/test.sh (workspace)" "$@"
         workspace_targets=(//crates/...)
         if [[ -n ${CLADEFS_WORKSPACE_TARGETS:-} ]]; then
             read -ra workspace_targets <<< "$CLADEFS_WORKSPACE_TARGETS"
@@ -120,12 +122,14 @@ if part workspace; then
 fi
 if part unit; then
     if [[ $(uname) == Linux ]]; then
+        source "$root/scripts/lib/bazel-test.sh"
+        bazel_check_test_args "scripts/test.sh (unit)" "$@"
         unit_targets=(//crates/...)
         if [[ -n ${CLADEFS_UNIT_TARGETS:-} ]]; then
             read -ra unit_targets <<< "$CLADEFS_UNIT_TARGETS"
         fi
-        tag_filters="-madsim,-shuttle,-loom,-sim"
-        unit_bazel_args=()
+        tag_filters="-madsim,-shuttle,-loom,-sim,-slow"
+        unit_bazel_args=(--test_env=CLADEFS_UNIT_PROFILE=1)
         if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
             tag_filters+=",-fuse"
             unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
@@ -142,6 +146,8 @@ if part unit; then
     fi
 fi
 if part sim; then
+    source "$root/scripts/lib/bazel-test.sh"
+    bazel_check_test_args "scripts/test.sh (sim)" "$@"
     (cd "$root" && bazel test --keep_going --config=sim //crates/local_cell:local_cell_sim_test)
 fi
 # The Cloudflare Worker collector (workers/cladefs-gc, board 14524): gc_wasm built for wasm32 as

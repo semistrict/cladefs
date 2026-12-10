@@ -7,16 +7,16 @@
 # binary, as scripts/lib/openbao.sh fetches it: each test starts a `bao server -dev` of its own.
 # CLADEFS_REQUIRE_OPENBAO has them fail rather than skip if they find no bao. The workspace's run
 # has them too, skipping without bao; CI can run this script to be sure they ran. The daemon's
-# among them (cladefs's control tests: the key overrides' reload, board 8487). Arguments are
-# passed to cargo nextest.
+# among them (cladefs's control tests: the key overrides' reload, board 8487).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+source "$root/scripts/lib/bazel-test.sh"
+bazel_check_test_args "$0" "$@"
 source "$root/scripts/lib/openbao.sh"
 CLADEFS_BAO="$(openbao_binary)"
 export CLADEFS_BAO CLADEFS_REQUIRE_OPENBAO=1
 "$CLADEFS_BAO" version
-source "$root/scripts/lib/bazel-test.sh"
 (
     cd "$root"
     bazel_run_filtered_tests 'openbao' \

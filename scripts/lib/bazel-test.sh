@@ -2,9 +2,33 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Shared helper for building Bazel Rust test targets and running a regex-filtered subset of their
-# tests directly (used by scripts/test.sh's firecracker/guest parts and scripts/test-{rustfs,
-# azurite,local-kms,openbao}.sh).
+# Shared helpers for Bazel Rust test execution (used by scripts/test.sh, .github/workflows/ci.yml,
+# .github/workflows/hunt.yml, and scripts/test-{rustfs,azurite,local-kms,openbao}.sh).
+
+# Reject unrecognized extra arguments passed to Linux Bazel test entrypoints instead of silently
+# ignoring them (e.g. a cargo-nextest filter flag that would otherwise run the whole suite).
+# Accepts `--no-fail-fast` (already the default via `bazel test --keep_going`).
+#
+# Usage:
+#   bazel_check_test_args CALLER [ARGS...]
+bazel_check_test_args() {
+    local caller="$1"
+    shift
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --no-fail-fast)
+                ;;
+            *)
+                echo "$caller: unexpected argument '$arg' under Bazel (only --no-fail-fast is accepted; use \`bazel test --test_filter=...\` to filter individual tests)" >&2
+                return 2
+                ;;
+        esac
+    done
+}
+
+# Build Bazel Rust test targets and run a regex-filtered subset of their tests directly, inheriting
+# each target's own Bazel `env` and `args` attributes.
 #
 # Usage:
 #   bazel_run_filtered_tests [OPTIONS] REGEX TARGET...
@@ -16,12 +40,14 @@
 #   --sudo             Execute matched test binaries under `sudo --preserve-env`
 #   --sequential       Run matched tests one at a time (default: parallel)
 #   --allow-empty      Do not fail if REGEX matches zero tests
+#   --nocapture        Print stdout and stderr of passing tests as well as failures
 bazel_run_filtered_tests() {
     local -a bazel_configs=()
     local ignored_mode="normal"
     local use_sudo=0
     local sequential=0
     local allow_empty=0
+    local nocapture=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --config)
@@ -52,6 +78,10 @@ bazel_run_filtered_tests() {
                 allow_empty=1
                 shift
                 ;;
+            --nocapture)
+                nocapture=1
+                shift
+                ;;
             --)
                 shift
                 break
@@ -75,19 +105,24 @@ bazel_run_filtered_tests() {
 
     bazel build ${bazel_configs[@]+"${bazel_configs[@]}"} "${targets[@]}"
 
-    local -a bins=()
-    local target bin
+    local -a specs=()
+    local target bin xml
     for target in "${targets[@]}"; do
         bin="$(bazel cquery ${bazel_configs[@]+"${bazel_configs[@]}"} --output=files "$target" 2>/dev/null | head -n 1)"
         if [[ -z $bin || ! -x $bin ]]; then
             echo "bazel_run_filtered_tests: failed to locate executable for $target (got '$bin')" >&2
             return 1
         fi
-        bins+=("$bin")
+        xml="$(bazel query --output=xml "$target" 2>/dev/null)" || {
+            echo "bazel_run_filtered_tests: bazel query --output=xml $target failed" >&2
+            return 1
+        }
+        specs+=("$bin"$'\x1f'"$xml")
     done
 
-    python3 - "$regex" "$ignored_mode" "$use_sudo" "$sequential" "$allow_empty" "${bins[@]}" <<'PY'
-import os, re, subprocess, sys
+    python3 - "$regex" "$ignored_mode" "$use_sudo" "$sequential" "$allow_empty" "$nocapture" "${specs[@]}" <<'PY'
+import os, re, signal, subprocess, sys, threading
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 regex = re.compile(sys.argv[1])
@@ -95,11 +130,32 @@ ignored_mode = sys.argv[2]
 use_sudo = sys.argv[3] == "1"
 sequential = sys.argv[4] == "1"
 allow_empty = sys.argv[5] == "1"
-bins = sys.argv[6:]
+nocapture = sys.argv[6] == "1"
+raw_specs = sys.argv[7:]
 
-env = dict(os.environ)
-env.setdefault("CLADEFSD_HEADROOM", "0")
-env.setdefault("CLADEFSD_PEER_TLS", "crates/cladefs/tests/peer-tls")
+def parse_target_meta(xml_text):
+    root = ET.fromstring(xml_text)
+    target_env = {}
+    target_args = []
+    rule = root.find("rule")
+    if rule is not None:
+        for child in rule:
+            if child.tag == "dict" and child.attrib.get("name") == "env":
+                for pair in child.findall("pair"):
+                    elems = list(pair)
+                    if len(elems) == 2 and "value" in elems[0].attrib and "value" in elems[1].attrib:
+                        target_env[elems[0].attrib["value"]] = elems[1].attrib["value"]
+            elif child.tag == "list" and child.attrib.get("name") == "args":
+                for item in child.findall("string"):
+                    if "value" in item.attrib:
+                        target_args.append(item.attrib["value"])
+    return target_env, target_args
+
+targets = []
+for raw in raw_specs:
+    b, xml_text = raw.split("\x1f", 1)
+    t_env, t_args = parse_target_meta(xml_text)
+    targets.append((b, t_env, t_args))
 
 list_flags = ["--list", "--format", "terse"]
 run_flags = ["--exact", "--nocapture"]
@@ -111,8 +167,8 @@ elif ignored_mode == "all":
     run_flags.append("--include-ignored")
 
 matched = []
-for b in bins:
-    listed = subprocess.run([b, *list_flags], capture_output=True, text=True, check=False)
+for b, t_env, t_args in targets:
+    listed = subprocess.run([b, *list_flags, *t_args], capture_output=True, text=True, check=False)
     if listed.returncode != 0:
         sys.stderr.write(listed.stdout + listed.stderr)
         sys.exit(listed.returncode)
@@ -120,25 +176,65 @@ for b in bins:
         if line.endswith(": test"):
             name = line[:-len(": test")]
             if regex.search(name):
-                matched.append((b, name))
+                matched.append((b, t_env, name))
 
 if not matched:
     if allow_empty:
         print(f"bazel_run_filtered_tests: 0 tests matched /{regex.pattern}/ (allowed)", file=sys.stderr)
         sys.exit(0)
-    print(f"bazel_run_filtered_tests: 0 tests matched /{regex.pattern}/ across {bins}", file=sys.stderr)
+    print(f"bazel_run_filtered_tests: 0 tests matched /{regex.pattern}/ across {[b for b, _, _ in targets]}", file=sys.stderr)
     sys.exit(1)
 
+lock = threading.Lock()
+active_pids = set()
+stop_signal = []
+
+def kill_pgid(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+def handle_signal(signum, _frame):
+    stop_signal.append(signum)
+    for pid in list(active_pids):
+        kill_pgid(pid)
+
+signal.signal(signal.SIGINT, handle_signal)
+signal.signal(signal.SIGTERM, handle_signal)
+
 def run_one(item):
-    b, name = item
+    b, t_env, name = item
+    if stop_signal:
+        return b, name, 128 + stop_signal[0], "", "interrupted\n"
+    env = dict(os.environ)
+    for k, v in t_env.items():
+        env.setdefault(k, v)
     abs_bin = os.path.abspath(b)
     runfiles_main = f"{abs_bin}.runfiles/_main"
     cwd = runfiles_main if os.path.isdir(runfiles_main) else os.getcwd()
     cmd = [abs_bin, *run_flags, name]
     if use_sudo and os.geteuid() != 0:
         cmd = ["sudo", "--preserve-env", "env", f"PATH={env.get('PATH', '')}", f"HOME={env.get('HOME', '')}", *cmd]
-    proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
-    return b, name, proc.returncode, proc.stdout, proc.stderr
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    with lock:
+        active_pids.add(proc.pid)
+    if stop_signal:
+        kill_pgid(proc.pid)
+    try:
+        out, err = proc.communicate()
+        return b, name, proc.returncode, out, err
+    finally:
+        with lock:
+            active_pids.discard(proc.pid)
 
 workers = 1 if sequential else max(1, min(len(matched), os.cpu_count() or 4))
 failures = []
@@ -147,6 +243,17 @@ with ThreadPoolExecutor(max_workers=workers) as pool:
         b, name, rc, out, err = fut.result()
         if rc != 0:
             failures.append((b, name, rc, out, err))
+        elif nocapture:
+            print(f"PASS {b} {name}", flush=True)
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+            if err:
+                sys.stderr.write(err)
+                sys.stderr.flush()
+
+if stop_signal:
+    sys.exit(128 + stop_signal[0])
 
 for b, name, rc, out, err in sorted(failures):
     print(f"FAIL {b} {name} (exit {rc}):", file=sys.stderr)

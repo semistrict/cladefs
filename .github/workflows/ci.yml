@@ -307,7 +307,7 @@ jobs:
       - name: The daemon against a degraded bucket, five minutes
         run: |
           source scripts/lib/bazel-test.sh
-          bazel_run_filtered_tests --config=sim --ignored-only \
+          bazel_run_filtered_tests --config=sim --ignored-only --nocapture \
             '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
             //crates/cladefsd:cladefsd_test_bin
 
