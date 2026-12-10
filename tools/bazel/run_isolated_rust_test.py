@@ -260,6 +260,7 @@ def main() -> int:
     selected = [t for i, t in enumerate(tests) if i % total_shards == shard_index]
 
     workers = max(1, int(os.environ.get("CLADEFS_ISOLATED_JOBS", "4")))
+    nocapture = os.environ.get("CLADEFS_ISOLATED_NOCAPTURE") == "1"
     failures: list[tuple[str, int, str, str]] = []
     passed = 0
 
@@ -312,6 +313,13 @@ def main() -> int:
                 name, rc, out, err = fut.result()
                 if rc == 0:
                     passed += 1
+                    if nocapture:
+                        if out:
+                            sys.stdout.write(out)
+                            sys.stdout.flush()
+                        if err:
+                            sys.stderr.write(err)
+                            sys.stderr.flush()
                 else:
                     failures.append((name, rc, out, err))
     finally:
