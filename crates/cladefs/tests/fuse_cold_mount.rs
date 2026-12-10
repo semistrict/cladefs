@@ -39,6 +39,11 @@ const DEFAULT_RTT_MS: u64 = 100;
 /// runfiles) or directly via `sudo bazel-bin/crates/cladefs/fuse_cold_mount_test`.
 fn resolve_bin(raw: &str) -> PathBuf {
     let p = PathBuf::from(raw);
+    // The daemon and its control from `CLADEFS_BENCH_BIN_DIR`, if set: a release build's, which
+    // the test, whose dev-dependencies turn on `testing`, cannot be (board 16967).
+    if let Some(dir) = std::env::var_os("CLADEFS_BENCH_BIN_DIR") {
+        return Path::new(&dir).join(p.file_name().unwrap());
+    }
     if p.exists() {
         return p;
     }
@@ -956,6 +961,26 @@ fn incompressible_files(seed: u64, count: u64) -> Vec<(String, Vec<u8>)> {
 }
 
 /// The daemon's counter `name`, as `cladefsctl stats` prints it.
+/// Of `reads`, a boot's GETs, each object's and range, those that read bytes an earlier one did.
+fn fetched_twice(reads: &[(String, std::ops::Range<u64>)]) -> Vec<(String, std::ops::Range<u64>)> {
+    let mut by_object: BTreeMap<&str, Vec<std::ops::Range<u64>>> = BTreeMap::new();
+    for (key, range) in reads {
+        by_object.entry(key).or_default().push(range.clone());
+    }
+    let mut twice = Vec::new();
+    for (key, mut ranges) in by_object {
+        ranges.sort_by_key(|range| (range.start, range.end));
+        let mut end = 0;
+        for range in ranges {
+            if range.start < end {
+                twice.push((key.to_owned(), range.clone()));
+            }
+            end = end.max(range.end);
+        }
+    }
+    twice
+}
+
 fn counter(daemon: &RunningDaemon, name: &str) -> u64 {
     let stats = daemon.cladefsctl(&["stats", "--leave-out", "vms"]);
     let line = format!("cladefsd.counters.{name} ");
@@ -999,6 +1024,7 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
     bench.proxy.set_latency(Duration::from_millis(rtt_ms));
     let options = Options { ephemeral: true, ..Options::default() };
     let boot = |name: &str, token: u64| {
+        let read_before = bench.server.reads().len();
         let (daemon, _) = bench.daemon(&workdir.path().join(name), token, options);
         let s0 = bench.snapshot();
         let fork_t0 = Instant::now();
@@ -1024,6 +1050,7 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
         std::thread::sleep(Duration::from_secs(2));
         let prefetches = counter(&daemon, "prefetches");
         let counted = [
+            "predicted_units",
             "predicted_read",
             "read_unpredicted",
             "prefetch_page_ins",
@@ -1037,6 +1064,11 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
         drop(daemon);
         drop(mnt);
         drop(fd);
+        // No byte of an object fetched twice in a boot: the fork-version's prefetch, the
+        // opening's and the guest's reads join each other's fetches or find what they fetched in
+        // the part cache (board 16968: a boot that downloaded every predicted part twice).
+        let twice = fetched_twice(&bench.server.reads()[read_before..]);
+        assert!(twice.is_empty(), "{name}: fetched twice: {twice:?}");
         println!(
             "| {name:<8} | fork {:>5} ms | mount {:>5} ms | runtime {:>6} ms | {:>5} parts ahead | {} |",
             fork_dur.as_millis(),
