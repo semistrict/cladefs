@@ -1017,6 +1017,19 @@ fn ephemeral_forks_of_a_version_boot_from_earlier_forks_evidence() {
             assert!(&got == expected, "{name}: {rel} differs");
         }
         let read_dur = read_t0.elapsed();
+        // Read again with the kernel's page cache dropped, if `CLADEFS_BENCH_REREAD` is set: the
+        // daemon serving what its part cache holds, fetching nothing (board 16958).
+        if std::env::var_os("CLADEFS_BENCH_REREAD").is_some() {
+            std::fs::write("/proc/sys/vm/drop_caches", "3").unwrap();
+            let again = Instant::now();
+            for (rel, _) in &runtime_files {
+                std::fs::read(xfs.join(rel)).unwrap();
+            }
+            println!(
+                "| {name:<8} | reread from the part cache: {} ms |",
+                again.elapsed().as_millis()
+            );
+        }
         let delta = bench.snapshot().delta_since(&s0);
         // Destroyed a few seconds after it served, as a container is: its daemon killed first,
         // nothing closed, then the mounts over it let go of. Its counters read just before, its

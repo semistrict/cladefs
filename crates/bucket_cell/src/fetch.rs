@@ -538,6 +538,9 @@ struct Queues {
 struct Waiter {
     ticket: u64,
     bytes: u64,
+    /// Of an [`Priority::Ahead`] request, whether it fetches what a fork's read evidence predicts
+    /// its guest reads next ([`Budget::entered`]): kept from the throttle under demand.
+    predicted: bool,
     /// Timestamp stamped only if the waiter actually queued past immediate admission (board 15591).
     entered_at: Option<Instant>,
     go: oneshot::Sender<Slot>,
@@ -624,11 +627,28 @@ impl Budget {
         priority: Priority,
         bytes: u64,
     ) -> (u64, impl Future<Output = Slot> + Send + use<>) {
+        self.entered(priority, bytes, false)
+    }
+
+    /// [`Budget::enter`], `predicted` if a [`Priority::Ahead`] request fetching what a fork's read
+    /// evidence predicts its guest reads next (`fetch_ahead`): its guest's demand reads are of
+    /// those same parts, so throttling it as demand goes on only slows what the guest waits for
+    /// (board 16958: a Chrome boot's prefetch at 8 at once under its own demand, ~75 MB/s of
+    /// ~110). Under demand it may still use the headroom it has while none goes
+    /// (`AheadLimits::idle_requests`, `idle_bytes`), and passes background read-ahead throttled
+    /// before it; demand still goes first, and keeps the rest of the budget.
+    fn entered(
+        self: &Arc<Self>,
+        priority: Priority,
+        bytes: u64,
+        predicted: bool,
+    ) -> (u64, impl Future<Output = Slot> + Send + use<>) {
         let (go, given) = oneshot::channel();
         let mut queues = self.queues.lock().unwrap();
         queues.tickets += 1;
         let ticket = queues.tickets;
-        queues.waiting[priority as usize].push_back(Waiter { ticket, bytes, entered_at: None, go });
+        let waiter = Waiter { ticket, bytes, predicted, entered_at: None, go };
+        queues.waiting[priority as usize].push_back(waiter);
         self.admit(&mut queues);
         // Only pay `Instant::now()` when the request actually queued rather than going immediately.
         if let Some(waiter) = queues.waiting[priority as usize].back_mut()
@@ -746,25 +766,37 @@ impl Budget {
                 return;
             }
             let next_idx = if queues.demand_requests > 0 {
-                if queues.ahead_requests >= self.ahead.under_demand_requests
-                    || queues.requests >= self.limits.requests
-                {
+                if queues.requests >= self.limits.requests {
                     return;
                 }
+                // Background Ahead under the under-demand caps; predicted Ahead under the idle
+                // ones, passing background waiters those caps hold (board 16958).
                 let mut chosen = None;
+                let mut background_held = false;
                 for (i, waiter) in ahead_queue.iter().enumerate() {
                     let b = waiter.bytes;
+                    let (most, most_bytes) = match waiter.predicted {
+                        true => (self.ahead.idle_requests, self.ahead.idle_bytes),
+                        false => (self.ahead.under_demand_requests, self.ahead.under_demand_bytes),
+                    };
+                    if !waiter.predicted && background_held {
+                        continue;
+                    }
                     let fits_total = queues.bytes.saturating_add(b) <= self.limits.bytes;
-                    let fits_under_demand =
-                        queues.ahead_bytes.saturating_add(b) <= self.ahead.under_demand_bytes;
+                    let fits_under_demand = queues.ahead_requests < most
+                        && queues.ahead_bytes.saturating_add(b) <= most_bytes;
                     if fits_total && fits_under_demand {
                         chosen = Some(i);
                         break;
                     }
-                    // Preserve FIFO among waiters that could fit under demand once current Ahead
-                    // bytes drain; only skip past waiters intrinsically larger than the cap.
-                    if b <= self.ahead.under_demand_bytes {
-                        break;
+                    // Preserve FIFO among waiters of a kind that could fit under demand once
+                    // current Ahead drains; only skip past waiters intrinsically larger than their
+                    // cap, and background ones held, for predicted ones behind them.
+                    if b <= most_bytes {
+                        match waiter.predicted {
+                            true => break,
+                            false => background_held = true,
+                        }
                     }
                 }
                 chosen
@@ -1942,6 +1974,9 @@ struct Waited {
     /// TASK-542 / board 2480).
     budget: Arc<Budget>,
     priority: Priority,
+    /// Whether a caller fetching what a fork's read evidence predicts joined it before it entered
+    /// its budget ([`Budget::entered`], board 16958).
+    predicted: bool,
     /// Whether any caller on this flight requires raw stored bytes (peer `stored_part`, board
     /// 15572). When true, the flight returns `Fetched::Stored` so both peer callers and local
     /// demand readers share one bucket GET.
@@ -2517,8 +2552,11 @@ impl<B: Bucket> Fetcher<B> {
                 // A `PartCacheOnly` flight (`keep_in_memory = false`) so bulk read-ahead does not
                 // evict foreground demand entries from `PartMemory` (board 15557); a demand reader
                 // joining the flight promotes both priority and memory retention.
-                let (flight, new, _, _reading) =
+                let (flight, new, _, reading) =
                     self.join_kind(&key, part, &tail, ahead, owner, false, false, false)?;
+                // What a fork's read evidence predicts (`fetch_ahead`'s callers): kept from the
+                // throttle under demand, if its flight has not entered its budget (board 16958).
+                reading.predicted();
                 match land(flight).await? {
                     FetchedPart::Data(_, _) => fetched += u64::from(new),
                     FetchedPart::Gone => return Ok(None),
@@ -3252,6 +3290,7 @@ impl<B: Bucket> Fetcher<B> {
                 Waited {
                     budget,
                     priority,
+                    predicted: false,
                     need_stored,
                     want_unpacked,
                     keep_in_memory,
@@ -3394,6 +3433,17 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
+    /// Marks its flight as fetching what a fork's read evidence predicts, unless it entered its
+    /// budget already ([`Budget::entered`], board 16958).
+    fn predicted(&self) {
+        let mut parts = self.parts.lock().unwrap();
+        if let Some(waited) = parts.flights.get_mut(&self.id)
+            && waited.ticket.is_none()
+        {
+            waited.predicted = true;
+        }
+    }
+
     /// Captures the flight's removal notification and drops this reader guard so that if this was
     /// the last reader, the flight is removed and the returned future resolves immediately
     /// (review 528 #3398).
@@ -3852,9 +3902,11 @@ impl<B: Bucket> Fetching<B> {
                         let budget = self.budgets.of(key);
                         let given = {
                             let mut parts = self.memory.parts.lock().unwrap();
-                            let priority =
-                                parts.flights.get(&id).map_or(Priority::Demand, |w| w.priority);
-                            let (ticket, given) = budget.enter(priority, PART);
+                            let (priority, predicted) = (parts.flights.get(&id))
+                                .map_or((Priority::Demand, false), |w| (w.priority, w.predicted));
+                            // Predicted, of Ahead alone: a demand reader's promotion ends it.
+                            let predicted = predicted && priority == Priority::Ahead;
+                            let (ticket, given) = budget.entered(priority, PART, predicted);
                             if let Some(waited) = parts.flights.get_mut(&id) {
                                 waited.ticket = Some(ticket);
                             }
@@ -7263,6 +7315,46 @@ mod tests {
             }
         }
         assert_eq!(admitted, 4, "all 4 queued Ahead slots should admit once Demand drains");
+    }
+
+    /// board 16958: under demand, Ahead requests fetching what a fork's read evidence predicts go
+    /// as many as the budget's idle headroom (`idle_requests`), passing background Ahead the
+    /// under-demand caps hold, which stays held; demand keeps the rest of the budget, and once it
+    /// drains the background Ahead goes too.
+    #[test]
+    fn predicted_read_ahead_keeps_its_headroom_under_demand() {
+        let budget = Budget::new(Limits { requests: 16, bytes: 16 * PART });
+        let enter = |priority: Priority, predicted: bool| {
+            let (_, given) = budget.entered(priority, PART, predicted);
+            let mut given = given.boxed();
+            match (&mut given).now_or_never() {
+                Some(slot) => Ok(slot),
+                None => Err(given),
+            }
+        };
+        let demand = enter(Priority::Demand, false).ok().unwrap();
+        // Background Ahead: the under-demand cap's 2, then held.
+        let background: Vec<Slot> =
+            (0..2).map(|_| enter(Priority::Ahead, false).ok().unwrap()).collect();
+        let mut held = enter(Priority::Ahead, false).err().unwrap();
+        // Predicted Ahead, behind it: up to the idle headroom, 8 Ahead in flight, then held.
+        let predicted: Vec<Slot> =
+            (0..6).map(|_| enter(Priority::Ahead, true).ok().unwrap()).collect();
+        let mut predicted_held = enter(Priority::Ahead, true).err().unwrap();
+        assert_eq!(in_flight(&budget), (9, 9 * PART));
+        // Demand still goes, within the budget's rest.
+        let more_demand: Vec<Slot> =
+            (0..7).map(|_| enter(Priority::Demand, false).ok().unwrap()).collect();
+        assert_eq!(in_flight(&budget), (16, 16 * PART));
+        assert!((&mut held).now_or_never().is_none(), "background Ahead stays throttled");
+        assert!((&mut predicted_held).now_or_never().is_none(), "within the idle headroom only");
+        // Demand drained: the held ones go, under the idle caps.
+        drop((demand, more_demand));
+        assert!((&mut predicted_held).now_or_never().is_none(), "8 Ahead in flight, the idle cap");
+        drop(predicted);
+        assert!(held.now_or_never().is_some());
+        assert!(predicted_held.now_or_never().is_some());
+        drop(background);
     }
 
     /// board 15557: `fetch_ahead` populates disk `PartCache` without inserting into `PartMemory`,
