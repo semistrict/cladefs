@@ -4009,11 +4009,6 @@ impl<B: Bucket> Fetching<B> {
         land(flight).await
     }
 
-    /// Fetches a whole framed object (`key`) in one bounded bucket GET under `Priority::Ahead`
-    /// (`<= MAX_WHOLE_HYDRATE_BYTES`, falling back to bounded range GETs if oversized; review 372
-    /// #2211), validates its tail and every part CRC, and writes missing parts directly into
-    /// `PartCache` without inserting into `PartMemory` while holding the budget slot until the
-    /// buffer is released (board 15561, review 372 #2211/#2212/#2219).
     /// Whether any part of the object at `key` is kept in `cache`, or in a part's or a range's
     /// flight: what a whole-object GET would fetch again (board 16982).
     fn partly_had(&self, cache: &Cache, key: &str) -> bool {
@@ -4025,6 +4020,11 @@ impl<B: Bucket> Fetching<B> {
             || parts.range_parts.keys().any(|(ranged, _)| ranged == key)
     }
 
+    /// Fetches a whole framed object (`key`) in one bounded bucket GET under `Priority::Ahead`
+    /// (`<= MAX_WHOLE_HYDRATE_BYTES`, falling back to bounded range GETs if oversized; review 372
+    /// #2211), validates its tail and every part CRC, and writes missing parts directly into
+    /// `PartCache` without inserting into `PartMemory` while holding the budget slot until the
+    /// buffer is released (board 15561, review 372 #2211/#2212/#2219).
     async fn hydrate_object_now(self: &Arc<Self>, key: &str) -> Result<Hydrated, Error> {
         let Some(cache) = &self.cache else { return Ok(Hydrated::default()) };
         if cache.holds_all(key) {
