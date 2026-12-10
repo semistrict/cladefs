@@ -1162,7 +1162,7 @@ impl PosixWal {
             let item_bytes = match item.payload {
                 WalCommitPayload::Data { extents, frees, root, .. } => extents
                     .iter()
-                    .fold(0u64, |a, (_, d)| a.saturating_add(d.len() as u64))
+                    .fold(0u64, |a, (_, d)| a.saturating_add(24).saturating_add(d.len() as u64))
                     .saturating_add((frees.len() as u64).saturating_mul(16))
                     .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
                     .saturating_add(256),
@@ -1179,6 +1179,14 @@ impl PosixWal {
                 WalCommitPayload::Version { .. } => 256,
             }
             .saturating_add(if need_reset { 256 } else { 0 });
+            // Refuse any single unstreamed item larger than the WAL's aggregate in-flight memory
+            // cap BEFORE reserving permits or allocating encoded buffers (review 1039 #5681).
+            if item_bytes > cap_bytes {
+                return Err(WalError::Format(FormatError::Corrupt(format!(
+                    "single WAL append item ({item_bytes} bytes) exceeds in-flight memory cap \
+                     ({cap_bytes} bytes); stream large commits instead"
+                ))));
+            }
             let charge = self.inflight_mem_charge(item_bytes);
 
             let permit = if !entries.is_empty() {
@@ -5184,5 +5192,29 @@ mod tests {
             0,
             "hot_budget must return to 0 after bulk WAL append completes"
         );
+
+        // Review 1039 #5681: a single unstreamed item larger than the configured cap must be
+        // refused before reserving permits or encoding payload bytes.
+        let oversized = WalCommitPayload::Data {
+            extents: vec![(ExtentId::new(11, 1), vec![0xAAu8; 32 * 1024])],
+            frees: Vec::new(),
+            root: None,
+            capacity: None,
+            next_sequence: 2,
+        };
+        let d_over = Secret::random();
+        let err = wal
+            .append_commits(&[WalAppendItem {
+                cell: CellId { tenant: 0, id: 11 },
+                head_epoch: 1,
+                commit_seq: 1,
+                dek: &d_over,
+                key_id: KeyId { cell: 11, generation: 1 },
+                payload: &oversized,
+            }])
+            .await
+            .expect_err("single item exceeding in-flight cap must be refused");
+        assert!(matches!(err, WalError::Format(_)), "expected Format error, got {err:?}");
+        assert_eq!(crate::hot_budget::hot_bytes_on(&host), 0);
     }
 }

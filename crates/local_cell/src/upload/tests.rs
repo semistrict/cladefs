@@ -2148,8 +2148,20 @@ async fn overlapped_wal_review_1031_safety_regressions() {
     assert!(det_store.segment_seqs().len() >= 2, "expected rolled closed WAL segment");
     // Crash BEFORE calling `det_up.close()` (which gracefully flushes pending commits to cold):
     // snapshot the WAL store and fence `det_up` by opening `det_up2` with a higher placement token.
+    // Use `max_bytes: Some(segment_bytes)` so the reopened multi-segment WAL is already full,
+    // verifying that already-durable replayed commits certify without waiting for new-write WAL
+    // budget (review 1039 #5682).
     let det_store2 = det_store.crash_and_reattach();
-    let det_wal2 = PosixWal::open_with_store(det_store2.clone(), det_wal_opts).await.unwrap();
+    let det_wal2 = PosixWal::open_with_store(
+        det_store2.clone(),
+        WalOptions { max_bytes: Some(det_wal_opts.segment_bytes), ..det_wal_opts },
+    )
+    .await
+    .unwrap();
+    assert!(
+        det_wal2.budget_used_bytes() >= det_wal_opts.segment_bytes,
+        "reopened WAL must be at/above max_bytes to exercise #5682"
+    );
     let wal_seqs: Vec<u64> =
         det_wal2.recovered_entries(det_cell_id).into_iter().map(|e| e.commit_seq).collect();
     assert_eq!(wal_seqs, vec![6, 7, 8], "WAL snapshot must hold un-uploaded commits 6..=8");
@@ -2187,9 +2199,30 @@ async fn overlapped_wal_review_1031_safety_regressions() {
         replayed_local_epoch, 5,
         "3 replayed WAL commits on top of cold epoch 2 => local epoch 5 (< max_wal_seq 8)"
     );
-    // Review 1038 #5679: requesting `make_wal_durable` for an already-durable replayed commit
-    // before cold upload or any new local commit must succeed rather than fail on an empty queue.
-    det_up2.make_wal_durable(replayed_local_epoch).await.unwrap();
+    // Review 1038 #5679 & review 1039 #5682: requesting `make_wal_durable` for an already-durable
+    // replayed commit before cold upload or any new local commit must succeed immediately even
+    // when `[wal].max_bytes` is full.
+    tokio::time::timeout(Duration::from_secs(2), det_up2.make_wal_durable(replayed_local_epoch))
+        .await
+        .expect("already-durable replayed commit must not block on full WAL max_bytes")
+        .unwrap();
+    // Review 1039 #5680: overlapped WAL fast path must fall back while replayed WAL seq (8) >
+    // local epoch (5) so new writes cannot overwrite live WAL seq 6 before cold catch-up + Reset.
+    let seq6_p = vec![0x66u8; 4096];
+    let seq6_s: [&[u8]; 1] = [&seq6_p];
+    assert_eq!(
+        det_up2
+            .write_and_commit_wal_durable(
+                ExtentId::new(det_cell_id.id, 60),
+                &seq6_s,
+                Some(b"seq6"),
+                None,
+            )
+            .await
+            .unwrap(),
+        None,
+        "overlapped WAL fast path must fall back while max_wal_seq > replayed_local_epoch"
+    );
     det_up2.uploaded(replayed_local_epoch).await.unwrap();
     det_up2.detach_wal_if_caught_up().await.unwrap();
     assert_eq!(

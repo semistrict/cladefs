@@ -2923,10 +2923,43 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return Ok(());
         }
 
-        // Enforce optional `[wal].max_bytes` admission backpressure BEFORE calling
-        // `wal_head.begin_append()` or taking `wal_append_lock` so any pinning cell (including
-        // this cell's own attached-WAL detach) can flush and release old segments without deadlock.
-        if wal.max_bytes().is_some() {
+        // If startup recovery replayed WAL entries whose on-volume `commit_seq` exceeds the
+        // resulting local epoch (e.g. WAL seqs 6..=8 replayed onto cold epoch 2 as local epochs
+        // 3..=5), fence any NEW commit (`through > replayed_local`) until cold object storage
+        // acknowledges `replayed_local` and the old WAL attachment detaches + resets so appending
+        // local epoch `replayed_local + 1` can never overwrite a live WAL entry (review 1039 #5680).
+        let mismatched_replay_floor = self
+            .replayed_wal_map
+            .lock()
+            .unwrap()
+            .filter(|&(replayed_local, max_seq)| {
+                max_seq > replayed_local && through > replayed_local
+            })
+            .map(|(replayed_local, _)| replayed_local);
+        if let Some(replayed_local) = mismatched_replay_floor {
+            if self.progress().head_acknowledged < replayed_local
+                && !self.ask(replayed_local, Awaited::Uploaded)?
+            {
+                self.wait(&Waiting::For(Awaited::Uploaded, replayed_local)).await?;
+            }
+            self.detach_wal_if_caught_up().await?;
+            if self.replayed_wal_map.lock().unwrap().is_some_and(|(rl, ms)| ms > rl) {
+                return Err(Failure::msg(format!(
+                    "cannot append new WAL commit {through} while replayed WAL sequence mapping \
+                     (local {replayed_local}) is still attached"
+                )));
+            }
+        }
+
+        // Enforce optional `[wal].max_bytes` admission backpressure ONLY when this barrier must
+        // write new bytes to the WAL (already-synced commits on an attached WAL do not consume
+        // new WAL space; review 1039 #5682). Run BEFORE calling `wal_head.begin_append()` or
+        // taking `wal_append_lock` so any pinning cell (including this cell's own detach) can
+        // flush and release old segments without deadlock.
+        let need_wal_write = self.wal_synced_through.load(std::sync::atomic::Ordering::Acquire)
+            < through
+            || self.wal_head.get().is_none_or(|h| !h.is_ready_for_wal(wal.id()));
+        if need_wal_write && wal.max_bytes().is_some() {
             let mut wait_budget = std::pin::pin!(wal.wait_for_budget());
             loop {
                 let changed = self.changed.listen();
@@ -3043,8 +3076,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         let (dek, key_id) = (dek.as_ref(), *key_id);
                         let est_cap_bytes: u64 = match &cap.kind {
                             crate::cell::WalCaptureKind::Data { extents, frees, root, .. } => {
-                                let ext_bytes: u64 =
-                                    extents.iter().fold(0u64, |acc, &(_, l)| acc.saturating_add(l));
+                                let ext_bytes: u64 = extents.iter().fold(0u64, |acc, &(_, l)| {
+                                    acc.saturating_add(24).saturating_add(l)
+                                });
                                 let meta_bytes = (frees.len() as u64)
                                     .saturating_mul(16)
                                     .saturating_add(root.as_ref().map_or(0, |r| r.len() as u64))
@@ -3839,6 +3873,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return Err((crate::WriteCommitPhase::Commit, err));
         }
         if self.wal_cold_floor.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return Ok(None);
+        }
+        // Fall back to `make_wal_durable_with_hint` whenever a replayed WAL has on-volume
+        // `commit_seq > local_epoch` so cold catch-up + detach + Reset run before any new append
+        // (review 1039 #5680).
+        if self.replayed_wal_map.lock().unwrap().is_some_and(|(rl, ms)| ms > rl) {
             return Ok(None);
         }
         if wal.max_bytes().is_some_and(|max| wal.budget_used_bytes() >= max) {
@@ -6267,6 +6307,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if recovered_wal_synced > cold_acked {
                     self.wal_synced_through
                         .fetch_max(recovered_wal_synced, std::sync::atomic::Ordering::AcqRel);
+                    // When `<C>head.wal == Some(wal.id())` and every local commit through
+                    // `pending_through` is authenticated on this WAL (no cold floor needed),
+                    // `pending_through` is already WAL-durable immediately on open — even when
+                    // `[wal].max_bytes` is full (review 1039 #5682).
+                    if local_covered_by_wal {
+                        self.wal_durable_through
+                            .fetch_max(recovered_wal_synced, std::sync::atomic::Ordering::AcqRel);
+                        open_cell.note_wal_durable(recovered_wal_synced);
+                    }
                 }
                 if pending_through > cold_acked {
                     wal_head.note_replayed_through(pending_through);
