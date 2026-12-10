@@ -1978,6 +1978,10 @@ struct HydratingFlight {
     flight: Flight<Hydrated>,
 }
 
+/// The largest object, by its tail, whose whole-object GET a part's read waits for rather than
+/// fetching its part beside it (board 16968): no more than a few parts' transfer behind it.
+const WHOLE_WAITED_MAX: u64 = 4 * extent_frame::PART;
+
 /// Budget byte reservation for a whole-segment hydration GET (`Priority::Ahead`, board 15561):
 /// sized so at most ~2 whole-segment GETs run concurrently under the 32 MiB idle `Ahead` cap and
 /// new whole-segment GETs yield immediately when foreground `Demand` is active.
@@ -2565,6 +2569,12 @@ impl<B: Bucket> Fetcher<B> {
         if cache.holds_all(key) {
             return Ok(Hydrated::default());
         }
+        // Some of it kept or under way already, as a demand read's parts are: only what is missing,
+        // by range GETs that join what is under way, never the whole object again (board 16968:
+        // the base hydrator's whole-segment GETs fetched again each part a fork's boot had read).
+        if self.partly_had(cache, key) {
+            return self.fetch_ahead_range(key, 0..u64::MAX).await;
+        }
         let (flight, new, _guard) = self.join_hydrate(key);
         let res = land(flight).await?;
         // Only the flight leader reports written parts/bytes/gets so coalesced joiners never
@@ -2799,6 +2809,17 @@ impl<B: Bucket> Fetcher<B> {
             remaining = next_remaining;
         }
         Ok(total)
+    }
+
+    /// Whether any part of the object at `key` is kept in `cache`, or in a part's or a range's
+    /// flight: what a whole-object GET would fetch again.
+    fn partly_had(&self, cache: &Cache, key: &str) -> bool {
+        if cache.holds_any(key) {
+            return true;
+        }
+        let parts = self.shared.memory.parts.lock().unwrap();
+        parts.flights.keys().any(|(flown, _, _)| flown == key)
+            || parts.range_parts.keys().any(|(ranged, _)| ranged == key)
     }
 
     fn join_hydrate(&self, key: &str) -> (Flight<Hydrated>, bool, HydratingGuard<'_>) {
@@ -3657,6 +3678,27 @@ impl<B: Bucket> Fetching<B> {
             // completing; fall through to re-probe PartCache / issue a normal part fetch.
             let _ = done.await;
         }
+        // Likewise a whole-object GET of its object to come or under way, the base hydrator's or a
+        // small segment's warming, of an object small enough that waiting costs a few parts'
+        // transfer: waited for, promoted on demand, then PartCache probed below, rather than its
+        // part fetched again beside it (board 16968). Only of an object within the whole-GET
+        // ceiling, which never gives way to range GETs that would wait for this part's flight.
+        let ceiling = MAX_WHOLE_HYDRATE_BYTES.min(self.budgets.of(key).limits().bytes);
+        let whole = (tail.parts().frame.size() <= WHOLE_WAITED_MAX.min(ceiling)).then(|| {
+            let demand = (self.memory.parts.lock().unwrap().flights.get(&id))
+                .is_some_and(|w| w.priority == Priority::Demand);
+            let hydrating = self.memory.hydrating.lock().unwrap();
+            let entry = hydrating.get(key)?;
+            if demand && let Some(ticket) = entry.ticket {
+                entry.budget.promote(ticket);
+            }
+            Some(entry.flight.clone())
+        });
+        if let Some(whole) = whole.flatten() {
+            // Its failing, or the object gone, falls through to the part's own fetch below, which
+            // says so authoritatively.
+            let _ = land(whole).await;
+        }
         let (want_unpacked_for_cache, need_stored_for_cache) = self
             .memory
             .parts
@@ -4051,7 +4093,9 @@ impl<B: Bucket> Fetching<B> {
         self.memory.record_bucket_get(BucketGetKind::Whole, bytes.len() as u64);
         if (bytes.len() as u64) > cap {
             // Object exceeds the bounded whole-GET ceiling: drop the buffer and slot before
-            // falling back to bounded `MAX_COALESCED_BYTES` range GETs (review 372 #2211).
+            // falling back to bounded `MAX_COALESCED_BYTES` range GETs (review 372 #2211). No
+            // part's flight waits for this one then: they wait only for objects within the
+            // ceiling (board 16968), as these range GETs wait for them.
             drop(bytes);
             drop(slot);
             let helper = Fetcher { shared: Arc::clone(self), streams: Arc::default(), spawn: None };
@@ -7363,6 +7407,69 @@ mod tests {
             "corrupt whole-object GET must fail with Error::Corrupt"
         );
         assert!(!cache.holds(&bad_key, 0), "corrupt object must not be written to PartCache");
+    }
+
+    /// board 16968: `hydrate_object` of an object some of whose parts a demand read has already
+    /// fetched, or is fetching, fetches only the parts missing, joining the one in flight, never
+    /// the whole object again, as the base hydrator's whole-segment GETs did after a fork's boot
+    /// had read part of each segment.
+    #[test]
+    fn hydrate_object_of_an_object_partly_read_fetches_only_what_is_missing() {
+        let data = compressible_parts(6);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
+        let fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone())));
+        let mut reads = Reads::new();
+        let loc = location(6 * PART);
+
+        // Part 3 read and kept; part 1's read under way when the hydration begins.
+        let three = reads.read(&fetcher, loc.clone(), 3 * PART + 7, 64, Priority::Demand);
+        complete_all(&bucket, &mut reads);
+        assert_eq!(reads.result(three), Some(Ok(data[3 * PART as usize + 7..][..64].to_vec())));
+        assert!(cache.holds(KEY, 3));
+        let one = reads.read(&fetcher, loc, PART + 5, 64, Priority::Demand);
+        assert_eq!(bucket.waiting(), 1, "part 1's GET under way");
+        let f = fetcher.clone();
+        let (hydrated, _) = reads.spawned(async move { f.hydrate_object(KEY).await });
+        let asked = complete_all(&bucket, &mut reads);
+
+        assert!(cache.holds_all(KEY));
+        assert_eq!(reads.result(one), Some(Ok(data[PART as usize + 5..][..64].to_vec())));
+        let whole = format!("get {KEY} 0..{}", MAX_WHOLE_HYDRATE_BYTES + 1);
+        assert!(!asked.contains(&whole), "no whole-object GET: {asked:?}");
+        // Part 1's own GET, then parts 0, 2 and 4..=5 in ranges: no byte of parts 1 or 3 again.
+        let hydrated = hydrated.borrow().clone().unwrap().unwrap();
+        assert_eq!(hydrated.parts, 4, "parts 0, 2, 4 and 5: {asked:?}");
+        assert_eq!(asked.len(), 1 + hydrated.gets as usize, "{asked:?}");
+    }
+
+    /// board 16968: a part's read of a small object whose whole-object GET is under way waits for
+    /// it and reads the part from the cache it fills, rather than fetching the part beside it.
+    #[test]
+    fn a_part_read_beside_a_small_objects_whole_hydration_waits_for_it() {
+        let data = compressible_parts(3);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 32 * PART).unwrap());
+        let fetcher =
+            Rc::new(Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone())));
+        let mut reads = Reads::new();
+
+        // Its whole-object GET under way as a part of it is read: the read's tail GET, and no GET
+        // of the part's, which it reads from the cache the whole-object GET fills.
+        let f = fetcher.clone();
+        let (hydrated, _) = reads.spawned(async move { f.hydrate_object(KEY).await });
+        assert_eq!(bucket.waiting(), 1, "the whole-object GET");
+        let read = reads.read(&fetcher, location(3 * PART), 2 * PART + 9, 64, Priority::Demand);
+        let asked = complete_all(&bucket, &mut reads);
+        assert_eq!(reads.result(read), Some(Ok(data[2 * PART as usize + 9..][..64].to_vec())));
+        assert!(hydrated.borrow().clone().unwrap().is_ok());
+        assert!(cache.holds_all(KEY));
+        let whole = format!("get {KEY} 0..{}", MAX_WHOLE_HYDRATE_BYTES + 1);
+        assert!(asked.contains(&whole), "{asked:?}");
+        assert_eq!(asked.len(), 2, "the whole-object GET and the read's tail GET: {asked:?}");
     }
 
     /// board 15561: `fetch_ahead_range` merges adjacent missing parts into a single bounded range
