@@ -1,11 +1,12 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
 // Copyright 2026 The cladefs Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs's own: the extent-store [`Device`] abstraction, block-aligned transfer buffers
-//! ([`buffer::Buffer`], bounded by [`buffer::TransferBudget`]), extent identifiers and error types
-//! ([`ExtentId`], [`ExtentRange`], [`OpenExtents`]), and (under `fake-device`) the in-memory
-//! [`fake_device::FakeDevice`] test harness.
+//! Extent-store [`Device`] abstraction (adapted from Fuchsia's `storage_device`), block-aligned
+//! transfer buffers ([`buffer::Buffer`], bounded by [`buffer::TransferBudget`]), extent
+//! identifiers and error types ([`ExtentId`], [`ExtentRange`], [`OpenExtents`]), and (under
+//! `fake-device`) the in-memory [`fake_device::FakeDevice`] test harness.
 //!
 //! A device is an extent store (doc-4): data lives in extents named by cell and sequence number
 //! (`Device::cell`, `Device::next_sequence`), written while open until a barrier seals them and

@@ -1,15 +1,16 @@
+// Copyright 2021 The Fuchsia Authors. All rights reserved.
 // Copyright 2026 The cladefs Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! In-memory extent-store [`FakeDevice`] for tests: holds extents by ID
-// (backlog doc-4): it holds extents by ID, each as long as its furthest write, written once (until
-// the next barrier seals them) and only by their cell, frees them, and simulates a crash by undoing any of what happened
-// since the last barrier (writes and frees). It can record such crashes at random barriers
-// (`Crashes`), and count the round trips its reads would take to a store answering from afar
-// (`RoundTrips`). Unless told to be calm (`FakeDevice::calm`), it is as awkward as a store
-// (`Awkward`): its numbers start large and its floor jumps, and its requests take turns of the
-// executor to answer, in no order but what barriers keep.
+//! In-memory extent-store [`FakeDevice`] for tests (backlog doc-4): holds extents by ID, each as
+//! long as its furthest write, written once (until the next barrier seals them) and only by their
+//! cell, frees them, and simulates a crash by undoing everything since the last barrier (writes
+//! and frees). It can record such crashes at random barriers (`Crashes`), and count the round
+//! trips its reads would take to a store answering from afar (`RoundTrips`). Unless told to be
+//! calm (`FakeDevice::calm`), it is as awkward as a store (`Awkward`): its numbers start large
+//! and its floor jumps, and its requests take turns of the executor to answer, in no order but
+//! what barriers keep.
 
 use crate::Mutex;
 use crate::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
