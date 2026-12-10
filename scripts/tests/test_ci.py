@@ -772,8 +772,12 @@ class BazelAction(unittest.TestCase):
             curls = re.findall(r"curl [^\n]+(?:\\\n[^\n]+)*", text)
             self.assertTrue(curls, rel)
             for cmd in curls:
-                for flag in ["--retry ", "--retry-all-errors", "--connect-timeout ", "--max-time "]:
+                for flag in ["--retry ", "--retry-all-errors", "--retry-max-time ",
+                             "--connect-timeout ", "--max-time "]:
                     self.assertIn(flag, cmd, f"{rel}: {cmd}")
+                # Do not pass --retry-delay: it disables curl's exponential backoff and gave up
+                # after 10s during a 50s GitHub Releases 502/503/504 outage (run 48580225422).
+                self.assertNotIn("--retry-delay", cmd, f"{rel}: {cmd}")
 
     def test_install_bazelisk_reuses_verified_cache_and_recovers_from_corruption(self):
         import hashlib

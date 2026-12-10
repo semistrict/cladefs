@@ -18,7 +18,7 @@ prefix=${1:?usage: build.sh PREFIX}
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 
-curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 120 \
+curl -fsSL --retry 7 --retry-all-errors --retry-max-time 180 --connect-timeout 15 --max-time 120 \
     -o "$work/e2fsprogs.tar.xz" \
     "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v$version/e2fsprogs-$version.tar.xz"
 echo "$sha256  $work/e2fsprogs.tar.xz" | sha256sum -c -

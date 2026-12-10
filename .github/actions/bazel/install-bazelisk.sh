@@ -50,7 +50,9 @@ elif [[ ! -x "$bin_dir/bazel" ]] || ! verify_sha256 "$bin_dir/bazel" >/dev/null 
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   url="${CLADEFS_BAZELISK_URL:-https://github.com/bazelbuild/bazelisk/releases/download/${version}/bazelisk-${os}-${arch}}"
-  curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 120 \
+  # Omit --retry-delay so curl uses exponential backoff (1, 2, 4, 8, 16, 32, 64s = 127s)
+  # rather than a fixed short interval that exhausts retries during a ~60s GitHub 502/503/504 blip.
+  curl -fsSL --retry 7 --retry-all-errors --retry-max-time 180 --connect-timeout 15 --max-time 120 \
     "$url" -o "$tmp/bazelisk"
   verify_sha256 "$tmp/bazelisk"
   install -m 0755 "$tmp/bazelisk" "$cached_bin"
