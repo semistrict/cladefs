@@ -37,7 +37,15 @@ git submodule update --init gpl/unkernel
 
 ## Rebuilding `vmlinux` and `base.cpio` from Source
 
-From the repository root (on Linux x86-64 with the `unkernel` prerequisites documented in `gpl/unkernel/setup.sh`):
+From the repository root on Linux (hermetic Bazel target — downloads and caches pinned Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, and patched `wasm-ld` inside Bazel's cache; board 17009):
+
+```sh
+# Hermetic Bazel build of the Wasm64 Linux 7.3.4 DAX kernel (includes gpl/patches/):
+bazel build //gpl:unkernel-vmlinux-dax
+# Output: bazel-bin/gpl/out/vmlinux-dax/vmlinux
+```
+
+Alternatively, with manual host prerequisites documented in `gpl/unkernel/setup.sh`:
 
 ```sh
 # 1. Build the Wasm64 Linux 7.3.4 kernel with kwdax, XFS-DAX, and knfsd:

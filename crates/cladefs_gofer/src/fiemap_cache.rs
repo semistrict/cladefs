@@ -35,11 +35,16 @@ use cladefs_lisafs_guest::wire::{
 };
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Maximum extents cached for a single inode; more fragmented files fall back to guest `PRead`.
 const MAX_CACHED_EXTENTS: usize = 2048;
+
+/// Maximum total cached extents across all open inodes in one session (~4 MiB of `CachedExtent`
+/// entries; board 17007). Beyond this cap, uncached files cleanly fall back to guest `PRead` until
+/// open files close and release their cached extents.
+const MAX_TOTAL_CACHED_EXTENTS: usize = 131_072;
 
 /// Allowed `FIEMAP_EXTENT_*` flags for host-side direct-read bypass.
 /// Any bit outside this mask (e.g. `DELALLOC`, `UNKNOWN`, `ENCODED`, `DATA_INLINE`, `NOT_ALIGNED`)
@@ -151,15 +156,33 @@ struct InodeSlot {
     /// Lock ordering: NEVER acquired while holding `FiemapSessionState::table`.
     io_lock: RwLock<()>,
     cache: RwLock<CacheState>,
+    total_extents: Arc<AtomicUsize>,
 }
 
 impl InodeSlot {
-    fn new() -> Self {
-        Self { io_lock: RwLock::new(()), cache: RwLock::new(CacheState::Unloaded) }
+    fn new(total_extents: Arc<AtomicUsize>) -> Self {
+        Self { io_lock: RwLock::new(()), cache: RwLock::new(CacheState::Unloaded), total_extents }
+    }
+
+    fn set_cache_state(&self, next: CacheState) {
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if let CacheState::Cached(old) = std::mem::replace(&mut *cache, next) {
+            self.total_extents.fetch_sub(old.extents.len(), Ordering::AcqRel);
+        }
     }
 
     fn invalidate(&self) {
-        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = CacheState::Unloaded;
+        self.set_cache_state(CacheState::Unloaded);
+    }
+}
+
+impl Drop for InodeSlot {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.cache.write()
+            && let CacheState::Cached(old) = std::mem::replace(&mut *cache, CacheState::Unloaded)
+        {
+            self.total_extents.fetch_sub(old.extents.len(), Ordering::AcqRel);
+        }
     }
 }
 
@@ -190,6 +213,7 @@ pub struct FiemapSessionState {
     reader: Arc<dyn DaxHostReader>,
     max_message_size: AtomicU32,
     table: RwLock<FiemapTable>,
+    total_extents: Arc<AtomicUsize>,
     pread_bypass_hits: AtomicU64,
     pread_guest_fallbacks: AtomicU64,
     fiemap_fetches: AtomicU64,
@@ -203,6 +227,7 @@ impl FiemapSessionState {
             reader,
             max_message_size: AtomicU32::new(DEFAULT_MAX_MESSAGE_SIZE),
             table: RwLock::new(FiemapTable::default()),
+            total_extents: Arc::new(AtomicUsize::new(0)),
             pread_bypass_hits: AtomicU64::new(0),
             pread_guest_fallbacks: AtomicU64::new(0),
             fiemap_fetches: AtomicU64::new(0),
@@ -233,7 +258,7 @@ impl FiemapSessionState {
                 Arc::clone(&entry.slot)
             }
             None => {
-                let slot = Arc::new(InodeSlot::new());
+                let slot = Arc::new(InodeSlot::new(Arc::clone(&self.total_extents)));
                 table.inodes.insert(inode, InodeEntry { slot: Arc::clone(&slot), ref_count: 1 });
                 slot
             }
@@ -288,6 +313,25 @@ impl FiemapSessionState {
     }
 }
 
+fn try_reserve_extents(total: &AtomicUsize, add: usize) -> bool {
+    if add == 0 {
+        return true;
+    }
+    let mut cur = total.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(add) else {
+            return false;
+        };
+        if next > MAX_TOTAL_CACHED_EXTENTS {
+            return false;
+        }
+        match total.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 fn decrement_inode_ref(inodes: &mut HashMap<InodeKey, InodeEntry>, key: InodeKey) {
     if let Some(entry) = inodes.get_mut(&key) {
         entry.ref_count = entry.ref_count.saturating_sub(1);
@@ -334,11 +378,23 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
             CacheState::Unloaded
         );
         if needs_load {
+            if self.session.total_extents.load(Ordering::Acquire) >= MAX_TOTAL_CACHED_EXTENTS {
+                drop(_io);
+                self.session.pread_guest_fallbacks.fetch_add(1, Ordering::Relaxed);
+                return self.inner.call(MID_PREAD, payload);
+            }
             let loaded = self.fetch_full_fiemap(fd_id, meta.inode)?;
             let mut cache = meta.slot.cache.write().unwrap_or_else(|e| e.into_inner());
             if matches!(*cache, CacheState::Unloaded) {
                 *cache = match loaded {
-                    Some(map) => CacheState::Cached(map),
+                    Some(map) => {
+                        let count = map.extents.len();
+                        if try_reserve_extents(&self.session.total_extents, count) {
+                            CacheState::Cached(map)
+                        } else {
+                            CacheState::Unloaded
+                        }
+                    }
                     None => CacheState::Unbypassable,
                 };
             }
@@ -445,7 +501,11 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
             if preserve {
                 self.session.pwrite_inplace_preserved.fetch_add(1, Ordering::Relaxed);
             } else {
-                *cache = CacheState::Unloaded;
+                if let CacheState::Cached(old) =
+                    std::mem::replace(&mut *cache, CacheState::Unloaded)
+                {
+                    meta.slot.total_extents.fetch_sub(old.extents.len(), Ordering::AcqRel);
+                }
                 self.session.pwrite_invalidations.fetch_add(1, Ordering::Relaxed);
             }
         } else {

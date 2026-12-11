@@ -89,6 +89,7 @@ enum VmCommand {
     VsockConnect { port: u32, timeout: Duration, reply: mpsc::Sender<io::Result<VsockStream>> },
     VsockAction(VsockAction),
     CommitDax { reply: mpsc::Sender<Result<()>> },
+    SaveWasmCache,
     Stop { commit_dax: bool, reply: mpsc::Sender<Result<Option<ExitResult>>> },
 }
 
@@ -348,6 +349,17 @@ impl UnkernelVm {
         tty::connect_tcp_via_stream(stream, tcp_port, Some(deadline))
     }
 
+    /// Schedules an asynchronous, non-blocking write of `VmConfig::wasm_cache` if this boot did
+    /// not hit the cache and the cache file does not exist yet (board 17010).
+    ///
+    /// Called once the guest reaches readiness so subsequent concurrent sandboxes on the same host
+    /// can hit the shared cache immediately instead of waiting for the first sandbox to stop.
+    pub fn save_wasm_cache_if_missing(&self) {
+        if !self.used_wasm_cache && self.exit_result().is_none() {
+            self.wake.push(VmCommand::SaveWasmCache);
+        }
+    }
+
     /// Commits all attached writable DAX devices on the VM thread and returns any error.
     pub fn commit_dax(&self) -> Result<()> {
         if let Some(ex) = self.exit_result() {
@@ -434,6 +446,7 @@ struct WasmCacheTarget {
     path: PathBuf,
     key: WasmCacheKey,
     used_cache: bool,
+    saved: bool,
 }
 
 struct InitVmOutput {
@@ -452,14 +465,14 @@ fn run_vm_thread(
     boot_tx: mpsc::Sender<Result<(String, TerminateHandle, bool)>>,
 ) {
     let init_res = init_vm(config, Arc::clone(&wake), Arc::clone(&exit_shared));
-    let InitVmOutput { state_rc, module, inst, fingerprint, terminate, wasm_cache } = match init_res
-    {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = boot_tx.send(Err(err));
-            return;
-        }
-    };
+    let InitVmOutput { state_rc, module, inst, fingerprint, terminate, mut wasm_cache } =
+        match init_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = boot_tx.send(Err(err));
+                return;
+            }
+        };
     let used_wasm_cache = wasm_cache.as_ref().is_some_and(|c| c.used_cache);
 
     if boot_tx.send(Ok((fingerprint, terminate, used_wasm_cache))).is_err() {
@@ -542,6 +555,35 @@ fn run_vm_thread(
                         st.dax.commit_all(&st.mem)
                     };
                     let _ = reply.send(res);
+                }
+                VmCommand::SaveWasmCache => {
+                    if let Some(cache) = wasm_cache.as_mut()
+                        && !cache.used_cache
+                        && !cache.saved
+                        && !cache.path.exists()
+                    {
+                        match module.serialize() {
+                            Ok(serialized) if !serialized.is_empty() => {
+                                if let Err(err) = wasm_cache::save(
+                                    &cache.path,
+                                    cache.key,
+                                    v8_wasm::v8_version(),
+                                    &serialized,
+                                ) {
+                                    log::warn!(
+                                        "unkernel_host: failed to write wasm cache {}: {err}",
+                                        cache.path.display()
+                                    );
+                                } else {
+                                    cache.saved = true;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                log::warn!("unkernel_host: failed to serialize wasm module: {err}");
+                            }
+                        }
+                    }
                 }
                 VmCommand::Stop { commit_dax, reply } => {
                     let mut st = state_rc.borrow_mut();
@@ -649,6 +691,15 @@ fn run_vm_thread(
         let iso = state_rc.borrow().iso.clone();
         iso.pump();
 
+        // 5b. Opportunistically reclaim clean private DAX pages off the fsync path (board 17007).
+        if state_rc.borrow().exit_result.is_none() {
+            let mut guard = state_rc.borrow_mut();
+            let st = &mut *guard;
+            if let Err(err) = st.dax.maybe_reclaim_all(&st.mem) {
+                log::warn!("unkernel_host: DAX private-page reclaim failed: {err:#}");
+            }
+        }
+
         // 6. Exit once the kernel has stopped or exited.
         if state_rc.borrow().exit_result.is_some() {
             // One final pump so all `STACK_DROPPED` rejections finish unwinding.
@@ -691,6 +742,7 @@ fn run_vm_thread(
     let final_exit = state_rc.borrow().exit_result.clone();
     if let Some(cache) = wasm_cache
         && !cache.used_cache
+        && !cache.saved
         && final_exit.as_ref().is_some_and(|ex| ex.kind == ExitKind::Stopped)
     {
         match module.serialize() {
@@ -739,11 +791,19 @@ fn init_vm(
                 let (m, used_cache) = iso
                     .deserialize_or_compile_module(&config.kernel_wasm, &cached_bytes)
                     .context("deserializing or compiling unkernel.wasm")?;
-                (m, Some(WasmCacheTarget { path: cache_path, key, used_cache }))
+                (m, Some(WasmCacheTarget { path: cache_path, key, used_cache, saved: false }))
             } else {
                 let m =
                     iso.compile_module(&config.kernel_wasm).context("compiling unkernel.wasm")?;
-                (m, Some(WasmCacheTarget { path: cache_path, key, used_cache: false }))
+                (
+                    m,
+                    Some(WasmCacheTarget {
+                        path: cache_path,
+                        key,
+                        used_cache: false,
+                        saved: false,
+                    }),
+                )
             }
         }
         None => {

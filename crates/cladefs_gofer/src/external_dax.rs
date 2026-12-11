@@ -16,13 +16,13 @@ use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::{CellId, MappingContents, WindowMapping, slabs};
 use cladefs_wire::{CellClient, CustomStage, DaemonConnection, DaemonDevice};
 use extent_device::DeviceHolder;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use unkernel_host::{
     DAX_DEFAULT_BASE, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxDevice,
@@ -33,17 +33,68 @@ use v8_wasm::{DaxOptions, Isolate, WasmMemory};
 /// Maximum blocks per `BlockDevice` extent (512 * 4 KiB = 2 MiB, matching `cladefsd` `F_DISK`).
 const MAX_EXTENT_BLOCKS: u32 = 512;
 
+/// Default cap on anonymous/private DAX pages retained in `cladefs-gofer` before clean private
+/// pages are reclaimed back to `PROT_NONE` (board 17007). Set to `0` to disable reclaim.
+pub const DEFAULT_DAX_PRIVATE_MIB: u64 = 64;
+
 /// Demand-fault coalescing window size (64 KiB).
 const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
+
+fn zeroed_atomic_u8_slice(len: usize) -> Box<[AtomicU8]> {
+    const _: () = assert!(
+        std::mem::size_of::<AtomicU8>() == std::mem::size_of::<u8>()
+            && std::mem::align_of::<AtomicU8>() == std::mem::align_of::<u8>()
+    );
+    let raw: Box<[u8]> = vec![0u8; len].into_boxed_slice();
+    let ptr = Box::into_raw(raw) as *mut [AtomicU8];
+    // SAFETY: `AtomicU8` has identical size and alignment to `u8`, all-zero bytes represent
+    // `AtomicU8::new(0)`, and `vec![0u8; len]` uses `alloc_zeroed` so untouched pages consume
+    // zero physical RSS.
+    unsafe { Box::from_raw(ptr) }
+}
+
+fn zeroed_atomic_u32_slice(len: usize) -> Box<[AtomicU32]> {
+    const _: () = assert!(
+        std::mem::size_of::<AtomicU32>() == std::mem::size_of::<u32>()
+            && std::mem::align_of::<AtomicU32>() == std::mem::align_of::<u32>()
+    );
+    let raw: Box<[u32]> = vec![0u32; len].into_boxed_slice();
+    let ptr = Box::into_raw(raw) as *mut [AtomicU32];
+    // SAFETY: `AtomicU32` has identical size and alignment to `u32`, all-zero bytes represent
+    // `AtomicU32::new(0)`, and `vec![0u32; len]` uses `alloc_zeroed` so untouched pages consume
+    // zero physical RSS.
+    unsafe { Box::from_raw(ptr) }
+}
 
 #[derive(Default)]
 struct StageState {
     /// Host pages currently backed by a shared `cladefsd` arena FD (`hp_idx = window_off / host_ps`).
     mapped_hps: HashMap<u64, PhysLocation>,
     /// Host pages holding private anonymous/COW bytes (never overwritten by `STAGE_MAP` until
-    /// explicitly released on `Private::End` or cleared before a fresh `map_many_warm`).
+    /// explicitly released on `Private::End`, cleared before a fresh `map_many_warm`, or
+    /// reclaimed back to `PROT_NONE` by `reclaim_private_pages`).
     private_hps: HashSet<u64>,
+    /// Insertion-order FIFO queue of private host pages for bounded-memory reclaim (board 17007).
+    private_order: VecDeque<u64>,
     released: bool,
+}
+
+impl StageState {
+    fn insert_private(&mut self, hp_idx: u64) {
+        if self.private_hps.insert(hp_idx) {
+            self.private_order.push_back(hp_idx);
+        }
+    }
+
+    fn remove_private(&mut self, hp_idx: u64) {
+        self.private_hps.remove(&hp_idx);
+    }
+
+    fn clear_all(&mut self) {
+        self.mapped_hps.clear();
+        self.private_hps.clear();
+        self.private_order.clear();
+    }
 }
 
 /// Executes a hardware atomic read-modify-write directly at `dest` that adds zero, guaranteeing a
@@ -165,6 +216,9 @@ struct ExternalDaxState {
     dirty_list: Box<[AtomicU32]>,
     dirty_count: Box<AtomicU32>,
     dirty_cap: u32,
+    /// Approximate count of private anonymous/COW host pages tracked in `stage.state.private_hps`,
+    /// checked lock-free by `maybe_reclaim` between VM turns (board 17007).
+    private_hp_count: AtomicUsize,
     stage: OnceLock<Arc<GoferCustomStage>>,
     /// Serializes demand faults, commits, and discards, and retains dirty 4 KiB disk page offsets
     /// across failed `blocks.write` / `blocks.flush` calls so a retried `fsync` never drops
@@ -203,6 +257,47 @@ struct GoferCustomStage {
 }
 
 impl GoferCustomStage {
+    fn sync_private_count(&self, st: &StageState) {
+        if let Some(dax) = self.dax.upgrade() {
+            dax.private_hp_count.store(st.private_hps.len(), Ordering::Release);
+        }
+    }
+
+    fn note_private_range(&self, dax: &ExternalDaxState, offset: u64, len: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.released {
+            return;
+        }
+        let host_ps = self.host_ps;
+        let mut hp = (offset / host_ps) * host_ps;
+        let end = offset.saturating_add(len).min(self.window_len);
+        while hp < end {
+            st.insert_private(hp / host_ps);
+            hp = hp.saturating_add(host_ps);
+        }
+        dax.private_hp_count.store(st.private_hps.len(), Ordering::Release);
+    }
+
+    fn note_private_disk_pages(&self, dax: &ExternalDaxState, disk_offs: &[u64]) {
+        if disk_offs.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.released {
+            return;
+        }
+        let host_ps = self.host_ps;
+        let mut prev_hp = u64::MAX;
+        for &off in disk_offs {
+            let hp_idx = off / host_ps;
+            if hp_idx != prev_hp {
+                st.insert_private(hp_idx);
+                prev_hp = hp_idx;
+            }
+        }
+        dax.private_hp_count.store(st.private_hps.len(), Ordering::Release);
+    }
+
     fn clear_private_ranges(&self, ranges: impl IntoIterator<Item = (u64, u64)>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let host_ps = self.host_ps;
@@ -210,10 +305,11 @@ impl GoferCustomStage {
             let mut hp = offset;
             let end = offset.saturating_add(len).min(self.window_len);
             while hp < end {
-                st.private_hps.remove(&(hp / host_ps));
+                st.remove_private(hp / host_ps);
                 hp = hp.saturating_add(host_ps);
             }
         }
+        self.sync_private_count(&st);
     }
 
     fn mapped_mask(&self, window_offset: u64, count_hp: usize) -> Vec<bool> {
@@ -240,7 +336,8 @@ impl GoferCustomStage {
             ptr::write_bytes(dax.base_ptr.add(dst), 0, zero_len);
         }
         st.mapped_hps.remove(&hp_idx);
-        st.private_hps.insert(hp_idx);
+        st.insert_private(hp_idx);
+        dax.private_hp_count.store(st.private_hps.len(), Ordering::Release);
     }
 
     fn revoke_all_mappings_locked(&self, dax: &ExternalDaxState, st: &mut StageState) {
@@ -280,8 +377,8 @@ impl GoferCustomStage {
             }
         }
         drop(alive);
-        st.mapped_hps.clear();
-        st.private_hps.clear();
+        st.clear_all();
+        dax.private_hp_count.store(0, Ordering::Release);
     }
 
     fn map_locked(
@@ -375,15 +472,16 @@ impl GoferCustomStage {
                 force_cow_break(dest, host_ps, self.read_only)?;
                 st.mapped_hps.remove(&hp_idx);
                 if matches!(private, Private::Keep) {
-                    st.private_hps.insert(hp_idx);
+                    st.insert_private(hp_idx);
                 } else {
-                    st.private_hps.remove(&hp_idx);
+                    st.remove_private(hp_idx);
                 }
             } else if matches!(private, Private::End) {
-                st.private_hps.remove(&hp_idx);
+                st.remove_private(hp_idx);
             }
             hp += host_ps;
         }
+        dax.private_hp_count.store(st.private_hps.len(), Ordering::Release);
         Ok(())
     }
 }
@@ -432,8 +530,7 @@ impl CustomStage for GoferCustomStage {
         if let Some(dax) = self.dax.upgrade() {
             self.revoke_all_mappings_locked(&dax, &mut st);
         } else {
-            st.mapped_hps.clear();
-            st.private_hps.clear();
+            st.clear_all();
         }
     }
 
@@ -443,8 +540,7 @@ impl CustomStage for GoferCustomStage {
         if let Some(dax) = self.dax.upgrade() {
             self.revoke_all_mappings_locked(&dax, &mut st);
         } else {
-            st.mapped_hps.clear();
-            st.private_hps.clear();
+            st.clear_all();
         }
     }
 
@@ -580,6 +676,10 @@ impl ExternalDaxState {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("mmap(MAP_ANON, {len}) at disk {disk_at:#x}"));
         }
+        drop(alive);
+        if let Some(stage) = self.stage.get() {
+            stage.note_private_range(self, disk_at, len);
+        }
         Ok(())
     }
 
@@ -623,6 +723,10 @@ impl ExternalDaxState {
                 return Err(std::io::Error::last_os_error())
                     .with_context(|| format!("mprotect(RO) at disk {hp:#x}"));
             }
+        }
+        drop(alive);
+        if let Some(stage) = self.stage.get() {
+            stage.note_private_range(self, hp, host_ps);
         }
         self.set_host_page_clean(hp);
         Ok(())
@@ -757,11 +861,16 @@ impl ExternalDaxState {
     /// Writes every newly-dirtied PFN plus any previously failed/unflushed dirty disk pages in
     /// `pending_dirty` to `BlockDevice` and flushes them. Only clears `pending_dirty` after both
     /// all writes and `flush` succeed so a retried `fsync` never drops unwritten dirty pages.
+    ///
+    /// Fast path: when `pending_dirty` is empty (the common case), sorts/dedups into `scratch`
+    /// with zero `BTreeSet` node allocations, spilling into `pending_dirty` only if an error
+    /// occurs (board 17008).
     fn commit_dirty_pages_with<W, F>(
         &self,
         pending_dirty: &mut BTreeSet<u64>,
         new_pfns: &[u32],
         disk_size: u64,
+        scratch: &mut Vec<u64>,
         mut write_run: W,
         mut flush: F,
     ) -> Result<()>
@@ -769,46 +878,225 @@ impl ExternalDaxState {
         W: FnMut(u64, &[u8]) -> Result<()>,
         F: FnMut() -> Result<()>,
     {
-        for &pfn in new_pfns {
-            let lin = self.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
-            if lin >= self.phys_base {
-                let disk_off = lin - self.phys_base;
-                if disk_off < disk_size {
-                    pending_dirty.insert(disk_off);
+        scratch.clear();
+        let had_pending = !pending_dirty.is_empty();
+        if had_pending {
+            for &pfn in new_pfns {
+                let lin = self.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
+                if lin >= self.phys_base {
+                    let disk_off = lin - self.phys_base;
+                    if disk_off < disk_size {
+                        pending_dirty.insert(disk_off);
+                    }
                 }
             }
-        }
-        if pending_dirty.is_empty() {
-            return Ok(());
+            if pending_dirty.is_empty() {
+                return Ok(());
+            }
+            scratch.extend(pending_dirty.iter().copied());
+        } else {
+            for &pfn in new_pfns {
+                let lin = self.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
+                if lin >= self.phys_base {
+                    let disk_off = lin - self.phys_base;
+                    if disk_off < disk_size {
+                        scratch.push(disk_off);
+                    }
+                }
+            }
+            if scratch.is_empty() {
+                return Ok(());
+            }
+            scratch.sort_unstable();
+            scratch.dedup();
         }
 
-        let dirty_disk_pages: Vec<u64> = pending_dirty.iter().copied().collect();
-        let mut idx = 0;
-        while idx < dirty_disk_pages.len() {
-            let start_off = dirty_disk_pages[idx];
-            let mut end_off = start_off + DAX_PAGE_SIZE;
-            idx += 1;
-            while idx < dirty_disk_pages.len()
-                && dirty_disk_pages[idx] == end_off
-                && (end_off - start_off) < (512 * DAX_PAGE_SIZE)
-            {
-                end_off += DAX_PAGE_SIZE;
+        let io_res = (|| -> Result<()> {
+            let mut idx = 0;
+            while idx < scratch.len() {
+                let start_off = scratch[idx];
+                let mut end_off = start_off + DAX_PAGE_SIZE;
                 idx += 1;
+                while idx < scratch.len()
+                    && scratch[idx] == end_off
+                    && (end_off - start_off) < (512 * DAX_PAGE_SIZE)
+                {
+                    end_off += DAX_PAGE_SIZE;
+                    idx += 1;
+                }
+                let len = (end_off - start_off).min(disk_size - start_off) as usize;
+                let src = (self.phys_base + start_off) as usize;
+                // SAFETY: `[src..src+len]` is mapped RW inside our exclusive DAX window and
+                // quiesced by `begin_dax_commit`.
+                let slice = unsafe { std::slice::from_raw_parts(self.base_ptr.add(src), len) };
+                write_run(start_off, slice)?;
             }
-            let len = (end_off - start_off).min(disk_size - start_off) as usize;
-            let src = (self.phys_base + start_off) as usize;
-            // SAFETY: `[src..src+len]` is mapped RW inside our exclusive DAX window and quiesced
-            // by `begin_dax_commit`.
-            let slice = unsafe { std::slice::from_raw_parts(self.base_ptr.add(src), len) };
-            write_run(start_off, slice)?;
+            flush()
+        })();
+        if let Err(err) = io_res {
+            if !had_pending {
+                pending_dirty.extend(scratch.iter().copied());
+            }
+            return Err(err);
         }
-        flush()?;
-        for &off in &dirty_disk_pages {
+
+        for &off in scratch.iter() {
             if let Some(pfn) = self.dax_pfn_for_disk_off(off) {
                 self.state_table[pfn].store(1, Ordering::Release);
             }
         }
+        if let Some(stage) = self.stage.get() {
+            // Every written page broke `MAP_PRIVATE` COW into an anonymous physical page; record
+            // its host page so `reclaim_private_pages` can release it once over budget (board 17007).
+            stage.note_private_disk_pages(self, scratch);
+        }
         pending_dirty.clear();
+        Ok(())
+    }
+
+    fn is_host_page_dirty(&self, hp_idx: u64, pending_dirty: &BTreeSet<u64>) -> bool {
+        let hp = hp_idx * self.host_ps;
+        let sub_pages = self.host_ps / DAX_PAGE_SIZE;
+        for i in 0..sub_pages {
+            let off = hp + i * DAX_PAGE_SIZE;
+            if pending_dirty.contains(&off) {
+                return true;
+            }
+            if let Some(pfn) = self.dax_pfn_for_disk_off(off)
+                && self.state_table[pfn].load(Ordering::Acquire) == 2
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reclaims clean private anonymous/COW DAX host pages down to `target_hps`, unmapping them
+    /// back to `PROT_NONE` so Linux releases their physical RAM immediately (board 17007).
+    ///
+    /// Runs between VM turns off the `fsync` reply path. Any subsequent guest or host `FIEMAP`
+    /// read demand-faults the page back zero-copy from `cladefsd`'s shared read-only arenas.
+    fn reclaim_private_pages<Q>(&self, target_hps: usize, mut quiesce: Q) -> Result<()>
+    where
+        Q: FnMut(),
+    {
+        let Some(stage) = self.stage.get() else {
+            return Ok(());
+        };
+        let pending_dirty = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let host_ps = self.host_ps;
+        let mut evict_hps: Vec<u64> = Vec::new();
+        let mut arena_unmap_hps: Vec<u64> = Vec::new();
+
+        {
+            let mut st = stage.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.released || st.private_hps.len() <= target_hps {
+                self.private_hp_count.store(st.private_hps.len(), Ordering::Release);
+                return Ok(());
+            }
+            let scan_limit = st.private_order.len();
+            let mut live_remaining = st.private_hps.len();
+            for _ in 0..scan_limit {
+                if live_remaining <= target_hps {
+                    break;
+                }
+                let Some(hp_idx) = st.private_order.pop_front() else {
+                    break;
+                };
+                if !st.private_hps.contains(&hp_idx) {
+                    continue;
+                }
+                if self.is_host_page_dirty(hp_idx, &pending_dirty) {
+                    st.private_order.push_back(hp_idx);
+                    continue;
+                }
+                // Keep `hp_idx` in `st.private_hps` until after `client.unmap` finishes so no
+                // concurrent `STAGE_MAP`/`STAGE_REMAP` can reinstall an arena VMA on it before
+                // `map_prot_none` runs below.
+                if st.mapped_hps.contains_key(&hp_idx) {
+                    arena_unmap_hps.push(hp_idx);
+                }
+                evict_hps.push(hp_idx);
+                live_remaining = live_remaining.saturating_sub(1);
+            }
+        }
+
+        if evict_hps.is_empty() {
+            return Ok(());
+        }
+        evict_hps.sort_unstable();
+        evict_hps.dedup();
+
+        let sub_pages = host_ps / DAX_PAGE_SIZE;
+        for &hp_idx in &evict_hps {
+            let hp = hp_idx * host_ps;
+            for i in 0..sub_pages {
+                if let Some(pfn) = self.dax_pfn_for_disk_off(hp + i * DAX_PAGE_SIZE) {
+                    self.state_table[pfn].store(0, Ordering::Release);
+                }
+            }
+        }
+        quiesce();
+
+        if !arena_unmap_hps.is_empty() {
+            arena_unmap_hps.sort_unstable();
+            arena_unmap_hps.dedup();
+            let mut i = 0;
+            while i < arena_unmap_hps.len() {
+                let start_hp = arena_unmap_hps[i];
+                let mut end_hp = start_hp + 1;
+                i += 1;
+                while i < arena_unmap_hps.len() && arena_unmap_hps[i] == end_hp {
+                    end_hp += 1;
+                    i += 1;
+                }
+                let start = start_hp * host_ps;
+                let len = (end_hp - start_hp) * host_ps;
+                if let Err(err) = self.client.unmap(start, len) {
+                    // Put evicted pages back in `private_order` since we didn't unmap them.
+                    let mut st = stage.state.lock().unwrap_or_else(|e| e.into_inner());
+                    for &hp_idx in &evict_hps {
+                        if st.private_hps.contains(&hp_idx) {
+                            st.private_order.push_back(hp_idx);
+                        }
+                    }
+                    self.private_hp_count.store(st.private_hps.len(), Ordering::Release);
+                    bail!("reclaim client.unmap({start:#x}, {len}): {err}");
+                }
+            }
+        }
+
+        // Strict lock order: `fault_lock` (held) -> `stage.state` -> `read_guard.write()`.
+        let mut st = stage.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.released {
+            self.private_hp_count.store(0, Ordering::Release);
+            return Ok(());
+        }
+        let _rguard = self.read_guard.write().unwrap_or_else(|e| e.into_inner());
+        for &hp_idx in &evict_hps {
+            st.remove_private(hp_idx);
+            st.mapped_hps.remove(&hp_idx);
+            let hp = hp_idx * host_ps;
+            for i in 0..sub_pages {
+                if let Some(pfn) = self.dax_pfn_for_disk_off(hp + i * DAX_PAGE_SIZE) {
+                    self.state_table[pfn].store(0, Ordering::Release);
+                }
+            }
+        }
+        let mut i = 0;
+        while i < evict_hps.len() {
+            let start_hp = evict_hps[i];
+            let mut end_hp = start_hp + 1;
+            i += 1;
+            while i < evict_hps.len() && evict_hps[i] == end_hp {
+                end_hp += 1;
+                i += 1;
+            }
+            let start = start_hp * host_ps;
+            let len = (end_hp - start_hp) * host_ps;
+            self.map_prot_none(start, len)?;
+        }
+        self.private_hp_count.store(st.private_hps.len(), Ordering::Release);
         Ok(())
     }
 
@@ -869,6 +1157,10 @@ impl ExternalDaxState {
                 }
             }
             self.map_prot_none(full_start, full_end - full_start)?;
+            drop(_rguard);
+            if let Some(stage) = self.stage.get() {
+                stage.clear_private_ranges([(full_start, full_end - full_start)]);
+            }
         }
 
         // Partition sub-host-page edge ranges so each edge lies within a single host page.
@@ -969,9 +1261,11 @@ pub struct ExternalDaxDisk {
     phys_base: u64,
     read_only: bool,
     host_ps: u64,
+    max_private_bytes: u64,
     state: Option<Arc<ExternalDaxState>>,
     reader_slot: Arc<RwLock<Option<Weak<ExternalDaxState>>>>,
     commit_pfns: Vec<u32>,
+    commit_disk_pages: Vec<u64>,
 }
 
 impl ExternalDaxDisk {
@@ -1015,10 +1309,18 @@ impl ExternalDaxDisk {
             phys_base: DAX_DEFAULT_BASE,
             read_only,
             host_ps,
+            max_private_bytes: DEFAULT_DAX_PRIVATE_MIB * 1024 * 1024,
             state: None,
             reader_slot: Arc::new(RwLock::new(None)),
             commit_pfns: Vec::new(),
+            commit_disk_pages: Vec::new(),
         })
+    }
+
+    /// Sets the cap (in bytes) on anonymous/private DAX pages retained in this process before
+    /// clean private pages are reclaimed back to `PROT_NONE` (board 17007). `0` disables reclaim.
+    pub fn set_max_private_bytes(&mut self, max_private_bytes: u64) {
+        self.max_private_bytes = max_private_bytes;
     }
 
     /// Returns a cloneable [`ExternalDaxReader`] backed by this disk's live DAX window.
@@ -1049,6 +1351,10 @@ impl DaxDevice for ExternalDaxDisk {
 
     fn read_only(&self) -> bool {
         self.read_only
+    }
+
+    fn atomic_commit(&self) -> bool {
+        true
     }
 
     fn create_memory(
@@ -1122,8 +1428,10 @@ impl DaxDevice for ExternalDaxDisk {
         let dax_bytes =
             layout.total_bytes.checked_sub(layout.ram_limit).context("total_bytes < ram_limit")?;
         let state_len = (dax_bytes / DAX_PAGE_SIZE) as usize;
-        let dirty_cap =
-            ((layout.window_len / DAX_PAGE_SIZE) * 2).clamp(1024, u32::MAX as u64) as u32;
+        // Each dirty 4 KiB PFN is appended to `dirty_list` at most once per commit epoch via
+        // atomic `1 -> 2` CAS in V8's `fast_wp_dirty_list`. Allocate lazily via `alloc_zeroed` so
+        // untouched disk capacity consumes zero physical RSS (board 17007).
+        let dirty_cap = (layout.window_len / DAX_PAGE_SIZE).clamp(1024, u32::MAX as u64) as u32;
 
         let state = Arc::new(ExternalDaxState {
             client: Arc::clone(client),
@@ -1134,10 +1442,11 @@ impl DaxDevice for ExternalDaxDisk {
             disk_size: self.disk_size,
             host_ps: self.host_ps,
             read_only: self.read_only,
-            state_table: (0..state_len).map(|_| AtomicU8::new(0)).collect(),
-            dirty_list: (0..dirty_cap as usize).map(|_| AtomicU32::new(0)).collect(),
+            state_table: zeroed_atomic_u8_slice(state_len),
+            dirty_list: zeroed_atomic_u32_slice(dirty_cap as usize),
             dirty_count: Box::new(AtomicU32::new(0)),
             dirty_cap,
+            private_hp_count: AtomicUsize::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::new(BTreeSet::new()),
             fatal_err: Mutex::new(None),
@@ -1199,7 +1508,9 @@ impl DaxDevice for ExternalDaxDisk {
         let max_unique_dirty = (state.disk_size / DAX_PAGE_SIZE) as usize;
         let cap = (state.dirty_cap as usize).max(max_unique_dirty);
         if self.commit_pfns.len() < cap {
-            self.commit_pfns.resize(cap, 0);
+            // Allocate lazily with `vec![0u32; cap]` (`alloc_zeroed`) rather than `resize` so
+            // untouched tail pages never fault into physical RSS on large cells (board 17007).
+            self.commit_pfns = vec![0u32; cap];
         }
         let total = mem.begin_dax_commit(&mut self.commit_pfns[..cap]);
         if total > cap {
@@ -1216,6 +1527,7 @@ impl DaxDevice for ExternalDaxDisk {
             &mut pending_dirty,
             &self.commit_pfns[..total],
             disk_size,
+            &mut self.commit_disk_pages,
             |start_off, slice| {
                 state
                     .blocks
@@ -1226,6 +1538,33 @@ impl DaxDevice for ExternalDaxDisk {
         );
         mem.end_dax_commit();
         write_res
+    }
+
+    fn maybe_reclaim(&mut self, mem: &WasmMemory) -> Result<()> {
+        if self.read_only || self.max_private_bytes == 0 {
+            return Ok(());
+        }
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        let dirty_bytes = u64::from(state.dirty_count.load(Ordering::Relaxed)) * DAX_PAGE_SIZE;
+        let private_bytes = (state.private_hp_count.load(Ordering::Acquire) as u64) * self.host_ps;
+        if dirty_bytes <= self.max_private_bytes && private_bytes <= self.max_private_bytes {
+            return Ok(());
+        }
+        if dirty_bytes > self.max_private_bytes {
+            self.commit(mem, self.disk_size)?;
+        }
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        let private_bytes = (state.private_hp_count.load(Ordering::Acquire) as u64) * self.host_ps;
+        if private_bytes > self.max_private_bytes {
+            let target_bytes = (self.max_private_bytes / 4) * 3;
+            let target_hps = (target_bytes / self.host_ps) as usize;
+            state.reclaim_private_pages(target_hps, || mem.quiesce_dax())?;
+        }
+        Ok(())
     }
 
     fn unmap(&mut self, mem: &WasmMemory, offset: u64, len: u64) -> Result<()> {
