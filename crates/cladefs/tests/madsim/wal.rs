@@ -1558,8 +1558,9 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
     async fn wait_host_ready(host: u8) -> String {
         for _ in 0..100 {
             let mut client = connect(host).await;
-            if let Ok(resp) =
-                client.get_stats(GetStatsRequest { leave_out_vms: true, ..Default::default() }).await
+            if let Ok(resp) = client
+                .get_stats(GetStatsRequest { leave_out_vms: true, ..Default::default() })
+                .await
             {
                 return resp.into_inner().wal_id;
             }
@@ -1636,10 +1637,11 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
     forget_daemon(nodes[0].id());
     drop(writer);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let head = bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
-        .await
-        .unwrap()
-        .unwrap();
+    let head =
+        bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(head.wal, None, "Ordered commit must never attach <C>head.wal");
 
     node_local::start(nodes[0].id());
@@ -1852,6 +1854,12 @@ async fn ordered_auto_local_wal_releases_on_local_durable_during_bucket_outage()
     let daemon = crate::daemon_on(nodes[0].id()).expect("daemon live");
     let wal = daemon.wal().expect("auto-local WAL open");
     let max = wal.max_bytes().expect("auto-local WAL must have a bounded max_bytes");
+    assert_eq!(
+        max,
+        2 * local_cell::posix_wal::MIN_SEGMENT_BYTES,
+        "MadSim auto-local WAL max_bytes must be 128 KiB so 256 KiB of outage commits triggers \
+         real budget pressure and local-framing release (review 1041 #5690)"
+    );
     assert!(
         wal.budget_used_bytes() <= max,
         "Ordered WAL must stay within max_bytes during bucket outage (used={}, max={max})",

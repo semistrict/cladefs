@@ -421,8 +421,8 @@ fn auto_wal_options(disk: &crate::disks::ManagedDisk) -> local_cell::posix_wal::
         .clamp(local_cell::posix_wal::MIN_SEGMENT_BYTES, default_seg)
         & !(sector - 1);
     let segment_bytes = segment_bytes.max(local_cell::posix_wal::MIN_SEGMENT_BYTES);
-    let max_bytes =
-        (effective_bytes / 4).clamp(segment_bytes.saturating_mul(2), 2 << 30);
+    let max_cap = if cfg!(madsim) { segment_bytes.saturating_mul(2) } else { 2 << 30 };
+    let max_bytes = (effective_bytes / 4).clamp(segment_bytes.saturating_mul(2), max_cap);
     local_cell::posix_wal::WalOptions {
         segment_bytes,
         preallocate_segments: 1,

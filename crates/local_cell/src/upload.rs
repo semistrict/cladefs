@@ -2983,14 +2983,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         })
     }
 
-    /// Returns the WAL sequence number safe to release in `PosixWal::release_cell_through` once
-    /// cold object storage has acknowledged commits through `cold_acked`.
-    ///
-    /// When `keep_attached_sentinel` is `true` (`<C>head.wal == Some(W)` is still set in object
-    /// storage), at least the cell's latest WAL commit (`max_wal_commit`) stays pinned on the WAL
-    /// volume until `set_wal(None)` succeeds. That guarantees a crash in the window between cold-ack
-    /// and `Record::wal = None` still leaves cell `C` discoverable in `PosixWal::open` so the
-    /// startup/reattach drainer always clears `<C>head.wal = None` (board 16717).
+    /// Returns this cell's `CellId` for POSIX WAL operations, from either the born writer or the
+    /// unborn WAL context.
     fn wal_cell_id(&self) -> Option<CellId> {
         self.writer()
             .map(|w| w.cell())
@@ -3013,6 +3007,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
     }
 
+    /// Returns the WAL sequence number safe to release in `PosixWal::release_cell_through` once
+    /// cold object storage has acknowledged commits through `cold_acked` (or once local framing
+    /// covers commits for `Fsync::Ordered` cells).
+    ///
+    /// When `keep_attached_sentinel` is `true` (`<C>head.wal == Some(W)` is still set in object
+    /// storage), at least the cell's latest WAL commit (`max_wal_commit`) stays pinned on the WAL
+    /// volume until `set_wal(None)` succeeds. That guarantees a crash in the window between cold-ack
+    /// and `Record::wal = None` still leaves cell `C` discoverable in `PosixWal::open` so the
+    /// startup/reattach drainer always clears `<C>head.wal = None` (board 16717).
     fn wal_release_seq(&self, cold_acked: u64, keep_attached_sentinel: bool) -> Option<u64> {
         if !self.waits_for_wal() {
             let seq = cold_acked.max(self.cell().local_durable());
@@ -3090,10 +3093,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return Ok(());
         }
         let (writer_opt, cell_id, head_epoch, cell_keys_ring) = if attach_head {
-            let writer = self
-                .born_writer()
-                .await?
-                .ok_or_else(|| Failure::msg("cannot write to POSIX WAL on a read-only version cell"))?;
+            let writer = self.born_writer().await?.ok_or_else(|| {
+                Failure::msg("cannot write to POSIX WAL on a read-only version cell")
+            })?;
             let (cid, ep, ring) = (writer.cell(), writer.epoch(), writer.keys().clone());
             (Some(writer), cid, ep, ring)
         } else if let Some(writer) = self.writer() {
@@ -6370,7 +6372,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         if !frees.is_empty() {
                             had_extents_or_frees = true;
                             open_cell.replay_wal_stage_frees(&frees).map_err(|err| {
-                                Failure::Local(Arc::new(err.context("staging POSIX WAL free slice")))
+                                Failure::Local(Arc::new(
+                                    err.context("staging POSIX WAL free slice"),
+                                ))
                             })?;
                         }
                     }
