@@ -271,12 +271,29 @@ final class CladeFSModel: ObservableObject {
                 }
                 statusMessage = "Mounted at \(mountURL.path)"
                 activeMounts = listActiveCladefsMounts()
-                NSWorkspace.shared.open(mountURL)
+                openInFinder(mountURL.path)
             } catch {
                 statusMessage = "Mount failed: \(error.localizedDescription)"
             }
         } else {
             statusMessage = "Use CLI: mount -F -t cladefs /dev/diskN /tmp/mnt"
+        }
+    }
+
+    // macOS treats FSKit mounts as removable/network volumes; LaunchServices refuses
+    // `NSWorkspace.open` until the sandboxed app reads the mount directory first so
+    // TCC can prompt the user for volume access.
+    func openInFinder(_ path: String) {
+        let url = URL(fileURLWithPath: path)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let allowed = (try? FileManager.default.contentsOfDirectory(atPath: path)) != nil
+            Task { @MainActor in
+                if allowed {
+                    NSWorkspace.shared.open(url)
+                } else {
+                    self.statusMessage = "Allow CladeFS in Privacy & Security → Files & Folders, then click Open again."
+                }
+            }
         }
     }
 
@@ -368,7 +385,7 @@ struct MenuBarContentView: View {
                             }
                             Spacer()
                             Button {
-                                NSWorkspace.shared.open(URL(fileURLWithPath: mnt.mountPoint))
+                                model.openInFinder(mnt.mountPoint)
                             } label: {
                                 Image(systemName: "folder")
                             }

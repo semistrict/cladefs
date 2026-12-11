@@ -28,5 +28,9 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>CladeFS opens mounted Linux and cladefs volumes in Finder.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>CladeFS opens mounted Linux and cladefs volumes in Finder.</string>
 </dict>
 </plist>
