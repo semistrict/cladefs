@@ -295,9 +295,10 @@ impl BlockHost {
                 if disk.read_only() {
                     return -EROFS;
                 }
-                if bytes > MAX_REQ_BYTES {
-                    return -EINVAL;
-                }
+                // `end <= disk.size()` above already bounds the byte range and the fixed 64 KiB
+                // scratch buffer bounds host memory; the guest `kwblk` driver advertises
+                // `max_write_zeroes_sectors = UINT_MAX >> SECTOR_SHIFT`, so do not reject valid
+                // large zeroout requests with EINVAL.
                 let zeros = vec![0u8; ZERO_CHUNK_BYTES];
                 let mut rem = bytes;
                 let mut cur_off = off;
@@ -474,5 +475,36 @@ mod tests {
         }
         assert!(mem[12288..12544].iter().all(|&b| b == 0xAA));
         assert!(mem[12544..12800].iter().all(|&b| b == 0xBB));
+    }
+
+    #[test]
+    fn write_zeroes_above_max_req_bytes_succeeds() {
+        struct CountingDisk {
+            size: u64,
+            written: Mutex<u64>,
+        }
+        impl BlockDisk for CountingDisk {
+            fn size(&self) -> u64 {
+                self.size
+            }
+            fn read_at(&self, _offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                buf.fill(0);
+                Ok(())
+            }
+            fn write_at(&self, _offset: u64, src: &[u8]) -> io::Result<()> {
+                assert!(src.iter().all(|&b| b == 0));
+                *self.written.lock().unwrap() += src.len() as u64;
+                Ok(())
+            }
+        }
+        let target_bytes = MAX_REQ_BYTES + 1024 * 1024;
+        let host = BlockHost::new(vec![Box::new(CountingDisk {
+            size: target_bytes * 2,
+            written: Mutex::new(0),
+        })]);
+        let mut mem = vec![0u8; 4096];
+        write_req(&mut mem, 0, 0, OP_WRITE_ZEROES, 0, target_bytes, 0, &[]);
+        let ram = unsafe { RamSlice::new(mem.as_mut_ptr(), mem.len()) };
+        assert_eq!(host.driver_submit(&ram, 0), 0);
     }
 }
