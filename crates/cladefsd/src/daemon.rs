@@ -556,6 +556,11 @@ impl Daemon {
         self.wals().first().map(|entry| &entry.wal)
     }
 
+    /// The POSIX WAL bound to managed disk `disk_id` (or the single shared `[wal].dir` WAL).
+    pub fn disk_wal(&self, disk_id: &str) -> Option<&Arc<local_cell::posix_wal::PosixWal>> {
+        self.wal_for_disk(disk_id).map(|entry| &entry.wal)
+    }
+
     /// Persistent RFC 9562 UUIDv7 of this daemon's primary (first) opened POSIX WAL, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.wal().map(|wal| wal.id())

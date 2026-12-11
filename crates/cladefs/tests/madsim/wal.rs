@@ -2831,3 +2831,231 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
     .unwrap();
     verify_blocks(node(1), c1, BTreeMap::from([(1, b1_1), (c1_outage_seq, b1_2)])).await.unwrap();
 }
+
+/// Review 1050 #5711: On a multi-disk host where an `Fsync::Ordered` cell lives on `disk-1` with
+/// crash-recovered same-epoch commits in `disk-1`'s WAL, while `disk-0`'s WAL still holds stale
+/// older-epoch entries for the same cell, opening the cell while `<C>head` GETs are slow (> 2 s)
+/// must still route to `path_wal` (`disk-1`) instead of falling back to the first sibling WAL in
+/// disk order (`disk-0`) and silently dropping `disk-1`'s acknowledged Ordered commits.
+#[madsim::test]
+async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
+    let _latency = WalLatencyGuard::nvme();
+    let _ = cladefs::cladefsd::logging::to_stderr();
+    bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
+    drop(bucket_cell::buggify::violations());
+
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let latency = bucket_cell::faults::Faults::new(Duration::ZERO, None);
+    let slow_objects: Arc<dyn object_store::ObjectStore> =
+        Arc::new(bucket_cell::faults::Faulty::new(objects, Arc::clone(&latency)));
+    let seeded = Arc::new(bucket_cell::faults::Seeded::new(
+        slow_objects,
+        madsim::rand::random(),
+        bucket_cell::faults::Odds::NONE,
+    ));
+    madsim::task::spawn(seeded.clone().schedule(crate::SCHEDULED_EVERY));
+    let faults = seeded.gate();
+    let bucket = Arc::new(
+        bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(bucket_cell::faults::SeededBackend(seeded)),
+            "",
+        )
+        .unrouted(),
+    );
+
+    let (nodes, roots) =
+        hosts_keeping(2, &bucket, Kept::multi_disk_pvc_wals(1).with_wal_max_bytes(4 << 20));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+    let mgr = manager();
+
+    // Wait for both 2-disk hosts to boot, then create Ordered cell `c` on Host 1's `disk-0`.
+    let c = mgr
+        .spawn(async move {
+            for h in [1u8, 2u8] {
+                for _ in 0..100 {
+                    let mut client = connect(h).await;
+                    if let Ok(resp) = client
+                        .get_stats(GetStatsRequest { leave_out_vms: true, ..Default::default() })
+                        .await
+                        && resp.into_inner().wal_ids.len() == 2
+                    {
+                        break;
+                    }
+                    madsim::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            let mut c1 = connect(1).await;
+            c1.set_disk_governance(SetDiskGovernanceRequest {
+                id: "disk-1".to_owned(),
+                placement: Some(DiskPlacementMode::DiskPlacementDrain as i32),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let cell = c1
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(11),
+                    fsync: FsyncLevel::Ordered as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell;
+            c1.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+            cell
+        })
+        .await
+        .unwrap();
+
+    const BUCKET_OUTAGE: bucket_cell::faults::Odds =
+        bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
+
+    // Commit an epoch-1 Ordered block on Host 1 (`disk-0`) during a bucket outage so `pvc0` holds
+    // un-uploaded epoch-1 WAL entries for `c`, then crash Host 1 and detach `pvc0`.
+    let b_stale = wal_block(51, 1, 4096);
+    let b_stale_w = b_stale.clone();
+    let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let w1 = node(0).spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, c).await);
+        let _ = opened_tx.send(());
+        go_rx.await.unwrap();
+        g.write(cladefs::ExtentId { cell: c, sequence: 1 }, 0, &b_stale_w).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        let _ = done_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    opened_rx.await.unwrap();
+    faults.set(BUCKET_OUTAGE);
+    let _ = go_tx.send(());
+    done_rx.await.unwrap();
+    madsim::time::sleep(Duration::from_millis(250)).await;
+    let _ = node_local::kill(nodes[0].id()).await;
+    forget_daemon(nodes[0].id());
+    drop(w1);
+    let stale_pvc0 = host_fs::detach_crashed_volume(nodes[0].id(), &roots[0].join("pvc0"));
+
+    // Restore bucket and take `c` onto Host 2's `disk-1` (bumping `head.epoch`), then commit a
+    // current-epoch Ordered block `b_fresh` under bucket outage so Host 2's `pvc1` holds it.
+    faults.set(bucket_cell::faults::Odds::NONE);
+    mgr.spawn(async move {
+        let mut c2 = connect(2).await;
+        c2.set_disk_governance(SetDiskGovernanceRequest {
+            id: "disk-0".to_owned(),
+            placement: Some(DiskPlacementMode::DiskPlacementDrain as i32),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        c2.create_cell(CreateCellRequest {
+            tenant: 0,
+            cell: c,
+            capacity: 64 << 20,
+            kind: CellKind::Disk as i32,
+            token: Some(11),
+            fsync: FsyncLevel::Ordered as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        c2.sync_cell(SyncCellRequest { tenant: 0, cell: c }).await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    let b_fresh = wal_block(52, 2, 8192);
+    let b_fresh_w = b_fresh.clone();
+    let (opened2_tx, opened2_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go2_tx, go2_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done2_tx, done2_rx) = tokio::sync::oneshot::channel::<()>();
+    let w2 = node(1).spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, c).await);
+        let _ = opened2_tx.send(());
+        go2_rx.await.unwrap();
+        g.write(cladefs::ExtentId { cell: c, sequence: 2 }, 0, &b_fresh_w).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        let _ = done2_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    opened2_rx.await.unwrap();
+    faults.set(BUCKET_OUTAGE);
+    let _ = go2_tx.send(());
+    done2_rx.await.unwrap();
+    madsim::time::sleep(Duration::from_millis(250)).await;
+    let _ = node_local::kill(nodes[1].id()).await;
+    forget_daemon(nodes[1].id());
+    drop(w2);
+
+    // Attach Host 1's stale epoch-1 `pvc0` onto Host 2's `disk-0`, while Host 2's `disk-1` retains
+    // `c`'s local cell directory and current-epoch `pvc1` (`b_fresh`).
+    host_fs::attach_volume(nodes[1].id(), &roots[1].join("pvc0"), &stale_pvc0);
+    faults.set(bucket_cell::faults::Odds::NONE);
+    // Slow bucket responses to 3 s (> `resolve_wal_for_cell`'s 2 s `head::get` timeout) so both
+    // drainers remain blocked in `head::read` and the immediate open deterministically exercises
+    // the timeout fallback.
+    latency
+        .set(bucket_cell::faults::Fault { latency: Duration::from_secs(3), ..Default::default() });
+    node_local::start(nodes[1].id());
+
+    mgr.spawn(async move {
+        for _ in 0..200 {
+            let mut client = connect(2).await;
+            if let Ok(resp) = client
+                .get_stats(GetStatsRequest { leave_out_vms: true, ..Default::default() })
+                .await
+                && resp.into_inner().wal_ids.len() == 2
+            {
+                break;
+            }
+            madsim::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Confirm both WALs currently hold un-released recovered entries for `c` (disk-0 stale,
+    // disk-1 current epoch) right before the guest opens `c` under 3 s S3 latency.
+    let cid = bucket_cell::layout::CellId { tenant: 0, id: c };
+    let daemon = crate::daemon_on(nodes[1].id()).expect("Host 2 daemon running");
+    let wal0 = daemon.disk_wal("disk-0").expect("disk-0 WAL").clone();
+    let wal1 = daemon.disk_wal("disk-1").expect("disk-1 WAL").clone();
+    assert!(
+        wal0.has_recovered(cid),
+        "disk-0 WAL must still hold stale epoch-1 entries before slow open"
+    );
+    assert!(
+        wal1.has_recovered(cid),
+        "disk-1 WAL must still hold current-epoch Ordered entries before slow open"
+    );
+
+    // Open `c` while S3 latency is 3 s (> 2 s timeout): `resolve_wal_for_cell` must prefer
+    // `path_wal` (`disk-1`) over sibling `disk-0` and replay `b_fresh` intact.
+    verify_blocks(node(1), c, BTreeMap::from([(2, b_fresh.clone())])).await.unwrap();
+
+    // Heal bucket latency and confirm `disk-0`'s drainer discards the stale epoch-1 entry and
+    // `disk-1`'s WAL entries are released while `b_fresh` remains intact.
+    latency.set(bucket_cell::faults::Fault::default());
+    let mut cleared = false;
+    for _ in 0..300 {
+        if !wal0.has_recovered(cid) && !wal1.has_recovered(cid) {
+            cleared = true;
+            break;
+        }
+        madsim::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cleared,
+        "both disk-0 (stale) and disk-1 (replayed) WAL entries must clear after S3 heals"
+    );
+    verify_blocks(node(1), c, BTreeMap::from([(2, b_fresh)])).await.unwrap();
+}
