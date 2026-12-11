@@ -1648,7 +1648,11 @@ impl DaxDevice for ExternalDaxDisk {
             return Ok(());
         }
 
-        let dirty_bytes = u64::from(state.dirty_count.load(Ordering::Relaxed)) * DAX_PAGE_SIZE;
+        // Each dirty 4 KiB subpage can COW-break a distinct `host_ps` page (e.g. 16 KiB on Asahi
+        // or 64 KiB on large-page ARM64), so charge `host_ps` per dirty entry as a conservative
+        // upper bound on uncommitted private RSS.
+        let dirty_bytes =
+            u64::from(state.dirty_count.load(Ordering::Relaxed)).saturating_mul(self.host_ps);
         let private_bytes = (state.private_hp_count.load(Ordering::Acquire) as u64) * self.host_ps;
         // Bound the combined private footprint (clean committed private pages + uncommitted dirty
         // pages) to `max_private_bytes` rather than letting each independently hit the cap.
@@ -1687,7 +1691,8 @@ impl DaxDevice for ExternalDaxDisk {
         let Some(state) = &self.state else {
             return Ok(());
         };
-        let dirty_bytes = u64::from(state.dirty_count.load(Ordering::Relaxed)) * DAX_PAGE_SIZE;
+        let dirty_bytes =
+            u64::from(state.dirty_count.load(Ordering::Relaxed)).saturating_mul(self.host_ps);
         let private_bytes = (state.private_hp_count.load(Ordering::Acquire) as u64) * self.host_ps;
         if dirty_bytes > 0 && private_bytes.saturating_add(dirty_bytes) > self.max_private_bytes {
             if let Err(err) = self.commit(mem, self.disk_size) {

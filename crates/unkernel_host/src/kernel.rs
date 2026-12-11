@@ -523,7 +523,7 @@ fn run_vm_thread(
     let mut cmds = Vec::new();
     let mut stop_reply: Option<(bool, mpsc::Sender<Result<Option<ExitResult>>>)> = None;
     let mut stop_commit_denied: Option<anyhow::Error> = None;
-    let mut cache_save_thread: Option<thread::JoinHandle<()>> = None;
+    let mut cache_save_thread: Option<thread::JoinHandle<bool>> = None;
 
     loop {
         // 1. Drain incoming host commands.
@@ -572,7 +572,6 @@ fn run_vm_thread(
                                 let path = cache.path.clone();
                                 let key = cache.key;
                                 let v8_ver = v8_wasm::v8_version().to_owned();
-                                cache.saved = true;
                                 match thread::Builder::new().name("wasm-cache-save".into()).spawn(
                                     move || {
                                         if let Err(err) =
@@ -582,6 +581,9 @@ fn run_vm_thread(
                                                 "unkernel_host: failed to write wasm cache {}: {err}",
                                                 path.display()
                                             );
+                                            false
+                                        } else {
+                                            true
                                         }
                                     },
                                 ) {
@@ -589,7 +591,6 @@ fn run_vm_thread(
                                         cache_save_thread = Some(handle);
                                     }
                                     Err(err) => {
-                                        cache.saved = false;
                                         log::warn!(
                                             "unkernel_host: failed to spawn wasm cache writer thread: {err}"
                                         );
@@ -760,8 +761,13 @@ fn run_vm_thread(
     let final_exit = state_rc.borrow().exit_result.clone();
     if let Some(handle) = cache_save_thread.take() {
         // Wait for the background wasm-cache writer before VM thread exit so short-lived
-        // sandboxes and tests observe the published cache file deterministically.
-        let _ = handle.join();
+        // sandboxes and tests observe the published cache file deterministically; mark `saved`
+        // only when it succeeded so a transient failure still retries on clean teardown.
+        if matches!(handle.join(), Ok(true))
+            && let Some(cache) = wasm_cache.as_mut()
+        {
+            cache.saved = true;
+        }
     }
     if let Some(cache) = wasm_cache
         && !cache.used_cache

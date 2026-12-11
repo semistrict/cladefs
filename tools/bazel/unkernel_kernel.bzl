@@ -218,9 +218,9 @@ for p in {extra_patch_list}; do
 done
 
 # Keep arch/wasm/include/asm/kw_emu.h synchronized with include/kw_emu.h (matches build.sh).
-cp "$root/{kw_emu_h}" "$src/arch/wasm/include/asm/kw_emu.h"
+cp -L "$root/{kw_emu_h}" "$src/arch/wasm/include/asm/kw_emu.h"
 
-# Assemble hermetic REAL_LLVM directory (LLVM 22.1.8 prebuilt tools + patched wasm-ld).
+# Assemble REAL_LLVM directory (pinned LLVM 22.1.8 prebuilt tools + patched wasm-ld).
 tc="$root/{tc_root}"
 export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
 for t in clang llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readelf llvm-strip; do
@@ -228,7 +228,7 @@ for t in clang llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readel
 done
 ln -sf "$root/{wasm_ld}" "$real_llvm/wasm-ld"
 
-cp -R "$root/gpl/unkernel/kernel/tools/fake-llvm/." "$fake_llvm/"
+cp -RL "$root/gpl/unkernel/kernel/tools/fake-llvm/." "$fake_llvm/"
 chmod 755 "$fake_llvm"/*
 
 commit="$(awk '$1 == "STABLE_CLADEFS_BUILD_COMMIT" {{ print substr($2, 1, 12); exit }}' "$root/{status_file}")"

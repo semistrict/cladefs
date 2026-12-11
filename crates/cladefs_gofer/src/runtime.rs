@@ -882,7 +882,8 @@ mod tests {
             assert_eq!(mid, MID_MOUNT);
             let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
 
-            // Verify #17006: mounted XFS grew to ~640 MiB (well above the original 320 MiB).
+            // Verify #17006: mounted XFS grew to ~576 MiB usable (640 MiB minus the ~64 MiB
+            // internal XFS journal log, vs ~256 MiB usable before grow).
             let mut w = Writer::new();
             w.u64(root_fd);
             let (mid, body) = send_lisafs_sock(&mut client, MID_FSTAT_FS, w.as_slice());
@@ -896,8 +897,8 @@ mod tests {
                 fs_bytes / (1024 * 1024)
             );
             assert!(
-                fs_bytes >= 580 * 1024 * 1024,
-                "expected XFS auto-grow to ~640 MiB, got {} MiB",
+                fs_bytes >= 560 * 1024 * 1024,
+                "expected XFS auto-grow to ~576 MiB usable (640 MiB minus log), got {} MiB",
                 fs_bytes / (1024 * 1024)
             );
 
@@ -1046,7 +1047,7 @@ mod tests {
             let (mid, body) = send_lisafs_sock(&mut client, MID_FSTAT_FS, w.as_slice());
             assert_eq!(mid, MID_FSTAT_FS);
             let stfs = StatFs::decode(&mut Cursor::new(&body)).unwrap();
-            assert!(stfs.blocks.saturating_mul(stfs.block_size as u64) >= 580 * 1024 * 1024);
+            assert!(stfs.blocks.saturating_mul(stfs.block_size as u64) >= 560 * 1024 * 1024);
 
             let mut w = Writer::new();
             w.u64(root_fd);

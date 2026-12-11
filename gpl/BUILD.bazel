@@ -87,3 +87,10 @@ alias(
     actual = ":unkernel-vmlinux-dax",
     tags = ["manual"],
 )
+
+filegroup(
+    name = "vmlinux-dax-file",
+    srcs = [":unkernel-vmlinux-dax"],
+    output_group = "vmlinux",
+    tags = ["manual"],
+)

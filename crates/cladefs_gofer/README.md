@@ -20,6 +20,10 @@ bazel build --config=release --config=v8 //crates/cladefs_gofer:cladefs-gofer
 
 # 3. unkernel Wasm64 DAX kernel (pinned, Bazel-cached build — caches Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched wasm-ld)
 bazel build //gpl:unkernel-vmlinux-dax
+
+# 4. End-to-end VM test (fails hard if V8, vmlinux, cladefs-lisafsd, or mkfs.xfs is missing)
+bazel test --config=release --config=v8 //crates/cladefs_gofer:gofer_vm_e2e_test \
+  --test_env=CLADEFS_LISAFSD_BIN="$PWD/bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd"
 ```
 
 ## Running
