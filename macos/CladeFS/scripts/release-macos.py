@@ -194,8 +194,18 @@ def main():
     app = exported / "CladeFS.app"
     extension = app / "Contents" / "Extensions" / "CladeFSExtension.appex"
     dylib = app / "Contents" / "Frameworks" / "libcladefs_fskit.dylib"
+    daemon = app / "Contents" / "Helpers" / "cladefsd"
+    agent_plist = (
+        app / "Contents" / "Library" / "LaunchAgents" / "com.semistrict.cladefs.daemon.plist"
+    )
 
-    if not app.is_dir() or not extension.is_dir() or not dylib.is_file():
+    if (
+        not app.is_dir()
+        or not extension.is_dir()
+        or not dylib.is_file()
+        or not daemon.is_file()
+        or not agent_plist.is_file()
+    ):
         raise RuntimeError(f"exported app bundle is incomplete: {exported}")
 
     check_profile(
@@ -204,6 +214,7 @@ def main():
         "com.apple.developer.fskit.fsmodule",
     )
     check_signature(dylib, identity, require_runtime=False, check_arm64_binary=dylib)
+    check_signature(daemon, identity, require_runtime=True, check_arm64_binary=daemon)
     check_signature(
         extension,
         identity,

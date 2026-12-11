@@ -485,9 +485,11 @@ impl CladefsCellBacking {
 
     /// Opens an immutable bucket-backed cell version (`cladefs://version/...`):
     /// - If a per-machine `cladefsd` / `machined` gRPC control socket is explicitly given
-    ///   (`grpc`, `CLADEFSD_GRPC`) or auto-discovered beside `config_dir` / `~/.hotbed/machined/machined.sock`,
-    ///   opens an instant local ephemeral CoW fork through that daemon so every mount shares one
-    ///   RAM extent cache, one persistent NVMe `PartCache`, and one S3/KMS connection pool.
+    ///   (`grpc`, `CLADEFSD_GRPC`) or the bundled LaunchAgent (`~/.cladefs/cladefsd.sock`) is
+    ///   running for the matching bucket (or `~/.hotbed/machined/machined.sock` when no standalone
+    ///   bucket/config was passed), opens an instant local ephemeral CoW fork through that daemon so
+    ///   every mount shares one RAM extent cache, one persistent NVMe `PartCache`, and one S3/KMS
+    ///   connection pool.
     /// - Otherwise opens standalone strictly read-only with a persistent local `PartCache`.
     pub fn open_version(
         cell: CellId,
@@ -503,7 +505,31 @@ impl CladefsCellBacking {
         if let Some(grpc_socket) = explicit_grpc {
             return Self::open_version_via_daemon(&grpc_socket, cell, version, read_only);
         }
-        // Auto-discover the per-machine `cladefsd` / `machined` socket when no standalone
+
+        let mut resolved_bucket = bucket.map(str::to_owned);
+        let loaded_cfg = if let Some(cfg_dir) = config_dir {
+            let loaded = load_cladefs_config_dir(cfg_dir)?;
+            if resolved_bucket.is_none() {
+                resolved_bucket = loaded.bucket_url.clone();
+            }
+            Some((cfg_dir.to_path_buf(), loaded))
+        } else {
+            None
+        };
+
+        // Prefer the bundled per-user `cladefsd` LaunchAgent (`~/.cladefs/cladefsd.sock`) whenever
+        // it is live and serves the matching bucket (or no explicit bucket override was passed).
+        if let Some(agent_sock) = discover_bundled_agent_socket(resolved_bucket.as_deref()) {
+            return Self::open_version_via_daemon(&agent_sock, cell, version, read_only)
+                .with_context(|| {
+                    format!(
+                        "opening {cell}@{version} via bundled cladefsd LaunchAgent {}",
+                        agent_sock.display()
+                    )
+                });
+        }
+
+        // Fall back to auto-discovering `~/.hotbed/machined/machined.sock` when no standalone
         // `?bucket=` or `?config=` credentials were supplied.
         if bucket.is_none()
             && config_dir.is_none()
@@ -518,16 +544,6 @@ impl CladefsCellBacking {
                 });
         }
 
-        let mut resolved_bucket = bucket.map(str::to_owned);
-        let loaded_cfg = if let Some(cfg_dir) = config_dir {
-            let loaded = load_cladefs_config_dir(cfg_dir)?;
-            if resolved_bucket.is_none() {
-                resolved_bucket = loaded.bucket_url.clone();
-            }
-            Some((cfg_dir.to_path_buf(), loaded))
-        } else {
-            None
-        };
         let bucket_url = resolved_bucket
             .or_else(|| std::env::var("CLADEFSD_BUCKET").ok().filter(|s| !s.is_empty()))
             .ok_or_else(|| {
@@ -739,6 +755,89 @@ impl Drop for DaemonForkGuard {
     }
 }
 
+/// Resolves the invoking user's real home directory even inside a macOS App Sandbox container
+/// (where `$HOME` is redirected to `~/Library/Containers/<bundle-id>/Data`).
+fn real_home_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        let uid = unsafe { libc::getuid() };
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = vec![0u8; 4096];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `getpwuid_r` writes into our stack `pwd` and heap `buf` with bounded length.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 && !result.is_null() {
+            // SAFETY: `result` points to the initialized `pwd` and `pw_dir` points into `buf`.
+            let dir_ptr = unsafe { (*result).pw_dir };
+            if !dir_ptr.is_null() {
+                // SAFETY: `pw_dir` is a valid NUL-terminated C string inside `buf`.
+                let bytes = unsafe { CStr::from_ptr(dir_ptr) }.to_bytes();
+                if !bytes.is_empty() {
+                    return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+                }
+            }
+        }
+    }
+    std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Returns the bundled LaunchAgent's control socket (`~/.cladefs/cladefsd.sock`) when it is
+/// actively listening and serves `requested_bucket` (or when `requested_bucket` is `None`).
+fn discover_bundled_agent_socket(requested_bucket: Option<&str>) -> Option<PathBuf> {
+    if cfg!(madsim) {
+        return None;
+    }
+    let home = real_home_dir()?;
+    let agent_dir = home.join(".cladefs");
+    let sock = agent_dir.join("cladefsd.sock");
+    if !sock.exists() {
+        return None;
+    }
+    if let Some(req_url) = requested_bucket {
+        match load_cladefs_config_dir(&agent_dir) {
+            Ok(agent_cfg) => {
+                if agent_cfg.bucket_url.as_deref() != Some(req_url) {
+                    return None;
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "cladefs_fskit: ignoring bundled agent config {}: {err:#}",
+                    agent_dir.display()
+                );
+                return None;
+            }
+        }
+    }
+    // Probe Unix socket liveness so a stale socket file left after SIGKILL does not shadow
+    // standalone fallback; `ECONNREFUSED`/`ENOENT` means no daemon is listening.
+    match std::os::unix::net::UnixStream::connect(&sock) {
+        Ok(_) => Some(sock),
+        Err(err)
+            if matches!(err.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(err) => {
+            log::warn!(
+                "cladefs_fskit: failed to probe bundled agent socket {}: {err}",
+                sock.display()
+            );
+            None
+        }
+    }
+}
+
 /// Auto-discovers a live per-machine `cladefsd` / `machined` control Unix socket.
 fn discover_machine_cladefsd_socket(config_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = config_dir {
@@ -759,9 +858,8 @@ fn discover_machine_cladefsd_socket(config_dir: Option<&Path>) -> Option<PathBuf
             }
         }
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let hotbed_sock =
-            PathBuf::from(home).join(".hotbed").join("machined").join("machined.sock");
+    if let Some(home) = real_home_dir() {
+        let hotbed_sock = home.join(".hotbed").join("machined").join("machined.sock");
         if hotbed_sock.exists() {
             return Some(hotbed_sock);
         }

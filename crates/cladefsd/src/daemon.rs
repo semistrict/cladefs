@@ -776,6 +776,17 @@ impl Daemon {
         crate::boot::boot_embedded(self, config).await
     }
 
+    /// As [`Daemon::boot_embedded`], additionally applying per-daemon `(NAME, VALUE)` overrides
+    /// (such as cloud credentials from an `--env-file`) without mutating process environment
+    /// variables.
+    pub async fn boot_embedded_with_vars(
+        self: &Arc<Self>,
+        config: cladefs_config::Config,
+        extra_vars: Vec<(String, String)>,
+    ) -> anyhow::Result<()> {
+        crate::boot::boot_embedded_with_vars(self, config, extra_vars).await
+    }
+
     /// cladefs: best-effort startup warm-up of an already-formatted home bucket (gates, identity,
     /// conditional-write probe, and initial object-ID block) for embedded/test daemons that serve
     /// the control API directly without calling [`Self::boot_embedded`] (board 16544).

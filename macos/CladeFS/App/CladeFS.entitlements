@@ -12,5 +12,11 @@
     <array>
         <string>/</string>
     </array>
+    <!-- Allow the menu bar app to manage the bundled LaunchAgent's config (~/.cladefs/) and logs. -->
+    <key>com.apple.security.temporary-exception.files.home-relative-path.read-write</key>
+    <array>
+        <string>/.cladefs/</string>
+        <string>/Library/Logs/CladeFS/</string>
+    </array>
 </dict>
 </plist>

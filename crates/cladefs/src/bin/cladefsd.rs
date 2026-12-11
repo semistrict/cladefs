@@ -165,13 +165,13 @@ fn main() -> anyhow::Result<()> {
         cladefs::cladefsd::logging::to_stderr()?;
         return doctor(&raw_args[1..]);
     }
-    let (config_path, token_override, is_setup_host) = parse_args(&raw_args)?;
-    let config_path = config_path.or_else(|| {
+    let parsed = parse_args(&raw_args)?;
+    let mut config_path = parsed.config_path.or_else(|| {
         std::env::var_os(cladefs_config::CONFIG_ENV)
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
     });
-    if is_setup_host {
+    if parsed.is_setup_host {
         cladefs::cladefsd::logging::to_stderr()?;
         let floor = match config_path {
             Some(path) => {
@@ -183,8 +183,43 @@ fn main() -> anyhow::Result<()> {
         };
         return setup_host(floor);
     }
+
+    let mut env_file = parsed.env_file;
+    if parsed.is_macos_agent {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .context("cladefsd --macos-agent requires HOME to be set")?;
+        redirect_macos_agent_log(&home)?;
+        if config_path.is_none() {
+            let primary = home.join(".cladefs").join("cladefsd.toml");
+            let fallback = home.join(".config").join("cladefs").join("cladefsd.toml");
+            if primary.is_file() {
+                config_path = Some(primary);
+            } else if fallback.is_file() {
+                config_path = Some(fallback);
+            } else {
+                eprintln!(
+                    "cladefsd --macos-agent: no config found at {} or {}; exiting cleanly until configured via CladeFS.app",
+                    primary.display(),
+                    fallback.display()
+                );
+                return Ok(());
+            }
+        }
+        if env_file.is_none()
+            && let Some(cfg_dir) = config_path.as_deref().and_then(std::path::Path::parent)
+        {
+            let sibling = cfg_dir.join("secrets").join("cladefsd.env");
+            if sibling.is_file() {
+                env_file = Some(sibling);
+            }
+        }
+    }
+
     let config_path = config_path.context(
-        "usage: cladefsd --config PATH [--token N] | cladefsd --setup-host [--config PATH] | \
+        "usage: cladefsd --config PATH [--env-file PATH] [--token N] | cladefsd --macos-agent | \
+         cladefsd --setup-host [--config PATH] | \
          cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>] (or set CLADEFS_CONFIG=PATH)",
     )?;
     // cladefs: block SIGTERM, SIGINT and SIGHUP immediately upon entering daemon mode — before
@@ -192,18 +227,43 @@ fn main() -> anyhow::Result<()> {
     // startup stays pending for clean drain rather than killing the daemon by default action.
     let signals = cladefs::signals::Signals::block(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])
         .context("blocking SIGTERM, SIGINT and SIGHUP")?;
+    let extra_env = match &env_file {
+        Some(path) => parse_env_file(path)?,
+        None => Vec::new(),
+    };
     let mut cfg =
         cladefs_config::Config::from_toml_file(&config_path).map_err(anyhow::Error::msg)?;
-    if let Some(token) = token_override {
-        cfg.daemon.token = Some(token);
-    } else if cfg.daemon.token.is_none()
-        && let Ok(raw) = std::env::var("CLADEFSD_TOKEN")
-        && !raw.is_empty()
+    if cfg.bucket.url.as_deref().is_none_or(str::is_empty)
+        && let Some((_, url)) =
+            extra_env.iter().rev().find(|(k, v)| k == "CLADEFSD_BUCKET" && !v.is_empty())
     {
-        let token: u64 = raw
-            .parse()
-            .with_context(|| format!("CLADEFSD_TOKEN must be a positive integer, got {raw:?}"))?;
+        cfg.bucket.url = Some(url.clone());
+    }
+    if let Some(token) = parsed.token {
         cfg.daemon.token = Some(token);
+    } else if cfg.daemon.token.is_none() {
+        let token_raw = match extra_env
+            .iter()
+            .rev()
+            .find(|(k, v)| k == "CLADEFSD_TOKEN" && !v.is_empty())
+            .map(|(_, v)| v.clone())
+        {
+            Some(v) => Some(v),
+            None => match std::env::var("CLADEFSD_TOKEN") {
+                Ok(v) if !v.is_empty() => Some(v),
+                Ok(_) | Err(std::env::VarError::NotPresent) => None,
+                Err(err) => return Err(err).context("reading CLADEFSD_TOKEN"),
+            },
+        };
+        if let Some(raw) = token_raw {
+            let token: u64 = raw.parse().with_context(|| {
+                format!("CLADEFSD_TOKEN must be a positive integer, got {raw:?}")
+            })?;
+            cfg.daemon.token = Some(token);
+        }
+    }
+    if parsed.is_macos_agent {
+        ensure_agent_dirs(&cfg)?;
     }
     cfg.validate_for_daemon().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(cfg.daemon.vm_socket.is_some(), "daemon.vm_socket is required in TOML config");
@@ -236,7 +296,9 @@ fn main() -> anyhow::Result<()> {
     }
     // cladefs: its boot run on the daemon's runtime, which raises the limit of open files first
     // (libcladefs).
-    futures::executor::block_on(daemon.boot(libcladefs::Config::from_config(cfg)))?;
+    futures::executor::block_on(
+        daemon.boot(libcladefs::Config::from_config(cfg).with_env_vars(extra_env)),
+    )?;
     // Serving stops only as the daemon drains, whose thread exits the process once it has
     // (`drain_on_signals`): not here, its cells still closing.
     loop {
@@ -245,16 +307,31 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(not(madsim))]
-fn parse_args(args: &[String]) -> anyhow::Result<(Option<std::path::PathBuf>, Option<u64>, bool)> {
+struct ParsedArgs {
+    config_path: Option<std::path::PathBuf>,
+    env_file: Option<std::path::PathBuf>,
+    token: Option<u64>,
+    is_setup_host: bool,
+    is_macos_agent: bool,
+}
+
+#[cfg(not(madsim))]
+fn parse_args(args: &[String]) -> anyhow::Result<ParsedArgs> {
     use anyhow::Context as _;
     let mut config_path = None;
+    let mut env_file = None;
     let mut token = None;
     let mut is_setup_host = false;
+    let mut is_macos_agent = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--setup-host" => {
                 is_setup_host = true;
+                i += 1;
+            }
+            "--macos-agent" => {
+                is_macos_agent = true;
                 i += 1;
             }
             "--config" | "-c" => {
@@ -264,6 +341,15 @@ fn parse_args(args: &[String]) -> anyhow::Result<(Option<std::path::PathBuf>, Op
             }
             s if s.starts_with("--config=") => {
                 config_path = Some(std::path::PathBuf::from(s.trim_start_matches("--config=")));
+                i += 1;
+            }
+            "--env-file" => {
+                let path = args.get(i + 1).context("--env-file requires a file path")?;
+                env_file = Some(std::path::PathBuf::from(path));
+                i += 2;
+            }
+            s if s.starts_with("--env-file=") => {
+                env_file = Some(std::path::PathBuf::from(s.trim_start_matches("--env-file=")));
                 i += 1;
             }
             "--token" => {
@@ -286,13 +372,84 @@ fn parse_args(args: &[String]) -> anyhow::Result<(Option<std::path::PathBuf>, Op
             }
             other => {
                 anyhow::bail!(
-                    "unexpected argument {other:?}; usage: cladefsd --config PATH [--token N] | \
-                     cladefsd --setup-host [--config PATH] | cladefsd --doctor [--config PATH | MEMORY_BYTES]"
+                    "unexpected argument {other:?}; usage: cladefsd --config PATH [--env-file PATH] [--token N] | \
+                     cladefsd --macos-agent | cladefsd --setup-host [--config PATH] | \
+                     cladefsd --doctor [--config PATH | MEMORY_BYTES]"
                 );
             }
         }
     }
-    Ok((config_path, token, is_setup_host))
+    Ok(ParsedArgs { config_path, env_file, token, is_setup_host, is_macos_agent })
+}
+
+#[cfg(not(madsim))]
+fn parse_env_file(path: &std::path::Path) -> anyhow::Result<Vec<(String, String)>> {
+    use anyhow::Context as _;
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading env file {}", path.display()))?;
+    let mut vars = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if !k.is_empty() {
+                vars.push((k.to_owned(), v.to_owned()));
+            }
+        }
+    }
+    Ok(vars)
+}
+
+#[cfg(not(madsim))]
+fn redirect_macos_agent_log(home: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let log_dir = home.join("Library").join("Logs").join("CladeFS");
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("creating log directory {}", log_dir.display()))?;
+    let log_path = log_dir.join("cladefsd.log");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&log_path)
+        .with_context(|| format!("opening log file {}", log_path.display()))?;
+    // SAFETY: Single-threaded startup; redirecting stderr (fd 2) to an owned open log file fd.
+    if unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("redirecting stderr to {}", log_path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(madsim))]
+fn ensure_agent_dirs(cfg: &cladefs_config::Config) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    for sock in [&cfg.daemon.vm_socket, &cfg.daemon.control_socket] {
+        if let Some(parent) = sock.as_deref().and_then(std::path::Path::parent) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating socket parent {}", parent.display()))?;
+        }
+    }
+    if let Some(tenants) = &cfg.daemon.tenants_dir {
+        std::fs::create_dir_all(tenants)
+            .with_context(|| format!("creating tenants_dir {}", tenants.display()))?;
+    }
+    if let Some(journal) = &cfg.disk.ephemeral_journal {
+        std::fs::create_dir_all(journal)
+            .with_context(|| format!("creating ephemeral_journal {}", journal.display()))?;
+    }
+    for disk in &cfg.disks {
+        std::fs::create_dir_all(&disk.path)
+            .with_context(|| format!("creating disk directory {}", disk.path.display()))?;
+    }
+    Ok(())
 }
 
 /// `cladefsd --setup-host [--config PATH]`: the host's settings the memory governor needs (Linux's).

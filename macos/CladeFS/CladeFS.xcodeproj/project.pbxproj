@@ -16,6 +16,8 @@
 		AA0000070000000000000001 /* unkernel.wasm in Resources */ = {isa = PBXBuildFile; fileRef = BB0000070000000000000001 /* unkernel.wasm */; };
 		AA0000080000000000000001 /* cladefs-lisafsd in Resources */ = {isa = PBXBuildFile; fileRef = BB0000080000000000000001 /* cladefs-lisafsd */; };
 		AA0000090000000000000001 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = BB0000090000000000000001 /* AppIcon.icns */; };
+		AA0000100000000000000001 /* cladefsd in Embed Helpers */ = {isa = PBXBuildFile; fileRef = BB0000100000000000000001 /* cladefsd */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		AA0000110000000000000001 /* com.semistrict.cladefs.daemon.plist in Embed LaunchAgents */ = {isa = PBXBuildFile; fileRef = BB0000110000000000000001 /* com.semistrict.cladefs.daemon.plist */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -51,6 +53,28 @@
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		DD0000030000000000000001 /* Embed Helpers */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "Contents/Helpers";
+			dstSubfolderSpec = 1;
+			files = (
+				AA0000100000000000000001 /* cladefsd in Embed Helpers */,
+			);
+			name = "Embed Helpers";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DD0000040000000000000001 /* Embed LaunchAgents */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "Contents/Library/LaunchAgents";
+			dstSubfolderSpec = 1;
+			files = (
+				AA0000110000000000000001 /* com.semistrict.cladefs.daemon.plist in Embed LaunchAgents */,
+			);
+			name = "Embed LaunchAgents";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
@@ -63,6 +87,8 @@
 		BB0000070000000000000001 /* unkernel.wasm */ = {isa = PBXFileReference; lastKnownFileType = file; path = staged/unkernel.wasm; sourceTree = "<group>"; };
 		BB0000080000000000000001 /* cladefs-lisafsd */ = {isa = PBXFileReference; lastKnownFileType = file; path = staged/cladefs-lisafsd; sourceTree = "<group>"; };
 		BB0000090000000000000001 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = App/AppIcon.icns; sourceTree = "<group>"; };
+		BB0000100000000000000001 /* cladefsd */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = staged/cladefsd; sourceTree = "<group>"; };
+		BB0000110000000000000001 /* com.semistrict.cladefs.daemon.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = App/com.semistrict.cladefs.daemon.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -87,6 +113,8 @@
 				BB0000070000000000000001 /* unkernel.wasm */,
 				BB0000080000000000000001 /* cladefs-lisafsd */,
 				BB0000090000000000000001 /* AppIcon.icns */,
+				BB0000100000000000000001 /* cladefsd */,
+				BB0000110000000000000001 /* com.semistrict.cladefs.daemon.plist */,
 				GG0000020000000000000001 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -110,6 +138,8 @@
 				SS0000010000000000000001 /* Sources */,
 				RR0000020000000000000001 /* App Resources */,
 				DD0000020000000000000001 /* Embed Frameworks */,
+				DD0000030000000000000001 /* Embed Helpers */,
+				DD0000040000000000000001 /* Embed LaunchAgents */,
 				DD0000010000000000000001 /* Embed ExtensionKit Extensions */,
 			);
 			buildRules = (

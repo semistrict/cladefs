@@ -36,17 +36,23 @@ chmod 755 "$STAGED_DIR/libcladefs_fskit.dylib"
 strip -x "$STAGED_DIR/libcladefs_fskit.dylib" || true
 install_name_tool -id "@rpath/libcladefs_fskit.dylib" "$STAGED_DIR/libcladefs_fskit.dylib"
 
-echo "==> [2/4] Building static aarch64 cladefs-lisafsd (Bazel --config=musl-aarch64)"
+echo "==> [2/5] Building static aarch64 cladefs-lisafsd (Bazel --config=musl-aarch64)"
 (cd "$REPO_ROOT" && bazel build $BAZEL_OPT_CONFIG --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd)
 cp -f "$REPO_ROOT/bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd" "$STAGED_DIR/cladefs-lisafsd"
 chmod 755 "$STAGED_DIR/cladefs-lisafsd"
 
-echo "==> [3/4] Staging unkernel.wasm from $UNKERNEL_WASM"
+echo "==> [3/5] Building macOS cladefsd daemon (Bazel)"
+(cd "$REPO_ROOT" && bazel build $BAZEL_OPT_CONFIG //crates/cladefs:cladefsd)
+cp -f "$REPO_ROOT/bazel-bin/crates/cladefs/cladefsd" "$STAGED_DIR/cladefsd"
+chmod 755 "$STAGED_DIR/cladefsd"
+strip -x "$STAGED_DIR/cladefsd" || true
+
+echo "==> [4/5] Staging unkernel.wasm from $UNKERNEL_WASM"
 if [[ "$UNKERNEL_WASM" != "$STAGED_DIR/unkernel.wasm" ]]; then
     cp -fL "$UNKERNEL_WASM" "$STAGED_DIR/unkernel.wasm"
 fi
 
-echo "==> [4/4] Building CladeFS.app with xcodebuild"
+echo "==> [5/5] Building CladeFS.app with xcodebuild"
 SIGN_ARGS=()
 if [[ "${SIGN:-1}" == "0" ]]; then
     SIGN_ARGS=(CODE_SIGNING_ALLOWED=NO)
