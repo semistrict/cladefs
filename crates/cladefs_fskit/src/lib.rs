@@ -10,10 +10,12 @@
 //! with zero VM hypervisor and zero kernel extensions.
 
 pub mod backing;
+pub mod daemon;
 pub mod errno;
 pub mod ffi;
 pub mod lisafs_client;
 pub mod volume;
+pub mod xfs_seed;
 
 pub use backing::{
     BlockBacking, CallbackBacking, CladefsCellBacking, FileBacking, ResourceTarget, open_target,
@@ -78,6 +80,21 @@ mod tests {
         );
         // 'u' is invalid in Crockford base-32 (must not silently fall back to base-36).
         assert!(ResourceTarget::parse("cladefs://version/0/uuu/1").is_err());
+
+        // `cladefs://cell/<tenant>/<cell>[?grpc=<sock>]` persistent RW cell URL.
+        assert_eq!(
+            ResourceTarget::parse("cladefs://cell/1/1234").unwrap(),
+            ResourceTarget::CladefsCell { cell: "1/1234".parse().unwrap(), grpc: None }
+        );
+        assert_eq!(
+            ResourceTarget::parse("cladefs://cell/1/1234?grpc=/tmp/c.sock").unwrap(),
+            ResourceTarget::CladefsCell {
+                cell: "1/1234".parse().unwrap(),
+                grpc: Some(PathBuf::from("/tmp/c.sock")),
+            }
+        );
+        assert!(ResourceTarget::parse("cladefs://cell/1").is_err());
+        assert!(ResourceTarget::parse("cladefs://cell/1/2/3").is_err());
 
         assert!(ResourceTarget::parse("").is_err());
         assert!(ResourceTarget::parse("http://example.com/disk.img").is_err());
@@ -210,6 +227,93 @@ mod tests {
     }
 
     #[test]
+    fn daemon_save_and_import_config_preserves_monotonic_token_and_socket_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg_dir = root.path().join("cladefs");
+        let sock_dir = root.path().join("group");
+        let key_src = root.path().join("src-key");
+        std::fs::write(&key_src, "test-master-key-bytes").unwrap();
+
+        daemon::save_config(
+            &cfg_dir,
+            &sock_dir,
+            &daemon::SaveConfigParams {
+                bucket_url: "s3://test-bucket".into(),
+                endpoint_url: Some("https://r2.example.invalid".into()),
+                region: Some("auto".into()),
+                access_key_id: Some("AKIA_TEST".into()),
+                secret_access_key: Some("SECRET_TEST".into()),
+                kms_url: None,
+                master_key_file: Some(key_src.clone()),
+            },
+        )
+        .unwrap();
+
+        let loaded = cladefs_config::Config::from_toml_file(&cfg_dir.join("cladefsd.toml"))
+            .map_err(anyhow::Error::msg)
+            .unwrap();
+        assert_eq!(loaded.daemon.token, Some(1));
+        assert_eq!(loaded.daemon.control_socket.as_deref(), Some(sock_dir.join("c.sock").as_path()));
+        assert_eq!(loaded.daemon.vm_socket.as_deref(), Some(sock_dir.join("v.sock").as_path()));
+        assert_eq!(loaded.daemon.tenants_dir.as_deref(), Some(sock_dir.join("t").as_path()));
+        assert_eq!(loaded.bucket.url.as_deref(), Some("s3://test-bucket"));
+        assert_eq!(
+            loaded.kms.master_key_file.as_deref(),
+            Some(cfg_dir.join("secrets/src-key").as_path())
+        );
+        let env_vars = cladefs_config::parse_env_file(&cfg_dir.join("secrets/cladefsd.env"))
+            .map_err(anyhow::Error::msg)
+            .unwrap();
+        assert!(env_vars.iter().any(|(k, v)| k == "AWS_ACCESS_KEY_ID" && v == "AKIA_TEST"));
+        assert!(env_vars.iter().any(|(k, v)| k == "AWS_ENDPOINT_URL" && v == "https://r2.example.invalid"));
+
+        // Importing a source config with a higher token raises the token monotonically, and
+        // re-importing a lower token never regresses it.
+        let src = root.path().join("import-src");
+        std::fs::create_dir_all(src.join("secrets")).unwrap();
+        std::fs::write(
+            src.join("cladefsd.toml"),
+            "[daemon]\ntoken = 7\n[bucket]\nurl = \"s3://imported\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("secrets/cladefsd.env"),
+            "CLADEFSD_TOKEN=999\nAWS_ACCESS_KEY_ID=AKIA_IMP\n",
+        )
+        .unwrap();
+        daemon::import_config_dir(&src, &cfg_dir, &sock_dir).unwrap();
+        let after_hi = cladefs_config::Config::from_toml_file(&cfg_dir.join("cladefsd.toml"))
+            .map_err(anyhow::Error::msg)
+            .unwrap();
+        assert_eq!(after_hi.daemon.token, Some(7));
+        let imp_env = cladefs_config::parse_env_file(&cfg_dir.join("secrets/cladefsd.env"))
+            .map_err(anyhow::Error::msg)
+            .unwrap();
+        assert!(!imp_env.iter().any(|(k, _)| k == "CLADEFSD_TOKEN"));
+        assert!(imp_env.iter().any(|(k, v)| k == "AWS_ACCESS_KEY_ID" && v == "AKIA_IMP"));
+
+        // Saving again must preserve token = 7 (never regress back to 1).
+        daemon::save_config(
+            &cfg_dir,
+            &sock_dir,
+            &daemon::SaveConfigParams {
+                bucket_url: "s3://imported".into(),
+                endpoint_url: None,
+                region: None,
+                access_key_id: None,
+                secret_access_key: None,
+                kms_url: None,
+                master_key_file: None,
+            },
+        )
+        .unwrap();
+        let after_resave = cladefs_config::Config::from_toml_file(&cfg_dir.join("cladefsd.toml"))
+            .map_err(anyhow::Error::msg)
+            .unwrap();
+        assert_eq!(after_resave.daemon.token, Some(7));
+    }
+
+    #[test]
     fn errno_and_xattr_translation() {
         assert_eq!(linux_errno_to_host(2), libc::ENOENT);
         assert_eq!(linux_errno_to_host(36), libc::ENAMETOOLONG);
@@ -226,6 +330,91 @@ mod tests {
         );
         assert_eq!(from_linux_xattr_name(b"security.selinux"), None);
         assert_eq!(from_linux_xattr_name(b"user."), None);
+    }
+
+    #[test]
+    fn xfs_seed_formats_unique_uuids_valid_crcs_and_grows_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let img1 = dir.path().join("cell1.xfs");
+        let img2 = dir.path().join("cell2.xfs");
+        let size = xfs_seed::XFS_SEED_MIN_BYTES + 128 * 1024 * 1024; // 428 MiB (> 300 MiB seed + 64 MiB log)
+
+        for p in [&img1, &img2] {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_len(size).unwrap();
+        }
+
+        let b1 = FileBacking::open(&img1, false).unwrap();
+        let b2 = FileBacking::open(&img2, false).unwrap();
+        let u1 = xfs_seed::random_uuid_v4().unwrap();
+        let u2 = xfs_seed::random_uuid_v4().unwrap();
+        assert_ne!(u1, u2);
+
+        xfs_seed::format_xfs_backing(&b1, u1).unwrap();
+        xfs_seed::format_xfs_backing(&b2, u2).unwrap();
+
+        // Undersized backing must fail hard.
+        let tiny_path = dir.path().join("tiny.xfs");
+        let tiny_file = std::fs::File::create(&tiny_path).unwrap();
+        tiny_file.set_len(16 * 1024 * 1024).unwrap();
+        let tiny_backing = FileBacking::open(&tiny_path, false).unwrap();
+        assert!(xfs_seed::format_xfs_backing(&tiny_backing, u1).is_err());
+
+        // Verify all 4 AG superblocks carry the stamped UUID and a valid little-endian CRC32C.
+        for (backing, expected_uuid) in [(&b1, u1), (&b2, u2)] {
+            for ag_blk in [0u64, 19_200, 38_400, 57_600] {
+                let mut sb = [0u8; 512];
+                backing.read_at(ag_blk * 4096, &mut sb).unwrap();
+                assert_eq!(&sb[0..4], b"XFSB");
+                assert_eq!(&sb[32..48], &expected_uuid);
+                let stored_crc = u32::from_le_bytes(sb[224..228].try_into().unwrap());
+                sb[224..228].fill(0);
+                assert_eq!(stored_crc, xfs_seed::crc32c(&sb), "AG {ag_blk} sb_crc mismatch");
+            }
+            let mut log_blk = [0u8; 4096];
+            backing.read_at(38_407 * 4096, &mut log_blk).unwrap();
+            assert_eq!(&log_blk[0..4], &0xfeed_babe_u32.to_be_bytes());
+            assert_eq!(&log_blk[304..320], &expected_uuid);
+            let h_len = u32::from_be_bytes(log_blk[20..24].try_into().unwrap()) as usize;
+            let stored_hcrc = u32::from_le_bytes(log_blk[28..32].try_into().unwrap());
+            log_blk[28..32].fill(0);
+            assert_eq!(stored_hcrc, xfs_seed::crc32c(&log_blk[..512 + h_len]), "log h_crc mismatch");
+        }
+
+        // When unkernel.wasm + cladefs-lisafsd are provided, mount RW with `grow_xfs = true` to
+        // verify XFS_IOC_FSGROWFSDATA expands past 300 MiB, write a file, unmount, and remount RO.
+        let (Ok(kernel), Ok(lisafsd)) =
+            (std::env::var("CLADEFS_UNKERNEL_WASM"), std::env::var("CLADEFS_LISAFSD"))
+        else {
+            return;
+        };
+        let mut grow_cfg = MountConfig::new(PathBuf::from(&kernel), PathBuf::from(&lisafsd));
+        grow_cfg.grow_xfs = true;
+        {
+            let backing = open_target(&ResourceTarget::File(img1.clone()), false).unwrap();
+            let vol = MountedVolume::mount_in_process(backing, &grow_cfg).expect("mount+grow XFS");
+            let stfs = vol.statfs().expect("statfs after grow");
+            let total_bytes = stfs.blocks * u64::try_from(stfs.block_size).unwrap();
+            assert!(
+                total_bytes > xfs_seed::XFS_SEED_MIN_BYTES,
+                "expected grown XFS > 300 MiB, got {total_bytes}"
+            );
+            let f = vol.create_file(FSKIT_ROOT_ID, b"hello.txt", 0o644, 0, 0).expect("create");
+            assert_eq!(vol.write(f.item_id, 0, b"fresh xfs cell").expect("write"), 14);
+            vol.sync().expect("sync");
+            vol.unmount().expect("unmount");
+        }
+        {
+            let backing = open_target(&ResourceTarget::File(img1), true).unwrap();
+            let mut ro_cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
+            ro_cfg.read_only = true;
+            let vol = MountedVolume::mount_in_process(backing, &ro_cfg).expect("remount XFS RO");
+            let f = vol.lookup(FSKIT_ROOT_ID, b"hello.txt").expect("lookup persisted");
+            let mut buf = [0u8; 32];
+            let n = vol.read(f.item_id, 0, &mut buf).expect("read persisted");
+            assert_eq!(&buf[..n], b"fresh xfs cell");
+            vol.unmount().expect("unmount RO");
+        }
     }
 
     /// End-to-end in-process V8 `unkernel` mount test when `CLADEFS_FSKIT_KERNEL`,

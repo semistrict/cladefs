@@ -25,10 +25,10 @@ use unkernel_host::DAX_PAGE_SIZE;
 /// Maximum blocks per `BlockDevice` extent (512 * 4 KiB = 2 MiB).
 const MAX_EXTENT_BLOCKS: u32 = 512;
 
-/// Dedicated non-zero tenant ID used when mounting default-tenant (`tenant == 0`) versions
-/// through a shared per-machine `cladefsd` / `machined` control socket (`Grant` rejects tenant 0,
-/// while default-tenant versions fork into any tenant's cells unshared).
-const FSKIT_TENANT_ID: u64 = 0x0046_534b_4954_0001;
+/// Dedicated non-zero tenant ID used when mounting default-tenant (`tenant == 0`) versions or
+/// creating default-tenant macOS XFS cells through the per-machine `cladefsd` control socket
+/// (`Grant` rejects tenant 0).
+pub(crate) const FSKIT_TENANT_ID: u64 = 0x0046_534b_4954_0001;
 
 /// Default persistent part-cache cap (8 GiB) when opening standalone bucket versions without a
 /// per-machine `cladefsd` daemon.
@@ -43,6 +43,9 @@ pub enum ResourceTarget {
     CladefsDir { dir: PathBuf },
     /// Live `cladefsd` VM Unix socket serving a specific `Kind::Disk` cell.
     CladefsSocket { socket: PathBuf, cell: CellId },
+    /// Persistent `Kind::Disk` cell (`cladefs://cell/<tenant>/<cell>[?grpc=<sock>]`) served
+    /// read-write or read-only through the local per-machine `cladefsd` control socket.
+    CladefsCell { cell: CellId, grpc: Option<PathBuf> },
     /// Immutable bucket-backed cell version (`cladefs://version/...`), mounted via the machine's
     /// shared `cladefsd`/`machined` gRPC socket when available or standalone with a persistent
     /// `PartCache`.
@@ -105,6 +108,23 @@ impl ResourceTarget {
                             .parse()
                             .map_err(|e| anyhow::anyhow!("invalid cell id '{cell_str}': {e}"))?;
                         Ok(Self::CladefsSocket { socket: PathBuf::from(raw_path), cell })
+                    }
+                    "cell" => {
+                        // `cladefs://cell/<tenant>/<cell>[?grpc=/path/to/c.sock]`
+                        let segs: Vec<&str> =
+                            raw_path.split('/').filter(|s| !s.is_empty()).collect();
+                        ensure!(
+                            segs.len() == 2,
+                            "cladefs://cell URL requires /<tenant>/<cell>, got '{raw_path}'"
+                        );
+                        let cell = parse_version_cell_id(segs[0], segs[1])?;
+                        let mut grpc = None;
+                        for (k, v) in parsed.query_pairs() {
+                            if k == "grpc" && !v.is_empty() {
+                                grpc = Some(PathBuf::from(v.into_owned()));
+                            }
+                        }
+                        Ok(Self::CladefsCell { cell, grpc })
                     }
                     "version" => {
                         // `cladefs://version/<tenant>/<cell>/<version>?bucket=s3://...&config=/path`
@@ -434,6 +454,18 @@ pub struct CladefsCellBacking {
 }
 
 impl CladefsCellBacking {
+    /// Wraps an already-opened [`BlockDevice`] (for example from an in-process
+    /// `cladefsd::embedded::EmbeddedCell`) as a [`BlockBacking`].
+    pub(crate) fn from_block_device(
+        blocks: Arc<BlockDevice>,
+        read_only: bool,
+        owner: Option<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Self> {
+        let size = blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
+        ensure!(size >= DAX_PAGE_SIZE, "cell has disk size {size} < 4 KiB");
+        Ok(Self { blocks, size, read_only, _owner: owner })
+    }
+
     /// Opens a standalone `cladefs` cell directory (backing bucket may be local, S3, or GCS).
     pub fn open_dir(dir: &Path, read_only: bool) -> Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -481,6 +513,60 @@ impl CladefsCellBacking {
             .map_err(|e| anyhow::anyhow!("querying BlockDevice size for {cell}: {e:#}"))?;
         ensure!(size >= DAX_PAGE_SIZE, "cell {cell} has disk size {size} < 4 KiB");
         Ok(Self { blocks, size, read_only, _owner: Some(Box::new(client)) })
+    }
+
+    /// Opens an existing persistent `Kind::Disk` cell (`cladefs://cell/<tenant>/<cell>`) through
+    /// the local `cladefsd` control socket (`Grant` + tenant VM extent socket). Unlike
+    /// [`Self::open_version`], the cell is persistent and is NOT dropped on unmount.
+    pub fn open_cell(cell: CellId, grpc: Option<&Path>, read_only: bool) -> Result<Self> {
+        let grpc_socket = grpc
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                std::env::var_os("CLADEFSD_GRPC").filter(|v| !v.is_empty()).map(PathBuf::from)
+            })
+            .or_else(|| discover_bundled_agent_socket(None))
+            .or_else(|| discover_machine_cladefsd_socket(None))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cladefs://cell/{cell} requires a running CladeFS service (configure & start CladeFS.app or pass ?grpc=<sock>)"
+                )
+            })?;
+        Self::open_cell_via_daemon(&grpc_socket, cell, read_only).with_context(|| {
+            format!("opening persistent cell {cell} via cladefsd {}", grpc_socket.display())
+        })
+    }
+
+    #[cfg(madsim)]
+    fn open_cell_via_daemon(_grpc_socket: &Path, _cell: CellId, _read_only: bool) -> Result<Self> {
+        bail!("cladefsd Unix control socket is unavailable under madsim")
+    }
+
+    #[cfg(not(madsim))]
+    fn open_cell_via_daemon(grpc_socket: &Path, cell: CellId, read_only: bool) -> Result<Self> {
+        use cladefsd::control::proto::GrantRequest;
+
+        ensure!(
+            cell.tenant != 0,
+            "cladefs://cell/{cell} requires a non-zero tenant ID (Grant rejects tenant 0)"
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .thread_name("cladefs-fskit-cell-grpc")
+            .build()
+            .context("starting tokio runtime for cladefsd control client")?;
+        let grpc_path = grpc_socket.to_path_buf();
+        let vm_socket = rt.block_on(async {
+            let mut client = cladefsd::control::connect(&grpc_path).await.with_context(|| {
+                format!("connecting to cladefsd gRPC at {}", grpc_path.display())
+            })?;
+            let grant = client
+                .grant(GrantRequest { tenant: cell.tenant, uid: None, gid: None })
+                .await
+                .with_context(|| format!("Grant(tenant={:#x}) on cladefsd", cell.tenant))?
+                .into_inner();
+            Ok::<_, anyhow::Error>(PathBuf::from(grant.socket))
+        })?;
+        Self::open_socket(&vm_socket, cell, read_only)
     }
 
     /// Opens an immutable bucket-backed cell version (`cladefs://version/...`):
@@ -796,33 +882,38 @@ fn real_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// Returns the bundled LaunchAgent's control socket (`~/.cladefs/cladefsd.sock`) when it is
-/// actively listening and serves `requested_bucket` (or when `requested_bucket` is `None`).
+/// Returns the bundled LaunchAgent's control socket (configured via `[daemon].control_socket` in
+/// `~/.cladefs/cladefsd.toml`, typically inside the shared App Group container so the sandboxed
+/// FSKit extension can connect, falling back to `~/.cladefs/cladefsd.sock`) when it is actively
+/// listening and serves `requested_bucket` (or when `requested_bucket` is `None`).
 fn discover_bundled_agent_socket(requested_bucket: Option<&str>) -> Option<PathBuf> {
     if cfg!(madsim) {
         return None;
     }
     let home = real_home_dir()?;
     let agent_dir = home.join(".cladefs");
-    let sock = agent_dir.join("cladefsd.sock");
-    if !sock.exists() {
+    if !agent_dir.is_dir() {
         return None;
     }
-    if let Some(req_url) = requested_bucket {
-        match load_cladefs_config_dir(&agent_dir) {
-            Ok(agent_cfg) => {
-                if agent_cfg.bucket_url.as_deref() != Some(req_url) {
-                    return None;
-                }
-            }
-            Err(err) => {
-                log::warn!(
-                    "cladefs_fskit: ignoring bundled agent config {}: {err:#}",
-                    agent_dir.display()
-                );
-                return None;
-            }
+    let agent_cfg = match load_cladefs_config_dir(&agent_dir) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log::warn!(
+                "cladefs_fskit: ignoring bundled agent config {}: {err:#}",
+                agent_dir.display()
+            );
+            return None;
         }
+    };
+    if let Some(req_url) = requested_bucket
+        && agent_cfg.bucket_url.as_deref() != Some(req_url)
+    {
+        return None;
+    }
+    let sock =
+        agent_cfg.config.daemon.control_socket.unwrap_or_else(|| agent_dir.join("cladefsd.sock"));
+    if !sock.exists() {
+        return None;
     }
     // Probe Unix socket liveness so a stale socket file left after SIGKILL does not shadow
     // standalone fallback; `ECONNREFUSED`/`ENOENT` means no daemon is listening.
@@ -1002,6 +1093,9 @@ pub fn open_target(target: &ResourceTarget, read_only: bool) -> Result<Arc<dyn B
         }
         ResourceTarget::CladefsSocket { socket, cell } => {
             Ok(Arc::new(CladefsCellBacking::open_socket(socket, *cell, read_only)?))
+        }
+        ResourceTarget::CladefsCell { cell, grpc } => {
+            Ok(Arc::new(CladefsCellBacking::open_cell(*cell, grpc.as_deref(), read_only)?))
         }
         ResourceTarget::CladefsVersion { cell, version, bucket, config_dir, grpc } => {
             Ok(Arc::new(CladefsCellBacking::open_version(

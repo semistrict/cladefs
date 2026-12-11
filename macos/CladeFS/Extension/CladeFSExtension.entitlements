@@ -10,6 +10,13 @@
     <true/>
     <key>com.apple.security.network.client</key>
     <true/>
+    <!-- Shared App Group container so the sandboxed FSKit extension can connect() to the
+         bundled cladefsd LaunchAgent's Unix control & VM sockets (macOS App Sandbox denies
+         AF_UNIX connect() outside the container / App Group even with file exceptions). -->
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>$(TeamIdentifierPrefix)cladefs</string>
+    </array>
     <!-- Required because `FSRequiresSecurityScopedPathURLResources = false` (enabling it hides
          `cladefs` from `/sbin/mount -F -t cladefs <path> <mnt>` on macOS 26/27), so the sandboxed
          FSKit extension needs direct access to CLI-passed image/cell paths and config dirs. -->

@@ -257,6 +257,82 @@ int32_t cladefs_fskit_listxattr(
     CladefsByteBuf *out_nul_separated);
 void cladefs_fskit_free_buf(CladefsByteBuf *buf);
 
+// --- In-process CladeFS service (hosted by CladeFS.app) ---
+
+typedef struct CladefsDaemon CladefsDaemon;
+
+typedef struct CladefsDaemonSaveConfig {
+    const char *bucket_url;        // required (e.g. "s3://my-bucket")
+    const char *endpoint_url;      // nullable (AWS_ENDPOINT_URL)
+    const char *region;            // nullable (AWS_REGION)
+    const char *access_key_id;     // nullable (AWS_ACCESS_KEY_ID)
+    const char *secret_access_key; // nullable (AWS_SECRET_ACCESS_KEY)
+    const char *kms_url;           // nullable ([kms].url)
+    const char *master_key_file;   // nullable (copied to secrets/master-key)
+} CladefsDaemonSaveConfig;
+
+typedef struct CladefsDaemonStatus {
+    bool serving;
+    uint64_t part_cache_bytes;
+} CladefsDaemonStatus;
+
+// Save bucket + credential settings into `<config_dir>/cladefsd.toml` and
+// `<config_dir>/secrets/cladefsd.env` (mode 0600), binding sockets in `<socket_dir>`.
+// Returns 0 on success or a host POSIX errno (with message written into `err_buf`).
+int32_t cladefs_daemon_save_config(
+    const char *config_dir,
+    const char *socket_dir,
+    const CladefsDaemonSaveConfig *params,
+    char *err_buf,
+    size_t err_cap);
+
+// Import an existing `cladefsd.toml` + `secrets/` folder into `<dst_dir>`, placing Unix sockets
+// in `<socket_dir>` and preserving monotonic fencing tokens.
+int32_t cladefs_daemon_import_config(
+    const char *src_dir,
+    const char *dst_dir,
+    const char *socket_dir,
+    char *err_buf,
+    size_t err_cap);
+
+// Boot the per-Mac `cladefsd` service in-process inside `CladeFS.app`.
+// `log_path` may be NULL; when set, rotates at 10 MiB and writes daemon logs there.
+CladefsDaemon *cladefs_daemon_start(
+    const char *config_dir,
+    const char *socket_dir,
+    const char *log_path,
+    char *err_buf,
+    size_t err_cap);
+
+// Query live in-process status of the running daemon (`bucket_buf` is optional).
+int32_t cladefs_daemon_status(
+    const CladefsDaemon *daemon,
+    CladefsDaemonStatus *out,
+    char *bucket_buf,
+    size_t bucket_cap);
+
+// Create and format a new persistent XFS `Kind::Disk` cell on the running daemon.
+// `tenant == 0` selects the default macOS FSKit tenant; `capacity_bytes` must be >= 300 MiB and
+// 4 KiB aligned. Writes the formatted cell ID (`<tenant>/<cell>`) into `cell_id_buf`.
+int32_t cladefs_daemon_create_xfs_cell(
+    const CladefsDaemon *daemon,
+    uint64_t tenant,
+    uint64_t capacity_bytes,
+    const char *kernel_path,
+    const char *lisafsd_path,
+    const char *wasm_cache_path,
+    char *cell_id_buf,
+    size_t cell_id_cap,
+    char *err_buf,
+    size_t err_cap);
+
+// Drain every open cell, flush WAL, unlink the CLI symlink, and free the daemon handle.
+int32_t cladefs_daemon_stop(
+    CladefsDaemon *daemon,
+    uint64_t timeout_secs,
+    char *err_buf,
+    size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif

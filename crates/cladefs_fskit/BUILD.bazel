@@ -39,11 +39,13 @@ _DEPS = [
 ] + all_crate_deps(normal = True)
 
 _SRCS = glob(["src/**/*.rs"])
+_COMPILE_DATA = ["src/xfs_seed.bin"]
 
 cladefs_rust_library(
     name = "cladefs_fskit",
     srcs = _SRCS,
     aliases = with_madsim_tokio(aliases()),
+    compile_data = _COMPILE_DATA,
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = _DEPS,
 )
@@ -52,6 +54,7 @@ cladefs_rust_shared_library(
     name = "cladefs_fskit_cdylib",
     srcs = _SRCS,
     aliases = with_madsim_tokio(aliases()),
+    compile_data = _COMPILE_DATA,
     crate_name = "cladefs_fskit",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = _DEPS,

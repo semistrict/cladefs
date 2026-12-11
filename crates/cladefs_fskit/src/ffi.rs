@@ -8,6 +8,7 @@
 //! can never unwind across the C/Swift FFI boundary.
 
 use crate::backing::{CallbackBacking, ResourceTarget, open_target};
+use crate::daemon::{EmbeddedDaemon, SaveConfigParams, import_config_dir, save_config};
 use crate::volume::{MountConfig, MountedVolume, mode_to_fskit_type};
 use cladefs_lisafs_guest::wire::{SetStatReq, StatFs, Statx};
 use std::ffi::{CStr, c_char, c_void};
@@ -862,5 +863,241 @@ pub unsafe extern "C" fn cladefs_fskit_free_buf(buf: *mut CladefsByteBuf) {
         b.ptr = ptr::null_mut();
         b.len = 0;
         b.cap = 0;
+    }
+}
+
+// --- In-process CladeFS service FFI (hosted by CladeFS.app) ---
+
+/// Opaque C handle owning an in-process [`EmbeddedDaemon`].
+pub struct CladefsDaemon {
+    inner: EmbeddedDaemon,
+}
+
+#[repr(C)]
+pub struct CladefsDaemonSaveConfig {
+    pub bucket_url: *const c_char,
+    pub endpoint_url: *const c_char,
+    pub region: *const c_char,
+    pub access_key_id: *const c_char,
+    pub secret_access_key: *const c_char,
+    pub kms_url: *const c_char,
+    pub master_key_file: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct CladefsDaemonStatus {
+    pub serving: bool,
+    pub part_cache_bytes: u64,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_save_config(
+    config_dir: *const c_char,
+    socket_dir: *const c_char,
+    params: *const CladefsDaemonSaveConfig,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+        let cfg_dir = unsafe { cstr_to_str(config_dir) }
+            .ok_or_else(|| anyhow::anyhow!("missing config_dir"))?;
+        let sock_dir = unsafe { cstr_to_str(socket_dir) }
+            .ok_or_else(|| anyhow::anyhow!("missing socket_dir"))?;
+        if params.is_null() {
+            anyhow::bail!("null CladefsDaemonSaveConfig");
+        }
+        // SAFETY: Checked non-null; caller passes a valid struct pointer.
+        let p = unsafe { &*params };
+        let bucket_url = unsafe { cstr_to_str(p.bucket_url) }
+            .ok_or_else(|| anyhow::anyhow!("missing bucket_url"))?
+            .to_owned();
+        let opt_str = |ptr: *const c_char| -> Option<String> {
+            unsafe { cstr_to_str(ptr) }.filter(|s| !s.is_empty()).map(str::to_owned)
+        };
+        let save_params = SaveConfigParams {
+            bucket_url,
+            endpoint_url: opt_str(p.endpoint_url),
+            region: opt_str(p.region),
+            access_key_id: opt_str(p.access_key_id),
+            secret_access_key: opt_str(p.secret_access_key),
+            kms_url: opt_str(p.kms_url),
+            master_key_file: opt_str(p.master_key_file).map(PathBuf::from),
+        };
+        save_config(std::path::Path::new(cfg_dir), std::path::Path::new(sock_dir), &save_params)
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            write_err(err_buf, err_cap, &format!("{err:#}"));
+            libc::EINVAL
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in cladefs_daemon_save_config");
+            libc::EIO
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_import_config(
+    src_dir: *const c_char,
+    dst_dir: *const c_char,
+    socket_dir: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+        let src =
+            unsafe { cstr_to_str(src_dir) }.ok_or_else(|| anyhow::anyhow!("missing src_dir"))?;
+        let dst =
+            unsafe { cstr_to_str(dst_dir) }.ok_or_else(|| anyhow::anyhow!("missing dst_dir"))?;
+        let sock = unsafe { cstr_to_str(socket_dir) }
+            .ok_or_else(|| anyhow::anyhow!("missing socket_dir"))?;
+        import_config_dir(
+            std::path::Path::new(src),
+            std::path::Path::new(dst),
+            std::path::Path::new(sock),
+        )
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            write_err(err_buf, err_cap, &format!("{err:#}"));
+            libc::EINVAL
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in cladefs_daemon_import_config");
+            libc::EIO
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_start(
+    config_dir: *const c_char,
+    socket_dir: *const c_char,
+    log_path: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> *mut CladefsDaemon {
+    match catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<EmbeddedDaemon> {
+        let cfg_dir = unsafe { cstr_to_str(config_dir) }
+            .ok_or_else(|| anyhow::anyhow!("missing config_dir"))?;
+        let sock_dir = unsafe { cstr_to_str(socket_dir) }
+            .ok_or_else(|| anyhow::anyhow!("missing socket_dir"))?;
+        let log = unsafe { cstr_to_str(log_path) }.filter(|s| !s.is_empty()).map(std::path::Path::new);
+        EmbeddedDaemon::start(std::path::Path::new(cfg_dir), std::path::Path::new(sock_dir), log)
+    })) {
+        Ok(Ok(inner)) => Box::into_raw(Box::new(CladefsDaemon { inner })),
+        Ok(Err(err)) => {
+            write_err(err_buf, err_cap, &format!("{err:#}"));
+            ptr::null_mut()
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in cladefs_daemon_start");
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_status(
+    daemon: *const CladefsDaemon,
+    out: *mut CladefsDaemonStatus,
+    bucket_buf: *mut c_char,
+    bucket_cap: usize,
+) -> i32 {
+    if daemon.is_null() || out.is_null() {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: Checked non-null; caller guarantees valid daemon handle until `cladefs_daemon_stop`.
+        let st = unsafe { &*daemon }.inner.status();
+        // SAFETY: Checked non-null; caller owns `out`.
+        unsafe {
+            *out = CladefsDaemonStatus {
+                serving: st.serving,
+                part_cache_bytes: st.part_cache_bytes,
+            };
+        }
+        write_err(bucket_buf, bucket_cap, &st.bucket_url);
+    })) {
+        Ok(()) => 0,
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
+    daemon: *const CladefsDaemon,
+    tenant: u64,
+    capacity_bytes: u64,
+    kernel_path: *const c_char,
+    lisafsd_path: *const c_char,
+    wasm_cache_path: *const c_char,
+    cell_id_buf: *mut c_char,
+    cell_id_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if daemon.is_null() {
+        write_err(err_buf, err_cap, "CladeFS service is not running");
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<cladefs_core::CellId> {
+        let kernel = unsafe { cstr_to_str(kernel_path) }
+            .ok_or_else(|| anyhow::anyhow!("missing kernel_path"))?;
+        let lisafsd = unsafe { cstr_to_str(lisafsd_path) }
+            .ok_or_else(|| anyhow::anyhow!("missing lisafsd_path"))?;
+        let cache = unsafe { cstr_to_str(wasm_cache_path) }
+            .filter(|s| !s.is_empty())
+            .map(std::path::Path::new);
+        // SAFETY: Checked non-null; caller guarantees valid daemon handle for the call duration.
+        unsafe { &*daemon }.inner.create_xfs_cell(
+            tenant,
+            capacity_bytes,
+            std::path::Path::new(kernel),
+            std::path::Path::new(lisafsd),
+            cache,
+        )
+    })) {
+        Ok(Ok(cell_id)) => {
+            write_err(cell_id_buf, cell_id_cap, &cell_id.to_string());
+            0
+        }
+        Ok(Err(err)) => {
+            write_err(err_buf, err_cap, &format!("{err:#}"));
+            libc::EIO
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in cladefs_daemon_create_xfs_cell");
+            libc::EIO
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_stop(
+    daemon: *mut CladefsDaemon,
+    timeout_secs: u64,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if daemon.is_null() {
+        return 0;
+    }
+    match catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+        // SAFETY: Caller transfers ownership of the handle returned by `cladefs_daemon_start`.
+        let boxed = unsafe { Box::from_raw(daemon) };
+        boxed.inner.stop(timeout_secs)
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            write_err(err_buf, err_cap, &format!("{err:#}"));
+            libc::ETIMEDOUT
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in cladefs_daemon_stop");
+            libc::EIO
+        }
     }
 }

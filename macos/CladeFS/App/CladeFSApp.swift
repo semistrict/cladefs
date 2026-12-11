@@ -97,24 +97,7 @@ private func listActiveCladefsMounts() -> [ActiveMount] {
     return out.sorted { $0.mountPoint < $1.mountPoint }
 }
 
-@main
-struct CladeFSApp: App {
-    @StateObject private var model = CladeFSModel()
-
-    var body: some Scene {
-        MenuBarExtra {
-            MenuBarContentView(model: model)
-                .frame(width: 340)
-        } label: {
-            Image(nsImage: makeMenuBarIcon())
-                .accessibilityLabel("CladeFS")
-        }
-        .menuBarExtraStyle(.window)
-    }
-}
-
-/// Resolves the invoking user's real home directory even when the app runs inside an App Sandbox
-/// container (where `NSHomeDirectory()` points into `~/Library/Containers/.../Data`).
+/// Resolves the invoking user's real home directory (`~/.cladefs` lives here).
 private func realUserHomeDirectory() -> URL {
     if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
         let path = String(cString: dir)
@@ -125,71 +108,217 @@ private func realUserHomeDirectory() -> URL {
     return FileManager.default.homeDirectoryForCurrentUser
 }
 
-/// Probes whether a Unix domain socket is actively accepting connections (returns `false` for
-/// missing or stale socket files).
-private func isUnixSocketListening(_ path: String) -> Bool {
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { return false }
-    defer { close(fd) }
-
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(path.utf8)
-    let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
-    guard pathBytes.count <= maxLen else { return false }
-
-    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-        ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen + 1) { dst in
-            for (i, b) in pathBytes.enumerated() {
-                dst[i] = b
-            }
-            dst[pathBytes.count] = 0
-        }
+/// Returns the shared App Group container directory (`~/Library/Group Containers/<TeamID>.cladefs`)
+/// where the in-process `cladefsd` binds its Unix sockets (`c.sock`, `v.sock`, `t/`) so the App
+/// Sandboxed `CladeFSExtension.appex` can `connect()` natively without TCC errors.
+private func daemonSocketDirectory() -> URL {
+    let groupID = (Bundle.main.object(forInfoDictionaryKey: "CladeFSAppGroup") as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let resolvedGroup = (groupID?.isEmpty == false) ? groupID! : "D9G32AG3E5.cladefs"
+    if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: resolvedGroup) {
+        return container
     }
-
-    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let rc = withUnsafePointer(to: &addr) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-            connect(fd, sa, addrLen)
-        }
-    }
-    return rc == 0
+    return realUserHomeDirectory()
+        .appendingPathComponent("Library/Group Containers", isDirectory: true)
+        .appendingPathComponent(resolvedGroup, isDirectory: true)
 }
 
-/// Imports a `cladefs` configuration directory into `~/.cladefs` by delegating to the bundled
-/// `Contents/Helpers/cladefsd --macos-import-config` helper so real TOML parsing, `[buckets.<N>]`
-/// overrides, KMS master key copying, and unique fencing-token generation live in one place.
-private func bootstrapDaemonConfig(from sourceDir: URL) throws {
-    let helperURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/cladefsd")
-    guard FileManager.default.isExecutableFile(atPath: helperURL.path) else {
+private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R {
+    guard let value, !value.isEmpty else {
+        return body(nil)
+    }
+    return value.withCString { body($0) }
+}
+
+/// Locates `unkernel.wasm` and `cladefs-lisafsd` bundled inside the embedded FSKit extension (or
+/// host app resources) so `CladeFS.app` can format & grow newly created XFS cells in-process.
+private func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String, cache: String) {
+    let appexURL = Bundle.main.bundleURL
+        .appendingPathComponent("Contents/Extensions/CladeFSExtension.appex", isDirectory: true)
+    let candidates: [Bundle] = [Bundle(url: appexURL), Bundle.main].compactMap { $0 }
+    var kernelPath: String?
+    var lisafsdPath: String?
+    for b in candidates {
+        if kernelPath == nil, let p = b.path(forResource: "unkernel", ofType: "wasm") {
+            kernelPath = p
+        }
+        if lisafsdPath == nil, let p = b.path(forResource: "cladefs-lisafsd", ofType: nil) {
+            lisafsdPath = p
+        }
+    }
+    guard let kernel = kernelPath, let lisafsd = lisafsdPath else {
         throw NSError(
             domain: NSPOSIXErrorDomain,
             code: Int(ENOENT),
-            userInfo: [NSLocalizedDescriptionKey: "Bundled cladefsd helper not found at \(helperURL.path)"]
+            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel.wasm or cladefs-lisafsd in CladeFS.app"]
         )
     }
-    let dstDir = realUserHomeDirectory().appendingPathComponent(".cladefs", isDirectory: true)
-    let proc = Process()
-    proc.executableURL = helperURL
-    proc.arguments = ["--macos-import-config", sourceDir.path, dstDir.path]
-    let stderrPipe = Pipe()
-    proc.standardError = stderrPipe
-    try proc.run()
-    proc.waitUntilExit()
-    guard proc.terminationStatus == 0 else {
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        let errMsg = String(data: errData, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        throw NSError(
-            domain: NSPOSIXErrorDomain,
-            code: Int(EINVAL),
-            userInfo: [NSLocalizedDescriptionKey: errMsg?.isEmpty == false ? errMsg! : "cladefsd --macos-import-config exited with status \(proc.terminationStatus)"]
+    let cacheDir = realUserHomeDirectory()
+        .appendingPathComponent("Library/Caches/com.semistrict.cladefs", isDirectory: true)
+    try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    let cachePath = cacheDir.appendingPathComponent("unkernel.wasm.v8cache").path
+    return (kernel, lisafsd, cachePath)
+}
+
+/// Serializes all accesses to the in-process `CladefsDaemon` C handle so start, status polling,
+/// and drain-on-quit can never race or double-free.
+final class DaemonController: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.semistrict.cladefs.daemon")
+    private var handle: OpaquePointer?
+    private var everBooted = false
+
+    struct Snapshot: Sendable {
+        let running: Bool
+        let bucketURL: String
+        let partCacheBytes: UInt64
+    }
+
+    var hasEverBooted: Bool {
+        queue.sync { everBooted }
+    }
+
+    func start(configDir: String, socketDir: String, logPath: String) -> Result<Snapshot, NSError> {
+        queue.sync {
+            if let existing = handle {
+                return .success(readStatusLocked(existing))
+            }
+            var errBuf = [CChar](repeating: 0, count: 1024)
+            let started = configDir.withCString { cfgPtr in
+                socketDir.withCString { sockPtr in
+                    logPath.withCString { logPtr in
+                        cladefs_daemon_start(cfgPtr, sockPtr, logPtr, &errBuf, errBuf.count)
+                    }
+                }
+            }
+            guard let started else {
+                let msg = String(cString: errBuf)
+                return .failure(NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(EIO),
+                    userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to start cladefsd" : msg]
+                ))
+            }
+            handle = started
+            everBooted = true
+            return .success(readStatusLocked(started))
+        }
+    }
+
+    func status() -> Snapshot? {
+        queue.sync {
+            guard let h = handle else { return nil }
+            return readStatusLocked(h)
+        }
+    }
+
+    func createXfsCell(
+        capacityBytes: UInt64,
+        kernelPath: String,
+        lisafsdPath: String,
+        wasmCachePath: String
+    ) -> Result<String, NSError> {
+        queue.sync {
+            guard let h = handle else {
+                return .failure(NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(ENOTCONN),
+                    userInfo: [NSLocalizedDescriptionKey: "CladeFS service is not running"]
+                ))
+            }
+            var cellBuf = [CChar](repeating: 0, count: 128)
+            var errBuf = [CChar](repeating: 0, count: 1024)
+            let rc: Int32 = kernelPath.withCString { kPtr in
+                lisafsdPath.withCString { lPtr in
+                    wasmCachePath.withCString { cPtr in
+                        cladefs_daemon_create_xfs_cell(
+                            h,
+                            0,
+                            capacityBytes,
+                            kPtr,
+                            lPtr,
+                            cPtr,
+                            &cellBuf,
+                            cellBuf.count,
+                            &errBuf,
+                            errBuf.count
+                        )
+                    }
+                }
+            }
+            if rc != 0 {
+                let msg = String(cString: errBuf)
+                return .failure(NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(rc),
+                    userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to create XFS cell" : msg]
+                ))
+            }
+            return .success(String(cString: cellBuf))
+        }
+    }
+
+    func stop(timeoutSecs: UInt64 = 10) {
+        queue.sync {
+            guard let h = handle else { return }
+            handle = nil
+            var errBuf = [CChar](repeating: 0, count: 512)
+            _ = cladefs_daemon_stop(h, timeoutSecs, &errBuf, errBuf.count)
+        }
+    }
+
+    private func readStatusLocked(_ h: OpaquePointer) -> Snapshot {
+        var st = CladefsDaemonStatus(serving: false, part_cache_bytes: 0)
+        var bucketBuf = [CChar](repeating: 0, count: 512)
+        _ = cladefs_daemon_status(h, &st, &bucketBuf, bucketBuf.count)
+        return Snapshot(
+            running: st.serving,
+            bucketURL: String(cString: bucketBuf),
+            partCacheBytes: st.part_cache_bytes
         )
     }
+}
+
+final class CladeFSAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { @MainActor in
+            CladeFSModel.shared.startServiceOnLaunch()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Drain open cells and flush WAL cleanly before exiting (Docker Desktop / OrbStack model).
+        CladeFSModel.shared.stopServiceSync()
+    }
+}
+
+@main
+struct CladeFSApp: App {
+    @NSApplicationDelegateAdaptor(CladeFSAppDelegate.self) private var appDelegate
+    @StateObject private var model = CladeFSModel.shared
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuBarContentView(model: model)
+                .frame(width: 350)
+        } label: {
+            Image(nsImage: makeMenuBarIcon())
+                .accessibilityLabel("CladeFS")
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+enum ServiceState: Equatable {
+    case notConfigured
+    case starting
+    case running(bucketURL: String, partCacheBytes: UInt64)
+    case failed(String)
 }
 
 @MainActor
 final class CladeFSModel: ObservableObject {
+    static let shared = CladeFSModel()
+
     @Published var extensionEnabled: Bool = false
     @Published var extensionFound: Bool = false
     @Published var statusMessage: String = "Checking FSKit extension..."
@@ -198,161 +327,298 @@ final class CladeFSModel: ObservableObject {
     @Published var activeMounts: [ActiveMount] = []
     @Published var launchAtLogin: Bool = false
     @Published var loginItemStatusNote: String?
-    @Published var daemonEnabled: Bool = false
-    @Published var daemonRunning: Bool = false
-    @Published var daemonConfigured: Bool = false
-    @Published var daemonStatusNote: String?
+    @Published var serviceState: ServiceState = .notConfigured
 
     static let extensionBundleID = "com.semistrict.cladefs.filesystem"
-    static let daemonPlistName = "com.semistrict.cladefs.daemon.plist"
     private static let autoLoginAttemptedKey = "cladefs.didAutoRegisterLoginItem.v2"
-    private static let autoDaemonAttemptedKey = "cladefs.didAutoRegisterDaemonAgent.v1"
 
-    private var daemonAgent: SMAppService {
-        SMAppService.agent(plistName: Self.daemonPlistName)
-    }
+    private let daemonController = DaemonController()
+    private var configWindow: NSWindow?
+    private var newCellWindow: NSWindow?
 
-    private var daemonDirURL: URL {
+    var configDirURL: URL {
         realUserHomeDirectory().appendingPathComponent(".cladefs", isDirectory: true)
     }
 
-    private var daemonConfigURL: URL {
-        daemonDirURL.appendingPathComponent("cladefsd.toml")
+    var configFileURL: URL {
+        configDirURL.appendingPathComponent("cladefsd.toml")
     }
 
-    private var daemonSocketPath: String {
-        daemonDirURL.appendingPathComponent("cladefsd.sock").path
+    var socketDirURL: URL {
+        daemonSocketDirectory()
     }
 
-    private var daemonLogURL: URL {
+    var daemonLogURL: URL {
         realUserHomeDirectory().appendingPathComponent("Library/Logs/CladeFS/cladefsd.log")
     }
 
-    init() {
+    private init() {
         ensureLaunchAtLoginOnFirstRun()
-        ensureDaemonAgentOnFirstRun()
         Task {
             await refreshAll()
         }
     }
 
-    private func ensureDaemonAgentOnFirstRun() {
-        let fm = FileManager.default
-        // Auto-bootstrap ~/.cladefs/ from Hotbed's local cladefs config if present on first run.
-        if !fm.fileExists(atPath: daemonConfigURL.path) {
-            let hotbedCfgDir = realUserHomeDirectory().appendingPathComponent(".hotbed/machined/cladefs", isDirectory: true)
-            if fm.fileExists(atPath: hotbedCfgDir.appendingPathComponent("cladefsd.toml").path) {
-                do {
-                    try bootstrapDaemonConfig(from: hotbedCfgDir)
-                } catch {
-                    daemonStatusNote = error.localizedDescription
-                }
-            }
-        }
-        let service = daemonAgent
-        if !UserDefaults.standard.bool(forKey: Self.autoDaemonAttemptedKey) {
-            if service.status == .notRegistered || service.status == .notFound {
-                do {
-                    try service.register()
-                    UserDefaults.standard.set(true, forKey: Self.autoDaemonAttemptedKey)
-                } catch {
-                    daemonStatusNote = error.localizedDescription
-                }
-            } else {
-                UserDefaults.standard.set(true, forKey: Self.autoDaemonAttemptedKey)
-            }
-        }
-        syncDaemonStatus()
-    }
-
-    func syncDaemonStatus() {
-        let fm = FileManager.default
-        let fallbackCfg = realUserHomeDirectory().appendingPathComponent(".config/cladefs/cladefsd.toml")
-        daemonConfigured = fm.fileExists(atPath: daemonConfigURL.path) || fm.fileExists(atPath: fallbackCfg.path)
-        daemonRunning = isUnixSocketListening(daemonSocketPath)
-        switch daemonAgent.status {
-        case .enabled:
-            daemonEnabled = true
-            daemonStatusNote = nil
-        case .requiresApproval:
-            daemonEnabled = true
-            daemonStatusNote = "Approve in Login Items"
-        case .notRegistered, .notFound:
-            daemonEnabled = false
-            daemonStatusNote = nil
-        @unknown default:
-            daemonEnabled = false
-            daemonStatusNote = nil
-        }
-    }
-
-    func setDaemonEnabled(_ enabled: Bool) {
-        let service = daemonAgent
-        do {
-            if enabled {
-                try service.register()
-            } else {
-                try service.unregister()
-            }
-            daemonStatusNote = nil
-        } catch {
-            daemonStatusNote = error.localizedDescription
-        }
-        syncDaemonStatus()
-    }
-
-    func restartDaemon() async {
-        let service = daemonAgent
-        do {
-            if service.status == .enabled {
-                try await service.unregister()
-            }
-            try service.register()
-            daemonStatusNote = nil
-        } catch {
-            daemonStatusNote = error.localizedDescription
-            statusMessage = "Daemon restart failed: \(error.localizedDescription)"
-            syncDaemonStatus()
+    func startServiceOnLaunch() {
+        guard FileManager.default.fileExists(atPath: configFileURL.path) else {
+            serviceState = .notConfigured
             return
         }
-        // Poll briefly for the daemon socket to come up so the status indicator reflects readiness.
-        for _ in 0..<15 {
-            if isUnixSocketListening(daemonSocketPath) {
-                break
+        if case .running = serviceState { return }
+        if case .starting = serviceState { return }
+
+        serviceState = .starting
+        let cfgDir = configDirURL.path
+        let sockDir = socketDirURL.path
+        let logPath = daemonLogURL.path
+        let controller = daemonController
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = controller.start(configDir: cfgDir, socketDir: sockDir, logPath: logPath)
+            Task { @MainActor in
+                switch result {
+                case .success(let snap):
+                    self.serviceState = .running(
+                        bucketURL: snap.bucketURL,
+                        partCacheBytes: snap.partCacheBytes
+                    )
+                case .failure(let err):
+                    self.serviceState = .failed(err.localizedDescription)
+                }
             }
-            try? await Task.sleep(for: .milliseconds(200))
         }
-        syncDaemonStatus()
     }
 
-    func configureDaemonFromFolder() {
+    nonisolated func stopServiceSync() {
+        daemonController.stop(timeoutSecs: 10)
+    }
+
+    func syncServiceStatus() {
+        if let snap = daemonController.status() {
+            if snap.running {
+                serviceState = .running(
+                    bucketURL: snap.bucketURL,
+                    partCacheBytes: snap.partCacheBytes
+                )
+            } else {
+                serviceState = .failed("CladeFS service stopped serving.")
+            }
+            return
+        }
+        if case .starting = serviceState { return }
+        if case .failed = serviceState { return }
+        serviceState = FileManager.default.fileExists(atPath: configFileURL.path)
+            ? .failed("CladeFS service is not running.")
+            : .notConfigured
+    }
+
+    /// Saves `~/.cladefs/cladefsd.toml` + `0600` `~/.cladefs/secrets/cladefsd.env` in-process,
+    /// then either boots immediately (if not yet booted) or cleanly drains & relaunches
+    /// `CladeFS.app` so the single-daemon memory governor starts fresh with the new config.
+    func saveConfigAndApply(
+        bucketURL: String,
+        endpointURL: String,
+        region: String,
+        accessKeyID: String,
+        secretAccessKey: String,
+        kmsURL: String,
+        masterKeyFile: String
+    ) throws {
+        let cfgDir = configDirURL.path
+        let sockDir = socketDirURL.path
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let rc: Int32 = cfgDir.withCString { cfgPtr in
+            sockDir.withCString { sockPtr in
+                bucketURL.withCString { bucketPtr in
+                    withOptionalCString(endpointURL) { endpointPtr in
+                        withOptionalCString(region) { regionPtr in
+                            withOptionalCString(accessKeyID) { akPtr in
+                                withOptionalCString(secretAccessKey) { skPtr in
+                                    withOptionalCString(kmsURL) { kmsPtr in
+                                        withOptionalCString(masterKeyFile) { mkPtr in
+                                            var params = CladefsDaemonSaveConfig(
+                                                bucket_url: bucketPtr,
+                                                endpoint_url: endpointPtr,
+                                                region: regionPtr,
+                                                access_key_id: akPtr,
+                                                secret_access_key: skPtr,
+                                                kms_url: kmsPtr,
+                                                master_key_file: mkPtr
+                                            )
+                                            return cladefs_daemon_save_config(
+                                                cfgPtr,
+                                                sockPtr,
+                                                &params,
+                                                &errBuf,
+                                                errBuf.count
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard rc == 0 else {
+            let msg = String(cString: errBuf)
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(rc),
+                userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to save configuration" : msg]
+            )
+        }
+        applyConfigChange()
+    }
+
+    func importConfigFolder() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "Configure"
-        panel.message = "Choose a cladefs config folder containing cladefsd.toml (and optional secrets/cladefsd.env)"
+        panel.prompt = "Import"
+        panel.message = "Choose an existing cladefs config folder containing cladefsd.toml (and optional secrets/)"
         if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try bootstrapDaemonConfig(from: url)
-                statusMessage = "Configured cladefsd daemon; starting LaunchAgent..."
-                Task {
-                    await restartDaemon()
+            let srcPath = url.path
+            let dstPath = configDirURL.path
+            let sockPath = socketDirURL.path
+            var errBuf = [CChar](repeating: 0, count: 1024)
+            let rc: Int32 = srcPath.withCString { srcPtr in
+                dstPath.withCString { dstPtr in
+                    sockPath.withCString { sockPtr in
+                        cladefs_daemon_import_config(srcPtr, dstPtr, sockPtr, &errBuf, errBuf.count)
+                    }
                 }
-            } catch {
-                daemonStatusNote = error.localizedDescription
-                statusMessage = "Daemon config failed: \(error.localizedDescription)"
+            }
+            if rc == 0 {
+                statusMessage = "Imported configuration into ~/.cladefs."
+                applyConfigChange()
+            } else {
+                let msg = String(cString: errBuf)
+                serviceState = .failed(msg.isEmpty ? "Config import failed" : msg)
+                statusMessage = "Import failed: \(msg)"
             }
         }
     }
 
-    func openDaemonLog() {
+    private func applyConfigChange() {
+        if daemonController.hasEverBooted {
+            restartApp()
+        } else {
+            startServiceOnLaunch()
+        }
+    }
+
+    /// Cleanly drains the in-process daemon and relaunches `CladeFS.app` so `cladefsd`'s single
+    /// process-wide memory governor restarts cleanly (same model as Docker Desktop / OrbStack).
+    func restartApp() {
+        let bundlePath = Bundle.main.bundleURL.path
+        let controller = daemonController
+        serviceState = .starting
+        DispatchQueue.global(qos: .userInitiated).async {
+            controller.stop(timeoutSecs: 10)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["-n", bundlePath]
+            do {
+                try proc.run()
+            } catch {
+                Task { @MainActor in
+                    self.serviceState = .failed("Failed to relaunch CladeFS.app: \(error.localizedDescription)")
+                }
+                return
+            }
+            Task { @MainActor in
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    func openConfigureWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let existing = configWindow {
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        let view = ConfigureServiceView(model: self) { [weak self] in
+            self?.configWindow?.close()
+            self?.configWindow = nil
+        }
+        let hosting = NSHostingController(rootView: view)
+        let win = NSWindow(contentViewController: hosting)
+        win.title = "Configure CladeFS Service"
+        win.styleMask = [.titled, .closable]
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        configWindow = win
+    }
+
+    func openNewXfsCellWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let existing = newCellWindow {
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+        let view = CreateXfsCellView(model: self) { [weak self] in
+            self?.newCellWindow?.close()
+            self?.newCellWindow = nil
+        }
+        let hosting = NSHostingController(rootView: view)
+        let win = NSWindow(contentViewController: hosting)
+        win.title = "New XFS Cell"
+        win.styleMask = [.titled, .closable]
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        newCellWindow = win
+    }
+
+    func createXfsCell(capacityBytes: UInt64, mountImmediately: Bool) async throws -> String {
+        let artifacts = try locateBundledUnkernelArtifacts()
+        let controller = daemonController
+        let cellID: String = try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = controller.createXfsCell(
+                    capacityBytes: capacityBytes,
+                    kernelPath: artifacts.kernel,
+                    lisafsdPath: artifacts.lisafsd,
+                    wasmCachePath: artifacts.cache
+                )
+                cont.resume(with: res)
+            }
+        }
+        let cellURL = "cladefs://cell/\(cellID)"
+        targetText = cellURL
+        readOnly = false
+        statusMessage = "Created XFS cell \(cellID)."
+        syncServiceStatus()
+        if mountImmediately {
+            await mountTarget(cellURL, readOnly: false)
+        }
+        return cellID
+    }
+
+    func openConfigDir() {
         let fm = FileManager.default
-        if fm.fileExists(atPath: daemonLogURL.path) {
+        if !fm.fileExists(atPath: configDirURL.path) {
+            do {
+                try fm.createDirectory(at: configDirURL, withIntermediateDirectories: true)
+            } catch {
+                statusMessage = "Failed to create ~/.cladefs: \(error.localizedDescription)"
+                return
+            }
+        }
+        NSWorkspace.shared.open(configDirURL)
+    }
+
+    func openDaemonLog() {
+        if FileManager.default.fileExists(atPath: daemonLogURL.path) {
             NSWorkspace.shared.open(daemonLogURL)
         } else {
-            NSWorkspace.shared.open(daemonDirURL)
+            openConfigDir()
         }
     }
 
@@ -374,8 +640,7 @@ final class CladeFSModel: ObservableObject {
     }
 
     func syncLoginItemStatus() {
-        let status = SMAppService.mainApp.status
-        switch status {
+        switch SMAppService.mainApp.status {
         case .enabled:
             launchAtLogin = true
             loginItemStatusNote = nil
@@ -408,7 +673,7 @@ final class CladeFSModel: ObservableObject {
 
     func refreshAll() async {
         syncLoginItemStatus()
-        syncDaemonStatus()
+        syncServiceStatus()
         activeMounts = listActiveCladefsMounts()
         do {
             let exts = try await FSClient.shared.installedExtensions
@@ -454,7 +719,11 @@ final class CladeFSModel: ObservableObject {
     }
 
     func mountCurrentTarget() async {
-        let trimmed = targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        await mountTarget(targetText, readOnly: readOnly)
+    }
+
+    func mountTarget(_ rawTarget: String, readOnly: Bool) async {
+        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         let resource: FSResource
@@ -503,9 +772,6 @@ final class CladeFSModel: ObservableObject {
         }
     }
 
-    // macOS treats FSKit mounts as removable/network volumes; LaunchServices refuses
-    // `NSWorkspace.open` until the sandboxed app reads the mount directory first so
-    // TCC can prompt the user for volume access.
     func openInFinder(_ path: String) {
         let url = URL(fileURLWithPath: path)
         DispatchQueue.global(qos: .userInitiated).async {
@@ -532,8 +798,217 @@ final class CladeFSModel: ObservableObject {
     }
 }
 
+struct ConfigureServiceView: View {
+    @ObservedObject var model: CladeFSModel
+    let onDismiss: () -> Void
+
+    @State private var bucketURL: String = ""
+    @State private var endpointURL: String = ""
+    @State private var region: String = ""
+    @State private var accessKeyID: String = ""
+    @State private var secretAccessKey: String = ""
+    @State private var kmsURL: String = ""
+    @State private var masterKeyFile: String = ""
+    @State private var errorMessage: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("CladeFS Service Configuration")
+                .font(.headline)
+            Text("Saved to ~/.cladefs/cladefsd.toml and ~/.cladefs/secrets/cladefsd.env (0600).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Form {
+                TextField("Bucket URL", text: $bucketURL, prompt: Text("s3://my-bucket"))
+                TextField("Endpoint URL (optional)", text: $endpointURL, prompt: Text("https://… (R2 / S3-compatible)"))
+                TextField("Region (optional)", text: $region, prompt: Text("auto or us-east-1"))
+                TextField("Access Key ID (optional)", text: $accessKeyID, prompt: Text("Leave blank for AWS chain"))
+                SecureField("Secret Access Key (optional)", text: $secretAccessKey)
+                TextField("KMS URL (optional)", text: $kmsURL, prompt: Text("aws-kms://… or leave blank"))
+                HStack {
+                    TextField("Master Key File (optional)", text: $masterKeyFile)
+                    Button("Browse…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = true
+                        panel.canChooseDirectories = false
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            masterKeyFile = url.path
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Button("Import Folder…") {
+                    onDismiss()
+                    model.importConfigFolder()
+                }
+                Spacer()
+                Button("Cancel") {
+                    onDismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Save & Start") {
+                    do {
+                        try model.saveConfigAndApply(
+                            bucketURL: bucketURL,
+                            endpointURL: endpointURL,
+                            region: region,
+                            accessKeyID: accessKeyID,
+                            secretAccessKey: secretAccessKey,
+                            kmsURL: kmsURL,
+                            masterKeyFile: masterKeyFile
+                        )
+                        onDismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(bucketURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 460)
+    }
+}
+
+struct CreateXfsCellView: View {
+    @ObservedObject var model: CladeFSModel
+    let onDismiss: () -> Void
+
+    private static let presetSizesGiB: [Int] = [1, 4, 10, 32]
+    @State private var selectedPresetGiB: Int = 4
+    @State private var customSizeText: String = ""
+    @State private var mountImmediately: Bool = true
+    @State private var isCreating: Bool = false
+    @State private var errorMessage: String?
+
+    private var resolvedBytes: UInt64? {
+        let custom = customSizeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            guard let gib = Double(custom), gib.isFinite, gib >= 0.3, gib <= 16_384 else {
+                return nil
+            }
+            let mib = UInt64((gib * 1024.0).rounded())
+            return max(mib, 300) * 1024 * 1024
+        }
+        return UInt64(selectedPresetGiB) * 1024 * 1024 * 1024
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Create New XFS Cell")
+                .font(.headline)
+            Text("Allocates a persistent sparse disk cell in your CladeFS bucket and formats it with XFS v5.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Form {
+                Picker("Size", selection: $selectedPresetGiB) {
+                    ForEach(Self.presetSizesGiB, id: \.self) { gib in
+                        Text("\(gib) GiB").tag(gib)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(!customSizeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
+
+                TextField("Custom size in GiB (optional, ≥ 0.3)", text: $customSizeText, prompt: Text("e.g. 64"))
+                    .disabled(isCreating)
+
+                Toggle("Mount immediately in Finder", isOn: $mountImmediately)
+                    .disabled(isCreating)
+            }
+            .formStyle(.grouped)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                if isCreating {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Formatting & growing XFS…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Cancel") {
+                    onDismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(isCreating)
+
+                Button(mountImmediately ? "Create & Mount" : "Create") {
+                    guard let bytes = resolvedBytes else {
+                        errorMessage = "Enter a valid size between 0.3 and 16384 GiB."
+                        return
+                    }
+                    errorMessage = nil
+                    isCreating = true
+                    Task {
+                        do {
+                            _ = try await model.createXfsCell(
+                                capacityBytes: bytes,
+                                mountImmediately: mountImmediately
+                            )
+                            isCreating = false
+                            onDismiss()
+                        } catch {
+                            isCreating = false
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(isCreating || resolvedBytes == nil)
+            }
+        }
+        .padding(16)
+        .frame(width: 420)
+    }
+}
+
 struct MenuBarContentView: View {
     @ObservedObject var model: CladeFSModel
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f
+    }()
+
+    private var serviceDotColor: Color {
+        switch model.serviceState {
+        case .running: return .green
+        case .starting: return .blue
+        case .failed: return .orange
+        case .notConfigured: return .secondary
+        }
+    }
+
+    private var serviceTitle: String {
+        switch model.serviceState {
+        case .running: return "CladeFS Service Running"
+        case .starting: return "CladeFS Service Starting…"
+        case .failed: return "CladeFS Service Error"
+        case .notConfigured: return "CladeFS Not Configured"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -550,7 +1025,7 @@ struct MenuBarContentView: View {
                         Circle()
                             .fill(model.extensionEnabled ? Color.green : Color.orange)
                             .frame(width: 7, height: 7)
-                        Text(model.extensionEnabled ? "FSKit Ready" : "Extension Disabled")
+                        Text(model.extensionEnabled ? "FSKit VFS Ready" : "FSKit Extension Disabled")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -580,44 +1055,55 @@ struct MenuBarContentView: View {
                 .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
             }
 
-            // Bundled cladefsd LaunchAgent status
+            // In-process CladeFS service status
             HStack(spacing: 8) {
                 Circle()
-                    .fill(model.daemonRunning ? Color.green : (model.daemonConfigured ? Color.orange : Color.secondary))
+                    .fill(serviceDotColor)
                     .frame(width: 7, height: 7)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(model.daemonRunning
-                         ? "cladefsd Running"
-                         : (model.daemonConfigured ? "cladefsd Stopped" : "cladefsd Not Configured"))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(serviceTitle)
                         .font(.caption.weight(.medium))
-                    if let note = model.daemonStatusNote {
-                        Button(note) {
-                            model.openLoginItemsSettings()
-                        }
-                        .buttonStyle(.link)
-                        .font(.caption2)
-                    } else if model.daemonRunning {
-                        Text("Shared RAM + NVMe cache active")
+                    switch model.serviceState {
+                    case .running(let bucket, let cacheBytes):
+                        let cacheStr = Self.byteFormatter.string(fromByteCount: Int64(min(cacheBytes, UInt64(Int64.max))))
+                        Text("\(bucket) • Cache \(cacheStr)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    case .starting:
+                        Text("Booting storage & NVMe cache…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    case .failed(let msg):
+                        Text(msg)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .lineLimit(2)
+                    case .notConfigured:
+                        Text("Configure a bucket in ~/.cladefs")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
-                Button(model.daemonConfigured ? "Restart" : "Configure…") {
-                    if model.daemonConfigured {
-                        Task { await model.restartDaemon() }
-                    } else {
-                        model.configureDaemonFromFolder()
+                if case .running = model.serviceState {
+                    Button("Restart") {
+                        model.restartApp()
                     }
+                    .controlSize(.small)
+                } else {
+                    Button("Configure…") {
+                        model.openConfigureWindow()
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
                 Button {
                     model.openDaemonLog()
                 } label: {
                     Image(systemName: "doc.text")
                 }
                 .buttonStyle(.borderless)
-                .help("Open cladefsd log")
+                .help("Open CladeFS service log")
             }
             .padding(8)
             .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
@@ -626,9 +1112,18 @@ struct MenuBarContentView: View {
 
             // Active Mounts
             VStack(alignment: .leading, spacing: 6) {
-                Text("ACTIVE MOUNTS")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("ACTIVE MOUNTS")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if case .running = model.serviceState {
+                        Button("New XFS Cell…") {
+                            model.openNewXfsCellWindow()
+                        }
+                        .controlSize(.mini)
+                    }
+                }
                 if model.activeMounts.isEmpty {
                     Text("No active cladefs mounts")
                         .font(.caption)
@@ -708,48 +1203,38 @@ struct MenuBarContentView: View {
 
             Divider()
 
-            // Footer: Launch at Login + Daemon at Login + Quit
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Toggle("Launch at Login", isOn: Binding(
-                        get: { model.launchAtLogin },
-                        set: { model.setLaunchAtLogin($0) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
+            // Footer: Launch at Login + Config + Quit
+            HStack {
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { model.launchAtLogin },
+                    set: { model.setLaunchAtLogin($0) }
+                ))
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
 
-                    if let note = model.loginItemStatusNote {
-                        Button(note) {
-                            model.openLoginItemsSettings()
-                        }
-                        .buttonStyle(.link)
-                        .font(.caption2)
+                if let note = model.loginItemStatusNote {
+                    Button(note) {
+                        model.openLoginItemsSettings()
                     }
-
-                    Spacer()
-
-                    Button("Quit") {
-                        NSApp.terminate(nil)
-                    }
-                    .keyboardShortcut("q")
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
+                    .buttonStyle(.link)
+                    .font(.caption2)
                 }
-                HStack {
-                    Toggle("Run cladefsd LaunchAgent", isOn: Binding(
-                        get: { model.daemonEnabled },
-                        set: { model.setDaemonEnabled($0) }
-                    ))
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    Spacer()
-                    Button("Config…") {
-                        model.configureDaemonFromFolder()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button("Settings…") {
+                    model.openConfigureWindow()
                 }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                Button("Quit") {
+                    NSApp.terminate(nil)
+                }
+                .keyboardShortcut("q")
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
             }
         }
         .padding(14)

@@ -594,6 +594,11 @@ impl Daemon {
         crate::storage::opened_cache(self)
     }
 
+    /// Bytes currently held in the daemon's persistent NVMe part cache (0 if unconfigured).
+    pub fn part_cache_bytes(&self) -> u64 {
+        crate::storage::opened_cache(self).map(|c| c.bytes()).unwrap_or(0)
+    }
+
     /// Its metrics as of now, in Prometheus' text format: what `GET /metrics` answers
     /// (`CLADEFSD_METRICS`), for a process that embeds the daemon and serves them itself, and for
     /// the simulation, whose hosts each say their own.

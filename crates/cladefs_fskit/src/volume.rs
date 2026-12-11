@@ -109,11 +109,22 @@ pub struct MountConfig {
     pub memory_mib: u64,
     /// Mount read-only.
     pub read_only: bool,
+    /// Pass `--init-xfs` instead of `--init-dev` so `cladefs-lisafsd` runs `XFS_IOC_FSGROWFSDATA`
+    /// to expand a newly seeded XFS filesystem to fill the underlying cell's full capacity.
+    /// Must stay `false` for normal mounts so existing user disk images are never grown unexpectedly.
+    pub grow_xfs: bool,
 }
 
 impl MountConfig {
     pub fn new(kernel_path: PathBuf, lisafsd_path: PathBuf) -> Self {
-        Self { kernel_path, lisafsd_path, wasm_cache_path: None, memory_mib: 256, read_only: false }
+        Self {
+            kernel_path,
+            lisafsd_path,
+            wasm_cache_path: None,
+            memory_mib: 256,
+            read_only: false,
+            grow_xfs: false,
+        }
     }
 }
 
@@ -568,8 +579,9 @@ impl MountedVolume {
         let console = ConsoleReadySignal::new(ready_needle);
 
         let ro_flag = if read_only { " --read-only" } else { "" };
+        let init_flag = if config.grow_xfs && !read_only { "--init-xfs" } else { "--init-dev" };
         let cmdline = format!(
-            "console=hvc0 quiet rdinit=/init -- --init-dev /dev/wda --root /mnt/cell --vsock {vsock_port}{ro_flag}"
+            "console=hvc0 quiet rdinit=/init -- {init_flag} /dev/wda --root /mnt/cell --vsock {vsock_port}{ro_flag}"
         );
 
         let disk = BackingBlockDisk { backing, read_only };

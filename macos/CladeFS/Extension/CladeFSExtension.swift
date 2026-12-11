@@ -253,18 +253,31 @@ func mountCladeFSResource(
                     cfg.read_only = readOnly || !pathRes.isWritable
                     var targetStr = url.path
                     if let cellSpec = cellOpt, !cellSpec.isEmpty {
-                        let encCfg = url.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? url.path
-                        var u = "cladefs://version/\(cellSpec)?config=\(encCfg)"
-                        if let b = bucketOpt, !b.isEmpty {
-                            let encB = b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? b
-                            u += "&bucket=\(encB)"
+                        let segCount = cellSpec.split(separator: "/").count
+                        if segCount == 2 {
+                            // Persistent RW/RO cell served by the local cladefsd service:
+                            // `-o cell=<tenant>/<cell>[,grpc=<sock>][,ro]`
+                            var u = "cladefs://cell/\(cellSpec)"
+                            if let g = grpcOpt, !g.isEmpty {
+                                let encG = g.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? g
+                                u += "?grpc=\(encG)"
+                            }
+                            targetStr = u
+                            cfg.read_only = readOnly
+                        } else {
+                            let encCfg = url.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? url.path
+                            var u = "cladefs://version/\(cellSpec)?config=\(encCfg)"
+                            if let b = bucketOpt, !b.isEmpty {
+                                let encB = b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? b
+                                u += "&bucket=\(encB)"
+                            }
+                            if let g = grpcOpt, !g.isEmpty {
+                                let encG = g.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? g
+                                u += "&grpc=\(encG)"
+                            }
+                            targetStr = u
+                            cfg.read_only = true
                         }
-                        if let g = grpcOpt, !g.isEmpty {
-                            let encG = g.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? g
-                            u += "&grpc=\(encG)"
-                        }
-                        targetStr = u
-                        cfg.read_only = true
                     }
                     handle = targetStr.withCString { targetPtr in
                         cladefs_fskit_mount_target(targetPtr, &cfg, &errBuf, errBuf.count)
