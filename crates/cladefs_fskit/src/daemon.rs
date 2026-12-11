@@ -310,6 +310,10 @@ fn raise_nofile_limit() {
     let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: `getrlimit` writes into our stack `rlimit`.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        log::warn!(
+            "cladefs_fskit: getrlimit(RLIMIT_NOFILE) failed: {}",
+            std::io::Error::last_os_error()
+        );
         return;
     }
     let mut cap = if rl.rlim_max == libc::RLIM_INFINITY {

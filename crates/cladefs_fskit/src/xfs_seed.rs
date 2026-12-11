@@ -35,11 +35,11 @@ const XFS_SB_UUID_RANGE: std::ops::Range<usize> = 32..48;
 const XFS_SB_CRC_RANGE: std::ops::Range<usize> = 224..228;
 
 const XLOG_HEADER_MAGIC: [u8; 4] = 0xfeed_babe_u32.to_be_bytes();
-const XLOG_HEADER_SIZE: usize = 512;
 /// `struct xlog_rec_header` byte offsets (Linux `fs/xfs/libxfs/xfs_log_format.h`):
 /// `h_magicno` (0..4), `h_cycle` (4..8), `h_version` (8..12), `h_len` (12..16),
 /// `h_lsn` (16..24), `h_tail_lsn` (24..32), `h_crc` (32..36), ..., `h_fs_uuid` (304..320).
-const XLOG_HLEN_RANGE: std::ops::Range<usize> = 12..16;
+const XLOG_HLSN_RANGE: std::ops::Range<usize> = 16..24;
+const XLOG_HTAIL_LSN_RANGE: std::ops::Range<usize> = 24..32;
 const XLOG_HCRC_RANGE: std::ops::Range<usize> = 32..36;
 const XLOG_FS_UUID_RANGE: std::ops::Range<usize> = 304..320;
 
@@ -152,7 +152,8 @@ fn stamp_uuid_and_crcs(
             .copy_from_slice(&cksum.to_le_bytes());
     }
 
-    // 2. Update `h_fs_uuid` and little-endian CRC32C `h_crc` in the clean-unmount log record.
+    // 2. Update `h_fs_uuid` in the clean-unmount log record (`mkfs.xfs` writes `h_lsn == h_tail_lsn`
+    //    and `h_crc == 0`; fail hard if a future seed ever carries a non-zero log record CRC).
     let log_blk = blocks
         .get_mut(&LOG_HEADER_BLOCK_INDEX)
         .with_context(|| format!("missing XFS log record at block {LOG_HEADER_BLOCK_INDEX}"))?;
@@ -160,31 +161,19 @@ fn stamp_uuid_and_crcs(
         log_blk.get(0..4) == Some(XLOG_HEADER_MAGIC.as_slice()),
         "corrupt XFS log header magic at block {LOG_HEADER_BLOCK_INDEX}"
     );
-    let h_len_bytes: [u8; 4] = log_blk
-        .get(XLOG_HLEN_RANGE)
-        .and_then(|s| s.try_into().ok())
-        .context("h_len slice out of range")?;
-    let h_len =
-        usize::try_from(u32::from_be_bytes(h_len_bytes)).context("XFS log h_len exceeds usize")?;
-    let crc_end = XLOG_HEADER_SIZE.checked_add(h_len).context("XFS log record length overflow")?;
-    ensure!(crc_end <= XFS_BLOCK_SIZE, "XFS log record spans past 4 KiB block");
-
+    ensure!(
+        log_blk.get(XLOG_HLSN_RANGE) == log_blk.get(XLOG_HTAIL_LSN_RANGE),
+        "XFS seed log record at block {LOG_HEADER_BLOCK_INDEX} is not a clean unmount record"
+    );
+    let existing_crc = log_blk.get(XLOG_HCRC_RANGE).context("h_crc slice out of range")?;
+    ensure!(
+        existing_crc == [0u8; 4],
+        "XFS seed log record at block {LOG_HEADER_BLOCK_INDEX} has unexpected non-zero h_crc"
+    );
     log_blk
         .get_mut(XLOG_FS_UUID_RANGE)
         .context("h_fs_uuid slice out of range")?
         .copy_from_slice(&uuid);
-    // `mkfs.xfs` writes `h_crc == 0` for the initial clean unmount record (Linux `xlog_cksum`
-    // only verifies non-zero `h_crc`); recompute `h_crc` only if the seed carried a non-zero CRC.
-    let existing_crc = log_blk.get(XLOG_HCRC_RANGE).context("h_crc slice out of range")?;
-    if existing_crc != [0u8; 4] {
-        log_blk.get_mut(XLOG_HCRC_RANGE).context("h_crc slice out of range")?.fill(0);
-        let log_slice = log_blk.get(0..crc_end).context("XFS log CRC slice out of range")?;
-        let log_cksum = crc32c(log_slice);
-        log_blk
-            .get_mut(XLOG_HCRC_RANGE)
-            .context("h_crc slice out of range")?
-            .copy_from_slice(&log_cksum.to_le_bytes());
-    }
 
     Ok(())
 }
