@@ -1418,14 +1418,16 @@ struct Forked {
     live: bool,
 }
 
-/// Returns once every commit of `open_cell` ordered so far is uploaded: its flush, then the wait
-/// for its uploads, holding no thread.
+/// Returns once every commit of `open_cell` ordered so far is uploaded: its flush (skipped for
+/// POSIX-WAL cells whose uploader closes, frames, and uploads directly), then the wait for its
+/// uploads, holding no thread.
 pub(super) async fn uploaded<S>(open_cell: &Arc<S>) -> Result<(), Errno>
 where
     S: Borrow<OpenCell> + Send + Sync + 'static,
 {
-    let epoch = (**open_cell).borrow().make_local().await?;
-    (**open_cell).borrow().uploaded(epoch).await
+    let cell = (**open_cell).borrow();
+    let epoch = if cell.uses_posix_wal() { cell.committed()? } else { cell.make_local().await? };
+    cell.uploaded(epoch).await
 }
 
 /// A new cell of `tenant`'s, its ID given by `daemon`'s bucket: `EIO` if the bucket fails, which
@@ -1681,6 +1683,7 @@ fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
         interval,
         upload_closed: upload_closed(),
         wal: daemon.wal().cloned(),
+        wal_explicit: daemon.wal_explicit(),
         ..Default::default()
     })
 }
@@ -5851,14 +5854,39 @@ async fn drain_recovered_wal_cells(
                     continue;
                 }
             };
-            if head.deleted() || head.shredded || head.wal != Some(wal.id()) {
+            if head.deleted() || head.shredded {
                 log::info!(
-                    "cladefsd: POSIX WAL drainer discarding entries for {cell_id} (head.wal={:?})",
-                    head.wal.map(bucket_cell::layout::format_wal_uuid)
+                    "cladefsd: POSIX WAL drainer discarding entries for deleted/shredded {cell_id}"
                 );
                 wal.discard_recovered_cell(cell_id).await;
                 continue;
             }
+            let is_wal_attached = head.wal == Some(wal.id());
+            let is_ordered_recoverable = if is_wal_attached {
+                false
+            } else if head.wal.is_some() || head.level == Some(bucket_cell::layout::Fsync::Wal) {
+                log::info!(
+                    "cladefsd: POSIX WAL drainer discarding entries for {cell_id} \
+                     (head.wal={:?}, head.level={:?})",
+                    head.wal.map(bucket_cell::layout::format_wal_uuid),
+                    head.level,
+                );
+                wal.discard_recovered_cell(cell_id).await;
+                continue;
+            } else {
+                let matches_epoch =
+                    wal.recovered_entries(cell_id).iter().any(|e| e.head_epoch == head.epoch);
+                if !matches_epoch {
+                    log::info!(
+                        "cladefsd: POSIX WAL drainer discarding stale Ordered entries for \
+                         {cell_id} (head.epoch={})",
+                        head.epoch
+                    );
+                    wal.discard_recovered_cell(cell_id).await;
+                    continue;
+                }
+                true
+            };
 
             // Check whether this cell already lives on a local managed disk of this host.
             // Preserve `find_cell` errors (e.g. degraded disk returning EIO) and retry rather than
@@ -5876,6 +5904,13 @@ async fn drain_recovered_wal_cells(
                 }
             };
             if let Some(path) = existing {
+                if is_ordered_recoverable {
+                    // `Fsync::Ordered` never sets `<C>head.wal`, so foreign host takeovers are
+                    // never blocked. Leave live matching-epoch local `Ordered` cells for
+                    // `Shared::opened` to replay on open rather than eagerly opening/uploading
+                    // unopened cells (and populating the part cache) during daemon boot.
+                    continue;
+                }
                 if open_by_connection(daemon, &path).is_some() {
                     // Live writer already opened the cell and handles replay + upload + detach.
                     continue;
@@ -5911,8 +5946,8 @@ async fn drain_recovered_wal_cells(
                             retry.push(cell_id);
                         } else if !detached {
                             log::warn!(
-                                "cladefsd: POSIX WAL drainer uploaded local {cell_id} but head.wal \
-                                 still set; retrying"
+                                "cladefsd: POSIX WAL drainer uploaded local {cell_id} but \
+                                 head.wal still set; retrying"
                             );
                             retry.push(cell_id);
                         } else {
@@ -5927,6 +5962,16 @@ async fn drain_recovered_wal_cells(
                     }
                 }
                 drop(held);
+                continue;
+            }
+            if is_ordered_recoverable {
+                // `Fsync::Ordered` WAL entries are host-local (not a reattached PVC); if the cell
+                // directory is absent on this host, discard the orphaned WAL entries.
+                log::info!(
+                    "cladefsd: POSIX WAL drainer discarding Ordered entries for absent local cell \
+                     {cell_id}"
+                );
+                wal.discard_recovered_cell(cell_id).await;
                 continue;
             }
 
