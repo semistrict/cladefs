@@ -46,34 +46,6 @@ private func blockReadCallback(
     }
 }
 
-private func blockWriteCallback(
-    ctx: UnsafeMutableRawPointer?,
-    offset: UInt64,
-    buf: UnsafePointer<UInt8>?,
-    len: Int
-) -> Int32 {
-    guard let ctx, let buf else { return EINVAL }
-    let bridge = Unmanaged<BlockResourceBridge>.fromOpaque(ctx).takeUnretainedValue()
-    let rawBuf = UnsafeRawBufferPointer(start: buf, count: len)
-    do {
-        let wrote = try bridge.resource.write(from: rawBuf, startingAt: off_t(offset), length: len)
-        if wrote != len {
-            logger.error("blockWrite short write offset=\(offset) len=\(len) wrote=\(wrote)")
-            return EIO
-        }
-        return 0
-    } catch let err as NSError {
-        logger.error("blockWrite failed offset=\(offset) len=\(len) err=\(err.localizedDescription, privacy: .public) domain=\(err.domain, privacy: .public) code=\(err.code)")
-        return err.domain == NSPOSIXErrorDomain ? Int32(err.code) : EIO
-    }
-}
-
-private func blockFlushCallback(ctx: UnsafeMutableRawPointer?) -> Int32 {
-    // `FSBlockDeviceResource.write(from:startingAt:length:)` writes synchronously directly to the
-    // raw block device (bypassing FSKit's delayed metadata cache, so `metadataFlush()` is N/A).
-    return 0
-}
-
 private func blockDropCallback(ctx: UnsafeMutableRawPointer?) {
     guard let ctx else { return }
     Unmanaged<BlockResourceBridge>.fromOpaque(ctx).release()
@@ -259,6 +231,7 @@ func mountCladeFSResource(
     }
 
     var errBuf = [CChar](repeating: 0, count: 1024)
+    var errCode: Int32 = EIO
     var handle: OpaquePointer?
 
     artifacts.kernel.withCString { kPtr in
@@ -303,22 +276,32 @@ func mountCladeFSResource(
                     }
                 } else if let blockRes = resource as? FSBlockDeviceResource {
                     logger.notice("activate block bsd=\(blockRes.bsdName, privacy: .public) blockSize=\(blockRes.blockSize) blockCount=\(blockRes.blockCount) isWritable=\(blockRes.isWritable) readOnlyOpt=\(readOnly)")
-                    let bridge = BlockResourceBridge(resource: blockRes)
-                    let ctx = Unmanaged.passRetained(bridge).toOpaque()
-                    let diskSize = blockRes.blockCount * blockRes.blockSize
-                    var callbacks = CladefsBlockCallbacks(
-                        ctx: ctx,
-                        disk_size: diskSize,
-                        read_only: readOnly || !blockRes.isWritable,
-                        read_fn: blockReadCallback,
-                        write_fn: nil,
-                        flush_fn: blockFlushCallback,
-                        drop_fn: blockDropCallback
-                    )
-                    if blockRes.isWritable {
-                        callbacks.write_fn = blockWriteCallback
+                    if !readOnly && blockRes.isWritable {
+                        // FSKit's `FSBlockDeviceResource` exposes no drive-cache flush barrier
+                        // (`metadataFlush` only covers `delayedMetadataWrite`). Refuse read-write
+                        // block-device mounts rather than silently dropping guest `fsync` barriers.
+                        let msg = "Read-write FSBlockDeviceResource mounts are unsupported (FSKit lacks a drive flush barrier); mount read-only with -o ro"
+                        _ = msg.withCString { src in
+                            strlcpy(&errBuf, src, errBuf.count)
+                        }
+                        errCode = ENOTSUP
+                        handle = nil
+                    } else {
+                        let bridge = BlockResourceBridge(resource: blockRes)
+                        let ctx = Unmanaged.passRetained(bridge).toOpaque()
+                        let diskSize = blockRes.blockCount * blockRes.blockSize
+                        var callbacks = CladefsBlockCallbacks(
+                            ctx: ctx,
+                            disk_size: diskSize,
+                            read_only: true,
+                            read_fn: blockReadCallback,
+                            write_fn: nil,
+                            flush_fn: nil,
+                            drop_fn: blockDropCallback
+                        )
+                        cfg.read_only = true
+                        handle = cladefs_fskit_mount_block(&callbacks, &cfg, &errBuf, errBuf.count)
                     }
-                    handle = cladefs_fskit_mount_block(&callbacks, &cfg, &errBuf, errBuf.count)
                 }
             }
         }
@@ -333,7 +316,7 @@ func mountCladeFSResource(
         }
         throw NSError(
             domain: NSPOSIXErrorDomain,
-            code: Int(EIO),
+            code: Int(errCode),
             userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to mount CladeFS volume" : msg]
         )
     }

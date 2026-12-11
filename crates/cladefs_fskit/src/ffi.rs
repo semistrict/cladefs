@@ -432,6 +432,30 @@ pub unsafe extern "C" fn cladefs_fskit_lookup(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_stat_child(
+    vol: *const CladefsVolume,
+    dir_id: u64,
+    name: *const u8,
+    name_len: usize,
+    out: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || name.is_null() || out.is_null() {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let name_slice = unsafe { slice::from_raw_parts(name, name_len) };
+        unsafe { &*vol }.inner.stat_child(dir_id, name_slice)
+    })) {
+        Ok(Ok(attr)) => {
+            unsafe { *out = fill_stat(attr.item_id, &attr.stat) };
+            0
+        }
+        Ok(Err(e)) => e,
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cladefs_fskit_create(
     vol: *const CladefsVolume,
     dir_id: u64,

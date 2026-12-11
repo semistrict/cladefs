@@ -26,6 +26,7 @@ filegroup(
 _DEPS = [
     "//crates/block_device",
     "//crates/bucket_cell",
+    "//crates/cladefs_config",
     "//crates/cladefs_core",
     "//crates/cladefs_fs",
     "//crates/cladefs_lisafs_guest",

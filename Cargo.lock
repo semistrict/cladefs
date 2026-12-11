@@ -1122,6 +1122,7 @@ dependencies = [
  "anyhow",
  "block_device",
  "bucket_cell",
+ "cladefs_config",
  "cladefs_core",
  "cladefs_fs",
  "cladefs_lisafs_guest",

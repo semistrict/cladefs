@@ -10,6 +10,9 @@
     <true/>
     <key>com.apple.security.network.client</key>
     <true/>
+    <!-- Required because `FSRequiresSecurityScopedPathURLResources = false` (enabling it hides
+         `cladefs` from `/sbin/mount -F -t cladefs <path> <mnt>` on macOS 26/27), so the sandboxed
+         FSKit extension needs direct access to CLI-passed image/cell paths and config dirs. -->
     <key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
     <array>
         <string>/</string>

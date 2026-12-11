@@ -46,7 +46,8 @@ UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
    mount -F -t cladefs /path/to/disk.ext4 /tmp/mnt
 
    # Immutable bucket-backed hotbed cell version (read-only):
-   mount -F -t cladefs -o ro,cell=0/<cell_id>/<version> ~/.hotbed/machined/cladefs /tmp/mnt
+   mount -F -t cladefs -o ro,cell=0/<base32_cell_id>/<version> ~/.hotbed/machined/cladefs /tmp/mnt
+   # (or prefix raw decimal tenant/cell IDs with `dec:`, e.g. `cell=0/dec:309055293751347/<version>`)
 
    # Clean unmount:
    umount /tmp/mnt

@@ -375,7 +375,9 @@ fn mount_init_dev(
         if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, data_ptr) } == 0
         {
             eprintln!("cladefs-lisafsd: mounted {} as {fs} (opts={opts_str})", dev.display());
-            if fs == "xfs" && !read_only && !force_ro {
+            // Only auto-grow XFS for cladefs-managed `--init-xfs` mounts (board 17006), never for
+            // arbitrary user images/volumes mounted via `--init-dev` (XFS cannot shrink back).
+            if xfs_only && fs == "xfs" && !read_only && !force_ro {
                 grow_xfs_to_device(dev, target)?;
             }
             return Ok(());

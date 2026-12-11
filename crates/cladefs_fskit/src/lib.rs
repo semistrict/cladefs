@@ -23,8 +23,14 @@ pub use volume::{DirEntry, FSKIT_ROOT_ID, ItemAttr, MountConfig, MountedVolume};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backing::load_cladefs_config_dir;
     use crate::errno::linux_errno_to_host;
-    use crate::volume::{from_linux_xattr_name, to_linux_xattr_name};
+    use crate::volume::{
+        RO_CACHE_MAX_BYTES, RoMetaCache, from_linux_xattr_name, ino_to_item_id, to_linux_xattr_name,
+    };
+    use cladefs_core::{CellId, Host};
+    use cladefs_lisafs_guest::wire::Statx;
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
     #[test]
@@ -41,11 +47,166 @@ mod tests {
             ResourceTarget::parse("cladefs://dir/var/lib/cladefs/cell1").unwrap(),
             ResourceTarget::CladefsDir { dir: PathBuf::from("/var/lib/cladefs/cell1") }
         );
+
+        // `cladefs://version/<tenant>/<cell>/<version>` uses Crockford base-32 (`CellId::from_str`)
+        // by default so all-digit base-32 IDs match `cladefsctl` output, and supports `dec:` for
+        // raw decimal IDs.
+        let expected_cell: CellId = "0/1234".parse().unwrap();
+        assert_eq!(expected_cell.id, 34_916);
+        assert_eq!(
+            ResourceTarget::parse("cladefs://version/0/1234/42").unwrap(),
+            ResourceTarget::CladefsVersion {
+                cell: expected_cell,
+                version: 42,
+                bucket: None,
+                config_dir: None,
+                grpc: None,
+            }
+        );
+        assert_eq!(
+            ResourceTarget::parse(
+                "cladefs://version/0/dec:309055293751347/406744557331239510?config=/tmp/cfg"
+            )
+            .unwrap(),
+            ResourceTarget::CladefsVersion {
+                cell: CellId { tenant: 0, id: 309_055_293_751_347 },
+                version: 406_744_557_331_239_510,
+                bucket: None,
+                config_dir: Some(PathBuf::from("/tmp/cfg")),
+                grpc: None,
+            }
+        );
+        // 'u' is invalid in Crockford base-32 (must not silently fall back to base-36).
+        assert!(ResourceTarget::parse("cladefs://version/0/uuu/1").is_err());
+
         assert!(ResourceTarget::parse("").is_err());
         assert!(ResourceTarget::parse("http://example.com/disk.img").is_err());
         assert!(ResourceTarget::parse("cladefs://socket/tmp/vm.sock").is_err());
         assert!(ResourceTarget::parse("cladefs://unknown/foo").is_err());
         assert!(ResourceTarget::parse("cladefs://dir/bad%ZZ").is_err());
+    }
+
+    #[test]
+    fn ino_to_item_id_is_collision_free_and_avoids_reserved() {
+        for root_ino in [1u64, 2, 36, 128, 256, 999_999] {
+            assert_eq!(ino_to_item_id(root_ino, root_ino), FSKIT_ROOT_ID);
+            let mut seen = HashSet::new();
+            for ino in [0u64, 1, 2, 3, 4, 36, 128, 256, 999_999, 1_000_000] {
+                let id = ino_to_item_id(root_ino, ino);
+                assert!(id >= FSKIT_ROOT_ID, "reserved FSKit ID {id} returned for ino={ino}");
+                if ino != root_ino {
+                    assert_ne!(id, FSKIT_ROOT_ID, "non-root ino={ino} collided with root");
+                }
+                assert!(seen.insert(id), "collision for root_ino={root_ino}, ino={ino} -> id={id}");
+            }
+        }
+    }
+
+    #[test]
+    fn ro_meta_cache_enforces_byte_budget_and_eviction() {
+        let mut cache = RoMetaCache::default();
+        let st = Statx::default();
+        cache.insert_attr(10, st);
+        cache.insert_lookup(FSKIT_ROOT_ID, b"foo".to_vec(), Ok(ItemAttr { item_id: 10, stat: st }));
+        assert!(cache.approx_bytes() > 0);
+        cache.evict_item(10);
+        assert_eq!(cache.approx_bytes(), 0);
+
+        // Repeatedly inserting large directories must never exceed `RO_CACHE_MAX_BYTES`.
+        for dir_id in 100..260u64 {
+            let entries: Vec<DirEntry> = (0..1024u64)
+                .map(|i| DirEntry {
+                    item_id: dir_id * 10_000 + i,
+                    name: vec![b'a'; 128],
+                    d_type: 8,
+                    cookie: i + 1,
+                })
+                .collect();
+            cache.insert_dir(dir_id, entries);
+            assert!(
+                cache.approx_bytes() <= RO_CACHE_MAX_BYTES,
+                "RoMetaCache exceeded byte budget: {} > {}",
+                cache.approx_bytes(),
+                RO_CACHE_MAX_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn callback_backing_refuses_rw_flush_without_flush_fn() {
+        unsafe extern "C" fn dummy_read(
+            _ctx: *mut std::ffi::c_void,
+            _offset: u64,
+            buf: *mut u8,
+            len: usize,
+        ) -> i32 {
+            // SAFETY: Test buffer valid for `len` bytes.
+            unsafe { std::ptr::write_bytes(buf, 0, len) };
+            0
+        }
+        let rw = unsafe {
+            CallbackBacking::new(std::ptr::null_mut(), 4096, false, dummy_read, None, None, None)
+        };
+        let err = rw.flush().expect_err("RW flush without flush_fn must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EOPNOTSUPP));
+
+        let ro = unsafe {
+            CallbackBacking::new(std::ptr::null_mut(), 4096, true, dummy_read, None, None, None)
+        };
+        ro.flush().expect("RO flush is a no-op");
+    }
+
+    #[test]
+    fn load_cladefs_config_dir_isolates_per_host_without_mutating_env() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir1.path().join("secrets")).unwrap();
+        std::fs::create_dir_all(dir2.path().join("secrets")).unwrap();
+        std::fs::write(dir1.path().join("secrets/master-key"), "k1").unwrap();
+        std::fs::write(dir2.path().join("secrets/master-key"), "k2").unwrap();
+        std::fs::write(
+            dir1.path().join("cladefsd.toml"),
+            "[bucket]\nurl = \"file:///tmp/b1\"\n[kms]\nmaster_key_file = \"/elsewhere/master-key\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.path().join("cladefsd.toml"),
+            "[bucket]\nurl = \"file:///tmp/b2\"\n[kms]\nmaster_key_file = \"/elsewhere/master-key\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir1.path().join("secrets/cladefsd.env"),
+            "AWS_ACCESS_KEY_ID=AKIA111\nAWS_SECRET_ACCESS_KEY=SECRET111\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.path().join("secrets/cladefsd.env"),
+            "AWS_ACCESS_KEY_ID=AKIA222\nAWS_SECRET_ACCESS_KEY=SECRET222\n",
+        )
+        .unwrap();
+
+        let l1 = load_cladefs_config_dir(dir1.path()).unwrap();
+        let l2 = load_cladefs_config_dir(dir2.path()).unwrap();
+        let h1 = Host::new();
+        let h2 = Host::new();
+        h1.configure_with_vars(&l1.config, l1.extra_vars).unwrap();
+        h2.configure_with_vars(&l2.config, l2.extra_vars).unwrap();
+
+        assert_eq!(h1.home_bucket_url().as_deref(), Some("file:///tmp/b1"));
+        assert_eq!(h2.home_bucket_url().as_deref(), Some("file:///tmp/b2"));
+        assert_eq!(
+            h1.kms_vars().unwrap().get("CLADEFS_MASTER_KEY_FILE"),
+            Some(dir1.path().join("secrets/master-key").to_str().unwrap())
+        );
+        assert_eq!(
+            h2.kms_vars().unwrap().get("CLADEFS_MASTER_KEY_FILE"),
+            Some(dir2.path().join("secrets/master-key").to_str().unwrap())
+        );
+        assert_eq!(h1.kms_vars().unwrap().get("AWS_ACCESS_KEY_ID"), Some("AKIA111"));
+        assert_eq!(h2.kms_vars().unwrap().get("AWS_ACCESS_KEY_ID"), Some("AKIA222"));
+        // Process environment must not have been mutated.
+        assert_ne!(std::env::var("AWS_ACCESS_KEY_ID").ok().as_deref(), Some("AKIA222"));
+        assert_ne!(std::env::var("AWS_ACCESS_KEY_ID").ok().as_deref(), Some("AKIA111"));
     }
 
     #[test]
@@ -172,12 +333,23 @@ mod tests {
             entries.iter().map(|e| String::from_utf8_lossy(&e.name).into_owned()).collect();
         eprintln!("root entries ({}): {:?}", names.len(), names);
         assert!(!names.is_empty(), "hotbed cell root should be non-empty");
+        // Verify `stat_child` returns the exact same deterministic item_id as `readdir` without
+        // opening guest control FDs.
+        for e in &entries {
+            let st = vol.stat_child(FSKIT_ROOT_ID, &e.name).expect("stat_child");
+            assert_eq!(st.item_id, e.item_id, "stat_child/readdir item_id mismatch");
+        }
         if let Ok(etc) = vol.lookup(FSKIT_ROOT_ID, b"etc")
             && let Ok(osr) = vol.lookup(etc.item_id, b"os-release")
         {
-            let mut buf = vec![0u8; 512];
-            let n = vol.read(osr.item_id, 0, &mut buf).expect("read /etc/os-release");
-            eprintln!("/etc/os-release:\n{}", String::from_utf8_lossy(&buf[..n]));
+            if crate::volume::mode_to_fskit_type(osr.stat.mode) == 3 {
+                let target = vol.readlink(osr.item_id).expect("readlink /etc/os-release");
+                eprintln!("/etc/os-release -> {}", String::from_utf8_lossy(&target));
+            } else {
+                let mut buf = vec![0u8; 512];
+                let n = vol.read(osr.item_id, 0, &mut buf).expect("read /etc/os-release");
+                eprintln!("/etc/os-release:\n{}", String::from_utf8_lossy(&buf[..n]));
+            }
         }
         vol.unmount().expect("unmount hotbed cell");
     }

@@ -19,7 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use unkernel_host::DAX_PAGE_SIZE;
 
 /// Maximum blocks per `BlockDevice` extent (512 * 4 KiB = 2 MiB).
@@ -108,21 +108,15 @@ impl ResourceTarget {
                     }
                     "version" => {
                         // `cladefs://version/<tenant>/<cell>/<version>?bucket=s3://...&config=/path`
+                        // `<tenant>` and `<cell>` use cladefs's standard Crockford base-32 encoding
+                        // (`CellId::from_str`), or an explicit `dec:<u64>` prefix for raw decimal IDs.
                         let segs: Vec<&str> =
                             raw_path.split('/').filter(|s| !s.is_empty()).collect();
                         ensure!(
                             segs.len() == 3,
                             "cladefs://version URL requires /<tenant>/<cell>/<version>, got '{raw_path}'"
                         );
-                        let tenant: u64 = segs[0]
-                            .parse()
-                            .with_context(|| format!("invalid tenant id '{}'", segs[0]))?;
-                        let cell_num: u64 = if let Ok(n) = segs[1].parse::<u64>() {
-                            n
-                        } else {
-                            u64::from_str_radix(segs[1], 36)
-                                .with_context(|| format!("invalid cell id '{}'", segs[1]))?
-                        };
+                        let cell = parse_version_cell_id(segs[0], segs[1])?;
                         let version: u64 = if let Some(hex) = segs[2].strip_prefix("0x") {
                             u64::from_str_radix(hex, 16)
                                 .with_context(|| format!("invalid hex version '{}'", segs[2]))?
@@ -146,13 +140,7 @@ impl ResourceTarget {
                                 _ => {}
                             }
                         }
-                        Ok(Self::CladefsVersion {
-                            cell: CellId { tenant, id: cell_num },
-                            version,
-                            bucket,
-                            config_dir,
-                            grpc,
-                        })
+                        Ok(Self::CladefsVersion { cell, version, bucket, config_dir, grpc })
                     }
                     "" => {
                         // `cladefs:///path/to/cell_dir` shorthand
@@ -166,6 +154,31 @@ impl ResourceTarget {
             other => bail!("unsupported URL scheme '{other}'"),
         }
     }
+}
+
+fn parse_id_part(seg: &str, label: &str) -> Result<u64> {
+    if let Some(dec) = seg.strip_prefix("dec:") {
+        return dec.parse::<u64>().with_context(|| format!("invalid decimal {label} '{seg}'"));
+    }
+    let parsed: CellId = format!("0/{seg}").parse().map_err(|e| {
+        anyhow::anyhow!("invalid base-32 {label} '{seg}' (prefix with 'dec:' for decimal): {e}")
+    })?;
+    Ok(parsed.id)
+}
+
+fn parse_version_cell_id(tenant_seg: &str, cell_seg: &str) -> Result<CellId> {
+    if !tenant_seg.starts_with("dec:") && !cell_seg.starts_with("dec:") {
+        return format!("{tenant_seg}/{cell_seg}")
+            .parse::<CellId>()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid cell id '{tenant_seg}/{cell_seg}' (expected Crockford base-32 TENANT/CELL or dec:<u64>): {e}"
+                )
+            });
+    }
+    let tenant = parse_id_part(tenant_seg, "tenant id")?;
+    let id = parse_id_part(cell_seg, "cell id")?;
+    Ok(CellId { tenant, id })
 }
 
 fn percent_decode(s: &str) -> Result<String> {
@@ -399,12 +412,13 @@ impl BlockBacking for CallbackBacking {
         if self.read_only {
             return Ok(());
         }
-        if let Some(flush_fn) = self.flush_fn {
-            // SAFETY: `ctx`/`flush_fn` are valid for `self`'s lifetime.
-            let rc = unsafe { flush_fn(self.ctx as *mut c_void) };
-            if rc != 0 {
-                return Err(io::Error::from_raw_os_error(rc));
-            }
+        let Some(flush_fn) = self.flush_fn else {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        };
+        // SAFETY: `ctx`/`flush_fn` are valid for `self`'s lifetime.
+        let rc = unsafe { flush_fn(self.ctx as *mut c_void) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
         }
         Ok(())
     }
@@ -505,12 +519,15 @@ impl CladefsCellBacking {
         }
 
         let mut resolved_bucket = bucket.map(str::to_owned);
-        if let Some(cfg_dir) = config_dir {
-            let from_cfg = apply_cladefs_config_dir(cfg_dir)?;
+        let loaded_cfg = if let Some(cfg_dir) = config_dir {
+            let loaded = load_cladefs_config_dir(cfg_dir)?;
             if resolved_bucket.is_none() {
-                resolved_bucket = from_cfg;
+                resolved_bucket = loaded.bucket_url.clone();
             }
-        }
+            Some((cfg_dir.to_path_buf(), loaded))
+        } else {
+            None
+        };
         let bucket_url = resolved_bucket
             .or_else(|| std::env::var("CLADEFSD_BUCKET").ok().filter(|s| !s.is_empty()))
             .ok_or_else(|| {
@@ -532,6 +549,11 @@ impl CladefsCellBacking {
             .build()
             .context("starting tokio runtime for bucket cell version")?;
         let host = Host::new();
+        if let Some((cfg_dir, loaded)) = loaded_cfg {
+            host.configure_with_vars(&loaded.config, loaded.extra_vars).map_err(|e| {
+                anyhow::anyhow!("configuring isolated host from {}: {e}", cfg_dir.display())
+            })?;
+        }
         let desc = local_cell::Description {
             block_size: cladefs_core::open_cell::OpenCell::BLOCK_SIZE,
             capacity: u64::from(cladefs_core::open_cell::OpenCell::BLOCK_SIZE),
@@ -683,9 +705,16 @@ impl Drop for DaemonForkGuard {
         let forked = self.forked;
         // Best-effort cleanup during Drop; brief retry handles the race where cladefsd is still
         // processing the just-closed VM extent socket (EBUSY -> FAILED_PRECONDITION).
-        let _ = self.rt.block_on(async move {
-            let Ok(mut client) = cladefsd::control::connect(&grpc_socket).await else {
-                return;
+        self.rt.block_on(async move {
+            let mut client = match cladefsd::control::connect(&grpc_socket).await {
+                Ok(c) => c,
+                Err(err) => {
+                    log::warn!(
+                        "cladefs_fskit: failed to reconnect to {} to DropCell({forked}): {err:#}",
+                        grpc_socket.display()
+                    );
+                    return;
+                }
             };
             for attempt in 0..10u32 {
                 match client
@@ -764,11 +793,16 @@ fn standalone_part_cache_dir(cell: CellId) -> Result<PathBuf> {
     Ok(dir)
 }
 
-// Process-wide lock serializing env-var setup for `cladefsd.env`/`cladefsd.toml` outside madsim.
-static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) struct LoadedConfigDir {
+    pub(crate) config: cladefs_config::Config,
+    pub(crate) extra_vars: Vec<(String, String)>,
+    pub(crate) bucket_url: Option<String>,
+}
 
-fn apply_cladefs_config_dir(dir: &Path) -> Result<Option<String>> {
-    let _guard = CONFIG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// Loads `cladefsd.toml` and `secrets/cladefsd.env` from `dir` into per-mount configuration data
+/// without mutating process-wide environment variables.
+pub(crate) fn load_cladefs_config_dir(dir: &Path) -> Result<LoadedConfigDir> {
+    let mut extra_vars: Vec<(String, String)> = Vec::new();
     let mut bucket_url: Option<String> = None;
 
     let env_path = dir.join("secrets").join("cladefsd.env");
@@ -787,64 +821,35 @@ fn apply_cladefs_config_dir(dir: &Path) -> Result<Option<String>> {
                     if k == "CLADEFSD_BUCKET" && !v.is_empty() {
                         bucket_url = Some(v.to_owned());
                     }
-                    // SAFETY: Serialized by `CONFIG_ENV_LOCK` before opening the bucket client.
-                    unsafe {
-                        std::env::set_var(k, v);
-                    }
+                    extra_vars.push((k.to_owned(), v.to_owned()));
                 }
             }
         }
     }
 
     let toml_path = dir.join("cladefsd.toml");
-    if toml_path.is_file() {
-        let text = std::fs::read_to_string(&toml_path)
-            .with_context(|| format!("reading {}", toml_path.display()))?;
-        let mut section = "";
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line.trim_matches(|c| c == '[' || c == ']').trim();
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                let k = k.trim();
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                match (section, k) {
-                    ("bucket", "url") if !v.is_empty() => bucket_url = Some(v.to_owned()),
-                    ("kms", "master_key_file") if !v.is_empty() => {
-                        // Prefer `<dir>/secrets/master-key` relative to the granted config dir when
-                        // the recorded path points there (keeps App Sandbox security-scoped access).
-                        let rel = dir.join("secrets").join(
-                            Path::new(v)
-                                .file_name()
-                                .unwrap_or_else(|| std::ffi::OsStr::new("master-key")),
-                        );
-                        let chosen = if rel.is_file() { rel } else { PathBuf::from(v) };
-                        // SAFETY: Serialized by `CONFIG_ENV_LOCK` before opening the bucket client.
-                        unsafe {
-                            std::env::set_var("CLADEFS_MASTER_KEY_FILE", &chosen);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+    let mut config = if toml_path.is_file() {
+        cladefs_config::Config::from_toml_file(&toml_path)
+            .map_err(|e| anyhow::anyhow!("loading {}: {e}", toml_path.display()))?
+    } else {
+        cladefs_config::Config::default()
+    };
+
+    if let Some(url) = config.bucket.url.as_ref().filter(|u| !u.is_empty()) {
+        bucket_url = Some(url.clone());
+    }
+    if let Some(orig) = &config.kms.master_key_file {
+        // Prefer `<dir>/secrets/<name>` relative to the granted config dir when present
+        // (preserves App Sandbox security-scoped access when mounting via a symlink/wrapper dir).
+        let rel = dir
+            .join("secrets")
+            .join(orig.file_name().unwrap_or_else(|| std::ffi::OsStr::new("master-key")));
+        if rel.is_file() {
+            config.kms.master_key_file = Some(rel);
         }
     }
 
-    if std::env::var_os("CLADEFSD_PART_CACHE").is_none() {
-        let cache_dir = std::env::temp_dir().join("cladefs-fskit-part-cache");
-        let _ = std::fs::create_dir_all(&cache_dir);
-        // SAFETY: Serialized by `CONFIG_ENV_LOCK` before opening the bucket client.
-        unsafe {
-            std::env::set_var("CLADEFSD_PART_CACHE", &cache_dir);
-        }
-    }
-
-    Ok(bucket_url)
+    Ok(LoadedConfigDir { config, extra_vars, bucket_url })
 }
 
 impl BlockBacking for CladefsCellBacking {

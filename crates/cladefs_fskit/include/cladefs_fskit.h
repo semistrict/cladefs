@@ -150,6 +150,13 @@ int32_t cladefs_fskit_lookup(
     const uint8_t *name,
     size_t name_len,
     CladefsStat *out);
+// Stat a child entry without allocating a guest control FD (for enumerateDirectory attributes).
+int32_t cladefs_fskit_stat_child(
+    const CladefsVolume *vol,
+    uint64_t dir_id,
+    const uint8_t *name,
+    size_t name_len,
+    CladefsStat *out);
 int32_t cladefs_fskit_create(
     const CladefsVolume *vol,
     uint64_t dir_id,

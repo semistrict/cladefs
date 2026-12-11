@@ -16,7 +16,7 @@ use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
 use cladefs_lisafs_guest::wire::{
     CreateCommon, Dirent64, Fdid, NO_GID, NO_UID, SetStatReq, StatFs, Statx, WALK_SUCCESS,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -67,8 +67,27 @@ impl BlockDisk for BackingBlockDisk {
 /// FSKit's reserved root directory item identifier (`FSItem.Identifier.rootDirectory = 2`).
 pub const FSKIT_ROOT_ID: u64 = 2;
 
-/// First dynamically assigned FSKit item identifier (above FSKit's reserved 0..=2).
+/// First non-reserved FSKit item identifier (above FSKit's reserved 0..=2).
 const FIRST_DYNAMIC_ITEM_ID: u64 = 3;
+
+/// Deterministic bijection from a guest filesystem's Linux `ino` to an FSKit `FSItem.Identifier`.
+///
+/// Maps `root_ino -> FSKIT_ROOT_ID (2)` and swaps any non-root inode `2 -> root_ino` (when
+/// `root_ino >= 3`) so `readdir`, `stat_child`, `lookup`, and `create` always assign the exact
+/// same collision-free, mount-persistent item ID without sequential counters. Reserved FSKit IDs
+/// `0` (`.invalid`) and `1` (`.parentOfRoot`) are never returned.
+pub(crate) fn ino_to_item_id(root_ino: u64, ino: u64) -> u64 {
+    if ino == root_ino {
+        return FSKIT_ROOT_ID;
+    }
+    let id = if ino == FSKIT_ROOT_ID && root_ino >= FIRST_DYNAMIC_ITEM_ID { root_ino } else { ino };
+    match id {
+        0 => u64::MAX,
+        1 => u64::MAX - 1,
+        FSKIT_ROOT_ID => u64::MAX - 2,
+        other => other,
+    }
+}
 
 const BOOT_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -233,40 +252,27 @@ struct ItemEntry {
     control_fd: Fdid,
     open_ro: Option<Fdid>,
     open_rw: Option<Fdid>,
-    /// Linux inode number `(dev_major, dev_minor, ino)` key for hardlink deduplication.
-    ino_key: (u32, u32, u64),
     file_type: u16,
 }
 
 struct SessionState {
     client: LisafsClient<ClientStream>,
+    root_ino: u64,
     items: HashMap<u64, ItemEntry>,
-    ino_to_id: HashMap<(u32, u32, u64), u64>,
-    next_id: u64,
     unmounted: bool,
 }
 
 impl SessionState {
     fn register_inode(&mut self, control_fd: Fdid, stat: &Statx) -> (u64, Option<Fdid>) {
-        let key = (stat.dev_major, stat.dev_minor, stat.ino);
-        if let Some(&existing_id) = self.ino_to_id.get(&key) {
+        let id = ino_to_item_id(self.root_ino, stat.ino);
+        if let Some(existing) = self.items.get(&id) {
             // Item already tracked (e.g., hardlink or repeated lookup); return existing ID and
             // tell the caller to close the duplicate control_fd.
-            let dup = if self.items.get(&existing_id).is_some_and(|e| e.control_fd != control_fd) {
-                Some(control_fd)
-            } else {
-                None
-            };
-            return (existing_id, dup);
+            let dup = (existing.control_fd != control_fd).then_some(control_fd);
+            return (id, dup);
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
         let file_type = stat.mode & POSIX_S_IFMT;
-        self.items.insert(
-            id,
-            ItemEntry { control_fd, open_ro: None, open_rw: None, ino_key: key, file_type },
-        );
-        self.ino_to_id.insert(key, id);
+        self.items.insert(id, ItemEntry { control_fd, open_ro: None, open_rw: None, file_type });
         (id, None)
     }
 
@@ -327,18 +333,31 @@ pub struct DirEntry {
 
 /// Bounded metadata cache for immutable read-only volumes. Checked under a shared `RwLock` before
 /// taking [`MountedVolume::state`] so Finder's repeated `getattr`, `lookup` (including `.DS_Store`
-/// and `._*` misses), `readdir`, `readlink`, and `getxattr`/`listxattr` probes never block on V8.
+/// and `._*` misses), `stat_child`, `readdir`, `readlink`, and `getxattr`/`listxattr` probes never
+/// block on V8.
+///
+/// Lock hierarchy invariant: fast-path readers take `ro_cache.read()` only; every `ro_cache.write()`
+/// mutation/eviction runs while holding `self.state` so `reclaim`/`unmount` can never race with
+/// `lookup` and leave a reclaimed `item_id` cached in `lookups`.
 const RO_CACHE_MAX_ITEMS: usize = 65_536;
 const RO_CACHE_MAX_DIRS: usize = 4_096;
+/// Strict total byte budget for `RoMetaCache` (16 MiB).
+pub(crate) const RO_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum single cached entry size (2 MiB) so one giant directory or xattr cannot thrash the cache.
+const RO_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+/// Hard per-directory limits for `readdir` against unbounded guest memory consumption.
+const MAX_READDIR_ENTRIES: usize = 262_144;
+const MAX_READDIR_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct CachedDir {
     entries: Vec<DirEntry>,
-    names: HashSet<Vec<u8>>,
+    name_to_id: HashMap<Vec<u8>, u64>,
+    approx_bytes: usize,
 }
 
 #[derive(Default)]
-struct RoMetaCache {
+pub(crate) struct RoMetaCache {
     statfs: Option<StatFs>,
     attrs: HashMap<u64, Statx>,
     lookups: HashMap<(u64, Vec<u8>), FsResult<ItemAttr>>,
@@ -346,6 +365,7 @@ struct RoMetaCache {
     symlinks: HashMap<u64, Vec<u8>>,
     xattr_lists: HashMap<u64, Vec<Vec<u8>>>,
     xattrs: HashMap<(u64, Vec<u8>), FsResult<Vec<u8>>>,
+    approx_bytes: usize,
 }
 
 impl RoMetaCache {
@@ -357,17 +377,163 @@ impl RoMetaCache {
         self.symlinks.clear();
         self.xattr_lists.clear();
         self.xattrs.clear();
+        self.approx_bytes = 0;
     }
 
-    fn evict_item(&mut self, item_id: u64) {
-        self.attrs.remove(&item_id);
-        self.dirs.remove(&item_id);
-        self.symlinks.remove(&item_id);
-        self.xattr_lists.remove(&item_id);
-        self.xattrs.retain(|(id, _), _| *id != item_id);
-        self.lookups.retain(|(dir_id, _), res| {
-            *dir_id != item_id && !matches!(res, Ok(attr) if attr.item_id == item_id)
+    fn reserve(&mut self, bytes: usize) -> bool {
+        if bytes > RO_CACHE_MAX_ENTRY_BYTES {
+            return false;
+        }
+        if self.approx_bytes.saturating_add(bytes) > RO_CACHE_MAX_BYTES {
+            self.clear();
+        }
+        self.approx_bytes = self.approx_bytes.saturating_add(bytes);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.approx_bytes
+    }
+
+    pub(crate) fn insert_attr(&mut self, item_id: u64, stat: Statx) {
+        if self.attrs.contains_key(&item_id) {
+            self.attrs.insert(item_id, stat);
+            return;
+        }
+        if self.attrs.len() >= RO_CACHE_MAX_ITEMS {
+            self.clear();
+        }
+        let cost = std::mem::size_of::<u64>() + std::mem::size_of::<Statx>() + 32;
+        if self.reserve(cost) {
+            self.attrs.insert(item_id, stat);
+        }
+    }
+
+    pub(crate) fn insert_lookup(
+        &mut self,
+        dir_id: u64,
+        name: Vec<u8>,
+        outcome: FsResult<ItemAttr>,
+    ) {
+        let key = (dir_id, name);
+        if self.lookups.contains_key(&key) {
+            self.lookups.insert(key, outcome);
+            return;
+        }
+        if self.lookups.len() >= RO_CACHE_MAX_ITEMS {
+            self.clear();
+        }
+        let cost = key.1.len() + std::mem::size_of::<FsResult<ItemAttr>>() + 64;
+        if self.reserve(cost) {
+            self.lookups.insert(key, outcome);
+        }
+    }
+
+    pub(crate) fn insert_dir(&mut self, dir_id: u64, entries: Vec<DirEntry>) {
+        if let Some(prev) = self.dirs.remove(&dir_id) {
+            self.approx_bytes = self.approx_bytes.saturating_sub(prev.approx_bytes);
+        }
+        if self.dirs.len() >= RO_CACHE_MAX_DIRS {
+            self.clear();
+        }
+        let approx_bytes = entries
+            .iter()
+            .map(|e| e.name.len().saturating_mul(2) + std::mem::size_of::<DirEntry>() + 48)
+            .sum::<usize>()
+            .saturating_add(128);
+        if !self.reserve(approx_bytes) {
+            return;
+        }
+        let name_to_id = entries.iter().map(|e| (e.name.clone(), e.item_id)).collect();
+        self.dirs.insert(dir_id, CachedDir { entries, name_to_id, approx_bytes });
+    }
+
+    fn insert_symlink(&mut self, item_id: u64, target: Vec<u8>) {
+        if let Some(prev) = self.symlinks.remove(&item_id) {
+            self.approx_bytes = self.approx_bytes.saturating_sub(prev.len().saturating_add(48));
+        }
+        if self.symlinks.len() >= RO_CACHE_MAX_ITEMS {
+            self.clear();
+        }
+        let cost = target.len().saturating_add(48);
+        if self.reserve(cost) {
+            self.symlinks.insert(item_id, target);
+        }
+    }
+
+    fn insert_xattr_list(&mut self, item_id: u64, list: Vec<Vec<u8>>) {
+        if let Some(prev) = self.xattr_lists.remove(&item_id) {
+            let prev_cost = prev.iter().map(|n| n.len().saturating_add(32)).sum::<usize>() + 48;
+            self.approx_bytes = self.approx_bytes.saturating_sub(prev_cost);
+        }
+        if self.xattr_lists.len() >= RO_CACHE_MAX_ITEMS {
+            self.clear();
+        }
+        let cost = list.iter().map(|n| n.len().saturating_add(32)).sum::<usize>() + 48;
+        if self.reserve(cost) {
+            self.xattr_lists.insert(item_id, list);
+        }
+    }
+
+    fn insert_xattr(&mut self, item_id: u64, name: Vec<u8>, val: FsResult<Vec<u8>>) {
+        let key = (item_id, name);
+        if let Some(prev) = self.xattrs.remove(&key) {
+            let prev_len = prev.as_ref().map_or(0, Vec::len);
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_sub(key.1.len().saturating_add(prev_len).saturating_add(64));
+        }
+        if self.xattrs.len() >= RO_CACHE_MAX_ITEMS {
+            self.clear();
+        }
+        let val_len = val.as_ref().map_or(0, Vec::len);
+        let cost = key.1.len().saturating_add(val_len).saturating_add(64);
+        if self.reserve(cost) {
+            self.xattrs.insert(key, val);
+        }
+    }
+
+    pub(crate) fn evict_item(&mut self, item_id: u64) {
+        if self.attrs.remove(&item_id).is_some() {
+            let cost = std::mem::size_of::<u64>() + std::mem::size_of::<Statx>() + 32;
+            self.approx_bytes = self.approx_bytes.saturating_sub(cost);
+        }
+        if let Some(dir) = self.dirs.remove(&item_id) {
+            self.approx_bytes = self.approx_bytes.saturating_sub(dir.approx_bytes);
+        }
+        if let Some(target) = self.symlinks.remove(&item_id) {
+            self.approx_bytes = self.approx_bytes.saturating_sub(target.len().saturating_add(48));
+        }
+        if let Some(list) = self.xattr_lists.remove(&item_id) {
+            let cost = list.iter().map(|n| n.len().saturating_add(32)).sum::<usize>() + 48;
+            self.approx_bytes = self.approx_bytes.saturating_sub(cost);
+        }
+        let mut freed: usize = 0;
+        self.xattrs.retain(|(id, name), val| {
+            if *id == item_id {
+                let vlen = val.as_ref().map_or(0, Vec::len);
+                freed = freed.saturating_add(name.len().saturating_add(vlen).saturating_add(64));
+                false
+            } else {
+                true
+            }
         });
+        self.lookups.retain(|(dir_id, name), res| {
+            let drop_entry =
+                *dir_id == item_id || matches!(res, Ok(attr) if attr.item_id == item_id);
+            if drop_entry {
+                freed = freed.saturating_add(
+                    name.len()
+                        .saturating_add(std::mem::size_of::<FsResult<ItemAttr>>())
+                        .saturating_add(64),
+                );
+                false
+            } else {
+                true
+            }
+        });
+        self.approx_bytes = self.approx_bytes.saturating_sub(freed);
     }
 }
 
@@ -452,24 +618,21 @@ impl MountedVolume {
             anyhow::anyhow!("LISAFS Mount failed: {}", std::io::Error::from_raw_os_error(errno))
         })?;
         let root_stat = mount_resp.root.stat;
-        let root_key = (root_stat.dev_major, root_stat.dev_minor, root_stat.ino);
+        let root_ino = root_stat.ino;
         let mut items = HashMap::new();
-        let mut ino_to_id = HashMap::new();
         items.insert(
             FSKIT_ROOT_ID,
             ItemEntry {
                 control_fd: mount_resp.root.control_fd,
                 open_ro: None,
                 open_rw: None,
-                ino_key: root_key,
                 file_type: POSIX_S_IFDIR,
             },
         );
-        ino_to_id.insert(root_key, FSKIT_ROOT_ID);
 
         let ro_cache = if read_only {
             let mut cache = RoMetaCache::default();
-            cache.attrs.insert(FSKIT_ROOT_ID, root_stat);
+            cache.insert_attr(FSKIT_ROOT_ID, root_stat);
             Some(RwLock::new(cache))
         } else {
             None
@@ -480,13 +643,7 @@ impl MountedVolume {
             console,
             read_only,
             ro_cache,
-            state: Mutex::new(SessionState {
-                client,
-                items,
-                ino_to_id,
-                next_id: FIRST_DYNAMIC_ITEM_ID,
-                unmounted: false,
-            }),
+            state: Mutex::new(SessionState { client, root_ino, items, unmounted: false }),
         })
     }
 
@@ -507,7 +664,6 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let root_fd = st.control_fd(FSKIT_ROOT_ID)?;
         let res = st.client.fstat_fs(root_fd)?;
-        drop(st);
         if let Some(cache) = &self.ro_cache {
             cache.write().unwrap_or_else(|e| e.into_inner()).statfs = Some(res);
         }
@@ -524,12 +680,8 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
         let stat = st.client.fstat(fd)?;
-        drop(st);
         if let Some(cache) = &self.ro_cache {
-            let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
-            if w.attrs.len() < RO_CACHE_MAX_ITEMS {
-                w.attrs.insert(item_id, stat);
-            }
+            cache.write().unwrap_or_else(|e| e.into_inner()).insert_attr(item_id, stat);
         }
         Ok(stat)
     }
@@ -556,7 +708,7 @@ impl MountedVolume {
                 return hit;
             }
             if let Some(dir) = r.dirs.get(&dir_id)
-                && !dir.names.contains(name)
+                && !dir.name_to_id.contains_key(name)
             {
                 return Err(libc::ENOENT);
             }
@@ -577,18 +729,68 @@ impl MountedVolume {
             Ok(_) => Err(libc::ENOENT),
             Err(errno) => Err(errno),
         };
-        drop(st);
         if let Some(cache) = &self.ro_cache
             && matches!(outcome, Ok(_) | Err(libc::ENOENT))
         {
             let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
-            if w.lookups.len() < RO_CACHE_MAX_ITEMS {
-                w.lookups.insert((dir_id, name.to_vec()), outcome);
+            w.insert_lookup(dir_id, name.to_vec(), outcome);
+            if let Ok(attr) = outcome {
+                w.insert_attr(attr.item_id, attr.stat);
             }
-            if let Ok(attr) = outcome
-                && w.attrs.len() < RO_CACHE_MAX_ITEMS
-            {
-                w.attrs.insert(attr.item_id, attr.stat);
+        }
+        outcome
+    }
+
+    /// Stats a child of `dir_id` without registering or leaking any guest `control_fd`.
+    /// Used by `enumerateDirectory` when FSKit asks for packed entry attributes.
+    pub fn stat_child(&self, dir_id: u64, name: &[u8]) -> FsResult<ItemAttr> {
+        if name == b"." {
+            let stat = self.getattr(dir_id)?;
+            return Ok(ItemAttr { item_id: dir_id, stat });
+        }
+        if let Some(cache) = &self.ro_cache {
+            let r = cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(&hit) = r.lookups.get(&(dir_id, name.to_vec())) {
+                return hit;
+            }
+            if let Some(dir) = r.dirs.get(&dir_id) {
+                let Some(&item_id) = dir.name_to_id.get(name) else {
+                    return Err(libc::ENOENT);
+                };
+                if let Some(&stat) = r.attrs.get(&item_id) {
+                    return Ok(ItemAttr { item_id, stat });
+                }
+            }
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let dir_fd = st.control_fd(dir_id)?;
+        let outcome = match st.client.walk_stat(dir_fd, &[name]) {
+            Ok(stats) if !stats.is_empty() => {
+                let stat = stats[0];
+                let item_id = ino_to_item_id(st.root_ino, stat.ino);
+                Ok(ItemAttr { item_id, stat })
+            }
+            Ok(_) => Err(libc::ENOENT),
+            Err(errno) => Err(errno),
+        };
+        if let Some(cache) = &self.ro_cache {
+            match outcome {
+                Ok(attr) => {
+                    // Cache attributes only (not `lookups`, because `stat_child` did not open a
+                    // guest `control_fd` in `st.items`).
+                    cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert_attr(attr.item_id, attr.stat);
+                }
+                Err(libc::ENOENT) => {
+                    cache.write().unwrap_or_else(|e| e.into_inner()).insert_lookup(
+                        dir_id,
+                        name.to_vec(),
+                        Err(libc::ENOENT),
+                    );
+                }
+                Err(_) => {}
             }
         }
         outcome
@@ -695,12 +897,11 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
         let target = st.client.read_link_at(fd)?;
-        drop(st);
         if let Some(cache) = &self.ro_cache {
-            let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
-            if w.symlinks.len() < RO_CACHE_MAX_ITEMS {
-                w.symlinks.insert(item_id, target.clone());
-            }
+            cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert_symlink(item_id, target.clone());
         }
         Ok(target)
     }
@@ -767,9 +968,9 @@ impl MountedVolume {
         st.client.pwrite(open_fd, offset, src)
     }
 
-    /// Reads all non-`.`/`..` entries of `dir_id` (assigning stable FSKit item IDs for entries
-    /// already in the inode table, or synthetic IDs for unwalked entries so FSKit `readdir` works
-    /// cleanly).
+    /// Reads all non-`.`/`..` entries of `dir_id`, assigning the same deterministic `ino`-based
+    /// FSKit item ID as `lookup` and `stat_child`, bounded by [`MAX_READDIR_ENTRIES`] and
+    /// [`MAX_READDIR_BYTES`].
     pub fn readdir(&self, dir_id: u64) -> FsResult<Vec<DirEntry>> {
         if let Some(cache) = &self.ro_cache {
             if let Some(dir) = cache.read().unwrap_or_else(|e| e.into_inner()).dirs.get(&dir_id) {
@@ -779,6 +980,7 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let open_fd = st.ensure_open_fd(dir_id, false)?;
         let mut all: Vec<Dirent64> = Vec::new();
+        let mut total_bytes: usize = 0;
         let mut first = true;
         loop {
             // Negative count resets directory cursor to 0 on the first batch.
@@ -788,33 +990,32 @@ impl MountedVolume {
             if batch.is_empty() {
                 break;
             }
-            all.extend(batch);
+            for d in batch {
+                if all.len() >= MAX_READDIR_ENTRIES {
+                    return Err(libc::ENOMEM);
+                }
+                total_bytes = total_bytes
+                    .saturating_add(d.name.len().saturating_add(std::mem::size_of::<Dirent64>()));
+                if total_bytes > MAX_READDIR_BYTES {
+                    return Err(libc::ENOMEM);
+                }
+                all.push(d);
+            }
         }
 
+        let root_ino = st.root_ino;
         let mut out = Vec::with_capacity(all.len());
         let mut cookie: u64 = 1;
         for d in all {
             if d.name == b"." || d.name == b".." {
                 continue;
             }
-            let key = (d.dev_major, d.dev_minor, d.ino);
-            let item_id = if let Some(&id) = st.ino_to_id.get(&key) {
-                id
-            } else {
-                // Use a deterministic non-reserved item ID derived from Linux `ino` when not yet
-                // walked; `lookup()` will register the real `control_fd`.
-                if d.ino >= FIRST_DYNAMIC_ITEM_ID { d.ino } else { d.ino.saturating_add(1 << 48) }
-            };
+            let item_id = ino_to_item_id(root_ino, d.ino);
             out.push(DirEntry { item_id, name: d.name, d_type: d.d_type, cookie });
             cookie = cookie.saturating_add(1);
         }
-        drop(st);
         if let Some(cache) = &self.ro_cache {
-            let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
-            if w.dirs.len() < RO_CACHE_MAX_DIRS {
-                let names = out.iter().map(|e| e.name.clone()).collect();
-                w.dirs.insert(dir_id, CachedDir { entries: out.clone(), names });
-            }
+            cache.write().unwrap_or_else(|e| e.into_inner()).insert_dir(dir_id, out.clone());
         }
         Ok(out)
     }
@@ -823,14 +1024,15 @@ impl MountedVolume {
         if item_id == FSKIT_ROOT_ID {
             return;
         }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Evict from `ro_cache` while holding `self.state` so no concurrent `lookup` can
+        // re-publish a reclaimed `item_id` into `ro_cache.lookups`.
         if let Some(cache) = &self.ro_cache {
             cache.write().unwrap_or_else(|e| e.into_inner()).evict_item(item_id);
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = st.items.remove(&item_id) else {
             return;
         };
-        st.ino_to_id.remove(&entry.ino_key);
         let mut to_close = Vec::with_capacity(3);
         to_close.push(entry.control_fd);
         if let Some(fd) = entry.open_ro {
@@ -861,14 +1063,14 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
         let res = st.client.fget_xattr(fd, &linux_name, 0);
-        drop(st);
         if let Some(cache) = &self.ro_cache
             && (res.is_ok() || res == Err(HOST_ENOATTR) || res == Err(libc::ENOTSUP))
         {
-            let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
-            if w.xattrs.len() < RO_CACHE_MAX_ITEMS {
-                w.xattrs.insert((item_id, macos_name.to_vec()), res.clone());
-            }
+            cache.write().unwrap_or_else(|e| e.into_inner()).insert_xattr(
+                item_id,
+                macos_name.to_vec(),
+                res.clone(),
+            );
         }
         res
     }
@@ -910,14 +1112,13 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
         let raw = st.client.flist_xattr(fd, 0)?;
-        drop(st);
         let list: Vec<Vec<u8>> =
             raw.into_iter().filter_map(|n| from_linux_xattr_name(&n)).collect();
         if let Some(cache) = &self.ro_cache {
-            let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
-            if w.xattr_lists.len() < RO_CACHE_MAX_ITEMS {
-                w.xattr_lists.insert(item_id, list.clone());
-            }
+            cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert_xattr_list(item_id, list.clone());
         }
         Ok(list)
     }
@@ -942,10 +1143,10 @@ impl MountedVolume {
     /// Cleanly syncs, unmounts the guest filesystem via `MID_INTERNAL_SHUTDOWN`, and stops the
     /// in-process `UnkernelVm` committing all dirty pages to the backing store.
     pub fn unmount(&self) -> FsResult<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cache) = &self.ro_cache {
             cache.write().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.unmounted {
             return Ok(());
         }
@@ -962,7 +1163,6 @@ impl MountedVolume {
             all_fds.push(entry.control_fd);
         }
         st.items.clear();
-        st.ino_to_id.clear();
 
         if !all_fds.is_empty() {
             // Best-effort close before shutdown RPC.
