@@ -156,154 +156,36 @@ private func isUnixSocketListening(_ path: String) -> Bool {
     return rc == 0
 }
 
-private func escapeTomlString(_ value: String) -> String {
-    value
-        .replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\"", with: "\\\"")
-}
-
-/// Generates `~/.cladefs/cladefsd.toml` (and copies `secrets/cladefsd.env` + master key if
-/// present) from a source config directory (e.g. `~/.hotbed/machined/cladefs`), configured with
-/// macOS-appropriate 8 GiB disk headroom and short socket paths under `~/.cladefs/`.
+/// Imports a `cladefs` configuration directory into `~/.cladefs` by delegating to the bundled
+/// `Contents/Helpers/cladefsd --macos-import-config` helper so real TOML parsing, `[buckets.<N>]`
+/// overrides, KMS master key copying, and unique fencing-token generation live in one place.
 private func bootstrapDaemonConfig(from sourceDir: URL) throws {
-    let fm = FileManager.default
-    let home = realUserHomeDirectory()
-    let dstDir = home.appendingPathComponent(".cladefs", isDirectory: true)
-    let dstSecrets = dstDir.appendingPathComponent("secrets", isDirectory: true)
-    try fm.createDirectory(at: dstDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dstDir.path)
-    for sub in ["disk", "ephemeral", "tenants", "secrets"] {
-        let subURL = dstDir.appendingPathComponent(sub, isDirectory: true)
-        try fm.createDirectory(
-            at: subURL,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
+    let helperURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/cladefsd")
+    guard FileManager.default.isExecutableFile(atPath: helperURL.path) else {
+        throw NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(ENOENT),
+            userInfo: [NSLocalizedDescriptionKey: "Bundled cladefsd helper not found at \(helperURL.path)"]
         )
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: subURL.path)
     }
-
-    var bucketURL: String?
-    var kmsURL: String?
-    var masterKeyFile: String?
-    var token: UInt64 = 1
-
-    let srcEnv = sourceDir.appendingPathComponent("secrets/cladefsd.env")
-    if fm.fileExists(atPath: srcEnv.path) {
-        let envText = try String(contentsOf: srcEnv, encoding: .utf8)
-        for rawLine in envText.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            if let eq = line.firstIndex(of: "=") {
-                let k = line[..<eq].trimmingCharacters(in: .whitespaces)
-                let v = line[line.index(after: eq)...]
-                    .trimmingCharacters(in: .whitespaces)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                if k == "CLADEFSD_BUCKET" && !v.isEmpty {
-                    bucketURL = v
-                } else if k == "CLADEFSD_TOKEN", let parsed = UInt64(v), parsed > 0 {
-                    token = parsed
-                }
-            }
-        }
-        let dstEnv = dstSecrets.appendingPathComponent("cladefsd.env")
-        if fm.fileExists(atPath: dstEnv.path) {
-            try fm.removeItem(at: dstEnv)
-        }
-        try envText.write(to: dstEnv, atomically: true, encoding: .utf8)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dstEnv.path)
-    }
-
-    let srcToml = sourceDir.appendingPathComponent("cladefsd.toml")
-    if fm.fileExists(atPath: srcToml.path) {
-        let tomlText = try String(contentsOf: srcToml, encoding: .utf8)
-        var section = ""
-        for rawLine in tomlText.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            if line.hasPrefix("[") && line.hasSuffix("]") {
-                section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-                continue
-            }
-            if let eq = line.firstIndex(of: "=") {
-                let k = line[..<eq].trimmingCharacters(in: .whitespaces)
-                let v = line[line.index(after: eq)...]
-                    .trimmingCharacters(in: .whitespaces)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                switch (section, k) {
-                case ("bucket", "url") where !v.isEmpty:
-                    bucketURL = v
-                case ("kms", "url") where !v.isEmpty:
-                    kmsURL = v
-                case ("kms", "master_key_file") where !v.isEmpty:
-                    masterKeyFile = v
-                case ("daemon", "token"):
-                    if let parsed = UInt64(v), parsed > 0 { token = parsed }
-                default:
-                    break
-                }
-            }
-        }
-    }
-
-    guard let bucket = bucketURL, !bucket.isEmpty else {
+    let dstDir = realUserHomeDirectory().appendingPathComponent(".cladefs", isDirectory: true)
+    let proc = Process()
+    proc.executableURL = helperURL
+    proc.arguments = ["--macos-import-config", sourceDir.path, dstDir.path]
+    let stderrPipe = Pipe()
+    proc.standardError = stderrPipe
+    try proc.run()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0 else {
+        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        let errMsg = String(data: errData, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         throw NSError(
             domain: NSPOSIXErrorDomain,
             code: Int(EINVAL),
-            userInfo: [NSLocalizedDescriptionKey: "Selected folder has no [bucket].url in cladefsd.toml or CLADEFSD_BUCKET in secrets/cladefsd.env"]
+            userInfo: [NSLocalizedDescriptionKey: errMsg?.isEmpty == false ? errMsg! : "cladefsd --macos-import-config exited with status \(proc.terminationStatus)"]
         )
     }
-
-    // Copy master key into ~/.cladefs/secrets/ if readable so the daemon stays self-contained.
-    var resolvedMasterKey = masterKeyFile
-    if let mkPath = masterKeyFile {
-        let mkURL = URL(fileURLWithPath: mkPath)
-        let relURL = sourceDir.appendingPathComponent("secrets").appendingPathComponent(mkURL.lastPathComponent)
-        let srcKey = fm.fileExists(atPath: relURL.path) ? relURL : mkURL
-        if fm.fileExists(atPath: srcKey.path), let keyData = try? Data(contentsOf: srcKey) {
-            let dstKey = dstSecrets.appendingPathComponent(srcKey.lastPathComponent)
-            try keyData.write(to: dstKey, options: .atomic)
-            try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: dstKey.path)
-            resolvedMasterKey = dstKey.path
-        }
-    }
-
-    var lines: [String] = [
-        "# Managed by CladeFS.app for the bundled cladefsd LaunchAgent.",
-        "",
-        "[daemon]",
-        "token = \(token)",
-        "vm_socket = \"\(escapeTomlString(dstDir.appendingPathComponent("vm.sock").path))\"",
-        "control_socket = \"\(escapeTomlString(dstDir.appendingPathComponent("cladefsd.sock").path))\"",
-        "tenants_dir = \"\(escapeTomlString(dstDir.appendingPathComponent("tenants").path))\"",
-        "",
-        "[bucket]",
-        "url = \"\(escapeTomlString(bucket))\"",
-    ]
-    if kmsURL != nil || resolvedMasterKey != nil {
-        lines.append("")
-        lines.append("[kms]")
-        if let url = kmsURL {
-            lines.append("url = \"\(escapeTomlString(url))\"")
-        }
-        if let mk = resolvedMasterKey {
-            lines.append("master_key_file = \"\(escapeTomlString(mk))\"")
-        }
-    }
-    lines.append(contentsOf: [
-        "",
-        "[disk]",
-        "headroom = \"8GiB\"",
-        "cache_cap = \"16GiB\"",
-        "ephemeral_journal = \"\(escapeTomlString(dstDir.appendingPathComponent("ephemeral").path))\"",
-        "",
-        "[[disks]]",
-        "path = \"\(escapeTomlString(dstDir.appendingPathComponent("disk").path))\"",
-        "",
-    ])
-
-    let dstToml = dstDir.appendingPathComponent("cladefsd.toml")
-    try lines.joined(separator: "\n").write(to: dstToml, atomically: true, encoding: .utf8)
-    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dstToml.path)
 }
 
 @MainActor
@@ -423,14 +305,23 @@ final class CladeFSModel: ObservableObject {
         let service = daemonAgent
         do {
             if service.status == .enabled {
-                try? await service.unregister()
+                try await service.unregister()
             }
             try service.register()
             daemonStatusNote = nil
         } catch {
             daemonStatusNote = error.localizedDescription
+            statusMessage = "Daemon restart failed: \(error.localizedDescription)"
+            syncDaemonStatus()
+            return
         }
-        try? await Task.sleep(for: .milliseconds(700))
+        // Poll briefly for the daemon socket to come up so the status indicator reflects readiness.
+        for _ in 0..<15 {
+            if isUnixSocketListening(daemonSocketPath) {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
         syncDaemonStatus()
     }
 

@@ -516,9 +516,16 @@ impl CladefsCellBacking {
         } else {
             None
         };
+        if resolved_bucket.is_none() {
+            match std::env::var("CLADEFSD_BUCKET") {
+                Ok(url) if !url.is_empty() => resolved_bucket = Some(url),
+                Ok(_) | Err(std::env::VarError::NotPresent) => {}
+                Err(err) => return Err(err).context("reading CLADEFSD_BUCKET"),
+            }
+        }
 
         // Prefer the bundled per-user `cladefsd` LaunchAgent (`~/.cladefs/cladefsd.sock`) whenever
-        // it is live and serves the matching bucket (or no explicit bucket override was passed).
+        // it is live and serves the matching bucket (or no bucket was specified anywhere).
         if let Some(agent_sock) = discover_bundled_agent_socket(resolved_bucket.as_deref()) {
             return Self::open_version_via_daemon(&agent_sock, cell, version, read_only)
                 .with_context(|| {
@@ -530,8 +537,8 @@ impl CladefsCellBacking {
         }
 
         // Fall back to auto-discovering `~/.hotbed/machined/machined.sock` when no standalone
-        // `?bucket=` or `?config=` credentials were supplied.
-        if bucket.is_none()
+        // bucket or `?config=` credentials were supplied.
+        if resolved_bucket.is_none()
             && config_dir.is_none()
             && let Some(grpc_socket) = discover_machine_cladefsd_socket(None)
         {
@@ -544,13 +551,11 @@ impl CladefsCellBacking {
                 });
         }
 
-        let bucket_url = resolved_bucket
-            .or_else(|| std::env::var("CLADEFSD_BUCKET").ok().filter(|s| !s.is_empty()))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "cladefs://version requires ?grpc=<sock>, ?bucket=<url>, ?config=<dir>, or CLADEFSD_BUCKET"
-                )
-            })?;
+        let bucket_url = resolved_bucket.ok_or_else(|| {
+            anyhow::anyhow!(
+                "cladefs://version requires ?grpc=<sock>, ?bucket=<url>, ?config=<dir>, or CLADEFSD_BUCKET"
+            )
+        })?;
 
         let tmp = tempfile::Builder::new()
             .prefix("cladefs-fskit-ver-")
@@ -905,23 +910,11 @@ pub(crate) fn load_cladefs_config_dir(dir: &Path) -> Result<LoadedConfigDir> {
 
     let env_path = dir.join("secrets").join("cladefsd.env");
     if env_path.is_file() {
-        let text = std::fs::read_to_string(&env_path)
-            .with_context(|| format!("reading {}", env_path.display()))?;
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                let k = k.trim();
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                if !k.is_empty() {
-                    if k == "CLADEFSD_BUCKET" && !v.is_empty() {
-                        bucket_url = Some(v.to_owned());
-                    }
-                    extra_vars.push((k.to_owned(), v.to_owned()));
-                }
-            }
+        extra_vars = cladefs_config::parse_env_file(&env_path).map_err(anyhow::Error::msg)?;
+        if let Some((_, url)) =
+            extra_vars.iter().rev().find(|(k, v)| k == "CLADEFSD_BUCKET" && !v.is_empty())
+        {
+            bucket_url = Some(url.clone());
         }
     }
 

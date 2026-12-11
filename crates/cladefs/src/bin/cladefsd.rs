@@ -183,6 +183,9 @@ fn main() -> anyhow::Result<()> {
         };
         return setup_host(floor);
     }
+    if let Some((src_dir, dst_dir)) = parsed.macos_import {
+        return macos_import_config(&src_dir, &dst_dir);
+    }
 
     let mut env_file = parsed.env_file;
     if parsed.is_macos_agent {
@@ -228,7 +231,7 @@ fn main() -> anyhow::Result<()> {
     let signals = cladefs::signals::Signals::block(&[libc::SIGTERM, libc::SIGINT, libc::SIGHUP])
         .context("blocking SIGTERM, SIGINT and SIGHUP")?;
     let extra_env = match &env_file {
-        Some(path) => parse_env_file(path)?,
+        Some(path) => cladefs_config::parse_env_file(path).map_err(anyhow::Error::msg)?,
         None => Vec::new(),
     };
     let mut cfg =
@@ -241,31 +244,10 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(token) = parsed.token {
         cfg.daemon.token = Some(token);
-    } else if cfg.daemon.token.is_none() {
-        let token_raw = match extra_env
-            .iter()
-            .rev()
-            .find(|(k, v)| k == "CLADEFSD_TOKEN" && !v.is_empty())
-            .map(|(_, v)| v.clone())
-        {
-            Some(v) => Some(v),
-            None => match std::env::var("CLADEFSD_TOKEN") {
-                Ok(v) if !v.is_empty() => Some(v),
-                Ok(_) | Err(std::env::VarError::NotPresent) => None,
-                Err(err) => return Err(err).context("reading CLADEFSD_TOKEN"),
-            },
-        };
-        if let Some(raw) = token_raw {
-            let token: u64 = raw.parse().with_context(|| {
-                format!("CLADEFSD_TOKEN must be a positive integer, got {raw:?}")
-            })?;
-            cfg.daemon.token = Some(token);
-        }
     }
     if parsed.is_macos_agent {
         ensure_agent_dirs(&cfg)?;
     }
-    cfg.validate_for_daemon().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(cfg.daemon.vm_socket.is_some(), "daemon.vm_socket is required in TOML config");
     cladefs::cladefsd::logging::to_stderr_with(&cfg.telemetry)?;
     // cladefs: its large buffers given back as they are freed, before any thread is made
@@ -313,6 +295,7 @@ struct ParsedArgs {
     token: Option<u64>,
     is_setup_host: bool,
     is_macos_agent: bool,
+    macos_import: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 #[cfg(not(madsim))]
@@ -323,6 +306,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<ParsedArgs> {
     let mut token = None;
     let mut is_setup_host = false;
     let mut is_macos_agent = false;
+    let mut macos_import = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -333,6 +317,16 @@ fn parse_args(args: &[String]) -> anyhow::Result<ParsedArgs> {
             "--macos-agent" => {
                 is_macos_agent = true;
                 i += 1;
+            }
+            "--macos-import-config" => {
+                let src = args
+                    .get(i + 1)
+                    .context("--macos-import-config requires <SRC_DIR> <DST_DIR>")?;
+                let dst = args
+                    .get(i + 2)
+                    .context("--macos-import-config requires <SRC_DIR> <DST_DIR>")?;
+                macos_import = Some((std::path::PathBuf::from(src), std::path::PathBuf::from(dst)));
+                i += 3;
             }
             "--config" | "-c" => {
                 let path = args.get(i + 1).context("--config requires a TOML file path")?;
@@ -373,36 +367,137 @@ fn parse_args(args: &[String]) -> anyhow::Result<ParsedArgs> {
             other => {
                 anyhow::bail!(
                     "unexpected argument {other:?}; usage: cladefsd --config PATH [--env-file PATH] [--token N] | \
-                     cladefsd --macos-agent | cladefsd --setup-host [--config PATH] | \
+                     cladefsd --macos-agent | cladefsd --macos-import-config SRC DST | \
+                     cladefsd --setup-host [--config PATH] | \
                      cladefsd --doctor [--config PATH | MEMORY_BYTES]"
                 );
             }
         }
     }
-    Ok(ParsedArgs { config_path, env_file, token, is_setup_host, is_macos_agent })
+    Ok(ParsedArgs { config_path, env_file, token, is_setup_host, is_macos_agent, macos_import })
 }
 
+/// Imports an existing `cladefs` configuration directory (real TOML `cladefsd.toml` + optional
+/// `secrets/cladefsd.env` and KMS master key) into `dst_dir` (e.g. `~/.cladefs`) for the bundled
+/// macOS LaunchAgent, preserving all bucket/KMS overrides while assigning macOS-local paths,
+/// 8 GiB headroom, and a fresh unique fencing token.
 #[cfg(not(madsim))]
-fn parse_env_file(path: &std::path::Path) -> anyhow::Result<Vec<(String, String)>> {
+fn macos_import_config(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading env file {}", path.display()))?;
-    let mut vars = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            let v = v.trim().trim_matches('"').trim_matches('\'');
-            if !k.is_empty() {
-                vars.push((k.to_owned(), v.to_owned()));
-            }
-        }
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+    fn create_private_dir(path: &std::path::Path) -> anyhow::Result<()> {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(path).with_context(|| format!("creating {}", path.display()))
     }
-    Ok(vars)
+
+    fn write_private_file(path: &std::path::Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> {
+        if path.exists() {
+            std::fs::remove_file(path)
+                .with_context(|| format!("removing existing {}", path.display()))?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(mode)
+            .open(path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        f.write_all(bytes).with_context(|| format!("writing {}", path.display()))?;
+        f.sync_all().with_context(|| format!("syncing {}", path.display()))?;
+        Ok(())
+    }
+
+    fn fresh_fencing_token() -> anyhow::Result<u64> {
+        let mut rand_bytes = [0u8; 8];
+        let mut urandom = std::fs::File::open("/dev/urandom").context("opening /dev/urandom")?;
+        std::io::Read::read_exact(&mut urandom, &mut rand_bytes)
+            .context("reading random bytes for fencing token")?;
+        // Set bit 62 and clear bit 63 so the token is positive, fits in signed i64, and never
+        // collides with small sequential tokens (like `1`) used by other daemons on the same bucket.
+        Ok((u64::from_le_bytes(rand_bytes) & 0x3FFF_FFFF_FFFF_FFFF) | (1u64 << 62))
+    }
+
+    create_private_dir(dst_dir)?;
+    for sub in ["disk", "ephemeral", "tenants", "secrets"] {
+        create_private_dir(&dst_dir.join(sub))?;
+    }
+    let dst_secrets = dst_dir.join("secrets");
+
+    let src_toml = src_dir.join("cladefsd.toml");
+    let mut cfg = if src_toml.is_file() {
+        cladefs_config::Config::from_toml_file(&src_toml).map_err(anyhow::Error::msg)?
+    } else {
+        cladefs_config::Config::default()
+    };
+
+    let src_env = src_dir.join("secrets").join("cladefsd.env");
+    if src_env.is_file() {
+        let env_vars = cladefs_config::parse_env_file(&src_env).map_err(anyhow::Error::msg)?;
+        if cfg.bucket.url.as_deref().is_none_or(str::is_empty)
+            && let Some((_, url)) =
+                env_vars.iter().rev().find(|(k, v)| k == "CLADEFSD_BUCKET" && !v.is_empty())
+        {
+            cfg.bucket.url = Some(url.clone());
+        }
+        // Strip `CLADEFSD_TOKEN` from the copied env file so the agent always uses its own unique
+        // fencing token written into `cladefsd.toml`.
+        let filtered: String = env_vars
+            .iter()
+            .filter(|(k, _)| k != "CLADEFSD_TOKEN")
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect();
+        write_private_file(&dst_secrets.join("cladefsd.env"), filtered.as_bytes(), 0o600)?;
+    }
+
+    anyhow::ensure!(
+        cfg.bucket.url.as_deref().is_some_and(|u| !u.is_empty()),
+        "source folder {} has no [bucket].url in cladefsd.toml or CLADEFSD_BUCKET in secrets/cladefsd.env",
+        src_dir.display()
+    );
+
+    if let Some(orig_key) = cfg.kms.master_key_file.clone() {
+        let file_name = orig_key
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string)
+            .unwrap_or_else(|| std::ffi::OsString::from("master-key"));
+        let rel_key = src_dir.join("secrets").join(&file_name);
+        let src_key = if rel_key.is_file() { rel_key } else { orig_key };
+        let key_bytes = std::fs::read(&src_key)
+            .with_context(|| format!("reading KMS master key {}", src_key.display()))?;
+        let dst_key = dst_secrets.join(&file_name);
+        write_private_file(&dst_key, &key_bytes, 0o400)?;
+        cfg.kms.master_key_file = Some(dst_key);
+    }
+
+    cfg.daemon.token = Some(fresh_fencing_token()?);
+    cfg.daemon.vm_socket = Some(dst_dir.join("vm.sock"));
+    cfg.daemon.control_socket = Some(dst_dir.join("cladefsd.sock"));
+    cfg.daemon.tenants_dir = Some(dst_dir.join("tenants"));
+    cfg.disk.headroom =
+        Some(cladefs_config::HeadroomSpec(cladefs_config::DiskHeadroom::Bytes(8u64 << 30)));
+    cfg.disk.cache_cap = Some(cladefs_config::ByteSize(16u64 << 30));
+    cfg.disk.ephemeral_journal = Some(dst_dir.join("ephemeral"));
+    cfg.disks = vec![cladefs_config::DiskEntryConfig {
+        id: None,
+        path: dst_dir.join("disk"),
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: Default::default(),
+    }];
+
+    cfg.validate_for_daemon().map_err(anyhow::Error::msg)?;
+    let toml_out = cfg.to_toml_string().map_err(anyhow::Error::msg)?;
+    write_private_file(&dst_dir.join("cladefsd.toml"), toml_out.as_bytes(), 0o600)?;
+    Ok(())
 }
+
+/// Cap on `~/Library/Logs/CladeFS/cladefsd.log` before rotating to `.log.1` on launch (10 MiB).
+#[cfg(not(madsim))]
+const MAX_AGENT_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 #[cfg(not(madsim))]
 fn redirect_macos_agent_log(home: &std::path::Path) -> anyhow::Result<()> {
@@ -414,6 +509,19 @@ fn redirect_macos_agent_log(home: &std::path::Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(&log_dir)
         .with_context(|| format!("creating log directory {}", log_dir.display()))?;
     let log_path = log_dir.join("cladefsd.log");
+    match std::fs::metadata(&log_path) {
+        Ok(meta) if meta.len() >= MAX_AGENT_LOG_BYTES => {
+            let rotated = log_dir.join("cladefsd.log.1");
+            std::fs::rename(&log_path, &rotated).with_context(|| {
+                format!("rotating {} -> {}", log_path.display(), rotated.display())
+            })?;
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("stat log file {}", log_path.display()));
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
