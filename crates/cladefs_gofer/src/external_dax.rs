@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use block_device::{BlockDevice, Contents};
 use cladefs_core::dax::{Anew, Private};
 use cladefs_core::pages::{ArenaId, PhysLocation};
+use cladefs_core::protocol::MAX_WINDOW;
 use cladefs_core::{CellId, MappingContents, WindowMapping, slabs};
 use cladefs_wire::{CellClient, CustomStage, DaemonConnection, DaemonDevice};
 use extent_device::DeviceHolder;
@@ -26,8 +27,8 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use unkernel_host::{
-    DAX_DEFAULT_BASE, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxDevice,
-    DaxMemoryLayout,
+    DAX_DEFAULT_BASE, DAX_MAX_LINEAR_BYTES, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE,
+    DaxDevice, DaxMemoryLayout,
 };
 use v8_wasm::{DaxOptions, Isolate, WasmMemory};
 
@@ -38,8 +39,22 @@ const MAX_EXTENT_BLOCKS: u32 = 512;
 /// pages are reclaimed back to `PROT_NONE` (board 17007). Set to `0` to disable reclaim.
 pub const DEFAULT_DAX_PRIVATE_MIB: u64 = 64;
 
+/// Maximum entries in V8's fast `dirty_list` (1 Mi entries = 4 MiB lazy VA, covering up to
+/// 4 GiB of dirty 4 KiB pages per commit before V8 falls back to scanning `state_table`;
+/// board 17016). Bounding this keeps writable anonymous VA tiny even on 512 GiB cells.
+const MAX_DIRTY_LIST_CAP: u64 = 1 << 20;
+
 /// Demand-fault coalescing window size (64 KiB).
 const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
+
+fn dirty_list_cap_for_window(window_len: u64) -> u32 {
+    (window_len / DAX_PAGE_SIZE).clamp(1024, MAX_DIRTY_LIST_CAP) as u32
+}
+
+fn commit_pfn_buffer_cap(observed_dirty: usize, dirty_cap: u32, max_unique_dirty: usize) -> usize {
+    let fast_cap = dirty_cap as usize;
+    if observed_dirty <= fast_cap { fast_cap } else { max_unique_dirty.max(fast_cap) }
+}
 
 fn zeroed_atomic_u8_slice(len: usize) -> Box<[AtomicU8]> {
     const _: () = assert!(
@@ -404,8 +419,11 @@ impl GoferCustomStage {
         // a page as it is unmapped.
         let mut alive = dax.read_guard.write().unwrap_or_else(|e| e.into_inner());
         *alive = false;
-        for slot in &dax.state_table {
-            slot.store(0, Ordering::Release);
+        // Clear `state_table` only for tracked host pages (`mapped_hps` and `private_hps`) rather
+        // than sweeping the entire table, so teardown/disconnect on a 512 GiB cell does not fault
+        // ~129 MiB of untouched zero-page `state_table` memory into physical RSS (board 17016).
+        for &hp_idx in st.mapped_hps.keys().chain(st.private_hps.keys()) {
+            dax.clear_host_page_state(hp_idx * self.host_ps);
         }
         // Coalesce contiguous arena-mapped host pages and replace them with anonymous `PROT_NONE`
         // (which requires zero physical RAM) BEFORE returning to `cladefs_wire` so `cladefsd` can
@@ -673,6 +691,17 @@ impl ExternalDaxState {
         for i in 0..sub_pages {
             if let Some(pfn) = self.dax_pfn_for_disk_off(disk_hp + i * DAX_PAGE_SIZE) {
                 self.state_table[pfn].store(1, Ordering::Release);
+            }
+        }
+    }
+
+    fn clear_host_page_state(&self, disk_hp: u64) {
+        let sub_pages = self.host_ps / DAX_PAGE_SIZE;
+        for i in 0..sub_pages {
+            if let Some(pfn) = self.dax_pfn_for_disk_off(disk_hp + i * DAX_PAGE_SIZE)
+                && self.state_table[pfn].load(Ordering::Acquire) != 0
+            {
+                self.state_table[pfn].store(0, Ordering::Release);
             }
         }
     }
@@ -1220,7 +1249,9 @@ impl ExternalDaxState {
 
         if full_start < full_end {
             for off in (full_start..full_end).step_by(DAX_PAGE_SIZE as usize) {
-                if let Some(pfn) = self.dax_pfn_for_disk_off(off) {
+                if let Some(pfn) = self.dax_pfn_for_disk_off(off)
+                    && self.state_table[pfn].load(Ordering::Acquire) != 0
+                {
                     self.state_table[pfn].store(0, Ordering::Release);
                 }
             }
@@ -1237,7 +1268,9 @@ impl ExternalDaxState {
             // read across the `PROT_NONE` transition.
             let _rguard = self.read_guard.write().unwrap_or_else(|e| e.into_inner());
             for off in (full_start..full_end).step_by(DAX_PAGE_SIZE as usize) {
-                if let Some(pfn) = self.dax_pfn_for_disk_off(off) {
+                if let Some(pfn) = self.dax_pfn_for_disk_off(off)
+                    && self.state_table[pfn].load(Ordering::Acquire) != 0
+                {
                     self.state_table[pfn].store(0, Ordering::Release);
                 }
             }
@@ -1387,6 +1420,14 @@ impl ExternalDaxDisk {
         );
         let window_len =
             unkernel_host::dax::align_up(disk_size, DAX_SUBSECTION_SIZE).max(DAX_SECTION_SIZE);
+        ensure!(
+            window_len <= MAX_WINDOW,
+            "cell disk size ({disk_size} bytes, aligned DAX window {window_len} bytes) exceeds cladefsd maximum DAX window ({MAX_WINDOW} bytes)"
+        );
+        ensure!(
+            DAX_DEFAULT_BASE.checked_add(window_len).is_some_and(|end| end <= DAX_MAX_LINEAR_BYTES),
+            "cell DAX window ({window_len} bytes at {DAX_DEFAULT_BASE:#x}) exceeds unkernel 1 TiB linear-memory ceiling ({DAX_MAX_LINEAR_BYTES:#x})"
+        );
         Ok(Self {
             client: Some(client),
             blocks: Some(blocks),
@@ -1516,9 +1557,11 @@ impl DaxDevice for ExternalDaxDisk {
             layout.total_bytes.checked_sub(layout.ram_limit).context("total_bytes < ram_limit")?;
         let state_len = (dax_bytes / DAX_PAGE_SIZE) as usize;
         // Each dirty 4 KiB PFN is appended to `dirty_list` at most once per commit epoch via
-        // atomic `1 -> 2` CAS in V8's `fast_wp_dirty_list`. Allocate lazily via `alloc_zeroed` so
-        // untouched disk capacity consumes zero physical RSS (board 17007).
-        let dirty_cap = (layout.window_len / DAX_PAGE_SIZE).clamp(1024, u32::MAX as u64) as u32;
+        // atomic `1 -> 2` CAS in V8's `fast_wp_dirty_list`. Bound `dirty_cap` to
+        // `MAX_DIRTY_LIST_CAP` (4 MiB lazy VA) so large cells up to 512 GiB do not reserve
+        // hundreds of MiB of writable anon VA; commits with > 4 GiB dirty fall back to V8's
+        // `state_table` scan (boards 17007, 17016).
+        let dirty_cap = dirty_list_cap_for_window(layout.window_len);
 
         let state = Arc::new(ExternalDaxState {
             client: Arc::clone(client),
@@ -1595,7 +1638,13 @@ impl DaxDevice for ExternalDaxDisk {
 
         let mut pending_dirty = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         let max_unique_dirty = (state.disk_size / DAX_PAGE_SIZE) as usize;
-        let cap = (state.dirty_cap as usize).max(max_unique_dirty);
+        // `commit` runs on the single-vCPU VM thread while guest Wasm execution is paused, so
+        // `observed_dirty <= dirty_cap` guarantees `RearmDirtyLocked` takes the `dirty_list` fast
+        // path and returns at most `dirty_cap` PFNs (keeping `commit_pfns` <= 4 MiB even on
+        // 512 GiB cells; board 17016). If `dirty_list` overflowed, grow to `max_unique_dirty`
+        // before calling `begin_dax_commit` so no dirty PFNs can be truncated.
+        let observed_dirty = state.dirty_count.load(Ordering::Acquire) as usize;
+        let cap = commit_pfn_buffer_cap(observed_dirty, state.dirty_cap, max_unique_dirty);
         if self.commit_pfns.len() < cap {
             // Allocate lazily with `vec![0u32; cap]` (`alloc_zeroed`) rather than `resize` so
             // untouched tail pages never fault into physical RSS on large cells (board 17007).
@@ -1652,7 +1701,7 @@ impl DaxDevice for ExternalDaxDisk {
         // or 64 KiB on large-page ARM64), so charge `host_ps` per dirty entry as a conservative
         // upper bound on uncommitted private RSS.
         let dirty_bytes =
-            u64::from(state.dirty_count.load(Ordering::Relaxed)).saturating_mul(self.host_ps);
+            u64::from(state.dirty_count.load(Ordering::Acquire)).saturating_mul(self.host_ps);
         let private_bytes = (state.private_hp_count.load(Ordering::Acquire) as u64) * self.host_ps;
         // Bound the combined private footprint (clean committed private pages + uncommitted dirty
         // pages) to `max_private_bytes` rather than letting each independently hit the cap.
@@ -1692,7 +1741,7 @@ impl DaxDevice for ExternalDaxDisk {
             return Ok(());
         };
         let dirty_bytes =
-            u64::from(state.dirty_count.load(Ordering::Relaxed)).saturating_mul(self.host_ps);
+            u64::from(state.dirty_count.load(Ordering::Acquire)).saturating_mul(self.host_ps);
         let private_bytes = (state.private_hp_count.load(Ordering::Acquire) as u64) * self.host_ps;
         if dirty_bytes > 0 && private_bytes.saturating_add(dirty_bytes) > self.max_private_bytes {
             if let Err(err) = self.commit(mem, self.disk_size) {
@@ -1991,6 +2040,112 @@ mod tests {
         // Mark mappings dead and detach custom window before GuardedWindow munmaps `base_ptr`.
         *state.read_guard.write().unwrap() = false;
         client.detach_custom_window().unwrap();
+        blocks.close().unwrap();
+    }
+
+    #[test]
+    fn large_cell_dirty_list_and_commit_buffer_stay_bounded() {
+        // 512 GiB cell (MAX_WINDOW): dirty_cap must stay capped at MAX_DIRTY_LIST_CAP (4 MiB VA),
+        // not 512 MiB, and fast-path commit buffers must stay capped at dirty_cap.
+        let win_512g = MAX_WINDOW;
+        let max_unique_dirty = (win_512g / DAX_PAGE_SIZE) as usize;
+        let dirty_cap = dirty_list_cap_for_window(win_512g);
+        assert_eq!(dirty_cap as u64, MAX_DIRTY_LIST_CAP);
+        assert_eq!(commit_pfn_buffer_cap(0, dirty_cap, max_unique_dirty), dirty_cap as usize);
+        assert_eq!(
+            commit_pfn_buffer_cap(dirty_cap as usize, dirty_cap, max_unique_dirty),
+            dirty_cap as usize
+        );
+        // Overflow above dirty_cap grows commit_pfns to cover every unique page on disk so
+        // RearmDirtyLocked's full state_table scan can never truncate dirty PFNs.
+        assert_eq!(
+            commit_pfn_buffer_cap(dirty_cap as usize + 1, dirty_cap, max_unique_dirty),
+            max_unique_dirty
+        );
+    }
+
+    #[test]
+    fn revoke_all_mappings_clears_only_tracked_pages() {
+        let host_ps = slabs::page_size().max(DAX_PAGE_SIZE);
+        let num_hps: u64 = 16;
+        let disk_size = num_hps * host_ps;
+        let vm_sock = crate::test_vm_socket();
+        let conn = DaemonConnection::connect(vm_sock).unwrap();
+        let client = Arc::new(conn.create_disk_cell(0, disk_size * 2).unwrap());
+        let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
+        let blocks = Arc::new(
+            BlockDevice::open(
+                DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS },
+            )
+            .unwrap(),
+        );
+        blocks.resize(disk_size).unwrap();
+        blocks.flush().unwrap();
+
+        let window_len = disk_size as usize;
+        // SAFETY: Anonymous RW mapping simulating a DAX window.
+        let base_ptr = unsafe {
+            let p = libc::mmap(
+                ptr::null_mut(),
+                window_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            p.cast::<u8>()
+        };
+        let _window = GuardedWindow { ptr: base_ptr, len: window_len };
+
+        let state_len = (disk_size / DAX_PAGE_SIZE) as usize;
+        let state = Arc::new(ExternalDaxState {
+            client: Arc::clone(&client),
+            blocks: Arc::clone(&blocks),
+            base_ptr,
+            ram_limit: 0,
+            phys_base: 0,
+            disk_size,
+            host_ps,
+            read_only: false,
+            state_table: zeroed_atomic_u8_slice(state_len),
+            dirty_list: zeroed_atomic_u32_slice(1024),
+            dirty_count: Box::new(AtomicU32::new(0)),
+            dirty_cap: 1024,
+            private_hp_count: AtomicUsize::new(0),
+            reclaimed_pages: AtomicU64::new(0),
+            commit_count: AtomicU64::new(0),
+            stage: OnceLock::new(),
+            fault_lock: Mutex::new(BTreeSet::new()),
+            fatal_err: Mutex::new(None),
+            read_guard: RwLock::new(true),
+        });
+        let stage = GoferCustomStage {
+            dax: Arc::downgrade(&state),
+            arenas: HashMap::new(),
+            window_len: disk_size,
+            host_ps,
+            read_only: false,
+            state: Mutex::new(StageState::default()),
+        };
+
+        // Mark hp 1 (mapped), hp 3 (private), and sentinel hp 10 (untracked) non-zero in
+        // state_table; revoke_all_mappings_locked must clear hp 1 and hp 3 without sweeping hp 10.
+        state.set_host_page_clean(host_ps);
+        state.set_host_page_clean(3 * host_ps);
+        state.set_host_page_clean(10 * host_ps);
+        {
+            let mut st = stage.state.lock().unwrap();
+            st.mapped_hps.insert(1, PhysLocation { arena: ArenaId(0), offset: 0 });
+            st.insert_private(3);
+            stage.revoke_all_mappings_locked(&state, &mut st);
+        }
+
+        assert!(!state.is_host_page_mapped(host_ps));
+        assert!(!state.is_host_page_mapped(3 * host_ps));
+        assert!(state.is_host_page_mapped(10 * host_ps));
+        assert!(!*state.read_guard.read().unwrap());
         blocks.close().unwrap();
     }
 }
