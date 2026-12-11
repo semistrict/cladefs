@@ -409,21 +409,25 @@ fn macos_import_config(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> 
         Ok(())
     }
 
-    fn fresh_fencing_token() -> anyhow::Result<u64> {
-        let mut rand_bytes = [0u8; 8];
-        let mut urandom = std::fs::File::open("/dev/urandom").context("opening /dev/urandom")?;
-        std::io::Read::read_exact(&mut urandom, &mut rand_bytes)
-            .context("reading random bytes for fencing token")?;
-        // Set bit 62 and clear bit 63 so the token is positive, fits in signed i64, and never
-        // collides with small sequential tokens (like `1`) used by other daemons on the same bucket.
-        Ok((u64::from_le_bytes(rand_bytes) & 0x3FFF_FFFF_FFFF_FFFF) | (1u64 << 62))
-    }
-
     create_private_dir(dst_dir)?;
     for sub in ["disk", "ephemeral", "tenants", "secrets"] {
         create_private_dir(&dst_dir.join(sub))?;
     }
     let dst_secrets = dst_dir.join("secrets");
+
+    // Preserve any existing token in `dst_dir/cladefsd.toml` across re-imports so a re-import
+    // never lowers an operator-assigned fencing token (which would mark prior cells Stale).
+    let existing_token = {
+        let dst_toml = dst_dir.join("cladefsd.toml");
+        if dst_toml.is_file() {
+            cladefs_config::Config::from_toml_file(&dst_toml)
+                .map_err(anyhow::Error::msg)?
+                .daemon
+                .token
+        } else {
+            None
+        }
+    };
 
     let src_toml = src_dir.join("cladefsd.toml");
     let mut cfg = if src_toml.is_file() {
@@ -441,8 +445,8 @@ fn macos_import_config(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> 
         {
             cfg.bucket.url = Some(url.clone());
         }
-        // Strip `CLADEFSD_TOKEN` from the copied env file so the agent always uses its own unique
-        // fencing token written into `cladefsd.toml`.
+        // Strip `CLADEFSD_TOKEN` from the copied env file so the token is controlled solely by
+        // `[daemon].token` in `cladefsd.toml`.
         let filtered: String = env_vars
             .iter()
             .filter(|(k, _)| k != "CLADEFSD_TOKEN")
@@ -471,7 +475,13 @@ fn macos_import_config(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> 
         cfg.kms.master_key_file = Some(dst_key);
     }
 
-    cfg.daemon.token = Some(fresh_fencing_token()?);
+    // Fencing tokens are monotonically ordered (`head.token > token` fails as Stale), so never
+    // invent a large random token that could outrank control-plane placements or regress on
+    // re-import. Use the lowest valid token (1) by default — matching `libcladefs::Config::local`
+    // for a local ephemeral/read-only cache daemon — while preserving any higher token already
+    // assigned to `dst_dir` or `src_dir`.
+    let token = existing_token.into_iter().chain(cfg.daemon.token).max().unwrap_or(1);
+    cfg.daemon.token = Some(token);
     cfg.daemon.vm_socket = Some(dst_dir.join("vm.sock"));
     cfg.daemon.control_socket = Some(dst_dir.join("cladefsd.sock"));
     cfg.daemon.tenants_dir = Some(dst_dir.join("tenants"));
