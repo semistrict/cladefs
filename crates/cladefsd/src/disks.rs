@@ -88,7 +88,9 @@ impl ManagedDisk {
             Some(cap) => allowance.min(cap),
             None => allowance,
         };
-        effective.saturating_sub(self.host_disk.cells.charged())
+        effective
+            .saturating_sub(self.host_disk.cells.charged())
+            .saturating_sub(self.host_disk.wal.get())
     }
 }
 
@@ -325,6 +327,7 @@ impl DiskPool {
                 cache_cap: None,
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
+                wal_dir: None,
             })
             .collect();
         Self::open(host, &entries, &DiskDefaultsConfig::default(), false)

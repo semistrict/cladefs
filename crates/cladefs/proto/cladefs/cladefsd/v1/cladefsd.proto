@@ -709,6 +709,12 @@ message DiskInfo {
   bool under_pressure = 15;
   // Configured per-disk dirty-page hard ceiling in bytes (0 if auto-divided).
   uint64 dirty_budget_bytes = 16;
+  // Persistent RFC 9562 UUIDv7 of this disk's POSIX WAL (empty if offline/unset).
+  string wal_id = 17;
+  // Pre-extended bytes allocated across live POSIX WAL segments for this disk.
+  uint64 wal_used_bytes = 18;
+  // Configured or auto-sized soft byte budget for this disk's POSIX WAL (0 if uncapped).
+  uint64 wal_max_bytes = 19;
 }
 
 // Live runtime governance update for one managed disk.
@@ -1403,9 +1409,12 @@ message GetStatsResponse {
   // The incarnation of its ephemeral cells' directory (CLADEFSD_EPHEMERAL), which their
   // references name and DecommissionHost takes (board 8521): 0 if it keeps none.
   uint64 incarnation = 6;
-  // Hyphenated RFC 9562 UUIDv7 of this daemon's open POSIX WAL (`[wal].dir`, board 16717), or
-  // empty if `[wal].dir` is not configured.
+  // Hyphenated RFC 9562 UUIDv7 of this daemon's primary (first) open POSIX WAL (boards 16717,
+  // 16996), or empty if no POSIX WAL is open.
   string wal_id = 7;
+  // Hyphenated RFC 9562 UUIDv7s of all open POSIX WALs on this daemon (one per healthy managed
+  // disk by default, or one shared volume when `[wal].dir` is configured; board 16996).
+  repeated string wal_ids = 8;
 }
 
 // A VM process, and its guest, as it answered, or as the daemon has it if it didn't.

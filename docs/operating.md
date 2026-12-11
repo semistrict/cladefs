@@ -437,30 +437,44 @@ cladefsctl buckets gs://OTHER      # prints registry version and all bucket entr
 - `GOOGLE_BASE_URL` overrides the API endpoint (default `https://storage.googleapis.com`; supports
   `http://HOST:PORT` for emulators).
 
-## POSIX WAL (`[wal]`, `FSYNC_LEVEL_WAL`)
+## POSIX WAL (`[wal]`, per-disk `[[disks]].wal_dir`, `FSYNC_LEVEL_WAL`)
 
-For workloads whose acknowledged guest `fsync` must survive `cladefsd` crashes, host reboots, or
-(on an attached zonal/replicated block volume such as AWS EBS, GCP Hyperdisk, or a Kubernetes
-StatefulSet PVC backed by LINSTOR/DRBD or Mayastor) host loss without paying cold object-storage
-round-trips per `fsync`, configure `[wal]` in `cladefs.toml` and ratchet the home bucket to
-`storage >= 7`:
+By default (`[wal].dir` unset), `cladefsd` opens **one independent POSIX WAL per healthy managed
+disk** at `<disk.path>/wal` (or `[[disks]].wal_dir` when a disk uses a dedicated NVMe partition or
+per-disk PVC). Every managed disk gets its own group-commit writer, segment ring, bounded soft
+budget, and persistent RFC 9562 UUIDv7 (`wal_id`), preserving per-disk JBOD fault isolation (an
+offline disk never blocks boot or other disks) and scaling `Fsync::Ordered` and `Fsync::Wal` write
+throughput across disks.
+
+To enable `FSYNC_LEVEL_WAL` (acknowledged guest `fsync` surviving `cladefsd` crashes, host reboots,
+or PVC reattach without cold object-storage round-trips per `fsync`), ratchet the home bucket to
+`storage >= 7`. `[wal]` settings apply to each per-disk WAL, or set `[wal].dir` when all managed
+disks should share a single dedicated WAL volume (e.g. a single Kubernetes StatefulSet PVC / EBS /
+Hyperdisk mount):
 
 ```toml
+[[disks]]
+id = "nvme0"
+path = "/var/lib/cladefsd/nvme0"
+# wal_dir = "/mnt/wal0"        # optional per-disk dedicated WAL mount (mutually exclusive with [wal].dir)
+
 [wal]
-dir = "/var/lib/cladefsd/wal"
-segment_bytes = "64MiB"        # 4 KiB multiple in 64KiB..=1GiB (default 64MiB)
-preallocate_segments = 2       # recycled/pre-extended spare segments (default 2, max 64)
-# max_bytes = "4GiB"           # optional soft byte cap (>= segment_bytes; unset = uncapped)
+# dir = "/var/lib/cladefsd/wal" # optional single shared WAL volume for all disks (default: per-disk <disk>/wal)
+segment_bytes = "64MiB"        # 4 KiB multiple in 64KiB..=1GiB (default 64MiB, scaled on small disks)
+preallocate_segments = 1       # recycled/pre-extended spare segments per WAL (default 1, max 64)
+# max_bytes = "4GiB"           # optional soft byte cap per WAL (>= segment_bytes; default: auto-bounded per disk)
 ```
 
 - **Persistent identity (`wal_id`):** on first boot, `cladefsd` writes a persistent RFC 9562 UUIDv7
-  into `<wal.dir>/wal.sb` and holds an exclusive `flock` on `<wal.dir>/wal.lock`. Advertised via
-  `GetStatsResponse.wal_id` (`cladefsctl stats`) and `cladefsd_wal_info{wal_id="..."} 1`.
-- **Space backpressure and metrics:** when `[wal].max_bytes` is set, `cladefsd` nudges cells
-  pinning the oldest closed WAL segment to flush to cold storage once live usage exceeds 50%, and
-  applies admission backpressure at `max_bytes`. The disk governor samples `[wal].dir` every 100 ms
-  and exports `cladefsd_wal_used_bytes`, `cladefsd_wal_max_bytes`, `cladefsd_wal_device_size_bytes`,
-  and `cladefsd_wal_device_free_bytes`.
+  into each WAL directory's `wal.sb` and holds an exclusive `flock` on `wal.lock`. Advertised via
+  `ListDisks` (`DiskInfo.wal_id`, `cladefsctl disks`), `GetStatsResponse.wal_ids` / `wal_id`
+  (`cladefsctl stats`), and `cladefsd_wal_info{disk="...",wal_id="..."} 1`.
+- **Space backpressure and metrics:** each per-disk WAL's `max_bytes` nudges cells pinning the
+  oldest closed WAL segment to flush once live usage exceeds 50%, and applies admission
+  backpressure at `max_bytes`. The disk governor accounts on-disk WAL bytes into per-disk
+  governance (`cladefsd_host_disk_wal_bytes`), samples every WAL device every 100 ms, and exports
+  `cladefsd_wal_used_bytes{disk="..."}`, `cladefsd_wal_max_bytes{disk="..."}`,
+  `cladefsd_wal_device_size_bytes{disk="..."}`, and `cladefsd_wal_device_free_bytes{disk="..."}`.
 - **Ownership and automatic reattach drain:** while a cell has un-uploaded `FSYNC_LEVEL_WAL`
   commits, `<C>head.wal` records `Some(wal_id)` (visible in `cladefsctl stat`). Any host not
   holding that WAL volume is refused takeover (`FAILED_PRECONDITION` naming the owning `wal_id`).

@@ -69,6 +69,7 @@ pub fn test_daemon_config(
         cache_cap: None,
         dirty_budget: None,
         placement: cladefs::config::PlacementSpec::ReadWrite,
+        wal_dir: None,
     });
     cfg
 }

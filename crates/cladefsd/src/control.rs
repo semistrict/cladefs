@@ -586,6 +586,7 @@ fn stats_response(
         incarnation: cladefs_core::ephemeral_host::host_on(&daemon.host)
             .map_or(0, |host| host.incarnation()),
         wal_id: daemon.wal_id().map(bucket_cell::layout::format_wal_uuid).unwrap_or_default(),
+        wal_ids: daemon.wal_ids().into_iter().map(bucket_cell::layout::format_wal_uuid).collect(),
     }
 }
 
@@ -893,10 +894,10 @@ async fn check_fsync_level(
             Ok(bucket_cell::layout::Fsync::Ordered)
         }
         Ok(FsyncLevel::Wal) => {
-            if !daemon.wal_explicit() {
+            if !daemon.has_wal() {
                 return Err(saying(
                     Errno::ENOTSUP,
-                    "FSYNC_LEVEL_WAL requires [wal].dir to be configured on this daemon".to_owned(),
+                    "FSYNC_LEVEL_WAL requires an open POSIX WAL on this daemon".to_owned(),
                 ));
             }
             check_wal_storage_gate(daemon, target, "FSYNC_LEVEL_WAL").await?;
@@ -1302,8 +1303,30 @@ async fn stage_for(
     daemon: &Daemon,
     tenant: u64,
 ) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
+    stage_for_cell(daemon, tenant, None).await
+}
+
+/// Like [`stage_for`], pinning placement to the disk whose POSIX WAL holds boot-recovered entries
+/// for `target` (e.g. a reattached per-disk WAL PVC on a fresh JBOD host; board 16996).
+async fn stage_for_cell(
+    daemon: &Daemon,
+    tenant: u64,
+    target: Option<cladefs_core::CellId>,
+) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
     let pool = Arc::clone(disk_pool_of(daemon)?);
-    let disk = pool.pick_disk().map_err(status)?;
+    let preferred = target
+        .and_then(|cell| daemon.wal_with_boot_recovered(cell))
+        .and_then(|entry| entry.disk_id.as_deref())
+        .and_then(|id| pool.by_id(id))
+        .filter(|d| {
+            d.host_disk.health() == bucket_cell::host_disk::DiskHealthState::Online
+                && d.placement() != bucket_cell::host_disk::DiskPlacement::ReadOnly
+                && d.spare() > 0
+        });
+    let disk = match preferred {
+        Some(disk) => disk,
+        None => pool.pick_disk().map_err(status)?,
+    };
     let disk_for_stage = Arc::clone(&disk);
     let staging =
         cells::blocking(move || crate::disks::DiskPool::staging_path(&disk_for_stage, tenant))
@@ -1687,7 +1710,7 @@ impl Cladefsd for Control {
             // publish the `UNMADE`-marked directory to `final_path` before opening so the taken
             // `OpenCell` stays parked in `daemon.table` (`Kept`) for zero-RTT `FUSE_LOOKUP` and
             // `FUSE_OPEN` adoption (board 16873).
-            let (disk, staging) = stage_for(&self.daemon, tenant).await?;
+            let (disk, staging) = stage_for_cell(&self.daemon, tenant, Some(target_id)).await?;
             #[cfg(not(madsim))]
             if kind == Kind::Disk {
                 let final_path = crate::disks::DiskPool::cell_path(&disk, target_id);
@@ -2893,6 +2916,7 @@ impl Cladefsd for Control {
     ) -> Result<Response<ListDisksResponse>, Status> {
         use bucket_cell::host_disk::{DiskHealthState, DiskPlacement};
         let pool = Arc::clone(self.disk_pool()?);
+        let daemon = Arc::clone(&self.daemon);
         let disks = cells::blocking(move || {
             let mut out = Vec::with_capacity(pool.disks().len() + pool.degraded().len());
             for disk in pool.disks() {
@@ -2919,6 +2943,14 @@ impl Cladefsd for Control {
                     DiskPlacement::Drain => DiskPlacementMode::DiskPlacementDrain,
                     DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
                 } as i32;
+                let (wal_id, wal_used_bytes, wal_max_bytes) = match daemon.wal_for_disk(&disk.id) {
+                    Some(entry) => (
+                        bucket_cell::layout::format_wal_uuid(entry.wal.id()),
+                        entry.wal.allocated_bytes(),
+                        entry.wal.max_bytes().unwrap_or(0),
+                    ),
+                    None => (String::new(), 0, 0),
+                };
                 out.push(DiskInfo {
                     id: disk.id.clone(),
                     device,
@@ -2936,6 +2968,9 @@ impl Cladefsd for Control {
                     spare_bytes: disk.spare(),
                     under_pressure: hd.under_pressure(),
                     dirty_budget_bytes: disk.dirty_budget().unwrap_or(0),
+                    wal_id,
+                    wal_used_bytes,
+                    wal_max_bytes,
                 });
             }
             for degraded in pool.degraded() {
@@ -2961,6 +2996,9 @@ impl Cladefsd for Control {
                     spare_bytes: 0,
                     under_pressure: false,
                     dirty_budget_bytes: degraded.policy.dirty_budget.unwrap_or(0),
+                    wal_id: String::new(),
+                    wal_used_bytes: 0,
+                    wal_max_bytes: 0,
                 });
             }
             Ok(out)

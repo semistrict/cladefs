@@ -323,6 +323,9 @@ pub struct HostDisk {
     /// cache packs, and queued cache fills) so the disk governor and CAS never double-spend the
     /// same allowance (board 15951, review 570 #3661).
     pub cas_pinned: Count,
+    /// Pre-extended bytes allocated by POSIX WAL volumes residing on this disk's filesystem
+    /// (board 16996), refreshed on each disk governor tick.
+    pub wal: Count,
     /// What the governor allows the daemon to keep on it, cells and part cache together:
     /// `u64::MAX` while no governor looks at it.
     allowance: AtomicU64,
@@ -430,6 +433,7 @@ impl HostDisk {
             dirty: Count::default(),
             cas: Count::default(),
             cas_pinned: Count::default(),
+            wal: Count::default(),
             allowance: AtomicU64::new(u64::MAX),
             headroom: AtomicU64::new(0),
             pressure: AtomicBool::new(false),
@@ -512,9 +516,14 @@ impl HostDisk {
         }
     }
 
-    /// What the daemon keeps on it: its cells', its part cache's, and its CAS packs'.
+    /// What the daemon keeps on it: its cells', its part cache's, its CAS packs', and its POSIX
+    /// WAL segments'.
     pub fn held(&self) -> u64 {
-        self.cells.bytes().saturating_add(self.cache.get()).saturating_add(self.cas.get())
+        self.cells
+            .bytes()
+            .saturating_add(self.cache.get())
+            .saturating_add(self.cas.get())
+            .saturating_add(self.wal.get())
     }
 
     /// What the governor allows the daemon to keep on it: `u64::MAX` while none looks at it.
@@ -694,9 +703,12 @@ impl HostDisk {
         }
     }
 
-    /// Bytes of spare capacity left by cells under the current governed allowance (and hard cap).
+    /// Bytes of spare capacity left by cells and on-disk WAL segments under the current governed
+    /// allowance (and hard cap).
     pub fn spare(&self) -> u64 {
-        self.effective_allowance().saturating_sub(self.cells.charged())
+        self.effective_allowance()
+            .saturating_sub(self.cells.charged())
+            .saturating_sub(self.wal.get())
     }
 
     /// Bytes of spare capacity available to CAS non-evictable space after subtracting both cell

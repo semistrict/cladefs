@@ -1647,7 +1647,7 @@ async fn attached_detailed<T>(
 ) -> Result<T, CellError> {
     // The daemon's own first, which the cells naming it share (`host_cell::bucket`).
     daemon_bucket_on(daemon)?;
-    let mut keeping = keeping(daemon)?;
+    let mut keeping = keeping_for(daemon, path)?;
     if let Some(interval) = daemon
         .upload_intervals
         .lock()
@@ -1670,11 +1670,26 @@ async fn attached<T>(
     attached_detailed(daemon, path, open).await.map_err(|err| err.errno)
 }
 
-/// How `daemon`'s cells' uploaders keep them in their buckets.
-fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
+/// Parses a canonical managed [`CellId`] from `<disk>/cells/<TENANT_PADDED>/<CELL_PADDED>`, if
+/// `path` names one.
+fn cell_id_from_path(path: &Path) -> Option<CellId> {
+    let cell_str = path.file_name()?.to_str()?;
+    let tenant_str = path.parent()?.file_name()?.to_str()?;
+    let id = base32_id::parse_padded(cell_str)?;
+    let tenant = base32_id::parse_padded(tenant_str)?;
+    Some(CellId { tenant, id })
+}
+
+/// How `daemon`'s cell at `path` keeps itself in its bucket, bound to its managed disk's POSIX WAL
+/// (or a host WAL holding boot-recovered entries for this cell after a cross-disk PVC swap; board
+/// 16996).
+fn keeping_for(daemon: &Daemon, path: &Path) -> Result<local_cell::upload::Options, Errno> {
     let token = daemon_token_on(daemon)?;
     let (cache, interval) = (part_cache(daemon)?, upload_interval_on(daemon));
     let held = Some(crate::memory::held_parts_on(daemon).clone());
+    let wal = cell_id_from_path(path)
+        .and_then(|cell| daemon.wal_with_boot_recovered(cell).map(|entry| Arc::clone(&entry.wal)))
+        .or_else(|| daemon.wal_for_path(path).cloned());
     Ok(local_cell::upload::Options {
         cache,
         held,
@@ -1682,8 +1697,7 @@ fn keeping(daemon: &Daemon) -> Result<local_cell::upload::Options, Errno> {
         token,
         interval,
         upload_closed: upload_closed(),
-        wal: daemon.wal().cloned(),
-        wal_explicit: daemon.wal_explicit(),
+        wal,
         ..Default::default()
     })
 }
@@ -2074,7 +2088,7 @@ pub(super) async fn import_disk(
         Ok(())
     })
     .await?;
-    let keeping = keeping(daemon)?;
+    let keeping = keeping_for(daemon, &path)?;
     cladefs_core::caller::finish_to_end(cladefs_fs::import::import_disk_keeping_on(
         &daemon.host,
         &path,
@@ -2110,7 +2124,7 @@ pub(super) async fn import_memory(
         Ok(())
     })
     .await?;
-    let keeping = keeping(daemon)?;
+    let keeping = keeping_for(daemon, &path)?;
     cladefs_core::caller::finish_to_end(cladefs_fs::import::import_memory_keeping_on(
         &daemon.host,
         &path,
@@ -5782,8 +5796,12 @@ pub(super) async fn set_fsync_wal(daemon: &Arc<Daemon>, path: PathBuf) -> Result
 }
 
 /// Spawns the background POSIX WAL startup/reattach drainer task tracked under `cleanup_work`
-/// (board 16717).
-pub(super) fn spawn_wal_drainer(daemon: &Arc<Daemon>, wal: Arc<local_cell::posix_wal::PosixWal>) {
+/// (boards 16717, 16996).
+pub(super) fn spawn_wal_drainer(
+    daemon: &Arc<Daemon>,
+    wal: Arc<local_cell::posix_wal::PosixWal>,
+    disk_id: Option<String>,
+) {
     let cells = wal.recovered_cells();
     if cells.is_empty() {
         return;
@@ -5792,7 +5810,7 @@ pub(super) fn spawn_wal_drainer(daemon: &Arc<Daemon>, wal: Arc<local_cell::posix
     let cleanup = daemon.cleanup_work.track();
     drop(daemon.spawn(async move {
         let _cleanup = cleanup;
-        drain_recovered_wal_cells(&daemon_bg, &wal, cells).await;
+        drain_recovered_wal_cells(&daemon_bg, &wal, disk_id.as_deref(), cells).await;
     }));
 }
 
@@ -5805,6 +5823,7 @@ pub(super) fn spawn_wal_drainer(daemon: &Arc<Daemon>, wal: Arc<local_cell::posix
 async fn drain_recovered_wal_cells(
     daemon: &Arc<Daemon>,
     wal: &Arc<local_cell::posix_wal::PosixWal>,
+    disk_id: Option<&str>,
     cells: Vec<CellId>,
 ) {
     let Ok(bucket) = daemon_bucket_on(daemon) else {
@@ -5971,8 +5990,11 @@ async fn drain_recovered_wal_cells(
                 // drainer never fences a live replacement writer that force-dropped the WAL even
                 // when a local managed directory exists on this host (review 934 #5403).
                 let local_open = attached_detailed(daemon, &path, async |keeping| {
-                    let keeping =
-                        local_cell::upload::Options { require_wal: Some(wal.id()), ..keeping };
+                    let keeping = local_cell::upload::Options {
+                        wal: Some(Arc::clone(wal)),
+                        require_wal: Some(wal.id()),
+                        ..keeping
+                    };
                     let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
                     OpenCell::open_with(&path, opening).await
                 })
@@ -6047,7 +6069,12 @@ async fn drain_recovered_wal_cells(
                     continue;
                 }
             }
-            let Ok(disk) = pool.pick_disk() else {
+            let preferred_disk = disk_id.and_then(|id| pool.by_id(id)).filter(|d| {
+                d.host_disk.health() == bucket_cell::host_disk::DiskHealthState::Online
+                    && d.placement() != bucket_cell::host_disk::DiskPlacement::ReadOnly
+                    && d.spare() > 0
+            });
+            let Ok(disk) = preferred_disk.ok_or(Errno::ENOSPC).or_else(|_| pool.pick_disk()) else {
                 log::warn!("cladefsd: POSIX WAL drainer has no writable disk for {cell_id}");
                 retry.push(cell_id);
                 continue;
@@ -6067,8 +6094,11 @@ async fn drain_recovered_wal_cells(
                 // Require `head.wal == Some(wal.id())` on EVERY takeover CAS attempt so a stale
                 // drainer never fences a live replacement writer after `--force-drop-wal` or
                 // concurrent detachment (review 932 #5402).
-                let keeping =
-                    local_cell::upload::Options { require_wal: Some(wal.id()), ..keeping };
+                let keeping = local_cell::upload::Options {
+                    wal: Some(Arc::clone(wal)),
+                    require_wal: Some(wal.id()),
+                    ..keeping
+                };
                 let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
                 Box::pin(OpenCell::take_with_head(
                     &drain_dir,
