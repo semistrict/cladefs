@@ -78,10 +78,22 @@ struct Kept {
     /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
     /// so that they evict.
     cache_bytes: Option<u64>,
-    /// cladefs (board 16717): whether each host mounts a POSIX WAL volume (`[wal].dir`) at
-    /// [`wal_dir`], separate from its local JBOD root so crashes and StatefulSet PVC reattachment
-    /// can be simulated independently.
+    /// cladefs (board 16717): whether each host mounts a single shared POSIX WAL volume
+    /// (`[wal].dir`) at [`wal_dir`], separate from its local JBOD root so crashes and StatefulSet
+    /// PVC reattachment can be simulated independently.
     wal: bool,
+    /// cladefs (board 16996): additional `ReadWrite` JBOD disks (`disk-1..disk-N`) alongside
+    /// `disk-0`, each under its own sibling directory (`<root>/disk0`, `<root>/disk1`, ...) so
+    /// per-disk WALs, single-disk `kill_disk`, and per-disk `stall_disk` faults are completely
+    /// isolated from one another.
+    extra_rw_disks: u8,
+    /// cladefs (board 16996): when `extra_rw_disks > 0` and `wal == false`, mount each disk's WAL
+    /// at a separate top-level PVC directory (`<root>/pvc{i}`) via `[[disks]].wal_dir` so per-disk
+    /// WAL PVCs can be detached and reattached independently across hosts.
+    per_disk_wal_pvcs: bool,
+    /// Optional explicit `[wal].max_bytes` override for tests comparing per-disk WALs against a
+    /// shared `[wal].dir` under identical WAL budgets.
+    wal_max_bytes: Option<u64>,
 }
 
 impl Kept {
@@ -93,11 +105,38 @@ impl Kept {
         more_shards: 0,
         cache_bytes: None,
         wal: false,
+        extra_rw_disks: 0,
+        per_disk_wal_pvcs: false,
+        wal_max_bytes: None,
     };
 
     /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
     const fn wal() -> Self {
         Self { wal: true, ..Self::NONE }
+    }
+
+    /// Multi-disk JBOD host (`1 + extra` independent `ReadWrite` disks, each with its own
+    /// `<disk>/wal`, board 16996).
+    const fn multi_disk(extra: u8) -> Self {
+        Self { extra_rw_disks: extra, ..Self::NONE }
+    }
+
+    /// Multi-disk JBOD host with separate per-disk WAL PVC directories (`[[disks]].wal_dir`,
+    /// board 16996).
+    const fn multi_disk_pvc_wals(extra: u8) -> Self {
+        Self { extra_rw_disks: extra, per_disk_wal_pvcs: true, ..Self::NONE }
+    }
+
+    /// Multi-disk JBOD host forced onto a single shared `[wal].dir` (for comparing single-WAL vs
+    /// per-disk multi-WAL behavior on identical JBOD topologies).
+    const fn multi_disk_shared_wal(extra: u8) -> Self {
+        Self { wal: true, extra_rw_disks: extra, ..Self::NONE }
+    }
+
+    /// Overrides `[wal].max_bytes` on booted hosts.
+    const fn with_wal_max_bytes(mut self, bytes: u64) -> Self {
+        self.wal_max_bytes = Some(bytes);
+        self
     }
 
     /// Local disk part cache without peer sharing.
@@ -207,27 +246,45 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
     cfg.memory.bytes = Some(ByteSize(256 << 20));
-    cfg.disks.push(DiskEntryConfig {
-        id: Some("disk-0".to_owned()),
-        path: root.to_path_buf(),
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: PlacementSpec::ReadWrite,
-    });
-    for shard in 1..=kept.more_shards {
+    if kept.extra_rw_disks > 0 {
+        for idx in 0..=kept.extra_rw_disks {
+            cfg.disks.push(DiskEntryConfig {
+                id: Some(format!("disk-{idx}")),
+                path: root.join(format!("disk{idx}")),
+                cap: None,
+                headroom: None,
+                cache_cap: None,
+                dirty_budget: None,
+                placement: PlacementSpec::ReadWrite,
+                wal_dir: (kept.per_disk_wal_pvcs && !kept.wal)
+                    .then(|| root.join(format!("pvc{idx}"))),
+            });
+        }
+    } else {
         cfg.disks.push(DiskEntryConfig {
-            id: Some(format!("disk-{shard}")),
-            path: root.join(format!("cache{shard}")),
+            id: Some("disk-0".to_owned()),
+            path: root.to_path_buf(),
             cap: None,
             headroom: None,
             cache_cap: None,
             dirty_budget: None,
-            // Drain placement keeps cells on disk-0 while letting this shard cache parts and
-            // survive simulated `kill_disk` independently (board 15001, board 15027).
-            placement: PlacementSpec::Drain,
+            placement: PlacementSpec::ReadWrite,
+            wal_dir: None,
         });
+        for shard in 1..=kept.more_shards {
+            cfg.disks.push(DiskEntryConfig {
+                id: Some(format!("disk-{shard}")),
+                path: root.join(format!("cache{shard}")),
+                cap: None,
+                headroom: None,
+                cache_cap: None,
+                dirty_budget: None,
+                // Drain placement keeps cells on disk-0 while letting this shard cache parts and
+                // survive simulated `kill_disk` independently (board 15001, board 15027).
+                placement: PlacementSpec::Drain,
+                wal_dir: None,
+            });
+        }
     }
     cfg.disk.part_cache = kept.part_cache || kept.peers.is_some() || kept.more_shards > 0;
     cfg.disk.cache_cap = kept.cache_bytes.map(ByteSize);
@@ -240,6 +297,12 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
         // chunking under fault injection.
         cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
         cfg.wal.preallocate_segments = Some(2);
+    } else if kept.extra_rw_disks > 0 {
+        cfg.wal.segment_bytes = Some(ByteSize(64 << 10));
+        cfg.wal.preallocate_segments = Some(2);
+    }
+    if let Some(max_bytes) = kept.wal_max_bytes {
+        cfg.wal.max_bytes = Some(ByteSize(max_bytes));
     }
     if let Some(peers) = peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
