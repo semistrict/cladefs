@@ -469,6 +469,13 @@ preallocate_segments = 1       # recycled/pre-extended spare segments per WAL (d
   into each WAL directory's `wal.sb` and holds an exclusive `flock` on `wal.lock`. Advertised via
   `ListDisks` (`DiskInfo.wal_id`, `cladefsctl disks`), `GetStatsResponse.wal_ids` / `wal_id`
   (`cladefsctl stats`), and `cladefsd_wal_info{disk="...",wal_id="..."} 1`.
+- **Migrating between `[wal].dir` and per-disk WALs:** because active `FSYNC_LEVEL_WAL` cells
+  record their owning WAL's `wal_id` in `<C>head.wal`, switching a host between a shared `[wal].dir`
+  and per-disk `<disk>/wal` (or changing `[[disks]].wal_dir`) while cells still reference the old
+  WAL will safely refuse takes with `WalHeld` until the old WAL is mounted again to drain (or
+  explicitly dropped via `--force-drop-wal`). Before changing WAL layout, drain or `cladefsctl
+  sync-cell` every `FSYNC_LEVEL_WAL` cell on the host and verify `wal_id` is empty across
+  `cladefsctl list-cells` / `stat-cell`, then update the configuration and restart `cladefsd`.
 - **Space backpressure and metrics:** each per-disk WAL's `max_bytes` nudges cells pinning the
   oldest closed WAL segment to flush once live usage exceeds 50%, and applies admission
   backpressure at `max_bytes`. The disk governor accounts on-disk WAL bytes into per-disk

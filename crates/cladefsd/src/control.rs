@@ -1306,27 +1306,19 @@ async fn stage_for(
     stage_for_cell(daemon, tenant, None).await
 }
 
-/// Like [`stage_for`], pinning placement to the disk whose POSIX WAL holds boot-recovered entries
-/// for `target` (e.g. a reattached per-disk WAL PVC on a fresh JBOD host; board 16996).
+/// Like [`stage_for`], pinning placement to the disk whose POSIX WAL holds un-released entries
+/// for `target` when that disk accepts new cells (`Online` + `ReadWrite` + spare space; board
+/// 16996).
 async fn stage_for_cell(
     daemon: &Daemon,
     tenant: u64,
     target: Option<cladefs_core::CellId>,
 ) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
     let pool = Arc::clone(disk_pool_of(daemon)?);
-    let preferred = target
-        .and_then(|cell| daemon.wal_with_boot_recovered(cell))
-        .and_then(|entry| entry.disk_id.as_deref())
-        .and_then(|id| pool.by_id(id))
-        .filter(|d| {
-            d.host_disk.health() == bucket_cell::host_disk::DiskHealthState::Online
-                && d.placement() != bucket_cell::host_disk::DiskPlacement::ReadOnly
-                && d.spare() > 0
-        });
-    let disk = match preferred {
-        Some(disk) => disk,
-        None => pool.pick_disk().map_err(status)?,
-    };
+    let preferred_id = target
+        .and_then(|cell| daemon.wal_with_recovered(cell))
+        .and_then(|entry| entry.disk_id.as_deref());
+    let disk = pool.pick_disk_preferring(preferred_id).map_err(status)?;
     let disk_for_stage = Arc::clone(&disk);
     let staging =
         cells::blocking(move || crate::disks::DiskPool::staging_path(&disk_for_stage, tenant))

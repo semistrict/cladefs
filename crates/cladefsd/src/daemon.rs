@@ -576,9 +576,9 @@ impl Daemon {
     }
 
     /// Routes a cell directory `path` to its managed disk's POSIX WAL (or the single shared
-    /// `[wal].dir` WAL when configured). On single-WAL hosts, falls back to the sole open WAL for
-    /// non-pool test paths; on multi-WAL hosts, never routes an unmatched path to another disk's
-    /// WAL.
+    /// `[wal].dir` WAL when configured). On single-disk hosts (`disks + degraded <= 1`), falls
+    /// back to the sole open WAL for non-pool test paths; on multi-disk hosts, never routes an
+    /// unmatched path to another disk's WAL regardless of whether sibling disks degraded at boot.
     pub(super) fn wal_for_path(
         &self,
         path: &Path,
@@ -593,22 +593,41 @@ impl Daemon {
         if let Some(shared) = wals.iter().find(|entry| entry.cells_dir.is_none()) {
             return Some(&shared.wal);
         }
-        (wals.len() == 1).then(|| &wals[0].wal)
+        let total_disks = self.disk_pool().map_or(0, |p| p.disks().len() + p.degraded().len());
+        if wals.len() == 1 && total_disks <= 1 {
+            return Some(&wals[0].wal);
+        }
+        if !wals.is_empty() {
+            log::warn!(
+                "cladefsd: cell path {} matched no managed disk's WAL on {total_disks}-disk host",
+                path.display()
+            );
+        }
+        None
     }
 
     /// Looks up an opened POSIX WAL on this daemon by its persistent RFC 9562 UUIDv7.
-    #[allow(dead_code, reason = "used by multi-WAL lookup and tests")]
     pub(super) fn wal_by_id(&self, id: [u8; 16]) -> Option<&ManagedWal> {
         self.wals().iter().find(|entry| entry.wal.id() == id)
     }
 
-    /// Returns the first opened POSIX WAL that still holds boot-recovered entries for `cell`, if
-    /// any (used to route PVC reattach takes/opens to the owning disk's WAL).
-    pub(super) fn wal_with_boot_recovered(
+    /// Returns the first opened POSIX WAL that currently holds un-released (boot-recovered or
+    /// live post-boot) entries for `cell`, if any.
+    pub(super) fn wal_with_recovered(&self, cell: cladefs_core::CellId) -> Option<&ManagedWal> {
+        self.wals().iter().find(|entry| entry.wal.has_recovered(cell))
+    }
+
+    /// Returns whether any opened POSIX WAL other than `excluding` currently holds un-released
+    /// entries for `cell` (fast lock check avoiding bucket `head` reads on the normal same-disk
+    /// hot path).
+    pub(super) fn has_other_wal_with_recovered(
         &self,
         cell: cladefs_core::CellId,
-    ) -> Option<&ManagedWal> {
-        self.wals().iter().find(|entry| entry.wal.has_boot_recovered(cell))
+        excluding: Option<&Arc<local_cell::posix_wal::PosixWal>>,
+    ) -> bool {
+        self.wals().iter().any(|entry| {
+            excluding.is_none_or(|w| !Arc::ptr_eq(&entry.wal, w)) && entry.wal.has_recovered(cell)
+        })
     }
 
     /// Installs all opened POSIX WALs and their directory descriptors for periodic `fstatvfs`

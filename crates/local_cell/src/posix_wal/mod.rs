@@ -1044,19 +1044,6 @@ impl PosixWal {
         guard.recovered.contains_key(&cell) || guard.recovered_resets.contains_key(&cell)
     }
 
-    /// Returns whether `cell` still carries boot-recovered entries from pre-crash segments
-    /// (`seg_seq <= recovered_max_seg_seq`). Fast lock-free return when no pre-crash segments exist.
-    pub fn has_boot_recovered(&self, cell: CellId) -> bool {
-        let cutoff = self.recovered_max_seg_seq;
-        if cutoff == 0 {
-            return false;
-        }
-        let guard = self.meta.lock().unwrap();
-        guard.recovered.get(&cell).is_some_and(|entries| {
-            entries.values().any(|e| e.parts.iter().any(|p| p.seg_seq <= cutoff))
-        }) || guard.recovered_resets.get(&cell).is_some_and(|r| r.seg_seq <= cutoff)
-    }
-
     /// Clones lightweight recovered (and live un-released) entry locators for `cell` in strictly
     /// ascending `commit_seq` order (review 916 #5351, #5355).
     pub fn recovered_entries(&self, cell: CellId) -> Vec<RecoveredEntry> {

@@ -796,3 +796,32 @@ pub fn wait_for_governor_on(host: &crate::Host, most: Duration) {
     let waited = wake.wait_timeout_while(woken.lock().unwrap(), most, |woken| !*woken);
     *waited.unwrap().0 = false;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_disk_wal_bytes_isolated_across_host_disks() {
+        let disk0 = HostDisk::in_memory(|| Sample { size: 1 << 30, free: 1 << 30, used: 0 });
+        let disk1 = HostDisk::in_memory(|| Sample { size: 1 << 30, free: 1 << 30, used: 0 });
+        disk0.allowance.store(512 << 20, Ordering::Relaxed);
+        disk1.allowance.store(512 << 20, Ordering::Relaxed);
+        disk0.cas.set(64 << 20);
+        disk1.cas.set(64 << 20);
+        disk0.cache.set(32 << 20);
+        disk1.cache.set(32 << 20);
+
+        // Charging WAL bytes on disk0 reduces disk0's spare, spare_for_cas, and
+        // spare_for_part_cache and increases held() without affecting disk1 at all.
+        disk0.wal.set(128 << 20);
+        assert_eq!(disk0.held(), (64 + 32 + 128) << 20);
+        assert_eq!(disk1.held(), (64 + 32) << 20);
+        assert_eq!(disk0.spare(), (512 - 128) << 20);
+        assert_eq!(disk1.spare(), 512 << 20);
+        assert_eq!(disk0.spare_for_cas(), (512 - 128 - 32) << 20);
+        assert_eq!(disk1.spare_for_cas(), (512 - 32) << 20);
+        assert_eq!(disk0.spare_for_part_cache(), (512 - 128 - 64) << 20);
+        assert_eq!(disk1.spare_for_part_cache(), (512 - 64) << 20);
+    }
+}

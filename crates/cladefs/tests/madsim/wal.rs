@@ -2740,8 +2740,12 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
     faults.set(bucket_cell::faults::Odds::NONE);
     node_local::start(nodes[1].id());
 
-    // Wait for Host 2 to boot with pvc1's persistent UUIDv7 on disk-1, take c2 immediately via
-    // CreateCell (which must route onto disk-1 matching W_1), and verify c1 drains automatically.
+    // Wait for Host 2 to boot with pvc1's persistent UUIDv7 on disk-1. Set disk-1 to Drain before
+    // taking c2 so we verify BOTH:
+    // - `stage_for_cell` respects `DiskPlacement::Drain` (`accepts_new_cells()`, review 1046) and
+    //   places c2's local cell directory on `disk-0` instead of `disk-1`, AND
+    // - `resolve_wal_for_cell` still routes c2 to `disk-1`'s reattached `pvc1` (`W_1`) via
+    //   `<C2>head.wal` / `has_recovered` across opens and post-boot commits in the same daemon!
     let w1_expected = w1.clone();
     mgr.spawn(async move {
         for _ in 0..100 {
@@ -2754,6 +2758,14 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
             }
             madsim::time::sleep(Duration::from_millis(50)).await;
         }
+        let mut c = connect(2).await;
+        c.set_disk_governance(SetDiskGovernanceRequest {
+            id: "disk-1".to_owned(),
+            placement: Some(DiskPlacementMode::DiskPlacementDrain as i32),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
         // Take c2 on Host 2 (token 10 matches head.token).
         take_wal_cell(2, c2, 10, false).await.expect("Host 2 holding pvc1 must take c2");
     })
@@ -2763,8 +2775,55 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
     // Verify c1's background drainer clears <C1>head.wal = None on Host 2 even without opening c1.
     wait_head_wal_cleared(&bucket, c1, Duration::from_secs(30)).await.unwrap();
 
-    // Verify ALL committed bytes of both c2 (taken directly) and c1 (drained to cold) survived!
-    verify_blocks(node(1), c2, BTreeMap::from([(1, b2_1), (c2_outage_seq, b2_2)])).await.unwrap();
+    // Verify ALL committed bytes of c2 (placed on disk-0 while replaying from disk-1's pvc1),
+    // verify `ListCells` reports c2 on `disk-0` (NOT Drain `disk-1`), then commit a post-boot
+    // block on c2, close, and reopen c2 in the SAME daemon (review 1046: routing must follow
+    // head.wal / has_recovered instead of flipping mid-lifetime to WalHeld).
+    verify_blocks(node(1), c2, BTreeMap::from([(1, b2_1.clone()), (c2_outage_seq, b2_2.clone())]))
+        .await
+        .unwrap();
+    let b2_3 = wal_block(42, 3, 4096);
+    let b2_3w = b2_3.clone();
+    let c2_post_seq = c2_outage_seq + 1;
+    let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
+    let (checked_tx, checked_rx) = tokio::sync::oneshot::channel::<()>();
+    let post_writer = node(1).spawn(async move {
+        let g = guest().await;
+        assert!(open_cell_retrying(&g, c2).await, "reopen c2 on Host 2 failed");
+        g.write(cladefs::ExtentId { cell: c2, sequence: c2_post_seq }, 0, &b2_3w).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        let _ = opened_tx.send(());
+        checked_rx.await.unwrap();
+        g.close();
+    });
+    opened_rx.await.unwrap();
+    mgr.spawn(async move {
+        let mut c = connect(2).await;
+        let listed = c
+            .list_cells(cladefs::cladefsd::control::proto::ListCellsRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .stores;
+        let c2_entry = listed.iter().find(|s| s.cell == c2).expect("open c2 listed on Host 2");
+        assert_eq!(
+            c2_entry.disk_id, "disk-0",
+            "stage_for_cell must not place c2 onto Drain disk-1"
+        );
+    })
+    .await
+    .unwrap();
+    let _ = checked_tx.send(());
+    post_writer.await.unwrap();
+    madsim::time::sleep(Duration::from_millis(100)).await;
+    verify_blocks(
+        node(1),
+        c2,
+        BTreeMap::from([(1, b2_1), (c2_outage_seq, b2_2), (c2_post_seq, b2_3)]),
+    )
+    .await
+    .unwrap();
+
     mgr.spawn(async move {
         take_wal_cell(2, c1, 10, false).await.expect("Host 2 must take drained c1");
     })
