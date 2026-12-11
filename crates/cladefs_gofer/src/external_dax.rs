@@ -39,16 +39,26 @@ const MAX_EXTENT_BLOCKS: u32 = 512;
 /// pages are reclaimed back to `PROT_NONE` (board 17007). Set to `0` to disable reclaim.
 pub const DEFAULT_DAX_PRIVATE_MIB: u64 = 64;
 
-/// Maximum entries in V8's fast `dirty_list` (1 Mi entries = 4 MiB lazy VA, covering up to
-/// 4 GiB of dirty 4 KiB pages per commit before V8 falls back to scanning `state_table`;
-/// board 17016). Bounding this keeps writable anonymous VA tiny even on 512 GiB cells.
-const MAX_DIRTY_LIST_CAP: u64 = 1 << 20;
+/// Minimum cap on V8's fast `dirty_list` when private-page reclaim is enabled (1 Mi entries =
+/// 4 MiB lazy VA, covering up to 4 GiB of dirty 4 KiB pages per commit; board 17016).
+const RECLAIM_MIN_DIRTY_LIST_CAP: u64 = 1 << 20;
 
 /// Demand-fault coalescing window size (64 KiB).
 const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
 
-fn dirty_list_cap_for_window(window_len: u64) -> u32 {
-    (window_len / DAX_PAGE_SIZE).clamp(1024, MAX_DIRTY_LIST_CAP) as u32
+fn dirty_list_cap_for_window(window_len: u64, max_private_bytes: u64) -> u32 {
+    let window_pages = (window_len / DAX_PAGE_SIZE).clamp(1024, u32::MAX as u64);
+    if max_private_bytes == 0 {
+        // Reclaim disabled: keep full-window lazy VA coverage so arbitrarily large dirty bursts
+        // never fall back to V8's full `state_table` scan during `fsync`.
+        return window_pages as u32;
+    }
+    // Reclaim enabled: cap `dirty_list` VA at `max(4 GiB dirty, 2x max_private_bytes)` (clamped to
+    // the window size) so 512 GiB cells stay at 4 MiB VA under default caps while large custom
+    // `--dax-private-mib` budgets still avoid `dirty_list` overflow.
+    let budget_cap =
+        (max_private_bytes / DAX_PAGE_SIZE).saturating_mul(2).max(RECLAIM_MIN_DIRTY_LIST_CAP);
+    window_pages.min(budget_cap) as u32
 }
 
 fn commit_pfn_buffer_cap(observed_dirty: usize, dirty_cap: u32, max_unique_dirty: usize) -> usize {
@@ -419,11 +429,14 @@ impl GoferCustomStage {
         // a page as it is unmapped.
         let mut alive = dax.read_guard.write().unwrap_or_else(|e| e.into_inner());
         *alive = false;
-        // Clear `state_table` only for tracked host pages (`mapped_hps` and `private_hps`) rather
-        // than sweeping the entire table, so teardown/disconnect on a 512 GiB cell does not fault
-        // ~129 MiB of untouched zero-page `state_table` memory into physical RSS (board 17016).
-        for &hp_idx in st.mapped_hps.keys().chain(st.private_hps.keys()) {
-            dax.clear_host_page_state(hp_idx * self.host_ps);
+        // Sweep `state_table` fail-closed (clearing even pages left untracked by
+        // `unmap_locked(Private::End)`), storing `0` only on non-zero slots so untouched
+        // zero-page regions of a 512 GiB cell stay on Linux's shared zero page with 0 RSS
+        // (board 17016).
+        for slot in &dax.state_table {
+            if slot.load(Ordering::Acquire) != 0 {
+                slot.store(0, Ordering::Release);
+            }
         }
         // Coalesce contiguous arena-mapped host pages and replace them with anonymous `PROT_NONE`
         // (which requires zero physical RAM) BEFORE returning to `cladefs_wire` so `cladefsd` can
@@ -691,17 +704,6 @@ impl ExternalDaxState {
         for i in 0..sub_pages {
             if let Some(pfn) = self.dax_pfn_for_disk_off(disk_hp + i * DAX_PAGE_SIZE) {
                 self.state_table[pfn].store(1, Ordering::Release);
-            }
-        }
-    }
-
-    fn clear_host_page_state(&self, disk_hp: u64) {
-        let sub_pages = self.host_ps / DAX_PAGE_SIZE;
-        for i in 0..sub_pages {
-            if let Some(pfn) = self.dax_pfn_for_disk_off(disk_hp + i * DAX_PAGE_SIZE)
-                && self.state_table[pfn].load(Ordering::Acquire) != 0
-            {
-                self.state_table[pfn].store(0, Ordering::Release);
             }
         }
     }
@@ -1557,11 +1559,11 @@ impl DaxDevice for ExternalDaxDisk {
             layout.total_bytes.checked_sub(layout.ram_limit).context("total_bytes < ram_limit")?;
         let state_len = (dax_bytes / DAX_PAGE_SIZE) as usize;
         // Each dirty 4 KiB PFN is appended to `dirty_list` at most once per commit epoch via
-        // atomic `1 -> 2` CAS in V8's `fast_wp_dirty_list`. Bound `dirty_cap` to
-        // `MAX_DIRTY_LIST_CAP` (4 MiB lazy VA) so large cells up to 512 GiB do not reserve
-        // hundreds of MiB of writable anon VA; commits with > 4 GiB dirty fall back to V8's
-        // `state_table` scan (boards 17007, 17016).
-        let dirty_cap = dirty_list_cap_for_window(layout.window_len);
+        // atomic `1 -> 2` CAS in V8's `fast_wp_dirty_list`. Size `dirty_cap` based on reclaim
+        // policy: bounded lazy VA when reclaim is enabled, full-window lazy VA when reclaim is
+        // disabled (`--dax-private-mib 0`) so large commits stay on the fast path (boards 17007,
+        // 17016).
+        let dirty_cap = dirty_list_cap_for_window(layout.window_len, self.max_private_bytes);
 
         let state = Arc::new(ExternalDaxState {
             client: Arc::clone(client),
@@ -1644,6 +1646,12 @@ impl DaxDevice for ExternalDaxDisk {
         // 512 GiB cells; board 17016). If `dirty_list` overflowed, grow to `max_unique_dirty`
         // before calling `begin_dax_commit` so no dirty PFNs can be truncated.
         let observed_dirty = state.dirty_count.load(Ordering::Acquire) as usize;
+        if observed_dirty > state.dirty_cap as usize {
+            log::warn!(
+                "cladefs-gofer: DAX dirty_list overflowed ({observed_dirty} > {}); falling back to full state_table scan on commit",
+                state.dirty_cap
+            );
+        }
         let cap = commit_pfn_buffer_cap(observed_dirty, state.dirty_cap, max_unique_dirty);
         if self.commit_pfns.len() < cap {
             // Allocate lazily with `vec![0u32; cap]` (`alloc_zeroed`) rather than `resize` so
@@ -2045,12 +2053,13 @@ mod tests {
 
     #[test]
     fn large_cell_dirty_list_and_commit_buffer_stay_bounded() {
-        // 512 GiB cell (MAX_WINDOW): dirty_cap must stay capped at MAX_DIRTY_LIST_CAP (4 MiB VA),
-        // not 512 MiB, and fast-path commit buffers must stay capped at dirty_cap.
+        // 512 GiB cell (MAX_WINDOW) with default 64 MiB reclaim cap: dirty_cap stays at
+        // RECLAIM_MIN_DIRTY_LIST_CAP (4 MiB VA, covering 4 GiB dirty), and fast-path commit
+        // buffers stay capped at dirty_cap.
         let win_512g = MAX_WINDOW;
         let max_unique_dirty = (win_512g / DAX_PAGE_SIZE) as usize;
-        let dirty_cap = dirty_list_cap_for_window(win_512g);
-        assert_eq!(dirty_cap as u64, MAX_DIRTY_LIST_CAP);
+        let dirty_cap = dirty_list_cap_for_window(win_512g, DEFAULT_DAX_PRIVATE_MIB * 1024 * 1024);
+        assert_eq!(dirty_cap as u64, RECLAIM_MIN_DIRTY_LIST_CAP);
         assert_eq!(commit_pfn_buffer_cap(0, dirty_cap, max_unique_dirty), dirty_cap as usize);
         assert_eq!(
             commit_pfn_buffer_cap(dirty_cap as usize, dirty_cap, max_unique_dirty),
@@ -2062,10 +2071,19 @@ mod tests {
             commit_pfn_buffer_cap(dirty_cap as usize + 1, dirty_cap, max_unique_dirty),
             max_unique_dirty
         );
+
+        // Large custom reclaim cap (8 GiB) scales dirty_cap to 2x budget (16 GiB dirty).
+        let cap_8g_budget = dirty_list_cap_for_window(win_512g, 8u64 << 30);
+        assert_eq!(cap_8g_budget as u64, (16u64 << 30) / DAX_PAGE_SIZE);
+
+        // Reclaim disabled (--dax-private-mib 0): full-window lazy VA coverage avoids any
+        // full state_table scan fallback during unbounded fsyncs.
+        let cap_unbounded = dirty_list_cap_for_window(win_512g, 0);
+        assert_eq!(cap_unbounded as usize, max_unique_dirty);
     }
 
     #[test]
-    fn revoke_all_mappings_clears_only_tracked_pages() {
+    fn revoke_all_mappings_clears_all_non_zero_entries_fail_closed() {
         let host_ps = slabs::page_size().max(DAX_PAGE_SIZE);
         let num_hps: u64 = 16;
         let disk_size = num_hps * host_ps;
@@ -2130,8 +2148,9 @@ mod tests {
             state: Mutex::new(StageState::default()),
         };
 
-        // Mark hp 1 (mapped), hp 3 (private), and sentinel hp 10 (untracked) non-zero in
-        // state_table; revoke_all_mappings_locked must clear hp 1 and hp 3 without sweeping hp 10.
+        // Mark hp 1 (mapped), hp 3 (private), and hp 10 (untracked, as after
+        // unmap_locked(Private::End)) non-zero in state_table; revoke_all_mappings_locked must
+        // clear ALL non-zero entries fail-closed while leaving untouched zero slots unwritten.
         state.set_host_page_clean(host_ps);
         state.set_host_page_clean(3 * host_ps);
         state.set_host_page_clean(10 * host_ps);
@@ -2144,7 +2163,8 @@ mod tests {
 
         assert!(!state.is_host_page_mapped(host_ps));
         assert!(!state.is_host_page_mapped(3 * host_ps));
-        assert!(state.is_host_page_mapped(10 * host_ps));
+        assert!(!state.is_host_page_mapped(10 * host_ps));
+        assert!(state.state_table.iter().all(|s| s.load(Ordering::Acquire) == 0));
         assert!(!*state.read_guard.read().unwrap());
         blocks.close().unwrap();
     }

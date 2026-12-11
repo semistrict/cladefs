@@ -18,24 +18,29 @@ grow, and serve DAX windows up to 512 GiB (4,096 SPARSEMEM sections) inside
 default 256 MiB guest RAM instead of OOMing at >= 16 GiB, while user mmap()
 faults (which pass non-NULL pfn) continue to populate struct pages lazily.
 
-Also allocate kd->parts with kvcalloc()/kvfree() so large windows (up to
-8,160 sections at 1 TiB) do not require a single contiguous kmalloc slab.
+Also switch kd->parts to kvcalloc()/kvfree() to avoid KMALLOC_MAX_SIZE
+limits on large windows (up to 8,160 sections at 1 TiB; note that under
+arch/wasm's CONFIG_VMALLOC_FLAT the underlying allocation is still
+contiguous).
 
 ---
- drivers/block/kwdax.c | 14 +++++++++-----
- 1 file changed, 9 insertions(+), 5 deletions(-)
+ drivers/block/kwdax.c | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
 --- a/drivers/block/kwdax.c
 +++ b/drivers/block/kwdax.c
-@@ -259,9 +259,12 @@
+@@ -259,9 +259,15 @@
  	might_sleep();
  	if (pages <= 0)
  		return pages;
 -	err = kwdax_make_parts(kd, offset, PFN_PHYS(pages));
 -	if (err)
 -		return err;
-+	/* Direct linear-memory kaddr accesses need no struct pages; populate lazily only for PFN callers (e.g. mmap). */
++	/*
++	 * Direct linear-memory kaddr accesses need no struct pages;
++	 * populate lazily only when a caller requests a PFN (e.g. mmap).
++	 */
 +	if (pfn) {
 +		err = kwdax_make_parts(kd, offset, PFN_PHYS(pages));
 +		if (err)
@@ -44,7 +49,7 @@ diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
  	if (kaddr)
  		*kaddr = kd->kaddr + offset;
  	if (pfn)
-@@ -548,7 +551,7 @@
+@@ -548,7 +554,7 @@
  	INIT_WORK(&kd->resize_work, kwdax_resize_work);
  
  	kd->nr_parts = kwdax_part(kd, info->window_len - 1) + 1;
@@ -53,7 +58,7 @@ diff --git a/drivers/block/kwdax.c b/drivers/block/kwdax.c
  	kd->made_parts = bitmap_zalloc(kd->nr_parts, GFP_KERNEL);
  	if (!kd->parts || !kd->made_parts) {
  		err = -ENOMEM;
-@@ -613,7 +616,7 @@
+@@ -613,7 +619,7 @@
  	put_dax(kd->dax);
  out_free:
  	bitmap_free(kd->made_parts);

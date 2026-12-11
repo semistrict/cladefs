@@ -37,7 +37,7 @@ git submodule update --init gpl/unkernel
 
 ## Rebuilding `vmlinux` and `base.cpio` from Source
 
-From the repository root on Linux (canonical pinned, Bazel-cached target — downloads and caches pinned Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; requires standard host kbuild utilities `make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`, `awk`, `tar`, and `git`; board 17009):
+From the repository root on Linux (canonical pinned, Bazel-cached target — downloads and caches pinned Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; requires standard host kbuild utilities `make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`, `awk`, `tar`, `python3`, and `git`; board 17009):
 
 ```sh
 # Pinned, Bazel-cached build of the Wasm64 Linux 7.3.4 DAX kernel (includes gpl/patches/ and
