@@ -1594,7 +1594,7 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::FailedPrecondition, "got: {err}");
 
-            connect(1)
+            let cell = connect(1)
                 .await
                 .create_cell(CreateCellRequest {
                     tenant: 0,
@@ -1608,26 +1608,39 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
                 .await
                 .unwrap()
                 .into_inner()
-                .cell
+                .cell;
+            // Birth `<C>head` in the bucket before injecting `BUCKET_OUTAGE`.
+            connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+            cell
         })
         .await
         .unwrap();
 
-    // Pause cold bucket uploads briefly so commit 1 is persisted ONLY in Host 1's auto-local WAL.
-    faults.set(bucket_cell::faults::Odds { out_of_reach: 1.0, ..bucket_cell::faults::Odds::NONE });
+    const BUCKET_OUTAGE: bucket_cell::faults::Odds =
+        bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
+
+    // Open `cell` while the bucket is reachable, then black-hole the bucket so commit 1 is
+    // persisted ONLY in Host 1's auto-local WAL.
     let b1 = wal_block(7, 1, 4096);
+    let (opened_tx, opened_rx) = futures::channel::oneshot::channel::<()>();
+    let (go_tx, go_rx) = futures::channel::oneshot::channel::<()>();
     let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
     let writer = node(0).spawn({
         let b1 = b1.clone();
         async move {
             let g = guest().await;
             g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+            let _ = opened_tx.send(());
+            go_rx.await.unwrap();
             g.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &b1).await.unwrap();
             g.commit(cladefs::Commit::Ordered).await.unwrap();
             let _ = done_tx.send(());
             std::future::pending::<()>().await;
         }
     });
+    opened_rx.await.unwrap();
+    faults.set(BUCKET_OUTAGE);
+    let _ = go_tx.send(());
     done_rx.await.unwrap();
     // Wait for the 50ms `flush_behind` tick to sync commit 1 to `<disks[0]>/wal`.
     madsim::time::sleep(Duration::from_millis(250)).await;
@@ -1683,23 +1696,37 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
     let mut want = BTreeMap::new();
     want.insert(1, b1.clone());
     verify_blocks(node(0), cell, want.clone()).await.unwrap();
+    // Upload commit 1 to cold storage before phase 2 crashes Host 1 and hands off to foreign
+    // Host 2 (which recovers from the bucket, not Host 1's local disk).
+    mgr.spawn(async move {
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+    })
+    .await
+    .unwrap();
 
-    // Now write commit 2 on Host 1 while bucket is unreachable, let 50ms WAL flush run, then crash
-    // Host 1 and immediately take over on foreign Host 2 (must succeed without `force_drop_wal`).
-    faults.set(bucket_cell::faults::Odds { out_of_reach: 1.0, ..bucket_cell::faults::Odds::NONE });
+    // Open `cell` while the bucket is reachable, then black-hole the bucket and write commit 2 on
+    // Host 1, let 50ms WAL flush run, crash Host 1, and immediately take over on foreign Host 2
+    // (must succeed without `force_drop_wal`).
     let b2_stale = wal_block(8, 2, 4096);
+    let (opened2_tx, opened2_rx) = futures::channel::oneshot::channel::<()>();
+    let (go2_tx, go2_rx) = futures::channel::oneshot::channel::<()>();
     let (done2_tx, done2_rx) = futures::channel::oneshot::channel::<()>();
     let writer2 = node(0).spawn({
         let b2 = b2_stale.clone();
         async move {
             let g = guest().await;
             g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+            let _ = opened2_tx.send(());
+            go2_rx.await.unwrap();
             g.write(cladefs::ExtentId { cell, sequence: 2 }, 0, &b2).await.unwrap();
             g.commit(cladefs::Commit::Ordered).await.unwrap();
             let _ = done2_tx.send(());
             std::future::pending::<()>().await;
         }
     });
+    opened2_rx.await.unwrap();
+    faults.set(BUCKET_OUTAGE);
+    let _ = go2_tx.send(());
     done2_rx.await.unwrap();
     madsim::time::sleep(Duration::from_millis(250)).await;
     let _ = node_local::kill(nodes[0].id()).await;
@@ -1810,7 +1837,7 @@ async fn ordered_auto_local_wal_releases_on_local_durable_during_bucket_outage()
                 }
                 madsim::time::sleep(Duration::from_millis(50)).await;
             }
-            connect(1)
+            let cell = connect(1)
                 .await
                 .create_cell(CreateCellRequest {
                     tenant: 0,
@@ -1824,24 +1851,33 @@ async fn ordered_auto_local_wal_releases_on_local_durable_during_bucket_outage()
                 .await
                 .unwrap()
                 .into_inner()
-                .cell
+                .cell;
+            // Birth `<C>head` in the bucket before injecting `BUCKET_OUTAGE`.
+            connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+            cell
         })
         .await
         .unwrap();
 
-    // Black-hole the bucket completely, then flush 8 × 32 KiB commits (256 KiB total, rolling
-    // multiple 64 KiB MadSim WAL segments) via the 50ms background flush tick while cold_acked
-    // stays 0.
-    faults.set(bucket_cell::faults::Odds { out_of_reach: 1.0, ..bucket_cell::faults::Odds::NONE });
+    const BUCKET_OUTAGE: bucket_cell::faults::Odds =
+        bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
+
+    // Open `cell` while reachable, then black-hole the bucket completely and flush 8 × 32 KiB
+    // commits (256 KiB total, rolling multiple 64 KiB MadSim WAL segments) via the 50ms background
+    // flush tick while cold_acked stays 0.
     let mut want = BTreeMap::new();
     for seq in 1..=8u64 {
         want.insert(seq, wal_block(90 + seq, seq, 32 * 1024));
     }
     let want_write = want.clone();
+    let (opened_tx, opened_rx) = futures::channel::oneshot::channel::<()>();
+    let (go_tx, go_rx) = futures::channel::oneshot::channel::<()>();
     let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
     let writer = node().spawn(async move {
         let g = guest().await;
         g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+        let _ = opened_tx.send(());
+        go_rx.await.unwrap();
         for (seq, data) in want_write {
             g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &data).await.unwrap();
             g.commit(cladefs::Commit::Ordered).await.unwrap();
@@ -1850,6 +1886,9 @@ async fn ordered_auto_local_wal_releases_on_local_durable_during_bucket_outage()
         let _ = done_tx.send(());
         std::future::pending::<()>().await;
     });
+    opened_rx.await.unwrap();
+    faults.set(BUCKET_OUTAGE);
+    let _ = go_tx.send(());
     done_rx.await.unwrap();
     let daemon = crate::daemon_on(nodes[0].id()).expect("daemon live");
     let wal = daemon.wal().expect("auto-local WAL open");
@@ -1860,6 +1899,14 @@ async fn ordered_auto_local_wal_releases_on_local_durable_during_bucket_outage()
         "MadSim auto-local WAL max_bytes must be 128 KiB so 256 KiB of outage commits triggers \
          real budget pressure and local-framing release (review 1041 #5690)"
     );
+    // If the final commit crossed the soft `max_bytes` admission threshold, wait briefly for the
+    // woken uploader to locally frame and release its WAL segments back within budget.
+    for _ in 0..20 {
+        if wal.budget_used_bytes() <= max {
+            break;
+        }
+        madsim::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(
         wal.budget_used_bytes() <= max,
         "Ordered WAL must stay within max_bytes during bucket outage (used={}, max={max})",

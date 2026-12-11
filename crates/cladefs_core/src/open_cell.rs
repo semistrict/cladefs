@@ -1776,6 +1776,7 @@ impl OpenCell {
         if let Some(uploader) = self.uploader.as_ref()
             && uploader.uses_posix_wal()
         {
+            self.local.settle_deferred().await.map_err(errno)?;
             let epoch = self.local.last_commit().map_err(errno)?;
             return if uploader.waits_for_wal() {
                 uploader.make_wal_durable(epoch).await.map_err(upload_errno)

@@ -5939,6 +5939,23 @@ async fn drain_recovered_wal_cells(
                                 );
                             }
                         }
+                        Err(local_cell::upload::Failure::Local(err))
+                            if err.chain().any(|cause| {
+                                cause.is::<local_cell::Unmade>()
+                                    || cause
+                                        .downcast_ref::<std::io::Error>()
+                                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                            }) =>
+                        {
+                            // Deferred cell directory was never settled before crash (board 7420):
+                            // the cell wasn't locally durable yet, so discard its orphaned Ordered
+                            // WAL entries rather than retrying forever and pinning WAL segments.
+                            log::info!(
+                                "cladefsd: POSIX WAL drainer discarding Ordered entries for \
+                                 unmade/absent local cell {cell_id}: {err}"
+                            );
+                            wal.discard_recovered_cell(cell_id).await;
+                        }
                         Err(err) => {
                             log::warn!(
                                 "cladefsd: POSIX WAL drainer locally framing Ordered cell \

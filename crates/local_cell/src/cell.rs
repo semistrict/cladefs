@@ -6629,6 +6629,33 @@ impl<D: Dir> LocalCell<D> {
             > durable
     }
 
+    /// Makes a cell directory whose durability was deferred (board 7420) durable on disk before
+    /// acknowledging any commit or sync at rest, matching [`LocalCell::flush`] without syncing
+    /// raw segment logs. Fast-paths to zero locks/I/O once settled or on non-deferred cells.
+    pub async fn settle_deferred(&self) -> Result<(), Error> {
+        if !self.dir.made_deferred() {
+            return Ok(());
+        }
+        {
+            let state = self.state()?;
+            if state.standing.is_closed() || self.opened.with(Mutex::lock).is_none() {
+                return Ok(());
+            }
+        }
+        let settled = host_fs::blocking_async(|| self.dir.settle()).await;
+        if let Err(err) = settled {
+            let transient = is_transient_os_error(&err);
+            let error = Error::new(err).context("making the cell durable, its durability deferred");
+            if transient {
+                self.durability.with(Mutex::lock).mark_requeued();
+            } else {
+                self.lock().fail(&error);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Drains commits covered by segments already durable on their framed segment files
     /// (`Phase::Closed`) (and on the POSIX WAL when `require_wal_for_framed` is set), advancing
     /// `durability.local()` and unlinking their raw segment files without ever writing or syncing

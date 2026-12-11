@@ -1979,6 +1979,10 @@ impl<D: Dir> Uploader<D> {
         let uploaded = self.awaiting(self.waiting_uploaded(epoch));
         let shared = self.shared.clone();
         async move {
+            // Settle any deferred local cell directory (board 7420) so a cell acknowledged synced
+            // or uploaded at rest is durable locally even when `head_acknowledged >= epoch` or
+            // `uses_posix_wal()` skips `LocalCell::flush()`.
+            shared.cell().settle_deferred().await.map_err(|err| Failure::Local(Arc::new(err)))?;
             // cladefs: a cell made here is in the bucket once its head is made (board 16305): a
             // sync of it before, with nothing to upload, waits for that too, so that a cell told
             // synced another host takes.
@@ -3075,6 +3079,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 "cannot make uncommitted epoch {through} WAL-durable (local commit is {local_epoch})"
             )));
         }
+        // No commit is durable before its cell directory is (board 7420): settle any deferred
+        // cell directory before certifying WAL durability (fast-paths to a single check once
+        // settled or on non-deferred cells).
+        if through > 0 || attach_head {
+            self.cell().settle_deferred().await.map_err(|err| Failure::Local(Arc::new(err)))?;
+        }
         let already_covered = |this: &Self| -> bool {
             if this.progress().head_acknowledged >= through {
                 return true;
@@ -4153,7 +4163,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             .await;
         drop(_append_guard);
-        if wal_head_opt.as_ref().is_some_and(|wh| wh.can_detach()) {
+        if wal_head_opt.as_ref().is_some_and(|wh| wh.can_detach())
+            || (!attach_head && wal.is_pressured())
+        {
             self.wake.notify_one();
         }
         res
