@@ -403,7 +403,9 @@ pub(super) async fn boot_embedded(
 
 /// Sizes the auto-local POSIX WAL opened on `<disks[0]>/wal` when `[wal].dir` is unset: 64 MiB
 /// segments on production disks, scaled down on small/capped disks and 64 KiB under MadSim so
-/// in-memory `SimFs` stays compact and frequently exercises segment rolls and recycling.
+/// in-memory `SimFs` stays compact and frequently exercises segment rolls and recycling, with a
+/// bounded `max_bytes` soft budget derived from the disk's effective allowance so prolonged bucket
+/// outages or idle pinning cells cannot fill disk 0 (review 1040 #5683).
 fn auto_wal_options(disk: &crate::disks::ManagedDisk) -> local_cell::posix_wal::WalOptions {
     let default_seg = if cfg!(madsim) {
         local_cell::posix_wal::MIN_SEGMENT_BYTES
@@ -419,7 +421,13 @@ fn auto_wal_options(disk: &crate::disks::ManagedDisk) -> local_cell::posix_wal::
         .clamp(local_cell::posix_wal::MIN_SEGMENT_BYTES, default_seg)
         & !(sector - 1);
     let segment_bytes = segment_bytes.max(local_cell::posix_wal::MIN_SEGMENT_BYTES);
-    local_cell::posix_wal::WalOptions { segment_bytes, preallocate_segments: 1, max_bytes: None }
+    let max_bytes =
+        (effective_bytes / 4).clamp(segment_bytes.saturating_mul(2), 2 << 30);
+    local_cell::posix_wal::WalOptions {
+        segment_bytes,
+        preallocate_segments: 1,
+        max_bytes: Some(max_bytes),
+    }
 }
 
 /// Wall-clock cap for startup home-bucket formatting / warm-up (`format_for_host`, `probed`,

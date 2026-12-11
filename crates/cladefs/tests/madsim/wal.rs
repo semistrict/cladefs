@@ -1648,6 +1648,36 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
     })
     .await
     .unwrap();
+    // Review 1040 #5683: even BEFORE any VM reopens `cell`, the boot drainer must locally replay
+    // and frame the matching-epoch Ordered WAL commits and release `cell` from `<disks[0]>/wal`
+    // (without taking `<C>head` or bumping `head.epoch`) so FIFO WAL reclamation never stalls.
+    let head_epoch_before_drain = head.epoch;
+    let cid = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let mut drained = false;
+    for _ in 0..100 {
+        if let Some(daemon) = crate::daemon_on(nodes[0].id())
+            && let Some(wal) = daemon.wal()
+            && !wal.has_recovered(cid)
+        {
+            drained = true;
+            break;
+        }
+        madsim::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        drained,
+        "boot drainer must locally frame and release matching-epoch Ordered WAL entries even \
+         before the cell is reopened"
+    );
+    let head_after_drain =
+        bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        head_after_drain.epoch, head_epoch_before_drain,
+        "boot drainer must not bump <C>head.epoch when locally framing Ordered WAL entries"
+    );
     let mut want = BTreeMap::new();
     want.insert(1, b1.clone());
     verify_blocks(node(0), cell, want.clone()).await.unwrap();
@@ -1749,4 +1779,104 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
         })
         .await
         .unwrap();
+}
+
+/// Review 1040 #5683/#5684: during a bucket outage, an `Fsync::Ordered` cell on the bounded
+/// auto-local `<disks[0]>/wal` releases WAL entries via local framing (`local_durable`) rather
+/// than waiting on cold object-storage acks, keeping WAL usage bounded without stalling and
+/// preserving every flushed commit across a crash.
+#[madsim::test]
+async fn ordered_auto_local_wal_releases_on_local_durable_during_bucket_outage() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::NONE);
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let node = || handle.get_node(nodes[0].id()).unwrap();
+    let mgr = manager();
+
+    let cell = mgr
+        .spawn(async move {
+            for _ in 0..100 {
+                let mut c = connect(1).await;
+                if c.get_stats(GetStatsRequest { leave_out_vms: true, ..Default::default() })
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                madsim::time::sleep(Duration::from_millis(50)).await;
+            }
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Ordered as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell
+        })
+        .await
+        .unwrap();
+
+    // Black-hole the bucket completely, then flush 8 × 32 KiB commits (256 KiB total, rolling
+    // multiple 64 KiB MadSim WAL segments) via the 50ms background flush tick while cold_acked
+    // stays 0.
+    faults.set(bucket_cell::faults::Odds { out_of_reach: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let mut want = BTreeMap::new();
+    for seq in 1..=8u64 {
+        want.insert(seq, wal_block(90 + seq, seq, 32 * 1024));
+    }
+    let want_write = want.clone();
+    let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
+    let writer = node().spawn(async move {
+        let g = guest().await;
+        g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+        for (seq, data) in want_write {
+            g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &data).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            madsim::time::sleep(Duration::from_millis(120)).await;
+        }
+        let _ = done_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    done_rx.await.unwrap();
+    let daemon = crate::daemon_on(nodes[0].id()).expect("daemon live");
+    let wal = daemon.wal().expect("auto-local WAL open");
+    let max = wal.max_bytes().expect("auto-local WAL must have a bounded max_bytes");
+    assert!(
+        wal.budget_used_bytes() <= max,
+        "Ordered WAL must stay within max_bytes during bucket outage (used={}, max={max})",
+        wal.budget_used_bytes()
+    );
+
+    // Crash Host 1, restore bucket, restart Host 1, and verify all 8 flushed commits survived.
+    let _ = node_local::kill(nodes[0].id()).await;
+    forget_daemon(nodes[0].id());
+    drop(writer);
+    faults.set(bucket_cell::faults::Odds::NONE);
+    node_local::start(nodes[0].id());
+    mgr.spawn(async move {
+        for _ in 0..100 {
+            let mut c = connect(1).await;
+            if c.get_stats(GetStatsRequest { leave_out_vms: true, ..Default::default() })
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            madsim::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    verify_blocks(node(), cell, want).await.unwrap();
 }

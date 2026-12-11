@@ -1345,6 +1345,27 @@ pub async fn inspect_on(
     .await
 }
 
+/// Replays matching-epoch recovered `Fsync::Ordered` POSIX WAL entries into the local cell
+/// directory at `path`, frames them durably without taking `<C>head` or populating the part cache,
+/// and releases the cell's entries in `wal` (review 1040 #5683).
+pub async fn drain_ordered_wal_local_on(
+    host: &crate::Host,
+    path: &Path,
+    wal: Arc<local_cell::posix_wal::PosixWal>,
+) -> Result<bool, Failure> {
+    closed_on(host, path).await?;
+    let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
+        Ok(LocalCell::recover(host_dir_on(host, path)?)?)
+    })
+    .await?;
+    let url = recovering.bucket().map(str::to_owned);
+    let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
+    let bucket =
+        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
+    let runtime = crate::bucket::runtime_on(host)?;
+    Box::pin(upload::drain_ordered_wal_to_local(recovering, options(), bucket, wal, &runtime)).await
+}
+
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so
 /// callers that already read the head (such as `cladefsd::cells::opened_version`) avoid a
 /// redundant bucket GET (board 15702).

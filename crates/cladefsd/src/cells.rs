@@ -5904,13 +5904,6 @@ async fn drain_recovered_wal_cells(
                 }
             };
             if let Some(path) = existing {
-                if is_ordered_recoverable {
-                    // `Fsync::Ordered` never sets `<C>head.wal`, so foreign host takeovers are
-                    // never blocked. Leave live matching-epoch local `Ordered` cells for
-                    // `Shared::opened` to replay on open rather than eagerly opening/uploading
-                    // unopened cells (and populating the part cache) during daemon boot.
-                    continue;
-                }
                 if open_by_connection(daemon, &path).is_some() {
                     // Live writer already opened the cell and handles replay + upload + detach.
                     continue;
@@ -5921,6 +5914,42 @@ async fn drain_recovered_wal_cells(
                     retry.push(cell_id);
                     continue;
                 };
+                if is_ordered_recoverable {
+                    // Replay matching-epoch `Fsync::Ordered` WAL commits directly into the local
+                    // cell's framed segments without taking `<C>head` or populating the part cache,
+                    // then release the cell's WAL entries immediately so FIFO WAL segment
+                    // reclamation never stalls behind cells that are not reopened (review 1040
+                    // #5683).
+                    if !wal.has_recovered(cell_id) {
+                        drop(held);
+                        continue;
+                    }
+                    match cladefs_core::host_cell::drain_ordered_wal_local_on(
+                        &daemon.host,
+                        &path,
+                        Arc::clone(wal),
+                    )
+                    .await
+                    {
+                        Ok(replayed) => {
+                            if replayed {
+                                log::info!(
+                                    "cladefsd: POSIX WAL drainer locally framed Ordered cell \
+                                     {cell_id}"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "cladefsd: POSIX WAL drainer locally framing Ordered cell \
+                                 {cell_id}: {err}"
+                            );
+                            retry.push(cell_id);
+                        }
+                    }
+                    drop(held);
+                    continue;
+                }
                 // Require `head.wal == Some(wal.id())` on EVERY takeover CAS attempt so a stale
                 // drainer never fences a live replacement writer that force-dropped the WAL even
                 // when a local managed directory exists on this host (review 934 #5403).
