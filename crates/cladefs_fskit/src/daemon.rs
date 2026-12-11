@@ -27,8 +27,12 @@ const DEFAULT_MACOS_HEADROOM_BYTES: u64 = 8u64 << 30;
 /// Default persistent NVMe `PartCache` cap on macOS (16 GiB).
 const DEFAULT_MACOS_CACHE_CAP_BYTES: u64 = 16u64 << 30;
 
-/// Maximum XFS cell capacity accepted by [`EmbeddedDaemon::create_xfs_cell`] (16 TiB).
-const MAX_XFS_CELL_BYTES: u64 = 16u64 << 40;
+/// Maximum XFS cell capacity accepted by [`EmbeddedDaemon::create_xfs_cell`] (64 GiB).
+///
+/// The embedded 300 MiB seed uses 75 MiB allocation groups (`agblocks = 19,200`), and `xfs_growfs`
+/// preserves the seed's `agsize`. Capping at 64 GiB keeps the AG count bounded (~873 AGs) so
+/// mounting and growing stay fast and well within the 256 MiB unkernel guest RAM budget.
+const MAX_XFS_CELL_BYTES: u64 = 64u64 << 30;
 
 /// Process-wide logger initialization guard (one `log::set_logger` per process, outside madsim).
 static LOGGING_INIT: OnceLock<()> = OnceLock::new();
@@ -427,9 +431,17 @@ impl EmbeddedDaemon {
 
         let daemon = cladefsd::Daemon::new();
         let boot_daemon = Arc::clone(&daemon);
-        daemon.block_on(async move {
+        if let Err(err) = daemon.block_on(async move {
             boot_daemon.boot_embedded_with_vars(cfg, extra_env).await
-        })?;
+        }) {
+            // Drain any disks, WAL, or sockets already opened before the failure so a later
+            // retry in the same process never overlaps with a half-booted daemon.
+            let cleanup = Arc::clone(&daemon);
+            if let Err(left) = daemon.block_on(async move { cleanup.drain(Duration::from_secs(5)).await }) {
+                log::warn!("cladefs_fskit: partial-boot drain did not finish cleanly: {left}");
+            }
+            return Err(err);
+        }
 
         let symlink_socket = config_dir.join("cladefsd.sock");
         #[cfg(unix)]
@@ -437,7 +449,9 @@ impl EmbeddedDaemon {
             // Drain cleanly if exposing the CLI symlink failed so we never leave a half-booted
             // daemon running.
             let cleanup = Arc::clone(&daemon);
-            let _ = daemon.block_on(async move { cleanup.drain(Duration::from_secs(5)).await });
+            if let Err(left) = daemon.block_on(async move { cleanup.drain(Duration::from_secs(5)).await }) {
+                log::warn!("cladefs_fskit: symlink-failure drain did not finish cleanly: {left}");
+            }
             return Err(err);
         }
 
@@ -478,8 +492,8 @@ impl EmbeddedDaemon {
         );
         ensure!(
             capacity_bytes <= MAX_XFS_CELL_BYTES,
-            "XFS cell size exceeds maximum {} TiB",
-            MAX_XFS_CELL_BYTES >> 40
+            "XFS cell size exceeds maximum {} GiB",
+            MAX_XFS_CELL_BYTES >> 30
         );
         ensure!(capacity_bytes.is_multiple_of(4096), "XFS cell size must be 4 KiB aligned");
         let needs_grow = capacity_bytes > crate::xfs_seed::XFS_SEED_MIN_BYTES;
@@ -511,59 +525,107 @@ impl EmbeddedDaemon {
             .map_err(|e| anyhow::anyhow!("creating cladefs disk cell: {e}"))?;
         let cell_id = embedded.id();
 
-        let device = embedded.device().context("opening embedded cell device")?;
-        let opts = block_device::Options { max_extent_blocks: 512 };
-        let blocks = block_device::BlockDevice::open(extent_device::DeviceHolder::new(device), opts)
-            .map_err(|e| anyhow::anyhow!("opening BlockDevice for new cell {cell_id}: {e:#}"))?;
-        blocks.set_sparse_denom(8);
-        blocks
-            .resize(capacity_bytes)
-            .map_err(|e| anyhow::anyhow!("sizing BlockDevice for new cell {cell_id}: {e:#}"))?;
-        blocks
-            .flush()
-            .map_err(|e| anyhow::anyhow!("flushing BlockDevice header for new cell {cell_id}: {e:#}"))?;
+        let format_res = (|| -> Result<()> {
+            let device = embedded.device().context("opening embedded cell device")?;
+            let opts = block_device::Options { max_extent_blocks: 512 };
+            let blocks =
+                block_device::BlockDevice::open(extent_device::DeviceHolder::new(device), opts)
+                    .map_err(|e| {
+                        anyhow::anyhow!("opening BlockDevice for new cell {cell_id}: {e:#}")
+                    })?;
+            blocks.set_sparse_denom(8);
+            blocks
+                .resize(capacity_bytes)
+                .map_err(|e| anyhow::anyhow!("sizing BlockDevice for new cell {cell_id}: {e:#}"))?;
+            blocks.flush().map_err(|e| {
+                anyhow::anyhow!("flushing BlockDevice header for new cell {cell_id}: {e:#}")
+            })?;
 
-        let backing = Arc::new(crate::backing::CladefsCellBacking::from_block_device(
-            blocks, false, None,
-        )?);
-        crate::xfs_seed::format_xfs_backing(backing.as_ref(), uuid)
-            .with_context(|| format!("formatting XFS seed on new cell {cell_id}"))?;
+            let backing = Arc::new(crate::backing::CladefsCellBacking::from_block_device(
+                blocks, false, None,
+            )?);
+            crate::xfs_seed::format_xfs_backing(backing.as_ref(), uuid)
+                .with_context(|| format!("formatting XFS seed on new cell {cell_id}"))?;
 
-        if needs_grow {
-            let mut mount_cfg = crate::volume::MountConfig::new(
-                kernel_path.to_path_buf(),
-                lisafsd_path.to_path_buf(),
-            );
-            mount_cfg.wasm_cache_path = wasm_cache_path.map(Path::to_path_buf);
-            mount_cfg.read_only = false;
-            mount_cfg.grow_xfs = true;
-            let vol = crate::volume::MountedVolume::mount_in_process(
-                Arc::clone(&backing) as Arc<dyn crate::backing::BlockBacking>,
-                &mount_cfg,
-            )
-            .with_context(|| {
-                format!("growing XFS on new cell {cell_id} to {capacity_bytes} bytes")
-            })?;
-            vol.sync().map_err(|errno| {
-                anyhow::anyhow!(
-                    "syncing grown XFS cell {cell_id}: {}",
-                    std::io::Error::from_raw_os_error(errno)
+            if needs_grow {
+                let mut mount_cfg = crate::volume::MountConfig::new(
+                    kernel_path.to_path_buf(),
+                    lisafsd_path.to_path_buf(),
+                );
+                mount_cfg.wasm_cache_path = wasm_cache_path.map(Path::to_path_buf);
+                mount_cfg.read_only = false;
+                mount_cfg.grow_xfs = true;
+                let vol = crate::volume::MountedVolume::mount_in_process(
+                    Arc::clone(&backing) as Arc<dyn crate::backing::BlockBacking>,
+                    &mount_cfg,
                 )
-            })?;
-            vol.unmount().map_err(|errno| {
-                anyhow::anyhow!(
-                    "unmounting newly grown XFS cell {cell_id}: {}",
-                    std::io::Error::from_raw_os_error(errno)
-                )
-            })?;
+                .with_context(|| {
+                    format!("growing XFS on new cell {cell_id} to {capacity_bytes} bytes")
+                })?;
+                vol.sync().map_err(|errno| {
+                    anyhow::anyhow!(
+                        "syncing grown XFS cell {cell_id}: {}",
+                        std::io::Error::from_raw_os_error(errno)
+                    )
+                })?;
+                vol.unmount().map_err(|errno| {
+                    anyhow::anyhow!(
+                        "unmounting newly grown XFS cell {cell_id}: {}",
+                        std::io::Error::from_raw_os_error(errno)
+                    )
+                })?;
+            }
+
+            use crate::backing::BlockBacking as _;
+            backing
+                .flush()
+                .with_context(|| format!("flushing formatted XFS cell {cell_id}"))?;
+            Ok(())
+        })();
+
+        drop(embedded);
+
+        if let Err(err) = format_res {
+            // Best-effort cleanup of the newly registered cell so a failed format/grow does not
+            // leave an unformatted orphan cell behind.
+            let grpc_path = self.control_socket.clone();
+            self.daemon.block_on(async move {
+                use cladefsd::control::proto::DropCellRequest;
+                let mut client = match cladefsd::control::connect(&grpc_path).await {
+                    Ok(c) => c,
+                    Err(cerr) => {
+                        log::warn!(
+                            "cladefs_fskit: failed to connect to {} to clean up failed XFS cell {cell_id}: {cerr:#}",
+                            grpc_path.display()
+                        );
+                        return;
+                    }
+                };
+                for attempt in 0..20u32 {
+                    match client
+                        .drop_cell(DropCellRequest { tenant: cell_id.tenant, cell: cell_id.id })
+                        .await
+                    {
+                        Ok(_) => return,
+                        Err(status)
+                            if cladefsd::control::errno(&status)
+                                == Some(cladefs_core::Errno::EBUSY)
+                                && attempt < 19 =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(status) => {
+                            log::warn!(
+                                "cladefs_fskit: DropCell({cell_id}) cleanup after format failure failed: {status}"
+                            );
+                            return;
+                        }
+                    }
+                }
+            });
+            return Err(err);
         }
 
-        use crate::backing::BlockBacking as _;
-        backing
-            .flush()
-            .with_context(|| format!("flushing formatted XFS cell {cell_id}"))?;
-        drop(backing);
-        drop(embedded);
         Ok(cell_id)
     }
 

@@ -160,12 +160,17 @@ private func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd
     return (kernel, lisafsd, cachePath)
 }
 
-/// Serializes all accesses to the in-process `CladefsDaemon` C handle so start, status polling,
-/// and drain-on-quit can never race or double-free.
+/// Manages the lifetime of the in-process `CladefsDaemon` C handle with fine-grained reference
+/// counting (`NSCondition`) so long-running `start()` and `createXfsCell()` calls run unlocked
+/// off the main thread while `status()` and `hasEverBooted` stay non-blocking and `stop()` waits
+/// for every in-flight operation before draining and freeing the handle.
 final class DaemonController: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.semistrict.cladefs.daemon")
+    private let cond = NSCondition()
     private var handle: OpaquePointer?
-    private var everBooted = false
+    private var inFlight: Int = 0
+    private var starting: Bool = false
+    private var stopping: Bool = false
+    private var everBooted: Bool = false
 
     struct Snapshot: Sendable {
         let running: Bool
@@ -174,41 +179,98 @@ final class DaemonController: @unchecked Sendable {
     }
 
     var hasEverBooted: Bool {
-        queue.sync { everBooted }
+        cond.lock()
+        defer { cond.unlock() }
+        return everBooted
+    }
+
+    private func borrowHandle() -> OpaquePointer? {
+        cond.lock()
+        defer { cond.unlock() }
+        guard !stopping, let h = handle else { return nil }
+        inFlight += 1
+        return h
+    }
+
+    private func releaseHandle() {
+        cond.lock()
+        inFlight -= 1
+        if inFlight == 0 {
+            cond.broadcast()
+        }
+        cond.unlock()
     }
 
     func start(configDir: String, socketDir: String, logPath: String) -> Result<Snapshot, NSError> {
-        queue.sync {
-            if let existing = handle {
-                return .success(readStatusLocked(existing))
-            }
-            var errBuf = [CChar](repeating: 0, count: 1024)
-            let started = configDir.withCString { cfgPtr in
-                socketDir.withCString { sockPtr in
-                    logPath.withCString { logPtr in
-                        cladefs_daemon_start(cfgPtr, sockPtr, logPtr, &errBuf, errBuf.count)
-                    }
+        cond.lock()
+        if let existing = handle, !stopping {
+            inFlight += 1
+            cond.unlock()
+            defer { releaseHandle() }
+            return .success(readStatus(existing))
+        }
+        if starting || stopping {
+            cond.unlock()
+            return .failure(NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(EBUSY),
+                userInfo: [NSLocalizedDescriptionKey: "CladeFS service is transitioning state"]
+            ))
+        }
+        starting = true
+        cond.unlock()
+
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let started = configDir.withCString { cfgPtr in
+            socketDir.withCString { sockPtr in
+                logPath.withCString { logPtr in
+                    cladefs_daemon_start(cfgPtr, sockPtr, logPtr, &errBuf, errBuf.count)
                 }
             }
-            guard let started else {
-                let msg = String(cString: errBuf)
-                return .failure(NSError(
-                    domain: NSPOSIXErrorDomain,
-                    code: Int(EIO),
-                    userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to start cladefsd" : msg]
-                ))
-            }
-            handle = started
-            everBooted = true
-            return .success(readStatusLocked(started))
         }
+
+        guard let started else {
+            cond.lock()
+            starting = false
+            cond.broadcast()
+            cond.unlock()
+            let msg = String(cString: errBuf)
+            return .failure(NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(EIO),
+                userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to start cladefsd" : msg]
+            ))
+        }
+
+        cond.lock()
+        if stopping {
+            // App quit while daemon was booting: drain immediately without publishing the handle.
+            starting = false
+            cond.broadcast()
+            cond.unlock()
+            var stopErr = [CChar](repeating: 0, count: 512)
+            _ = cladefs_daemon_stop(started, 5, &stopErr, stopErr.count)
+            return .failure(NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(ECANCELED),
+                userInfo: [NSLocalizedDescriptionKey: "CladeFS service stopped during startup"]
+            ))
+        }
+        handle = started
+        everBooted = true
+        starting = false
+        inFlight += 1
+        cond.broadcast()
+        cond.unlock()
+
+        defer { releaseHandle() }
+        return .success(readStatus(started))
     }
 
     func status() -> Snapshot? {
-        queue.sync {
-            guard let h = handle else { return nil }
-            return readStatusLocked(h)
-        }
+        guard let h = borrowHandle() else { return nil }
+        defer { releaseHandle() }
+        return readStatus(h)
     }
 
     func createXfsCell(
@@ -217,56 +279,72 @@ final class DaemonController: @unchecked Sendable {
         lisafsdPath: String,
         wasmCachePath: String
     ) -> Result<String, NSError> {
-        queue.sync {
-            guard let h = handle else {
-                return .failure(NSError(
-                    domain: NSPOSIXErrorDomain,
-                    code: Int(ENOTCONN),
-                    userInfo: [NSLocalizedDescriptionKey: "CladeFS service is not running"]
-                ))
-            }
-            var cellBuf = [CChar](repeating: 0, count: 128)
-            var errBuf = [CChar](repeating: 0, count: 1024)
-            let rc: Int32 = kernelPath.withCString { kPtr in
-                lisafsdPath.withCString { lPtr in
-                    wasmCachePath.withCString { cPtr in
-                        cladefs_daemon_create_xfs_cell(
-                            h,
-                            0,
-                            capacityBytes,
-                            kPtr,
-                            lPtr,
-                            cPtr,
-                            &cellBuf,
-                            cellBuf.count,
-                            &errBuf,
-                            errBuf.count
-                        )
-                    }
+        guard let h = borrowHandle() else {
+            return .failure(NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(ENOTCONN),
+                userInfo: [NSLocalizedDescriptionKey: "CladeFS service is not running"]
+            ))
+        }
+        defer { releaseHandle() }
+
+        var cellBuf = [CChar](repeating: 0, count: 128)
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let rc: Int32 = kernelPath.withCString { kPtr in
+            lisafsdPath.withCString { lPtr in
+                wasmCachePath.withCString { cPtr in
+                    cladefs_daemon_create_xfs_cell(
+                        h,
+                        0,
+                        capacityBytes,
+                        kPtr,
+                        lPtr,
+                        cPtr,
+                        &cellBuf,
+                        cellBuf.count,
+                        &errBuf,
+                        errBuf.count
+                    )
                 }
             }
-            if rc != 0 {
-                let msg = String(cString: errBuf)
-                return .failure(NSError(
-                    domain: NSPOSIXErrorDomain,
-                    code: Int(rc),
-                    userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to create XFS cell" : msg]
-                ))
-            }
-            return .success(String(cString: cellBuf))
         }
+        if rc != 0 {
+            let msg = String(cString: errBuf)
+            return .failure(NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(rc),
+                userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to create XFS cell" : msg]
+            ))
+        }
+        return .success(String(cString: cellBuf))
     }
 
-    func stop(timeoutSecs: UInt64 = 10) {
-        queue.sync {
-            guard let h = handle else { return }
-            handle = nil
-            var errBuf = [CChar](repeating: 0, count: 512)
-            _ = cladefs_daemon_stop(h, timeoutSecs, &errBuf, errBuf.count)
+    @discardableResult
+    func stop(timeoutSecs: UInt64 = 10) -> Result<Void, NSError> {
+        cond.lock()
+        stopping = true
+        while inFlight > 0 || starting {
+            cond.wait()
         }
+        let h = handle
+        handle = nil
+        cond.unlock()
+
+        guard let h else { return .success(()) }
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let rc = cladefs_daemon_stop(h, timeoutSecs, &errBuf, errBuf.count)
+        if rc != 0 {
+            let msg = String(cString: errBuf)
+            return .failure(NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(rc),
+                userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "CladeFS daemon did not drain cleanly" : msg]
+            ))
+        }
+        return .success(())
     }
 
-    private func readStatusLocked(_ h: OpaquePointer) -> Snapshot {
+    private func readStatus(_ h: OpaquePointer) -> Snapshot {
         var st = CladefsDaemonStatus(serving: false, part_cache_bytes: 0)
         var bucketBuf = [CChar](repeating: 0, count: 512)
         _ = cladefs_daemon_status(h, &st, &bucketBuf, bucketBuf.count)
@@ -390,7 +468,9 @@ final class CladeFSModel: ObservableObject {
     }
 
     nonisolated func stopServiceSync() {
-        daemonController.stop(timeoutSecs: 10)
+        if case .failure(let err) = daemonController.stop(timeoutSecs: 10) {
+            fputs("CladeFS: daemon drain warning on exit: \(err.localizedDescription)\n", stderr)
+        }
     }
 
     func syncServiceStatus() {
@@ -511,17 +591,30 @@ final class CladeFSModel: ObservableObject {
         }
     }
 
-    /// Cleanly drains the in-process daemon and relaunches `CladeFS.app` so `cladefsd`'s single
-    /// process-wide memory governor restarts cleanly (same model as Docker Desktop / OrbStack).
+    /// Cleanly drains the in-process daemon, waits for this process to exit, and relaunches
+    /// `CladeFS.app` so `cladefsd`'s single process-wide memory governor starts fresh without ever
+    /// overlapping locks, disks, or sockets with the exiting process.
     func restartApp() {
         let bundlePath = Bundle.main.bundleURL.path
+        let pid = ProcessInfo.processInfo.processIdentifier
         let controller = daemonController
         serviceState = .starting
         DispatchQueue.global(qos: .userInitiated).async {
-            controller.stop(timeoutSecs: 10)
+            if case .failure(let err) = controller.stop(timeoutSecs: 10) {
+                Task { @MainActor in
+                    self.serviceState = .failed("Drain failed before restart: \(err.localizedDescription)")
+                }
+                return
+            }
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            proc.arguments = ["-n", bundlePath]
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = [
+                "-c",
+                "while kill -0 \"$1\" 2>/dev/null; do sleep 0.05; done; exec /usr/bin/open -n \"$2\"",
+                "cladefs-relaunch",
+                String(pid),
+                bundlePath,
+            ]
             do {
                 try proc.run()
             } catch {
@@ -897,11 +990,11 @@ struct CreateXfsCellView: View {
     private var resolvedBytes: UInt64? {
         let custom = customSizeText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty {
-            guard let gib = Double(custom), gib.isFinite, gib >= 0.3, gib <= 16_384 else {
+            guard let gib = Double(custom), gib.isFinite, gib >= 0.3, gib <= 64 else {
                 return nil
             }
             let mib = UInt64((gib * 1024.0).rounded())
-            return max(mib, 300) * 1024 * 1024
+            return min(max(mib, 300), 64 * 1024) * 1024 * 1024
         }
         return UInt64(selectedPresetGiB) * 1024 * 1024 * 1024
     }
@@ -923,7 +1016,7 @@ struct CreateXfsCellView: View {
                 .pickerStyle(.segmented)
                 .disabled(!customSizeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
 
-                TextField("Custom size in GiB (optional, ≥ 0.3)", text: $customSizeText, prompt: Text("e.g. 64"))
+                TextField("Custom size in GiB (optional, 0.3–64)", text: $customSizeText, prompt: Text("e.g. 16"))
                     .disabled(isCreating)
 
                 Toggle("Mount immediately in Finder", isOn: $mountImmediately)
@@ -954,7 +1047,7 @@ struct CreateXfsCellView: View {
 
                 Button(mountImmediately ? "Create & Mount" : "Create") {
                     guard let bytes = resolvedBytes else {
-                        errorMessage = "Enter a valid size between 0.3 and 16384 GiB."
+                        errorMessage = "Enter a valid size between 0.3 and 64 GiB."
                         return
                     }
                     errorMessage = nil
