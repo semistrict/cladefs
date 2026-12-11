@@ -327,7 +327,6 @@ fn grow_xfs_to_device(dev: &std::path::Path, target: &std::path::Path) -> std::i
     const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12, 114, size_t)
     const XFS_IOC_FSGEOMETRY_V1: u32 = 0x8070_5864; // _IOR('X', 100, struct xfs_fsop_geom_v1)
     const XFS_IOC_FSGROWFSDATA: u32 = 0x4010_586e; // _IOW('X', 110, struct xfs_growfs_data)
-    const XFS_MIN_AG_BLOCKS: u64 = 64;
 
     #[repr(C)]
     #[allow(dead_code)]
@@ -399,21 +398,16 @@ fn grow_xfs_to_device(dev: &std::path::Path, target: &std::path::Path) -> std::i
         return Err(std::io::Error::last_os_error());
     }
 
-    if geo.blocksize == 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-    }
-    let mut newblocks = dev_bytes / u64::from(geo.blocksize);
-    let agblocks = u64::from(geo.agblocks);
-    if agblocks > 0 {
-        let rem = newblocks % agblocks;
-        if rem > 0 && rem < XFS_MIN_AG_BLOCKS {
-            // Linux XFS cannot create a trailing allocation group smaller than XFS_MIN_AG_BLOCKS.
-            newblocks -= rem;
-        }
-    }
-    if newblocks <= geo.datablocks {
+    let Some(newblocks) = cladefs_lisafs_guest::compute_growfs_target_blocks(
+        dev_bytes,
+        geo.blocksize,
+        geo.datablocks,
+        geo.agblocks,
+    )
+    .map_err(std::io::Error::from_raw_os_error)?
+    else {
         return Ok(());
-    }
+    };
 
     let req = XfsGrowfsData { newblocks, imaxpct: geo.imaxpct };
     // SAFETY: `mnt_fd` is a valid writable XFS mountpoint fd and `&req` matches `xfs_growfs_data`.

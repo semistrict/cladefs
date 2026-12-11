@@ -523,6 +523,7 @@ fn run_vm_thread(
     let mut cmds = Vec::new();
     let mut stop_reply: Option<(bool, mpsc::Sender<Result<Option<ExitResult>>>)> = None;
     let mut stop_commit_denied: Option<anyhow::Error> = None;
+    let mut cache_save_thread: Option<thread::JoinHandle<()>> = None;
 
     loop {
         // 1. Drain incoming host commands.
@@ -560,22 +561,39 @@ fn run_vm_thread(
                     if let Some(cache) = wasm_cache.as_mut()
                         && !cache.used_cache
                         && !cache.saved
+                        && cache_save_thread.is_none()
                         && !cache.path.exists()
                     {
                         match module.serialize() {
                             Ok(serialized) if !serialized.is_empty() => {
-                                if let Err(err) = wasm_cache::save(
-                                    &cache.path,
-                                    cache.key,
-                                    v8_wasm::v8_version(),
-                                    &serialized,
+                                // Only `module.serialize()` needs the V8 isolate thread; move
+                                // SHA-256 hashing, disk write, `sync_all`, and atomic rename to a
+                                // helper thread so the guest does not stall on first-request boot.
+                                let path = cache.path.clone();
+                                let key = cache.key;
+                                let v8_ver = v8_wasm::v8_version().to_owned();
+                                cache.saved = true;
+                                match thread::Builder::new().name("wasm-cache-save".into()).spawn(
+                                    move || {
+                                        if let Err(err) =
+                                            wasm_cache::save(&path, key, &v8_ver, &serialized)
+                                        {
+                                            log::warn!(
+                                                "unkernel_host: failed to write wasm cache {}: {err}",
+                                                path.display()
+                                            );
+                                        }
+                                    },
                                 ) {
-                                    log::warn!(
-                                        "unkernel_host: failed to write wasm cache {}: {err}",
-                                        cache.path.display()
-                                    );
-                                } else {
-                                    cache.saved = true;
+                                    Ok(handle) => {
+                                        cache_save_thread = Some(handle);
+                                    }
+                                    Err(err) => {
+                                        cache.saved = false;
+                                        log::warn!(
+                                            "unkernel_host: failed to spawn wasm cache writer thread: {err}"
+                                        );
+                                    }
                                 }
                             }
                             Ok(_) => {}
@@ -740,6 +758,11 @@ fn run_vm_thread(
         st.dax.close_all(&st.mem, commit_on_close)
     };
     let final_exit = state_rc.borrow().exit_result.clone();
+    if let Some(handle) = cache_save_thread.take() {
+        // Wait for the background wasm-cache writer before VM thread exit so short-lived
+        // sandboxes and tests observe the published cache file deterministically.
+        let _ = handle.join();
+    }
     if let Some(cache) = wasm_cache
         && !cache.used_cache
         && !cache.saved

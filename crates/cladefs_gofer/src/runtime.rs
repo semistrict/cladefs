@@ -7,7 +7,9 @@
 //! `/mnt/cell`, uploads and starts `cladefs-lisafsd --shared-session` over `AF_VSOCK`, and
 //! provides a [`VsockRpcBackend`] for [`crate::transport`].
 
-use crate::external_dax::{DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, ExternalDaxDisk};
+use crate::external_dax::{
+    DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, DaxRuntimeStats, ExternalDaxDisk,
+};
 use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats};
 use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
 use anyhow::{Context, Result, bail, ensure};
@@ -211,6 +213,11 @@ impl GoferVm {
     /// Returns cold-boot stage timing and cache telemetry for this VM instance.
     pub fn boot_stats(&self) -> GoferBootStats {
         self.boot_stats
+    }
+
+    /// Returns live DAX reclaim and commit counters when backed by [`ExternalDaxDisk`].
+    pub fn dax_stats(&self) -> Option<DaxRuntimeStats> {
+        self.dax_reader.as_ref().and_then(|r| r.dax_stats())
     }
 
     /// Returns an [`RpcBackend`] that opens `AF_VSOCK` streams to `cladefs-lisafsd` inside this VM.
@@ -697,6 +704,32 @@ mod tests {
         (decoded.mid, body)
     }
 
+    fn find_artifact(rel_paths: &[&str]) -> Option<PathBuf> {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        for var in ["RUNFILES_DIR", "TEST_SRCDIR"] {
+            if let Ok(dir) = std::env::var(var) {
+                let d = PathBuf::from(dir);
+                bases.push(d.join("_main"));
+                bases.push(d);
+            }
+        }
+        for base in &bases {
+            for rel in rel_paths {
+                let p = base.join(rel);
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+        for rel in rel_paths {
+            let p = PathBuf::from(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     fn resolve_unkernel_artifacts() -> Option<(PathBuf, Option<PathBuf>, PathBuf)> {
         let (kernel, initrd) = if let Ok(k) = std::env::var("UNKERNEL_KERNEL") {
             let p = PathBuf::from(k);
@@ -707,15 +740,13 @@ mod tests {
                 std::env::var("UNKERNEL_INITRD").ok().map(PathBuf::from).filter(|p| p.exists());
             (p, initrd)
         } else {
-            let k = [
+            // Only pick up the Bazel-built DAX kernel (which includes `gpl/patches/` such as
+            // `KWDAX_F_ATOMIC_COMMIT` fsync coalescing), never an unpatched `vendor/build` image.
+            let k = find_artifact(&[
+                "gpl/out/vmlinux-dax/vmlinux",
                 "bazel-bin/gpl/out/vmlinux-dax/vmlinux",
                 "../../bazel-bin/gpl/out/vmlinux-dax/vmlinux",
-                "gpl/unkernel/vendor/build/kernel-dax/vmlinux",
-                "../../gpl/unkernel/vendor/build/kernel-dax/vmlinux",
-            ]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())?;
+            ])?;
             (k, None)
         };
 
@@ -724,13 +755,11 @@ mod tests {
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .or_else(|| {
-                [
+                find_artifact(&[
+                    "crates/cladefs_lisafs_guest/cladefs-lisafsd",
                     "bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd",
                     "../../bazel-bin/crates/cladefs_lisafs_guest/cladefs-lisafsd",
-                ]
-                .into_iter()
-                .map(PathBuf::from)
-                .find(|p| p.exists())
+                ])
             })?;
         Some((kernel, initrd, lisafsd))
     }
@@ -782,10 +811,16 @@ mod tests {
     /// - 17008: single-commit `fsync` + host `FIEMAP` direct-read bypass on reopen.
     #[test]
     fn gofer_vm_grow_reclaim_cache_and_fsync_e2e() {
+        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
         if !v8_wasm::is_available() {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but v8_wasm is not linked");
             return;
         }
         let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
+            assert!(
+                !required,
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+            );
             eprintln!(
                 "skipping GoferVm E2E test: unkernel DAX kernel or cladefs-lisafsd not found"
             );
@@ -795,6 +830,7 @@ mod tests {
             .into_iter()
             .find(|bin| Command::new(bin).arg("-V").output().is_ok());
         let Some(mkfs_xfs) = mkfs_xfs else {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
             eprintln!("skipping GoferVm E2E test: mkfs.xfs not installed");
             return;
         };
@@ -902,6 +938,52 @@ mod tests {
             w.fd_array(&[open_fd]).unwrap();
             let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
             assert_eq!(mid, MID_FSYNC);
+
+            // Verify #17007: private DAX reclaim actually ran and kept retained private pages
+            // within the configured 32 MiB cap.
+            let dax_after_burst = gofer_vm.dax_stats().expect("ExternalDaxDisk stats available");
+            eprintln!("gofer_vm E2E dax_stats after 48 MiB write burst: {dax_after_burst:?}");
+            assert!(
+                dax_after_burst.reclaimed_pages > 0,
+                "expected private DAX reclaim to evict pages after 48 MiB burst (> 32 MiB cap), got {dax_after_burst:?}"
+            );
+            let retained_bytes =
+                dax_after_burst.private_pages.saturating_mul(dax_after_burst.host_page_size);
+            assert!(
+                retained_bytes <= vm_cfg.dax_private_mib * 1024 * 1024,
+                "expected retained private DAX bytes ({retained_bytes}) <= {} MiB",
+                vm_cfg.dax_private_mib
+            );
+
+            // Verify #17008: in-place 4 KiB overwrite + fsync executes exactly ONE host commit per
+            // fsync (KWDAX_F_ATOMIC_COMMIT coalescing REQ_PREFLUSH | REQ_FUA), not two.
+            let commits_before = gofer_vm.dax_stats().unwrap().commits;
+            let small_page = vec![0xA5u8; 4096];
+            let fsync_base_off = (chunk_len / 2) as u64;
+            let fsync_iters = 8u64;
+            for i in 0..fsync_iters {
+                let mut w = Writer::with_capacity(20 + 4096);
+                w.u64(fsync_base_off + i * 4096);
+                w.u64(open_fd);
+                w.u32(4096);
+                w.bytes(&small_page);
+                let (mid, _) = send_lisafs_sock(&mut client, MID_PWRITE, w.as_slice());
+                assert_eq!(mid, MID_PWRITE);
+
+                let mut w = Writer::new();
+                w.fd_array(&[open_fd]).unwrap();
+                let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+                assert_eq!(mid, MID_FSYNC);
+            }
+            let commits_after = gofer_vm.dax_stats().unwrap().commits;
+            let commit_delta = commits_after.saturating_sub(commits_before);
+            eprintln!(
+                "gofer_vm E2E fsync commit count: {commit_delta} commits across {fsync_iters} fsyncs"
+            );
+            assert_eq!(
+                commit_delta, fsync_iters,
+                "expected 1 host commit per fsync with KWDAX_F_ATOMIC_COMMIT, got {commit_delta} for {fsync_iters} fsyncs"
+            );
 
             // Spot-check early chunk (reclaimed and re-faulted from cladefsd) and last chunk.
             for idx in [0u64, 1, (total_bytes / chunk_len - 1) as u64] {

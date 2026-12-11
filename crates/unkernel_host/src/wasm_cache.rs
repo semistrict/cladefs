@@ -18,10 +18,18 @@
 //! **Concurrency (board 17010):** multiple `cladefs-gofer` processes (including ones in separate
 //! Linux PID namespaces) may safely share a single `--wasm-cache` file path:
 //! - Writers create a uniquely named sibling temp file using OS random entropy and `O_CREAT|O_EXCL`
-//!   (`create_new(true)`), write and `sync_all()` it, then atomically `rename()` it into place.
+//!   (`create_new(true)`, mode `0o644` on Unix so a permissive umask never creates a world-writable
+//!   cache), write and `sync_all()` it, then atomically `rename()` it into place.
 //! - Concurrent readers see either the previous complete inode or the newly renamed complete inode
 //!   (never a partial write), and any corrupt/half-written file left externally is rejected by the
 //!   header and SHA-256 payload digest and cleanly falls back to compilation.
+//!
+//! **Trust boundary:** the cache holds V8-serialized native machine code that every reader maps and
+//! executes; the SHA-256 digest detects accidental corruption, not malicious tampering by another
+//! writer. Do **not** share a writable `--wasm-cache` path across mutually untrusted gofers. On
+//! multi-tenant hosts, pre-warm the cache file once from a trusted host process in a root-owned
+//! directory and mount it read-only into per-sandbox gofers (or give each trust domain its own
+//! cache path).
 
 use sha2::{Digest as _, Sha256};
 use std::collections::hash_map::RandomState;
@@ -158,7 +166,15 @@ fn create_unique_tmp(parent: &Path, file_name: &str) -> io::Result<(PathBuf, std
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let nonce = random_u64();
         let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nonce:016x}.{seq}"));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Never create a world-writable native-code cache even when callers clear umask(0).
+            opts.mode(0o644);
+        }
+        match opts.open(&tmp_path) {
             Ok(f) => return Ok((tmp_path, f)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),

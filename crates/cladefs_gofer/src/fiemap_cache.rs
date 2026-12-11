@@ -146,6 +146,11 @@ impl ExtentMap {
 enum CacheState {
     Unloaded,
     Cached(ExtentMap),
+    /// Global extent budget rejected this file's `needed`-extent map; do not re-fetch FIEMAP until
+    /// `total_extents + needed <= MAX_TOTAL_CACHED_EXTENTS` (or the inode is mutated).
+    BudgetRejected {
+        needed: usize,
+    },
     Unbypassable,
 }
 
@@ -178,9 +183,8 @@ impl InodeSlot {
 
 impl Drop for InodeSlot {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.cache.write()
-            && let CacheState::Cached(old) = std::mem::replace(&mut *cache, CacheState::Unloaded)
-        {
+        let cache = self.cache.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let CacheState::Cached(old) = std::mem::replace(cache, CacheState::Unloaded) {
             self.total_extents.fetch_sub(old.extents.len(), Ordering::AcqRel);
         }
     }
@@ -373,26 +377,29 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
         }
 
         let _io = meta.slot.io_lock.read().unwrap_or_else(|e| e.into_inner());
-        let needs_load = matches!(
-            *meta.slot.cache.read().unwrap_or_else(|e| e.into_inner()),
-            CacheState::Unloaded
-        );
-        if needs_load {
-            if self.session.total_extents.load(Ordering::Acquire) >= MAX_TOTAL_CACHED_EXTENTS {
-                drop(_io);
-                self.session.pread_guest_fallbacks.fetch_add(1, Ordering::Relaxed);
-                return self.inner.call(MID_PREAD, payload);
+        let needs_load = match *meta.slot.cache.read().unwrap_or_else(|e| e.into_inner()) {
+            CacheState::Unloaded => {
+                self.session.total_extents.load(Ordering::Acquire) < MAX_TOTAL_CACHED_EXTENTS
             }
+            CacheState::BudgetRejected { needed } => self
+                .session
+                .total_extents
+                .load(Ordering::Acquire)
+                .checked_add(needed)
+                .is_some_and(|total| total <= MAX_TOTAL_CACHED_EXTENTS),
+            CacheState::Cached(_) | CacheState::Unbypassable => false,
+        };
+        if needs_load {
             let loaded = self.fetch_full_fiemap(fd_id, meta.inode)?;
             let mut cache = meta.slot.cache.write().unwrap_or_else(|e| e.into_inner());
-            if matches!(*cache, CacheState::Unloaded) {
+            if matches!(*cache, CacheState::Unloaded | CacheState::BudgetRejected { .. }) {
                 *cache = match loaded {
                     Some(map) => {
                         let count = map.extents.len();
                         if try_reserve_extents(&self.session.total_extents, count) {
                             CacheState::Cached(map)
                         } else {
-                            CacheState::Unloaded
+                            CacheState::BudgetRejected { needed: count }
                         }
                     }
                     None => CacheState::Unbypassable,
@@ -825,4 +832,137 @@ fn read_via_extents(
     }
 
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cladefs_lisafs_guest::wire::FiemapExtentWire;
+
+    struct DummyReader;
+    impl DaxHostReader for DummyReader {
+        fn read_disk_bytes(&self, _disk_off: u64, out: &mut [u8]) -> io::Result<()> {
+            out.fill(0x5a);
+            Ok(())
+        }
+    }
+
+    struct MockChannel {
+        extents_per_file: usize,
+        fiemap_calls: usize,
+        pread_calls: usize,
+    }
+
+    impl RpcChannel for MockChannel {
+        fn call(&mut self, mid: Mid, _payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+            match mid {
+                MID_INTERNAL_FIEMAP => {
+                    self.fiemap_calls += 1;
+                    let mut exts = Vec::with_capacity(self.extents_per_file);
+                    for i in 0..self.extents_per_file {
+                        let flags =
+                            if i + 1 == self.extents_per_file { FIEMAP_EXTENT_LAST } else { 0 };
+                        exts.push(FiemapExtentWire {
+                            logical: (i as u64) * 4096,
+                            physical: (i as u64) * 4096,
+                            length: 4096,
+                            flags,
+                        });
+                    }
+                    let resp = FiemapResp {
+                        dev_major: 1,
+                        dev_minor: 0,
+                        ino: 42,
+                        file_size: (self.extents_per_file as u64) * 4096,
+                        complete: true,
+                        extents: exts,
+                    };
+                    let mut w = Writer::new();
+                    resp.encode(&mut w).unwrap();
+                    Ok((MID_INTERNAL_FIEMAP, w.into_vec()))
+                }
+                MID_PREAD => {
+                    self.pread_calls += 1;
+                    let mut w = Writer::new();
+                    w.u64(4096);
+                    w.bytes(&[0x33u8; 4096]);
+                    Ok((MID_PREAD, w.into_vec()))
+                }
+                other => Ok((other, Vec::new())),
+            }
+        }
+    }
+
+    #[test]
+    fn budget_rejected_inode_does_not_refetch_fiemap_until_budget_frees() {
+        let session = FiemapSessionState::new(Arc::new(DummyReader));
+        let key = InodeKey { dev_major: 1, dev_minor: 0, ino: 42 };
+        session.record_fd(7, key, FdKind::Open { readable: true }, true);
+
+        // Leave room for only 2 extents globally while the file has 4.
+        session.total_extents.store(MAX_TOTAL_CACHED_EXTENTS - 2, Ordering::Release);
+
+        let mut ch = FiemapInterceptChannel::new(
+            MockChannel { extents_per_file: 4, fiemap_calls: 0, pread_calls: 0 },
+            Arc::clone(&session),
+        );
+        let mut req = Writer::new();
+        req.u64(0);
+        req.u64(7);
+        req.u32(4096);
+        req.u32(0);
+
+        // First PRead fetches FIEMAP once, gets budget-rejected, and falls back to guest PRead.
+        let (mid, _) = ch.call(MID_PREAD, req.as_slice()).unwrap();
+        assert_eq!(mid, MID_PREAD);
+        assert_eq!(ch.inner.fiemap_calls, 1);
+        assert_eq!(ch.inner.pread_calls, 1);
+
+        // Repeated PReads while budget is still tight must NOT re-fetch FIEMAP.
+        for _ in 0..5 {
+            let (mid, _) = ch.call(MID_PREAD, req.as_slice()).unwrap();
+            assert_eq!(mid, MID_PREAD);
+        }
+        assert_eq!(ch.inner.fiemap_calls, 1, "BudgetRejected inode must not thrash FIEMAP");
+        assert_eq!(ch.inner.pread_calls, 6);
+
+        // Free enough budget for the 4 extents -> next PRead caches and bypasses directly.
+        session.total_extents.store(MAX_TOTAL_CACHED_EXTENTS - 4, Ordering::Release);
+        let (mid, body) = ch.call(MID_PREAD, req.as_slice()).unwrap();
+        assert_eq!(mid, MID_PREAD);
+        assert_eq!(ch.inner.fiemap_calls, 2);
+        assert_eq!(ch.inner.pread_calls, 6);
+        assert_eq!(&body[8..12], &[0x5a; 4]);
+    }
+
+    #[test]
+    fn poisoned_inode_slot_drop_releases_extent_budget() {
+        let total = Arc::new(AtomicUsize::new(10));
+        let slot = Arc::new(InodeSlot::new(Arc::clone(&total)));
+        slot.set_cache_state(CacheState::Cached(ExtentMap {
+            file_size: 40960,
+            extents: vec![
+                CachedExtent {
+                    logical: 0,
+                    physical: 0,
+                    length: 4096,
+                    unwritten: false,
+                    shared: false,
+                };
+                10
+            ],
+        }));
+
+        // Poison the RwLock on a helper thread.
+        let slot_clone = Arc::clone(&slot);
+        let _ = std::thread::spawn(move || {
+            let _guard = slot_clone.cache.write().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(slot.cache.is_poisoned());
+
+        drop(slot);
+        assert_eq!(total.load(Ordering::Acquire), 0);
+    }
 }

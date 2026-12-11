@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Native Bazel targets for building unkernel's Wasm64 DAX kernel hermetically (board 17009)
+"""Native Bazel targets for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009)
 without modifying the `gpl/unkernel` git submodule."""
 
 load(

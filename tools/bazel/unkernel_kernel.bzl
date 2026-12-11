@@ -2,13 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Native Bazel rules for building unkernel's Wasm64 DAX kernel hermetically (board 17009).
+"""Native Bazel rules for building unkernel's Wasm64 DAX kernel with pinned toolchains (board 17009).
 
 Splits the build into three independently cached Bazel actions:
-1. `unkernel_wasm_ld`: builds patched LLVM 22.1.8 `wasm-ld` (`lld`) from `@unkernel_llvm_src`.
-2. `unkernel_kwemu`: builds `libkwemu.a` (`-Dkwemu-jit=true`) using `@unkernel_zig`.
+1. `unkernel_wasm_ld`: builds patched LLVM 22.1.8 `wasm-ld` (`lld`) from `@unkernel_llvm_src` using
+   pinned `@unkernel_llvm_toolchain`, `@unkernel_cmake`, and `@unkernel_ninja`.
+2. `unkernel_kwemu`: builds `libkwemu.a` (`-Dkwemu-jit=true`) using pinned `@unkernel_zig`.
 3. `unkernel_dax_kernel`: builds the Wasm64 `vmlinux` (`kw_defconfig` + `kw_dax.config`) from
-   `@unkernel_linux`, `gpl/unkernel/kernel/patches/linux/`, and `gpl/patches/`.
+   pinned `@unkernel_linux`, `gpl/unkernel/kernel/patches/linux/`, and `gpl/patches/`.
+
+Standard Linux kbuild host utilities (`make`, `gcc`, `patch`, `flex`, `bison`, `bc`, `perl`,
+`awk`, `tar`) are still taken from the host environment and verified up front before compiling.
 """
 
 _KERNEL_BUILD_DATE = "2026-04-08T00:00:00Z"
@@ -16,11 +20,17 @@ _KERNEL_BUILD_DATE = "2026-04-08T00:00:00Z"
 def _unkernel_wasm_ld_impl(ctx):
     out_lld = ctx.actions.declare_file("out/wasm-ld")
     clang_bin = ctx.file.clang_bin
+    cmake_bin = ctx.file.cmake_bin
+    ninja_bin = ctx.file.ninja_bin
     tc_root = clang_bin.dirname[:-len("/bin")]
     patch_paths = sorted([f.path for f in ctx.files.patches])
     patch_list = " ".join(['"$root/{}"'.format(p) for p in patch_paths])
 
     cmd = """set -euo pipefail
+for tool in patch tar; do
+    command -v "$tool" >/dev/null 2>&1 || {{ echo "missing required host build tool: $tool" >&2; exit 1; }}
+done
+
 root="$PWD"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -35,10 +45,14 @@ for p in {patch_list}; do
 done
 
 tc="$root/{tc_root}"
+cmake_bin="$root/{cmake_bin}"
+ninja_bin="$root/{ninja_bin}"
 export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
+export PATH="$tc/bin:$(dirname "$cmake_bin"):$(dirname "$ninja_bin"):$PATH"
 jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 
-cmake -G Ninja -S "$src/llvm" -B "$bld" \\
+"$cmake_bin" -G Ninja -S "$src/llvm" -B "$bld" \\
+    -DCMAKE_MAKE_PROGRAM="$ninja_bin" \\
     -DCMAKE_BUILD_TYPE=Release \\
     -DLLVM_ENABLE_PROJECTS=lld \\
     -DLLVM_TARGETS_TO_BUILD=WebAssembly \\
@@ -52,20 +66,24 @@ cmake -G Ninja -S "$src/llvm" -B "$bld" \\
     -DLLVM_ENABLE_ZSTD=OFF \\
     -DLLVM_ENABLE_LIBXML2=OFF
 
-ninja -C "$bld" -j"$jobs" lld
+"$ninja_bin" -C "$bld" -j"$jobs" lld
 cp "$bld/bin/lld" "$root/{out_lld}"
 chmod 755 "$root/{out_lld}"
 """.format(
         llvm_tar = ctx.file.llvm_archive.path,
         patch_list = patch_list,
         tc_root = tc_root,
+        cmake_bin = cmake_bin.path,
+        ninja_bin = ninja_bin.path,
         out_lld = out_lld.path,
     )
 
     ctx.actions.run_shell(
-        inputs = ctx.files.patches + ctx.files.llvm_toolchain + [
+        inputs = ctx.files.patches + ctx.files.llvm_toolchain + ctx.files.cmake_files + [
             ctx.file.llvm_archive,
             clang_bin,
+            cmake_bin,
+            ninja_bin,
         ],
         outputs = [out_lld],
         command = cmd,
@@ -92,8 +110,20 @@ unkernel_wasm_ld = rule(
             default = "@unkernel_llvm_toolchain//:bin/clang",
             allow_single_file = True,
         ),
+        "cmake_files": attr.label(
+            default = "@unkernel_cmake//:all",
+            allow_files = True,
+        ),
+        "cmake_bin": attr.label(
+            default = "@unkernel_cmake//:bin/cmake",
+            allow_single_file = True,
+        ),
+        "ninja_bin": attr.label(
+            default = "@unkernel_ninja//:ninja",
+            allow_single_file = True,
+        ),
     },
-    doc = "Builds unkernel's patched LLVM 22.1.8 wasm-ld linker hermetically.",
+    doc = "Builds unkernel's patched LLVM 22.1.8 wasm-ld linker using pinned LLVM, CMake, and Ninja.",
 )
 
 def _unkernel_kwemu_impl(ctx):
@@ -148,7 +178,7 @@ unkernel_kwemu = rule(
             allow_single_file = True,
         ),
     },
-    doc = "Builds unkernel's wasm64 libkwemu.a static archive with JIT enabled using hermetic Zig 0.16.0.",
+    doc = "Builds unkernel's wasm64 libkwemu.a static archive with JIT enabled using pinned Zig 0.16.0.",
 )
 
 def _unkernel_dax_kernel_impl(ctx):
@@ -160,6 +190,10 @@ def _unkernel_dax_kernel_impl(ctx):
     extra_patch_list = " ".join(['"$root/{}"'.format(p) for p in extra_patch_paths])
 
     cmd = """set -euo pipefail
+for tool in make gcc patch flex bison bc perl awk tar; do
+    command -v "$tool" >/dev/null 2>&1 || {{ echo "missing required host build tool: $tool" >&2; exit 1; }}
+done
+
 root="$PWD"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -303,5 +337,5 @@ unkernel_dax_kernel = rule(
             allow_single_file = True,
         ),
     },
-    doc = "Builds unkernel's Wasm64 DAX Linux kernel (vmlinux) hermetically (board 17009).",
+    doc = "Builds unkernel's Wasm64 DAX Linux kernel (vmlinux) with pinned LLVM/Zig toolchains (board 17009).",
 )

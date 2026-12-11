@@ -105,10 +105,10 @@ fn main() {
                      cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel PATH --lisafsd-bin PATH [--wasm-cache PATH] [--initrd PATH] [--memory-mib N] [--dax-private-mib N] [--read-only] (--listen PATH | --io-fd FD)\n  \
                      cladefs-gofer --root DIR [--read-only] (--listen PATH | --io-fd FD)\n\n\
                      options:\n  \
-                     --wasm-cache PATH      Shared V8 compiled Wasm cache file (atomic O_EXCL tmp + rename; safe across concurrent gofers and PID namespaces)\n  \
+                     --wasm-cache PATH      Shared V8 compiled Wasm cache file (atomic O_EXCL tmp + rename; safe across concurrent gofers in one trust domain; mount read-only when shared across untrusted sandboxes)\n  \
                      --memory-mib N         Guest RAM cap in MiB (default: 256)\n  \
                      --dax-private-mib N    Anonymous/private DAX page cap in MiB before reclaim (default: 64; 0 disables reclaim)\n\n\
-                     cgroup memory.max guidance: memory_mib + dax_private_mib + 256 MiB (e.g. 576 MiB at defaults)."
+                     cgroup memory.max guidance: memory_mib + dax_private_mib + 320 MiB (e.g. 640 MiB at defaults)."
                 );
                 std::process::exit(0);
             }

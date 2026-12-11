@@ -18,7 +18,7 @@ bazel build --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd
 # 2. Host gofer binary with in-process V8
 bazel build --config=release --config=v8 //crates/cladefs_gofer:cladefs-gofer
 
-# 3. unkernel Wasm64 DAX kernel (hermetic Bazel build — caches Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, and patched wasm-ld)
+# 3. unkernel Wasm64 DAX kernel (pinned, Bazel-cached build — caches Linux 7.3.4, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched wasm-ld)
 bazel build //gpl:unkernel-vmlinux-dax
 ```
 
@@ -43,9 +43,10 @@ Set `CLADEFS_GOFER_STATS=1` to log cold-boot stage timings (`vm_init_ms`, `guest
 
 Multiple concurrent `cladefs-gofer` processes — including per-sandbox gofers running in separate Linux PID namespaces — can safely share a single `--wasm-cache PATH` file:
 
-- **Atomic publish:** writes go to a uniquely named sibling temp file created with OS random entropy (`getrandom(2)`) and `O_CREAT | O_EXCL` (`create_new(true)`), flushed via `sync_all()`, and atomically moved into place with POSIX `rename()`.
+- **Atomic publish:** writes go to a uniquely named sibling temp file created with OS random entropy (`getrandom(2)`) and `O_CREAT | O_EXCL` (`create_new(true)`, mode `0o644`), flushed via `sync_all()`, and atomically moved into place with POSIX `rename()`.
 - **Tolerant readers:** concurrent readers see either the previous complete inode or the newly renamed complete inode (never a partial write). Every load validates the `CLDWASM1` header (`wire_sha256`, `wire_len`, `v8_version`) and the SHA-256 digest of the serialized native-code payload; any missing, truncated, corrupt, or mismatched cache file cleanly falls back to fresh V8 compilation.
-- **Early population:** the first cold gofer populates a missing cache file asynchronously right after guest readiness (not only on shutdown), so subsequent sandboxes on the same host hit the cache immediately even while the first sandbox stays running.
+- **Early background population:** the first cold gofer serializes the compiled module right after guest readiness and hashes/writes/fsyncs it on a background thread so subsequent sandboxes hit the cache immediately without stalling first-request latency on sandbox #1.
+- **Trust boundary:** the cache contains executable V8 native machine code; the SHA-256 detects corruption, not malicious overwrites. Do **not** share a writable cache directory across mutually untrusted gofers. On multi-tenant hosts, pre-warm the cache file once from a trusted host process in a root-owned directory (`0644`) and mount it read-only (`ro`) into per-sandbox gofers, or isolate cache paths per trust domain.
 
 ## Memory bounds and cgroup `memory.max` (board 17007)
 
@@ -55,15 +56,17 @@ Multiple concurrent `cladefs-gofer` processes — including per-sandbox gofers r
 | --- | ---: | --- |
 | Base process + V8 runtime + compiled `unkernel` Wasm + `WasmJitPool` | ~110–140 MiB | V8 JS heap capped at 64 MiB (`ConfigureDefaultsFromHeapSize`); Wasm code space ~50–80 MiB |
 | Guest RAM (`--memory-mib`) | 256 MiB | Demand-paged lazily (~15–40 MiB typical; hard ceiling = `--memory-mib`) |
-| Anonymous/private DAX pages (`--dax-private-mib`) | 64 MiB | Clean private COW/zero DAX pages are reclaimed back to `PROT_NONE` off the `fsync` path (re-faulted zero-copy from `cladefsd`'s shared read-only arenas on read); uncommitted dirty bursts past the cap flush and reclaim automatically (`0` disables reclaim) |
+| Anonymous/private DAX pages (`--dax-private-mib`) | 64 MiB | Combined clean private COW/zero + uncommitted dirty DAX bytes are bounded to `--dax-private-mib`: clean pages are reclaimed back to `PROT_NONE` off the `fsync` path first (re-faulted zero-copy from `cladefsd`'s shared read-only arenas on read), and uncommitted dirty bursts past the cap flush and reclaim down to 75% (`0` disables reclaim) |
 | DAX metadata (`state_table`, `dirty_list`, `commit_pfns`) | Lazy `alloc_zeroed` | Untouched disk capacity consumes 0 bytes RSS |
 | Host transport & caches (`flipcall` 4×1 MiB, `FIEMAP` cache <= 4 MiB, `cladefs_wire` 32 MiB transfer budget) | <= 48 MiB | Shared `cladefsd` arena pages are read-only file-backed mappings charged to `cladefsd`'s cgroup, not the gofer's |
 
 **Recommended host cgroup `memory.max`:**
 
 ```text
-memory.max >= memory_mib + dax_private_mib + 256 MiB
+memory.max >= memory_mib + dax_private_mib + 320 MiB
 ```
 
-- Default flags (`--memory-mib 256 --dax-private-mib 64`): **`memory.max = 576 MiB`** (or `640 MiB` with extra headroom).
-- Compact sandboxes (`--memory-mib 128 --dax-private-mib 64`): **`memory.max = 448 MiB`** (or `512 MiB` with extra headroom).
+The `320 MiB` overhead covers the ~140 MiB base V8/Wasm runtime, <= 48 MiB transport/FIEMAP caches, plus ~130 MiB of headroom for single-turn write bursts before reclaim runs, DAX metadata bookkeeping, and kernel page tables.
+
+- Default flags (`--memory-mib 256 --dax-private-mib 64`): **`memory.max = 640 MiB`**.
+- Compact sandboxes (`--memory-mib 128 --dax-private-mib 64`): **`memory.max = 512 MiB`**.

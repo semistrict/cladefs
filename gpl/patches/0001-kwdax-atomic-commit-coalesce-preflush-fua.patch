@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
 From: cladefs Authors <cladefs@semistrict.com>
 Subject: [PATCH] kwdax: coalesce REQ_PREFLUSH | REQ_FUA writes when host has atomic commits (board 17008)
 
@@ -7,6 +9,12 @@ transaction (as cladefs's BlockDevice does). Coalesce REQ_PREFLUSH | REQ_FUA
 write bios (such as XFS's iclog commit bio on fsync) into one copy + one
 atomic commit under the copying write lock instead of two back-to-back host
 commits, matching Firecracker's virtio_extent F_DISK driver.
+
+Note on host-initiated background commits (board 17007): the host may also
+flush dirty DAX pages between guest VM turns to bound private RSS without
+taking kwdax->copying. That is crash-safe under XFS (iclog records are CRC
+protected and Linux block semantics impose no multi-page atomicity before
+REQ_PREFLUSH/REQ_FUA); kwdax_commit_sync provides the guest barrier.
 
 ---
  drivers/block/kwdax.c | 21 +++++++++++++++++++++
