@@ -308,11 +308,3 @@ impl Msix {
         Ok(())
     }
 }
-
-#[cfg(test)]
-impl Msix {
-    /// Vector `v`'s eventfd, to see what was signalled.
-    pub(crate) fn irqfd(&self, v: usize) -> &EventFd {
-        &self.vectors[v].irqfd
-    }
-}

@@ -36,8 +36,6 @@
 //! vault's ciphertext. The service's documentation names no status for each refusal: they are
 //! mapped as its error codes say ([`refusal`]), not yet checked against the service itself.
 
-#[cfg(test)]
-use super::Kms;
 use super::background::Background;
 use super::http::{self, Unread};
 use super::retry::{self, Failed};

@@ -338,11 +338,6 @@ impl State {
         self.guest_cid
     }
 
-    #[cfg(test)]
-    pub(crate) fn connection_count(&self) -> usize {
-        self.conns.len()
-    }
-
     /// The header of a packet on connection `key`.
     fn header(&self, key: Key, op: Op) -> Header {
         Header {

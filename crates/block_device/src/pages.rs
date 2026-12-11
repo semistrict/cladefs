@@ -1322,12 +1322,6 @@ impl Pages {
         }
     }
 
-    /// How many of its tree's nodes it holds in memory: those read or written.
-    #[cfg(test)]
-    pub fn nodes_held(&self) -> usize {
-        self.tree.nodes.len()
-    }
-
     /// Sets the cached radix-tree node cap and immediately evicts excess nodes and pooled buffers
     /// (board 11677).
     pub fn set_max_nodes(&mut self, max_nodes: usize) {

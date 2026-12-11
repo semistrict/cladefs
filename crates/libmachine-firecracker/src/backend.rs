@@ -106,11 +106,6 @@ impl IntervalSet {
         self.0.clear();
     }
 
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     fn to_vec(&self) -> Vec<Range<u64>> {
         self.0.iter().map(|(&k, &v)| k..v).collect()
     }
@@ -441,43 +436,6 @@ impl BackendMemory {
             .map_err(|e| format!("writing the memory diff: {e}"))
     }
 
-    /// Records the current private/ballooned page digests after a `Full` file snapshot so later
-    /// `Diff` snapshots contain only pages modified afterwards. Holds `GuestRam`'s read lock
-    /// across the scan and refuses if any `Entry::None` hole is mapped (review 367 #2165).
-    #[cfg(test)]
-    pub(crate) fn snapshotted(&mut self) -> Result<(), String> {
-        let given_back = self.given_back();
-        let (_, digests) = self
-            .ram
-            .with_private_runs_if_fully_mapped(&given_back, |base, runs| {
-                // SAFETY: The microVM is paused, its devices held, and `GuestRam`'s read lock is
-                // held with no `Backing::None` holes.
-                unsafe { self.diffs.dirty(runs, base) }
-            })
-            .map_err(|e| e.to_string())?;
-        self.commit_digests(digests);
-        Ok(())
-    }
-
-    /// Writes what the guest wrote since the last snapshot to a sparse file at `path` of the
-    /// memory's size, at its offsets, as Firecracker's `Diff` snapshot writes it. Holds
-    /// `GuestRam`'s read lock across hashing and file writes so a concurrent `Entry::None` remap
-    /// cannot invalidate memory mid-scan (review 367 #2165).
-    #[cfg(test)]
-    pub(crate) fn write_diff(&mut self, path: &Path) -> Result<(), String> {
-        let given_back = self.given_back();
-        let digests = self
-            .ram
-            .with_private_runs_if_fully_mapped(&given_back, |base, runs| {
-                // SAFETY: The microVM is paused, its devices held, and `GuestRam`'s read lock is
-                // held with no `Backing::None` holes.
-                unsafe { self.write_diff_with_runs(base, runs, path) }
-            })
-            .map_err(|e| e.to_string())??;
-        self.commit_digests(digests);
-        Ok(())
-    }
-
     unsafe fn write_diff_into_file(
         &self,
         base: NonNull<u8>,
@@ -503,37 +461,6 @@ impl BackendMemory {
             written = run.end;
         }
         punch_hole(file, written, size - written)?;
-        Ok(digests)
-    }
-
-    #[cfg(test)]
-    unsafe fn write_diff_with_runs(
-        &self,
-        base: NonNull<u8>,
-        runs: &[Range<u64>],
-        path: &Path,
-    ) -> Result<HashMap<u64, [u8; 16]>, String> {
-        let io = |e: std::io::Error| format!("writing the memory diff {}: {e}", path.display());
-        let dir = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let name = path
-            .file_name()
-            .ok_or_else(|| format!("writing the memory diff {}: no file name", path.display()))?;
-        // Exclusively create an owner-only (0600) temporary file in `dir` with a random name so
-        // staging cannot clobber unrelated files or broaden guest RAM permissions (review 371 #2209).
-        let temp = tempfile::Builder::new()
-            .prefix(&format!(".{}.", name.to_string_lossy()))
-            .suffix(".tmp")
-            .tempfile_in(dir)
-            .map_err(io)?;
-        // SAFETY: Caller guarantees `GuestRam`'s read lock is held with no `Backing::None` holes.
-        let digests =
-            unsafe { self.write_diff_into_file(base, runs, temp.as_file()) }.map_err(io)?;
-        temp.as_file().sync_all().map_err(io)?;
-        temp.persist(path).map_err(|e| io(e.error))?;
-        File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
         Ok(digests)
     }
 }

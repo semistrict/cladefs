@@ -13,10 +13,9 @@
 
 mod common;
 
-use cladefs::cladefsd::control;
 use cladefs::cladefsd::control::proto::*;
 use cladefs::{CellClient, CellId, Errno};
-use common::daemon::{CAPACITY, Daemon, NEW, failure, name, write};
+use common::daemon::{CAPACITY, Daemon, NEW, failure, write};
 use common::pattern;
 use std::time::Duration;
 use tonic::Code;
@@ -329,44 +328,4 @@ fn key_overrides_reload_without_a_restart_openbao() {
     // Every refusal kept the overrides in use: tenant 7's next cell is under byok-7 still, which
     // OpenBao has, byok-7b not.
     daemon.create(of(7), None).unwrap();
-}
-
-/// What a guest of today says of its stats, as its Fxfs and its driver write them: its device's
-/// and its window's requests timed (a count, nanoseconds, a histogram of 24 buckets each), and the
-/// rest of its counters, some 50 lines and 12 histograms in all.
-#[cfg(target_os = "linux")]
-fn todays_guest() -> String {
-    let mut text = String::new();
-    for (n, timed) in ["device_reads", "device_writes", "device_commits", "seal_waits", "seals"]
-        .into_iter()
-        .chain(["writes_held_by_seals", "window_map_requests", "window_faults", "window_unmaps"])
-        .chain(["window_shrinks", "window_prefaults", "window_private_requests"])
-        .enumerate()
-    {
-        let count = 1_000 * (n as u64 + 1);
-        text += &format!("{timed} {count}\n{timed}_ns {}\n{timed}_hist ", count * 45_000);
-        let buckets: Vec<String> =
-            (0..24).map(|bucket| ((count >> bucket) % 900).to_string()).collect();
-        text += &(buckets.join(",") + "\n");
-    }
-    for n in 0..26 {
-        text += &format!("vfs_counter_{n} {}\n", 12_345 * n);
-    }
-    text + "commit 0123456789abcdef0123456789abcdef01234567\n"
-}
-
-/// What a guest says of its stats near the most it may (`MAX_STATS`, 64 KiB): 2,000 counters, and
-/// 100 histograms of 24 buckets.
-#[cfg(target_os = "linux")]
-fn full_guest() -> String {
-    let mut text = String::new();
-    for n in 0..2_000 {
-        text += &format!("c{n:04} {}\n", 1_234_567_890_123u64 + n);
-    }
-    for n in 0..100 {
-        let buckets: Vec<String> = (0..24).map(|bucket| (1_234_567 + bucket).to_string()).collect();
-        text += &format!("h{n:03}_hist {}\n", buckets.join(","));
-    }
-    assert!(text.len() < 64 << 10, "{}", text.len());
-    text
 }

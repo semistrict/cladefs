@@ -10,17 +10,17 @@
 //! directly over RustCrypto's `aes` backend.
 
 use crate::{Salt, Secret};
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 use aes::Aes256;
 #[cfg(not(feature = "crypto"))]
 use aes::cipher::BlockCipherDecrypt as _;
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 use aes::cipher::array::ArraySize;
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 use aes::cipher::inout::InOut;
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 use aes::cipher::typenum::consts::U16;
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 use aes::cipher::{
     Array, BlockCipherDecBackend, BlockCipherDecClosure, BlockCipherEncBackend,
     BlockCipherEncClosure, BlockCipherEncrypt as _, BlockSizeUser, KeyInit as _,
@@ -33,12 +33,12 @@ use zeroize::Zeroizing;
 pub const SECTOR: usize = 4096;
 
 /// The bytes of an AES block, which a data unit's length is a multiple of.
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 const BLOCK: usize = 16;
 
 /// Multiplies `tweak` by the primitive element α in GF(2^128) with polynomial x^128 + x^7 + x^2 + x + 1
 /// (IEEE 1619-2007, Section 5.1).
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 #[inline]
 fn gf128_mul_alpha(tweak: u128) -> u128 {
     (tweak << 1) ^ (((tweak as i128) >> 127) as u128 & 0x87)
@@ -48,7 +48,7 @@ fn gf128_mul_alpha(tweak: u128) -> u128 {
 ///
 /// Processing `N` (`B::ParBlocksSize`) blocks per round keeps AES-NI / VAES-512 pipelines full
 /// instead of serializing on single-block latency (TASK-512).
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 fn xts_in_place<N: ArraySize>(
     blocks: &mut [[u8; BLOCK]],
     tweak: &mut u128,
@@ -81,18 +81,18 @@ fn xts_in_place<N: ArraySize>(
     }
 }
 
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 struct XtsInPlace<'a> {
     tweak: u128,
     blocks: &'a mut [[u8; BLOCK]],
 }
 
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 impl BlockSizeUser for XtsInPlace<'_> {
     type BlockSize = U16;
 }
 
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 impl BlockCipherEncClosure for XtsInPlace<'_> {
     fn call<B: BlockCipherEncBackend<BlockSize = Self::BlockSize>>(self, backend: &B) {
         let Self { mut tweak, blocks } = self;
@@ -105,7 +105,7 @@ impl BlockCipherEncClosure for XtsInPlace<'_> {
     }
 }
 
-#[cfg(any(test, not(feature = "crypto")))]
+#[cfg(not(feature = "crypto"))]
 impl BlockCipherDecClosure for XtsInPlace<'_> {
     fn call<B: BlockCipherDecBackend<BlockSize = Self::BlockSize>>(self, backend: &B) {
         let Self { mut tweak, blocks } = self;
@@ -251,62 +251,16 @@ impl Xts {
     }
 
     /// Encrypts or decrypts `unit`, numbered `number`, in place.
-    #[cfg(any(test, not(feature = "crypto")))]
+    #[cfg(not(feature = "crypto"))]
     fn unit(&self, number: u128, unit: &mut [u8], encrypt: bool) {
-        #[cfg(feature = "crypto")]
-        {
-            assert!(
-                unit.len().is_multiple_of(BLOCK),
-                "a unit of {} bytes is not whole blocks",
-                unit.len()
-            );
-            if unit.is_empty() {
-                return;
-            }
-            use aws_lc_sys::{
-                EVP_CIPHER_CTX, EVP_CIPHER_CTX_cleanup, EVP_CIPHER_CTX_init, EVP_CipherInit_ex,
-                EVP_CipherUpdate, EVP_aes_256_xts,
-            };
-            use std::ffi::c_int;
-            use std::mem::MaybeUninit;
-            let iv = number.to_le_bytes();
-            let mut ctx = MaybeUninit::<EVP_CIPHER_CTX>::uninit();
-            // SAFETY: stack `EVP_CIPHER_CTX` initialized and cleaned up within this call; `self.key`
-            // is 64 bytes, `iv` is 16 bytes, `unit` is a whole number of 16-byte blocks.
-            unsafe {
-                EVP_CIPHER_CTX_init(ctx.as_mut_ptr());
-                let ptr = ctx.as_mut_ptr();
-                let init = EVP_CipherInit_ex(
-                    ptr,
-                    EVP_aes_256_xts(),
-                    std::ptr::null_mut(),
-                    self.key.as_ptr(),
-                    iv.as_ptr(),
-                    c_int::from(encrypt),
-                );
-                let mut out_len: c_int = 0;
-                let upd = EVP_CipherUpdate(
-                    ptr,
-                    unit.as_mut_ptr(),
-                    &mut out_len,
-                    unit.as_ptr(),
-                    c_int::try_from(unit.len()).expect("XTS unit fits c_int"),
-                );
-                EVP_CIPHER_CTX_cleanup(ptr);
-                assert_eq!((init, upd, out_len as usize), (1, 1, unit.len()));
-            }
-        }
-        #[cfg(not(feature = "crypto"))]
-        {
-            let (blocks, remainder) = unit.as_chunks_mut::<BLOCK>();
-            assert!(remainder.is_empty(), "a unit of {} bytes is not whole blocks", unit.len());
-            let mut tweak_bytes = Array(number.to_le_bytes());
-            self.tweak.encrypt_block(&mut tweak_bytes);
-            let processor = XtsInPlace { tweak: u128::from_le_bytes(tweak_bytes.0), blocks };
-            match encrypt {
-                true => self.data.encrypt_with_backend(processor),
-                false => self.data.decrypt_with_backend(processor),
-            }
+        let (blocks, remainder) = unit.as_chunks_mut::<BLOCK>();
+        assert!(remainder.is_empty(), "a unit of {} bytes is not whole blocks", unit.len());
+        let mut tweak_bytes = Array(number.to_le_bytes());
+        self.tweak.encrypt_block(&mut tweak_bytes);
+        let processor = XtsInPlace { tweak: u128::from_le_bytes(tweak_bytes.0), blocks };
+        match encrypt {
+            true => self.data.encrypt_with_backend(processor),
+            false => self.data.decrypt_with_backend(processor),
         }
     }
 }

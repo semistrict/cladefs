@@ -29,8 +29,6 @@
 //! fail the call rather than make a key no unwrap gives back. What it keeps of a wrapped key is
 //! [`real`]'s: a header naming the backend and the key's resource name, then the KMS's ciphertext.
 
-#[cfg(test)]
-use super::Kms;
 use super::background::Background;
 use super::http::{self, Unread};
 use super::retry::{self, Failed};

@@ -4222,7 +4222,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::batch::{Commit, SegmentBuilder};
     use crate::bucket::Bucket;
-    use crate::layout::{Origin, test_cell};
+    use crate::layout::{Keys as _, Origin, test_cell};
     use crate::s3_server::S3Server;
     use crate::writer::Writer;
     use crate::{Error as CellError, collector, lifecycle, recovery};

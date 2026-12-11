@@ -210,8 +210,8 @@ fn level() -> i32 {
 }
 
 /// Pure-Rust Castagnoli (iSCSI) CRC32C lookup table, used in keyless wasm32 builds without
-/// `crc-fast` (and cross-checked against `crc-fast` in unit tests).
-#[cfg(any(not(feature = "crypto"), test))]
+/// `crc-fast`.
+#[cfg(not(feature = "crypto"))]
 const CRC32C_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0;
@@ -228,7 +228,7 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
-#[cfg(any(not(feature = "crypto"), test))]
+#[cfg(not(feature = "crypto"))]
 fn crc32c_pure_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc = CRC32C_TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
@@ -1994,7 +1994,6 @@ pub fn footer<'a>(bytes: &'a [u8], keys: &dyn Keys) -> Result<&'a [u8], Error> {
 #[cfg(all(test, feature = "crypto"))]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
     /// The DEK of the tests' encrypted objects, and which it is.
     const ID: KeyId = KeyId { cell: 0x7b, generation: 2 };

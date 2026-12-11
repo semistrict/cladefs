@@ -77,25 +77,6 @@ impl NetDevice {
         Ok(Self { _thread: thread, link, mrg_rxbuf: false, held: Default::default() })
     }
 
-    /// The device side alone, for tests that play the network thread.
-    #[cfg(test)]
-    pub(crate) fn detached() -> (Self, Arc<Link>) {
-        let link = Link::new().unwrap();
-        let shared = Shared::new(crate::net::NetworkConfig::default()).unwrap();
-        // A thread that only waits: the test takes frames off the link.
-        let idle = Link::new().unwrap();
-        let thread = NetThread::spawn(idle, shared).unwrap();
-        (
-            Self {
-                _thread: thread,
-                link: link.clone(),
-                mrg_rxbuf: false,
-                held: Default::default(),
-            },
-            link,
-        )
-    }
-
     fn serve(&mut self, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap) {
         if queues[TX].ready() {
             self.take_tx(&mut queues[TX], mem);

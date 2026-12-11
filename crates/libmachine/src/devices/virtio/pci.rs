@@ -156,17 +156,6 @@ fn virtio_cap(cfg_type: u8, bar: u8, id: u8, offset: u32, length: u32, extra: &[
     cap
 }
 
-/// Counts of what the transport did, for tests and diagnostics.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Stats {
-    /// Queue notifications that exited to the VMM (no ioeventfd caught them).
-    pub(crate) notify_exits: u64,
-    /// Queue notifications the device thread took from an ioeventfd.
-    pub(crate) notifies: u64,
-    /// Used-buffer interrupts signalled.
-    pub(crate) interrupts: u64,
-}
-
 /// A virtio device on the PCI bus.
 pub(crate) struct VirtioPci {
     config: ConfigSpace,
@@ -207,7 +196,6 @@ pub(crate) struct VirtioPci {
     /// Where the regions are mapped (BAR 2's address), and their slots.
     shm_mapped: Option<u64>,
     shm_slots: Vec<u32>,
-    stats: Stats,
 }
 
 impl VirtioPci {
@@ -379,7 +367,6 @@ impl VirtioPci {
             shm_offsets,
             shm_mapped: None,
             shm_slots: Vec::new(),
-            stats: Stats::default(),
         };
         this.sync_bars(host)?;
         Ok(this)
@@ -388,11 +375,6 @@ impl VirtioPci {
     /// How many MSI-X vectors (and so GSIs) the transport uses.
     pub(crate) fn vector_count(&self) -> u16 {
         self.msix.count()
-    }
-
-    #[cfg_attr(not(test), allow(dead_code, reason = "diagnostics, read by tests"))]
-    pub(crate) fn stats(&self) -> Stats {
-        self.stats
     }
 
     /// Each queue's notification eventfd, for the device thread to wait on.
@@ -424,7 +406,6 @@ impl VirtioPci {
 
     /// The driver notified queue `index` (through its ioeventfd).
     pub(crate) fn notified(&mut self, index: usize) {
-        self.stats.notifies += 1;
         self.process_queue(index);
     }
 
@@ -457,7 +438,6 @@ impl VirtioPci {
     /// Interrupts the driver for a configuration change: its MSI-X vector, or the ISR's second
     /// bit (virtio 1.2, section 4.1.4.5).
     fn signal_config(&mut self) {
-        self.stats.interrupts += 1;
         if self.msix.enabled() {
             if self.config_vector != NO_VECTOR {
                 self.msix.trigger(self.config_vector);
@@ -494,7 +474,6 @@ impl VirtioPci {
     }
 
     fn signal_used(&mut self, index: usize) {
-        self.stats.interrupts += 1;
         if self.msix.enabled() {
             let vector = self.queue_vectors[index];
             if vector != NO_VECTOR {
@@ -786,7 +765,6 @@ impl VirtioPci {
         } else if within(notify) {
             // A notification no ioeventfd caught: hand it to the device
             // thread the same way.
-            self.stats.notify_exits += 1;
             let q = ((offset - NOTIFY_OFFSET) / stride) as usize;
             let _ = self.notify[q].write(1);
         } else if within(table) {

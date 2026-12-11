@@ -174,26 +174,3 @@ pub(crate) fn query_bytes(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     msg.extend_from_slice(&CLASS_IN.to_be_bytes());
     msg
 }
-
-/// The answers in a reply this module wrote: (rcode, addresses).
-#[cfg(test)]
-pub(crate) fn answers(reply: &[u8]) -> (u8, Vec<Ipv4Addr>) {
-    let rcode = reply[3] & 0xf;
-    let qd = u16::from_be_bytes([reply[4], reply[5]]);
-    let an = u16::from_be_bytes([reply[6], reply[7]]);
-    let mut at = HEADER_LEN;
-    if qd == 1 {
-        while reply[at] != 0 {
-            at += 1 + usize::from(reply[at]);
-        }
-        at += 5;
-    }
-    let addrs = (0..an)
-        .map(|_| {
-            let rdata = &reply[at + 12..at + 16];
-            at += ANSWER_LEN;
-            Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3])
-        })
-        .collect();
-    (rcode, addrs)
-}

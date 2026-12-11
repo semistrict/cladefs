@@ -193,45 +193,6 @@ fn format_sha256_hex(digest: impl AsRef<[u8]>) -> String {
     hex
 }
 
-#[cfg(test)]
-fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<String, Status> {
-    let (file, meta) = open_regular_nofollow(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Status::not_found(format!("snapshot file {} not found", path.display()))
-        } else {
-            Status::failed_precondition(format!("opening snapshot file {}: {e}", path.display()))
-        }
-    })?;
-    if meta.len() > max_bytes {
-        return Err(Status::failed_precondition(format!(
-            "snapshot file {} is {} bytes, exceeding limit of {max_bytes} bytes",
-            path.display(),
-            meta.len()
-        )));
-    }
-    let mut reader = file.take(max_bytes.saturating_add(1));
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut total: u64 = 0;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            Status::failed_precondition(format!("reading snapshot file {}: {e}", path.display()))
-        })?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        if total > max_bytes {
-            return Err(Status::failed_precondition(format!(
-                "snapshot file {} exceeds limit of {max_bytes} bytes",
-                path.display()
-            )));
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(format_sha256_hex(hasher.finalize()))
-}
-
 /// Streams `src` (opened with `O_NOFOLLOW | O_NONBLOCK`, verified regular file, bounded to
 /// `max_bytes`) into a newly created private copy `dst` (`create_new`, mode `0600`) while
 /// computing its SHA-256 digest. Guarantees Firecracker loads the exact bytes verified against the
@@ -443,25 +404,6 @@ fn publish_checkpoint_files(
     dir.sync_all().map_err(|e| {
         Status::internal(format!("syncing snapshot directory {}: {e}", parent.display()))
     })?;
-    Ok(())
-}
-
-#[cfg(test)]
-fn write_snapshot_meta(snapshot_path: &Path, meta: &SnapshotMeta) -> Result<(), Status> {
-    let path = snapshot_meta_path(snapshot_path);
-    let tmp = {
-        let mut os = OsString::from(path.as_os_str());
-        os.push(format!(".tmp.{}", NEXT_VM_SEQ.fetch_add(1, Ordering::Relaxed)));
-        PathBuf::from(os)
-    };
-    write_snapshot_meta_file(&tmp, &path, meta)?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(Status::internal(format!(
-            "committing snapshot metadata {}: {e}",
-            path.display()
-        )));
-    }
     Ok(())
 }
 

@@ -2021,13 +2021,12 @@ mod write_budgets;
 
 #[cfg(test)]
 mod tests {
-    use crate::test_data::noise;
     use crate::{ExtentId, OpenCell, VolatileSlice};
     use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
     use bucket_cell::recover;
     use bucket_cell::testing::read;
     use object_store::memory::InMemory;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     const BLOCK: usize = OpenCell::BLOCK_SIZE as usize;
@@ -2053,24 +2052,6 @@ mod tests {
             .with_keeping(keeping)
             .create_kept(path, capacity, crate::CellOf::Named(cell), &url_of(bucket))
             .await
-    }
-
-    /// Has the cell directory at `path` name `bucket` as the bucket its cell is kept in: a host
-    /// restarted whose open cells reach the bucket otherwise than before, as the fault tests' do
-    /// (TASK-165.9). An open cell whose host died before it described it names nothing.
-    pub(super) fn naming(path: &std::path::Path, bucket: &Arc<RoutedBucket>) {
-        let description = path.join("store");
-        let text = match std::fs::read_to_string(&description) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            text => text.unwrap(),
-        };
-        let named: String = (text.lines())
-            .map(|line| match line.starts_with("bucket ") {
-                true => format!("bucket {}\n", url_of(bucket)),
-                false => format!("{line}\n"),
-            })
-            .collect();
-        std::fs::write(&description, named).unwrap();
     }
 
     /// The cell directory at `path`, opened, its uploader uploading as `keeping` says.
@@ -2118,60 +2099,12 @@ mod tests {
         })
     }
 
-    /// What goes wrong with a write through a [`Gated`] backend, as it fails: requests that fail,
-    /// the host's bucket's helpers send again.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum Mishap {
-        /// It takes no effect.
-        Refused,
-        /// It takes effect, its answer lost.
-        Unanswered,
-        /// The host dies as it goes, and it takes no effect.
-        Dies,
-        /// It takes effect, and the host dies before its answer comes.
-        DiesAnswered,
-        /// The host dies as it goes, and it lands later ([`Gated::land_late`]), as a dead host's
-        /// PUT may.
-        DiesLandingLate,
-        /// A pass of the collector, which what the host's dying does stands for here, runs to its
-        /// end just before it, which goes as it would have (TASK-150.1).
-        Collected,
-    }
-
-    /// A [`Mishap`] set to happen to a write, by its count ([`Gated::arm`]), and what a host's
-    /// dying does.
-    struct Armed {
-        write: usize,
-        mishap: Mishap,
-        die: Arc<dyn Fn() + Send + Sync>,
-    }
-
-    impl std::fmt::Debug for Armed {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "{:?} at write {}", self.mishap, self.write)
-        }
-    }
-
-    /// An object store whose requests fail while it is shut, whose writes fail while it is full,
-    /// and whose writes go wrong as it is armed to, or reach a copy of its objects once severed.
+    /// An object store whose requests fail while it is shut.
     #[derive(Debug)]
-    pub(super) struct Gated {
+    struct Gated {
         backend: Arc<dyn object_store::ObjectStore>,
         shut: std::sync::atomic::AtomicBool,
-        /// Its writes fail as a file bucket's on a full disk do, `ENOSPC` behind a generic error
-        /// (TASK-314).
-        full: std::sync::atomic::AtomicBool,
-        /// The objects it reaches, once severed ([`Gated::sever`]).
-        severed: Mutex<Option<Arc<dyn object_store::ObjectStore>>>,
-        /// The writes that went since it was armed.
-        writes: std::sync::atomic::AtomicUsize,
-        armed: Mutex<Option<Armed>>,
-        /// The writes that land later ([`Mishap::DiesLandingLate`]).
-        late: Mutex<Vec<LateWrite>>,
     }
-
-    /// A write that lands later: where, what, and how.
-    type LateWrite = (object_store::path::Path, object_store::PutPayload, object_store::PutOptions);
 
     impl std::fmt::Display for Gated {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2181,92 +2114,8 @@ mod tests {
 
     impl Gated {
         /// The objects of `backend`, gated.
-        pub(super) fn over(backend: Arc<dyn object_store::ObjectStore>) -> Self {
-            Self {
-                backend,
-                shut: Default::default(),
-                full: Default::default(),
-                severed: Default::default(),
-                writes: Default::default(),
-                armed: Default::default(),
-                late: Default::default(),
-            }
-        }
-
-        /// The objects its requests reach.
-        fn reached(&self) -> Arc<dyn object_store::ObjectStore> {
-            self.severed.lock().unwrap().clone().unwrap_or_else(|| self.backend.clone())
-        }
-
-        /// Cuts it off from its objects, as a host dead is: its requests reach a copy of them from
-        /// now on, which nothing else sees, so that what the host had going runs to its end, doing
-        /// nothing a dead host would not, rather than wait for ever.
-        pub(super) fn sever(&self) {
-            use object_store::{ObjectStore as _, ObjectStoreExt as _};
-            let copy = InMemory::new();
-            futures::executor::block_on(async {
-                use futures::StreamExt as _;
-                for meta in self.backend.list(None).collect::<Vec<_>>().await {
-                    let location = meta.unwrap().location;
-                    let bytes = self.backend.get(&location).await.unwrap().bytes().await.unwrap();
-                    copy.put(&location, bytes.into()).await.unwrap();
-                }
-            });
-            *self.severed.lock().unwrap() = Some(Arc::new(copy));
-        }
-
-        /// Has `mishap` happen to the write numbered `write`, counting from 0 from now on, `die`
-        /// being what the host's dying does.
-        pub(super) fn arm(&self, write: usize, mishap: Mishap, die: Arc<dyn Fn() + Send + Sync>) {
-            self.writes.store(0, std::sync::atomic::Ordering::Relaxed);
-            *self.armed.lock().unwrap() = Some(Armed { write, mishap, die });
-        }
-
-        /// How many writes went since it was armed.
-        pub(super) fn writes(&self) -> usize {
-            self.writes.load(std::sync::atomic::Ordering::Relaxed)
-        }
-
-        /// Lands the writes a dead host's PUTs left, whatever they find, at the objects it was cut
-        /// off from.
-        pub(super) fn land_late(&self) {
-            for (location, payload, options) in std::mem::take(&mut *self.late.lock().unwrap()) {
-                let landed = self.backend.put_opts(&location, payload, options);
-                if let Err(err) = futures::executor::block_on(landed) {
-                    eprintln!("{location} landing late: {err}");
-                }
-            }
-        }
-
-        /// What happens to the write of `payload` to `location`, armed with `armed`.
-        async fn mishap(
-            &self,
-            armed: Armed,
-            location: &object_store::path::Path,
-            payload: object_store::PutPayload,
-            options: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
-            match armed.mishap {
-                Mishap::Collected => {
-                    let collecting = std::thread::spawn(move || (armed.die)());
-                    collecting.join().unwrap();
-                    return self.reached().put_opts(location, payload, options).await;
-                }
-                Mishap::Refused => {}
-                Mishap::Unanswered => {
-                    self.reached().put_opts(location, payload, options).await?;
-                }
-                Mishap::Dies => (armed.die)(),
-                Mishap::DiesAnswered => {
-                    self.reached().put_opts(location, payload, options).await?;
-                    (armed.die)();
-                }
-                Mishap::DiesLandingLate => {
-                    (armed.die)();
-                    self.late.lock().unwrap().push((location.clone(), payload, options));
-                }
-            }
-            Err(object_store::Error::Generic { store: "gated", source: "a mishap".into() })
+        fn over(backend: Arc<dyn object_store::ObjectStore>) -> Self {
+            Self { backend, shut: Default::default() }
         }
 
         fn check(&self) -> object_store::Result<()> {
@@ -2274,17 +2123,6 @@ mod tests {
                 Err(object_store::Error::Generic { store: "gated", source: "shut".into() })
             } else {
                 Ok(())
-            }
-        }
-
-        /// Whether it has room for a write: not while full.
-        fn room(&self) -> object_store::Result<()> {
-            match self.full.load(std::sync::atomic::Ordering::Relaxed) {
-                true => Err(object_store::Error::Generic {
-                    store: "gated",
-                    source: Box::new(std::io::Error::from_raw_os_error(libc::ENOSPC)),
-                }),
-                false => Ok(()),
             }
         }
     }
@@ -2298,13 +2136,7 @@ mod tests {
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
             self.check()?;
-            self.room()?;
-            let write = self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let armed = self.armed.lock().unwrap().take_if(|armed| armed.write == write);
-            if let Some(armed) = armed {
-                return self.mishap(armed, location, payload, opts).await;
-            }
-            self.reached().put_opts(location, payload, opts).await
+            self.backend.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
@@ -2313,8 +2145,7 @@ mod tests {
             opts: object_store::PutMultipartOptions,
         ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.check()?;
-            self.room()?;
-            self.reached().put_multipart_opts(location, opts).await
+            self.backend.put_multipart_opts(location, opts).await
         }
 
         async fn get_opts(
@@ -2323,7 +2154,7 @@ mod tests {
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
             self.check()?;
-            self.reached().get_opts(location, options).await
+            self.backend.get_opts(location, options).await
         }
 
         fn delete_stream(
@@ -2334,7 +2165,7 @@ mod tests {
             >,
         ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
         {
-            self.reached().delete_stream(locations)
+            self.backend.delete_stream(locations)
         }
 
         fn list(
@@ -2342,14 +2173,14 @@ mod tests {
             prefix: Option<&object_store::path::Path>,
         ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
         {
-            self.reached().list(prefix)
+            self.backend.list(prefix)
         }
 
         async fn list_with_delimiter(
             &self,
             prefix: Option<&object_store::path::Path>,
         ) -> object_store::Result<object_store::ListResult> {
-            self.reached().list_with_delimiter(prefix).await
+            self.backend.list_with_delimiter(prefix).await
         }
 
         async fn copy_opts(
@@ -2358,7 +2189,7 @@ mod tests {
             to: &object_store::path::Path,
             options: object_store::CopyOptions,
         ) -> object_store::Result<()> {
-            self.reached().copy_opts(from, to, options).await
+            self.backend.copy_opts(from, to, options).await
         }
     }
 
@@ -2467,42 +2298,6 @@ mod tests {
         // A prefix of the run's own, in a bucket runs share.
         let prefix = format!("{prefix}/{:016x}", rand::random::<u64>());
         survives_its_hosts_loss(objects, prefix.trim_start_matches('/')).await;
-    }
-
-    /// The host whose disk is at `from`, crashed, restarted with its disk as the crash left it at
-    /// `to`: its open cells copied there, no open cell of them open. What the crashed host's writes
-    /// had in flight may land still, as a dead host's PUTs may.
-    ///
-    /// Copied again if a file it listed went before it copied it, renamed or removed by the
-    /// host's open cells meanwhile, as they go on: a crash leaves a renamed file under one name or
-    /// the other, where a copy that listed it under the first would have neither. The open cells
-    /// rename files on threads of their own, framings made durable and the next segment's log
-    /// placed ahead of it (TASK-384), which a copy raced.
-    pub(super) fn restart(from: &std::path::Path, to: &std::path::Path) {
-        for _ in 0..100 {
-            match copy_dir(from, to) {
-                Ok(()) => return,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::remove_dir_all(to).unwrap();
-                }
-                Err(err) => panic!("copying {}: {err}", from.display()),
-            }
-        }
-        panic!("copying {}: its files went as it was copied, again and again", from.display());
-    }
-
-    /// Copies the directory `from` to `to`, every file in it as it is.
-    fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-        std::fs::create_dir(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            let (from, to) = (entry.path(), to.join(entry.file_name()));
-            match entry.file_type()?.is_dir() {
-                true => copy_dir(&from, &to)?,
-                false => drop(std::fs::copy(&from, &to)?),
-            }
-        }
-        Ok(())
     }
 
     /// What made the cell of `head`, and whether it lives: as the tests that are not of owners,

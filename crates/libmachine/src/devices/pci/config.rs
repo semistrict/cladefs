@@ -244,11 +244,6 @@ impl ConfigSpace {
             (decode && inside).then_some(addr)
         })
     }
-
-    #[cfg(test)]
-    pub(crate) fn bar(&self, index: usize) -> Option<&Bar> {
-        self.bars.get(index)?.as_ref()
-    }
 }
 
 /// Whether `[a, a + a_len)` and `[b, b + b_len)` overlap.

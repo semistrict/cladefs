@@ -43,11 +43,6 @@ impl<T> Mutex<T> {
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
-    #[cfg(test)]
-    pub(crate) fn into_inner(self) -> T {
-        self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 }
 
 pub use extent::{ExtentId, ExtentRange, NoExtent, NoRoom, OpenExtents, OtherCell, SealedExtent};

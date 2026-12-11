@@ -470,12 +470,6 @@ pub struct Arena {
     state: Mutex<ArenaState>,
 }
 
-/// Physical memory of the process's default host, made at its first use.
-#[cfg(all(test, not(madsim)))]
-pub(super) fn node() -> &'static Arc<Node> {
-    crate::Host::process().slabs().node()
-}
-
 impl Node {
     fn new(memory_bytes: u64, reliever: Arc<OnceLock<Option<Arc<relief::Reliever>>>>) -> Self {
         let capacity = memory_bytes / page_size();

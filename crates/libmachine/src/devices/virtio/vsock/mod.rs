@@ -32,8 +32,6 @@ use vm_memory::{Bytes, GuestMemoryMmap};
 use host::Shared;
 pub use host::{Vsock, VsockListener, VsockStream};
 use packet::{HEADER_LEN, Header, MAX_PAYLOAD};
-#[cfg(test)]
-pub(crate) use state::guest_stopped;
 pub use state::{GuestStopped, is_guest_stopped};
 use state::{State, payload_room};
 
