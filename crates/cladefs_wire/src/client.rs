@@ -1637,18 +1637,21 @@ impl DaemonConnection {
     /// A connection to the daemon listening at `socket`.
     pub fn connect(socket: impl AsRef<Path>) -> Result<Self, Error> {
         let socket_path = socket.as_ref();
-        let stream = UnixStream::connect(socket_path).map_err(|err| {
-            Error::new(anyhow::Error::new(err).context(format!(
-                "connecting to the extent daemon at {}",
-                socket_path.display()
-            )))
-        })?;
+        let stream =
+            UnixStream::connect(socket_path).map_err(|err| {
+                Error::new(anyhow::Error::new(err).context(format!(
+                    "connecting to the extent daemon at {}",
+                    socket_path.display()
+                )))
+            })?;
         #[cfg(not(target_os = "linux"))]
         let shm_prefix = macos_app_group_shm_prefix(socket_path);
         #[cfg(not(target_os = "linux"))]
         {
             Ok(Self {
-                client: Some(Client::start_with_shm_prefix(stream, shm_prefix).map_err(Error::new)?),
+                client: Some(
+                    Client::start_with_shm_prefix(stream, shm_prefix).map_err(Error::new)?,
+                ),
             })
         }
         #[cfg(target_os = "linux")]
@@ -1661,7 +1664,9 @@ impl DaemonConnection {
     pub fn over(stream: UnixStream) -> Result<Self, Error> {
         #[cfg(not(target_os = "linux"))]
         {
-            Ok(Self { client: Some(Client::start_with_shm_prefix(stream, None).map_err(Error::new)?) })
+            Ok(Self {
+                client: Some(Client::start_with_shm_prefix(stream, None).map_err(Error::new)?),
+            })
         }
         #[cfg(target_os = "linux")]
         {
@@ -2870,7 +2875,10 @@ impl Transfer {
 
     /// A transfer area of `shape`, mapped, pre-populated once, and fixed at its size
     /// ([`fixed_shared_memory`]).
-    fn make(shape: TransferShape, shm_prefix: Option<&str>) -> std::io::Result<(Self, std::fs::File)> {
+    fn make(
+        shape: TransferShape,
+        shm_prefix: Option<&str>,
+    ) -> std::io::Result<(Self, std::fs::File)> {
         let len = shape.len();
         let file = fixed_shared_memory(len as u64, shm_prefix)?;
         // SAFETY: Maps the shared memory, of its size.
@@ -2962,7 +2970,9 @@ fn macos_app_group_shm_prefix(socket: &Path) -> Option<String> {
             // Require at least 8 random hex digits plus `/` within macOS's 31-byte `PSHMNAMLEN`.
             if !part.is_empty()
                 && part.len() <= 22
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
             {
                 return Some(part.to_owned());
             }

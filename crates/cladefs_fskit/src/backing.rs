@@ -461,7 +461,8 @@ impl CladefsCellBacking {
         read_only: bool,
         owner: Option<Box<dyn std::any::Any + Send + Sync>>,
     ) -> Result<Self> {
-        let size = blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
+        let size =
+            blocks.size().map_err(|e| anyhow::anyhow!("querying BlockDevice size: {e:#}"))?;
         ensure!(size >= DAX_PAGE_SIZE, "cell has disk size {size} < 4 KiB");
         Ok(Self { blocks, size, read_only, _owner: owner })
     }
@@ -615,10 +616,7 @@ impl CladefsCellBacking {
         if let Some(agent_sock) = discover_bundled_agent_socket(resolved_bucket.as_deref()) {
             return Self::open_version_via_daemon(&agent_sock, cell, version, read_only)
                 .with_context(|| {
-                    format!(
-                        "opening {cell}@{version} via CladeFS service {}",
-                        agent_sock.display()
-                    )
+                    format!("opening {cell}@{version} via CladeFS service {}", agent_sock.display())
                 });
         }
 

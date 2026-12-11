@@ -984,7 +984,8 @@ pub unsafe extern "C" fn cladefs_daemon_start(
             .ok_or_else(|| anyhow::anyhow!("missing config_dir"))?;
         let sock_dir = unsafe { cstr_to_str(socket_dir) }
             .ok_or_else(|| anyhow::anyhow!("missing socket_dir"))?;
-        let log = unsafe { cstr_to_str(log_path) }.filter(|s| !s.is_empty()).map(std::path::Path::new);
+        let log =
+            unsafe { cstr_to_str(log_path) }.filter(|s| !s.is_empty()).map(std::path::Path::new);
         EmbeddedDaemon::start(std::path::Path::new(cfg_dir), std::path::Path::new(sock_dir), log)
     })) {
         Ok(Ok(inner)) => Box::into_raw(Box::new(CladefsDaemon { inner })),
@@ -1014,10 +1015,8 @@ pub unsafe extern "C" fn cladefs_daemon_status(
         let st = unsafe { &*daemon }.inner.status();
         // SAFETY: Checked non-null; caller owns `out`.
         unsafe {
-            *out = CladefsDaemonStatus {
-                serving: st.serving,
-                part_cache_bytes: st.part_cache_bytes,
-            };
+            *out =
+                CladefsDaemonStatus { serving: st.serving, part_cache_bytes: st.part_cache_bytes };
         }
         write_err(bucket_buf, bucket_cap, &st.bucket_url);
     })) {

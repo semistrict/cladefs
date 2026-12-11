@@ -253,7 +253,10 @@ mod tests {
             .map_err(anyhow::Error::msg)
             .unwrap();
         assert_eq!(loaded.daemon.token, Some(1));
-        assert_eq!(loaded.daemon.control_socket.as_deref(), Some(sock_dir.join("c.sock").as_path()));
+        assert_eq!(
+            loaded.daemon.control_socket.as_deref(),
+            Some(sock_dir.join("c.sock").as_path())
+        );
         assert_eq!(loaded.daemon.vm_socket.as_deref(), Some(sock_dir.join("v.sock").as_path()));
         assert_eq!(loaded.daemon.tenants_dir.as_deref(), Some(sock_dir.join("t").as_path()));
         assert_eq!(loaded.bucket.url.as_deref(), Some("s3://test-bucket"));
@@ -265,7 +268,11 @@ mod tests {
             .map_err(anyhow::Error::msg)
             .unwrap();
         assert!(env_vars.iter().any(|(k, v)| k == "AWS_ACCESS_KEY_ID" && v == "AKIA_TEST"));
-        assert!(env_vars.iter().any(|(k, v)| k == "AWS_ENDPOINT_URL" && v == "https://r2.example.invalid"));
+        assert!(
+            env_vars
+                .iter()
+                .any(|(k, v)| k == "AWS_ENDPOINT_URL" && v == "https://r2.example.invalid")
+        );
 
         // Importing a source config with a higher token raises the token monotonically, and
         // re-importing a lower token never regresses it.

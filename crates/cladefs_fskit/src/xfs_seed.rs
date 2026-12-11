@@ -108,14 +108,10 @@ fn decode_seed_blocks(rle: &[u8]) -> Result<BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>>
             .get(0..4)
             .and_then(|s| s.try_into().ok())
             .context("invalid XFS seed block index")?;
-        let off_bytes: [u8; 2] = hdr
-            .get(4..6)
-            .and_then(|s| s.try_into().ok())
-            .context("invalid XFS seed offset")?;
-        let len_bytes: [u8; 2] = hdr
-            .get(6..8)
-            .and_then(|s| s.try_into().ok())
-            .context("invalid XFS seed length")?;
+        let off_bytes: [u8; 2] =
+            hdr.get(4..6).and_then(|s| s.try_into().ok()).context("invalid XFS seed offset")?;
+        let len_bytes: [u8; 2] =
+            hdr.get(6..8).and_then(|s| s.try_into().ok()).context("invalid XFS seed length")?;
 
         let blk_idx = u32::from_le_bytes(blk_bytes);
         let off = usize::from(u16::from_le_bytes(off_bytes));
@@ -134,7 +130,10 @@ fn decode_seed_blocks(rle: &[u8]) -> Result<BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>>
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn stamp_uuid_and_crcs(blocks: &mut BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>, uuid: [u8; 16]) -> Result<()> {
+fn stamp_uuid_and_crcs(
+    blocks: &mut BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>,
+    uuid: [u8; 16],
+) -> Result<()> {
     // 1. Update `sb_uuid` and little-endian CRC32C `sb_crc` in every AG superblock.
     for ag_blk in AG_SUPERBLOCK_INDICES {
         let blk = blocks
@@ -145,12 +144,8 @@ fn stamp_uuid_and_crcs(blocks: &mut BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>, uuid: [
             sb.get(0..4) == Some(XFS_SB_MAGIC.as_slice()),
             "corrupt XFS superblock magic at block {ag_blk}"
         );
-        sb.get_mut(XFS_SB_UUID_RANGE)
-            .context("sb_uuid slice out of range")?
-            .copy_from_slice(&uuid);
-        sb.get_mut(XFS_SB_CRC_RANGE)
-            .context("sb_crc slice out of range")?
-            .fill(0);
+        sb.get_mut(XFS_SB_UUID_RANGE).context("sb_uuid slice out of range")?.copy_from_slice(&uuid);
+        sb.get_mut(XFS_SB_CRC_RANGE).context("sb_crc slice out of range")?.fill(0);
         let cksum = crc32c(sb);
         sb.get_mut(XFS_SB_CRC_RANGE)
             .context("sb_crc slice out of range")?
@@ -169,8 +164,8 @@ fn stamp_uuid_and_crcs(blocks: &mut BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>, uuid: [
         .get(XLOG_HLEN_RANGE)
         .and_then(|s| s.try_into().ok())
         .context("h_len slice out of range")?;
-    let h_len = usize::try_from(u32::from_be_bytes(h_len_bytes))
-        .context("XFS log h_len exceeds usize")?;
+    let h_len =
+        usize::try_from(u32::from_be_bytes(h_len_bytes)).context("XFS log h_len exceeds usize")?;
     let crc_end = XLOG_HEADER_SIZE.checked_add(h_len).context("XFS log record length overflow")?;
     ensure!(crc_end <= XFS_BLOCK_SIZE, "XFS log record spans past 4 KiB block");
 
@@ -182,10 +177,7 @@ fn stamp_uuid_and_crcs(blocks: &mut BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>, uuid: [
     // only verifies non-zero `h_crc`); recompute `h_crc` only if the seed carried a non-zero CRC.
     let existing_crc = log_blk.get(XLOG_HCRC_RANGE).context("h_crc slice out of range")?;
     if existing_crc != [0u8; 4] {
-        log_blk
-            .get_mut(XLOG_HCRC_RANGE)
-            .context("h_crc slice out of range")?
-            .fill(0);
+        log_blk.get_mut(XLOG_HCRC_RANGE).context("h_crc slice out of range")?.fill(0);
         let log_slice = log_blk.get(0..crc_end).context("XFS log CRC slice out of range")?;
         let log_cksum = crc32c(log_slice);
         log_blk

@@ -230,8 +230,7 @@ pub fn save_config(dst_dir: &Path, socket_dir: &Path, params: &SaveConfigParams)
     set_or_keep(&mut env_vars, "AWS_ACCESS_KEY_ID", params.access_key_id.as_deref());
     set_or_keep(&mut env_vars, "AWS_SECRET_ACCESS_KEY", params.secret_access_key.as_deref());
     if !env_vars.is_empty() {
-        let serialized: String =
-            env_vars.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        let serialized: String = env_vars.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
         write_private_file(&env_path, serialized.as_bytes(), 0o600)?;
     }
 
@@ -370,9 +369,8 @@ fn init_daemon_logging(
             && meta.len() >= MAX_DAEMON_LOG_BYTES
         {
             let rotated = path.with_extension("log.1");
-            std::fs::rename(path, &rotated).with_context(|| {
-                format!("rotating {} to {}", path.display(), rotated.display())
-            })?;
+            std::fs::rename(path, &rotated)
+                .with_context(|| format!("rotating {} to {}", path.display(), rotated.display()))?;
         }
         let log_file = std::fs::OpenOptions::new()
             .create(true)
@@ -430,11 +428,7 @@ impl EmbeddedDaemon {
     /// `config_dir/secrets/cladefsd.env`), placing Unix sockets under `socket_dir` so both
     /// `CladeFSExtension.appex` (sandboxed, via App Group) and CLI tools (`~/.cladefs/cladefsd.sock`
     /// symlink) connect to this single per-Mac CladeFS daemon.
-    pub fn start(
-        config_dir: &Path,
-        socket_dir: &Path,
-        log_path: Option<&Path>,
-    ) -> Result<Self> {
+    pub fn start(config_dir: &Path, socket_dir: &Path, log_path: Option<&Path>) -> Result<Self> {
         let toml_path = config_dir.join("cladefsd.toml");
         ensure!(
             toml_path.is_file(),
@@ -463,7 +457,8 @@ impl EmbeddedDaemon {
         let desired_tenants = socket_dir.join("t");
         create_private_dir(socket_dir)?;
         create_private_dir(&desired_tenants)?;
-        let needs_toml_sync = cfg.daemon.control_socket.as_deref() != Some(desired_control.as_path())
+        let needs_toml_sync = cfg.daemon.control_socket.as_deref()
+            != Some(desired_control.as_path())
             || cfg.daemon.vm_socket.as_deref() != Some(desired_vm.as_path())
             || cfg.daemon.tenants_dir.as_deref() != Some(desired_tenants.as_path());
         if needs_toml_sync {
@@ -485,13 +480,15 @@ impl EmbeddedDaemon {
 
         let daemon = cladefsd::Daemon::new();
         let boot_daemon = Arc::clone(&daemon);
-        if let Err(err) = daemon.block_on(async move {
-            boot_daemon.boot_embedded_with_vars(cfg, extra_env).await
-        }) {
+        if let Err(err) = daemon
+            .block_on(async move { boot_daemon.boot_embedded_with_vars(cfg, extra_env).await })
+        {
             // Drain any disks, WAL, or sockets already opened before the failure so a later
             // retry in the same process never overlaps with a half-booted daemon.
             let cleanup = Arc::clone(&daemon);
-            if let Err(left) = daemon.block_on(async move { cleanup.drain(Duration::from_secs(5)).await }) {
+            if let Err(left) =
+                daemon.block_on(async move { cleanup.drain(Duration::from_secs(5)).await })
+            {
                 log::warn!("cladefs_fskit: partial-boot drain did not finish cleanly: {left}");
             }
             return Err(err);
@@ -503,18 +500,15 @@ impl EmbeddedDaemon {
             // Drain cleanly if exposing the CLI symlink failed so we never leave a half-booted
             // daemon running.
             let cleanup = Arc::clone(&daemon);
-            if let Err(left) = daemon.block_on(async move { cleanup.drain(Duration::from_secs(5)).await }) {
+            if let Err(left) =
+                daemon.block_on(async move { cleanup.drain(Duration::from_secs(5)).await })
+            {
                 log::warn!("cladefs_fskit: symlink-failure drain did not finish cleanly: {left}");
             }
             return Err(err);
         }
 
-        Ok(Self {
-            daemon,
-            bucket_url,
-            control_socket: desired_control,
-            symlink_socket,
-        })
+        Ok(Self { daemon, bucket_url, control_socket: desired_control, symlink_socket })
     }
 
     pub fn status(&self) -> DaemonStatus {
@@ -631,9 +625,7 @@ impl EmbeddedDaemon {
             }
 
             use crate::backing::BlockBacking as _;
-            backing
-                .flush()
-                .with_context(|| format!("flushing formatted XFS cell {cell_id}"))?;
+            backing.flush().with_context(|| format!("flushing formatted XFS cell {cell_id}"))?;
             Ok(())
         })();
 
@@ -694,17 +686,15 @@ impl EmbeddedDaemon {
             // Best-effort cleanup of our own convenience symlink during shutdown.
             let _ = std::fs::remove_file(&self.symlink_socket);
         }
-        res.map_err(|left| anyhow::anyhow!("cladefsd did not drain within {}s: {left}", timeout.as_secs()))
+        res.map_err(|left| {
+            anyhow::anyhow!("cladefsd did not drain within {}s: {left}", timeout.as_secs())
+        })
     }
 }
 
 #[cfg(madsim)]
 impl EmbeddedDaemon {
-    pub fn start(
-        _config_dir: &Path,
-        _socket_dir: &Path,
-        _log_path: Option<&Path>,
-    ) -> Result<Self> {
+    pub fn start(_config_dir: &Path, _socket_dir: &Path, _log_path: Option<&Path>) -> Result<Self> {
         anyhow::bail!("in-process macOS daemon is unavailable under madsim")
     }
 

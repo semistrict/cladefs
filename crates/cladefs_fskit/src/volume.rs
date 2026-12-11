@@ -570,9 +570,7 @@ impl MountedVolume {
         // Verify the backing is readable before booting the guest kernel so backing I/O or
         // sandbox errors surface directly instead of turning into opaque guest block I/O panics.
         let mut probe = [0u8; 4096];
-        backing
-            .read_at(0, &mut probe)
-            .context("probing initial 4 KiB block of backing device")?;
+        backing.read_at(0, &mut probe).context("probing initial 4 KiB block of backing device")?;
         let kernel_bytes = std::fs::read(&config.kernel_path)
             .with_context(|| format!("reading kernel {}", config.kernel_path.display()))?;
         let lisafsd_bytes = std::fs::read(&config.lisafsd_path)
