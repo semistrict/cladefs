@@ -1,0 +1,184 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! In-process V8 `unkernel` + LISAFS filesystem volume engine and C FFI for macOS FSKit.
+//!
+//! Mounts either local Linux disk images / FSKit block devices (`ext4`, `xfs`, `erofs`, `btrfs`,
+//! `vfat`, `exfat`, `squashfs`) or `cladefs` `Kind::Disk` cells (standalone cell directory or
+//! `cladefsd` VM socket) inside a single-process V8 `unkernel` running `cladefs-lisafsd` as PID 1,
+//! with zero VM hypervisor and zero kernel extensions.
+
+pub mod backing;
+pub mod errno;
+pub mod ffi;
+pub mod lisafs_client;
+pub mod volume;
+
+pub use backing::{
+    BlockBacking, CallbackBacking, CladefsCellBacking, FileBacking, ResourceTarget, open_target,
+};
+pub use volume::{DirEntry, FSKIT_ROOT_ID, ItemAttr, MountConfig, MountedVolume};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errno::linux_errno_to_host;
+    use crate::volume::{from_linux_xattr_name, to_linux_xattr_name};
+    use std::path::PathBuf;
+
+    #[test]
+    fn resource_target_url_edge_cases() {
+        assert_eq!(
+            ResourceTarget::parse("/tmp/nonexistent-disk.img").unwrap(),
+            ResourceTarget::File(PathBuf::from("/tmp/nonexistent-disk.img"))
+        );
+        assert_eq!(
+            ResourceTarget::parse("file:///tmp/my%20disk.ext4").unwrap(),
+            ResourceTarget::File(PathBuf::from("/tmp/my disk.ext4"))
+        );
+        assert_eq!(
+            ResourceTarget::parse("cladefs://dir/var/lib/cladefs/cell1").unwrap(),
+            ResourceTarget::CladefsDir { dir: PathBuf::from("/var/lib/cladefs/cell1") }
+        );
+        assert!(ResourceTarget::parse("").is_err());
+        assert!(ResourceTarget::parse("http://example.com/disk.img").is_err());
+        assert!(ResourceTarget::parse("cladefs://socket/tmp/vm.sock").is_err());
+        assert!(ResourceTarget::parse("cladefs://unknown/foo").is_err());
+        assert!(ResourceTarget::parse("cladefs://dir/bad%ZZ").is_err());
+    }
+
+    #[test]
+    fn errno_and_xattr_translation() {
+        assert_eq!(linux_errno_to_host(2), libc::ENOENT);
+        assert_eq!(linux_errno_to_host(36), libc::ENAMETOOLONG);
+        assert_eq!(linux_errno_to_host(39), libc::ENOTEMPTY);
+        assert_eq!(linux_errno_to_host(95), libc::EOPNOTSUPP);
+        #[cfg(target_os = "macos")]
+        assert_eq!(linux_errno_to_host(61), libc::ENOATTR);
+
+        assert_eq!(to_linux_xattr_name(b"com.apple.FinderInfo"), b"user.com.apple.FinderInfo");
+        assert_eq!(to_linux_xattr_name(b"user.already"), b"user.already");
+        assert_eq!(
+            from_linux_xattr_name(b"user.com.apple.quarantine"),
+            Some(b"com.apple.quarantine".to_vec())
+        );
+        assert_eq!(from_linux_xattr_name(b"security.selinux"), None);
+        assert_eq!(from_linux_xattr_name(b"user."), None);
+    }
+
+    /// End-to-end in-process V8 `unkernel` mount test when `CLADEFS_FSKIT_KERNEL`,
+    /// `CLADEFS_FSKIT_LISAFSD`, and `CLADEFS_FSKIT_TEST_IMG` are provided in the environment.
+    #[test]
+    fn end_to_end_unkernel_mount_if_configured() {
+        let (Ok(kernel), Ok(lisafsd), Ok(img)) = (
+            std::env::var("CLADEFS_FSKIT_KERNEL"),
+            std::env::var("CLADEFS_FSKIT_LISAFSD"),
+            std::env::var("CLADEFS_FSKIT_TEST_IMG"),
+        ) else {
+            return;
+        };
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = cache_dir.path().join("unkernel.v8cache");
+        let mut cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
+        cfg.wasm_cache_path = Some(cache_path.clone());
+
+        // Boot 1 (cold): exercise mkdir, create, write, read, xattrs, symlink, hardlink, readdir,
+        // rename, setattr, unlink, sync, and clean unmount.
+        {
+            let backing = open_target(&ResourceTarget::parse(&img).unwrap(), false).unwrap();
+            let vol = MountedVolume::mount_in_process(backing, &cfg).expect("mount #1");
+            let stfs = vol.statfs().expect("statfs");
+            assert!(stfs.block_size > 0);
+
+            let dir = vol.mkdir(FSKIT_ROOT_ID, b"fskit_e2e", 0o755, 0, 0).expect("mkdir");
+            let file = vol.create_file(dir.item_id, b"hello.txt", 0o644, 0, 0).expect("create");
+            assert_eq!(vol.write(file.item_id, 0, b"hello macOS FSKit!").expect("write"), 18);
+            let mut buf = [0u8; 32];
+            let n = vol.read(file.item_id, 0, &mut buf).expect("read");
+            assert_eq!(&buf[..n], b"hello macOS FSKit!");
+
+            // macOS xattr <-> Linux user.* round-trip
+            vol.setxattr(file.item_id, b"com.apple.FinderInfo", b"TAGDATA", 0).expect("setxattr");
+            assert_eq!(
+                vol.getxattr(file.item_id, b"com.apple.FinderInfo").expect("getxattr"),
+                b"TAGDATA"
+            );
+            let xnames = vol.listxattr(file.item_id).expect("listxattr");
+            assert!(xnames.iter().any(|n| n == b"com.apple.FinderInfo"));
+
+            // Symlink + hardlink + rename + readdir
+            let sym = vol.symlink(dir.item_id, b"link.txt", b"hello.txt", 0, 0).expect("symlink");
+            assert_eq!(vol.readlink(sym.item_id).expect("readlink"), b"hello.txt");
+            let hl = vol.link(dir.item_id, file.item_id, b"hard.txt").expect("hardlink");
+            assert_eq!(hl.item_id, file.item_id);
+            vol.rename(dir.item_id, b"hard.txt", dir.item_id, b"hard_renamed.txt").expect("rename");
+            let entries = vol.readdir(dir.item_id).expect("readdir");
+            let names: Vec<&[u8]> = entries.iter().map(|e| e.name.as_slice()).collect();
+            assert!(names.contains(&b"hello.txt".as_slice()));
+            assert!(names.contains(&b"link.txt".as_slice()));
+            assert!(names.contains(&b"hard_renamed.txt".as_slice()));
+            vol.unlink(dir.item_id, b"hard_renamed.txt", false).expect("unlink");
+
+            vol.sync().expect("sync");
+            vol.unmount().expect("unmount #1");
+        }
+        assert!(cache_path.exists(), "V8 Wasm cache should be written after boot #1");
+
+        // Boot 2 (warm cache): verify persistence across reboot.
+        {
+            let backing = open_target(&ResourceTarget::parse(&img).unwrap(), true).unwrap();
+            let mut ro_cfg = cfg.clone();
+            ro_cfg.read_only = true;
+            let vol = MountedVolume::mount_in_process(backing, &ro_cfg).expect("mount #2");
+            let dir = vol.lookup(FSKIT_ROOT_ID, b"fskit_e2e").expect("lookup dir");
+            let file = vol.lookup(dir.item_id, b"hello.txt").expect("lookup file");
+            let mut buf = [0u8; 32];
+            let n = vol.read(file.item_id, 0, &mut buf).expect("read persisted");
+            assert_eq!(&buf[..n], b"hello macOS FSKit!");
+            assert_eq!(
+                vol.getxattr(file.item_id, b"com.apple.FinderInfo").expect("getxattr persisted"),
+                b"TAGDATA"
+            );
+            let sym = vol.lookup(dir.item_id, b"link.txt").expect("lookup symlink");
+            assert_eq!(vol.readlink(sym.item_id).expect("readlink persisted"), b"hello.txt");
+            vol.unmount().expect("unmount #2");
+        }
+    }
+
+    #[test]
+    fn mount_hotbed_version_live() {
+        let Ok(target_url) = std::env::var("CLADEFS_HOTBED_TEST_URL") else {
+            return;
+        };
+        let (Ok(kernel), Ok(lisafsd)) =
+            (std::env::var("CLADEFS_UNKERNEL_WASM"), std::env::var("CLADEFS_LISAFSD"))
+        else {
+            return;
+        };
+        let parsed = ResourceTarget::parse(&target_url).expect("parse hotbed URL");
+        let backing = open_target(&parsed, true).expect("open hotbed bucket version");
+        eprintln!("opened hotbed cell backing: {} bytes", backing.disk_size());
+        let mut cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
+        cfg.read_only = true;
+        let vol = MountedVolume::mount_in_process(backing, &cfg).expect("mount hotbed cell");
+        let stfs = vol.statfs().expect("statfs");
+        eprintln!(
+            "statfs: block_size={} blocks={} blocks_free={}",
+            stfs.block_size, stfs.blocks, stfs.blocks_free
+        );
+        let entries = vol.readdir(FSKIT_ROOT_ID).expect("readdir /");
+        let names: Vec<String> =
+            entries.iter().map(|e| String::from_utf8_lossy(&e.name).into_owned()).collect();
+        eprintln!("root entries ({}): {:?}", names.len(), names);
+        assert!(!names.is_empty(), "hotbed cell root should be non-empty");
+        if let Ok(etc) = vol.lookup(FSKIT_ROOT_ID, b"etc")
+            && let Ok(osr) = vol.lookup(etc.item_id, b"os-release")
+        {
+            let mut buf = vec![0u8; 512];
+            let n = vol.read(osr.item_id, 0, &mut buf).expect("read /etc/os-release");
+            eprintln!("/etc/os-release:\n{}", String::from_utf8_lossy(&buf[..n]));
+        }
+        vol.unmount().expect("unmount hotbed cell");
+    }
+}

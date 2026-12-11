@@ -676,9 +676,10 @@ fn trim_leading_dot_slashes(mut s: &str) -> &str {
     }
 }
 
-fn fill_random(mut dst: &mut [u8]) -> std::io::Result<()> {
+fn fill_random(dst: &mut [u8]) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
+        let mut dst = dst;
         while !dst.is_empty() {
             // SAFETY: `dst` is a valid mutable byte slice passed to Linux `getrandom`.
             let n = unsafe { libc::getrandom(dst.as_mut_ptr().cast(), dst.len(), 0) };

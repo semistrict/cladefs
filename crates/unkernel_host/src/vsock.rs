@@ -8,6 +8,7 @@
 use crate::wasi::RamSlice;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -127,6 +128,7 @@ impl RxState {
         self.eventfd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
+    #[cfg(target_os = "linux")]
     fn is_ready(&self) -> bool {
         !self.buf.is_empty() || self.eof || self.err.is_some()
     }
@@ -173,6 +175,7 @@ impl TxState {
         self.eventfd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
+    #[cfg(target_os = "linux")]
     fn is_writable(&self) -> bool {
         self.err.is_some() || self.shut_write || self.buf.len() < self.cap
     }

@@ -5,6 +5,7 @@
 //! Dedicated VM thread owning a `v8_wasm::Isolate` and driving `unkernel.wasm`
 //! via JSPI (`wasm_switch_to`, `poll_oneoff`, `sched_yield`, `proc_exit`).
 
+use crate::block::{BlockDisk, BlockHost};
 use crate::dax::{
     DAX_REQUIRED_IMPORTS, DaxDevice, DaxHost, IRQ_DAX, WASM_PAGE_SIZE, apply_dax_mem_limit,
 };
@@ -63,6 +64,8 @@ pub struct VmConfig {
     pub vsock: bool,
     /// Attached `kwdax` devices (`/dev/kwdax0`, ...).
     pub dax: Vec<Box<dyn DaxDevice>>,
+    /// Attached `kwblk` block devices (`/dev/wda`, `/dev/wdb`, ...) for stock `unkernel.wasm`.
+    pub block: Vec<Box<dyn BlockDisk>>,
     /// Optional callback receiving guest console stdout bytes.
     pub console_sink: Option<ConsoleSink>,
     /// Optional on-disk path for caching V8's compiled native Wasm module across boots.
@@ -79,6 +82,7 @@ impl VmConfig {
             jit: true,
             vsock: true,
             dax: Vec::new(),
+            block: Vec::new(),
             console_sink: None,
             wasm_cache: None,
         }
@@ -164,6 +168,7 @@ struct VmState {
     init_flag_addr: u64,
     wasi: WasiHost,
     dax: DaxHost,
+    block: BlockHost,
     jit: JitHost,
     vsock: VsockHost,
     resumers: HashMap<i64, PromiseId>,
@@ -847,6 +852,7 @@ fn init_vm(
         "unkernel.wasm must import its linear memory"
     );
 
+    let block = BlockHost::new(config.block);
     let mut dax = DaxHost::new(config.dax)?;
     if dax.enabled() {
         for req in DAX_REQUIRED_IMPORTS {
@@ -926,6 +932,7 @@ fn init_vm(
         init_flag_addr: 0,
         wasi,
         dax,
+        block,
         jit,
         vsock,
         resumers: HashMap::new(),
@@ -1472,6 +1479,17 @@ fn register_unkernel_imports(
         })?;
         registered.insert((MOD.into(), "wasm_snapshot_point".into()));
     }
+
+    // kwblk imports (`/dev/wda`, `/dev/wdb`, ...).
+    reg_sync!("wasm_driver_block_info", |st, a| {
+        let ram = st.ram();
+        WasmVal::I32(st.block.driver_info(&ram, a[0].as_u32(), a[1].as_u64() as usize))
+    });
+    reg_sync!("wasm_driver_block_submit", |st, a| {
+        let ram = st.ram();
+        WasmVal::I32(st.block.driver_submit(&ram, a[0].as_u64() as usize))
+    });
+    reg_sync!("wasm_driver_block_reap", |st, _a| WasmVal::I64(st.block.driver_reap()));
 
     // kwdax imports.
     reg_sync!("wasm_driver_dax_info", |st, a| {

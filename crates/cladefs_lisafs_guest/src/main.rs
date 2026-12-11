@@ -44,8 +44,13 @@ fn main() {
         Tcp(String),
     }
 
+    enum InitMount {
+        Xfs(PathBuf),
+        Auto(PathBuf),
+    }
+
     let mut root: Option<PathBuf> = None;
-    let mut init_xfs: Option<PathBuf> = None;
+    let mut init_mount: Option<InitMount> = None;
     let mut grow_xfs: Option<PathBuf> = None;
     let mut listen: Option<Listen> = None;
     let mut read_only = false;
@@ -58,11 +63,18 @@ fn main() {
                 root = args.next().map(PathBuf::from);
             }
             "--init-xfs" => {
-                init_xfs = Some(
+                init_mount = Some(InitMount::Xfs(
                     args.next()
                         .map(PathBuf::from)
                         .unwrap_or_else(|| usage("missing --init-xfs DEV")),
-                );
+                ));
+            }
+            "--init-dev" => {
+                init_mount = Some(InitMount::Auto(
+                    args.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("missing --init-dev DEV")),
+                ));
             }
             "--grow-xfs" => {
                 grow_xfs = Some(
@@ -95,7 +107,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV | --init-dev DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
                 );
                 std::process::exit(0);
             }
@@ -106,27 +118,46 @@ fn main() {
     let root_path = root.unwrap_or_else(|| usage("missing --root DIR"));
     let listen = listen.unwrap_or(Listen::Vsock(DEFAULT_VSOCK_PORT));
 
-    if let Some(dev) = &init_xfs {
-        if let Err(err) = mount_init_xfs(dev, &root_path, read_only) {
-            eprintln!(
-                "cladefs-lisafsd: init-xfs {} -> {}: {err}",
-                dev.display(),
-                root_path.display()
-            );
-            std::process::exit(1);
+    match &init_mount {
+        Some(InitMount::Xfs(dev)) => {
+            if let Err(err) = mount_init_dev(dev, &root_path, read_only, true) {
+                eprintln!(
+                    "cladefs-lisafsd: init-xfs {} -> {}: {err}",
+                    dev.display(),
+                    root_path.display()
+                );
+                std::process::exit(1);
+            }
         }
-    } else if let Some(dev) = &grow_xfs
-        && !read_only
-        && let Err(err) = grow_xfs_to_device(dev, &root_path)
-    {
-        eprintln!("cladefs-lisafsd: grow-xfs {} -> {}: {err}", dev.display(), root_path.display());
-        std::process::exit(1);
+        Some(InitMount::Auto(dev)) => {
+            if let Err(err) = mount_init_dev(dev, &root_path, read_only, false) {
+                eprintln!(
+                    "cladefs-lisafsd: init-dev {} -> {}: {err}",
+                    dev.display(),
+                    root_path.display()
+                );
+                std::process::exit(1);
+            }
+        }
+        None => {
+            if let Some(dev) = &grow_xfs
+                && !read_only
+                && let Err(err) = grow_xfs_to_device(dev, &root_path)
+            {
+                eprintln!(
+                    "cladefs-lisafsd: grow-xfs {} -> {}: {err}",
+                    dev.display(),
+                    root_path.display()
+                );
+                std::process::exit(1);
+            }
+        }
     }
 
     let stop = Arc::new(AtomicBool::new(false));
     install_signal_handlers(Arc::clone(&stop));
 
-    let allow_internal_shutdown = init_xfs.is_some();
+    let allow_internal_shutdown = init_mount.is_some();
     let export = match ExportRoot::open(
         &root_path,
         Config { read_only, shared_session, allow_internal_shutdown, ..Default::default() },
@@ -186,7 +217,7 @@ fn main() {
         }
     };
 
-    if init_xfs.is_some() {
+    if init_mount.is_some() {
         let umount_res = unmount_init_xfs(&root_path);
         if let Err(errno) = umount_res {
             eprintln!(
@@ -221,10 +252,11 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
-fn mount_init_xfs(
+fn mount_init_dev(
     dev: &std::path::Path,
     target: &std::path::Path,
     read_only: bool,
+    xfs_only: bool,
 ) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
@@ -294,25 +326,63 @@ fn mount_init_xfs(
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     let dst = CString::new(target.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let fstype = CString::new("xfs").unwrap();
-    let mut flags = libc::MS_NOATIME | libc::MS_NODEV | libc::MS_NOSUID;
-    let opts = if read_only {
-        flags |= libc::MS_RDONLY;
-        CString::new("dax=always,norecovery").unwrap()
+    let mut base_flags = libc::MS_NOATIME | libc::MS_NODEV | libc::MS_NOSUID;
+    if read_only {
+        base_flags |= libc::MS_RDONLY;
+    }
+    let attempts: &[(&str, &str, bool)] = if xfs_only {
+        if read_only {
+            &[("xfs", "dax=always,norecovery", false)]
+        } else {
+            &[("xfs", "dax=always", false)]
+        }
+    } else if read_only {
+        &[
+            ("xfs", "dax=always,norecovery", false),
+            ("xfs", "norecovery", false),
+            ("ext4", "dax=always,noload", false),
+            ("ext4", "noload", false),
+            ("ext4", "", false),
+            ("erofs", "", true),
+            ("btrfs", "", false),
+            ("vfat", "", false),
+            ("exfat", "", false),
+            ("squashfs", "", true),
+            ("iso9660", "", true),
+        ]
     } else {
-        CString::new("dax=always").unwrap()
+        &[
+            ("xfs", "dax=always", false),
+            ("xfs", "", false),
+            ("ext4", "dax=always", false),
+            ("ext4", "", false),
+            ("btrfs", "", false),
+            ("vfat", "", false),
+            ("exfat", "", false),
+            ("erofs", "", true),
+            ("squashfs", "", true),
+            ("iso9660", "", true),
+        ]
     };
-    // SAFETY: All CStrings remain alive for the duration of `mount`.
-    if unsafe {
-        libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, opts.as_ptr().cast())
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
+
+    let mut last_err = std::io::Error::from_raw_os_error(libc::EINVAL);
+    for &(fs, opts_str, force_ro) in attempts {
+        let fstype = CString::new(fs).unwrap();
+        let opts = CString::new(opts_str).unwrap();
+        let flags = if force_ro { base_flags | libc::MS_RDONLY } else { base_flags };
+        let data_ptr = if opts_str.is_empty() { std::ptr::null() } else { opts.as_ptr().cast() };
+        // SAFETY: All CStrings remain alive for the duration of `mount`.
+        if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, data_ptr) } == 0
+        {
+            eprintln!("cladefs-lisafsd: mounted {} as {fs} (opts={opts_str})", dev.display());
+            if fs == "xfs" && !read_only && !force_ro {
+                grow_xfs_to_device(dev, target)?;
+            }
+            return Ok(());
+        }
+        last_err = std::io::Error::last_os_error();
     }
-    if !read_only {
-        grow_xfs_to_device(dev, target)?;
-    }
-    Ok(())
+    Err(last_err)
 }
 
 /// Grows the mounted XFS filesystem at `target` to match the underlying block device `dev`'s
@@ -444,7 +514,7 @@ fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
 fn usage(msg: &str) -> ! {
     eprintln!("cladefs-lisafsd: {msg}");
     eprintln!(
-        "usage: cladefs-lisafsd --root DIR [--init-xfs DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+        "usage: cladefs-lisafsd --root DIR [--init-xfs DEV | --init-dev DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
     );
     std::process::exit(2);
 }
