@@ -36,8 +36,11 @@ const XFS_SB_CRC_RANGE: std::ops::Range<usize> = 224..228;
 
 const XLOG_HEADER_MAGIC: [u8; 4] = 0xfeed_babe_u32.to_be_bytes();
 const XLOG_HEADER_SIZE: usize = 512;
-const XLOG_HLEN_RANGE: std::ops::Range<usize> = 20..24;
-const XLOG_HCRC_RANGE: std::ops::Range<usize> = 28..32;
+/// `struct xlog_rec_header` byte offsets (Linux `fs/xfs/libxfs/xfs_log_format.h`):
+/// `h_magicno` (0..4), `h_cycle` (4..8), `h_version` (8..12), `h_len` (12..16),
+/// `h_lsn` (16..24), `h_tail_lsn` (24..32), `h_crc` (32..36), ..., `h_fs_uuid` (304..320).
+const XLOG_HLEN_RANGE: std::ops::Range<usize> = 12..16;
+const XLOG_HCRC_RANGE: std::ops::Range<usize> = 32..36;
 const XLOG_FS_UUID_RANGE: std::ops::Range<usize> = 304..320;
 
 /// Sparse RLE-encoded 300 MiB XFS v5 seed (`mkfs.xfs -b size=4096 -m reflink=1,metadir=0` with
@@ -175,16 +178,21 @@ fn stamp_uuid_and_crcs(blocks: &mut BTreeMap<u32, [u8; XFS_BLOCK_SIZE]>, uuid: [
         .get_mut(XLOG_FS_UUID_RANGE)
         .context("h_fs_uuid slice out of range")?
         .copy_from_slice(&uuid);
-    log_blk
-        .get_mut(XLOG_HCRC_RANGE)
-        .context("h_crc slice out of range")?
-        .fill(0);
-    let log_slice = log_blk.get(0..crc_end).context("XFS log CRC slice out of range")?;
-    let log_cksum = crc32c(log_slice);
-    log_blk
-        .get_mut(XLOG_HCRC_RANGE)
-        .context("h_crc slice out of range")?
-        .copy_from_slice(&log_cksum.to_le_bytes());
+    // `mkfs.xfs` writes `h_crc == 0` for the initial clean unmount record (Linux `xlog_cksum`
+    // only verifies non-zero `h_crc`); recompute `h_crc` only if the seed carried a non-zero CRC.
+    let existing_crc = log_blk.get(XLOG_HCRC_RANGE).context("h_crc slice out of range")?;
+    if existing_crc != [0u8; 4] {
+        log_blk
+            .get_mut(XLOG_HCRC_RANGE)
+            .context("h_crc slice out of range")?
+            .fill(0);
+        let log_slice = log_blk.get(0..crc_end).context("XFS log CRC slice out of range")?;
+        let log_cksum = crc32c(log_slice);
+        log_blk
+            .get_mut(XLOG_HCRC_RANGE)
+            .context("h_crc slice out of range")?
+            .copy_from_slice(&log_cksum.to_le_bytes());
+    }
 
     Ok(())
 }

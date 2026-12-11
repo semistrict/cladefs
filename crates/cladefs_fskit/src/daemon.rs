@@ -299,6 +299,57 @@ pub fn import_config_dir(src_dir: &Path, dst_dir: &Path, socket_dir: &Path) -> R
     Ok(())
 }
 
+/// Target soft `RLIMIT_NOFILE` for the in-process daemon inside macOS GUI apps.
+/// LaunchServices starts `.app` bundles with a default soft limit of 256 FDs, which leaves
+/// `cladefsd` room for 0 cell connections; raising it to 65,536 (clamped to `rlim_max` and
+/// `kern.maxfilesperproc`) gives the daemon headroom for hundreds of concurrent cells.
+#[cfg(all(unix, not(madsim)))]
+const TARGET_NOFILE_LIMIT: libc::rlim_t = 65_536;
+
+#[cfg(all(unix, not(madsim)))]
+fn raise_nofile_limit() {
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `getrlimit` writes into our stack `rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return;
+    }
+    let mut cap = if rl.rlim_max == libc::RLIM_INFINITY {
+        TARGET_NOFILE_LIMIT
+    } else {
+        rl.rlim_max.min(TARGET_NOFILE_LIMIT)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let mut max_per_proc: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        // SAFETY: Valid NUL-terminated sysctl name and properly sized output buffer.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&raw mut max_per_proc).cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && max_per_proc > 0 {
+            cap = cap.min(max_per_proc as libc::rlim_t);
+        }
+    }
+    if rl.rlim_cur >= cap {
+        return;
+    }
+    rl.rlim_cur = cap;
+    // SAFETY: `rl` has `rlim_cur <= rlim_max` and `<= kern.maxfilesperproc`.
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
+    if rc != 0 {
+        log::warn!(
+            "cladefs_fskit: failed to raise RLIMIT_NOFILE to {cap}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
 #[cfg(all(unix, not(madsim)))]
 fn init_daemon_logging(
     telemetry: &cladefs_config::TelemetryConfig,
@@ -427,7 +478,10 @@ impl EmbeddedDaemon {
         let bucket_url = cfg.bucket.url.clone().unwrap_or_default();
 
         #[cfg(unix)]
-        init_daemon_logging(&cfg.telemetry, log_path)?;
+        {
+            init_daemon_logging(&cfg.telemetry, log_path)?;
+            raise_nofile_limit();
+        }
 
         let daemon = cladefsd::Daemon::new();
         let boot_daemon = Arc::clone(&daemon);

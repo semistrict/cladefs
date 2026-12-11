@@ -1636,18 +1636,37 @@ pub struct DaemonConnection {
 impl DaemonConnection {
     /// A connection to the daemon listening at `socket`.
     pub fn connect(socket: impl AsRef<Path>) -> Result<Self, Error> {
-        let stream = UnixStream::connect(socket.as_ref()).map_err(|err| {
+        let socket_path = socket.as_ref();
+        let stream = UnixStream::connect(socket_path).map_err(|err| {
             Error::new(anyhow::Error::new(err).context(format!(
                 "connecting to the extent daemon at {}",
-                socket.as_ref().display()
+                socket_path.display()
             )))
         })?;
-        Self::over(stream)
+        #[cfg(not(target_os = "linux"))]
+        let shm_prefix = macos_app_group_shm_prefix(socket_path);
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self {
+                client: Some(Client::start_with_shm_prefix(stream, shm_prefix).map_err(Error::new)?),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::over(stream)
+        }
     }
 
     /// A connection to the daemon at the other end of `stream`.
     pub fn over(stream: UnixStream) -> Result<Self, Error> {
-        Ok(Self { client: Some(Client::start(stream).map_err(Error::new)?) })
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self { client: Some(Client::start_with_shm_prefix(stream, None).map_err(Error::new)?) })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self { client: Some(Client::start(stream).map_err(Error::new)?) })
+        }
     }
 
     /// Has `lost` called once the daemon goes, closing the connection: at once if it went already;
@@ -1996,11 +2015,32 @@ struct Client {
     /// Whether the daemon went, closing the connection, and what is told of it
     /// ([`DaemonConnection::on_lost`], TASK-50.2).
     lost: Occurrence,
+    /// Optional macOS App Group prefix (`<TeamID>.<group>`) derived from sockets under
+    /// `.../Group Containers/<group>/...` so App Sandboxed extensions pass Seatbelt's
+    /// `ipc-posix-shm` check on `shm_open`.
+    #[cfg(not(target_os = "linux"))]
+    shm_prefix: Option<String>,
 }
 
 impl Client {
     /// A client of the daemon at the other end of `stream`, receiving on a thread of its own.
+    #[cfg(target_os = "linux")]
     fn start(stream: UnixStream) -> std::io::Result<Arc<Self>> {
+        Self::start_inner(stream)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn start_with_shm_prefix(
+        stream: UnixStream,
+        shm_prefix: Option<String>,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::start_inner(stream, shm_prefix)
+    }
+
+    fn start_inner(
+        stream: UnixStream,
+        #[cfg(not(target_os = "linux"))] shm_prefix: Option<String>,
+    ) -> std::io::Result<Arc<Self>> {
         let client = Arc::new(Self {
             sender: Sender::new(stream.try_clone()?)?,
             next: AtomicU64::new(1),
@@ -2022,6 +2062,8 @@ impl Client {
             receiver_entered: Default::default(),
             refused: OnceLock::new(),
             lost: Occurrence::new(),
+            #[cfg(not(target_os = "linux"))]
+            shm_prefix,
         });
         let receiving = client.clone();
         // cladefs: outside the simulation: a VM process's client's receiving thread.
@@ -2680,7 +2722,11 @@ impl LazyTransfer {
                 let client = client.clone();
                 let shape = self.shape;
                 let reply: BoxFuture<'static, Result<Arc<Transfer>>> = Box::pin(async move {
-                    let (transfer, file) = Transfer::make(shape)
+                    #[cfg(not(target_os = "linux"))]
+                    let shm_prefix = client.shm_prefix.as_deref();
+                    #[cfg(target_os = "linux")]
+                    let shm_prefix: Option<&str> = None;
+                    let (transfer, file) = Transfer::make(shape, shm_prefix)
                         .map_err(|err| err.raw_os_error().map_or(Errno::EIO, Errno::from_raw))?;
                     let reply = {
                         let area = Request::Transfer {
@@ -2824,9 +2870,9 @@ impl Transfer {
 
     /// A transfer area of `shape`, mapped, pre-populated once, and fixed at its size
     /// ([`fixed_shared_memory`]).
-    fn make(shape: TransferShape) -> std::io::Result<(Self, std::fs::File)> {
+    fn make(shape: TransferShape, shm_prefix: Option<&str>) -> std::io::Result<(Self, std::fs::File)> {
         let len = shape.len();
-        let file = fixed_shared_memory(len as u64)?;
+        let file = fixed_shared_memory(len as u64, shm_prefix)?;
         // SAFETY: Maps the shared memory, of its size.
         let addr = unsafe {
             libc::mmap(
@@ -2878,7 +2924,7 @@ impl Transfer {
 /// it is made: the kernel resizes one never again once it is sized, which the daemon checks
 /// (`server::seals`, board 13065, hotbed question 566).
 #[cfg(target_os = "linux")]
-fn fixed_shared_memory(len: u64) -> std::io::Result<std::fs::File> {
+fn fixed_shared_memory(len: u64, _shm_prefix: Option<&str>) -> std::io::Result<std::fs::File> {
     // SAFETY: The name is a C string.
     let fd = unsafe {
         libc::memfd_create(
@@ -2902,15 +2948,50 @@ fn fixed_shared_memory(len: u64) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Extracts a macOS App Group identifier (`<TeamID>.<group>`) from a socket path living inside
+/// `.../Group Containers/<group>/...` when `<group>/<8+ hex chars>` fits inside `PSHMNAMLEN` (31).
+#[cfg(not(target_os = "linux"))]
+fn macos_app_group_shm_prefix(socket: &Path) -> Option<String> {
+    let mut saw_group_containers = false;
+    for comp in socket.components() {
+        let Some(part) = comp.as_os_str().to_str() else {
+            saw_group_containers = false;
+            continue;
+        };
+        if saw_group_containers {
+            // Require at least 8 random hex digits plus `/` within macOS's 31-byte `PSHMNAMLEN`.
+            if !part.is_empty()
+                && part.len() <= 22
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+            {
+                return Some(part.to_owned());
+            }
+            return None;
+        }
+        if part == "Group Containers" {
+            saw_group_containers = true;
+        }
+    }
+    None
+}
+
 /// cladefs: [`fixed_shared_memory`] on macOS: a POSIX shared memory object, of a random name, which
 /// no other process of the user's guesses to open before it is unlinked, at once (made anew if one
-/// was there by it), then sized once and for all.
+/// was there by it), then sized once and for all. When `shm_prefix` names a macOS App Group
+/// container (`<TeamID>.<group>`), prefixes the name with `<group>/` so App Sandboxed extensions
+/// satisfy macOS Seatbelt's `ipc-posix-shm` rule while staying within `PSHMNAMLEN` (31 bytes).
 #[cfg(not(target_os = "linux"))]
-fn fixed_shared_memory(len: u64) -> std::io::Result<std::fs::File> {
+fn fixed_shared_memory(len: u64, shm_prefix: Option<&str>) -> std::io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
     let (name, fd) = loop {
         // Within macOS's 31 bytes of a name (PSHMNAMLEN).
-        let name = format!("/cladefs-{:016x}", rand::random::<u64>());
+        let name = if let Some(prefix) = shm_prefix {
+            let hex_len = (31usize.saturating_sub(prefix.len() + 1)).min(16);
+            let full_hex = format!("{:016x}", rand::random::<u64>());
+            format!("{prefix}/{}", &full_hex[..hex_len])
+        } else {
+            format!("/cladefs-{:016x}", rand::random::<u64>())
+        };
         let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
         // SAFETY: The name is a C string; the mode an int, as the variadic call takes it. Not
         // `O_CLOEXEC`, which macOS's `shm_open` refuses (`EINVAL`): set below.

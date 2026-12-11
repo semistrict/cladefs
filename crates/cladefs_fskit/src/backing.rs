@@ -610,13 +610,13 @@ impl CladefsCellBacking {
             }
         }
 
-        // Prefer the bundled per-user `cladefsd` LaunchAgent (`~/.cladefs/cladefsd.sock`) whenever
-        // it is live and serves the matching bucket (or no bucket was specified anywhere).
+        // Prefer the in-process CladeFS.app daemon (`[daemon].control_socket` in `~/.cladefs`)
+        // whenever it is live and serves the matching bucket (or no bucket was specified anywhere).
         if let Some(agent_sock) = discover_bundled_agent_socket(resolved_bucket.as_deref()) {
             return Self::open_version_via_daemon(&agent_sock, cell, version, read_only)
                 .with_context(|| {
                     format!(
-                        "opening {cell}@{version} via bundled cladefsd LaunchAgent {}",
+                        "opening {cell}@{version} via CladeFS service {}",
                         agent_sock.display()
                     )
                 });

@@ -375,10 +375,9 @@ mod tests {
             backing.read_at(38_407 * 4096, &mut log_blk).unwrap();
             assert_eq!(&log_blk[0..4], &0xfeed_babe_u32.to_be_bytes());
             assert_eq!(&log_blk[304..320], &expected_uuid);
-            let h_len = u32::from_be_bytes(log_blk[20..24].try_into().unwrap()) as usize;
-            let stored_hcrc = u32::from_le_bytes(log_blk[28..32].try_into().unwrap());
-            log_blk[28..32].fill(0);
-            assert_eq!(stored_hcrc, xfs_seed::crc32c(&log_blk[..512 + h_len]), "log h_crc mismatch");
+            // Clean unmount record must preserve `h_lsn == h_tail_lsn` and `h_crc == 0`.
+            assert_eq!(&log_blk[16..24], &log_blk[24..32], "log h_tail_lsn corrupted");
+            assert_eq!(&log_blk[32..36], &[0u8; 4], "clean unmount h_crc must stay 0");
         }
 
         // When unkernel.wasm + cladefs-lisafsd are provided, mount RW with `grow_xfs = true` to
