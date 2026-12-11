@@ -21,6 +21,7 @@ cladefs_core.workspace = true
 cladefs_fs.workspace = true
 cladefs_lisafs_guest.workspace = true
 cladefs_wire.workspace = true
+cladefsd.workspace = true
 extent_device.workspace = true
 libc.workspace = true
 local_cell.workspace = true

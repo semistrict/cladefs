@@ -1126,6 +1126,7 @@ dependencies = [
  "cladefs_fs",
  "cladefs_lisafs_guest",
  "cladefs_wire",
+ "cladefsd",
  "extent_device",
  "libc",
  "local_cell",

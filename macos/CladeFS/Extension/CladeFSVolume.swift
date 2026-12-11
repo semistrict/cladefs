@@ -33,6 +33,11 @@ final class CladeFSVolume: FSVolume,
     private var securityScopedURL: URL?
     private let lock = NSLock()
     private var itemCache: [UInt64: CladeFSItem] = [:]
+    private let ioQueue = DispatchQueue(
+        label: "com.semistrict.cladefs.fskit.io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     init(
         volumeID: FSVolume.Identifier,
@@ -46,18 +51,21 @@ final class CladeFSVolume: FSVolume,
     }
 
     func closeIfNeeded() {
-        lock.lock()
-        let h = handle
-        handle = nil
-        let scoped = securityScopedURL
-        securityScopedURL = nil
-        itemCache.removeAll()
-        lock.unlock()
-        if let h {
-            _ = cladefs_fskit_unmount(h)
-        }
-        if let scoped {
-            scoped.stopAccessingSecurityScopedResource()
+        // Barrier waits for all in-flight concurrent ioQueue FFI operations before destroying `handle`.
+        ioQueue.sync(flags: .barrier) {
+            lock.lock()
+            let h = handle
+            handle = nil
+            let scoped = securityScopedURL
+            securityScopedURL = nil
+            itemCache.removeAll()
+            lock.unlock()
+            if let h {
+                _ = cladefs_fskit_unmount(h)
+            }
+            if let scoped {
+                scoped.stopAccessingSecurityScopedResource()
+            }
         }
     }
 
@@ -238,21 +246,23 @@ final class CladeFSVolume: FSVolume,
         inDirectory directory: FSItem,
         replyHandler: @escaping (FSItem?, FSFileName?, (any Error)?) -> Void
     ) {
-        do {
-            let h = try getHandle()
-            let dirID = itemID(of: directory)
-            var st = CladefsStat()
-            let rc = name.data.withUnsafeBytes { raw -> Int32 in
-                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-                return cladefs_fskit_lookup(h, dirID, base, raw.count, &st)
+        ioQueue.async {
+            do {
+                let h = try self.getHandle()
+                let dirID = self.itemID(of: directory)
+                var st = CladefsStat()
+                let rc = name.data.withUnsafeBytes { raw -> Int32 in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
+                    return cladefs_fskit_lookup(h, dirID, base, raw.count, &st)
+                }
+                if rc != 0 {
+                    replyHandler(nil, nil, posixError(rc))
+                    return
+                }
+                replyHandler(self.item(for: st.item_id), name, nil)
+            } catch {
+                replyHandler(nil, nil, error)
             }
-            if rc != 0 {
-                replyHandler(nil, nil, posixError(rc))
-                return
-            }
-            replyHandler(item(for: st.item_id), name, nil)
-        } catch {
-            replyHandler(nil, nil, error)
         }
     }
 
@@ -397,18 +407,20 @@ final class CladeFSVolume: FSVolume,
         of item: FSItem,
         replyHandler: @escaping (FSItem.Attributes?, (any Error)?) -> Void
     ) {
-        do {
-            let h = try getHandle()
-            let id = itemID(of: item)
-            var st = CladefsStat()
-            let rc = cladefs_fskit_getattr(h, id, &st)
-            if rc != 0 {
-                replyHandler(nil, posixError(rc))
-                return
+        ioQueue.async {
+            do {
+                let h = try self.getHandle()
+                let id = self.itemID(of: item)
+                var st = CladefsStat()
+                let rc = cladefs_fskit_getattr(h, id, &st)
+                if rc != 0 {
+                    replyHandler(nil, posixError(rc))
+                    return
+                }
+                replyHandler(self.makeAttributes(from: st), nil)
+            } catch {
+                replyHandler(nil, error)
             }
-            replyHandler(makeAttributes(from: st), nil)
-        } catch {
-            replyHandler(nil, error)
         }
     }
 
@@ -459,52 +471,54 @@ final class CladeFSVolume: FSVolume,
         packer: FSDirectoryEntryPacker,
         replyHandler: @escaping (FSDirectoryVerifier, (any Error)?) -> Void
     ) {
-        do {
-            let h = try getHandle()
-            let dirID = itemID(of: directory)
-            var list = CladefsDirentList(entries: nil, count: 0, opaque: nil)
-            let rc = cladefs_fskit_readdir(h, dirID, &list)
-            if rc != 0 {
-                replyHandler(verifier, posixError(rc))
-                return
-            }
-            defer { cladefs_fskit_free_dirents(&list) }
+        ioQueue.async {
+            do {
+                let h = try self.getHandle()
+                let dirID = self.itemID(of: directory)
+                var list = CladefsDirentList(entries: nil, count: 0, opaque: nil)
+                let rc = cladefs_fskit_readdir(h, dirID, &list)
+                if rc != 0 {
+                    replyHandler(verifier, posixError(rc))
+                    return
+                }
+                defer { cladefs_fskit_free_dirents(&list) }
 
-            let startCookie = cookie.rawValue
-            if let base = list.entries {
-                for i in 0..<list.count {
-                    let e = base[i]
-                    if e.cookie <= startCookie {
-                        continue
-                    }
-                    guard let namePtr = e.name_ptr else { continue }
-                    let nameData = Data(bytes: namePtr, count: e.name_len)
-                    let fsName = FSFileName(data: nameData)
-                    let entryID = FSItem.Identifier(rawValue: e.item_id) ?? .invalid
-                    let entryType = Self.mapItemType(e.item_type)
-                    let nextCookie = FSDirectoryCookie(rawValue: e.cookie)
-                    var entryAttrs: FSItem.Attributes?
-                    if attributes != nil {
-                        var st = CladefsStat()
-                        if cladefs_fskit_lookup(h, dirID, namePtr, e.name_len, &st) == 0 {
-                            entryAttrs = makeAttributes(from: st, parentID: dirID)
+                let startCookie = cookie.rawValue
+                if let base = list.entries {
+                    for i in 0..<list.count {
+                        let e = base[i]
+                        if e.cookie <= startCookie {
+                            continue
+                        }
+                        guard let namePtr = e.name_ptr else { continue }
+                        let nameData = Data(bytes: namePtr, count: e.name_len)
+                        let fsName = FSFileName(data: nameData)
+                        let entryID = FSItem.Identifier(rawValue: e.item_id) ?? .invalid
+                        let entryType = Self.mapItemType(e.item_type)
+                        let nextCookie = FSDirectoryCookie(rawValue: e.cookie)
+                        var entryAttrs: FSItem.Attributes?
+                        if attributes != nil {
+                            var st = CladefsStat()
+                            if cladefs_fskit_lookup(h, dirID, namePtr, e.name_len, &st) == 0 {
+                                entryAttrs = self.makeAttributes(from: st, parentID: dirID)
+                            }
+                        }
+                        let packed = packer.packEntry(
+                            name: fsName,
+                            itemType: entryType,
+                            itemID: entryID,
+                            nextCookie: nextCookie,
+                            attributes: entryAttrs
+                        )
+                        if !packed {
+                            break
                         }
                     }
-                    let packed = packer.packEntry(
-                        name: fsName,
-                        itemType: entryType,
-                        itemID: entryID,
-                        nextCookie: nextCookie,
-                        attributes: entryAttrs
-                    )
-                    if !packed {
-                        break
-                    }
                 }
+                replyHandler(FSDirectoryVerifier(rawValue: 1), nil)
+            } catch {
+                replyHandler(verifier, error)
             }
-            replyHandler(FSDirectoryVerifier(rawValue: 1), nil)
-        } catch {
-            replyHandler(verifier, error)
         }
     }
 
@@ -512,20 +526,22 @@ final class CladeFSVolume: FSVolume,
         _ item: FSItem,
         replyHandler: @escaping (FSFileName?, (any Error)?) -> Void
     ) {
-        do {
-            let h = try getHandle()
-            let id = itemID(of: item)
-            var buf = CladefsByteBuf(ptr: nil, len: 0, cap: 0)
-            let rc = cladefs_fskit_readlink(h, id, &buf)
-            if rc != 0 {
-                replyHandler(nil, posixError(rc))
-                return
+        ioQueue.async {
+            do {
+                let h = try self.getHandle()
+                let id = self.itemID(of: item)
+                var buf = CladefsByteBuf(ptr: nil, len: 0, cap: 0)
+                let rc = cladefs_fskit_readlink(h, id, &buf)
+                if rc != 0 {
+                    replyHandler(nil, posixError(rc))
+                    return
+                }
+                defer { cladefs_fskit_free_buf(&buf) }
+                let data = buf.ptr.map { Data(bytes: $0, count: buf.len) } ?? Data()
+                replyHandler(FSFileName(data: data), nil)
+            } catch {
+                replyHandler(nil, error)
             }
-            defer { cladefs_fskit_free_buf(&buf) }
-            let data = buf.ptr.map { Data(bytes: $0, count: buf.len) } ?? Data()
-            replyHandler(FSFileName(data: data), nil)
-        } catch {
-            replyHandler(nil, error)
         }
     }
 
@@ -538,18 +554,20 @@ final class CladeFSVolume: FSVolume,
         into buffer: FSMutableFileDataBuffer,
         replyHandler: @escaping (Int, (any Error)?) -> Void
     ) {
-        do {
-            let h = try getHandle()
-            let id = itemID(of: item)
-            var actuallyRead: Int = 0
-            let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
-                let want = min(length, raw.count)
-                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return cladefs_fskit_read(h, id, UInt64(max(0, offset)), base, want, &actuallyRead)
+        ioQueue.async {
+            do {
+                let h = try self.getHandle()
+                let id = self.itemID(of: item)
+                var actuallyRead: Int = 0
+                let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
+                    let want = min(length, raw.count)
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return cladefs_fskit_read(h, id, UInt64(max(0, offset)), base, want, &actuallyRead)
+                }
+                replyHandler(rc == 0 ? actuallyRead : 0, rc == 0 ? nil : posixError(rc))
+            } catch {
+                replyHandler(0, error)
             }
-            replyHandler(rc == 0 ? actuallyRead : 0, rc == 0 ? nil : posixError(rc))
-        } catch {
-            replyHandler(0, error)
         }
     }
 
@@ -559,17 +577,19 @@ final class CladeFSVolume: FSVolume,
         at offset: off_t,
         replyHandler: @escaping (Int, (any Error)?) -> Void
     ) {
-        do {
-            let h = try getHandle()
-            let id = itemID(of: item)
-            var written: Int = 0
-            let rc: Int32 = contents.withUnsafeBytes { raw in
-                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return cladefs_fskit_write(h, id, UInt64(max(0, offset)), base, raw.count, &written)
+        ioQueue.async {
+            do {
+                let h = try self.getHandle()
+                let id = self.itemID(of: item)
+                var written: Int = 0
+                let rc: Int32 = contents.withUnsafeBytes { raw in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return cladefs_fskit_write(h, id, UInt64(max(0, offset)), base, raw.count, &written)
+                }
+                replyHandler(rc == 0 ? written : 0, rc == 0 ? nil : posixError(rc))
+            } catch {
+                replyHandler(0, error)
             }
-            replyHandler(rc == 0 ? written : 0, rc == 0 ? nil : posixError(rc))
-        } catch {
-            replyHandler(0, error)
         }
     }
 
@@ -580,23 +600,25 @@ final class CladeFSVolume: FSVolume,
         of item: FSItem,
         replyHandler: @escaping (Data?, (any Error)?) -> Void
     ) {
-        do {
-            let h = try getHandle()
-            let id = itemID(of: item)
-            var buf = CladefsByteBuf(ptr: nil, len: 0, cap: 0)
-            let rc = name.data.withUnsafeBytes { raw -> Int32 in
-                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-                return cladefs_fskit_getxattr(h, id, base, raw.count, &buf)
+        ioQueue.async {
+            do {
+                let h = try self.getHandle()
+                let id = self.itemID(of: item)
+                var buf = CladefsByteBuf(ptr: nil, len: 0, cap: 0)
+                let rc = name.data.withUnsafeBytes { raw -> Int32 in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
+                    return cladefs_fskit_getxattr(h, id, base, raw.count, &buf)
+                }
+                if rc != 0 {
+                    replyHandler(nil, posixError(rc))
+                    return
+                }
+                defer { cladefs_fskit_free_buf(&buf) }
+                let data = buf.ptr.map { Data(bytes: $0, count: buf.len) } ?? Data()
+                replyHandler(data, nil)
+            } catch {
+                replyHandler(nil, error)
             }
-            if rc != 0 {
-                replyHandler(nil, posixError(rc))
-                return
-            }
-            defer { cladefs_fskit_free_buf(&buf) }
-            let data = buf.ptr.map { Data(bytes: $0, count: buf.len) } ?? Data()
-            replyHandler(data, nil)
-        } catch {
-            replyHandler(nil, error)
         }
     }
 
@@ -641,25 +663,27 @@ final class CladeFSVolume: FSVolume,
         of item: FSItem,
         replyHandler: @escaping ([FSFileName]?, (any Error)?) -> Void
     ) {
-        do {
-            let h = try getHandle()
-            let id = itemID(of: item)
-            var buf = CladefsByteBuf(ptr: nil, len: 0, cap: 0)
-            let rc = cladefs_fskit_listxattr(h, id, &buf)
-            if rc != 0 {
-                replyHandler(nil, posixError(rc))
-                return
+        ioQueue.async {
+            do {
+                let h = try self.getHandle()
+                let id = self.itemID(of: item)
+                var buf = CladefsByteBuf(ptr: nil, len: 0, cap: 0)
+                let rc = cladefs_fskit_listxattr(h, id, &buf)
+                if rc != 0 {
+                    replyHandler(nil, posixError(rc))
+                    return
+                }
+                defer { cladefs_fskit_free_buf(&buf) }
+                guard let ptr = buf.ptr, buf.len > 0 else {
+                    replyHandler([], nil)
+                    return
+                }
+                let raw = Data(bytes: ptr, count: buf.len)
+                let names = raw.split(separator: 0).map { FSFileName(data: Data($0)) }
+                replyHandler(names, nil)
+            } catch {
+                replyHandler(nil, error)
             }
-            defer { cladefs_fskit_free_buf(&buf) }
-            guard let ptr = buf.ptr, buf.len > 0 else {
-                replyHandler([], nil)
-                return
-            }
-            let raw = Data(bytes: ptr, count: buf.len)
-            let names = raw.split(separator: 0).map { FSFileName(data: Data($0)) }
-            replyHandler(names, nil)
-        } catch {
-            replyHandler(nil, error)
         }
     }
 }

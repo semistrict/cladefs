@@ -30,6 +30,7 @@ _DEPS = [
     "//crates/cladefs_fs",
     "//crates/cladefs_lisafs_guest",
     "//crates/cladefs_wire",
+    "//crates/cladefsd",
     "//crates/extent_device",
     "//crates/local_cell",
     "//crates/unkernel_host",

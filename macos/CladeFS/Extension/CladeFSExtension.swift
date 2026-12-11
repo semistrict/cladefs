@@ -248,6 +248,7 @@ func mountCladeFSResource(
     let readOnly = tokens.contains("--rdonly") || tokens.contains("ro") || tokens.contains("-r") || tokens.contains("rdonly")
     let cellOpt = tokens.first(where: { $0.hasPrefix("cell=") }).map { String($0.dropFirst("cell=".count)) }
     let bucketOpt = tokens.first(where: { $0.hasPrefix("bucket=") }).map { String($0.dropFirst("bucket=".count)) }
+    let grpcOpt = tokens.first(where: { $0.hasPrefix("grpc=") }).map { String($0.dropFirst("grpc=".count)) }
 
     guard let artifacts = locateBundledArtifacts() else {
         throw NSError(
@@ -284,6 +285,10 @@ func mountCladeFSResource(
                         if let b = bucketOpt, !b.isEmpty {
                             let encB = b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? b
                             u += "&bucket=\(encB)"
+                        }
+                        if let g = grpcOpt, !g.isEmpty {
+                            let encG = g.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? g
+                            u += "&grpc=\(encG)"
                         }
                         targetStr = u
                         cfg.read_only = true
