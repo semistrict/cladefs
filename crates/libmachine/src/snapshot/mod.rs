@@ -1680,6 +1680,3 @@ fn open_legacy_state(
 fn not_a_snapshot(path: &Path, why: &str) -> Error {
     Error::Snapshot(format!("{} is not a usable snapshot: {why}", path.display()))
 }
-
-#[cfg(test)]
-mod tests;

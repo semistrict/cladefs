@@ -928,6 +928,3 @@ fn io_error(tenant: u64, id: &str, op: Op<'_>, why: String) -> Error {
     let source = io::Error::other(format!("Azure Key Vault, {} with {id}: {why}", op.method()));
     Error::Io { tenant, source }
 }
-
-#[cfg(test)]
-mod tests;

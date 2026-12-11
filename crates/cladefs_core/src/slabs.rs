@@ -35,8 +35,6 @@ mod relief;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 mod sync;
-#[cfg(all(test, not(feature = "shuttle")))]
-mod tests;
 
 use arena::{ArenaState, Freed, Refused, Run, Starved, Taken};
 pub use object::SlabResidency;

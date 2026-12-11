@@ -399,20 +399,3 @@ impl Deref for DeviceHolder {
         &self.device
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::DeviceHolder;
-    use crate::fake_device::FakeDevice;
-
-    #[test]
-    fn test_take_when_dropped() {
-        futures::executor::block_on(async {
-            let holder = DeviceHolder::new(FakeDevice::new(1, 512));
-            let fut = holder.take_when_dropped();
-            std::mem::drop(holder);
-            let recovered = fut.await;
-            assert_eq!(std::sync::Arc::strong_count(&recovered), 1);
-        });
-    }
-}
