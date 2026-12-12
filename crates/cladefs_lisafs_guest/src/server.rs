@@ -17,10 +17,10 @@ use crate::wire::{
     MAX_BATCH_FDS, MAX_FIEMAP_EXTENTS, MAX_WALK_COMPONENTS, MID_CLOSE, MID_ERROR, MID_FALLOCATE,
     MID_FGET_XATTR, MID_FLIST_XATTR, MID_FLUSH, MID_FREMOVE_XATTR, MID_FSET_XATTR, MID_FSTAT,
     MID_FSTAT_FS, MID_FSYNC, MID_GETDENTS64, MID_INTERNAL_FIEMAP, MID_INTERNAL_SHUTDOWN,
-    MID_LINK_AT, MID_MKDIR_AT, MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD,
-    MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2, MID_SET_STAT, MID_SYMLINK_AT,
-    MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp, NO_GID, NO_UID,
-    SET_STAT_SUPPORTED_MASK, SOCK_HEADER_LEN, STATX_ATIME, STATX_BASIC_STATS, STATX_GID,
+    MID_INTERNAL_SYNCFS, MID_LINK_AT, MID_MKDIR_AT, MID_MKNOD_AT, MID_MOUNT, MID_OPEN_AT,
+    MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_READ_LINK_AT, MID_RENAME_AT, MID_RENAME_AT2,
+    MID_SET_STAT, MID_SYMLINK_AT, MID_UNLINK_AT, MID_WALK, MID_WALK_STAT, Mid, MountResp, NO_GID,
+    NO_UID, SET_STAT_SUPPORTED_MASK, SOCK_HEADER_LEN, STATX_ATIME, STATX_BASIC_STATS, STATX_GID,
     STATX_MODE, STATX_MTIME, STATX_SIZE, STATX_UID, SetStatReq, SetStatResp, SockHeader, StatFs,
     Statx, StatxTimestamp, UTIME_OMIT, WALK_COMPONENT_DOES_NOT_EXIST, WALK_COMPONENT_SYMLINK,
     WALK_SUCCESS, Writer, is_safe_name,
@@ -406,6 +406,7 @@ impl Session {
             MID_FLIST_XATTR => self.handle_flist_xattr(payload),
             MID_FREMOVE_XATTR => self.handle_fremove_xattr(payload),
             MID_INTERNAL_FIEMAP => self.handle_internal_fiemap(payload),
+            MID_INTERNAL_SYNCFS => self.handle_internal_syncfs(payload),
             MID_ERROR => Err(libc::EINVAL),
             _ => Err(libc::EOPNOTSUPP),
         };
@@ -867,6 +868,20 @@ impl Session {
             Some(e) => Err(e),
             None => Ok(Vec::new()),
         }
+    }
+
+    fn handle_internal_syncfs(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
+        if !payload.is_empty() {
+            return Err(libc::EINVAL);
+        }
+        if self.export.config.read_only {
+            return Ok(Vec::new());
+        }
+        // SAFETY: `self.export.root_fd` is a valid open directory descriptor (`O_RDONLY | O_DIRECTORY`).
+        if unsafe { libc::syncfs(self.export.root_fd.as_raw_fd()) } != 0 {
+            return Err(last_errno());
+        }
+        Ok(Vec::new())
     }
 
     fn handle_pwrite(&self, payload: &[u8]) -> Result<Vec<u8>, i32> {
