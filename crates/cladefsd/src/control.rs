@@ -512,7 +512,7 @@ pub(super) async fn serve_control_on(
 
 /// cladefs: a client of the API over `channel`, which takes answers as large as the daemon sends
 /// ([`MAX_MESSAGE_BYTES`], board 8581).
-fn client(channel: tonic::transport::Channel) -> CladefsdClient<tonic::transport::Channel> {
+pub fn client(channel: tonic::transport::Channel) -> CladefsdClient<tonic::transport::Channel> {
     CladefsdClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES)
 }
 
@@ -1008,6 +1008,7 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
         disk_charged_bytes: state.disk.charged,
         disk_granted_bytes: state.disk.granted,
         wal_id,
+        logical_capacity: state.logical_capacity,
     }
 }
 
@@ -1606,8 +1607,19 @@ impl Daemon {
     }
 }
 
+/// Maximum number of cell grants accepted in a single `ServeVmCells` request (bounds untrusted
+/// input; machined attaches at most 1 root + 8 extra disks).
+#[cfg(not(madsim))]
+const MAX_VM_CELL_GRANTS: usize = 64;
+
+/// Server-side response stream for `Cladefsd.ServeVmCells`.
+type ServeVmCellsStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<ServeVmCellsResponse, Status>> + Send>>;
+
 #[tonic::async_trait]
 impl Cladefsd for Control {
+    type ServeVmCellsStream = ServeVmCellsStream;
+
     async fn create_cell(
         &self,
         request: Request<CreateCellRequest>,
@@ -3056,6 +3068,78 @@ impl Cladefsd for Control {
         };
         let pool = self.disk_pool()?;
         reply(pool.update_governance(&id, update).map(|()| SetDiskGovernanceResponse {}))
+    }
+
+    #[cfg(not(madsim))]
+    async fn serve_vm_cells(
+        &self,
+        request: Request<tonic::Streaming<ServeVmCellsRequest>>,
+    ) -> Result<Response<Self::ServeVmCellsStream>, Status> {
+        use std::path::Component;
+        let mut inbound = request.into_inner();
+        let Some(first) = inbound.message().await? else {
+            return Err(status(Errno::EINVAL));
+        };
+        let ServeVmCellsRequest { cells, socket, uid, gid, peer_pid } = first;
+        if cells.is_empty() || cells.len() > MAX_VM_CELL_GRANTS {
+            return Err(status(Errno::EINVAL));
+        }
+        if peer_pid == Some(0) {
+            return Err(status(Errno::EINVAL));
+        }
+        let socket_path = input_path(socket)?;
+        if !socket_path.is_absolute()
+            || socket_path.file_name().is_none()
+            || socket_path.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(status(Errno::EINVAL));
+        }
+        let grants: Vec<crate::VmCellGrant> = cells
+            .into_iter()
+            .map(|g| crate::VmCellGrant {
+                cell: cladefs_core::CellId { tenant: g.tenant, id: g.cell },
+                read_only: g.read_only,
+            })
+            .collect();
+        let guard = self
+            .daemon
+            .serve_vm_socket_for_cells(grants, socket_path, uid, gid, peer_pid)
+            .await
+            .map_err(status)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        // Channel has capacity 2 and `rx` is still alive, so sending the ready marker cannot fail.
+        let _ = tx.send(Ok(ServeVmCellsResponse {})).await;
+        let daemon = Arc::clone(&self.daemon);
+        self.daemon.runtime().spawn(async move {
+            let mut draining = daemon.draining.subscribe();
+            let extra_msg = tokio::select! {
+                biased;
+                _ = draining.wait_for(|d| *d) => false,
+                msg = inbound.message() => matches!(msg, Ok(Some(_))),
+                _ = tx.closed() => false,
+            };
+            // Track cleanup so daemon drain awaits the blocking stop + socket unlink, and complete
+            // both before dropping `tx` (response EOF) so a caller waiting before `waitpid` has no
+            // PID-reuse window.
+            let _cleanup = daemon.cleanup_work.track();
+            // cladefs: outside the simulation (`#[cfg(not(madsim))]`): stop the real host Unix
+            // socket listener and unlink the socket path off Tokio workers before response EOF.
+            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            if extra_msg {
+                // Best-effort protocol error if the caller is still listening on the response stream.
+                let _ = tx.send(Err(status(Errno::EINVAL))).await;
+            }
+            drop(tx);
+        });
+        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
+    }
+
+    #[cfg(madsim)]
+    async fn serve_vm_cells(
+        &self,
+        _request: Request<tonic::Streaming<ServeVmCellsRequest>>,
+    ) -> Result<Response<Self::ServeVmCellsStream>, Status> {
+        Err(status(Errno::ENOTSUP))
     }
 }
 

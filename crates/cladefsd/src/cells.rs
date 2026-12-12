@@ -5605,6 +5605,9 @@ pub(super) struct CellState {
     pub placement: Option<u64>,
     /// The bytes its files take of its host disk, and what it is charged there (doc-22).
     pub disk: Charged,
+    /// Logical capacity (in bytes): for initialized `Kind::Disk` cells, the persisted
+    /// `BlockDevice` image size rather than the CoW-padded `OpenCell` quota (`info.capacity`).
+    pub logical_capacity: u64,
 }
 
 /// What a cell takes of its host disk, and what it is charged there: what it takes, its reserve
@@ -5635,9 +5638,11 @@ fn state_of(
     open: bool,
 ) -> Result<CellState, Errno> {
     let ephemeral = open_cell.is_ephemeral();
+    let info = open_cell.info()?;
+    let logical_capacity = persisted_disk_size(open_cell)?.unwrap_or(info.capacity);
     Ok(CellState {
         cell: open_cell.cell(),
-        info: open_cell.info()?,
+        info,
         holding: open_cell.holding()?,
         public: open_cell.is_public(),
         open,
@@ -5647,6 +5652,7 @@ fn state_of(
         ephemeral,
         placement: (!ephemeral).then(|| placement_token_on(daemon, path)).transpose()?,
         disk: Charged::of(open_cell),
+        logical_capacity,
     })
 }
 
@@ -5826,6 +5832,15 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
         return Err(Errno::ENOENT);
     }
     let inspected = inspect_closed(daemon, &path, held).await?;
+    let logical_capacity = if matches!(inspected.kind, None | Some(Kind::Disk)) {
+        let disk_size = block_device::root_image_size(&inspected.root).map_err(|err| {
+            log::error!("cladefsd: decoding disk cell {}'s root size: {err:#}", inspected.cell);
+            Errno::EIO
+        })?;
+        disk_size.filter(|&size| size > 0).unwrap_or(inspected.info.capacity)
+    } else {
+        inspected.info.capacity
+    };
     let placement =
         (!inspected.ephemeral).then(|| placement_token_on(daemon, &path)).transpose()?;
     Ok(CellState {
@@ -5844,6 +5859,7 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
             charged: inspected.disk_charged,
             granted: inspected.granted,
         },
+        logical_capacity,
     })
 }
 

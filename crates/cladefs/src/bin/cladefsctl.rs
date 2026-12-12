@@ -3240,11 +3240,13 @@ mod cli {
             disk_charged_bytes,
             disk_granted_bytes,
             wal_id,
+            logical_capacity,
         } = stat;
         serde_json::json!({
             "tenant": base32_id::Short(*tenant).to_string(),
             "cell": base32_id::Short(*cell).to_string(),
             "capacity": capacity,
+            "logical_capacity": logical_capacity,
             "used": used,
             "available": available,
             "public": public,

@@ -89,9 +89,9 @@ pub(crate) struct StartContext {
     pub(crate) state: PathBuf,
     pub(crate) vsock_socket: PathBuf,
     #[cfg(target_os = "linux")]
-    pub(crate) cladefs: libcladefs::Daemon,
+    pub(crate) cladefs: crate::cladefs::CladefsBackend,
     #[cfg(not(target_os = "linux"))]
-    pub(crate) cladefs: Option<libcladefs::Daemon>,
+    pub(crate) cladefs: Option<crate::cladefs::CladefsBackend>,
     #[cfg(target_os = "linux")]
     pub(crate) cgroup_base: Option<PathBuf>,
     #[cfg(target_os = "linux")]
