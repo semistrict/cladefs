@@ -380,7 +380,7 @@ mod shuttle_tests {
                     let result = drain.as_mut().poll(cx);
                     if result.is_pending()
                         && *daemon.closing_connections.borrow()
-                        && !caller.is_finished()
+                        && (daemon.calls_work.count() > 0 || daemon.cleanup_work.count() > 0)
                     {
                         thread::yield_now();
                         cx.waker().wake_by_ref();
