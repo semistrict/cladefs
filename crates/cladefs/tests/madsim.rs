@@ -4480,3 +4480,28 @@ async fn read_only_sqlite_buggify_storm() {
 // simulator; boards 14565-14568). Last in the file, so that the macros above are theirs too.
 #[path = "madsim/workloads/mod.rs"]
 mod workloads;
+
+/// Operator retirement in worlds where *all* hosts have been fenced or
+/// destroyed, including hosts whose disks were lost mid-fork. These worlds
+/// have no persistent ephemeral children. Leave the normal collector and
+/// the complete garbage oracle in place, including unindexed references.
+async fn retire_fenced_readers(bucket: &RoutedBucket) -> Result<(), String> {
+    use bucket_cell::{bucket as objects, layout, lifecycle};
+    let members = bucket.ephemeral_buckets().await.map_err(|e| e.to_string())?;
+    let mut lost = std::collections::BTreeSet::new();
+    for &member in &members {
+        let prefix = layout::ephemeral_hosts(member);
+        for entry in objects::list(bucket, &prefix).await.map_err(|e| e.to_string())? {
+            if let Some((inc, _, _, _)) = layout::ephemeral_indexed(&entry.key) {
+                lost.insert(inc);
+            }
+        }
+    }
+    for inc in lost {
+        let done = lifecycle::decommission(bucket, &members, inc, usize::MAX)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(done.left, 0);
+    }
+    Ok(())
+}

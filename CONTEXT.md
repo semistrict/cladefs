@@ -277,11 +277,11 @@ _Avoid_: file set (retired 2026-11-21, board 5790), volume
 A read-only state of a bucket-backed cell, made by its writer with a local commit. Other hosts can fork it once it has been uploaded. Only the writer can make or drop versions.
 _Avoid_: checkpoint (recovery's)
 
-**Version reader** (proposed, [board 17046](docs/design/version-readers.md)):
+**Version reader** ([board 17046](docs/design/version-readers.md)):
 An authorized handle to one named version. Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open must hold a reference and recheck the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The reference lasts through outstanding reads, mapping teardown and handoff to a fork's own reference. Cached metadata alone grants no access and keeps no objects alive.
 _Avoid_: reader pin (the expiring protection for latest uploaded state)
 
-**Reader incarnation** (proposed, board 17046):
+**Reader incarnation** (board 17046):
 A host incarnation for one daemon's version readers, separate from the incarnation of its recoverable ephemeral cells. Each new reference lifetime uses a fresh ID. Its protection survives a bucket outage and ends on release or decommission after proven loss.
 
 **SQLite extension**:

@@ -219,6 +219,58 @@ pub fn host_on(host_ctx: &crate::Host) -> Result<Arc<Host>, crate::Errno> {
 
 const CELLS: &str = "cells";
 const ACCEPTED: &str = "accepted";
+/// Exclusive ownership of the daemon's reader incarnation. It is separate
+/// from the incarnation used by durable ephemeral cells, which survive restart.
+pub struct Readers {
+    pub incarnation: u64,
+    _lock: Option<host_fs::Flock>,
+}
+
+impl Host {
+    pub fn readers_dir(&self) -> PathBuf {
+        self.dir.join("readers")
+    }
+}
+
+impl Readers {
+    pub async fn open(
+        dir: Option<PathBuf>,
+        bucket: &bucket_cell::object_bucket::RoutedBucket,
+        primary: Option<u64>,
+    ) -> Result<Self, Error> {
+        let mut incarnation = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
+        while Some(incarnation) == primary {
+            incarnation = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
+        }
+        let Some(dir) = dir else {
+            // Unmanaged daemons without host storage have no persistent
+            // identity. As for a lost disk, retirement is administrative.
+            return Ok(Self { incarnation, _lock: None });
+        };
+        aio::create_dir_all_durably(&dir).await?;
+        let lock = host_fs::blocking_async(|| host_fs::Flock::try_lock(host_fs::File::open(&dir)?))
+            .await?;
+        let path = dir.join(INCARNATION);
+        if let Some(old) = read_bounded::<u64>(&path, MAX_FIXED_RECORD_BYTES).await? {
+            if old % 2 == 0 || Some(old) == primary || old == incarnation {
+                bail!("invalid previous reader incarnation in {}", path.display());
+            }
+            let buckets = bucket.ephemeral_buckets().await?;
+            loop {
+                let done = bucket_cell::lifecycle::decommission(bucket, &buckets, old, 256).await?;
+                if done.left == 0 {
+                    break;
+                }
+                if done.retired == 0 {
+                    bail!("reader retirement made no progress");
+                }
+            }
+        }
+        write_durably(&path, &encode_bounded(&incarnation, MAX_FIXED_RECORD_BYTES)?).await?;
+        Ok(Self { incarnation, _lock: Some(lock) })
+    }
+}
+
 const INCARNATION: &str = "incarnation";
 
 impl Host {
