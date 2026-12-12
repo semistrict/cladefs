@@ -6,7 +6,7 @@
 # Builds the standalone CladeFS.app macOS FSKit bundle:
 #   1. Builds `libcladefs_fskit.dylib` with in-process V8 via Bazel (`--config=v8`).
 #   2. Cross-builds `cladefs-lisafsd` (static musl aarch64) via Bazel (`--config=musl-aarch64`).
-#   3. Stages `libcladefs_fskit.dylib`, `cladefs-lisafsd`, and `unkernel.wasm` into `staged/`.
+#   3. Stages `cladefs-setup`, `libcladefs_fskit.dylib`, `cladefs-lisafsd`, and `unkernel.wasm` into `staged/`.
 #   4. Builds & signs `CladeFS.app` (embedding `CladeFSExtension.appex`) with `xcodebuild`.
 
 set -euo pipefail
@@ -35,6 +35,10 @@ cp -f "$DYLIB_SRC" "$STAGED_DIR/libcladefs_fskit.dylib"
 chmod 755 "$STAGED_DIR/libcladefs_fskit.dylib"
 strip -x "$STAGED_DIR/libcladefs_fskit.dylib" || true
 install_name_tool -id "@rpath/libcladefs_fskit.dylib" "$STAGED_DIR/libcladefs_fskit.dylib"
+
+echo "==> Building the bucket setup helper"
+(cd "$REPO_ROOT" && bazel build $BAZEL_OPT_CONFIG //crates/cladefs_fskit:cladefs-setup)
+install -m 755 "$REPO_ROOT/bazel-bin/crates/cladefs_fskit/cladefs-setup" "$STAGED_DIR/cladefs-setup"
 
 echo "==> [2/4] Building static aarch64 cladefs-lisafsd (Bazel --config=musl-aarch64)"
 (cd "$REPO_ROOT" && bazel build $BAZEL_OPT_CONFIG --config=musl-aarch64 //crates/cladefs_lisafs_guest:cladefs-lisafsd)

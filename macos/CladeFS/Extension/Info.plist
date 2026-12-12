@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>CladeFS File System</string>
+    <string>Linux File Systems</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -34,7 +34,7 @@
             <key>CladeFS</key>
             <dict>
                 <key>FSName</key>
-                <string>CladeFS (Linux / cladefs)</string>
+                <string>Linux File Systems</string>
                 <key>FSfileObjectsAreCaseSensitive</key>
                 <true/>
             </dict>

@@ -440,20 +440,8 @@ impl EmbeddedDaemon {
             "CladeFS is not configured yet (missing {})",
             toml_path.display()
         );
-        let mut cfg =
-            cladefs_config::Config::from_toml_file(&toml_path).map_err(anyhow::Error::msg)?;
-        let env_path = config_dir.join("secrets").join("cladefsd.env");
-        let extra_env = if env_path.is_file() {
-            cladefs_config::parse_env_file(&env_path).map_err(anyhow::Error::msg)?
-        } else {
-            Vec::new()
-        };
-        if cfg.bucket.url.as_deref().is_none_or(str::is_empty)
-            && let Some((_, url)) =
-                extra_env.iter().rev().find(|(k, v)| k == "CLADEFSD_BUCKET" && !v.is_empty())
-        {
-            cfg.bucket.url = Some(url.clone());
-        }
+        let crate::config_dir::Settings { config: mut cfg, vars: extra_env } =
+            crate::config_dir::load(config_dir)?;
 
         // Ensure sockets always live in the App Group `socket_dir` so `CladeFSExtension.appex`
         // can connect() even if `cladefsd.toml` was edited by hand or migrated from an older path.

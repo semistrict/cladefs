@@ -110,7 +110,7 @@ def main():
     parser.add_argument(
         "--skip-stage",
         action="store_true",
-        help="reuse already-staged libcladefs_fskit.dylib, cladefs-lisafsd, and unkernel.wasm",
+        help="reuse already-staged cladefs-setup, libcladefs_fskit.dylib, cladefs-lisafsd, and unkernel.wasm",
     )
     args = parser.parse_args()
 
@@ -203,6 +203,8 @@ def main():
         f"{args.team}.com.semistrict.cladefs.filesystem",
         "com.apple.developer.fskit.fsmodule",
     )
+    helper = app / "Contents" / "MacOS" / "cladefs-setup"
+    check_signature(helper, identity, check_arm64_binary=helper)
     check_signature(dylib, identity, require_runtime=False, check_arm64_binary=dylib)
     check_signature(
         extension,

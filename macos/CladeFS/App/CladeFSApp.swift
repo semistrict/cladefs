@@ -365,7 +365,7 @@ final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = makeMenuBarIcon()
-        item.button?.setAccessibilityLabel("CladeFS")
+        item.button?.setAccessibilityLabel("Mount Linux FS")
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
@@ -396,37 +396,39 @@ final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        model.syncServiceStatus()
-        menu.removeAllItems()
+    private func addServiceStatus(to menu: NSMenu) {
+        guard model.serviceState.hasStore else { return }
         let status = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
         status.isEnabled = false
         let color: NSColor
-        let running: Bool
         switch model.serviceState {
         case .running(let bucket, let bytes):
-            running = true
             color = .systemGreen
             status.title = "CladeFS Running"
             let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
             status.subtitle = "\(bucket) · \(size) cache"
         case .starting:
-            running = false
             color = .systemBlue
             status.title = "CladeFS Starting…"
         case .failed(let message):
-            running = false
             color = .systemOrange
             status.title = "CladeFS Service Error"
             status.subtitle = message
-        case .notConfigured:
-            running = false
-            color = .systemGray
-            status.title = "CladeFS Not Configured"
+        case .notConfigured, .checking, .invalid:
+            return
         }
         status.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(paletteColors: [color]))
         if #available(macOS 27.0, *) { status.preferredImageVisibility = .visible }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        model.syncServiceStatus()
+        menu.removeAllItems()
+        addServiceStatus(to: menu)
+        if !model.serviceState.hasStore {
+            menu.command("Mount Linux Disk Image…", key: "o", model.openMountWindow)
+        }
         if extensionItem.title.isEmpty {
             extensionItem.title = "Checking FSKit…"
             extensionItem.isEnabled = false
@@ -459,15 +461,17 @@ final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
 
         menu.addItem(.separator())
-        menu.command("New Cell…", key: "n", model.openNewXfsCellWindow).isEnabled = running
-        menu.command("Mount Image or Cell…", key: "o", model.openMountWindow)
-        if running {
-            menu.command("Restart Service", model.restartApp)
-        } else if model.serviceState != .starting {
-            menu.command("Configure Service…", model.openConfigureWindow)
+        if model.serviceState.hasStore {
+            if case .running = model.serviceState {
+                menu.command("New Cell…", key: "n", model.openNewXfsCellWindow)
+            }
+            menu.command("Mount Image or Cell…", key: "o", model.openMountWindow)
+            if case .running = model.serviceState {
+                menu.command("Restart Service", model.restartApp)
+            }
+            menu.command("View Service Log", model.openDaemonLog)
+            menu.addItem(.separator())
         }
-        menu.command("View Service Log", model.openDaemonLog)
-        menu.addItem(.separator())
         let login = SMAppService.mainApp.status
         let enabled = login == .enabled || login == .requiresApproval
         menu.command("Launch at Login") { [model] in model.setLaunchAtLogin(!enabled) }
@@ -476,7 +480,7 @@ final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             menu.command("Approve in System Settings…", SMAppService.openSystemSettingsLoginItems)
         }
         menu.command("Settings…", key: ",", model.openConfigureWindow)
-        menu.command("Quit CladeFS", key: "q") { NSApp.terminate(nil) }
+        menu.command(model.serviceState.hasStore ? "Quit CladeFS" : "Quit Mount Linux FS", key: "q") { NSApp.terminate(nil) }
     }
 }
 
@@ -496,7 +500,9 @@ private extension NSMenu {
     }
 }
 
+#if !SETUP_TESTS
 @main
+#endif
 struct CladeFSApp: App {
     @NSApplicationDelegateAdaptor(CladeFSAppDelegate.self) private var appDelegate
 
@@ -512,18 +518,29 @@ struct CladeFSApp: App {
 }
 
 enum ServiceState: Equatable {
+    case checking
+    case invalid(String)
     case notConfigured
     case starting
     case running(bucketURL: String, partCacheBytes: UInt64)
     case failed(String)
+
+    var hasStore: Bool {
+        switch self {
+        case .starting, .running, .failed: return true
+        case .checking, .invalid, .notConfigured: return false
+        }
+    }
 }
 
 @MainActor
-final class CladeFSModel: NSObject, NSWindowDelegate {
+final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
     static let shared = CladeFSModel()
 
     private(set) var lastCellURL = ""
-    private(set) var serviceState: ServiceState = .notConfigured
+    @Published private(set) var serviceState: ServiceState = .notConfigured
+    @Published var provisioning: StorageProvider?
+    @Published var setupFailure: String?
 
     static let extensionBundleID = "com.semistrict.cladefs.filesystem"
     private static let autoLoginAttemptedKey = "cladefs.didAutoRegisterLoginItem.v2"
@@ -546,20 +563,36 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
         realUserHomeDirectory().appendingPathComponent("Library/Logs/CladeFS/cladefsd.log")
     }
 
-    private override init() {
-        super.init()
-        ensureLaunchAtLoginOnFirstRun()
-    }
+    private override init() { super.init() }
 
     func startServiceOnLaunch() {
+        guard serviceState != .checking && serviceState != .starting else { return }
+        if case .running = serviceState { return }
         guard FileManager.default.fileExists(atPath: configFileURL.path) else {
             serviceState = .notConfigured
             return
         }
-        if case .running = serviceState { return }
-        if case .starting = serviceState { return }
+        serviceState = .checking
+        let dir = configDirURL
+        Task {
+            do {
+                let configured = try await Task.detached {
+                    try BucketSetup.hasBucket(in: dir)
+                }.value
+                if configured {
+                    startConfiguredService()
+                } else {
+                    serviceState = .notConfigured
+                }
+            } catch {
+                serviceState = .invalid(error.localizedDescription)
+            }
+        }
+    }
 
+    private func startConfiguredService() {
         serviceState = .starting
+        ensureLaunchAtLoginOnFirstRun()
         let cfgDir = configDirURL.path
         let sockDir = socketDirURL.path
         let logPath = daemonLogURL.path
@@ -599,11 +632,6 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
             }
             return
         }
-        if case .starting = serviceState { return }
-        if case .failed = serviceState { return }
-        serviceState = FileManager.default.fileExists(atPath: configFileURL.path)
-            ? .failed("CladeFS service is not running.")
-            : .notConfigured
     }
 
     /// Saves `~/.cladefs/cladefsd.toml` + `0600` `~/.cladefs/secrets/cladefsd.env` in-process,
@@ -618,8 +646,19 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
         kmsURL: String,
         masterKeyFile: String
     ) throws {
-        let cfgDir = configDirURL.path
-        let sockDir = socketDirURL.path
+        try Self.writeConfig(in: configDirURL, sockets: socketDirURL, bucketURL: bucketURL,
+                             endpointURL: endpointURL, region: region, accessKeyID: accessKeyID,
+                             secretAccessKey: secretAccessKey, kmsURL: kmsURL, masterKeyFile: masterKeyFile)
+        applyConfigChange()
+    }
+
+    nonisolated static func writeConfig(
+        in directory: URL, sockets: URL, bucketURL: String,
+        endpointURL: String, region: String, accessKeyID: String, secretAccessKey: String,
+        kmsURL: String, masterKeyFile: String
+    ) throws {
+        let cfgDir = directory.path
+        let sockDir = sockets.path
         var errBuf = [CChar](repeating: 0, count: 1024)
         let rc: Int32 = cfgDir.withCString { cfgPtr in
             sockDir.withCString { sockPtr in
@@ -663,7 +702,6 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
                 userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to save configuration" : msg]
             )
         }
-        applyConfigChange()
     }
 
     func importConfigFolder(_ url: URL) throws {
@@ -733,7 +771,9 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
     }
 
     private enum Dialog: String {
-        case configure = "Configure CladeFS Service"
+        case settings = "Settings"
+        case configure = "Object Store"
+        case image = "Mount Linux Disk Image"
         case create = "New XFS Cell"
         case mount = "Mount Image or Cell"
     }
@@ -772,6 +812,14 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
     }
 
     func openConfigureWindow() {
+        if windows[.configure] != nil || serviceState.hasStore {
+            openStoreWindow()
+        } else {
+            show(.settings) { StorageSettingsView(model: self, actions: $0) }
+        }
+    }
+
+    func openStoreWindow() {
         show(.configure) { ConfigureServiceView(model: self, actions: $0) }
     }
 
@@ -780,7 +828,8 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
     }
 
     func openMountWindow() {
-        show(.mount) { MountTargetView(model: self, actions: $0) }
+        let cells = serviceState.hasStore
+        show(cells ? .mount : .image) { MountTargetView(model: self, actions: $0, cells: cells) }
     }
 
     func createXfsCell(capacityBytes: UInt64, mountImmediately: Bool) async throws -> String {
@@ -843,6 +892,7 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        UserDefaults.standard.set(true, forKey: Self.autoLoginAttemptedKey)
         let service = SMAppService.mainApp
         do {
             if enabled {
@@ -872,6 +922,9 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
             if url.isFileURL {
                 resource = FSPathURLResource(url: url, writable: !readOnly)
             } else {
+                guard serviceState.hasStore else {
+                    throw SetupError("Choose a local disk image or configure an object store in Settings.")
+                }
                 resource = FSGenericURLResource(url: url)
             }
         } else {
@@ -916,7 +969,7 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
                 Task { @MainActor in NSWorkspace.shared.open(url) }
             } catch {
                 Task { @MainActor in
-                    self.showError("Check CladeFS access in Privacy & Security → Files & Folders", error)
+                    self.showError("Check Mount Linux FS access in Privacy & Security → Files & Folders", error)
                 }
             }
         }
@@ -947,7 +1000,7 @@ struct ConfigureServiceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Saved to ~/.cladefs/cladefsd.toml and ~/.cladefs/secrets/cladefsd.env (0600).")
+            Text("Connect to an existing formatted bucket or import its configuration folder.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -1137,24 +1190,27 @@ final class WindowActions {
 struct MountTargetView: View {
     let model: CladeFSModel
     let actions: WindowActions
+    let cells: Bool
     @State private var target: String
     @State private var readOnly = false
     @State private var mounting = false
     @State private var errorMessage: String?
 
-    init(model: CladeFSModel, actions: WindowActions) {
+    init(model: CladeFSModel, actions: WindowActions, cells: Bool) {
+        self.cells = cells
         self.model = model
         self.actions = actions
-        _target = State(initialValue: model.lastCellURL)
+        _target = State(initialValue: cells ? model.lastCellURL : "")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Form {
                 HStack {
-                    TextField("Path or URL", text: $target, prompt: Text("disk.img or cladefs://…"))
+                    TextField(cells ? "Path or URL" : "Disk image", text: $target,
+                              prompt: Text(cells ? "disk.img or cladefs://…" : "/path/to/disk.img"))
                     Button("Browse…") {
-                        actions.browse(directories: true) { target = $0.path }
+                        actions.browse(directories: cells) { target = $0.path }
                     }
                 }
                 Toggle("Read-only", isOn: $readOnly)

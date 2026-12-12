@@ -37,8 +37,10 @@ UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
 ## Usage
 
 1. Launch `macos/CladeFS/build/CladeFS.app` (or copy it to `/Applications` and launch once).
-2. Enable **CladeFS File System** in **System Settings → General → Login Items & Extensions → File System Extensions**.
-3. Mount a Linux disk image or a hotbed/cladefs bucket cell directly from Terminal:
+2. Enable **Linux File Systems** in **System Settings → General → Login Items & Extensions → File System Extensions**.
+3. Choose **Mount Linux Disk Image…** from the menu bar or mount directly from Terminal.
+   Local images work without an object store or a running service.
+
    ```bash
    mkdir -p /tmp/mnt
 
@@ -52,6 +54,30 @@ UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
    # Clean unmount:
    umount /tmp/mnt
    ```
+
+## Optional object storage
+
+**Settings…** offers one button per provider on an unconfigured Mac. Each click creates
+a private bucket in the active CLI account and can incur storage charges. Sign in first.
+
+- **Google Cloud Storage** uses the active `gcloud` project, the US multi-region, and
+  application default credentials (`gcloud auth application-default login`).
+- **Amazon S3** uses the AWS CLI region and copies the active profile’s persistent
+  access keys to the private service configuration. Temporary session credentials
+  are refused before creating a bucket.
+- **Cloudflare R2** uses `cf auth login`, automatic placement, and an account token
+  scoped to read and write objects in the new bucket. The account needs R2 and
+  permission to create tokens. Set `CLOUDFLARE_ACCOUNT_ID` in the app environment
+  if the CLI can access multiple accounts.
+
+The app generates a master key, formats the bucket, imports the configuration and
+starts CladeFS. Back up `~/.cladefs/secrets` securely. Losing the key loses access to
+the data. **Resume Setup** reuses the recorded bucket after a formatting failure.
+**Connect Existing Bucket…** accepts a formatted bucket or a configuration folder.
+Existing installations start the service automatically when a bucket is configured.
+
+After staging the app, run `macos/CladeFS/scripts/test-setup.sh` to check the local
+menu and all three setups with fake CLIs and temporary file buckets.
 
 ## Checking menu bar windows across Spaces
 

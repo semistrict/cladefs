@@ -106,12 +106,12 @@ final class CladeFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         let containerID = FSContainerIdentifier(uuid: UUID())
         if let pathRes = resource as? FSPathURLResource {
             let name = pathRes.url.deletingPathExtension().lastPathComponent
-            replyHandler(.usable(name: name.isEmpty ? "CladeFS" : name, containerID: containerID), nil)
+            replyHandler(.usable(name: name.isEmpty ? "Linux Disk" : name, containerID: containerID), nil)
             return
         }
         if let urlRes = resource as? FSGenericURLResource {
             let name = urlRes.url.lastPathComponent
-            replyHandler(.usable(name: name.isEmpty ? "CladeFS" : name, containerID: containerID), nil)
+            replyHandler(.usable(name: name.isEmpty ? "Linux Disk" : name, containerID: containerID), nil)
             return
         }
         if let blockRes = resource as? FSBlockDeviceResource {
@@ -155,7 +155,7 @@ final class CladeFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         let jitOk = probeMapJit()
         logger.notice("loadResource jit=\(jitOk) options=\(options.taskOptions.joined(separator: " "), privacy: .public)")
 
-        var volName = "CladeFS"
+        var volName = "Linux Disk"
         if let pathRes = resource as? FSPathURLResource {
             let name = pathRes.url.deletingPathExtension().lastPathComponent
             if !name.isEmpty { volName = name }
@@ -330,7 +330,7 @@ func mountCladeFSResource(
         throw NSError(
             domain: NSPOSIXErrorDomain,
             code: Int(errCode),
-            userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to mount CladeFS volume" : msg]
+            userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to mount volume" : msg]
         )
     }
     return rawHandle
