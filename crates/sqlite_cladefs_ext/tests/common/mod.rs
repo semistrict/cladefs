@@ -158,3 +158,91 @@ pub fn open_uri(uri: &str) -> rusqlite::Result<Connection> {
 pub fn rows(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row("SELECT count(*) FROM log", [], |row| row.get(0))
 }
+
+/// The library's function `symbol`, of type `F`, as a program finds it once SQLite loaded the
+/// library.
+///
+/// # Safety
+///
+/// `F` must be the type `include/sqlite_cladefs.h` declares `symbol` of.
+unsafe fn typed<F: Copy>(symbol: &CStr) -> F {
+    let found = function(symbol);
+    // SAFETY: as the caller promises, of the size of a function's pointer.
+    unsafe { std::mem::transmute_copy::<*mut std::ffi::c_void, F>(&found) }
+}
+
+/// `text` as a C string.
+fn c(text: impl AsRef<std::ffi::OsStr>) -> CString {
+    CString::new(text.as_ref().as_encoded_bytes()).unwrap()
+}
+
+/// What a function writing a cell's ID wrote, or its errno.
+fn written(errno: c_int, out: &[c_char]) -> Result<cladefs::CellId, i32> {
+    match errno {
+        // SAFETY: a C string the function wrote.
+        0 => Ok(unsafe { CStr::from_ptr(out.as_ptr()) }.to_str().unwrap().parse().unwrap()),
+        errno => Err(errno),
+    }
+}
+
+/// `SQLITE_CLADEFS_CELL_BYTES`.
+const CELL_BYTES: usize = 28;
+/// `SQLITE_CLADEFS_WAL`.
+pub const WAL: u32 = 1;
+/// `SQLITE_CLADEFS_DROP_WAL`.
+pub const DROP_WAL: u32 = 2;
+
+/// A new SQLite cell of the default tenant's (`sqlite_cladefs_create`), or its errno.
+pub fn create(control: &Path, capacity: u64, flags: u32) -> Result<cladefs::CellId, i32> {
+    type Create = unsafe extern "C" fn(*const c_char, u64, u64, u32, *mut c_char, usize) -> c_int;
+    // SAFETY: its type in the header.
+    let create = unsafe { typed::<Create>(c"sqlite_cladefs_create") };
+    let mut cell = [0 as c_char; CELL_BYTES];
+    // SAFETY: a C string, and room of `cell.len()` bytes.
+    let errno =
+        unsafe { create(c(control).as_ptr(), 0, capacity, flags, cell.as_mut_ptr(), cell.len()) };
+    written(errno, &cell)
+}
+
+/// Takes `cell` onto the daemon whose control socket is `control` at `token`
+/// (`sqlite_cladefs_take`): 0, or its errno.
+pub fn take(control: &Path, cell: &str, token: u64, flags: u32) -> i32 {
+    type Take = unsafe extern "C" fn(*const c_char, *const c_char, u64, u64, u32) -> c_int;
+    // SAFETY: its type in the header.
+    let take = unsafe { typed::<Take>(c"sqlite_cladefs_take") };
+    // SAFETY: C strings.
+    unsafe { take(c(control).as_ptr(), c(cell).as_ptr(), token, 1 << 30, flags) }
+}
+
+/// A fork of `cell` as it is now, placed at `token` (`sqlite_cladefs_fork`), or its errno.
+pub fn fork(control: &Path, cell: &str, token: u64) -> Result<cladefs::CellId, i32> {
+    type Fork =
+        unsafe extern "C" fn(*const c_char, *const c_char, u64, u32, *mut c_char, usize) -> c_int;
+    // SAFETY: its type in the header.
+    let fork = unsafe { typed::<Fork>(c"sqlite_cladefs_fork") };
+    let mut out = [0 as c_char; CELL_BYTES];
+    // SAFETY: C strings, and room of `out.len()` bytes.
+    let errno = unsafe {
+        fork(c(control).as_ptr(), c(cell).as_ptr(), token, 0, out.as_mut_ptr(), out.len())
+    };
+    written(errno, &out)
+}
+
+/// One of the calls of a cell alone, `symbol` (`sqlite_cladefs_sync`, `_drop`, `_delete`): 0, or
+/// its errno.
+pub fn of_cell(symbol: &CStr, control: &Path, cell: &str) -> i32 {
+    type OfCell = unsafe extern "C" fn(*const c_char, *const c_char) -> c_int;
+    // SAFETY: the type of each of them in the header.
+    let call = unsafe { typed::<OfCell>(symbol) };
+    // SAFETY: C strings.
+    unsafe { call(c(control).as_ptr(), c(cell).as_ptr()) }
+}
+
+/// `sqlite_cladefs_hold` or `sqlite_cladefs_release` (`symbol`) of `name`: 0, or its errno.
+pub fn by_name(symbol: &CStr, name: &str) -> i32 {
+    type ByName = unsafe extern "C" fn(*const c_char) -> c_int;
+    // SAFETY: the type of each of them in the header.
+    let call = unsafe { typed::<ByName>(symbol) };
+    // SAFETY: a C string.
+    unsafe { call(c(name).as_ptr()) }
+}

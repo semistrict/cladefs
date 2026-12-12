@@ -1749,6 +1749,23 @@ impl OpenCell {
         self.commit_with(root, Commit::Ordered).await
     }
 
+    /// cladefs: commits as [`OpenCell::commit_ordered`] does, completing once ordered and within
+    /// its uploader's lag, but not waiting for the host's WAL that a `Fsync::Wal` cell's ordered
+    /// commit waits for: for a caller that acknowledges nothing until [`OpenCell::durable`] says,
+    /// so that many cells' commits are made durable by one sync of the WAL (its group commit) rather
+    /// than one each, a commit at a time (board 16889).
+    pub async fn commit_ordered_unwaited(&self, root: Option<&[u8]>) -> Result<()> {
+        self.commit_request(root, None, CommitRequest::Barrier).await
+    }
+
+    /// cladefs: returns once the commits ordered so far are as durable as an ordered commit of the
+    /// open cell waits for: on the host's WAL for a `Fsync::Wal` cell ([`OpenCell::waits_for_wal`]),
+    /// else within its uploader's lag. What [`OpenCell::commit_ordered_unwaited`] leaves to its
+    /// caller.
+    pub async fn durable(&self) -> Result<()> {
+        if self.waits_for_wal() { self.make_wal_durable().await } else { self.within_lag().await }
+    }
+
     /// Like [`OpenCell::commit_ordered`], atomically setting the cell's durable capacity to
     /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689).
     pub async fn commit_ordered_with_capacity(

@@ -960,6 +960,16 @@ intra-build wire is unfrozen and mismatches fail with `EPROTONOSUPPORT`):
   connections in the same process share one open cell (set `SetConnMaxIdleTime(0)` to avoid
   remapping the window). Closing is local — always call `SyncCell` after the last close before
   moving the cell to another host.
+- **C control API (no gRPC, board 16891):** the same header exports blocking control calls against
+  `[daemon].control_socket` (never call on an async runtime thread; each returns `0` or an errno):
+  `sqlite_cladefs_create(control, tenant, capacity, flags, cell, len)`,
+  `sqlite_cladefs_take(control, cell, token, capacity, flags)` (strictly greater fencing token,
+  `ESTALE` otherwise), `sqlite_cladefs_fork(control, cell, token, flags, fork, len)`,
+  `sqlite_cladefs_sync`, `sqlite_cladefs_drop` (this host's copy alone), and
+  `sqlite_cladefs_delete`. `SQLITE_CLADEFS_WAL` makes commits wait for `[wal].dir`;
+  `SQLITE_CLADEFS_DROP_WAL` takes over from what the bucket holds when another host's WAL is lost.
+  Move a cell by syncing on the old host (closing alone uploads nothing), then taking at a later
+  token on the new host; drop a stale local copy only if taking/holding refuses `ESTALE`.
 - **Placement-free read-only opens (requires bucket ratchet `storage >= 8`, else `ENOTSUP`):**
   call `sqlite_cladefs_grant_readonly(socket, cell, name, len)` and open
   `file:NAME?vfs=cladefs&mode=ro`. Requires no `CreateCell`, no `PlaceCell`, no fencing token, no

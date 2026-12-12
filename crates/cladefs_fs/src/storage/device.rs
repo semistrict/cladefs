@@ -53,6 +53,9 @@ pub struct OpenCellDevice {
     /// as fields drop in order, so that it lets the cell go last, closing it.
     #[allow(dead_code, reason = "held for its drop")]
     holder: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// cladefs: whether its ordered commits complete once ordered, leaving the wait for the host's
+    /// WAL to its user's [`OpenCell::durable`] ([`OpenCellDevice::deferring_durability`]).
+    unwaited: bool,
 }
 
 impl OpenCellDevice {
@@ -80,7 +83,7 @@ impl OpenCellDevice {
         let capacity = cell.info().map_err(Error::new).context("the cell's capacity")?.capacity;
         let allocator = TransferBudget::new(block_size as usize, TRANSFER_BUDGET);
         let block_count = capacity / block_size as u64;
-        Ok(Self { cell, collecting, allocator, block_count, cached, holder: None })
+        Ok(Self { cell, collecting, allocator, block_count, cached, holder: None, unwaited: false })
     }
 
     /// cladefs: `cell` as a device, which `holder` holds open and closes once let go: kept as long
@@ -101,6 +104,15 @@ impl OpenCellDevice {
         Ok(Self { holder: Some(holder), ..Self::new_cached(cell, None)? })
     }
 
+    /// cladefs: the device, its ordered commits (its flushes and roots) completing once ordered,
+    /// without the wait for the host's WAL a `Fsync::Wal` cell's ordered commit has
+    /// ([`OpenCell::commit_ordered_unwaited`]): for a user that acknowledges nothing it committed
+    /// until [`OpenCell::durable`] returns, which makes many cells' commits durable at once (a
+    /// SQLite cell of a process holding thousands, board 16889).
+    pub fn deferring_durability(self) -> Self {
+        Self { unwaited: true, ..self }
+    }
+
     /// Commits the cell as `commit` says, `root` its root if given, on the bucket runtime; then
     /// starts a pass of the image's own bucket's collector, if one is due.
     async fn commit(
@@ -110,9 +122,13 @@ impl OpenCellDevice {
         commit: Commit,
     ) -> Result<(), Error> {
         let (cell, root) = (self.cell.clone(), root.map(<[u8]>::to_vec));
+        let unwaited = self.unwaited;
         let committing = async move {
             match (commit, capacity) {
                 (Commit::Uploaded, None) => cell.commit(root.as_deref()).await,
+                (Commit::Ordered, None) if unwaited => {
+                    cell.commit_ordered_unwaited(root.as_deref()).await
+                }
                 (Commit::Ordered, None) => cell.commit_ordered(root.as_deref()).await,
                 (_, Some(cap)) => cell.commit_ordered_with_capacity(root.as_deref(), cap).await,
             }

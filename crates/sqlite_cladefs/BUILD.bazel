@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 load("@crates//:defs.bzl", "all_crate_deps")
-load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test", "with_madsim_tokio")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -14,6 +14,9 @@ filegroup(
     srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
 )
 
+# Its control client's crates under the names its code says (control, board 16891).
+_ALIASES = with_madsim_tokio({"@crates//:tonic": "tonic"})
+
 _PROD_DEPS = [
     "//crates/block_device",
     "//crates/extent_device",
@@ -22,6 +25,7 @@ _PROD_DEPS = [
         "//crates/base32_id",
         "//crates/bucket_cell",
         "//crates/cladefs",
+        "//crates/libcladefs",
     ],
     "//conditions:default": [],
 })
@@ -33,12 +37,14 @@ _TEST_LIB_DEPS = [
     "@platforms//os:linux": [
         "//crates/base32_id",
         "//crates/cladefs:cladefs_for_test",
+        "//crates/libcladefs:libcladefs_for_test",
     ],
     "//conditions:default": [],
 })
 
 cladefs_rust_library(
     name = "sqlite_cladefs",
+    aliases = _ALIASES,
     srcs = glob(
         ["src/**/*.rs"],
         exclude = ["src/bin/**/*.rs"],
@@ -49,6 +55,7 @@ cladefs_rust_library(
 
 cladefs_rust_library(
     name = "sqlite_cladefs_for_test",
+    aliases = _ALIASES,
     srcs = glob(
         ["src/**/*.rs"],
         exclude = ["src/bin/**/*.rs"],
@@ -60,7 +67,7 @@ cladefs_rust_library(
 
 cladefs_rust_test(
     name = "sqlite_cladefs_test",
-    aliases = MADSIM_TOKIO_ALIAS,
+    aliases = _ALIASES,
     crate = ":sqlite_cladefs_for_test",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = [

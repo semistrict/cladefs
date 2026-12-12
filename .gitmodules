@@ -10,3 +10,8 @@
 	path = vendor/tlx
 	url = https://github.com/semistrict/tlx.git
 	branch = main
+[submodule "vendor/workerd"]
+	path = vendor/workerd
+	url = https://github.com/semistrict/workerd.git
+	branch = cladefs
+	update = none

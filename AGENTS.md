@@ -67,6 +67,32 @@ commit but leaves the submodule checkout on disk at its old commit—so `git sta
   on top of the series as a commit of its own; a rewrite (`cladefs-v1.18.0-rN+1`, its line in
   `vendor/firecracker.rewrites`) is for when the series itself should read cleanly.
 
+## workerd: built only when asked, never in a normal build or CI
+
+workerd's cluster runs on SQLite cells (board 16889) from `vendor/workerd`, a submodule of
+`semistrict/workerd`, branch `cladefs`, always based on Cloudflare's latest main (the user, 2026-12-08:
+it must never slow down a normal build, nor CI). Its `update = none` keeps every `git submodule update
+--init [--recursive]` (CI's checkouts, hotbed's bases) from cloning it, and `.bazelignore` keeps `//...`
+out of it. workerd's `MODULE.bazel` uses `include()`, which only a root module may, so workerd builds as
+a workspace of its own, never as a `bazel_dep`.
+
+- **Build it:** `bazel run //tools/workerd [-- BAZEL_ARGS...]` checks the submodule out at its pinned
+  commit and builds `//src/workerd/server:workerd` with workerd's Bazel (`-- --config=hotbed` on
+  hotbed's REAPI). Nothing else may depend on it.
+- **Test it on cells:** `bazel run //tools/workerd:test [-- BAZEL_ARGS...]` (Linux) builds this
+  tree's `cladefsd` and `libsqlite_cladefs_ext.so` and runs workerd's cluster suite with each node
+  beside a cladefsd of its own, its objects' databases in SQLite cells (`ClusterConfig.cells`;
+  `--test_filter=RE` narrows it). The process running it needs `/dev/userfaultfd`.
+- **Change workerd:** in a worktree of semistrict/workerd, on `cladefs` rebased onto Cloudflare's
+  main. Every commit pinned gets a permanent tag in the fork, `cladefs-pin-<first 12 of its SHA>`,
+  pushed before the pin moves: a rebase force-pushes `cladefs`, and the pin's fetch by SHA
+  (`--depth 1`) needs the commit kept on a tag for every older cladefs commit to build. Move the pin
+  with `git -C vendor/workerd checkout <commit>`, then `git add vendor/workerd` by name.
+- **A stale checkout:** after the pin moves, a worktree that built workerd once shows
+  `modified: vendor/workerd`. `git submodule update --init` skips it (`update = none`): resync with
+  `git submodule update --checkout vendor/workerd` (or another `bazel run //tools/workerd`), never
+  `git add -A`.
+
 ## Frozen formats and storage-version ratchets: old versions stay readable, new versions wait for the ratchet
 
 The user's rule (2026-11-23, updated 2026-11-26; doc-28, board 10033): every persistent on-disk and
