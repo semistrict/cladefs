@@ -449,6 +449,9 @@ _Avoid_: cleaner
 **Pass**:
 One run of the collector over one cell, under its collector lease.
 
+**Retaining path**:
+What keeps a bucket object through a pass, from a head, named version or standing reference to the data or recovery metadata it needs. Several paths can keep the same object.
+
 **Sweep**:
 A pass over every cell of a bucket.
 

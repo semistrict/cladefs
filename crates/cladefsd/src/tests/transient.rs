@@ -15,7 +15,7 @@
 //! The test's own threads, which play the VM processes and their guests, are exempt: the fault windows
 //! fail the daemon's calls alone.
 
-use super::stream::{RESPONSE, TOKEN, bytes, io};
+use super::stream::{Failure, RESPONSE, TOKEN, ask, bytes, guest_at_within, io};
 use super::{BLOCK, host, pattern, read, write};
 use crate::client::CellClient;
 use bucket_cell::fault_proxy::{FaultProxy, Mode};
@@ -23,13 +23,11 @@ use cladefs_core::extent_requests::protocol as doc4;
 use cladefs_core::{Errno, ExtentId};
 use fault_injection::syscalls::{Failed, Injector, Rule, Threads};
 use std::collections::BTreeMap;
-use std::io::{Read as _, Write as _};
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use zerocopy::{FromBytes as _, IntoBytes as _};
 
 /// How long a path may take to work again once a fault window ends: the daemon tries a failed accept
 /// again after 50 ms (`server::ACCEPT_AGAIN`), with room for a loaded host.
@@ -42,30 +40,6 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(20);
 /// processes the test plays (`cladefs_wire::client`'s), nor the test's own, exempt.
 fn the_daemons() -> Threads {
     Threads::Except(vec!["cladefsd client".into()])
-}
-
-/// How a path failed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Failure {
-    /// With this errno, as a VM process or its guest is told.
-    Errno(Errno),
-    /// Otherwise: its connection lost, refused, or no answer.
-    Other(String),
-}
-
-impl From<Errno> for Failure {
-    fn from(errno: Errno) -> Self {
-        Self::Errno(errno)
-    }
-}
-
-impl From<cladefs_core::Error> for Failure {
-    fn from(err: cladefs_core::Error) -> Self {
-        match err.errno() {
-            Some(errno) => Self::Errno(errno),
-            None => Self::Other(format!("{err:#}")),
-        }
-    }
 }
 
 /// The paths of the daemon's a run exercises, beside a VM process opening a cell and a cell open
@@ -255,43 +229,6 @@ fn vm(socket: &std::path::Path, dir: &std::path::Path, name: &str) -> (Arc<CellC
 /// its token sent, and served: its `INFO` answered.
 fn guest_at(port: &std::path::Path) -> Result<UnixStream, Failure> {
     guest_at_within(port, ANSWERED_WITHIN)
-}
-
-fn guest_at_within(port: &std::path::Path, timeout: Duration) -> Result<UnixStream, Failure> {
-    let lost = |what: &str, err: std::io::Error| Failure::Other(format!("{what}: {err}"));
-    let mut stream = UnixStream::connect(port).map_err(|err| lost("connecting", err))?;
-    stream.set_read_timeout(Some(timeout)).unwrap();
-    stream.write_all(&TOKEN).map_err(|err| lost("its token", err))?;
-    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
-    ask(&mut stream, &info, size_of::<doc4::Info>() + RESPONSE)?;
-    Ok(stream)
-}
-
-/// The reply to the request `readable` sent on `stream`, `writable` bytes for the device: what
-/// the device wrote, the response apart, if its status says it succeeded.
-fn ask(stream: &mut UnixStream, readable: &[u8], writable: usize) -> Result<Vec<u8>, Failure> {
-    let lost = |err: std::io::Error| Failure::Other(format!("the stream lost: {err}"));
-    let head = doc4::StreamRequest {
-        tag: 1u64.to_le(),
-        readable: (readable.len() as u32).to_le(),
-        writable: (writable as u32).to_le(),
-    };
-    stream.write_all(head.as_bytes()).map_err(lost)?;
-    stream.write_all(readable).map_err(lost)?;
-    let mut reply = doc4::StreamReply::default();
-    stream.read_exact(reply.as_mut_bytes()).map_err(lost)?;
-    let mut written = vec![0u8; u32::from_le(reply.written) as usize];
-    stream.read_exact(&mut written).map_err(lost)?;
-    // Nothing written, as the driver takes a chain returned so: `EIO`.
-    let Some(at) = written.len().checked_sub(RESPONSE) else {
-        return Err(Failure::Errno(Errno::EIO));
-    };
-    let response = doc4::Response::read_from_bytes(&written[at..]).unwrap();
-    written.truncate(at);
-    match u32::from_le(response.status) {
-        0 => Ok(written),
-        status => Err(Failure::Errno(Errno::from_raw(status.cast_signed()))),
-    }
 }
 
 /// Waits for `done`, failing after [`HEALED_WITHIN`] with what `window` failed and what

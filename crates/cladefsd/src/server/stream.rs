@@ -742,12 +742,11 @@ fn of_window(type_: u32) -> bool {
     )
 }
 
-/// cladefs board 14870: the requests a guest of a disk sends on its stream, its window its cell's
-/// block device (`F_DISK`): its disk's size (`INFO`), its commits (`COMMIT`, of no root), and its
-/// discards (`UNMAP`). Their bounds, the window's if of it.
+/// Requests allowed on an `F_DISK` stream (board 14870). Only commits and discards need
+/// window bounds. Like `INFO`, a guest's reply to an `F_STATS` ask is independent of the window.
 fn of_disk(type_: u32) -> Option<bool> {
     match type_ {
-        protocol::VIRTIO_EXTENT_T_INFO => Some(false),
+        protocol::VIRTIO_EXTENT_T_INFO | protocol::VIRTIO_EXTENT_T_STATS => Some(false),
         protocol::VIRTIO_EXTENT_T_COMMIT | protocol::VIRTIO_EXTENT_T_UNMAP => Some(true),
         _ => None,
     }
