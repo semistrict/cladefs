@@ -61,7 +61,7 @@ mod host {
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
-        CreateCellRequest, DropCellRequest, ListCellsRequest, ListVersionsRequest,
+        CreateCellRequest, DropCellRequest, GetStatsRequest, ListCellsRequest, ListVersionsRequest,
         PlaceCellRequest, ResizeCellRequest, SyncCellRequest,
     };
     use std::io::{BufRead, BufReader, Write};
@@ -177,7 +177,22 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let mut reader = BufReader::new(guest_stream.try_clone()?);
             hear(&mut reader, "ready-for-grow")?;
 
-            control(&cladefsd)?.call(async |client| {
+            // The driver is active and XFS supplies no stats text. Its empty STATS reply
+            // must still identify an answering guest, even before the first resize.
+            let daemon = control(&cladefsd)?;
+            let stats =
+                daemon.call(async |client| client.get_stats(GetStatsRequest::default()).await)?;
+            let disk = stats
+                .vms
+                .iter()
+                .find(|vm| vm.tenant == cell.tenant && vm.cell == cell.id)
+                .context("GetStats omitted the active disk")?;
+            ensure!(
+                disk.answered && disk.guest.is_some(),
+                "disk guest did not answer GetStats: {disk:?}"
+            );
+
+            daemon.call(async |client| {
                 client
                     .resize_cell(ResizeCellRequest {
                         tenant: cell.tenant,

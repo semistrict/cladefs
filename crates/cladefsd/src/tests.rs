@@ -730,35 +730,4 @@ mod soak;
 mod transient;
 
 #[cfg(all(target_os = "linux", not(madsim)))]
-mod stream {
-    use cladefs_core::extent_requests::protocol as doc4;
-    use doc4::{ExtentIdLe, IoArgs, RequestHeader, Response};
-    use zerocopy::{Immutable, IntoBytes};
-
-    pub(super) const RESPONSE: usize = size_of::<Response>();
-    pub(super) const TOKEN: [u8; doc4::STREAM_TOKEN_LEN] = *b"sixteen byte key";
-
-    pub(super) fn bytes<T: IntoBytes + Immutable>(
-        type_: u32,
-        flags: u32,
-        args: Option<T>,
-        data: &[u8],
-    ) -> Vec<u8> {
-        let header = RequestHeader { type_: type_.to_le(), flags: flags.to_le(), unique: 7 };
-        let mut bytes = header.as_bytes().to_vec();
-        if let Some(args) = &args {
-            bytes.extend_from_slice(args.as_bytes());
-        }
-        bytes.extend_from_slice(data);
-        bytes
-    }
-
-    pub(super) fn io(cell: u64, sequence: u64, offset: u64, len: usize) -> IoArgs {
-        IoArgs {
-            id: ExtentIdLe { cell: cell.to_le(), sequence: sequence.to_le() },
-            offset: offset.to_le(),
-            len: (len as u32).to_le(),
-            root_len: 0,
-        }
-    }
-}
+mod stream;
