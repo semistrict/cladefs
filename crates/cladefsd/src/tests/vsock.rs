@@ -249,3 +249,77 @@ fn full_queue_preserves_credit_update_and_reset_for_established_conn() {
     assert!(saw_conn_rst, "established-connection RST was lost under unsolicited RST flood");
     assert!(count <= PACKETS && bytes <= BYTES, "{count} packets, {bytes} bytes");
 }
+
+#[test]
+fn deferred_credit_update_flushes_even_when_host_tx_has_zero_credit() {
+    let mut memory = vec![0u8; PAYLOAD + VSOCK_HEADER_SIZE];
+    // SAFETY: memory outlives the guest RAM view, which has exclusive access.
+    let ram = unsafe { RamSlice::new(memory.as_mut_ptr(), memory.len()) };
+    let mut host = VsockHost::new(true, Arc::new(|_| {}));
+    let stream = connect(&mut host, &ram);
+
+    // Pre-open 64 auxiliary connections whose resets will later fill the 64 priority slots.
+    let aux: Vec<VsockStream> = (0..64)
+        .map(|i| {
+            let port = 200 + i as u32;
+            let (tx, rx) = mpsc::channel();
+            assert!(host.start_connect(port, Duration::from_secs(1), tx));
+            assert_eq!(host.driver_recv(&ram, 1, VSOCK_HEADER_SIZE), VSOCK_HEADER_SIZE as i32);
+            let req = VsockHeader::decode(ram.get(1, VSOCK_HEADER_SIZE).unwrap()).unwrap();
+            let mut resp = packet(VSOCK_OP_RESPONSE, 0);
+            resp.src_port = port;
+            resp.dst_port = req.src_port;
+            assert_eq!(send(&mut host, &ram, resp, 0), (0, false));
+            rx.recv().unwrap().unwrap()
+        })
+        .collect();
+
+    // Guest fills host RX past half and advertises zero peer credit while host has TX queued.
+    for _ in 0..3 {
+        let mut h = packet(VSOCK_OP_RW, PAYLOAD as u32);
+        h.buf_alloc = 0;
+        assert_eq!(send(&mut host, &ram, h, PAYLOAD), (0, false));
+    }
+    let mut out = vec![0u8; 3 * PAYLOAD];
+    assert_eq!(stream.try_read(&mut out).unwrap(), 3 * PAYLOAD);
+    assert_eq!(stream.try_write(&[42; 64]).unwrap(), 64);
+
+    // Saturate the 960 normal slots with unsolicited RSTs, then the 64 priority slots with resets.
+    for i in 0..PACKETS * 2 {
+        let mut h = packet(VSOCK_OP_REQUEST, 0);
+        h.src_port = 1000 + i as u32;
+        send(&mut host, &ram, h, 0);
+    }
+    for s in &aux {
+        assert!(host.handle_action(VsockAction::Reset {
+            local_port: s.local_port(),
+            remote_port: s.remote_port(),
+        }));
+    }
+
+    // Queue is now 1024/1024 full: Consumed must defer CREDIT_UPDATE and arm retry timer.
+    assert!(!host.handle_action(VsockAction::Consumed {
+        local_port: stream.local_port(),
+        remote_port: 9,
+        bytes: (3 * PAYLOAD) as u32,
+    }));
+
+    // Pop 1 packet so normal tier stays full (1023 >= 960) while 1 priority slot opens.
+    assert!(host.driver_recv(&ram, 0, 0) > 0);
+    let (queued, _) = host.poll_timers(std::time::Instant::now() + Duration::from_secs(1));
+    assert!(queued, "deferred CREDIT_UPDATE was skipped while host TX had zero credit");
+
+    let mut saw_credit_update = false;
+    while host.driver_rx_len() > 0 {
+        host.driver_recv(&ram, 1, VSOCK_HEADER_SIZE);
+        let h = VsockHeader::decode(ram.get(1, VSOCK_HEADER_SIZE).unwrap()).unwrap();
+        if h.src_port == stream.local_port()
+            && h.dst_port == 9
+            && h.op == VSOCK_OP_CREDIT_UPDATE
+            && h.fwd_cnt == (3 * PAYLOAD) as u32
+        {
+            saw_credit_update = true;
+        }
+    }
+    assert!(saw_credit_update, "CREDIT_UPDATE with updated fwd_cnt was never emitted");
+}

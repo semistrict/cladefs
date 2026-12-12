@@ -1237,7 +1237,7 @@ impl VsockHost {
                     }
                     c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
                 }
-                return;
+                break;
             }
             let Some(room) = self.to_guest.room_for_payload() else {
                 if c.credit_retry_at.is_none() {
