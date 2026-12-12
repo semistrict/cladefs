@@ -3851,6 +3851,12 @@ fn managed_surfaces_isolate_tenants() {
                         Some(p::CommitArgs::default()),
                         &[1],
                     ),
+                    bytes(
+                        p::VIRTIO_EXTENT_T_COMMIT,
+                        p::VIRTIO_EXTENT_COMMIT_DIRTY,
+                        Some(p::CommitArgs::default()),
+                        &vec![0; p::MAX_COMMIT_DIRTY_DATA + size_of::<p::DirtyRun>()],
+                    ),
                     bytes(p::VIRTIO_EXTENT_T_UNMAP, 0, Some(unmap), &[]),
                     bytes(
                         p::VIRTIO_EXTENT_T_STATS,
@@ -3877,13 +3883,7 @@ fn managed_surfaces_isolate_tenants() {
                     memory_session(&s.dir.path().join("memory"), case).unwrap();
                 }
             }
-            Surface::ExportVsock => {
-                use unkernel_host::vsock::{VSOCK_HEADER_SIZE, VsockHeader};
-                let packet = [0u8; VSOCK_HEADER_SIZE];
-                for n in 0..packet.len() {
-                    assert!(VsockHeader::decode(&packet[..n]).is_none());
-                }
-            }
+            Surface::ExportVsock => s.vsock(true),
             Surface::Control => {
                 let request = ResizeCellRequest { tenant: 1, cell: s.alice.id, capacity: u64::MAX };
                 let rejected = admin.call(async |c| c.resize_cell(request).await);
@@ -3936,6 +3936,8 @@ fn managed_surfaces_isolate_tenants() {
         }
         s.honest(10 * (index as u64 + 1)).unwrap();
     }
+
+    s.finish();
 
     async fn admin_revoke(socket: &Path) {
         let mut client = crate::control::connect(socket).await.unwrap();

@@ -26,7 +26,9 @@ pub(super) struct Services {
     pub disk: PathBuf,
     pub alice: CellId,
     pub client: CellClient,
-    _disk: CellClient,
+    vsock: std::sync::Mutex<unkernel_host::vsock::VsockHost>,
+    disk_client: CellClient,
+    window: std::thread::JoinHandle<()>,
     pub dir: tempfile::TempDir,
 }
 
@@ -71,10 +73,67 @@ impl Services {
         let guest = root.join("guest");
         attach(&client, &guest, None);
         let disk = root.join("pmem");
-        let _window = super::default_tenant().unwrap().memory_windows().test_disk("pmem", 16 << 20);
+        let window = super::default_tenant().unwrap().memory_windows().test_disk("pmem", 16 << 20);
         let disk_client = CellClient::connect_new(&socket, 0, 16 << 20).unwrap();
         attach(&disk_client, &disk, Some("pmem"));
-        Self { socket, control, granted, peer, guest, disk, alice, client, _disk: disk_client, dir }
+        let mut host = unkernel_host::vsock::VsockHost::new(true, std::sync::Arc::new(drop));
+        assert_eq!(host.driver_init(3, 4096), 0);
+        let vsock = std::sync::Mutex::new(host);
+        Self {
+            socket,
+            control,
+            granted,
+            peer,
+            guest,
+            disk,
+            alice,
+            client,
+            vsock,
+            disk_client,
+            window,
+            dir,
+        }
+    }
+
+    pub fn finish(self) {
+        drop(self.disk_client);
+        self.window.join().unwrap();
+    }
+
+    pub fn vsock(&self, malformed: bool) {
+        use unkernel_host::vsock::*;
+        let mut host = self.vsock.lock().unwrap();
+
+        let mut packet = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 1,
+            dst_port: 2,
+            sock_type: VSOCK_TYPE_STREAM,
+            op: VSOCK_OP_REQUEST,
+            len: 0,
+            flags: 0,
+            buf_alloc: 4096,
+            fwd_cnt: 0,
+        }
+        .encode_packet(&[]);
+        // SAFETY: the packet lives through the synchronous driver call.
+        let ram = unsafe { unkernel_host::wasi::RamSlice::new(packet.as_mut_ptr(), packet.len()) };
+        if malformed {
+            for off in [1, VSOCK_HEADER_SIZE, usize::MAX] {
+                assert_eq!(host.driver_send(&ram, off, 0, 0), (-libc::EINVAL, false));
+                assert_eq!(host.driver_send(&ram, 0, off, usize::MAX), (-libc::EINVAL, false));
+            }
+            assert_eq!(host.driver_rx_len(), 0);
+        }
+        // An unsolicited connection gets exactly one reset, even after a bad frame.
+        assert_eq!(host.driver_send(&ram, 0, 0, 0), (0, true));
+        let mut reply = [0u8; VSOCK_HEADER_SIZE + 1];
+        // SAFETY: this buffer is exclusive until the synchronous receive returns.
+        let dst = unsafe { unkernel_host::wasi::RamSlice::new(reply.as_mut_ptr(), reply.len()) };
+        assert_eq!(host.driver_recv(&dst, 1, VSOCK_HEADER_SIZE), VSOCK_HEADER_SIZE as i32);
+        assert_eq!(VsockHeader::decode(&reply[1..]).unwrap().op, VSOCK_OP_RST);
+        assert_eq!(host.driver_rx_len(), 0);
     }
 
     pub fn honest(&self, sequence: u64) -> Result<(), Failure> {
@@ -154,8 +213,6 @@ pub(super) fn memory_session(path: &Path, case: Handshake) -> Result<(), Failure
         cell,
         limits,
     );
-    let socket = UnixStream::connect(path).map_err(|e| Failure::Other(e.to_string()))?;
-    socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     let ps = super::page_size() as usize;
     let ram = vec![0u8; 2 * ps];
     let region = GuestRegion {
@@ -168,42 +225,52 @@ pub(super) fn memory_session(path: &Path, case: Handshake) -> Result<(), Failure
     };
     let hello = FromVmm::Handshake { regions: vec![region] };
     let failure = |e| Failure::Other(format!("{e:?}"));
-    match case {
-        Handshake::Missing => {
-            send(&socket, &FromVmm::Mapped { id: u64::MAX }, &[]).map_err(failure)?
-        }
-        Handshake::WrongDescriptor => {
-            send(&socket, &hello, &[socket.as_raw_fd()]).map_err(failure)?
-        }
-        Handshake::Idle => {
-            // Leave the connection idle past the handshake deadline.
-            assert!(server.join().unwrap().unwrap_err().contains("timed out"));
-            return Ok(());
-        }
-        Handshake::WrongRegion | Handshake::Valid => {
-            send(&socket, &hello, &[]).map_err(failure)?;
-            let (ToVmm::Map { id, .. }, _) = recv::<ToVmm>(&socket).map_err(failure)? else {
-                panic!("expected a memory map")
-            };
-            let id = if case != Handshake::Valid { id.wrapping_add(1) } else { id };
-            send(&socket, &FromVmm::Mapped { id }, &[]).map_err(failure)?;
-            if case == Handshake::Valid {
-                assert!(matches!(recv::<ToVmm>(&socket).map_err(failure)?.0, ToVmm::Ready));
+    let exchange = (|| -> Result<Option<UnixStream>, Failure> {
+        let socket = UnixStream::connect(path).map_err(|e| Failure::Other(e.to_string()))?;
+        socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        match case {
+            Handshake::Missing => {
+                send(&socket, &FromVmm::Mapped { id: u64::MAX }, &[]).map_err(failure)?
+            }
+            Handshake::WrongDescriptor => {
+                send(&socket, &hello, &[socket.as_raw_fd()]).map_err(failure)?
+            }
+            Handshake::Idle => {
+                // Leave the connection idle past the handshake deadline.
+                return Ok(Some(socket));
+            }
+            Handshake::WrongRegion | Handshake::Valid => {
+                send(&socket, &hello, &[]).map_err(failure)?;
+                let (ToVmm::Map { id, .. }, _) = recv::<ToVmm>(&socket).map_err(failure)? else {
+                    panic!("expected a memory map")
+                };
+                let id = if case != Handshake::Valid { id.wrapping_add(1) } else { id };
+                send(&socket, &FromVmm::Mapped { id }, &[]).map_err(failure)?;
+                if case == Handshake::Valid {
+                    assert!(matches!(recv::<ToVmm>(&socket).map_err(failure)?.0, ToVmm::Ready));
+                }
             }
         }
-    }
-    if case != Handshake::Valid {
-        let error = server.join().unwrap().unwrap_err();
-        let reason = match case {
-            Handshake::Missing => "in place of a handshake",
-            Handshake::WrongDescriptor => "in place of a userfaultfd",
-            _ => "in answer to listing",
-        };
-        assert!(error.contains(reason), "{error}");
-    } else {
-        drop(socket);
-        server.join().unwrap().map_err(Failure::Other)?;
-    }
+        Ok((case != Handshake::Valid).then_some(socket))
+    })();
+    // Keep invalid clients connected so EOF cannot be the reason for refusal.
+    // Even a failed send or receive joins the server before releasing RAM.
+    let served = server.join().unwrap();
     drop(ram);
-    Ok(())
+    drop(exchange?);
+    match case {
+        Handshake::Valid => served.map_err(Failure::Other),
+        bad => {
+            let error = served.unwrap_err();
+            let reason = match bad {
+                Handshake::Missing => "in place of a handshake",
+                Handshake::WrongDescriptor => "in place of a userfaultfd",
+                Handshake::Idle => "timed out",
+                Handshake::WrongRegion => "in answer to listing",
+                Handshake::Valid => unreachable!(),
+            };
+            assert!(error.contains(reason), "{error}");
+            Ok(())
+        }
+    }
 }

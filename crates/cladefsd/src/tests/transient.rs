@@ -981,28 +981,7 @@ impl Rig {
                 Handshake::Valid,
             ),
             Surface::ExportVsock => {
-                use unkernel_host::vsock::*;
-                let mut host = VsockHost::new(true, Arc::new(drop));
-                assert_eq!(host.driver_init(3, 4096), 0);
-                let mut packet = VsockHeader {
-                    src_cid: VSOCK_GUEST_CID,
-                    dst_cid: VSOCK_HOST_CID,
-                    src_port: 1,
-                    dst_port: 2,
-                    sock_type: VSOCK_TYPE_STREAM,
-                    op: VSOCK_OP_REQUEST,
-                    len: 0,
-                    flags: 0,
-                    buf_alloc: 4096,
-                    fwd_cnt: 0,
-                }
-                .encode_packet(&[]);
-                // SAFETY: the packet lives through the synchronous driver call.
-                let ram = unsafe {
-                    unkernel_host::wasi::RamSlice::new(packet.as_mut_ptr(), packet.len())
-                };
-                assert_eq!(host.driver_send(&ram, 0, 0, 0), (0, true));
-                assert_eq!(host.driver_rx_len(), VSOCK_HEADER_SIZE as i32);
+                services.vsock(false);
                 Ok(())
             }
             Surface::Control => services.stat(),
@@ -1021,10 +1000,33 @@ impl Rig {
                 other => Err(Failure::Other(format!("missing peer part: {other:?}"))),
             },
             Surface::Cas => {
-                let digest = vec![7; 32];
-                let missing =
-                    services.cas(digest.clone()).map_err(|e| Failure::Other(e.to_string()))?;
-                assert_eq!(missing, vec![crate::cas::proto::Digest { sha256: digest, size: 1 }]);
+                use crate::cas::proto::*;
+                let cas = crate::testing_control::Cas::connect(&services.control)?;
+                let data = pattern(round as u8, BLOCK);
+                let digest =
+                    Digest { sha256: crate::cas::sha256(&data).to_vec(), size: data.len() as u64 };
+                let blob =
+                    PutBlobRequest { digest: Some(digest.clone()), data: data.clone(), offset: 0 };
+                let failed = |err: tonic::Status| Failure::Other(err.to_string());
+                let put = cas
+                    .call(async |c| {
+                        c.batch_put_blobs(BatchPutBlobsRequest { blobs: vec![blob] }).await
+                    })
+                    .map_err(failed)?;
+                let [status] = put.statuses.as_slice() else {
+                    panic!("one put must have one status")
+                };
+                if status.code != 0 {
+                    return Err(Failure::Other(format!("put: {status:?}")));
+                }
+                let get = BatchGetBlobsRequest { digests: vec![digest], ..Default::default() };
+                let reply = cas.call(async |c| c.batch_get_blobs(get).await).map_err(failed)?;
+                let [blob] = reply.blobs.as_slice() else { panic!("one get must have one result") };
+                let status = blob.status.as_ref().expect("missing blob status");
+                if status.code != 0 {
+                    return Err(Failure::Other(format!("get: {status:?}")));
+                }
+                assert_eq!(blob.data, data);
                 Ok(())
             }
         }
@@ -1103,4 +1105,5 @@ fn managed_surfaces_recover_after_fault_windows() {
         }
         prove(index + 1);
     }
+    Arc::into_inner(services).expect("all probes joined").finish();
 }
