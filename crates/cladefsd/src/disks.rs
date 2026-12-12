@@ -127,6 +127,55 @@ impl CommitStagedError {
     }
 }
 
+#[derive(Default)]
+struct ReservationState {
+    inflight: HashSet<CellId>,
+    /// Active scoped watches (`cell -> (watchers, reservations)`) so an unlocked WAL drainer
+    /// `head::read` can verify no concurrent `reserve_cell` raced before taking its own
+    /// reservation (review 1095 #5821).
+    watches: HashMap<CellId, (usize, u64)>,
+}
+
+/// Scoped activity watch on one [`CellId`] in [`DiskPool::reservations`] (review 1095 #5821).
+pub(crate) struct CellReservationWatch {
+    pool: Arc<DiskPool>,
+    cell: CellId,
+    start: u64,
+    already_reserved: bool,
+}
+
+impl CellReservationWatch {
+    pub(crate) fn is_already_reserved(&self) -> bool {
+        self.already_reserved
+    }
+
+    /// True when `cell` was unreserved at watch creation and exactly one reservation (the caller's
+    /// own [`DiskPool::reserve_cell`]) has occurred since.
+    pub(crate) fn only_own_reservation(&self) -> bool {
+        if self.already_reserved {
+            return false;
+        }
+        let state = self.pool.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .watches
+            .get(&self.cell)
+            .is_some_and(|(_, touches)| *touches == self.start.wrapping_add(1))
+    }
+}
+
+impl Drop for CellReservationWatch {
+    fn drop(&mut self) {
+        let mut state =
+            self.pool.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((watchers, _)) = state.watches.get_mut(&self.cell) {
+            *watchers = watchers.saturating_sub(1);
+            if *watchers == 0 {
+                state.watches.remove(&self.cell);
+            }
+        }
+    }
+}
+
 /// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` calls
 /// so retries cannot race on `find_cell`, `removed_if_unmade_on`, or `pick_disk` across disks.
 pub(crate) struct CellReservation {
@@ -140,6 +189,7 @@ impl Drop for CellReservation {
             .inflight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inflight
             .remove(&self.cell);
     }
 }
@@ -182,8 +232,8 @@ pub(crate) struct DiskPool {
     part_cache_dirs: Vec<PathBuf>,
     /// Cached mapping from `CellId` to its canonical on-disk cell directory across the pool.
     index: Mutex<HashMap<CellId, PathBuf>>,
-    /// Caller-named cells currently being created/taken across the pool.
-    inflight: Mutex<HashSet<CellId>>,
+    /// Caller-named cells currently being created/taken across the pool, plus active drain watches.
+    inflight: Mutex<ReservationState>,
 }
 
 impl DiskPool {
@@ -302,7 +352,7 @@ impl DiskPool {
             degraded,
             part_cache_dirs,
             index: Mutex::new(HashMap::new()),
-            inflight: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(ReservationState::default()),
         };
         for dev in shared_devs {
             pool.sync_shared_host_disk(dev);
@@ -564,12 +614,26 @@ impl DiskPool {
         Ok(final_path)
     }
 
+    /// Registers a scoped activity watch for `cell` against concurrent [`Self::reserve_cell`]
+    /// calls while unlocked I/O (such as startup WAL draining) is in flight (review 1095 #5821).
+    pub(crate) fn watch_cell(self: &Arc<Self>, cell: CellId) -> CellReservationWatch {
+        let mut state = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let already_reserved = state.inflight.contains(&cell);
+        let entry = state.watches.entry(cell).or_insert((0, 0));
+        entry.0 += 1;
+        let start = entry.1;
+        CellReservationWatch { pool: Arc::clone(self), cell, start, already_reserved }
+    }
+
     /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` calls so retries
     /// receive `EEXIST` instead of racing on `find_cell`, `removed_if_unmade_on`, or `pick_disk`.
     pub(crate) fn reserve_cell(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
-        let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inflight.insert(cell) {
+        let mut state = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.inflight.insert(cell) {
             return Err(Errno::EEXIST);
+        }
+        if let Some((_, touches)) = state.watches.get_mut(&cell) {
+            *touches = touches.wrapping_add(1);
         }
         Ok(CellReservation { pool: Arc::clone(self), cell })
     }

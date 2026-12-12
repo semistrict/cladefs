@@ -5997,15 +5997,45 @@ async fn drain_recovered_wal_cells(
                 retry.push(cell_id);
                 continue;
             }
-            // Probe `<C>head` without holding `reserve_cell` or `Hold` first so slow or
-            // unreachable object storage never stalls live guest opens with `EBUSY`. After
-            // acquiring exclusive ownership below, we re-read `<C>head` under a short timeout
-            // before making any discard or replay decision (board 17161).
-            if let Err(err) = bucket_cell::head::read(&*bucket, cell_id).await {
-                log::warn!("cladefsd: POSIX WAL drainer failed probing head for {cell_id}: {err}");
+            // Read `<C>head` without holding `reserve_cell` or `Hold` (and without any artificial
+            // latency deadline) so slow or cross-region object storage never stalls live guest
+            // opens with `EBUSY` and never wedges WAL reclamation (board 17161, review 1095 #5821).
+            // Scoped per-cell and per-path watches prove that no concurrent `CreateCell`,
+            // foreground open, or other holder touched this cell while `<C>head` was in flight;
+            // once we acquire exclusive ownership below and confirm only our own reservation/hold
+            // ran, acting on `read` (including discard) is race-free.
+            let cell_watch = pool.watch_cell(cell_id);
+            if cell_watch.is_already_reserved() {
                 retry.push(cell_id);
                 continue;
             }
+            let pool_probe = Arc::clone(&pool);
+            let existing_before = match blocking(move || pool_probe.find_cell(cell_id)).await {
+                Ok(found) => found,
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: POSIX WAL drainer scanning local disks for {cell_id}: {err}; \
+                         retrying"
+                    );
+                    retry.push(cell_id);
+                    continue;
+                }
+            };
+            let path_watch = existing_before.as_ref().map(|p| daemon.table.watch(cell_dir_key(p)));
+            if path_watch.as_ref().is_some_and(|w| w.is_already_active()) {
+                retry.push(cell_id);
+                continue;
+            }
+            let read = match bucket_cell::head::read(&*bucket, cell_id).await {
+                Ok(read) => read,
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: POSIX WAL drainer failed reading head for {cell_id}: {err}"
+                    );
+                    retry.push(cell_id);
+                    continue;
+                }
+            };
             if !wal.has_startup_entries(cell_id) {
                 continue;
             }
@@ -6031,6 +6061,10 @@ async fn drain_recovered_wal_cells(
                     continue;
                 }
             };
+            if existing != existing_before {
+                retry.push(cell_id);
+                continue;
+            }
             let existing_held = if let Some(path) = existing {
                 let Ok(held) =
                     hold_alone_within(daemon, &path, std::time::Duration::from_millis(100)).await
@@ -6047,34 +6081,20 @@ async fn drain_recovered_wal_cells(
                 None
             };
 
-            // A foreground take may have advanced the head and adopted the
-            // scanned entries while we waited for its writer to close.
+            // A foreground take or concurrent CreateCell may have advanced the head while we read
+            // `<C>head` unlocked; retry if anything other than our own reservation/hold touched
+            // this cell or its path (review 1095 #5821).
             if !wal.has_startup_entries(cell_id) {
                 continue;
             }
-            let read = match tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                bucket_cell::head::read(&*bucket, cell_id),
-            )
-            .await
+            if !cell_watch.only_own_reservation()
+                || path_watch.as_ref().is_some_and(|w| !w.only_own_hold())
             {
-                Ok(Ok(read)) => read,
-                Ok(Err(err)) => {
-                    log::warn!(
-                        "cladefsd: POSIX WAL drainer failed reading head for {cell_id}: {err}"
-                    );
-                    retry.push(cell_id);
-                    continue;
-                }
-                Err(_) => {
-                    log::warn!(
-                        "cladefsd: POSIX WAL drainer timed out re-reading head for {cell_id} \
-                         under Hold; retrying"
-                    );
-                    retry.push(cell_id);
-                    continue;
-                }
-            };
+                retry.push(cell_id);
+                continue;
+            }
+            drop(path_watch);
+            drop(cell_watch);
             let head = match read.head() {
                 Ok(Some(head)) => Some(head),
                 Ok(None) | Err(bucket_cell::Error::NoCell | bucket_cell::Error::Deleted) => None,

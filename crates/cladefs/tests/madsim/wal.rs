@@ -4387,3 +4387,93 @@ async fn ordered_failback_local_fsync_survives_rollover_and_crash() {
     mgr.spawn(wait_for_wal_id(1)).await.unwrap();
     verify_blocks(node(0), cell, want).await.unwrap();
 }
+
+/// Review 1095 #5821: Startup WAL draining must make progress and reclaim WAL
+/// segments even when steady object-storage latency stays above 250 ms for the
+/// entire boot and drain (no artificial deadline under `Hold`).
+#[madsim::test]
+async fn wal_drainer_reclaims_under_steady_slow_bucket_latency() {
+    let _latency = WalLatencyGuard::nvme();
+    let _ = cladefs::cladefsd::logging::to_stderr();
+    bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
+    drop(bucket_cell::buggify::violations());
+
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let latency = bucket_cell::faults::Faults::new(Duration::ZERO, None);
+    let slow_objects: Arc<dyn object_store::ObjectStore> =
+        Arc::new(bucket_cell::faults::Faulty::new(objects, Arc::clone(&latency)));
+    let bucket =
+        Arc::new(bucket_cell::object_bucket::ObjectBucket::new(slow_objects, "").unrouted());
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::wal().with_wal_max_bytes(4 << 20));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+    let mgr = manager();
+
+    let cell = mgr
+        .spawn(async {
+            wait_for_wal_id(1).await;
+            let mut client = connect(1).await;
+            let cell = client
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Ordered as i32,
+                    upload_interval_ms: Some(60_000),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell;
+            client.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+            cell
+        })
+        .await
+        .unwrap();
+    let cid = cladefs::CellId { tenant: 0, id: cell };
+    let data = wal_block(9, 1, 8192);
+    let write_data = data.clone();
+    let a = nodes[0].id();
+    let (done, ready) = tokio::sync::oneshot::channel();
+    let writer = node(0).spawn(async move {
+        let g = guest().await;
+        g.open_cell(cid).await.unwrap();
+        let daemon = crate::daemon_on(a).unwrap();
+        let open = daemon.open_writer(cid).unwrap();
+        g.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &write_data).await.unwrap();
+        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        open.flush().await.unwrap();
+        done.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    ready.await.unwrap();
+    kill_down(a).await;
+    drop(writer);
+
+    // Hold bucket latency steadily at 400 ms (> 250 ms) across the entire reboot and drain.
+    latency.set(bucket_cell::faults::Fault {
+        latency: Duration::from_millis(400),
+        ..Default::default()
+    });
+    node_local::start(a);
+    mgr.spawn(wait_for_wal_id(1)).await.unwrap();
+
+    let mut drained = false;
+    for _ in 0..200 {
+        if let Some(daemon) = crate::daemon_on(a)
+            && let Some(wal) = daemon.wal()
+            && !wal.has_recovered(cid)
+        {
+            drained = true;
+            break;
+        }
+        madsim::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(drained, "startup WAL drainer must finish under steady 400 ms bucket latency");
+    latency.set(bucket_cell::faults::Fault::default());
+    verify_blocks(node(0), cell, BTreeMap::from([(1, data)])).await.unwrap();
+}

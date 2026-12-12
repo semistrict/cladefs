@@ -176,6 +176,10 @@ struct Inner<C: ?Sized, S, P> {
     /// woken as its holder lets it go, and none of another's, as every cell's were, at each
     /// cell's letting go (TASK-92.5). From the first that waits until then.
     waiting: HashMap<PathBuf, Event>,
+    /// Active scoped activity watches (`key -> (watchers, claims)`), allowing a background caller
+    /// doing unlocked I/O (such as startup WAL draining) to confirm no other holder touched `key`
+    /// before taking its own [`Hold`] (review 1095 #5821).
+    watches: HashMap<PathBuf, (usize, u64)>,
     /// Under Shuttle: live [`Hold`]s per key and whether any key ever had two at once (board
     /// 10956). Counted under `inner`'s lock where holds are issued and released: counting outside
     /// it lets a releasing holder decrement before `Hold::drop` takes the lock, or a claim passing
@@ -265,6 +269,48 @@ enum Refused<C: ?Sized> {
 pub struct Hold<C: ?Sized, S, P> {
     table: CellTable<C, S, P>,
     key: PathBuf,
+}
+
+/// Scoped activity watch on one cell key in [`CellTable`], observing whether any other holder
+/// was active or acquired a [`Hold`] between watch creation and the caller's own [`Hold`]
+/// (review 1095 #5821).
+pub struct TableWatch<C: ?Sized, S, P> {
+    table: CellTable<C, S, P>,
+    key: PathBuf,
+    start: u64,
+    already_active: bool,
+}
+
+impl<C: ?Sized, S, P> TableWatch<C, S, P> {
+    /// Whether `key` already had a live entry when this watch was created.
+    pub fn is_already_active(&self) -> bool {
+        self.already_active
+    }
+
+    /// True when `key` was idle at watch creation and exactly one claim (the caller's own [`Hold`])
+    /// has been granted since.
+    pub fn only_own_hold(&self) -> bool {
+        if self.already_active {
+            return false;
+        }
+        let inner = self.table.inner.lock().unwrap();
+        inner
+            .watches
+            .get(&self.key)
+            .is_some_and(|(_, touches)| *touches == self.start.wrapping_add(1))
+    }
+}
+
+impl<C: ?Sized, S, P> Drop for TableWatch<C, S, P> {
+    fn drop(&mut self) {
+        let mut inner = self.table.inner.lock().unwrap();
+        if let Some((watchers, _)) = inner.watches.get_mut(&self.key) {
+            *watchers = watchers.saturating_sub(1);
+            if *watchers == 0 {
+                inner.watches.remove(&self.key);
+            }
+        }
+    }
 }
 
 /// A cell held, with the cell kept open of it that the claim took out, to close, if one was:
@@ -439,6 +485,9 @@ impl<C: Writer + ?Sized, S, P> Inner<C, S, P> {
             },
         };
         self.entries.insert(key.to_owned(), entry);
+        if let Some((_, touches)) = self.watches.get_mut(key) {
+            *touches = touches.wrapping_add(1);
+        }
         #[cfg(all(test, feature = "shuttle"))]
         {
             let count = self.live_holds.entry(key.to_owned()).or_default();
@@ -457,12 +506,25 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
             inner: Arc::new(Mutex::new(Inner {
                 entries: HashMap::new(),
                 waiting: HashMap::new(),
+                watches: HashMap::new(),
                 #[cfg(all(test, feature = "shuttle"))]
                 live_holds: HashMap::new(),
                 #[cfg(all(test, feature = "shuttle"))]
                 two_holders: false,
             })),
         }
+    }
+
+    /// Registers a scoped activity watch for `key`, recording whether `key` is currently live and
+    /// counting subsequent claims until the returned [`TableWatch`] is dropped (review 1095 #5821).
+    pub fn watch(&self, key: PathBuf) -> TableWatch<C, S, P> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.retain(|_, entry| !entry.is_stale());
+        let already_active = inner.entries.contains_key(&key);
+        let entry = inner.watches.entry(key.clone()).or_insert((0, 0));
+        entry.0 += 1;
+        let start = entry.1;
+        TableWatch { table: self.clone(), key, start, already_active }
     }
 
     /// The connection writing the cell `key` names, if one does, going or not.
