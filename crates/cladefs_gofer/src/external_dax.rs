@@ -2033,8 +2033,8 @@ mod scenarios {
     include!("../../unkernel_host/test_support/dirty.rs");
 }
 
-#[test]
-fn dirty_commit_scenarios() {
+#[cfg(test)]
+fn scenario_disk() -> ExternalDaxDisk {
     let conn = DaemonConnection::connect(crate::test_vm_socket()).unwrap();
     let client = Arc::new(conn.create_disk_cell(0, scenarios::SIZE * 2).unwrap());
     let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
@@ -2046,62 +2046,46 @@ fn dirty_commit_scenarios() {
     blocks.resize(scenarios::SIZE).unwrap();
     blocks.flush().unwrap();
     drop(blocks);
-    let disk = ExternalDaxDisk::from_client(client, false, slabs::page_size()).unwrap();
-    scenarios::run(disk, |state, report| {
-        let last = state.disk_size - DAX_PAGE_SIZE;
-        let result = state.commit_with(
-            report,
-            |off, bytes| {
-                if off != 0 {
-                    bail!("interrupted capture");
-                }
-                state.blocks.write(off, bytes)?;
-                Ok(())
-            },
-            || panic!("partial capture must not flush"),
-        );
-        assert!(result.unwrap_err().to_string().contains("interrupted capture"));
-        report.resumed();
-        state.blocks.abort_staged().unwrap();
-        scenarios::write(state, 0, 41);
-        scenarios::write(state, DAX_PAGE_SIZE, 42);
-        let more = scenarios::Report::new(&state.dirty, &[0, DAX_PAGE_SIZE], false);
-        let result = state.commit_with(
-            &more,
-            |off, bytes| Ok(state.blocks.write(off, bytes)?),
-            || bail!("interrupted flush"),
-        );
-        assert!(result.unwrap_err().to_string().contains("interrupted flush"));
-        more.resumed();
-        state.blocks.abort_staged().unwrap();
-        state.commit(&scenarios::Report::new(&state.dirty, &[], false)).unwrap();
-        scenarios::check(state, 0, 41);
-        scenarios::check(state, DAX_PAGE_SIZE, 42);
-        scenarios::check(state, last, 32);
+    ExternalDaxDisk::from_client(client, false, slabs::page_size()).unwrap()
+}
 
-        // Board 17063: revoke while the first write is in flight. A borrowed
-        // arena slice here could be PROT_NONE by the time the write reads it.
-        let last_hp = (last / state.host_ps) * state.host_ps;
-        scenarios::write(state, 0, 51);
-        scenarios::write(state, last, 52);
-        assert!(state.is_host_page_mapped(0));
-        assert!(state.is_host_page_mapped(last_hp));
-        let interrupted = scenarios::Report::new(&state.dirty, &[0, last], false);
-        let stage = state.stage.get().unwrap();
-        let result = state.commit_with(
-            &interrupted,
-            |off, bytes| {
-                assert_eq!(off, 0, "capture accessed a released mapping");
-                std::thread::scope(|s| s.spawn(|| stage.on_daemon_lost()).join().unwrap());
-                assert!(bytes.iter().all(|&b| b == 51));
-                Ok(())
-            },
-            || panic!("revoked capture must not flush"),
-        );
-        assert!(result.is_err());
-        interrupted.resumed();
-        assert!(state.commit(&scenarios::Report::new(&state.dirty, &[], false)).is_err());
-        assert!(!state.is_host_page_mapped(0));
-        assert!(!state.is_host_page_mapped(last_hp));
-    });
+#[test]
+fn dirty_commit_scenarios() {
+    scenarios::run(scenario_disk(), |_| {});
+}
+
+#[test]
+fn revoke_during_capture() {
+    let disk = scenario_disk();
+    scenarios::exercise(
+        disk,
+        |state| {
+            let last = state.disk_size - DAX_PAGE_SIZE;
+            // Board 17063: revoke while the first write is in flight. A borrowed
+            // arena slice here could be PROT_NONE by the time the write reads it.
+            let last_hp = (last / state.host_ps) * state.host_ps;
+            scenarios::write(state, 0, 51);
+            scenarios::write(state, last, 52);
+            assert!(state.is_host_page_mapped(0));
+            assert!(state.is_host_page_mapped(last_hp));
+            let interrupted = scenarios::Report::new(&state.dirty, &[0, last], false);
+            let stage = state.stage.get().unwrap();
+            let result = state.commit_with(
+                &interrupted,
+                |off, bytes| {
+                    assert_eq!(off, 0, "capture accessed a released mapping");
+                    std::thread::scope(|s| s.spawn(|| stage.on_daemon_lost()).join().unwrap());
+                    assert!(bytes.iter().all(|&b| b == 51));
+                    Ok(())
+                },
+                || panic!("revoked capture must not flush"),
+            );
+            assert!(result.is_err());
+            interrupted.resumed();
+            assert!(state.commit(&scenarios::Report::new(&state.dirty, &[], false)).is_err());
+            assert!(!state.is_host_page_mapped(0));
+            assert!(!state.is_host_page_mapped(last_hp));
+        },
+        false,
+    );
 }

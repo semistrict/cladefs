@@ -128,17 +128,28 @@ unsafe impl Sync for InProcessDaxState {}
 
 impl InProcessDaxState {
     fn commit(&self, report: &impl DirtyReport) -> Result<()> {
-        self.commit_with(report, |off, bytes| {
-            self.blocks
-                .write(off, bytes)
-                .with_context(|| format!("blocks.write({off:#x}, {})", bytes.len()))
-        })
+        self.commit_with(
+            report,
+            |off, bytes| {
+                self.blocks
+                    .write(off, bytes)
+                    .with_context(|| format!("blocks.write({off:#x}, {})", bytes.len()))
+            },
+            || {
+                self.blocks.flush().context("flushing BlockDevice during DAX commit")?;
+                // This is the VM thread, outside the simulation.
+                self.daemon.block_on(self.embedded.open_cell().commit(None)).map_err(|errno| {
+                    anyhow::Error::new(errno).context("sealing OpenCell during DAX commit")
+                })
+            },
+        )
     }
 
     fn commit_with(
         &self,
         report: &impl DirtyReport,
         mut write: impl FnMut(u64, &[u8]) -> Result<()>,
+        finish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut commit = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(err) = self.fatal_err.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -164,11 +175,7 @@ impl InProcessDaxState {
                 // BlockDevice owns the captured bytes. Resume before the export's
                 // flush and Uploaded wait, including on an empty commit.
                 drop(paused);
-                self.blocks.flush().context("flushing BlockDevice during DAX commit")?;
-                // This is the VM thread, outside the simulation.
-                self.daemon
-                    .block_on(self.embedded.open_cell().commit(None))
-                    .map_err(|errno| anyhow::anyhow!("sealing OpenCell during DAX commit: {errno}"))
+                finish()
             },
         );
         if let Err(err) = &result {
@@ -178,6 +185,72 @@ impl InProcessDaxState {
                 .get_or_insert_with(|| format!("{err:#}"));
         }
         result
+    }
+
+    fn unmap_range(&self, offset: u64, len: u64, quiesce: impl FnOnce()) -> Result<()> {
+        let end = offset
+            .checked_add(len)
+            .filter(|&e| e <= self.disk_size)
+            .ok_or_else(|| anyhow::Error::new(Errno::EINVAL))?;
+        let _guard = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.blocks
+            .discard(offset, len)
+            .with_context(|| format!("blocks.discard({offset:#x}, {len})"))?;
+
+        let first_4k = offset;
+        let last_4k = end;
+
+        let host_ps = self.host_ps;
+        let full_start = unkernel_host::dax::align_up(first_4k, host_ps);
+        let full_end = (last_4k / host_ps) * host_ps;
+
+        if full_start < full_end {
+            for off in (full_start..full_end).step_by(DAX_PAGE_SIZE as usize) {
+                if let Some(pfn) = self.dirty.pfn(off) {
+                    self.dirty.state_table[pfn].store(0, Ordering::Release);
+                }
+            }
+            quiesce();
+            let dst = (self.phys_base + full_start) as usize;
+            let map_len = (full_end - full_start) as usize;
+            // SAFETY: Unmapping full host pages inside our exclusive DAX window back to PROT_NONE.
+            let mapped = unsafe {
+                libc::mmap(
+                    self.base_ptr.add(dst).cast::<c_void>(),
+                    map_len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error())
+                    .context("remapping discarded DAX range to PROT_NONE");
+            }
+            let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+            for hp in (full_start..full_end).step_by(host_ps as usize) {
+                pins.remove(hp);
+            }
+        }
+
+        // Zero any sub-host-page edge bytes on already-mapped host pages.
+        for edge in [first_4k..full_start.min(last_4k), full_end.max(first_4k)..last_4k] {
+            if edge.start >= edge.end {
+                continue;
+            }
+            let hp = (edge.start / host_ps) * host_ps;
+            if self.is_host_page_mapped(hp) {
+                let dst = (self.phys_base + edge.start) as usize;
+                let zero_len = (edge.end - edge.start) as usize;
+                // SAFETY: Host page `hp` is currently mapped RW.
+                unsafe {
+                    ptr::write_bytes(self.base_ptr.add(dst), 0, zero_len);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn set_host_page_clean(&self, disk_hp: u64) {
@@ -796,70 +869,7 @@ impl DaxDevice for InProcessDaxDisk {
         let Some(state) = &self.state else {
             return Ok(());
         };
-        let end = offset
-            .checked_add(len)
-            .filter(|&e| e <= state.disk_size)
-            .ok_or_else(|| anyhow::Error::new(Errno::EINVAL))?;
-        let _guard = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .blocks
-            .discard(offset, len)
-            .with_context(|| format!("blocks.discard({offset:#x}, {len})"))?;
-
-        let first_4k = offset;
-        let last_4k = end;
-
-        let host_ps = state.host_ps;
-        let full_start = unkernel_host::dax::align_up(first_4k, host_ps);
-        let full_end = (last_4k / host_ps) * host_ps;
-
-        if full_start < full_end {
-            for off in (full_start..full_end).step_by(DAX_PAGE_SIZE as usize) {
-                if let Some(pfn) = state.dirty.pfn(off) {
-                    state.dirty.state_table[pfn].store(0, Ordering::Release);
-                }
-            }
-            mem.quiesce_dax();
-            let dst = (state.phys_base + full_start) as usize;
-            let map_len = (full_end - full_start) as usize;
-            // SAFETY: Unmapping full host pages inside our exclusive DAX window back to PROT_NONE.
-            let mapped = unsafe {
-                libc::mmap(
-                    state.base_ptr.add(dst).cast::<c_void>(),
-                    map_len,
-                    libc::PROT_NONE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                    -1,
-                    0,
-                )
-            };
-            if mapped == libc::MAP_FAILED {
-                return Err(std::io::Error::last_os_error())
-                    .context("remapping discarded DAX range to PROT_NONE");
-            }
-            let mut pins = state.pins.lock().unwrap_or_else(|e| e.into_inner());
-            for hp in (full_start..full_end).step_by(host_ps as usize) {
-                pins.remove(hp);
-            }
-        }
-
-        // Zero any sub-host-page edge bytes on already-mapped host pages.
-        for edge in [first_4k..full_start.min(last_4k), full_end.max(first_4k)..last_4k] {
-            if edge.start >= edge.end {
-                continue;
-            }
-            let hp = (edge.start / host_ps) * host_ps;
-            if state.is_host_page_mapped(hp) {
-                let dst = (state.phys_base + edge.start) as usize;
-                let zero_len = (edge.end - edge.start) as usize;
-                // SAFETY: Host page `hp` is currently mapped RW.
-                unsafe {
-                    ptr::write_bytes(state.base_ptr.add(dst), 0, zero_len);
-                }
-            }
-        }
-
-        Ok(())
+        state.unmap_range(offset, len, || mem.quiesce_dax())
     }
 
     fn detach_and_close(&mut self, mem: &WasmMemory, commit_dirty: bool) -> Result<()> {
@@ -893,21 +903,7 @@ fn dirty_commit_scenarios() {
     let id = cell.id();
     drop(cell);
     let disk = InProcessDaxDisk::open(daemon, id, false).unwrap();
-    scenarios::run(disk, |state, report| {
+    scenarios::run(disk, |state| {
         assert!(!state.pins.lock().unwrap().map.is_empty());
-        let result = state.commit_with(report, |off, bytes| {
-            if off != 0 {
-                bail!("interrupted capture");
-            }
-            state.blocks.write(off, bytes)?;
-            Ok(())
-        });
-        assert!(result.unwrap_err().to_string().contains("interrupted capture"));
-        report.resumed();
-        state.blocks.abort_staged().unwrap();
-        scenarios::check(state, 0, 23);
-        scenarios::check(state, scenarios::SIZE - DAX_PAGE_SIZE, 21);
-        let retry = scenarios::Report::new(&state.dirty, &[], false);
-        assert!(state.commit(&retry).is_err(), "export failure must be terminal");
     });
 }
