@@ -426,9 +426,9 @@ final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         model.syncServiceStatus()
         menu.removeAllItems()
         addServiceStatus(to: menu)
-        if !model.serviceState.hasStore {
-            menu.command("Mount Linux Disk Image…", key: "o", model.openMountWindow)
-        }
+        menu.command("New Disk Image…", key: "n", model.openNewImageWindow)
+        let mountTitle = model.serviceState.hasStore ? "Mount Image or Cell…" : "Mount Linux Disk Image…"
+        menu.command(mountTitle, key: "o", model.openMountWindow)
         if extensionItem.title.isEmpty {
             extensionItem.title = "Checking FSKit…"
             extensionItem.isEnabled = false
@@ -464,9 +464,7 @@ final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if model.serviceState.hasStore {
             if case .running = model.serviceState {
                 menu.command("New Cell…", key: "n", model.openNewXfsCellWindow)
-            }
-            menu.command("Mount Image or Cell…", key: "o", model.openMountWindow)
-            if case .running = model.serviceState {
+                    .keyEquivalentModifierMask = [.command, .shift]
                 menu.command("Restart Service", model.restartApp)
             }
             menu.command("View Service Log", model.openDaemonLog)
@@ -773,6 +771,7 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
     private enum Dialog: String {
         case settings = "Settings"
         case configure = "Object Store"
+        case newImage = "New Disk Image"
         case image = "Mount Linux Disk Image"
         case create = "New XFS Cell"
         case mount = "Mount Image or Cell"
@@ -825,6 +824,10 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
 
     func openNewXfsCellWindow() {
         show(.create) { CreateXfsCellView(model: self, actions: $0) }
+    }
+
+    func openNewImageWindow() {
+        show(.newImage) { NewDiskImageView(model: self, actions: $0) }
     }
 
     func openMountWindow() {

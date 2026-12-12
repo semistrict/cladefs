@@ -1,7 +1,7 @@
 # CladeFS for macOS (Standalone FSKit + In-Process V8 Unkernel)
 
 Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`)
-that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `btrfs`, `vfat`, `exfat`, `squashfs`) and
+that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `vfat`, `exfat`, `squashfs`) and
 `cladefs` `Kind::Disk` cells directly via in-process V8 `unkernel` + `cladefs-lisafsd` (PID 1).
 
 ## Architecture
@@ -54,6 +54,27 @@ UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
    # Clean unmount:
    umount /tmp/mnt
    ```
+
+## Creating local images
+
+Choose **New Disk Image…** (⌘N), select a format and a size in MiB or GiB, then
+choose **Create…** and save to a new filename. Images are sparse raw files with
+no partition table. The maximum is 1 TiB. No object store is required.
+
+| Format | Minimum | Formatter | Mount in Finder on macOS 27 |
+| --- | ---: | --- | --- |
+| ext4 | 64 MiB | Homebrew `e2fsprogs` | Yes |
+| XFS | 300 MiB | Docker with `xfsprogs` | Yes |
+| Btrfs | 128 MiB | Docker with `btrfs-progs` | No, the bundled kernel lacks Btrfs |
+| FAT32 | 64 MiB | macOS `newfs_msdos` | Yes |
+| exFAT | 64 MiB | Docker with `exfatprogs` | Yes |
+
+The Docker formats use a temporary arm64 Alpine container and need internet
+access to fetch the formatter. Only the temporary image directory is shared.
+With a running service, **New Cell…** (⇧⌘N) creates a cloud-backed XFS cell.
+
+Run `macos/CladeFS/scripts/test-setup.sh --images` with these prerequisites to
+exercise creation, overwrite protection and mounting with the bundled kernel.
 
 ## Optional object storage
 

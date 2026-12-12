@@ -15,7 +15,7 @@ struct SetupTests {
         let menu = NSMenu()
         CladeFSAppDelegate().menuNeedsUpdate(menu)
         let items = menu.items.map(\.title)
-        precondition(items.first == "Mount Linux Disk Image…")
+        precondition(items.prefix(2) == ["New Disk Image…", "Mount Linux Disk Image…"])
         for term in ["CladeFS", "Cell", "Service"] {
             precondition(!items.contains { $0.contains(term) })
         }
@@ -24,10 +24,61 @@ struct SetupTests {
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try! fm.removeItem(at: root) }
+        if CommandLine.arguments.contains("--images") {
+            try checkImages(in: root)
+        }
         for provider in StorageProvider.allCases {
             try check(provider, root: root.appendingPathComponent(provider.tool))
         }
         print("Local menu, provider setup, retries and key-pinned formatting verified")
+    }
+
+    static func checkImages(in root: URL) throws {
+        let fm = FileManager.default
+        let resources = Bundle.main.bundleURL.appendingPathComponent("Contents/Extensions/CladeFSExtension.appex/Contents/Resources")
+        let kernel = resources.appendingPathComponent("unkernel.wasm").path
+        let guest = resources.appendingPathComponent("cladefs-lisafsd").path
+        let cache = root.appendingPathComponent("kernel.cache").path
+        for format in DiskImageFormat.allCases {
+            let image = root.appendingPathComponent("test \(format.rawValue).img")
+            try format.create(at: image, sizeMiB: format.minimumMiB)
+            let bytes = try fm.attributesOfItem(atPath: image.path)[.size] as! NSNumber
+            precondition(bytes.uint64Value == format.minimumMiB << 20)
+            if format == .btrfs {
+                let handle = try FileHandle(forReadingFrom: image)
+                try handle.seek(toOffset: 65536 + 64)
+                let magic = try handle.read(upToCount: 8)
+                try handle.close()
+                precondition(magic == Data("_BHRfS_M".utf8))
+                continue
+            }
+            var error = [CChar](repeating: 0, count: 1024)
+            let volume = kernel.withCString { k in
+                guest.withCString { g in
+                    cache.withCString { c in
+                        var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, wasm_cache_path: c,
+                                                     memory_mib: 256, read_only: false)
+                        return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
+                    }
+                }
+            }
+            guard let volume else { throw SetupError("\(format): \(String(cString: error))") }
+            var info = CladefsStatFs()
+            let status = cladefs_fskit_statfs(volume, &info)
+            let closed = cladefs_fskit_unmount(volume)
+            precondition(status == 0 && info.free_blocks > 0 && closed == 0)
+            print("Mounted \(format.rawValue)")
+        }
+        let existing = root.appendingPathComponent("existing.img")
+        let original = Data("keep this".utf8)
+        try original.write(to: existing)
+        do {
+            try DiskImageFormat.ext4.create(at: existing, sizeMiB: 512)
+            preconditionFailure("replaced an existing file")
+        } catch is SetupError {
+            let contents = try Data(contentsOf: existing)
+            precondition(contents == original)
+        }
     }
 
     static func check(_ provider: StorageProvider, root: URL) throws {

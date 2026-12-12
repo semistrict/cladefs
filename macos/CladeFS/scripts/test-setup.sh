@@ -10,4 +10,4 @@ trap 'rm -rf "$out"' EXIT
 xcodebuild -quiet -project CladeFS.xcodeproj -target CladeFS -configuration Release \
     SWIFT_ACTIVE_COMPILATION_CONDITIONS=SETUP_TESTS OBJROOT="$out/obj" \
     CONFIGURATION_BUILD_DIR="$out" build
-"$out/CladeFS.app/Contents/MacOS/CladeFS"
+"$out/CladeFS.app/Contents/MacOS/CladeFS" "$@"
