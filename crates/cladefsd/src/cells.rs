@@ -1502,7 +1502,8 @@ fn open_by_connection(daemon: &Daemon, path: &Path) -> Option<Arc<OpenCell>> {
 impl Daemon {
     /// The live guest's writer, for exercising host barriers such as FUSE Local in MadSim.
     pub fn open_writer(&self, cell: cladefs_core::CellId) -> Option<Arc<OpenCell>> {
-        open_by_connection(self, &self.cell_path(cell)?)
+        let path = host_fs::may_block(|| self.cell_path(cell))?;
+        open_by_connection(self, &path)
     }
 }
 
@@ -5996,6 +5997,18 @@ async fn drain_recovered_wal_cells(
                 retry.push(cell_id);
                 continue;
             }
+            // Probe `<C>head` without holding `reserve_cell` or `Hold` first so slow or
+            // unreachable object storage never stalls live guest opens with `EBUSY`. After
+            // acquiring exclusive ownership below, we re-read `<C>head` under a short timeout
+            // before making any discard or replay decision (board 17161).
+            if let Err(err) = bucket_cell::head::read(&*bucket, cell_id).await {
+                log::warn!("cladefsd: POSIX WAL drainer failed probing head for {cell_id}: {err}");
+                retry.push(cell_id);
+                continue;
+            }
+            if !wal.has_startup_entries(cell_id) {
+                continue;
+            }
             // Reserve before lookup, including when there is no directory to
             // hold. CreateCell must not publish a new path while we decide
             // whether to discard its only recovery evidence (board 17161).
@@ -6039,11 +6052,24 @@ async fn drain_recovered_wal_cells(
             if !wal.has_startup_entries(cell_id) {
                 continue;
             }
-            let read = match bucket_cell::head::read(&*bucket, cell_id).await {
-                Ok(read) => read,
-                Err(err) => {
+            let read = match tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                bucket_cell::head::read(&*bucket, cell_id),
+            )
+            .await
+            {
+                Ok(Ok(read)) => read,
+                Ok(Err(err)) => {
                     log::warn!(
                         "cladefsd: POSIX WAL drainer failed reading head for {cell_id}: {err}"
+                    );
+                    retry.push(cell_id);
+                    continue;
+                }
+                Err(_) => {
+                    log::warn!(
+                        "cladefsd: POSIX WAL drainer timed out re-reading head for {cell_id} \
+                         under Hold; retrying"
                     );
                     retry.push(cell_id);
                     continue;

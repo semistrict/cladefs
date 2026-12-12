@@ -64,15 +64,11 @@ impl Cells {
     /// Adopt the existing replay evidence, never the previous writer's
     /// release authority. Even a cell with no entries may have a watermark.
     pub(super) fn open(&mut self, cell: CellId, head_epoch: u64) -> Arc<WalOpening> {
-        // A cancelled multipart append can leave pins without any replayable
-        // record. As on startup, no new opening can finish those partials.
-        if self
-            .cells
-            .get(&cell)
-            .is_some_and(|s| s.entries.is_empty() && s.reset.is_none() && !s.partials.is_empty())
-        {
-            self.discard(cell);
-        }
+        // A cancelled multipart append from a prior opening cannot be finished
+        // by this one; clear abandoned partials and lower or drop their pins
+        // while preserving completed entries, resets, and unverified startup
+        // pre-reset pins (review 1088 #5802).
+        self.clear_partials(cell);
         let opening = Arc::new(WalOpening { cell, head_epoch });
         let state = self.cells.entry(cell).or_default();
         state.release = Some(Watermark { opening: opening.clone(), through: 0 });
@@ -82,6 +78,49 @@ impl Cells {
             Observed { opening: opening.clone(), durable: 0, synced: BTreeMap::new() },
         );
         opening
+    }
+
+    fn clear_partials(&mut self, cell: CellId) {
+        let Some(state) = self.cells.get_mut(&cell) else { return };
+        if state.partials.is_empty() {
+            return;
+        }
+        let partial_segs: BTreeSet<u64> = state
+            .partials
+            .values()
+            .flat_map(|partial| partial.parts.iter().map(|part| part.seg_seq))
+            .collect();
+        state.partials.clear();
+        let reset = state.reset;
+        let mut recomputed: BTreeMap<u64, u64> = BTreeMap::new();
+        for seg in partial_segs {
+            // Preserve unverified startup pre-reset pins untouched; live partials
+            // only exist in segments at or after any reset boundary.
+            if reset.is_some_and(|r| seg < r.seg_seq) {
+                continue;
+            }
+            let mut max = reset.filter(|r| r.seg_seq == seg).map_or(0, |r| r.commit_seq.max(1));
+            for entry in state.entries.values() {
+                if entry.parts.iter().any(|p| p.seg_seq == seg) {
+                    max = max.max(entry.commit_seq.max(1));
+                }
+            }
+            recomputed.insert(seg, max);
+        }
+        for (seg, max) in recomputed {
+            if max > 0 {
+                if let Some(pin) = state.pins.get_mut(&seg) {
+                    *pin = max;
+                }
+            } else if state.pins.remove(&seg).is_some()
+                && let Some(members) = self.pinning.get_mut(&seg)
+            {
+                members.remove(&cell);
+                if members.is_empty() {
+                    self.pinning.remove(&seg);
+                }
+            }
+        }
     }
 
     pub(super) fn current(&self, opening: &Arc<WalOpening>) -> bool {
@@ -238,6 +277,12 @@ impl Cells {
     }
 
     pub(super) fn synced(&mut self, cell: CellId, epoch: u64, part: RecoveredPart) {
+        // Reject in-flight writes from a superseded opening that passed
+        // `check_epoch` before `open_cell` ran so they can neither pin/index
+        // stale commits nor discard the new opening on `Reset` (review 1088 #5801).
+        if self.check_epoch(cell, epoch).is_err() {
+            return;
+        }
         if part.kind == ChunkKind::Reset {
             self.discard(cell);
             self.cells.entry(cell).or_default().reset = Some(part);
@@ -510,4 +555,174 @@ async fn late_release_cannot_unlink_another_openings_active_segment() {
         current.release_cell_through(1).await;
         wal.append_commits(&[item(2)]).await.unwrap();
     }
+}
+
+/// A stale follower in a group commit must not fail another tenant's
+/// fsync. Hold the writer until both followers have joined (review 1088).
+#[cfg(all(test, not(madsim), not(feature = "shuttle")))]
+#[tokio::test]
+async fn stale_follower_does_not_fail_another_tenants_group_commit() {
+    use super::{MemWalStore, PosixWal, WalAppendItem, WalCommitPayload, WalError, WalOptions};
+    let wal = PosixWal::open_with_store(MemWalStore::new(), WalOptions::default()).await.unwrap();
+    let stale = CellId { tenant: 1, id: 1 };
+    let live = CellId { tenant: 2, id: 2 };
+    let _new = wal.open_cell(stale, 9);
+    let _live = wal.open_cell(live, 1);
+    let dek = extent_keys::Secret::from_bytes(&[42; 32]);
+    let payload = WalCommitPayload::Data {
+        extents: Vec::new(),
+        frees: Vec::new(),
+        root: None,
+        capacity: None,
+        next_sequence: 2,
+    };
+    let item = |cell: CellId, head_epoch, commit_seq| {
+        [WalAppendItem {
+            cell,
+            head_epoch,
+            commit_seq,
+            dek: &dek,
+            key_id: KeyId { cell: cell.id, generation: 1 },
+            payload: &payload,
+        }]
+    };
+    let first = item(live, 1, 1);
+    let old = item(stale, 7, 1);
+    let next = item(live, 1, 2);
+    let blocked = wal.active.lock().await;
+    let mut leader = std::pin::pin!(wal.append_commits(&first));
+    let mut fenced = std::pin::pin!(wal.append_commits(&old));
+    let mut follower = std::pin::pin!(wal.append_commits(&next));
+    assert!(futures::poll!(&mut leader).is_pending());
+    assert!(futures::poll!(&mut fenced).is_pending());
+    assert!(futures::poll!(&mut follower).is_pending());
+    assert_eq!(wal.queue.lock().unwrap().pending.len(), 2);
+    drop(blocked);
+    leader.await.unwrap();
+    assert!(matches!(fenced.await, Err(WalError::Sync(_))));
+    follower.await.unwrap();
+    assert!(wal.recovered_entries(stale).is_empty());
+    assert_eq!(wal.recovered_entries(live).len(), 2);
+}
+
+/// An in-flight stale write that passed `check_epoch` before `open_cell` must
+/// neither pin/index its commit nor wipe the new opening via `Reset` (review
+/// 1088 #5801).
+#[cfg(test)]
+#[test]
+fn inflight_stale_write_after_open_does_not_pin_or_wipe_new_opening() {
+    let mut cells = Cells::default();
+    let cell = CellId { tenant: 1, id: 1 };
+    let _old = cells.open(cell, 1);
+    let current = cells.open(cell, 3);
+    let part = |seg_seq, commit_seq, kind| RecoveredPart {
+        seg_seq,
+        entry_offset: 4096,
+        entry_len: 128,
+        commit_seq,
+        kind,
+        part_idx: 0,
+        key_id: KeyId { cell: 1, generation: 1 },
+        salt: Salt::random(),
+    };
+    cells.synced(cell, 3, part(2, 2, ChunkKind::Full));
+    // Stale epoch-1 data commit 50 and stale Reset arrive after open(cell, 3).
+    cells.synced(cell, 1, part(1, 50, ChunkKind::Full));
+    cells.synced(cell, 1, part(1, 50, ChunkKind::Reset));
+    assert_eq!(
+        cells.entries(cell).iter().map(|e| (e.head_epoch, e.commit_seq)).collect::<Vec<_>>(),
+        [(3, 2)]
+    );
+    assert!(cells.can_reclaim(1));
+    assert!(!cells.can_reclaim(2));
+    assert!(cells.release(&current, 2));
+    assert!(cells.can_reclaim(2));
+    assert!(cells.entries(cell).is_empty());
+}
+
+/// Reopening a cell that left an incomplete streamed commit alongside completed
+/// entries must drop the abandoned partial's pins so releasing the completed
+/// entries allows FIFO segment reclamation (review 1088 #5802).
+#[cfg(all(test, not(madsim), not(feature = "shuttle")))]
+#[tokio::test]
+async fn reopen_drops_abandoned_partial_pins_while_keeping_completed_entries() {
+    use super::{
+        MIN_SEGMENT_BYTES, MemWalStore, PosixWal, WalAppendItem, WalCommitPayload, WalOptions,
+    };
+
+    let options =
+        WalOptions { segment_bytes: MIN_SEGMENT_BYTES, preallocate_segments: 0, max_bytes: None };
+    let wal = PosixWal::open_with_store(MemWalStore::new(), options).await.unwrap();
+    let cell = CellId { tenant: 1, id: 1 };
+    let other = CellId { tenant: 2, id: 2 };
+    let dek = extent_keys::Secret::from_bytes(&[42; 32]);
+    let key_id = KeyId { cell: 1, generation: 1 };
+
+    let first = wal.open_cell(cell, 1);
+    let data = WalCommitPayload::Data {
+        extents: vec![(extent_device::ExtentId::new(1, 1), vec![5; 4096])],
+        frees: Vec::new(),
+        root: None,
+        capacity: None,
+        next_sequence: 2,
+    };
+    wal.append_commits(&[WalAppendItem {
+        cell,
+        head_epoch: 1,
+        commit_seq: 1,
+        dek: &dek,
+        key_id,
+        payload: &data,
+    }])
+    .await
+    .unwrap();
+    let partial_payload = WalCommitPayload::ExtentSlice {
+        extent: extent_device::ExtentId::new(1, 2),
+        offset: 0,
+        data: vec![9; 4096],
+    };
+    let partial = wal
+        .seal_stream_entry(
+            cell,
+            1,
+            2,
+            (&dek, key_id),
+            Salt::random(),
+            ChunkKind::StreamPart,
+            0,
+            &partial_payload,
+        )
+        .unwrap();
+    wal.append_sealed_entries(vec![partial]).await.unwrap();
+    drop(first);
+
+    let second = wal.open_cell(cell, 2);
+    assert_eq!(wal.recovered_entries(cell).iter().map(|e| e.commit_seq).collect::<Vec<_>>(), [1]);
+    second.release_cell_through(1).await;
+    drop(second);
+
+    // Roll segment 1 into closed_segments via an unrelated cell and release it.
+    let other_lease = wal.open_cell(other, 1);
+    let big = WalCommitPayload::Data {
+        extents: vec![(extent_device::ExtentId::new(2, 1), vec![7; 32768])],
+        frees: Vec::new(),
+        root: None,
+        capacity: None,
+        next_sequence: 2,
+    };
+    for commit_seq in 1..=3 {
+        wal.append_commits(&[WalAppendItem {
+            cell: other,
+            head_epoch: 1,
+            commit_seq,
+            dek: &dek,
+            key_id: KeyId { cell: 2, generation: 1 },
+            payload: &big,
+        }])
+        .await
+        .unwrap();
+    }
+    other_lease.release_cell_through(3).await;
+    drop(other_lease);
+    assert_eq!(wal.stats().3, 0, "abandoned partial must not wedge FIFO reclamation");
 }

@@ -1393,11 +1393,7 @@ impl PosixWal {
                 }
                 std::mem::take(&mut q.pending)
             };
-            let result = self.write_and_sync_batch(&batch).await;
-            for item in batch {
-                // Caller may have dropped its future while awaiting group commit; ignore send error.
-                let _ = item.done.send(result.clone());
-            }
+            self.write_and_sync_batch(batch).await;
         }
     }
 
@@ -1713,164 +1709,199 @@ impl PosixWal {
             return Ok(());
         }
         let flat: Vec<&EntryWire> = entries.iter().collect();
-        self.write_and_sync_flat(&flat).await
-    }
-
-    /// Writes all entries of `batch` into one or more 4 KiB-aligned batch frames (each bounded to
-    /// `MAX_BATCH_FRAME_BYTES`), rolling segments automatically when full, and syncs data before
-    /// returning.
-    async fn write_and_sync_batch(
-        self: &Arc<Self>,
-        batch: &[PendingAppend],
-    ) -> Result<(), WalError> {
-        let total_entries: usize = batch.iter().map(|p| p.entries.len()).sum();
-        if total_entries == 0 {
-            return Ok(());
-        }
-        let mut flat: Vec<&EntryWire> = Vec::with_capacity(total_entries);
-        for item in batch {
-            for entry in &item.entries {
-                flat.push(entry);
-            }
-        }
-        self.write_and_sync_flat(&flat).await
-    }
-
-    async fn write_and_sync_flat(self: &Arc<Self>, flat: &[&EntryWire]) -> Result<(), WalError> {
-        let mut rolled = false;
-        let mut reset_any = false;
-        let published_active;
-        {
+        let (published_active, reset_any, rolled) = {
             let mut st = self.active.lock().await;
             {
                 let meta = self.meta.lock().unwrap();
-                for entry in flat {
+                for entry in &flat {
                     meta.cells.check_epoch(entry.cell, entry.head_epoch)?;
                 }
             }
-            published_active = self.ensure_active_segment(&mut st).await?;
-            if st.roll_on_next {
-                self.roll_segment(&mut st).await?;
-                rolled = true;
+            self.write_and_sync_flat_locked(&mut st, &flat).await?
+        };
+        self.finish_post_sync(published_active, reset_any, rolled).await;
+        Ok(())
+    }
+
+    /// Writes all live entries of `batch` into one or more 4 KiB-aligned batch frames (each bounded
+    /// to `MAX_BATCH_FRAME_BYTES`), rolling segments automatically when full, and syncs data before
+    /// returning. Stale-epoch requests are rejected individually under `self.active` so one fenced
+    /// writer never fails another tenant's group-committed fsync (review 1088 #5794).
+    async fn write_and_sync_batch(self: &Arc<Self>, batch: Vec<PendingAppend>) {
+        let mut live: Vec<PendingAppend> = Vec::with_capacity(batch.len());
+        let mut rejected: Vec<(PendingAppend, WalError)> = Vec::new();
+        let post_sync =
+            {
+                let mut st = self.active.lock().await;
+                {
+                    let meta = self.meta.lock().unwrap();
+                    for item in batch {
+                        match item.entries.iter().try_for_each(|entry| {
+                            meta.cells.check_epoch(entry.cell, entry.head_epoch)
+                        }) {
+                            Ok(()) => live.push(item),
+                            Err(err) => rejected.push((item, err)),
+                        }
+                    }
+                }
+                for (item, err) in rejected {
+                    // Caller may have dropped its future while awaiting group commit; ignore send error.
+                    let _ = item.done.send(Err(err));
+                }
+                let total_entries: usize = live.iter().map(|p| p.entries.len()).sum();
+                if total_entries == 0 {
+                    Ok(None)
+                } else {
+                    let mut flat: Vec<&EntryWire> = Vec::with_capacity(total_entries);
+                    for item in &live {
+                        for entry in &item.entries {
+                            flat.push(entry);
+                        }
+                    }
+                    self.write_and_sync_flat_locked(&mut st, &flat).await.map(Some)
+                }
+            };
+        let result = match post_sync {
+            Ok(Some((published_active, reset_any, rolled))) => {
+                self.finish_post_sync(published_active, reset_any, rolled).await;
+                Ok(())
             }
-            let mut idx = 0;
-            while idx < flat.len() {
-                let remaining_bytes = self
+            Ok(None) => Ok(()),
+            Err(err) => Err(err),
+        };
+        for item in live {
+            // Caller may have dropped its future while awaiting group commit; ignore send error.
+            let _ = item.done.send(result.clone());
+        }
+    }
+
+    async fn write_and_sync_flat_locked(
+        self: &Arc<Self>,
+        st: &mut ActiveWriterState,
+        flat: &[&EntryWire],
+    ) -> Result<(bool, bool, bool), WalError> {
+        let mut rolled = false;
+        let mut reset_any = false;
+        let published_active = self.ensure_active_segment(st).await?;
+        if st.roll_on_next {
+            self.roll_segment(st).await?;
+            rolled = true;
+        }
+        let mut idx = 0;
+        while idx < flat.len() {
+            let remaining_bytes = self
+                .segment_bytes
+                .saturating_sub(st.active_sector.saturating_mul(SECTOR_SIZE as u64));
+            // Cap every batch frame at `MAX_BATCH_FRAME_BYTES` (4 MiB) so neither group-commit
+            // assembly nor startup scan ever allocates multi-hundred-MiB frames (review 916
+            // #5354).
+            let frame_budget = remaining_bytes.min(MAX_BATCH_FRAME_BYTES as u64);
+            let mut group: Vec<&EntryWire> = Vec::new();
+            let mut payload_bytes: usize = 0;
+            while idx < flat.len() && group.len() < format::MAX_BATCH_RECORDS as usize {
+                let entry_len = flat[idx].encoded_len()?;
+                let candidate_raw = BATCH_HEADER_LEN
+                    .checked_add(payload_bytes)
+                    .and_then(|v| v.checked_add(entry_len))
+                    .ok_or_else(|| FormatError::Corrupt("batch size overflow".into()))?;
+                let candidate_aligned = align_up_sector(candidate_raw)? as u64;
+                if candidate_aligned > frame_budget {
+                    break;
+                }
+                payload_bytes += entry_len;
+                group.push(flat[idx]);
+                idx += 1;
+            }
+
+            if group.is_empty() {
+                if remaining_bytes >= self.segment_bytes.saturating_sub(SECTOR_SIZE as u64) {
+                    return Err(FormatError::Corrupt(
+                        "WAL entry exceeds empty segment capacity".into(),
+                    )
+                    .into());
+                }
+                // Active segment has no room for the next entry: close it and roll to
+                // `active_seq + 1` with predecessor continuity.
+                self.roll_segment(st).await?;
+                rolled = true;
+                continue;
+            }
+
+            let batch_seq = st.next_batch_seq;
+            let (frame, header_crc) =
+                encode_batch_frame_aligned(self.wal_id, st.active_seq, batch_seq, &group)?;
+            let write_offset = st.active_sector * SECTOR_SIZE as u64;
+            let frame_sectors = (frame.bytes().len() / SECTOR_SIZE) as u64;
+            let active_file = Arc::clone(
+                st.active_file.as_ref().expect("ensure_active_segment initialized active_file"),
+            );
+
+            // Seal this segment BEFORE dispatching write/sync so if the worker future is
+            // dropped/cancelled mid-I/O, the replacement worker sees `roll_on_next == true`
+            // and rolls to a fresh segment instead of reusing `write_offset` (review 932
+            // #5397). `WalSegmentFile::write_aligned_and_sync` fuses write+sync into one
+            // `pwritev2(RWF_DSYNC)` on production Linux and uses the trait default's separate
+            // `write_aligned` + `sync_data` under `madsim` / `MemWalStore` (review 992 #5571).
+            st.roll_on_next = true;
+            active_file.write_aligned_and_sync(write_offset, frame).await?;
+            st.roll_on_next = false;
+
+            let active_seq = st.active_seq;
+            st.active_sector += frame_sectors;
+            st.active_last_crc = header_crc;
+            st.next_batch_seq = st.next_batch_seq.saturating_add(1);
+
+            let mut rel_offset = BATCH_HEADER_LEN as u64;
+            let mut synced_parts: Vec<(CellId, u64, RecoveredPart)> =
+                Vec::with_capacity(group.len());
+            for entry in &group {
+                let entry_len = entry.encoded_len()?;
+                let entry_offset = write_offset + rel_offset;
+                rel_offset += entry_len as u64;
+                let part = RecoveredPart {
+                    seg_seq: active_seq,
+                    entry_offset,
+                    entry_len,
+                    commit_seq: entry.commit_seq,
+                    kind: entry.kind,
+                    part_idx: entry.part_idx,
+                    key_id: entry.key_id,
+                    salt: entry.salt,
+                };
+                reset_any |= entry.kind == ChunkKind::Reset;
+                synced_parts.push((entry.cell, entry.head_epoch, part));
+            }
+            {
+                let mut meta = self.meta.lock().unwrap();
+                for (cell, head_epoch, part) in synced_parts {
+                    meta.cells.synced(cell, head_epoch, part);
+                }
+                meta.active_used_bytes =
+                    st.active_sector.saturating_sub(1).saturating_mul(SECTOR_SIZE as u64);
+                meta.total_batches_synced = meta.total_batches_synced.saturating_add(1);
+                meta.total_entries_synced =
+                    meta.total_entries_synced.saturating_add(group.len() as u64);
+            }
+
+            // Only roll when the remaining space in the active segment cannot fit the next
+            // entry (NOT merely because we hit `MAX_BATCH_FRAME_BYTES` while room remains!).
+            if idx < flat.len() {
+                let next_len = flat[idx].encoded_len()?;
+                let next_aligned = align_up_sector(
+                    BATCH_HEADER_LEN
+                        .checked_add(next_len)
+                        .ok_or_else(|| FormatError::Corrupt("batch size overflow".into()))?,
+                )? as u64;
+                let rem_after = self
                     .segment_bytes
                     .saturating_sub(st.active_sector.saturating_mul(SECTOR_SIZE as u64));
-                // Cap every batch frame at `MAX_BATCH_FRAME_BYTES` (4 MiB) so neither group-commit
-                // assembly nor startup scan ever allocates multi-hundred-MiB frames (review 916
-                // #5354).
-                let frame_budget = remaining_bytes.min(MAX_BATCH_FRAME_BYTES as u64);
-                let mut group: Vec<&EntryWire> = Vec::new();
-                let mut payload_bytes: usize = 0;
-                while idx < flat.len() && group.len() < format::MAX_BATCH_RECORDS as usize {
-                    let entry_len = flat[idx].encoded_len()?;
-                    let candidate_raw = BATCH_HEADER_LEN
-                        .checked_add(payload_bytes)
-                        .and_then(|v| v.checked_add(entry_len))
-                        .ok_or_else(|| FormatError::Corrupt("batch size overflow".into()))?;
-                    let candidate_aligned = align_up_sector(candidate_raw)? as u64;
-                    if candidate_aligned > frame_budget {
-                        break;
-                    }
-                    payload_bytes += entry_len;
-                    group.push(flat[idx]);
-                    idx += 1;
-                }
-
-                if group.is_empty() {
-                    if remaining_bytes >= self.segment_bytes.saturating_sub(SECTOR_SIZE as u64) {
-                        return Err(FormatError::Corrupt(
-                            "WAL entry exceeds empty segment capacity".into(),
-                        )
-                        .into());
-                    }
-                    // Active segment has no room for the next entry: close it and roll to
-                    // `active_seq + 1` with predecessor continuity.
-                    self.roll_segment(&mut st).await?;
+                if next_aligned > rem_after {
+                    self.roll_segment(st).await?;
                     rolled = true;
-                    continue;
-                }
-
-                let batch_seq = st.next_batch_seq;
-                let (frame, header_crc) =
-                    encode_batch_frame_aligned(self.wal_id, st.active_seq, batch_seq, &group)?;
-                let write_offset = st.active_sector * SECTOR_SIZE as u64;
-                let frame_sectors = (frame.bytes().len() / SECTOR_SIZE) as u64;
-                let active_file = Arc::clone(
-                    st.active_file.as_ref().expect("ensure_active_segment initialized active_file"),
-                );
-
-                // Seal this segment BEFORE dispatching write/sync so if the worker future is
-                // dropped/cancelled mid-I/O, the replacement worker sees `roll_on_next == true`
-                // and rolls to a fresh segment instead of reusing `write_offset` (review 932
-                // #5397). `WalSegmentFile::write_aligned_and_sync` fuses write+sync into one
-                // `pwritev2(RWF_DSYNC)` on production Linux and uses the trait default's separate
-                // `write_aligned` + `sync_data` under `madsim` / `MemWalStore` (review 992 #5571).
-                st.roll_on_next = true;
-                active_file.write_aligned_and_sync(write_offset, frame).await?;
-                st.roll_on_next = false;
-
-                let active_seq = st.active_seq;
-                st.active_sector += frame_sectors;
-                st.active_last_crc = header_crc;
-                st.next_batch_seq = st.next_batch_seq.saturating_add(1);
-
-                let mut rel_offset = BATCH_HEADER_LEN as u64;
-                let mut synced_parts: Vec<(CellId, u64, RecoveredPart)> =
-                    Vec::with_capacity(group.len());
-                for entry in &group {
-                    let entry_len = entry.encoded_len()?;
-                    let entry_offset = write_offset + rel_offset;
-                    rel_offset += entry_len as u64;
-                    let part = RecoveredPart {
-                        seg_seq: active_seq,
-                        entry_offset,
-                        entry_len,
-                        commit_seq: entry.commit_seq,
-                        kind: entry.kind,
-                        part_idx: entry.part_idx,
-                        key_id: entry.key_id,
-                        salt: entry.salt,
-                    };
-                    reset_any |= entry.kind == ChunkKind::Reset;
-                    synced_parts.push((entry.cell, entry.head_epoch, part));
-                }
-                {
-                    let mut meta = self.meta.lock().unwrap();
-                    for (cell, head_epoch, part) in synced_parts {
-                        meta.cells.synced(cell, head_epoch, part);
-                    }
-                    meta.active_used_bytes =
-                        st.active_sector.saturating_sub(1).saturating_mul(SECTOR_SIZE as u64);
-                    meta.total_batches_synced = meta.total_batches_synced.saturating_add(1);
-                    meta.total_entries_synced =
-                        meta.total_entries_synced.saturating_add(group.len() as u64);
-                }
-
-                // Only roll when the remaining space in the active segment cannot fit the next
-                // entry (NOT merely because we hit `MAX_BATCH_FRAME_BYTES` while room remains!).
-                if idx < flat.len() {
-                    let next_len = flat[idx].encoded_len()?;
-                    let next_aligned = align_up_sector(
-                        BATCH_HEADER_LEN
-                            .checked_add(next_len)
-                            .ok_or_else(|| FormatError::Corrupt("batch size overflow".into()))?,
-                    )? as u64;
-                    let rem_after = self
-                        .segment_bytes
-                        .saturating_sub(st.active_sector.saturating_mul(SECTOR_SIZE as u64));
-                    if next_aligned > rem_after {
-                        self.roll_segment(&mut st).await?;
-                        rolled = true;
-                    }
                 }
             }
         }
-
-        self.finish_post_sync(published_active, reset_any, rolled).await;
-        Ok(())
+        Ok((published_active, reset_any, rolled))
     }
 
     async fn roll_segment(&self, st: &mut ActiveWriterState) -> Result<(), WalError> {
