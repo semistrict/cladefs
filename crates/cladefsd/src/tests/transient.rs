@@ -456,7 +456,7 @@ fn vm_processes_are_told_enospc_while_the_disk_is_full() {
 /// serves the guest once the fault window ends, and still stops cleanly when the connection ends.
 #[test]
 fn streams_are_accepted_again_once_accept4_succeeds() {
-    let accepts = Rule::descriptors()
+    let mut accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -485,7 +485,7 @@ fn streams_are_accepted_again_once_accept4_succeeds() {
 /// as the daemon tries an accept again (TASK-79.35).
 #[test]
 fn vm_processes_are_served_once_descriptors_free() {
-    let accepts = Rule::descriptors()
+    let mut accepts = Rule::descriptors()
         .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
@@ -962,4 +962,145 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
 
     let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
     assert_eq!(drained, Ok(()), "drain must succeed after detached SyncCell finishes");
+}
+
+use super::surfaces::{Handshake, Services, Surface, memory_session};
+
+impl Rig {
+    /// The managed paths use the same process and storage throughout.
+    /// Start every client on an exempt thread, including its tonic runtime.
+    fn probe(services: &Services, surface: Surface, round: usize) -> Result<(), Failure> {
+        match surface {
+            Surface::VmSocket => {
+                CellClient::connect_new(&services.socket, 0, 16 << 20).map(drop).map_err(Into::into)
+            }
+            Surface::GuestStream => services.stream(&services.guest),
+            Surface::Disk => services.stream(&services.disk),
+            Surface::MemoryBackend => memory_session(
+                &services.dir.path().join(format!("memory-{round}")),
+                Handshake::Valid,
+            ),
+            Surface::ExportVsock => {
+                use unkernel_host::vsock::*;
+                let mut host = VsockHost::new(true, Arc::new(drop));
+                assert_eq!(host.driver_init(3, 4096), 0);
+                let mut packet = VsockHeader {
+                    src_cid: VSOCK_GUEST_CID,
+                    dst_cid: VSOCK_HOST_CID,
+                    src_port: 1,
+                    dst_port: 2,
+                    sock_type: VSOCK_TYPE_STREAM,
+                    op: VSOCK_OP_REQUEST,
+                    len: 0,
+                    flags: 0,
+                    buf_alloc: 4096,
+                    fwd_cnt: 0,
+                }
+                .encode_packet(&[]);
+                // SAFETY: the packet lives through the synchronous driver call.
+                let ram = unsafe {
+                    unkernel_host::wasi::RamSlice::new(packet.as_mut_ptr(), packet.len())
+                };
+                assert_eq!(host.driver_send(&ram, 0, 0, 0), (0, true));
+                assert_eq!(host.driver_rx_len(), VSOCK_HEADER_SIZE as i32);
+                Ok(())
+            }
+            Surface::Control => services.stat(),
+            Surface::Granted => {
+                let cell = CellClient::connect_new(&services.granted, 2, 16 << 20)?;
+                assert_eq!(cell.tenant(), 2);
+                let extent = ExtentId { cell: cell.cell(), sequence: 1 };
+                let data = pattern(0x43, BLOCK);
+                write(&cell, extent, 0, &data)?;
+                cell.commit(None)?;
+                assert_eq!(read(&cell, extent, 0, BLOCK)?, data);
+                Ok(())
+            }
+            Surface::Peer => match services.peer_part(0) {
+                Err(status) if status.code() == tonic::Code::NotFound => Ok(()),
+                other => Err(Failure::Other(format!("missing peer part: {other:?}"))),
+            },
+            Surface::Cas => {
+                let digest = vec![7; 32];
+                let missing =
+                    services.cas(digest.clone()).map_err(|e| Failure::Other(e.to_string()))?;
+                assert_eq!(missing, vec![crate::cas::proto::Digest { sha256: digest, size: 1 }]);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[test]
+fn managed_surfaces_recover_after_fault_windows() {
+    let mut accepts = Rule::descriptors()
+        .threads(the_daemons())
+        .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
+    for (_, errors) in &mut accepts.calls {
+        *errors = vec![libc::EMFILE];
+    }
+    let full = Rule::no_space().threads(the_daemons());
+    let stall = Rule::stalled_disk().threads(the_daemons());
+    let injector = Injector::install([&accepts, &full, &stall], fault_injection::seed());
+    injector.exempt();
+    let bucket = Bucket::host();
+    let services = Arc::new(Services::start());
+    let prove = |round: usize| {
+        for &surface in Surface::ALL {
+            let services = services.clone();
+            let result = exempt_within(&injector, HEALED_WITHIN, move || {
+                Rig::probe(&services, surface, round)
+            });
+            assert_eq!(result, Ok(()), "round {round}, {surface:?}");
+        }
+        services.honest(round as u64 + 1).unwrap();
+    };
+    prove(0);
+    for (index, rule) in [
+        Some(accepts),
+        Some(full.under(services.dir.path())),
+        Some(stall.under(services.dir.path())),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = bucket.proxy.counts().requests;
+        let window = rule.map(|r| injector.fault(r));
+        if window.is_none() {
+            bucket.proxy.set_mode(Mode::INTERNAL);
+        }
+        let probes: Vec<_> = Surface::ALL
+            .iter()
+            .map(|&surface| {
+                let (injector, services) = (injector.clone(), services.clone());
+                std::thread::spawn(move || {
+                    injector.exempt();
+                    (surface, Rig::probe(&services, surface, 100 + index))
+                })
+            })
+            .collect();
+        if let Some(window) = window {
+            until("managed service fault", &window, &injector, || window.failed().total() > 0);
+            std::thread::sleep(Duration::from_millis(150));
+            window.end();
+        } else {
+            let deadline = Instant::now() + HEALED_WITHIN;
+            while bucket.proxy.counts().requests == before {
+                assert!(Instant::now() < deadline, "no bucket request during outage");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            bucket.proxy.set_mode(Mode::Serve);
+        }
+        let results = super::within(ANSWERED_WITHIN, move || {
+            probes.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()
+        })
+        .expect("managed calls hung");
+        for (surface, result) in results {
+            if let Err(error) = result {
+                eprintln!("window {index}: {surface:?} returned {error:?}");
+            }
+        }
+        prove(index + 1);
+    }
 }

@@ -731,3 +731,6 @@ mod transient;
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod stream;
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod surfaces;
