@@ -1383,8 +1383,11 @@ impl<B: Bucket> Writer<B> {
             let mut inner = self.inner();
             let before = inner.state.through;
             self.retire_locked(&mut inner, through)?;
+            let enforce = rules().versions_acked;
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
-            let fresh: Vec<_> = fresh.filter(|(at, _)| *at <= through).collect();
+            // Without `versions_acked` (board 17030), retain cuts past `through` so layout-39
+            // state writes exercise the same premature-version bug class as v38 head swaps.
+            let fresh: Vec<_> = fresh.filter(|(at, _)| !enforce || *at <= through).collect();
             inner.cuts.extend(fresh);
             // Periodic `STATE_EVERY` state writes run asynchronously off the acknowledgement
             // reply path (`Writer::periodic_state_due` / `Writer::write_periodic_state`, board
@@ -1457,8 +1460,10 @@ impl<B: Bucket> Writer<B> {
             return Err(error.clone());
         }
         let before = inner.state.through;
-        let fresh_cuts =
-            cuts.iter().any(|(at, _)| *at <= through && before.is_none_or(|done| *at > done));
+        let enforce = rules().versions_acked;
+        let fresh_cuts = cuts
+            .iter()
+            .any(|(at, _)| (!enforce || *at <= through) && before.is_none_or(|done| *at > done));
         Ok(!inner.cuts.is_empty()
             || fresh_cuts
             || (!inner.in_flight_state && inner.uncounted_pub.is_some()))
@@ -1577,17 +1582,17 @@ impl<B: Bucket> Writer<B> {
                 next = next.holding(self.epoch, through.saturating_add(1));
             }
             let end = next.end;
+            let enforce = rules().versions_acked;
             // Exclude cuts already applied to `uncounted_pub.head` so a retry after a cancelled
             // batched acknowledgement never re-applies (and resurrects) a version that was pruned
             // by a later `keep_last` cut in the same batch (review 853 #4993).
             let mut ready: Vec<(u64, layout::NewVersion)> = (inner.cuts.iter())
-                .filter(|(at, cut)| *at < end && !prior_named.contains(&cut.id))
+                .filter(|(at, cut)| (!enforce || *at < end) && !prior_named.contains(&cut.id))
                 .cloned()
                 .collect();
             if let Some((through, cuts)) = acknowledging {
                 for (at, cut) in cuts {
-                    if *at <= through
-                        && *at < end
+                    if (!enforce || (*at <= through && *at < end))
                         && before.is_none_or(|done| *at > done)
                         && !prior_named.contains(&cut.id)
                         && !ready.iter().any(|(_, existing)| existing.id == cut.id)

@@ -396,7 +396,8 @@ async fn fence_host(node: madsim::task::NodeId) {
 /// daemon forgotten between: so that none takes the killed one, which says it serves still, for
 /// the one its start boots (board 15001).
 async fn restart_host(node: madsim::task::NodeId) {
-    node_local::kill(node).await;
+    // Down still or started again meanwhile, `start` kills and replaces it next.
+    let _ = node_local::kill(node).await;
     forget_daemon(node);
     node_local::start(node);
 }
@@ -2926,7 +2927,8 @@ async fn ephemeral_promotion_survives_crashes_and_takeover() {
     if kill_mid {
         let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(5..80));
         madsim::time::sleep(after).await;
-        node_local::kill(nodes[0].id()).await;
+        // Replaced immediately by `node_local::restart` next.
+        let _ = node_local::kill(nodes[0].id()).await;
         node_local::restart(nodes[0].id()).await;
     }
     let first = promoting.await.unwrap();
@@ -3370,7 +3372,8 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         if madsim::time::timeout(wait, &mut written).await.is_err() {
             // Killed as it writes: what it was told committed is Local, on the disk kept.
             if madsim::rand::thread_rng().gen_bool(0.5) {
-                node_local::kill(nodes[host].id()).await;
+                // Replaced immediately by `restart(host)` next.
+                let _ = node_local::kill(nodes[host].id()).await;
                 restart(host).await;
             } else {
                 written.await.unwrap();
@@ -3401,7 +3404,8 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         madsim::time::sleep(Duration::from_millis(madsim::rand::thread_rng().gen_range(0..1000)))
             .await;
         if madsim::rand::thread_rng().gen_bool(0.3) {
-            node_local::kill(nodes[target].id()).await;
+            // Replaced immediately by `restart(target)` next.
+            let _ = node_local::kill(nodes[target].id()).await;
             restart(target).await;
         }
         // Board 8577: ended now and then rather than handed over, after a hand-over tried once

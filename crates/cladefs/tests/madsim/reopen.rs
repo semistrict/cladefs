@@ -1174,14 +1174,19 @@ async fn compared_on(
         .await
         .map_err(|err| format!("the shadow's openings: {err}"))?;
     let mut reopened = daemon.held();
-    // Wait briefly on the shadow daemon if any reopened cell's lazy open is still settling so
-    // `compare_cells` always has a settled shadow snapshot instead of skipping a `(false, false)`
-    // unsettled pair (review 1036 #5673).
-    if reopened.cells.values().any(|cell| matches!(cell.versions, Some((_, false)))) {
-        let settle_deadline = madsim::time::Instant::now() + Duration::from_secs(1);
-        while reopened.cells.values().any(|cell| matches!(cell.versions, Some((_, false))))
-            && madsim::time::Instant::now() < settle_deadline
-        {
+    // Wait on the shadow daemon if any live reopened cell's lazy open is still settling so
+    // `compare_cells` has a settled shadow snapshot instead of a `(false, false)` unsettled pair
+    // (review 1036 #5673). Use `SHADOW_WITHIN` rather than 1 s because `ObjectBucket::put_opts`
+    // can hold `states::create` up to `ZOMBIE_HOLD` (8 s) under BUGGIFY, and stop early if a
+    // cell's uploader permanently failed so errors are never masked (board 17030).
+    let shadow_settling = |held: &Held| {
+        held.cells
+            .values()
+            .any(|cell| cell.upload_failed.is_none() && matches!(cell.versions, Some((_, false))))
+    };
+    if shadow_settling(&reopened) {
+        let settle_deadline = madsim::time::Instant::now() + SHADOW_WITHIN;
+        while shadow_settling(&reopened) && madsim::time::Instant::now() < settle_deadline {
             madsim::time::sleep(Duration::from_millis(5)).await;
             reopened = daemon.held();
         }
