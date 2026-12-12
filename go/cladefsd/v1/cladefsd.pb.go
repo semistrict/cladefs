@@ -2152,8 +2152,14 @@ type DiskInfo struct {
 	UnderPressure bool `protobuf:"varint,15,opt,name=under_pressure,json=underPressure,proto3" json:"under_pressure,omitempty"`
 	// Configured per-disk dirty-page hard ceiling in bytes (0 if auto-divided).
 	DirtyBudgetBytes uint64 `protobuf:"varint,16,opt,name=dirty_budget_bytes,json=dirtyBudgetBytes,proto3" json:"dirty_budget_bytes,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Persistent RFC 9562 UUIDv7 of this disk's POSIX WAL (empty if offline/unset).
+	WalId string `protobuf:"bytes,17,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
+	// Pre-extended bytes allocated across live POSIX WAL segments for this disk.
+	WalUsedBytes uint64 `protobuf:"varint,18,opt,name=wal_used_bytes,json=walUsedBytes,proto3" json:"wal_used_bytes,omitempty"`
+	// Configured or auto-sized soft byte budget for this disk's POSIX WAL (0 if uncapped).
+	WalMaxBytes   uint64 `protobuf:"varint,19,opt,name=wal_max_bytes,json=walMaxBytes,proto3" json:"wal_max_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DiskInfo) Reset() {
@@ -2294,6 +2300,27 @@ func (x *DiskInfo) GetUnderPressure() bool {
 func (x *DiskInfo) GetDirtyBudgetBytes() uint64 {
 	if x != nil {
 		return x.DirtyBudgetBytes
+	}
+	return 0
+}
+
+func (x *DiskInfo) GetWalId() string {
+	if x != nil {
+		return x.WalId
+	}
+	return ""
+}
+
+func (x *DiskInfo) GetWalUsedBytes() uint64 {
+	if x != nil {
+		return x.WalUsedBytes
+	}
+	return 0
+}
+
+func (x *DiskInfo) GetWalMaxBytes() uint64 {
+	if x != nil {
+		return x.WalMaxBytes
 	}
 	return 0
 }
@@ -5721,9 +5748,12 @@ type GetStatsResponse struct {
 	// The incarnation of its ephemeral cells' directory (CLADEFSD_EPHEMERAL), which their
 	// references name and DecommissionHost takes (board 8521): 0 if it keeps none.
 	Incarnation uint64 `protobuf:"varint,6,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	// Hyphenated RFC 9562 UUIDv7 of this daemon's open POSIX WAL (`[wal].dir`, board 16717), or
-	// empty if `[wal].dir` is not configured.
-	WalId         string `protobuf:"bytes,7,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
+	// Hyphenated RFC 9562 UUIDv7 of this daemon's primary (first) open POSIX WAL (boards 16717,
+	// 16996), or empty if no POSIX WAL is open.
+	WalId string `protobuf:"bytes,7,opt,name=wal_id,json=walId,proto3" json:"wal_id,omitempty"`
+	// Hyphenated RFC 9562 UUIDv7s of all open POSIX WALs on this daemon (one per healthy managed
+	// disk by default, or one shared volume when `[wal].dir` is configured; board 16996).
+	WalIds        []string `protobuf:"bytes,8,rep,name=wal_ids,json=walIds,proto3" json:"wal_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5805,6 +5835,13 @@ func (x *GetStatsResponse) GetWalId() string {
 		return x.WalId
 	}
 	return ""
+}
+
+func (x *GetStatsResponse) GetWalIds() []string {
+	if x != nil {
+		return x.WalIds
+	}
+	return nil
 }
 
 // A VM process, and its guest, as it answered, or as the daemon has it if it didn't.
@@ -8245,7 +8282,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x1fAbortEphemeralMigrationResponse\"\x12\n" +
 	"\x10ListDisksRequest\"H\n" +
 	"\x11ListDisksResponse\x123\n" +
-	"\x05disks\x18\x01 \x03(\v2\x1d.cladefs.cladefsd.v1.DiskInfoR\x05disks\"\xe5\x04\n" +
+	"\x05disks\x18\x01 \x03(\v2\x1d.cladefs.cladefsd.v1.DiskInfoR\x05disks\"\xc6\x05\n" +
 	"\bDiskInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06device\x18\x02 \x01(\tR\x06device\x129\n" +
@@ -8268,7 +8305,10 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\vspare_bytes\x18\x0e \x01(\x04R\n" +
 	"spareBytes\x12%\n" +
 	"\x0eunder_pressure\x18\x0f \x01(\bR\runderPressure\x12,\n" +
-	"\x12dirty_budget_bytes\x18\x10 \x01(\x04R\x10dirtyBudgetBytes\"\xdc\x04\n" +
+	"\x12dirty_budget_bytes\x18\x10 \x01(\x04R\x10dirtyBudgetBytes\x12\x15\n" +
+	"\x06wal_id\x18\x11 \x01(\tR\x05walId\x12$\n" +
+	"\x0ewal_used_bytes\x18\x12 \x01(\x04R\fwalUsedBytes\x12\"\n" +
+	"\rwal_max_bytes\x18\x13 \x01(\x04R\vwalMaxBytes\"\xdc\x04\n" +
 	"\x18SetDiskGovernanceRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12 \n" +
 	"\tcap_bytes\x18\x02 \x01(\x04H\x00R\bcapBytes\x88\x01\x01\x12\x1b\n" +
@@ -8524,7 +8564,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\await_ms\x18\x01 \x01(\rR\x06waitMs\x120\n" +
 	"\x14leave_out_histograms\x18\x02 \x01(\bR\x12leaveOutHistograms\x12(\n" +
 	"\x10leave_out_guests\x18\x03 \x01(\bR\x0eleaveOutGuests\x12\"\n" +
-	"\rleave_out_vms\x18\x04 \x01(\bR\vleaveOutVms\"\xc9\x03\n" +
+	"\rleave_out_vms\x18\x04 \x01(\bR\vleaveOutVms\"\xe2\x03\n" +
 	"\x10GetStatsResponse\x12\"\n" +
 	"\rtaken_unix_ns\x18\x01 \x01(\x04R\vtakenUnixNs\x12\x14\n" +
 	"\x05build\x18\x02 \x01(\tR\x05build\x12O\n" +
@@ -8532,7 +8572,8 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x06gauges\x18\x04 \x03(\v21.cladefs.cladefsd.v1.GetStatsResponse.GaugesEntryR\x06gauges\x12.\n" +
 	"\x03vms\x18\x05 \x03(\v2\x1c.cladefs.cladefsd.v1.VmStatsR\x03vms\x12 \n" +
 	"\vincarnation\x18\x06 \x01(\x04R\vincarnation\x12\x15\n" +
-	"\x06wal_id\x18\a \x01(\tR\x05walId\x1a;\n" +
+	"\x06wal_id\x18\a \x01(\tR\x05walId\x12\x17\n" +
+	"\awal_ids\x18\b \x03(\tR\x06walIds\x1a;\n" +
 	"\rCountersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\x1a9\n" +

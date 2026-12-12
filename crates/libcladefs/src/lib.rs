@@ -104,6 +104,7 @@ impl Config {
             cache_cap: None,
             dirty_budget: None,
             placement: Default::default(),
+            wal_dir: None,
         });
         Self(config)
     }

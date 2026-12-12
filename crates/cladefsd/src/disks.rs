@@ -88,7 +88,9 @@ impl ManagedDisk {
             Some(cap) => allowance.min(cap),
             None => allowance,
         };
-        effective.saturating_sub(self.host_disk.cells.charged())
+        effective
+            .saturating_sub(self.host_disk.cells.charged())
+            .saturating_sub(self.host_disk.wal.get())
     }
 }
 
@@ -325,6 +327,7 @@ impl DiskPool {
                 cache_cap: None,
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
+                wal_dir: None,
             })
             .collect();
         Self::open(host, &entries, &DiskDefaultsConfig::default(), false)
@@ -442,6 +445,47 @@ impl DiskPool {
             }
         }
         best_healthy.or(best_pressured).map(|(_, d)| Arc::clone(d)).ok_or(Errno::ENOSPC)
+    }
+
+    /// Picks `preferred_id` if it is online, `ReadWrite` ([`ManagedDisk::accepts_new_cells`]),
+    /// and has spare bytes; otherwise falls back to [`Self::pick_disk`].
+    pub(crate) fn pick_disk_preferring(
+        &self,
+        preferred_id: Option<&str>,
+    ) -> Result<Arc<ManagedDisk>, Errno> {
+        if let Some(disk) = preferred_id
+            .and_then(|id| self.by_id(id))
+            .filter(|d| d.accepts_new_cells() && d.spare() > 0)
+        {
+            return Ok(disk);
+        }
+        self.pick_disk()
+    }
+
+    /// Picks a scratch disk for a temporary WAL drainer staging directory (immediately deleted
+    /// after draining to cold storage): prefers [`Self::pick_disk_preferring`], falling back to
+    /// any online non-`ReadOnly` disk with spare space if every disk on the host is in `Drain`.
+    pub(crate) fn pick_disk_for_drain(
+        &self,
+        preferred_id: Option<&str>,
+    ) -> Result<Arc<ManagedDisk>, Errno> {
+        if let Ok(disk) = self.pick_disk_preferring(preferred_id) {
+            return Ok(disk);
+        }
+        let drain_ok = |d: &Arc<ManagedDisk>| {
+            d.host_disk.health() == bucket_cell::host_disk::DiskHealthState::Online
+                && d.placement() != DiskPlacement::ReadOnly
+                && d.spare() > 0
+        };
+        if let Some(disk) = preferred_id.and_then(|id| self.by_id(id)).filter(drain_ok) {
+            return Ok(disk);
+        }
+        self.disks
+            .iter()
+            .filter(|d| drain_ok(d))
+            .max_by_key(|d| d.spare())
+            .cloned()
+            .ok_or(Errno::ENOSPC)
     }
 
     /// Canonical path where `cell` lives on `disk`: `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.

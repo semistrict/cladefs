@@ -556,13 +556,9 @@ pub struct Options {
     /// ([`relocations`], doc-27), the only way they shrink: always, but where a caller runs the
     /// rounds itself, as the simulation and tests that count a round's work do.
     pub relocate: bool,
-    /// Host-shared POSIX WAL volume (`Fsync::Wal` and `Fsync::Ordered` on `storage >= 7`), if
-    /// opened on this host.
+    /// POSIX WAL volume (`Fsync::Wal` and `Fsync::Ordered` on `storage >= 7`) bound to this cell's
+    /// disk (or shared `[wal].dir`), if opened on this host.
     pub wal: Option<Arc<crate::posix_wal::PosixWal>>,
-    /// Whether `wal` was explicitly configured via `[wal].dir` (allowing `Fsync::Wal` cells and
-    /// `<C>head.wal` ownership attachment). When `false` (auto-local `<disks[0]>/wal` for
-    /// `Fsync::Ordered`), `Fsync::Wal` cells are refused with `Failure::WalUnavailable`.
-    pub wal_explicit: bool,
     /// Durability level for guest `fsync` commits on this cell (`Fsync::Ordered` or `Fsync::Wal`).
     pub fsync: bucket_cell::layout::Fsync,
     /// How long an open cell remains idle after cold uploads catch up before clearing
@@ -608,7 +604,6 @@ impl Default for Options {
             relocate: true,
             fetching: None,
             wal: None,
-            wal_explicit: true,
             fsync: bucket_cell::layout::Fsync::Ordered,
             wal_detach_idle: WAL_DETACH_IDLE,
             force_drop_wal: false,
@@ -4287,10 +4282,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.uses_posix_wal.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// WAL UUIDv7 advertised to bucket `head::take` / `check_takeable_for` when `[wal].dir` was
-    /// explicitly configured (allowing `Fsync::Wal`). Returns `None` for auto-local `Ordered` WALs.
+    /// WAL UUIDv7 advertised to bucket `head::take` / `check_takeable_for` when a POSIX WAL is
+    /// bound to this cell.
     fn explicit_wal_id(&self) -> Option<[u8; 16]> {
-        self.options.wal.as_ref().filter(|_| self.options.wal_explicit).map(|w| w.id())
+        self.options.wal.as_ref().map(|w| w.id())
     }
 
     /// The cell's writer, once one took it.
