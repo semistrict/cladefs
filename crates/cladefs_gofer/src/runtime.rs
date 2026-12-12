@@ -685,8 +685,8 @@ mod tests {
     use block_device::BlockDevice;
     use cladefs_lisafs_guest::wire::{
         CreateCommon, Cursor, Inode, MID_FSTAT_FS, MID_FSYNC, MID_MOUNT, MID_OPEN_AT,
-        MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_WALK, MountResp, NO_GID, NO_UID,
-        SOCK_HEADER_LEN, SockHeader, StatFs, WALK_SUCCESS, Writer,
+        MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_UNLINK_AT, MID_WALK, MountResp, NO_GID,
+        NO_UID, SOCK_HEADER_LEN, SockHeader, StatFs, WALK_SUCCESS, Writer,
     };
     use cladefs_wire::{DaemonConnection, DaemonDevice};
     use extent_device::DeviceHolder;
@@ -1218,5 +1218,355 @@ mod tests {
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
         gofer_vm.stop().unwrap();
+    }
+
+    fn lisafs_walk_open(client: &mut UnixStream, root_fd: u64, name: &[u8], flags: u32) -> u64 {
+        let mut w = Writer::new();
+        w.u64(root_fd);
+        w.string_array(&[name]).unwrap();
+        let (mid, body) = send_lisafs_sock(client, MID_WALK, w.as_slice());
+        assert_eq!(mid, MID_WALK);
+        let mut c = Cursor::new(&body);
+        assert_eq!(c.u8().unwrap(), WALK_SUCCESS);
+        assert_eq!(c.u16().unwrap(), 1);
+        let inode = Inode::decode(&mut c).unwrap();
+
+        let mut w = Writer::new();
+        w.u64(inode.control_fd);
+        w.u32(flags);
+        w.u32(0);
+        let (mid, body) = send_lisafs_sock(client, MID_OPEN_AT, w.as_slice());
+        assert_eq!(mid, MID_OPEN_AT);
+        Cursor::new(&body).u64().unwrap()
+    }
+
+    fn lisafs_pread_page(client: &mut UnixStream, fd: u64, offset: u64) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u64(offset);
+        w.u64(fd);
+        w.u32(4096);
+        w.u32(0);
+        let (mid, body) = send_lisafs_sock(client, MID_PREAD, w.as_slice());
+        assert_eq!(mid, MID_PREAD);
+        let mut c = Cursor::new(&body);
+        let n = c.u64().unwrap() as usize;
+        assert_eq!(n, 4096);
+        c.take(n).unwrap().to_vec()
+    }
+
+    fn lisafs_pwrite_page(client: &mut UnixStream, fd: u64, offset: u64, fill: u8) {
+        let data = vec![fill; 4096];
+        let mut w = Writer::with_capacity(20 + 4096);
+        w.u64(offset);
+        w.u64(fd);
+        w.u32(4096);
+        w.bytes(&data);
+        let (mid, body) = send_lisafs_sock(client, MID_PWRITE, w.as_slice());
+        assert_eq!(mid, MID_PWRITE);
+        assert_eq!(Cursor::new(&body).u64().unwrap(), 4096);
+    }
+
+    /// Populates `xfs_img` via a loopback mount with real `cp --reflink=always` files:
+    /// - `src`: 64 KiB (`0x11`)
+    /// - `adj`: reflink of `src` (64 KiB shared `0x11`) + 64 KiB unshared tail (`0x22`)
+    /// - `peer`: 128 KiB (`0x33`)
+    /// - `b`: reflink of `peer` (128 KiB shared `0x33`)
+    /// - `plain`: 64 KiB (`0x44`, never reflinked)
+    ///
+    /// Returns `None` when loop mounting is unavailable (e.g. unprivileged Bazel sandbox).
+    fn populate_reflinked_xfs_image(
+        xfs_img: &std::path::Path,
+        mnt: &std::path::Path,
+    ) -> Option<()> {
+        std::fs::create_dir_all(mnt).unwrap();
+        let script = r#"
+set -eu
+IMG="$1"
+MNT="$2"
+mount -o loop "$IMG" "$MNT"
+trap 'umount "$MNT" 2>/dev/null || true' EXIT
+python3 - "$MNT" <<'PY'
+import os, subprocess, sys
+mnt = sys.argv[1]
+with open(os.path.join(mnt, "src"), "wb") as f:
+    f.write(b"\x11" * (16 * 4096))
+subprocess.run(["cp", "--reflink=always", os.path.join(mnt, "src"), os.path.join(mnt, "adj")], check=True)
+with open(os.path.join(mnt, "adj"), "r+b") as f:
+    f.seek(16 * 4096)
+    f.write(b"\x22" * (16 * 4096))
+with open(os.path.join(mnt, "peer"), "wb") as f:
+    f.write(b"\x33" * (32 * 4096))
+subprocess.run(["cp", "--reflink=always", os.path.join(mnt, "peer"), os.path.join(mnt, "b")], check=True)
+with open(os.path.join(mnt, "plain"), "wb") as f:
+    f.write(b"\x44" * (16 * 4096))
+for name in ("src", "adj", "peer", "b", "plain"):
+    os.chmod(os.path.join(mnt, name), 0o666)
+PY
+sync
+"#;
+        // SAFETY: `geteuid` has no preconditions or side effects.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        let mut cmd = if is_root {
+            let mut c = Command::new("sh");
+            c.args(["-c", script, "populate-reflink"]);
+            c
+        } else if Command::new("sudo").args(["-n", "true"]).status().is_ok_and(|s| s.success()) {
+            let mut c = Command::new("sudo");
+            c.args(["-n", "sh", "-c", script, "populate-reflink"]);
+            c
+        } else {
+            return None;
+        };
+        let out = cmd.arg(xfs_img).arg(mnt).output().ok()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("Operation not permitted")
+                || stderr.contains("Permission denied")
+                || stderr.contains("failed to setup loop device")
+            {
+                return None;
+            }
+            panic!(
+                "populating reflinked XFS image failed ({}): stdout={} stderr={stderr}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+            );
+        }
+        Some(())
+    }
+
+    /// End-to-end verification against real Linux 7.3.4 `unkernel` DAX XFS (`reflink=1`,
+    /// `-o dax=always`) + `cladefs-lisafsd` + host `FiemapInterceptChannel` (review #1059 #5743):
+    /// - CoW overwrite on a shared extent invalidates host FIEMAP cache and leaves the source file
+    ///   intact.
+    /// - Subsequent overwrite on an adjacent UNSHARED extent of the same file (covered by XFS's
+    ///   speculative CoW fork `ip->i_cowfp`) invalidates and reads the CoW-remapped physical block.
+    /// - Mutation on a reflinked file *before* its first `FIEMAP` + unlinking the sibling + client
+    ///   reconnect (so `FIEMAP` reports zero `FIEMAP_EXTENT_SHARED` while `ip->i_cowfp` stays
+    ///   active) still invalidates on write and never serves stale bytes.
+    /// - Pre-existing unshared `plain` file scanned clean before mutation preserves in-place cache.
+    /// - All CoW writes persist across `fsync` + unmount + read-only reopen with host DAX bypass.
+    #[test]
+    fn gofer_vm_reflink_cow_fiemap_e2e() {
+        let required = std::env::var("CLADEFS_REQUIRE_GOFER_REFLINK_E2E").as_deref() == Ok("1");
+        if !v8_wasm::is_available() {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_REFLINK_E2E=1 but v8_wasm is not linked");
+            return;
+        }
+        let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
+            assert!(
+                !required,
+                "CLADEFS_REQUIRE_GOFER_REFLINK_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+            );
+            return;
+        };
+        let mkfs_xfs = ["mkfs.xfs", "/sbin/mkfs.xfs", "/usr/sbin/mkfs.xfs"]
+            .into_iter()
+            .find(|bin| Command::new(bin).arg("-V").output().is_ok());
+        let Some(mkfs_xfs) = mkfs_xfs else {
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_REFLINK_E2E=1 but mkfs.xfs not installed");
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk_size: u64 = 320 * 1024 * 1024;
+        let xfs_img = dir.path().join("reflink.xfs");
+        let f = std::fs::File::create(&xfs_img).unwrap();
+        f.set_len(disk_size).unwrap();
+        drop(f);
+        let status =
+            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
+        assert!(status.success(), "mkfs.xfs failed: {status}");
+
+        let mnt = dir.path().join("mnt");
+        if populate_reflinked_xfs_image(&xfs_img, &mnt).is_none() {
+            assert!(
+                !required,
+                "CLADEFS_REQUIRE_GOFER_REFLINK_E2E=1 but loopback mount requires root or passwordless sudo"
+            );
+            eprintln!(
+                "skipping gofer_vm_reflink_cow_fiemap_e2e: loopback mount requires root or passwordless sudo"
+            );
+            return;
+        }
+
+        let vm_sock = crate::test_vm_socket();
+        let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, disk_size, disk_size);
+
+        let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
+        vm_cfg.initrd = initrd;
+
+        // 1. RW boot with real reflinked files: drive all CoW-fork + reconnect scenarios.
+        {
+            let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+
+            // Connection 1: shared CoW + adjacent unshared speculative CoW + pre-FIEMAP mutation
+            // + sibling unlink.
+            {
+                let backend = gofer_vm.rpc_backend();
+                let backend_stats = Arc::clone(&backend);
+                let sock_path = dir.path().join("gofer-reflink-1.sock");
+                let listener = UnixListener::bind(&sock_path).unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_s = Arc::clone(&stop);
+                let srv = std::thread::spawn(move || {
+                    serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+                });
+
+                let mut client = UnixStream::connect(&sock_path).unwrap();
+                let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+                assert_eq!(mid, MID_MOUNT);
+                let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+                let src_fd = lisafs_walk_open(&mut client, root_fd, b"src", libc::O_RDONLY as u32);
+                let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDWR as u32);
+                let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDWR as u32);
+                let plain_fd =
+                    lisafs_walk_open(&mut client, root_fd, b"plain", libc::O_RDWR as u32);
+
+                // Scenario A: read shared block 0 and adjacent unshared block 16 via host bypass,
+                // then CoW-overwrite shared block 0.
+                assert!(lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0x11));
+                assert!(
+                    lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0x22)
+                );
+                lisafs_pwrite_page(&mut client, adj_fd, 0, 0xAA);
+                assert!(
+                    lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0xAA),
+                    "shared CoW overwrite on adj block 0 must invalidate FIEMAP cache"
+                );
+                assert!(
+                    lisafs_pread_page(&mut client, src_fd, 0).iter().all(|&x| x == 0x11),
+                    "source file src must remain intact after adj CoW overwrite"
+                );
+
+                // Scenario B: overwrite adjacent UNSHARED block 16 (covered by speculative CoW
+                // fork after block 0 CoW write) and verify host bypass sees the remapped block.
+                lisafs_pwrite_page(&mut client, adj_fd, 16 * 4096, 0xBB);
+                assert!(
+                    lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0xBB),
+                    "adjacent unshared block 16 remapped via XFS CoW fork must not read stale 0x22"
+                );
+
+                // Scenario C (part 1): write `b` block 0 BEFORE any FIEMAP fetch, then unlink
+                // `peer` so `b`'s remaining blocks drop refcount to 1 (FIEMAP_EXTENT_SHARED = 0).
+                lisafs_pwrite_page(&mut client, b_fd, 0, 0xCC);
+                let mut w = Writer::new();
+                w.u64(root_fd);
+                w.u32(0);
+                w.sized_bytes(b"peer").unwrap();
+                let (mid, _) = send_lisafs_sock(&mut client, MID_UNLINK_AT, w.as_slice());
+                assert_eq!(mid, MID_UNLINK_AT);
+
+                // Scenario D: pre-existing unshared `plain` read before mutation preserves cache.
+                assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0x44));
+                lisafs_pwrite_page(&mut client, plain_fd, 0, 0xEE);
+                assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0xEE));
+
+                let mut w = Writer::new();
+                w.fd_array(&[adj_fd, b_fd, plain_fd]).unwrap();
+                let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+                assert_eq!(mid, MID_FSYNC);
+
+                drop(client);
+                stop.store(true, Ordering::Release);
+                srv.join().unwrap();
+                let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
+                eprintln!("gofer_vm reflink E2E conn1 stats: {stats:?}");
+                assert!(stats.pread_bypass_hits >= 5, "expected host bypass hits, got {stats:?}");
+                assert!(
+                    stats.pwrite_inplace_preserved >= 1,
+                    "expected proven-unshared `plain` overwrite to preserve cache, got {stats:?}"
+                );
+            }
+
+            // Connection 2 on the SAME live mount: shares `MountCowState` so `b` is still known
+            // unproven-mutated even though `peer` was unlinked and FIEMAP shows 0 shared flags.
+            {
+                let backend = gofer_vm.rpc_backend();
+                let backend_stats = Arc::clone(&backend);
+                let sock_path = dir.path().join("gofer-reflink-2.sock");
+                let listener = UnixListener::bind(&sock_path).unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_s = Arc::clone(&stop);
+                let srv = std::thread::spawn(move || {
+                    serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+                });
+
+                let mut client = UnixStream::connect(&sock_path).unwrap();
+                let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+                assert_eq!(mid, MID_MOUNT);
+                let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+                let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDWR as u32);
+
+                assert!(lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0x33));
+                lisafs_pwrite_page(&mut client, b_fd, 4096, 0xDD);
+                assert!(
+                    lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0xDD),
+                    "write to `b` block 1 after sibling unlink & reconnect must not read stale 0x33"
+                );
+
+                let mut w = Writer::new();
+                w.fd_array(&[b_fd]).unwrap();
+                let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+                assert_eq!(mid, MID_FSYNC);
+
+                drop(client);
+                stop.store(true, Ordering::Release);
+                srv.join().unwrap();
+                let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
+                eprintln!("gofer_vm reflink E2E conn2 stats: {stats:?}");
+                assert!(stats.pread_bypass_hits >= 2, "expected host bypass hits, got {stats:?}");
+                assert_eq!(
+                    stats.pwrite_inplace_preserved, 0,
+                    "unproven-mutated `b` must not preserve cache across reconnect, got {stats:?}"
+                );
+            }
+
+            gofer_vm.stop().unwrap();
+        }
+
+        // 2. Reopen read-only and verify every CoW write persisted on DAX XFS.
+        vm_cfg.read_only = true;
+        {
+            let gofer_vm = GoferVm::start_external(vm_sock, cell_id, &vm_cfg).unwrap();
+            let backend = gofer_vm.rpc_backend();
+            let backend_stats = Arc::clone(&backend);
+            let sock_path = dir.path().join("gofer-reflink-ro.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_s = Arc::clone(&stop);
+            let srv = std::thread::spawn(move || {
+                serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+            });
+
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+            assert_eq!(mid, MID_MOUNT);
+            let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+
+            let src_fd = lisafs_walk_open(&mut client, root_fd, b"src", libc::O_RDONLY as u32);
+            let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDONLY as u32);
+            let b_fd = lisafs_walk_open(&mut client, root_fd, b"b", libc::O_RDONLY as u32);
+            let plain_fd = lisafs_walk_open(&mut client, root_fd, b"plain", libc::O_RDONLY as u32);
+
+            assert!(lisafs_pread_page(&mut client, src_fd, 0).iter().all(|&x| x == 0x11));
+            assert!(lisafs_pread_page(&mut client, adj_fd, 0).iter().all(|&x| x == 0xAA));
+            assert!(lisafs_pread_page(&mut client, adj_fd, 4096).iter().all(|&x| x == 0x11));
+            assert!(lisafs_pread_page(&mut client, adj_fd, 16 * 4096).iter().all(|&x| x == 0xBB));
+            assert!(lisafs_pread_page(&mut client, adj_fd, 17 * 4096).iter().all(|&x| x == 0x22));
+            assert!(lisafs_pread_page(&mut client, b_fd, 0).iter().all(|&x| x == 0xCC));
+            assert!(lisafs_pread_page(&mut client, b_fd, 4096).iter().all(|&x| x == 0xDD));
+            assert!(lisafs_pread_page(&mut client, b_fd, 8192).iter().all(|&x| x == 0x33));
+            assert!(lisafs_pread_page(&mut client, plain_fd, 0).iter().all(|&x| x == 0xEE));
+
+            drop(client);
+            stop.store(true, Ordering::Release);
+            srv.join().unwrap();
+            let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
+            eprintln!("gofer_vm reflink E2E reopen stats: {stats:?}");
+            assert!(stats.pread_bypass_hits >= 9, "expected host bypass hits, got {stats:?}");
+            gofer_vm.stop().unwrap();
+        }
     }
 }

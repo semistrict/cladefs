@@ -47,9 +47,9 @@ use cladefs_lisafs_guest::wire::{
     MID_LINK_AT, MID_MOUNT, MID_OPEN_AT, MID_OPEN_CREATE_AT, MID_PREAD, MID_PWRITE, MID_SET_STAT,
     MID_WALK, Mid, MountResp, STATX_SIZE, SetStatReq, Writer,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// Maximum extents cached for a single inode; more fragmented files fall back to guest `PRead`.
@@ -181,11 +181,20 @@ struct InodeSlot {
     io_lock: RwLock<()>,
     cache: RwLock<CacheState>,
     total_extents: Arc<AtomicUsize>,
+    /// True once this inode is proven unshared with an empty CoW fork for the remainder of the
+    /// mount. Kept directly on open `InodeSlot`s so long-lived open files never lose in-place
+    /// preservation when short-lived file creates rotate `MountCowState`'s bounded FIFO cache.
+    proven_unshared: AtomicBool,
 }
 
 impl InodeSlot {
-    fn new(total_extents: Arc<AtomicUsize>) -> Self {
-        Self { io_lock: RwLock::new(()), cache: RwLock::new(CacheState::Unloaded), total_extents }
+    fn new(total_extents: Arc<AtomicUsize>, proven_unshared: bool) -> Self {
+        Self {
+            io_lock: RwLock::new(()),
+            cache: RwLock::new(CacheState::Unloaded),
+            total_extents,
+            proven_unshared: AtomicBool::new(proven_unshared),
+        }
     }
 
     fn set_cache_state(&self, next: CacheState) {
@@ -228,6 +237,7 @@ pub struct FiemapStats {
     pub fiemap_fetches: u64,
     pub pwrite_inplace_preserved: u64,
     pub pwrite_invalidations: u64,
+    pub cow_unproven_overflow: bool,
 }
 
 /// Mount-lifetime CoW-fork safety tracker shared across all client connections to one mounted XFS
@@ -248,19 +258,58 @@ pub struct FiemapStats {
 ///    mutating RPC (`MID_PWRITE`, `MID_FALLOCATE`, `MID_SET_STAT(STATX_SIZE)`,
 ///    `MID_OPEN_AT(O_TRUNC)`) could have targeted it during this mount.
 ///
-/// Both sets are bounded by [`MAX_TRACKED_COW_INODES`] and fail closed on overflow.
+/// `proven_unshared` is bounded by `max_tracked` (default [`MAX_TRACKED_COW_INODES`]) with FIFO
+/// eviction (evicting an entry is always safe and lets workloads with 100k+ file creates such as
+/// `npm install` keep rotating newly created files without spilling into `unproven_mutated`), while
+/// open `InodeSlot`s cache their own `proven_unshared` flag so long-lived open files never lose
+/// in-place preservation. `unproven_mutated` is bounded by `max_tracked` and fails closed via
+/// `unproven_overflow` on overflow.
 ///
 /// Lock ordering: leaf lock — never acquires any other lock or performs I/O while held.
-#[derive(Default)]
 pub struct MountCowState {
+    max_tracked: usize,
     inner: RwLock<MountCowInner>,
 }
 
 #[derive(Default)]
 struct MountCowInner {
     proven_unshared: HashSet<InodeKey>,
+    proven_order: VecDeque<InodeKey>,
     unproven_mutated: HashSet<InodeKey>,
     unproven_overflow: bool,
+}
+
+impl MountCowInner {
+    fn insert_proven_fifo(&mut self, key: InodeKey, max_tracked: usize) {
+        if max_tracked == 0 || self.proven_unshared.contains(&key) {
+            return;
+        }
+        while self.proven_unshared.len() >= max_tracked {
+            let Some(oldest) = self.proven_order.pop_front() else {
+                self.proven_unshared.clear();
+                break;
+            };
+            self.proven_unshared.remove(&oldest);
+        }
+        if self.proven_unshared.insert(key) {
+            self.proven_order.push_back(key);
+        }
+    }
+
+    fn remove_proven(&mut self, key: &InodeKey) {
+        if self.proven_unshared.remove(key) {
+            // Compact stale queue entries only when queue slack exceeds 2x live entries.
+            if self.proven_order.len() > self.proven_unshared.len().saturating_mul(2).max(64) {
+                self.proven_order.retain(|k| self.proven_unshared.contains(k));
+            }
+        }
+    }
+}
+
+impl Default for MountCowState {
+    fn default() -> Self {
+        Self { max_tracked: MAX_TRACKED_COW_INODES, inner: RwLock::new(MountCowInner::default()) }
+    }
 }
 
 impl MountCowState {
@@ -268,33 +317,50 @@ impl MountCowState {
         Arc::new(Self::default())
     }
 
+    #[cfg(test)]
+    fn with_cap(max_tracked: usize) -> Arc<Self> {
+        Arc::new(Self { max_tracked, inner: RwLock::new(MountCowInner::default()) })
+    }
+
+    fn is_proven_unshared(&self, key: InodeKey) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.proven_unshared.contains(&key)
+    }
+
+    fn has_unproven_overflow(&self) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.unproven_overflow
+    }
+
     fn mark_freshly_created(&self, key: InodeKey) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.unproven_mutated.remove(&key);
-        if inner.proven_unshared.len() < MAX_TRACKED_COW_INODES {
-            inner.proven_unshared.insert(key);
-        }
+        inner.insert_proven_fifo(key, self.max_tracked);
     }
 
-    fn observe_complete_fiemap(&self, key: InodeKey, has_shared: bool) {
+    /// Updates CoW tracking from a complete `FIEMAP` scan and returns `true` iff `key` is now
+    /// proven unshared with an empty CoW fork for the remainder of the mount.
+    fn observe_complete_fiemap(&self, key: InodeKey, has_shared: bool) -> bool {
         if !has_shared {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            if inner.proven_unshared.contains(&key)
-                || inner.unproven_overflow
-                || inner.unproven_mutated.contains(&key)
-                || inner.proven_unshared.len() >= MAX_TRACKED_COW_INODES
-            {
-                return;
+            if inner.proven_unshared.contains(&key) {
+                return true;
+            }
+            if inner.unproven_overflow || inner.unproven_mutated.contains(&key) {
+                return false;
             }
         }
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if has_shared {
-            inner.proven_unshared.remove(&key);
-        } else if !inner.unproven_overflow
-            && !inner.unproven_mutated.contains(&key)
-            && inner.proven_unshared.len() < MAX_TRACKED_COW_INODES
-        {
-            inner.proven_unshared.insert(key);
+            inner.remove_proven(&key);
+            false
+        } else if inner.proven_unshared.contains(&key) {
+            true
+        } else if !inner.unproven_overflow && !inner.unproven_mutated.contains(&key) {
+            inner.insert_proven_fifo(key, self.max_tracked);
+            true
+        } else {
+            false
         }
     }
 
@@ -313,7 +379,7 @@ impl MountCowState {
             return true;
         }
         if !inner.unproven_overflow {
-            if inner.unproven_mutated.len() < MAX_TRACKED_COW_INODES {
+            if inner.unproven_mutated.len() < self.max_tracked {
                 inner.unproven_mutated.insert(key);
             } else {
                 inner.unproven_overflow = true;
@@ -377,10 +443,18 @@ impl FiemapSessionState {
             fiemap_fetches: self.fiemap_fetches.load(Ordering::Relaxed),
             pwrite_inplace_preserved: self.pwrite_inplace_preserved.load(Ordering::Relaxed),
             pwrite_invalidations: self.pwrite_invalidations.load(Ordering::Relaxed),
+            cow_unproven_overflow: self.mount_cow.has_unproven_overflow(),
         }
     }
 
-    fn record_fd(&self, fdid: Fdid, inode: InodeKey, kind: FdKind, is_regular: bool) {
+    fn record_fd_with_proven(
+        &self,
+        fdid: Fdid,
+        inode: InodeKey,
+        kind: FdKind,
+        is_regular: bool,
+        force_proven_unshared: bool,
+    ) {
         let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
         // If `fdid` was somehow reused without observing an intermediate close, release old ref.
         if let Some(old) = table.fds.remove(&fdid) {
@@ -389,15 +463,23 @@ impl FiemapSessionState {
         let slot = match table.inodes.get_mut(&inode) {
             Some(entry) => {
                 entry.ref_count = entry.ref_count.saturating_add(1);
+                if force_proven_unshared {
+                    entry.slot.proven_unshared.store(true, Ordering::Release);
+                }
                 Arc::clone(&entry.slot)
             }
             None => {
-                let slot = Arc::new(InodeSlot::new(Arc::clone(&self.total_extents)));
+                let proven = force_proven_unshared || self.mount_cow.is_proven_unshared(inode);
+                let slot = Arc::new(InodeSlot::new(Arc::clone(&self.total_extents), proven));
                 table.inodes.insert(inode, InodeEntry { slot: Arc::clone(&slot), ref_count: 1 });
                 slot
             }
         };
         table.fds.insert(fdid, FdMeta { inode, slot, kind, is_regular });
+    }
+
+    fn record_fd(&self, fdid: Fdid, inode: InodeKey, kind: FdKind, is_regular: bool) {
+        self.record_fd_with_proven(fdid, inode, kind, is_regular, false);
     }
 
     fn record_inode_control(&self, inode: &Inode) {
@@ -523,7 +605,9 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
             let loaded = self.fetch_full_fiemap(fd_id, meta.inode)?;
             if let Some(map) = &loaded {
                 let has_shared = map.extents.iter().any(|e| e.shared);
-                self.session.mount_cow.observe_complete_fiemap(meta.inode, has_shared);
+                if self.session.mount_cow.observe_complete_fiemap(meta.inode, has_shared) {
+                    meta.slot.proven_unshared.store(true, Ordering::Release);
+                }
             }
             let mut cache = meta.slot.cache.write().unwrap_or_else(|e| e.into_inner());
             if matches!(*cache, CacheState::Unloaded | CacheState::BudgetRejected { .. }) {
@@ -632,8 +716,8 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
         };
 
         let _io = meta.slot.io_lock.write().unwrap_or_else(|e| e.into_inner());
-        let inplace_safe =
-            self.session.mount_cow.record_mutation_and_check_inplace_safe(meta.inode);
+        let inplace_safe = meta.slot.proven_unshared.load(Ordering::Acquire)
+            || self.session.mount_cow.record_mutation_and_check_inplace_safe(meta.inode);
         let res = self.inner.call(MID_PWRITE, payload)?;
         if res.0 == MID_PWRITE
             && let Ok(written) = Cursor::new(&res.1).u64()
@@ -675,7 +759,9 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
         }
         if let Some(meta) = self.session.lookup_fd(req.fd) {
             let _io = meta.slot.io_lock.write().unwrap_or_else(|e| e.into_inner());
-            self.session.mount_cow.record_mutation(meta.inode);
+            if !meta.slot.proven_unshared.load(Ordering::Acquire) {
+                self.session.mount_cow.record_mutation(meta.inode);
+            }
             let res = self.inner.call(MID_SET_STAT, payload)?;
             meta.slot.invalidate();
             Ok(res)
@@ -698,7 +784,9 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
             if let Some(meta) = self.session.lookup_fd(ctrl_fd) {
                 let res = {
                     let _io = meta.slot.io_lock.write().unwrap_or_else(|e| e.into_inner());
-                    self.session.mount_cow.record_mutation(meta.inode);
+                    if !meta.slot.proven_unshared.load(Ordering::Acquire) {
+                        self.session.mount_cow.record_mutation(meta.inode);
+                    }
                     let res = self.inner.call(MID_OPEN_AT, payload)?;
                     meta.slot.invalidate();
                     res
@@ -738,7 +826,9 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
         };
         if let Some(meta) = self.session.lookup_fd(fd_id) {
             let _io = meta.slot.io_lock.write().unwrap_or_else(|e| e.into_inner());
-            self.session.mount_cow.record_mutation(meta.inode);
+            if !meta.slot.proven_unshared.load(Ordering::Acquire) {
+                self.session.mount_cow.record_mutation(meta.inode);
+            }
             let res = self.inner.call(MID_FALLOCATE, payload)?;
             meta.slot.invalidate();
             Ok(res)
@@ -792,8 +882,20 @@ impl<C: RpcChannel> FiemapInterceptChannel<C> {
                     if is_regular {
                         self.session.mount_cow.mark_freshly_created(key);
                     }
-                    self.session.record_fd(inode.control_fd, key, FdKind::Control, is_regular);
-                    self.session.record_fd(open_fd, key, FdKind::Open { readable }, is_regular);
+                    self.session.record_fd_with_proven(
+                        inode.control_fd,
+                        key,
+                        FdKind::Control,
+                        is_regular,
+                        is_regular,
+                    );
+                    self.session.record_fd_with_proven(
+                        open_fd,
+                        key,
+                        FdKind::Open { readable },
+                        is_regular,
+                        is_regular,
+                    );
                 }
             }
             MID_LINK_AT => {
@@ -1090,7 +1192,7 @@ mod tests {
     #[test]
     fn poisoned_inode_slot_drop_releases_extent_budget() {
         let total = Arc::new(AtomicUsize::new(10));
-        let slot = Arc::new(InodeSlot::new(Arc::clone(&total)));
+        let slot = Arc::new(InodeSlot::new(Arc::clone(&total), false));
         slot.set_cache_state(CacheState::Cached(ExtentMap {
             file_size: 40960,
             extents: vec![
@@ -1376,5 +1478,70 @@ mod tests {
         assert_eq!(ch.inner.fiemap_calls, 1);
         assert_eq!(session.stats().pwrite_inplace_preserved, 1);
         assert_eq!(session.stats().pwrite_invalidations, 0);
+        assert!(!session.stats().cow_unproven_overflow);
+    }
+
+    #[test]
+    fn many_fresh_creates_do_not_overflow_unproven_mutated_or_evict_open_inodes() {
+        let disk = Arc::new(std::sync::Mutex::new(vec![0x55u8; 4096]));
+        // Small FIFO cap (4) simulating >65k file creates (`npm install`).
+        let mount_cow = MountCowState::with_cap(4);
+        let session = FiemapSessionState::with_mount_cow(
+            Arc::new(MemDiskReader(Arc::clone(&disk))),
+            Arc::clone(&mount_cow),
+        );
+
+        // Long-lived open file #0 (e.g. a database) created first.
+        let db_key = InodeKey { dev_major: 1, dev_minor: 0, ino: 1000 };
+        mount_cow.mark_freshly_created(db_key);
+        session.record_fd_with_proven(1, db_key, FdKind::Open { readable: true }, true, true);
+
+        // Create and write 16 short-lived files (4x the FIFO cap), closing each after write.
+        for i in 1u64..=16 {
+            let key = InodeKey { dev_major: 1, dev_minor: 0, ino: 1000 + i };
+            let fd = 10 + i;
+            mount_cow.mark_freshly_created(key);
+            session.record_fd_with_proven(fd, key, FdKind::Open { readable: true }, true, true);
+            let mut ch = FiemapInterceptChannel::new(
+                CowMockChannel {
+                    disk: Arc::clone(&disk),
+                    ino: key.ino,
+                    blocks: vec![(0, false)],
+                    cow_fork_active: false,
+                    next_phys: 4096,
+                    fiemap_calls: 0,
+                },
+                Arc::clone(&session),
+            );
+            ch.call(MID_PREAD, &CowMockChannel::pread_req(fd, 0, 4096)).unwrap();
+            ch.call(MID_PWRITE, &CowMockChannel::pwrite_req(fd, 0, &[0x77; 4096])).unwrap();
+            session.remove_fds(&[fd]);
+        }
+
+        // Long-lived open file #0 was evicted from MountCowState's FIFO cache, yet its open
+        // InodeSlot still preserves in-place overwrites without spilling into unproven_mutated!
+        assert!(!mount_cow.is_proven_unshared(db_key));
+        let mut db_ch = FiemapInterceptChannel::new(
+            CowMockChannel {
+                disk: Arc::clone(&disk),
+                ino: db_key.ino,
+                blocks: vec![(0, false)],
+                cow_fork_active: false,
+                next_phys: 4096,
+                fiemap_calls: 0,
+            },
+            Arc::clone(&session),
+        );
+        db_ch.call(MID_PREAD, &CowMockChannel::pread_req(1, 0, 4096)).unwrap();
+        db_ch.call(MID_PWRITE, &CowMockChannel::pwrite_req(1, 0, &[0x99; 4096])).unwrap();
+        let (_, after) = db_ch.call(MID_PREAD, &CowMockChannel::pread_req(1, 0, 4096)).unwrap();
+        assert!(after[8..].iter().all(|&b| b == 0x99));
+        assert_eq!(db_ch.inner.fiemap_calls, 1);
+
+        let stats = session.stats();
+        assert_eq!(stats.pwrite_inplace_preserved, 17);
+        assert_eq!(stats.pwrite_invalidations, 0);
+        assert!(!stats.cow_unproven_overflow);
+        assert!(mount_cow.inner.read().unwrap().unproven_mutated.is_empty());
     }
 }
