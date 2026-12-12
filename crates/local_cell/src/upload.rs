@@ -571,6 +571,12 @@ pub struct Options {
     /// check and takeover CAS attempt so a stale drainer never fences a live replacement writer
     /// after `--force-drop-wal` or detachment (review 932 #5402).
     pub require_wal: Option<[u8; 16]>,
+    /// Recovery-only drainer guard for absent/unmade local Ordered cells (review 1086): when
+    /// `true`, require that every head check and takeover CAS attempt still matches this WAL's
+    /// recovered `Ordered` lineage via `head::ordered_matching_origin`, failing with `Fenced`
+    /// instead of fencing a live replacement writer, and keep recovered WAL entries pinned until
+    /// cold upload completes rather than discarding them upon local staging framing.
+    pub require_ordered_lineage: bool,
 }
 
 /// cladefs: the budget of a host's fetchers' GETs and the memory they keep tails and parts in
@@ -608,6 +614,7 @@ impl Default for Options {
             wal_detach_idle: WAL_DETACH_IDLE,
             force_drop_wal: false,
             require_wal: None,
+            require_ordered_lineage: false,
         }
     }
 }
@@ -2997,6 +3004,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// usage stays bounded even during prolonged bucket outages (review 1040 #5684).
     async fn release_ordered_wal_if_locally_durable(&self) {
         if !self.waits_for_wal()
+            && !self.options.require_ordered_lineage
             && let Some(wal) = &self.options.wal
             && let Some(cell_id) = self.wal_cell_id()
         {
@@ -3017,6 +3025,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// and `Record::wal = None` still leaves cell `C` discoverable in `PosixWal::open` so the
     /// startup/reattach drainer always clears `<C>head.wal = None` (board 16717).
     fn wal_release_seq(&self, cold_acked: u64, keep_attached_sentinel: bool) -> Option<u64> {
+        // Temporary-staging cold drains (`require_ordered_lineage`) keep recovered WAL entries
+        // pinned until `drain_recovered_wal_cells` confirms `wait_uploaded()` and discards them
+        // explicitly (review 1086).
+        if self.options.require_ordered_lineage {
+            return None;
+        }
         if !self.waits_for_wal() {
             let seq = cold_acked.max(self.cell().local_durable());
             return (seq > 0).then_some(seq);
@@ -5542,6 +5556,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // through to `head::take` so `head.level = Some(Fsync::Wal)` is durably persisted
         // (review 916 #5357).
         if self.options.require_wal.is_none()
+            && !self.options.require_ordered_lineage
             && let Some(host) = &self.host
             && let Some(unborn) = host.takings.adopt(cell, recovering.bucket())
         {
@@ -5569,6 +5584,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 return Box::pin(adopted).await;
             }
         }
+        let ordered_recovery_epochs: Vec<u64> = self
+            .options
+            .wal
+            .as_ref()
+            .map(|wal| {
+                let mut epochs: Vec<u64> =
+                    wal.recovered_entries(cell).into_iter().map(|e| e.head_epoch).collect();
+                epochs.sort_unstable();
+                epochs.dedup();
+                epochs
+            })
+            .unwrap_or_default();
         // Run conditional-write probing concurrently with read-only head validation and
         // checkpoint/segment recovery so `defer_warm` daemons hide the probe RTTs completely
         // behind `take`'s read path while still guaranteeing `probed` completes before any
@@ -5596,6 +5623,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 && found.wal != Some(required_wal)
             {
                 return Err(Failure::from(bucket_cell::Error::Fenced));
+            }
+            if self.options.require_ordered_lineage {
+                let matched = self.explicit_wal_id().and_then(|wal_id| {
+                    if ordered_recovery_epochs.is_empty() {
+                        None
+                    } else {
+                        head::ordered_matching_origin(wal_id, cell, &ordered_recovery_epochs, &found)
+                    }
+                });
+                if matched.is_none() {
+                    return Err(Failure::from(bucket_cell::Error::Fenced));
+                }
             }
             // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without a
             // configured POSIX WAL (or on buckets not yet ratcheted to `STORAGE_WAL`) so a non-WAL
@@ -5677,18 +5716,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // it is of another (`OtherKind`, doc-20). Not a version's, which no writer
         // takes, and any number of hosts open at once. A cell with no head is no cell: its maker
         // makes it, before its cell opens (`lifecycle::create`), and no taking does.
-        let ordered_recovery_epochs: Vec<u64> = self
-            .options
-            .wal
-            .as_ref()
-            .map(|wal| {
-                let mut epochs: Vec<u64> =
-                    wal.recovered_entries(cell).into_iter().map(|e| e.head_epoch).collect();
-                epochs.sort_unstable();
-                epochs.dedup();
-                epochs
-            })
-            .unwrap_or_default();
         let taking =
             self.taking(holder, placement, recovering.kind(), ordered_recovery_epochs.clone());
         // cladefs: this host's own taking of the cell, which its last opening here left, the
@@ -5696,7 +5723,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // the head's last write on GCS (board 16305). Nor of another placement's token, nor when
         // upgrading an `Ordered` head to `Fsync::Wal` (which must persist `head.level = Some(Wal)`
         // via `head::take`, review 916 #5357).
-        let kept = (self.options.require_wal.is_none())
+        let kept = (self.options.require_wal.is_none() && !self.options.require_ordered_lineage)
             .then(|| {
                 self.host.as_ref().and_then(|host| {
                     host.takings.take((cell, recovering.bucket()), placement, &read)
@@ -5789,6 +5816,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             level: (self.options.fsync == bucket_cell::layout::Fsync::Wal)
                 .then_some(bucket_cell::layout::Fsync::Wal),
             ordered_recovery_epochs,
+            require_ordered_lineage: self.options.require_ordered_lineage,
         }
     }
 
@@ -6722,7 +6750,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                          (origin_epoch={origin_epoch})"
                     );
                 }
-                wal.discard_cell_on_open(cell_id).await;
+                // For a temporary-staging cold drain (`require_ordered_lineage`), the local
+                // staging directory is reaped on crash, so keep the WAL entries pinned until
+                // cold upload succeeds (`drain_recovered_wal_cells` discards them right after
+                // `wait_uploaded()`). When `replayed_count == 0`, cold storage already holds
+                // every commit so discarding immediately is safe (review 1086).
+                if replayed_count == 0 || !self.options.require_ordered_lineage {
+                    wal.discard_cell_on_open(cell_id).await;
+                }
             } else if head_wal.is_none() && wal.has_recovered(cell_id) {
                 // `<C>head.wal == None` with no matching Ordered recovery lineage: entries on disk
                 // were pre-CAS un-acked writes, stale entries superseded by `--force-drop-wal`, or

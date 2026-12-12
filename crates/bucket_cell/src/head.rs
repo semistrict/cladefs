@@ -353,14 +353,19 @@ pub struct Taking {
     /// cladefs (format 40, board 16717): optional explicit fsync durability level to record in
     /// `Head::level` on takeover (`None` preserves the existing head's `level`).
     pub level: Option<layout::Fsync>,
-    /// cladefs (review 1068 #5759): distinct `head_epoch` values present in this host's local
-    /// POSIX WAL recovered entries for `cell` (empty when none). When non-empty and `wal` is
-    /// `Some(W)`, each [`take`] CAS attempt checks whether the pre-take `<C>head` still matches
-    /// one of these epochs via [`ordered_matching_origin`]; if so (and the cell stays
-    /// `Fsync::Ordered`), `next.holder` is stamped with [`ordered_recovery_holder`] so a second
-    /// crash before local framing remains recoverable on this host while any foreign takeover
-    /// breaks the lineage and causes stale entries to be discarded.
+    /// cladefs (review 1068 #5759, review 1083 #5788): distinct `head_epoch` values present in this
+    /// host's local POSIX WAL recovered entries for `cell` (empty when none). When non-empty and
+    /// `wal` is `Some(W)`, each [`take`] CAS attempt checks whether the pre-take `<C>head` still
+    /// matches one of these epochs via [`ordered_matching_origin`]; if so, `next.holder` is
+    /// stamped with [`ordered_recovery_holder`] so a second crash before local framing remains
+    /// recoverable on this host (including across an `Ordered -> Fsync::Wal` upgrade) while any
+    /// foreign takeover breaks the lineage and causes stale entries to be discarded.
     pub ordered_recovery_epochs: Vec<u64>,
+    /// cladefs (review 1086): recovery-only drainer guard for absent/unmade local Ordered cells;
+    /// when `true`, require that EVERY takeover CAS attempt still matches an origin in
+    /// `ordered_recovery_epochs` via [`ordered_matching_origin`], returning [`Error::Fenced`]
+    /// instead of fencing a live replacement writer if another host already took `<C>head`.
+    pub require_ordered_lineage: bool,
 }
 
 impl std::fmt::Debug for Taking {
@@ -377,6 +382,7 @@ impl std::fmt::Debug for Taking {
             .field("require_wal", &self.require_wal.map(layout::format_wal_uuid))
             .field("level", &self.level)
             .field("ordered_recovery_epochs", &self.ordered_recovery_epochs)
+            .field("require_ordered_lineage", &self.require_ordered_lineage)
             .finish()
     }
 }
@@ -637,6 +643,9 @@ pub async fn take(
                 ordered_matching_origin(wal_id, cell, &taking.ordered_recovery_epochs, &head)
             }
         });
+        if taking.require_ordered_lineage && matched_ordered_origin.is_none() {
+            return Err(Error::Fenced);
+        }
         let take_holder = match (matched_ordered_origin, taking.wal) {
             (Some(origin), Some(wal_id)) => {
                 // Mix low 24 bits of this taking's unique `holder` as a per-attempt nonce so
@@ -1143,5 +1152,90 @@ mod tests {
         assert_eq!(h_after.head.holder, 20);
         assert_eq!(h_after.ordered_recovery_origin, None);
         assert_eq!(ordered_matching_origin(wal_a, cell, &[1], &h_after.head), None);
+    }
+
+    #[tokio::test]
+    async fn require_ordered_lineage_fences_after_competing_foreign_take() {
+        let bucket = memory_bucket();
+        let cell = layout::test_cell(100);
+        let wal_a = [0x12; 16];
+        let wal_b = [0x34; 16];
+        lifecycle::create(&bucket, cell, 1).await.unwrap();
+
+        // Host A takes epoch 1 (Ordered), then upgrades to Fsync::Wal at epoch 2 with lineage.
+        let r0 = read(&bucket, cell).await.unwrap();
+        let h1 = take(
+            &bucket,
+            cell,
+            r0,
+            &Taking { holder: 10, token: 1, wal: Some(wal_a), ..Taking::default() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h1.head.epoch, 1);
+
+        let r1 = read(&bucket, cell).await.unwrap();
+        let h2 = take(
+            &bucket,
+            cell,
+            r1,
+            &Taking {
+                holder: 11,
+                token: 1,
+                wal: Some(wal_a),
+                level: Some(layout::Fsync::Wal),
+                ordered_recovery_epochs: vec![1],
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h2.head.epoch, 2);
+        assert_eq!(h2.head.level, Some(layout::Fsync::Wal));
+        assert_eq!(h2.ordered_recovery_origin, Some(1));
+
+        // Drainer reads epoch 2 (lineage valid), then foreign Host B takes epoch 3 at the same
+        // token (`token: 1`) before CAS so `check_takeable_for` stays satisfied and only
+        // `require_ordered_lineage` blocks the drainer from fencing Host B.
+        let stale_drainer_read = read(&bucket, cell).await.unwrap();
+        let r_foreign = read(&bucket, cell).await.unwrap();
+        let h_foreign = take(
+            &bucket,
+            cell,
+            r_foreign,
+            &Taking {
+                holder: 999,
+                token: 1,
+                wal: Some(wal_b),
+                level: Some(layout::Fsync::Wal),
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(h_foreign.head.epoch, 3);
+
+        // Drainer with `require_ordered_lineage: true` retries against Host B's epoch 3 and must
+        // fail with `Error::Fenced` WITHOUT clobbering Host B's head!
+        let err = take(
+            &bucket,
+            cell,
+            stale_drainer_read,
+            &Taking {
+                holder: 12,
+                token: 1,
+                wal: Some(wal_a),
+                level: Some(layout::Fsync::Wal),
+                ordered_recovery_epochs: vec![1],
+                require_ordered_lineage: true,
+                ..Taking::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Fenced), "expected Fenced, got {err:?}");
+        let live = get(&bucket, cell).await.unwrap().unwrap();
+        assert_eq!(live.epoch, 3, "drainer must not fence live foreign writer");
+        assert_eq!(live.holder, 999);
     }
 }
