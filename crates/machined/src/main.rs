@@ -113,10 +113,10 @@ mod run {
         };
         let cladefs = match (flags.cladefs_socket, flags.cladefs_config) {
             (Some(socket), None) => machined::CladefsMode::External(socket),
-            (None, Some(file)) => machined::CladefsMode::Embedded(
+            (None, Some(file)) => machined::CladefsMode::from(
                 machined::CladefsConfig::from_file(file).map_err(std::io::Error::other)?,
             ),
-            (None, None) => machined::CladefsMode::Embedded(Config::default_cladefs(&flags.state)?),
+            (None, None) => machined::CladefsMode::from(Config::default_cladefs(&flags.state)?),
             (Some(_), Some(_)) => unreachable!("clap conflicts_with enforces mutual exclusion"),
         };
         let config = Config {

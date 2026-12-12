@@ -272,7 +272,7 @@ pub async fn start(config: Config) -> io::Result<Server> {
     }
     let (backend, embedded_daemon, external_watch) = match config.cladefs {
         CladefsMode::Embedded(cladefs_cfg) => {
-            let daemon = libcladefs::Daemon::start(cladefs_cfg)
+            let daemon = libcladefs::Daemon::start(*cladefs_cfg)
                 .await
                 .map_err(|e| io::Error::other(format!("starting cladefs's daemon: {e:#}")))?;
             (CladefsBackend::Embedded(daemon.clone()), Some(daemon), None)

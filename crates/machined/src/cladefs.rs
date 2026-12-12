@@ -20,7 +20,7 @@ pub(crate) enum CladefsBackend {
 /// Active per-VM cell-scoped Unix socket guard, backed by either an embedded or external daemon.
 pub(crate) enum VmSocketHandle {
     Embedded(libcladefs::VmSocketGuard),
-    External(libcladefs::ExternalVmSocketGuard),
+    External(Box<libcladefs::ExternalVmSocketGuard>),
 }
 
 impl VmSocketHandle {
@@ -33,7 +33,7 @@ impl VmSocketHandle {
                     .await
                     .map_err(std::io::Error::other)
             }
-            Self::External(guard) => guard.close().await,
+            Self::External(guard) => (*guard).close().await,
         }
     }
 }
@@ -66,7 +66,7 @@ impl CladefsBackend {
             Self::External(daemon) => daemon
                 .serve_vm_cells(cells, socket, uid, gid, peer_pid)
                 .await
-                .map(VmSocketHandle::External),
+                .map(|guard| VmSocketHandle::External(Box::new(guard))),
         }
     }
 
