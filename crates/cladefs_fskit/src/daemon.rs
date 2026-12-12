@@ -316,13 +316,13 @@ fn raise_nofile_limit() {
         );
         return;
     }
-    let mut cap = if rl.rlim_max == libc::RLIM_INFINITY {
+    let base = if rl.rlim_max == libc::RLIM_INFINITY {
         TARGET_NOFILE_LIMIT
     } else {
         rl.rlim_max.min(TARGET_NOFILE_LIMIT)
     };
     #[cfg(target_os = "macos")]
-    {
+    let cap = {
         let mut max_per_proc: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>();
         // SAFETY: Valid NUL-terminated sysctl name and properly sized output buffer.
@@ -335,10 +335,10 @@ fn raise_nofile_limit() {
                 0,
             )
         };
-        if rc == 0 && max_per_proc > 0 {
-            cap = cap.min(max_per_proc as libc::rlim_t);
-        }
-    }
+        if rc == 0 && max_per_proc > 0 { base.min(max_per_proc as libc::rlim_t) } else { base }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let cap = base;
     if rl.rlim_cur >= cap {
         return;
     }
