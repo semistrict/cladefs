@@ -28,6 +28,9 @@ struct SetupTests {
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try! fm.removeItem(at: root) }
+        if CommandLine.arguments.contains("--packages") || CommandLine.arguments.contains("--images") {
+            try checkPackages(in: root.appendingPathComponent("packages"))
+        }
         if CommandLine.arguments.contains("--images") {
             try checkImages(in: root)
         }
@@ -37,32 +40,87 @@ struct SetupTests {
         print("Local menu, provider setup, retries and key-pinned formatting verified")
     }
 
+    static func checkPackages(in cache: URL) throws {
+        let tools = try GuestTools(cache: cache)
+        let offline = try GuestTools(cache: cache) { _ in throw SetupError("Unexpected network access") }
+        let guest = try locateBundledUnkernelArtifacts().lisafsd
+        for tool in GuestTools.Tool.allCases {
+            for source in [tools, offline] {
+                try source.withTree(tool: tool, guest: guest) { tree in
+                    let executable = try Data(contentsOf: URL(fileURLWithPath: tree + "/tools/" + tool.rawValue))
+                    precondition(executable.starts(with: [0x7f, 69, 76, 70]))
+                }
+            }
+        }
+        let package = GuestTools.catalog.first!
+        let url = cache.appendingPathComponent(package.sha256)
+        var bytes = try Data(contentsOf: url)
+        bytes[0] ^= 1
+        try bytes.write(to: url)
+        do {
+            _ = try offline.load(package)
+            preconditionFailure("Accepted corrupted package")
+        } catch is GuestTools.Failure {
+            precondition(!FileManager.default.fileExists(atPath: url.path))
+        }
+        let badSource = try GuestTools(cache: cache) { _ in bytes }
+        do {
+            _ = try badSource.load(package)
+            preconditionFailure("Published corrupted download")
+        } catch is GuestTools.Failure {
+            precondition(!FileManager.default.fileExists(atPath: url.path))
+        }
+        _ = try tools.load(package)
+        print("Verified cold downloads, offline reuse and corrupt cache recovery")
+    }
+
     static func checkImages(in root: URL) throws {
         let fm = FileManager.default
         let resources = Bundle.main.bundleURL.appendingPathComponent("Contents/Extensions/CladeFSExtension.appex/Contents/Resources")
         let kernel = resources.appendingPathComponent("unkernel.wasm").path
         let guest = resources.appendingPathComponent("cladefs-lisafsd").path
         let cache = root.appendingPathComponent("kernel.cache").path
+        let packages = root.appendingPathComponent("packages")
         for format in DiskImageFormat.allCases {
             let image = root.appendingPathComponent("test \(format.rawValue).img")
-            try format.create(at: image, sizeMiB: format.minimumMiB)
+            try format.create(at: image, sizeMiB: format.minimumMiB, cache: packages)
             let bytes = try fm.attributesOfItem(atPath: image.path)[.size] as! NSNumber
             precondition(bytes.uint64Value == format.minimumMiB << 20)
-            var error = [CChar](repeating: 0, count: 1024)
-            let volume = kernel.withCString { k in
-                guest.withCString { g in
-                    cache.withCString { c in
-                        var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, wasm_cache_path: c,
-                                                     memory_mib: 256, read_only: false)
-                        return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
+            func mount(readOnly: Bool) throws -> OpaquePointer {
+                var error = [CChar](repeating: 0, count: 4096)
+                let volume = try GuestTools.withMountGuest(image: image, guest: guest, cache: packages) { path in
+                    kernel.withCString { k in
+                        path.withCString { g in
+                            cache.withCString { c in
+                                var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, wasm_cache_path: c,
+                                                             memory_mib: 256, read_only: readOnly)
+                                return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
+                            }
+                        }
                     }
                 }
+                guard let volume else { throw SetupError("\(format): \(String(cString: error))") }
+                return volume
             }
-            guard let volume else { throw SetupError("\(format): \(String(cString: error))") }
+            let volume = try mount(readOnly: false)
             var info = CladefsStatFs()
             let status = cladefs_fskit_statfs(volume, &info)
+            let name = Array("test.txt".utf8)
+            let payload = Array("Saved in the guest".utf8)
+            var item = CladefsStat()
+            var count = 0
+            precondition(cladefs_fskit_create(volume, 2, name, name.count, 0o644, getuid(), getgid(), &item) == 0)
+            precondition(cladefs_fskit_write(volume, item.item_id, 0, payload, payload.count, &count) == 0)
+            precondition(count == payload.count)
             let closed = cladefs_fskit_unmount(volume)
             precondition(status == 0 && info.free_blocks > 0 && closed == 0)
+            let reopened = try mount(readOnly: true)
+            precondition(cladefs_fskit_lookup(reopened, 2, name, name.count, &item) == 0)
+            var buffer = [UInt8](repeating: 0, count: payload.count)
+            precondition(cladefs_fskit_read(reopened, item.item_id, 0, &buffer, payload.count, &count) == 0)
+            precondition(count == payload.count && buffer == payload)
+            precondition(cladefs_fskit_write(reopened, item.item_id, 0, payload, payload.count, &count) == EROFS)
+            precondition(cladefs_fskit_unmount(reopened) == 0)
             print("Mounted \(format.rawValue)")
         }
         let existing = root.appendingPathComponent("existing.img")

@@ -234,9 +234,9 @@ func mountCladeFSResource(
     var errCode: Int32 = EIO
     var handle: OpaquePointer?
 
-    artifacts.kernel.withCString { kPtr in
-        artifacts.lisafsd.withCString { lPtr in
-            artifacts.cache.withCString { cPtr in
+    try artifacts.kernel.withCString { kPtr in
+        try artifacts.lisafsd.withCString { lPtr in
+            try artifacts.cache.withCString { cPtr in
                 var cfg = CladefsMountConfig(
                     kernel_path: kPtr,
                     lisafsd_path: lPtr,
@@ -279,8 +279,16 @@ func mountCladeFSResource(
                             cfg.read_only = true
                         }
                     }
-                    handle = targetStr.withCString { targetPtr in
-                        cladefs_fskit_mount_target(targetPtr, &cfg, &errBuf, errBuf.count)
+                    if targetStr == url.path {
+                        handle = try GuestTools.withMountGuest(image: url, guest: artifacts.lisafsd) { path in
+                            path.withCString { guest in
+                                var local = cfg
+                                local.lisafsd_path = guest
+                                return cladefs_fskit_mount_target(targetStr, &local, &errBuf, errBuf.count)
+                            }
+                        }
+                    } else {
+                        handle = cladefs_fskit_mount_target(targetStr, &cfg, &errBuf, errBuf.count)
                     }
                 } else if let urlRes = resource as? FSGenericURLResource {
                     let urlStr = urlRes.url.absoluteString

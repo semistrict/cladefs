@@ -10,23 +10,21 @@ enum DiskImageFormat: String, CaseIterable {
     case xfs = "XFS"
     case fat32 = "FAT32"
     case exfat = "exFAT"
+    case ntfs = "NTFS"
 
     var minimumMiB: UInt64 {
         switch self {
-        case .ext4, .fat32, .exfat: 64
+        case .ext4, .fat32, .exfat, .ntfs: 64
         case .xfs: 300
         }
     }
 
     var requirements: String {
-        switch self {
-        case .ext4: "Uses mke2fs from Homebrew e2fsprogs."
-        case .fat32: "Uses the macOS FAT32 formatter."
-        case .xfs, .exfat: "Formatting requires Docker and an internet connection."
-        }
+        if self == .fat32 { return "Uses the macOS FAT32 formatter." }
+        return "Downloads verified Linux tools on first use, then works offline."
     }
 
-    func create(at destination: URL, sizeMiB: UInt64) throws {
+    func create(at destination: URL, sizeMiB: UInt64, cache: URL? = nil) throws {
         guard (minimumMiB...1_048_576).contains(sizeMiB) else {
             throw SetupError("Choose a size between \(minimumMiB) MiB and 1 TiB.")
         }
@@ -50,47 +48,41 @@ enum DiskImageFormat: String, CaseIterable {
         try file.close()
 
         switch self {
-        case .ext4:
-            let tool = "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
-            guard fm.isExecutableFile(atPath: tool) else {
-                throw SetupError("Install the formatter with brew install e2fsprogs, then try again.")
-            }
-            try run(tool, ["-q", "-t", "ext4", "-F", "-b", "4096", "-m", "0",
-                           "-E", "assume_storage_prezeroed=1,root_owner=\(getuid()):\(getgid())", image.path])
         case .fat32:
-            try run("/sbin/newfs_msdos", ["-F", "32", "-S", "512", "-s", String(sizeMiB * 2048),
-                                          "-o", "0", "-u", "63", "-h", "255", image.path])
-        case .xfs:
-            try formatInLinux(work, package: "xfsprogs", arguments: ["mkfs.xfs", "-q", "-K", "-m", "metadir=0"])
-        case .exfat:
-            try formatInLinux(work, package: "exfatprogs", arguments: ["mkfs.exfat"])
+            let tool = SetupCommand(executable: URL(fileURLWithPath: "/sbin/newfs_msdos"),
+                                    environment: ProcessInfo.processInfo.environment)
+            try tool.run(["-F", "32", "-S", "512", "-s", String(sizeMiB * 2048),
+                          "-o", "0", "-u", "63", "-h", "255", image.path], "Couldn’t format the FAT32 image.")
+        case .ext4: try formatInGuest(image, .ext4, cache)
+        case .xfs: try formatInGuest(image, .xfs, cache)
+        case .exfat: try formatInGuest(image, .exfat, cache)
+        case .ntfs: try formatInGuest(image, .ntfs, cache)
         }
         guard renamex_np(image.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: destination.path])
         }
     }
 
-    private func run(_ path: String, _ args: [String]) throws {
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = URL(fileURLWithPath: path).deletingLastPathComponent().path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        let tool = SetupCommand(executable: URL(fileURLWithPath: path), environment: env)
-        try tool.run(args, "Couldn’t format the \(rawValue) image. \(requirements)")
-    }
-
-    private func formatInLinux(_ directory: URL, package: String, arguments: [String]) throws {
-        let paths = ["/opt/homebrew/bin/docker", "/usr/local/bin/docker",
-                     "/Applications/Docker.app/Contents/Resources/bin/docker",
-                     "/Applications/OrbStack.app/Contents/MacOS/xbin/docker"]
-        guard let docker = paths.first(where: FileManager.default.isExecutableFile) else {
-            throw SetupError("Start Docker Desktop or OrbStack to create a \(rawValue) image.")
+    // The guest mounts the new filesystem after mkfs. Publish only after its
+    // clean shutdown has committed all writes to the temporary image.
+    private func formatInGuest(_ image: URL, _ tool: GuestTools.Tool, _ cache: URL?) throws {
+        let paths = try locateBundledUnkernelArtifacts()
+        try GuestTools(cache: cache).withTree(tool: tool, guest: paths.lisafsd) { tree in
+            var error = [CChar](repeating: 0, count: 4096)
+            let volume = paths.kernel.withCString { k in
+                tree.withCString { g in
+                    paths.cache.withCString { c in
+                        var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, wasm_cache_path: c,
+                                                    memory_mib: 256, read_only: false)
+                        return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
+                    }
+                }
+            }
+            guard let volume else { throw SetupError("Couldn’t format \(rawValue). \(String(cString: error))") }
+            guard cladefs_fskit_unmount(volume) == 0 else {
+                throw SetupError("Couldn’t finish writing the \(rawValue) image.")
+            }
         }
-        // Only the temporary directory is shared. Paths and tool arguments stay out of shell code.
-        let source = directory.path.replacingOccurrences(of: "\"", with: "\"\"")
-        let alpine = "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
-        try run(docker, ["run", "--rm", "--platform", "linux/arm64", "--mount",
-                         "type=bind,\"source=\(source)\",target=/work", alpine,
-                         "sh", "-ec", #"apk add --no-cache "$1" >/dev/null; shift; exec "$@" /work/disk.img"#,
-                         "format", package] + arguments)
     }
 }
 

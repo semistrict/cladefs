@@ -132,7 +132,7 @@ private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CCh
 
 /// Locates `unkernel.wasm` and `cladefs-lisafsd` bundled inside the embedded FSKit extension (or
 /// host app resources) so `CladeFS.app` can format & grow newly created XFS cells in-process.
-private func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String, cache: String) {
+func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String, cache: String) {
     let appexURL = Bundle.main.bundleURL
         .appendingPathComponent("Contents/Extensions/CladeFSExtension.appex", isDirectory: true)
     let candidates: [Bundle] = [Bundle(url: appexURL), Bundle.main].compactMap { $0 }
@@ -943,6 +943,12 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
         }
 
         if #available(macOS 27.0, *) {
+            if let local = resource as? FSPathURLResource {
+                let image = local.url
+                try await Task.detached(priority: .userInitiated) {
+                    try GuestTools.prepareMount(image)
+                }.value
+            }
             let mountURL: URL = try await withCheckedThrowingContinuation { cont in
                 FSClient.shared.mountSingleVolume(
                     resource: resource,
@@ -1223,6 +1229,8 @@ struct MountTargetView: View {
             .formStyle(.grouped)
             .frame(height: 120)
             .disabled(mounting)
+            Text("NTFS images use a Linux driver downloaded on first use.")
+                .foregroundStyle(.secondary)
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).textSelection(.enabled)
             }
