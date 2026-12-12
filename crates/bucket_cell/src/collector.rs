@@ -610,7 +610,10 @@ impl Collector {
                 gone.len() + holds.len() + markers.len() + copied.len() + marks.len(),
                 markers.iter().chain(&copied).map(|meta| meta.size).sum(),
             ),
-            false => (gone.len() + if prune_marks { marks.len() } else { 0 }, 0),
+            false => (
+                gone.len() + if prune_marks { marks.len() } else { 0 },
+                if prune_marks { mark_metas.iter().map(|meta| meta.size).sum() } else { 0 },
+            ),
         };
         if !self.may_delete(objects, bytes) {
             return Ok(report);
@@ -651,6 +654,8 @@ impl Collector {
         if !whole {
             if prune_marks && !marks.is_empty() {
                 bucket::delete_all(own, &marks.into_iter().collect::<Vec<_>>()).await?;
+                report.deleted += mark_metas.len();
+                report.deleted_bytes += mark_metas.iter().map(|meta| meta.size).sum::<u64>();
                 self.observe_copy(own, cell, &listed, false, &mark_metas);
             } else {
                 self.observe_copy(own, cell, &listed, false, &[]);
@@ -1830,12 +1835,17 @@ fn terminal(head: &Head) -> bool {
 }
 
 /// cladefs: whether `child`'s cell holds any reference of its own under [`layout::references`]
-/// (children, ephemeral cells, mirror pins or holds): delimited pages, read after `child`'s head
-/// was read deleted (`forksReferFirst`, `mirrorHolds`, `copyChecksDead`, board 10446), stopping at
-/// the first non-empty page and following `next` across any empty page a cloud store returns
-/// (hotbed review 94). None: `child` is dead, and its reference in a mirror's copy is retired here
-/// even if its own pass already ran and this copy's marks were deleted before a late write of the
-/// reference landed.
+/// (children, ephemeral cells, reader pins, mirror pins or holds): delimited pages, read after
+/// `child`'s head was read deleted (`forksReferFirst`, `mirrorHolds`, `copyChecksDead`, board
+/// 10446), inspecting each object via [`Kind::role`] under
+/// `#[deny(clippy::wildcard_enum_match_arm)]` and stopping at the first standing object while
+/// following `next` across empty pages a cloud store returns (hotbed review 94). Every recognized
+/// [`Keeper`] variant, [`Role::Unknown`], and any unexpected role conservatively returns `true`
+/// until `child`'s own pass cleans it up (a delimiter prefix whose listing comes back empty after a
+/// concurrent deletion is ignored rather than blocking retirement forever, and any [`Role::Former`]
+/// key is refused with [`Error::Format`]). None: `child` is dead, and its reference in a mirror's
+/// copy is retired here even if its own pass already ran and this copy's marks were deleted before
+/// a late write of the reference landed.
 #[cfg(feature = "full")]
 #[deny(clippy::wildcard_enum_match_arm)]
 async fn has_references(bucket: &impl Bucket, child: CellId) -> Result<bool, Error> {
