@@ -160,7 +160,7 @@ class Ci(unittest.TestCase):
         self.assertTrue(linux_by_name["scripts"]["skip_cocci"])
         self.assertTrue(linux_by_name["scripts"]["skip_firecracker_lock"])
         self.assertFalse(linux_by_name["scripts"]["submodules"])
-        self.assertFalse(linux_by_name["scripts"]["use_bazel"])
+        self.assertTrue(linux_by_name["scripts"]["use_bazel"])
         self.assertEqual(linux_by_name["scripts"]["packages"], "")
         self.assertNotIn("sim", linux_by_name)
         self.assertNotIn("guest", linux_by_name)

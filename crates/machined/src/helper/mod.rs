@@ -61,7 +61,9 @@ pub fn main() -> io::Result<()> {
         fn flush(&self) {}
     }
     let level = std::env::var("RUST_LOG")
+        // Only a valid environment override changes the default.
         .ok()
+        // Only a valid environment override changes the default.
         .and_then(|l| l.parse().ok())
         .unwrap_or(log::LevelFilter::Info);
     log::set_logger(&Stderr).map_err(io::Error::other)?;
@@ -230,6 +232,7 @@ async fn run(
                 cmd_rx,
                 run_events,
             );
+            // A closed channel means the receiver has gone.
             let _ = ended_tx.send(outcome);
         });
     if let Err(e) = spawned {
@@ -245,11 +248,13 @@ async fn run(
     let mut reading = true;
     let how = loop {
         tokio::select! {
+            // Translate the failure to the caller's error type.
             how = &mut ended_rx => break how.unwrap_or_else(|_| ended(How::Failed, "the machine's run thread panicked")),
             frame = wire::read::<_, Command>(from), if reading => {
                 match frame {
                     Ok(Some(cmd)) => {
                         let is_stop = matches!(cmd.kind, Some(command::Kind::Stop(_)));
+                        // A closed channel means the receiver has gone.
                         let _ = cmd_tx.send(cmd);
                         stop.stop();
                         if is_stop {
@@ -259,6 +264,7 @@ async fn run(
                     // machined gone or socket broken: stop the machine cleanly.
                     Ok(None) | Err(_) => {
                         reading = false;
+                        // A closed channel means the receiver has gone.
                         let _ = cmd_tx.send(Command { id: 0, kind: Some(command::Kind::Stop(wire::Empty {})) });
                         stop.stop();
                     }
@@ -479,6 +485,7 @@ fn run_thread(
             },
             true => match cmd_rx.recv() {
                 Ok(cmd) => cmd,
+                // The command sender has disconnected.
                 Err(_) => break ended(How::Stopped, ""),
             },
             false => match cmd_rx.try_recv() {
@@ -493,6 +500,7 @@ fn run_thread(
         match kind {
             command::Kind::Stop(_) => {
                 if cmd.id != 0 {
+                    // A closed channel means the receiver has gone.
                     let _ = events.blocking_send(Event { kind: Some(reply_ok(cmd.id, None)) });
                 }
                 break ended(How::Stopped, "");
@@ -500,6 +508,7 @@ fn run_thread(
             command::Kind::Pause(_) => {
                 machine.pause_devices();
                 paused = true;
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(reply_ok(cmd.id, None)) });
             }
             command::Kind::Resume(_) => {
@@ -517,6 +526,7 @@ fn run_thread(
                     paused = false;
                     reply_ok(cmd.id, None)
                 };
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(rep) });
             }
             command::Kind::ReleaseCells(_) => {
@@ -544,6 +554,7 @@ fn run_thread(
                         }
                     }
                 };
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(rep) });
             }
             command::Kind::ReopenCells(_) => {
@@ -561,6 +572,7 @@ fn run_thread(
                         Err(e) => reply_err(cmd.id, &errors::status(e)),
                     }
                 };
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(rep) });
             }
             command::Kind::Snapshot(snap) => {
@@ -575,6 +587,7 @@ fn run_thread(
                         Err(status) => reply_err(cmd.id, &status),
                     }
                 };
+                // A closed channel means the receiver has gone.
                 let _ = events.blocking_send(Event { kind: Some(rep) });
             }
         }

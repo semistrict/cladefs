@@ -103,11 +103,13 @@ pub fn decode(
         return None;
     }
     let (wire_len_b, rest) = rest.split_at_checked(8)?;
+    // An unreadable or invalid compiled artifact is not a usable cache entry.
     let wire_len = u64::from_le_bytes(wire_len_b.try_into().ok()?);
     if wire_len != expected_key.wire_len {
         return None;
     }
     let (ver_len_b, rest) = rest.split_at_checked(4)?;
+    // An unreadable or invalid compiled artifact is not a usable cache entry.
     let ver_len = usize::try_from(u32::from_le_bytes(ver_len_b.try_into().ok()?)).ok()?;
     if ver_len > MAX_V8_VERSION_BYTES {
         return None;
@@ -118,6 +120,7 @@ pub fn decode(
     }
     let (payload_sha, rest) = rest.split_at_checked(32)?;
     let (payload_len_b, rest) = rest.split_at_checked(4)?;
+    // An unreadable or invalid compiled artifact is not a usable cache entry.
     let payload_len = usize::try_from(u32::from_le_bytes(payload_len_b.try_into().ok()?)).ok()?;
     if payload_len > MAX_CACHE_PAYLOAD_BYTES || rest.len() != payload_len {
         return None;
@@ -137,6 +140,7 @@ pub fn load(path: &Path, expected_key: WasmCacheKey, expected_v8_version: &str) 
     if !meta.is_file() || meta.len() > MAX_CACHE_FILE_BYTES {
         return None;
     }
+    // An unreadable or invalid compiled artifact is not a usable cache entry.
     let bytes = std::fs::read(path).ok()?;
     decode(&bytes, expected_key, expected_v8_version)
 }

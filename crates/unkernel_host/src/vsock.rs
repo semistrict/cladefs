@@ -57,15 +57,25 @@ impl VsockHeader {
             return None;
         }
         Some(Self {
+            // Invalid fields reject the entire vsock header.
             src_cid: u64::from_le_bytes(pkt[0..8].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             dst_cid: u64::from_le_bytes(pkt[8..16].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             src_port: u32::from_le_bytes(pkt[16..20].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             dst_port: u32::from_le_bytes(pkt[20..24].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             len: u32::from_le_bytes(pkt[24..28].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             sock_type: u16::from_le_bytes(pkt[28..30].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             op: u16::from_le_bytes(pkt[30..32].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             flags: u32::from_le_bytes(pkt[32..36].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             buf_alloc: u32::from_le_bytes(pkt[36..40].try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             fwd_cnt: u32::from_le_bytes(pkt[40..44].try_into().ok()?),
         })
     }
@@ -693,7 +703,10 @@ impl VsockHost {
         };
         if buf_ptr != 0 {
             let n = pkt.len().min(max);
-            let _ = ram.write_bytes(buf_ptr, &pkt[..n]);
+            if ram.write_bytes(buf_ptr, &pkt[..n]).is_none() {
+                self.to_guest.push_front(pkt);
+                return 0;
+            }
         }
         pkt.len() as i32
     }
@@ -735,6 +748,7 @@ impl VsockHost {
         reply: ConnectReply,
     ) -> bool {
         if self.closed || !self.enabled {
+            // A closed channel means the receiver has gone.
             let _ = reply.send(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "vsock host is closed",
@@ -887,6 +901,7 @@ impl VsockHost {
         self.to_guest.clear();
         for (_, mut c) in self.conns.drain() {
             if let Some(reply) = c.connect_reply.take() {
+                // A closed channel means the receiver has gone.
                 let _ = reply
                     .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "unkernel exited")));
             }
@@ -1013,6 +1028,7 @@ impl VsockHost {
                     removed.state = ConnState::Closed;
                     if was_connecting {
                         if let Some(reply) = removed.connect_reply.take() {
+                            // A closed channel means the receiver has gone.
                             let _ = reply.send(Err(io::Error::new(
                                 io::ErrorKind::ConnectionRefused,
                                 format!("vsock port {} refused by guest", removed.remote_port),
@@ -1129,6 +1145,7 @@ impl VsockHost {
             c.state = ConnState::Closed;
         }
         if let Some(reply) = c.connect_reply.take() {
+            // A closed channel means the receiver has gone.
             let _ = reply.send(Err(io::Error::new(
                 err_kind,
                 format!("vsock connect to port {} failed", c.remote_port),

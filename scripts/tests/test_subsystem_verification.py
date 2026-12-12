@@ -1,0 +1,70 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""A split, removed dependency or empty test target must break the perimeter."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import script
+
+check = script.load("check-subsystem-verification")
+TARGET = "//crates/server:wire_test"
+CASE = "server/tests/hostile.rs"
+
+
+class Verification(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.crate = self.root / "crates/server"
+        (self.crate / "src").mkdir(parents=True)
+        (self.crate / "tests").mkdir()
+        (self.crate / "Cargo.toml").touch()
+        (self.crate / "src/lib.rs").touch()
+        (self.root / "MODULE.bazel").write_text('_MEMBER_MANIFESTS = [\n"//crates/server:Cargo.toml",\n]')
+        self.roles, self.files = check.registry(
+            f"crate server production\nhostile {TARGET} {CASE} rejects\n  lib.rs\n")
+        self.rules = {
+            TARGET: ("py_test", {"//crates/server:runner"}),
+            "//crates/server:runner": ("rust_test", {"//crates/server:tests/hostile.rs",
+                                                     "//crates/server:src/lib.rs"}),
+        }
+        self.source = self.root / "crates" / CASE
+        self.source.write_text("#[tokio::test]\nasync fn rejects() {}")
+
+    def test_new_file_and_unclassified_split_are_rejected(self):
+        check.inventory(self.root, self.roles, self.files)
+        (self.crate / "src/new.rs").touch()
+        with self.assertRaisesRegex(ValueError, "new.rs"):
+            check.inventory(self.root, self.roles, self.files)
+        split = self.crate.parent / "split"
+        split.mkdir()
+        (split / "Cargo.toml").touch()
+        with self.assertRaisesRegex(ValueError, "split"):
+            check.inventory(self.root, self.roles, self.files)
+
+    def test_registered_target_must_still_build_the_module_and_a_real_case(self):
+        check.verify(self.root, self.files, self.rules)
+        for rule in [None, ("rust_library", self.rules[TARGET][1]),
+                     ("rust_test", {"//crates/server:tests/hostile.rs"}),
+                     ("rust_test", {"//crates/server:src/lib.rs"})]:
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                graph = self.rules.copy()
+                if rule:
+                    graph[TARGET] = rule
+                else:
+                    del graph[TARGET]
+                check.verify(self.root, self.files, graph)
+        for body in ["fn rejects() {}", "#[test]\nfn rejects_sometimes() {}",
+                     "#[ignore]\n#[test]\nfn rejects() {}"]:
+            self.source.write_text(body)
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "missing"):
+                check.verify(self.root, self.files, self.rules)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -293,6 +293,7 @@ pub(crate) async fn serve(
         work.exports.forget(key, &slot, &active);
         res
     });
+    // Convert task failure into an error for the caller below.
     task.await.unwrap_or_else(|err| {
         log::error!("cladefsd: serving export: {err}");
         Err(Errno::EIO.into())
@@ -313,8 +314,10 @@ async fn serve_held(
             key.0,
             key.1
         );
+        // Failed cleanup remains pending for a later retry.
         let _ = tear_down(daemon, slot, true).await;
     }
+    // Failed cleanup remains pending for a later retry.
     let _ = retry_pending_fork_deletes(daemon).await;
     if let Some(existing) = slot.as_ref() {
         if existing.export.read_only() != read_only {
@@ -328,6 +331,7 @@ async fn serve_held(
     let started = start_now(daemon, key, read_only, listen_override).await?;
     let summary = slot.insert(started).summary(key);
     if crate::drain::draining(daemon) {
+        // Failed cleanup remains pending for a later retry.
         let _ = tear_down(daemon, slot, true).await;
         return Err(Errno::EBUSY.into());
     }
@@ -348,6 +352,7 @@ pub(crate) async fn stop(daemon: &Arc<Daemon>, key: Key, force: bool) -> Result<
         work.exports.forget(key, &slot, &active);
         res
     });
+    // Convert task failure into an error for the caller below.
     task.await.unwrap_or_else(|err| {
         log::error!("cladefsd: stopping export: {err}");
         Err(Errno::EIO)
@@ -362,6 +367,7 @@ pub(crate) fn list(daemon: &Daemon, protocol: Protocol) -> Vec<Exported> {
         .into_iter()
         .filter(|(key, _)| key.2 == protocol)
         .filter_map(|(key, slot)| {
+            // A busy slot is skipped by this nonblocking inspection.
             let guard = slot.try_lock().ok()?;
             let active = guard.as_ref().filter(|a| a.export.failed().is_none())?;
             Some(active.summary(key))
@@ -894,6 +900,7 @@ mod real {
                         spec.key.2,
                         spec.effective_cell
                     );
+                    // Undo partial startup while preserving the original error.
                     let _ = vm.stop(false);
                     return Err(Errno::EIO);
                 }
@@ -1440,6 +1447,7 @@ mod real {
                 Ok(handle) => handle,
                 Err(err) => {
                     let mut rt = runtime;
+                    // Undo partial startup while preserving the original error.
                     let _ = rt.shutdown(true);
                     return Err(errno_of(&err));
                 }
@@ -1516,6 +1524,7 @@ mod real {
                 self.stop_flag.store(true, Ordering::Release);
             }
             if let Some(handle) = self.accept_thread.take() {
+                // Joining for teardown. A panicked worker has already stopped.
                 let _ = handle.join();
             }
             let runtime = self.runtime.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -1532,6 +1541,7 @@ mod real {
 
     impl Drop for LiveExport {
         fn drop(&mut self) {
+            // Drop has no caller to receive a teardown error.
             let _ = self.stop(true);
         }
     }
@@ -1587,6 +1597,7 @@ mod real {
                 adm.active_conns += 1;
                 counters.connections.store(adm.active_conns, Ordering::Release);
             }
+            // A socket tuning hint only. The connection remains usable.
             let _ = tcp.set_nodelay(true);
             let open_guest = Arc::clone(&open_guest);
             let tls_cfg = tls_cfg.clone();
@@ -1626,6 +1637,7 @@ mod real {
             conns.retain(|h: &std::thread::JoinHandle<()>| !h.is_finished());
         }
         for handle in conns {
+            // Joining for teardown. A panicked worker has already stopped.
             let _ = handle.join();
         }
     }
@@ -1805,6 +1817,7 @@ mod real {
                 match tcp.read(&mut scratch) {
                     Ok(0) => {
                         tcp_eof = true;
+                        // The peer may already have disconnected during teardown.
                         let _ = guest.shutdown_write();
                     }
                     Ok(n) => {
@@ -1825,6 +1838,7 @@ mod real {
                             t2g.clear();
                             t2g_off = 0;
                             if tcp_eof {
+                                // The peer may already have disconnected during teardown.
                                 let _ = guest.shutdown_write();
                             }
                         }
@@ -1839,6 +1853,7 @@ mod real {
                 match guest.try_read(&mut scratch) {
                     Ok(0) => {
                         guest_eof = true;
+                        // The peer may already have disconnected during teardown.
                         let _ = tcp.shutdown(Shutdown::Write);
                     }
                     Ok(n) => {
@@ -1859,6 +1874,7 @@ mod real {
                             g2t.clear();
                             g2t_off = 0;
                             if guest_eof {
+                                // The peer may already have disconnected during teardown.
                                 let _ = tcp.shutdown(Shutdown::Write);
                             }
                         }
@@ -1935,10 +1951,12 @@ mod real {
             }
             // 3. Propagate half-closes in both directions once pending bytes drain (#3688).
             if sent_close_notify && !conn.wants_write() && !tcp_shutdown {
+                // The peer may already have disconnected during teardown.
                 let _ = tcp.shutdown(Shutdown::Write);
                 tcp_shutdown = true;
             }
             if tcp_closed && to_guest_off == to_guest.len() && !guest_shutdown {
+                // The peer may already have disconnected during teardown.
                 let _ = guest.shutdown_write();
                 guest_shutdown = true;
             }

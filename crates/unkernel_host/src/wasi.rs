@@ -235,6 +235,7 @@ impl WasiHost {
 
     pub fn clock_ns(&self, id: u32) -> u64 {
         if id == CLOCK_REALTIME {
+            // Guest WASI runs outside the simulation.
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
         } else {
             self.boot_instant.elapsed().as_nanos() as u64

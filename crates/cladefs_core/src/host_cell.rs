@@ -188,6 +188,7 @@ impl State {
     }
 
     pub(crate) fn set_registered(&self, registered: Arc<bucket_cell::object_bucket::Registered>) {
+        // Once initialized, keep the first registration.
         let _ = self.registered.set(registered);
     }
 
@@ -2237,6 +2238,7 @@ pub async fn open_ephemeral_on(
                     }
                 }
             },
+            // host_on returns ENOTSUP only when no ephemeral journal is configured.
             Err(_) => {
                 if host_fs::blocking_async(|| -> Result<bool, Failure> {
                     let dir = host_dir_on(host, path)?;
@@ -2871,6 +2873,7 @@ async fn delete_tombstoned_on(
                 // cladefs: clear version bookkeeping even when parent sync fails after `rmdir`
                 // (hotbed review 405 #2473, review 406 #2483).
                 host_ctx.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+                // Reclaim what is free now. No caller needs the reclaimed count.
                 let _ = host_ctx.cache().evict_owned_cell(cell, None);
             }
             removed.map_err(map_tombstone_err)?;
@@ -2946,6 +2949,7 @@ async fn delete_live_with_on(
     {
         host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
         if let Some(cell) = *cell_id.lock().unwrap() {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = host.cache().evict_owned_cell(cell, None);
         }
     }
@@ -2996,6 +3000,7 @@ async fn delete_with_known_on(
         // directory failed after `rmdir` (hotbed review 406 #2483).
         host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
         if let Some(cell) = (*cell_id.lock().unwrap()).or(known_cell) {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = host.cache().evict_owned_cell(cell, None);
         }
     }

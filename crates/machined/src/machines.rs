@@ -514,6 +514,7 @@ impl Machines {
         // `starting_cancel`.
         if force {
             if let Some(cancel) = lock(&entry.starting_cancel).as_ref() {
+                // The worker may already have stopped.
                 let _ = cancel.send(true);
             }
             if let Some(running) = entry.running() {

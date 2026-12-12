@@ -150,6 +150,7 @@ pub fn problems<F: Family>(root: &Path, write: bool) -> Vec<String> {
                     case.display(),
                     difference(&said, &decoded)
                 )),
+                // Record a corpus failure and continue checking the remaining cases.
                 (Ok(_), Err(_)) => problems.push(format!("{}: no .txt", case.display())),
                 (Err(error), _) => problems.push(format!(
                     "{}: version {version}'s decoder refuses it: {error}",
@@ -169,6 +170,7 @@ pub fn problems<F: Family>(root: &Path, write: bool) -> Vec<String> {
                     at.join("fingerprint").display(),
                     difference(&held, &fingerprint)
                 )),
+                // Record a corpus failure and continue checking the remaining cases.
                 Err(_) => problems.push(format!("{}: missing", at.join("fingerprint").display())),
             }
         }
@@ -197,10 +199,11 @@ impl Current {
                 path.display(),
                 self.format.current
             )),
-            Err(_) if self.write => {
+            Err(err) if self.write && err.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(&self.dir).expect("making the corpus's directory");
                 std::fs::write(&path, now).expect("writing a case");
             }
+            // Record a corpus failure and continue checking the remaining cases.
             Err(_) => problems.push(format!(
                 "{}: missing; {WRITE}=1 writes version {}'s cases",
                 path.display(),
