@@ -1504,6 +1504,9 @@ async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
                         err.code(),
                         err.message()
                     );
+                    last = format!("AlreadyExists (drop_cell: {:?} {})", err.code(), err.message());
+                } else {
+                    last = "AlreadyExists".to_owned();
                 }
                 madsim::time::sleep(Duration::from_millis(200)).await;
             }
