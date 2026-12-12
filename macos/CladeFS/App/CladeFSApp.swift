@@ -426,7 +426,9 @@ final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         model.syncServiceStatus()
         menu.removeAllItems()
         addServiceStatus(to: menu)
-        menu.command("New Disk Image…", key: "n", model.openNewImageWindow)
+        if #available(macOS 27, *) {
+            menu.command("New Disk Image…", key: "n", model.openNewImageWindow)
+        }
         let mountTitle = model.serviceState.hasStore ? "Mount Image or Cell…" : "Mount Linux Disk Image…"
         menu.command(mountTitle, key: "o", model.openMountWindow)
         if extensionItem.title.isEmpty {

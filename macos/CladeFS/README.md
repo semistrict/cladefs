@@ -57,17 +57,16 @@ UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
 
 ## Creating local images
 
-Choose **New Disk Image…** (⌘N), select a format and a size in MiB or GiB, then
+On macOS 27 or later, choose **New Disk Image…** (⌘N), select a format and size, then
 choose **Create…** and save to a new filename. Images are sparse raw files with
 no partition table. The maximum is 1 TiB. No object store is required.
 
-| Format | Minimum | Formatter | Mount in Finder on macOS 27 |
-| --- | ---: | --- | --- |
-| ext4 | 64 MiB | Homebrew `e2fsprogs` | Yes |
-| XFS | 300 MiB | Docker with `xfsprogs` | Yes |
-| Btrfs | 128 MiB | Docker with `btrfs-progs` | No, the bundled kernel lacks Btrfs |
-| FAT32 | 64 MiB | macOS `newfs_msdos` | Yes |
-| exFAT | 64 MiB | Docker with `exfatprogs` | Yes |
+| Format | Minimum | Formatter |
+| --- | ---: | --- |
+| ext4 | 64 MiB | Homebrew `e2fsprogs` |
+| XFS | 300 MiB | Docker with `xfsprogs` |
+| FAT32 | 64 MiB | macOS `newfs_msdos` |
+| exFAT | 64 MiB | Docker with `exfatprogs` |
 
 The Docker formats use a temporary arm64 Alpine container and need internet
 access to fetch the formatter. Only the temporary image directory is shared.

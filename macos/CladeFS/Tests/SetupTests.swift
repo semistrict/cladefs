@@ -15,7 +15,11 @@ struct SetupTests {
         let menu = NSMenu()
         CladeFSAppDelegate().menuNeedsUpdate(menu)
         let items = menu.items.map(\.title)
-        precondition(items.prefix(2) == ["New Disk Image…", "Mount Linux Disk Image…"])
+        if #available(macOS 27, *) {
+            precondition(items.prefix(2) == ["New Disk Image…", "Mount Linux Disk Image…"])
+        } else {
+            precondition(!items.contains("New Disk Image…"))
+        }
         for term in ["CladeFS", "Cell", "Service"] {
             precondition(!items.contains { $0.contains(term) })
         }
@@ -44,14 +48,6 @@ struct SetupTests {
             try format.create(at: image, sizeMiB: format.minimumMiB)
             let bytes = try fm.attributesOfItem(atPath: image.path)[.size] as! NSNumber
             precondition(bytes.uint64Value == format.minimumMiB << 20)
-            if format == .btrfs {
-                let handle = try FileHandle(forReadingFrom: image)
-                try handle.seek(toOffset: 65536 + 64)
-                let magic = try handle.read(upToCount: 8)
-                try handle.close()
-                precondition(magic == Data("_BHRfS_M".utf8))
-                continue
-            }
             var error = [CChar](repeating: 0, count: 1024)
             let volume = kernel.withCString { k in
                 guest.withCString { g in

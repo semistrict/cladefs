@@ -8,7 +8,6 @@ import SwiftUI
 enum DiskImageFormat: String, CaseIterable {
     case ext4
     case xfs = "XFS"
-    case btrfs = "Btrfs"
     case fat32 = "FAT32"
     case exfat = "exFAT"
 
@@ -16,13 +15,7 @@ enum DiskImageFormat: String, CaseIterable {
         switch self {
         case .ext4, .fat32, .exfat: 64
         case .xfs: 300
-        case .btrfs: 128
         }
-    }
-
-    var canMount: Bool {
-        if #available(macOS 27, *) { return self != .btrfs }
-        return false
     }
 
     var requirements: String {
@@ -30,7 +23,6 @@ enum DiskImageFormat: String, CaseIterable {
         case .ext4: "Uses mke2fs from Homebrew e2fsprogs."
         case .fat32: "Uses the macOS FAT32 formatter."
         case .xfs, .exfat: "Formatting requires Docker and an internet connection."
-        case .btrfs: "Formatting requires Docker and an internet connection. Mount this image on Linux. The bundled kernel lacks Btrfs support."
         }
     }
 
@@ -68,8 +60,6 @@ enum DiskImageFormat: String, CaseIterable {
         case .fat32:
             try run("/sbin/newfs_msdos", ["-F", "32", "-S", "512", "-s", String(sizeMiB * 2048),
                                           "-o", "0", "-u", "63", "-h", "255", image.path])
-        case .btrfs:
-            try formatInLinux(work, package: "btrfs-progs", arguments: ["mkfs.btrfs", "-q", "-K"])
         case .xfs:
             try formatInLinux(work, package: "xfsprogs", arguments: ["mkfs.xfs", "-q", "-K", "-m", "metadir=0"])
         case .exfat:
@@ -134,12 +124,10 @@ struct NewDiskImageView: View {
                         Text("GiB").tag(UInt64(1024))
                     }.labelsHidden().fixedSize()
                 }
-                if format.canMount {
-                    Toggle("Mount in Finder after creating", isOn: $mount)
-                }
+                Toggle("Mount in Finder after creating", isOn: $mount)
             }
             .formStyle(.grouped)
-            .frame(height: format.canMount ? 166 : 124)
+            .frame(height: 166)
             .disabled(busy || saved != nil)
             Text(sizeMiB == nil ? "Enter a whole number between \(format.minimumMiB) MiB and 1 TiB." : format.requirements)
                 .foregroundStyle(.secondary)
@@ -186,7 +174,7 @@ struct NewDiskImageView: View {
                         try selected.create(at: url, sizeMiB: sizeMiB)
                     }.value
                     saved = url
-                    if mount && selected.canMount {
+                    if mount {
                         try await model.mountTarget(url.absoluteString, readOnly: false)
                     } else {
                         NSWorkspace.shared.activateFileViewerSelecting([url])
