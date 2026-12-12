@@ -1398,6 +1398,50 @@ impl ExternalDaxDisk {
 
         Ok(state)
     }
+
+    fn close_with(
+        &mut self,
+        report: &impl DirtyReport,
+        commit_dirty: bool,
+        detach: impl FnOnce(),
+    ) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        if commit_dirty
+            && !self.read_only
+            && let Some(state) = &self.state
+            && let Err(err) = state.commit(report)
+        {
+            first_err = Some(err);
+        }
+        // Quiesce and permanently disable host-side readers AND cold-page demand faults BEFORE
+        // detaching V8/cladefsd DAX mappings so no host `memcpy` or `handle_fault` `mmap(MAP_FIXED)`
+        // can race `detach_dax` or `WasmMemory` drop (lock order: `fault_lock -> read_guard`).
+        *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(state) = &self.state {
+            let _fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *state.read_guard.write().unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        detach();
+        if let Some(client) = &self.client
+            && let Err(err) = client.detach_custom_window()
+            && first_err.is_none()
+        {
+            first_err = Some(anyhow::anyhow!("detach_custom_window: {err:#}"));
+        }
+        self.state = None;
+        if let Some(blocks) = self.blocks.take()
+            && !self.read_only
+            && let Err(err) = blocks.close()
+            && first_err.is_none()
+        {
+            first_err = Some(anyhow::Error::from(err).context("closing BlockDevice"));
+        }
+        self.client = None;
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
 }
 
 impl DaxDevice for ExternalDaxDisk {
@@ -1604,41 +1648,7 @@ impl DaxDevice for ExternalDaxDisk {
     }
 
     fn detach_and_close(&mut self, mem: &WasmMemory, commit_dirty: bool) -> Result<()> {
-        let mut first_err: Option<anyhow::Error> = None;
-        if commit_dirty
-            && !self.read_only
-            && let Err(err) = self.commit(mem, self.disk_size)
-        {
-            first_err = Some(err);
-        }
-        // Quiesce and permanently disable host-side readers AND cold-page demand faults BEFORE
-        // detaching V8/cladefsd DAX mappings so no host `memcpy` or `handle_fault` `mmap(MAP_FIXED)`
-        // can race `detach_dax` or `WasmMemory` drop (lock order: `fault_lock -> read_guard`).
-        *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(state) = &self.state {
-            let _fault = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-            *state.read_guard.write().unwrap_or_else(|e| e.into_inner()) = false;
-        }
-        mem.detach_dax();
-        if let Some(client) = &self.client
-            && let Err(err) = client.detach_custom_window()
-            && first_err.is_none()
-        {
-            first_err = Some(anyhow::anyhow!("detach_custom_window: {err:#}"));
-        }
-        self.state = None;
-        if let Some(blocks) = self.blocks.take()
-            && !self.read_only
-            && let Err(err) = blocks.close()
-            && first_err.is_none()
-        {
-            first_err = Some(anyhow::Error::from(err).context("closing BlockDevice"));
-        }
-        self.client = None;
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        self.close_with(mem, commit_dirty, || mem.detach_dax())
     }
 }
 

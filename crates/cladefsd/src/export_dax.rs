@@ -737,6 +737,25 @@ impl InProcessDaxDisk {
 
         Ok(state)
     }
+
+    fn close_with(
+        &mut self,
+        report: &impl DirtyReport,
+        commit_dirty: bool,
+        detach: impl FnOnce(),
+    ) -> Result<()> {
+        let commit_res = match &self.state {
+            Some(state) if commit_dirty && !self.read_only => state.commit(report),
+            _ => Ok(()),
+        };
+        detach();
+        // Explicitly release state, BlockDevice, and EmbeddedCell in order so the daemon's
+        // single-writer hold and OpenCell close immediately upon export stop.
+        self.state = None;
+        self.blocks = None;
+        self.embedded = None;
+        commit_res
+    }
 }
 
 impl DaxDevice for InProcessDaxDisk {
@@ -857,15 +876,7 @@ impl DaxDevice for InProcessDaxDisk {
     }
 
     fn detach_and_close(&mut self, mem: &WasmMemory, commit_dirty: bool) -> Result<()> {
-        let commit_res =
-            if commit_dirty && !self.read_only { self.commit(mem, self.disk_size) } else { Ok(()) };
-        mem.detach_dax();
-        // Explicitly release state, BlockDevice, and EmbeddedCell in order so the daemon's
-        // single-writer hold and OpenCell close immediately upon export stop.
-        self.state = None;
-        self.blocks = None;
-        self.embedded = None;
-        commit_res
+        self.close_with(mem, commit_dirty, || mem.detach_dax())
     }
 }
 

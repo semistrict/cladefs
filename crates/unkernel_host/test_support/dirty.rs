@@ -253,9 +253,38 @@ pub fn exercise(disk: Disk, inspect: impl FnOnce(&State), clean: bool) {
         }
     }
     inspect(&state);
-    drop(state);
+    if clean {
+        // The last guest fsync failed before stop. No guest retry or new
+        // dirty pages arrive. Close itself must persist the pending bytes.
+        write(&state, 0, 73);
+        let report = Report::new(&state.dirty, &[0], false);
+        let err = state
+            .commit_with(
+                &report,
+                |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into()),
+                || panic!("failed capture flushed"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+        report.resumed();
+        assert!(state.fault_lock.lock().unwrap().contains(0));
+    }
     if let Some(mem) = &mem {
         disk.detach_and_close(mem, clean).unwrap();
+    } else if clean {
+        let empty = Report::new(&state.dirty, &[], false);
+        disk.close_with(&empty, true, || {
+            empty.resumed();
+            assert!(!state.fault_lock.lock().unwrap().contains(0));
+            state.blocks.abort_staged().unwrap();
+            check(&state, 0, 73);
+        })
+        .unwrap();
+        assert!(disk.state.is_none());
     }
+    drop(state);
     drop(disk);
 }
