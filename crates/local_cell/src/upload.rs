@@ -1666,9 +1666,10 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// Scratch version IDs queued by completed live forks for asynchronous removal by the uploader
     /// loop so `ForkCell` does not block on the bucket drop state write (board 16542).
     pending_drops: Mutex<PendingDrops>,
-    /// cladefs: what aborts the task counting a lazy open's first state, as the uploader winds up:
-    /// nothing of a writer cut short asks the bucket after its close returned (review 741).
-    settling: Mutex<Option<futures::future::AbortHandle>>,
+    /// cladefs: what aborts the task counting a lazy open's first state, as the uploader winds up,
+    /// and what signals that task has dropped its `Writer` / `First.put` handle (review 741).
+    settling:
+        Mutex<Option<(futures::future::AbortHandle, futures::channel::oneshot::Receiver<()>)>>,
     /// Shared teardown token held by the main uploader task and any independent child tasks
     /// (relocation worker) so `host.uploaders` and `Stopped` only fire once every task holding
     /// the cell has dropped (board 14867, hotbed review 266 #1456).
@@ -4480,11 +4481,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// its keeper (TASK-701). Its locks taken as a panic holding one left them, poisoned or not:
     /// what it takes of them is all it changes.
     async fn wind_up(&self) {
-        // Counted already on a clean stop ([`Shared::settled_unless_cut`]); cut short, given up.
+        // Counted already on a clean stop ([`Shared::settled_unless_cut`]); cut short or failed,
+        // abort the settle task, drop `Writer`'s retained `First.put` handle, and wait for the
+        // settle task to drop its clone so no partially-polled `states::create` future can keep an
+        // `ObjectBucket` `Turns` permit pinned while the open cell stays alive.
         let settling =
             self.settling.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(abort) = settling {
+        let writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(writer) = writer {
+            writer.abandon_first();
+        }
+        if let Some((abort, gone)) = settling {
             abort.abort();
+            // Sent or dropped as the settling task ends: either is what is waited for.
+            let _ = gone.await;
         }
         let relocation = self.relocation.lock();
         let round = relocation.unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -4566,6 +4576,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// task is destroyed abnormally (runtime shutdown or abort) before reaching normal exit (board
     /// 14867, hotbed review 264 #1450, review 266 #1456).
     fn aborted(&self) {
+        if let Some((abort, _)) =
+            self.settling.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        {
+            abort.abort();
+        }
+        let writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(writer) = writer {
+            writer.abandon_first();
+        }
         if let Some((abort, _)) =
             &*self.relocation.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         {
@@ -6514,8 +6533,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // acknowledged since, which waits for its WAL's record (review 739).
             let recovered = writer.state().last_commit;
             let (abort, registration) = futures::future::AbortHandle::new_pair();
-            *self.settling.lock().unwrap() = Some(abort);
+            let (gone_tx, gone_rx) = futures::channel::oneshot::channel();
+            *self.settling.lock().unwrap() = Some((abort, gone_rx));
             let counting = async move {
+                let _gone = gone_tx;
                 let settled = settling.settle().await;
                 let Some(shared) = shared.upgrade() else { return };
                 match settled {
