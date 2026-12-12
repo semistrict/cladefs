@@ -4251,3 +4251,139 @@ async fn ordered_foreign_takeover_after_mid_take_crash_rejects_stale_wal() {
         .unwrap();
     h1_check2.unwrap();
 }
+
+/// Board 17161. Keep A's daemon alive through both takes. A restart here would
+/// erase the very release watermark whose lifetime this test checks.
+#[madsim::test]
+async fn ordered_failback_local_fsync_survives_rollover_and_crash() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal().with_wal_max_bytes(4 << 20));
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+    let mgr = manager();
+    async fn take(host: u8, cell: u64, token: u64) -> u64 {
+        let mut client = connect(host).await;
+        let cell = client
+            .create_cell(CreateCellRequest {
+                tenant: 0,
+                cell,
+                capacity: 64 << 20,
+                kind: CellKind::Disk as i32,
+                token: Some(token),
+                fsync: FsyncLevel::Ordered as i32,
+                upload_interval_ms: Some(60_000),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .cell;
+        client.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+        cell
+    }
+    let cell = mgr
+        .spawn(async {
+            wait_for_wal_id(1).await;
+            wait_for_wal_id(2).await;
+            take(1, 0, 1).await
+        })
+        .await
+        .unwrap();
+    let cid = cladefs::CellId { tenant: 0, id: cell };
+    let old_faults = faults.clone();
+    let a = nodes[0].id();
+    node(0)
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(cid).await.unwrap();
+            let daemon = crate::daemon_on(a).unwrap();
+            let open = daemon.open_writer(cid).unwrap();
+            let wal = daemon.wal().unwrap();
+            old_faults.set(bucket_cell::faults::Odds {
+                fail_before: 1.0,
+                ..bucket_cell::faults::Odds::NONE
+            });
+            for sequence in 1..=8 {
+                g.write(cladefs::ExtentId { cell, sequence }, 0, &wal_block(1, sequence, 4096))
+                    .await
+                    .unwrap();
+                g.commit(cladefs::Commit::Ordered).await.unwrap();
+            }
+            open.flush().await.unwrap();
+            assert!(wal.has_recovered(cid));
+            // Force framing while the bucket is unavailable. Only local durability
+            // can have released the entries when the upload barrier is still pending.
+            assert!(
+                madsim::time::timeout(Duration::from_secs(1), open.wait_uploaded()).await.is_err()
+            );
+            assert!(!wal.has_recovered(cid));
+            assert_eq!(open.upload_status().unwrap().unwrap().uploaded, 0);
+            open.cut_short().unwrap()();
+            g.close();
+        })
+        .await
+        .unwrap();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    mgr.spawn(async move { take(2, cell, 2).await }).await.unwrap();
+    let foreign = wal_block(2, 1, 4096);
+    let data = foreign.clone();
+    node(1)
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(cid).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &data).await.unwrap();
+            g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            g.close();
+        })
+        .await
+        .unwrap();
+    let other = mgr
+        .spawn(async move {
+            connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell }).await.unwrap();
+            take(1, cell, 3).await;
+            take(1, 0, 1).await
+        })
+        .await
+        .unwrap();
+    let want =
+        BTreeMap::from([(1, foreign), (2, wal_block(3, 2, 32768)), (3, wal_block(3, 3, 32768))]);
+    let writes = want.clone();
+    let (done, ready) = tokio::sync::oneshot::channel();
+    let writer = node(0).spawn(async move {
+        let g = guest().await;
+        g.open_cell(cid).await.unwrap();
+        let daemon = crate::daemon_on(a).unwrap();
+        let open = daemon.open_writer(cid).unwrap();
+        let wal = daemon.wal().unwrap();
+        let before = wal.stats().2;
+        for sequence in [2, 3] {
+            g.write(cladefs::ExtentId { cell, sequence }, 0, &writes[&sequence]).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            // Same barrier as FuseSync::Local. Each write takes over half a segment.
+            open.flush().await.unwrap();
+        }
+        assert!(wal.stats().2 > before);
+        assert!(
+            wal.recovered_entries(cid)
+                .iter()
+                .any(|e| e.parts.iter().any(|p| p.seg_seq < wal.stats().2))
+        );
+        // An unrelated uploader drives FIFO reclamation while our writer stays open.
+        let second = guest().await;
+        second.open_cell(cladefs::CellId { tenant: 0, id: other }).await.unwrap();
+        second.write(cladefs::ExtentId { cell: other, sequence: 1 }, 0, &[7; 4096]).await.unwrap();
+        second.commit(cladefs::Commit::Uploaded).await.unwrap();
+        second.close();
+        done.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    ready.await.unwrap();
+    kill_down(a).await;
+    drop(writer);
+    node_local::start(a);
+    mgr.spawn(wait_for_wal_id(1)).await.unwrap();
+    verify_blocks(node(0), cell, want).await.unwrap();
+}

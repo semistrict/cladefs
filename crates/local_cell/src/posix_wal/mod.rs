@@ -19,7 +19,7 @@
 //!   and clearing `Record::wal = None` as soon as cold uploads catch up or on clean close.
 
 mod cells;
-use cells::Cells;
+use cells::{Cells, WalOpening};
 pub mod format;
 pub mod io;
 
@@ -380,6 +380,59 @@ struct QueueState {
     leader_active: bool,
     closed: bool,
     pending: Vec<PendingAppend>,
+}
+
+/// Release authority retained by the uploader for exactly one opening.
+pub(crate) struct WalLease {
+    wal: Arc<PosixWal>,
+    opening: Arc<WalOpening>,
+}
+
+impl Drop for WalLease {
+    fn drop(&mut self) {
+        self.wal.meta.lock().unwrap().cells.close(&self.opening);
+    }
+}
+
+impl WalLease {
+    /// Releases pre-reset segment pins for `cell` strictly AFTER [`RecoveredReader::verify_reset`]
+    /// has authenticated `reset` under the cell's DEK, while keeping `reset.seg_seq` and any
+    /// post-reset segments pinned until cold object storage catches up (review 916 #5348, #5349).
+    pub(crate) async fn mark_reset_verified(&self, reset: RecoveredPart) {
+        {
+            let mut meta = self.wal.meta.lock().unwrap();
+            if meta.cells.current(&self.opening) {
+                meta.cells.verified(self.opening.cell, reset);
+            }
+        }
+        self.wal.reclaim_eligible_segments().await;
+    }
+
+    /// Discards ALL stale entries, resets, partials, and closed-segment pins for `cell` when an
+    /// exclusive cell opening observes `<C>head.wal == None` (including live entries from an
+    /// earlier opening in this same daemon before a remote `--force-drop-wal`; review 916 #5351).
+    pub(crate) async fn discard_cell_on_open(&self) {
+        {
+            let _active = self.wal.active.lock().await;
+            let mut meta = self.wal.meta.lock().unwrap();
+            if meta.cells.current(&self.opening) {
+                meta.cells.discard(self.opening.cell);
+            }
+        }
+        self.wal.reclaim_eligible_segments().await;
+    }
+
+    #[cfg(madsim)]
+    pub(crate) fn observe_durable(&self, through: u64) {
+        self.wal.meta.lock().unwrap().cells.observe_durable(&self.opening, through);
+    }
+
+    pub(crate) async fn release_cell_through(&self, through: u64) {
+        let released = self.wal.meta.lock().unwrap().cells.release(&self.opening, through);
+        if released {
+            self.wal.reclaim_eligible_segments().await;
+        }
+    }
 }
 
 struct ActiveWriterState {
@@ -978,11 +1031,22 @@ impl PosixWal {
         reader.decrypt_entry(entry, keys).await
     }
 
+    pub(crate) fn open_cell(self: &Arc<Self>, cell: CellId, head_epoch: u64) -> WalLease {
+        let opening = self.meta.lock().unwrap().cells.open(cell, head_epoch);
+        WalLease { wal: self.clone(), opening }
+    }
+
     /// Returns all cell IDs that have un-reclaimed startup-scanned entries or unverified reset
     /// records (`seg_seq <= recovered_max_seg_seq`) pending startup/reattach draining (review 916
     /// #5348, #5349).
     pub fn recovered_cells(&self) -> Vec<CellId> {
         self.meta.lock().unwrap().cells.recovered(self.recovered_max_seg_seq)
+    }
+
+    /// Whether this boot's scan still has work for the drainer. Live writes
+    /// alone never authorize a new drain after a foreground open.
+    pub fn has_startup_entries(&self, cell: CellId) -> bool {
+        self.meta.lock().unwrap().cells.has_startup_entries(cell, self.recovered_max_seg_seq)
     }
 
     /// Returns whether `cell` currently has startup-recovered OR live un-released WAL entries or
@@ -1008,25 +1072,6 @@ impl PosixWal {
     /// (review 899 #5289, #5290; review 916 #5351).
     pub async fn discard_recovered_cell(&self, cell: CellId) {
         self.meta.lock().unwrap().cells.discard_recovered(cell, self.recovered_max_seg_seq);
-        self.reclaim_eligible_segments().await;
-    }
-
-    /// Releases pre-reset segment pins for `cell` strictly AFTER [`RecoveredReader::verify_reset`]
-    /// has authenticated `reset` under the cell's DEK, while keeping `reset.seg_seq` and any
-    /// post-reset segments pinned until cold object storage catches up (review 916 #5348, #5349).
-    pub async fn mark_reset_verified(&self, cell: CellId, reset: RecoveredPart) {
-        self.meta.lock().unwrap().cells.verified(cell, reset);
-        self.reclaim_eligible_segments().await;
-    }
-
-    /// Discards ALL stale entries, resets, partials, and closed-segment pins for `cell` when an
-    /// exclusive cell opening observes `<C>head.wal == None` (including live entries from an
-    /// earlier opening in this same daemon before a remote `--force-drop-wal`; review 916 #5351).
-    pub async fn discard_cell_on_open(&self, cell: CellId) {
-        {
-            let _active = self.active.lock().await;
-            self.meta.lock().unwrap().cells.discard(cell);
-        }
         self.reclaim_eligible_segments().await;
     }
 
@@ -1548,6 +1593,7 @@ impl PosixWal {
         let frame_sectors = (frame.buf.bytes().len() / SECTOR_SIZE) as u64;
         {
             let mut st = self.active.lock().await;
+            self.meta.lock().unwrap().cells.check_epoch(frame.cell, frame.head_epoch)?;
             published_active = self.ensure_active_segment(&mut st).await?;
             if st.roll_on_next {
                 self.roll_segment(&mut st).await?;
@@ -1696,6 +1742,12 @@ impl PosixWal {
         let published_active;
         {
             let mut st = self.active.lock().await;
+            {
+                let meta = self.meta.lock().unwrap();
+                for entry in flat {
+                    meta.cells.check_epoch(entry.cell, entry.head_epoch)?;
+                }
+            }
             published_active = self.ensure_active_segment(&mut st).await?;
             if st.roll_on_next {
                 self.roll_segment(&mut st).await?;
@@ -1997,14 +2049,6 @@ impl PosixWal {
         if reclaimed_any {
             self.space_notify.notify(usize::MAX);
         }
-    }
-
-    /// Marks all commits for `cell` up through `through_commit` as durably acknowledged in cold
-    /// object storage, dropping covered recovered entries and reclaiming any prefix of closed WAL
-    /// segments whose cells are all released.
-    pub async fn release_cell_through(&self, cell: CellId, through_commit: u64) {
-        self.meta.lock().unwrap().cells.release(cell, through_commit);
-        self.reclaim_eligible_segments().await;
     }
 
     /// Returns `(total_batches_synced, total_entries_synced, active_seq, closed_segments_count)`.
@@ -2486,7 +2530,7 @@ impl Drop for WalAppendGuard<'_> {
 
 /// RAII guard returned while [`WalHeadController`] remains in `AttachState::Detaching` after
 /// `writer.set_wal(None)` succeeded, keeping new WAL appends and reattachments blocked until
-/// [`PosixWal::release_cell_through`] finishes for the detached attachment (review 1036 #5665).
+/// `WalLease::release_cell_through` finishes for the detached attachment (review 1036 #5665).
 pub struct DetachReleaseGuard {
     ctrl: Arc<WalHeadController>,
 }
@@ -2756,7 +2800,7 @@ impl WalHeadController {
     }
 
     /// Like [`Self::maybe_detach`], but keeps `AttachState::Detaching` held via the returned
-    /// [`DetachReleaseGuard`] so the caller can run [`PosixWal::release_cell_through`] BEFORE
+    /// [`DetachReleaseGuard`] so the caller can run `WalLease::release_cell_through` BEFORE
     /// publishing `AttachState::Detached` and waking new WAL appenders/reattachments
     /// (review 1036 #5665).
     pub async fn maybe_detach_guard<B: Bucket>(
@@ -2829,7 +2873,7 @@ impl WalHeadController {
     /// every WAL commit, waiting for any in-flight attach/detach transition to settle first so
     /// another host can take the cell immediately without waiting for `Options::wal_detach_idle`
     /// (board 16921). Keeps `AttachState::Detaching` held via [`DetachReleaseGuard`] until the
-    /// caller completes [`PosixWal::release_cell_through`] (review 1036 #5665).
+    /// caller completes `WalLease::release_cell_through` (review 1036 #5665).
     pub async fn detach_if_caught_up_guard<B: Bucket>(
         self: &Arc<Self>,
         writer: &Writer<B>,

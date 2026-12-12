@@ -7,10 +7,23 @@
 
 use super::{CellId, ChunkKind, KeyId, RecoveredEntry, RecoveredPart, Salt};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+
+/// One exclusive opening. A kept taking can reuse a head epoch, so the Arc
+/// identity also distinguishes consecutive openings of that taking.
+pub(super) struct WalOpening {
+    pub(super) cell: CellId,
+    pub(super) head_epoch: u64,
+}
+
+struct Watermark {
+    opening: Arc<WalOpening>,
+    through: u64,
+}
 
 #[derive(Default)]
 struct CellState {
-    released: u64,
+    release: Option<Watermark>,
     entries: BTreeMap<u64, RecoveredEntry>,
     reset: Option<RecoveredPart>,
     partials: BTreeMap<(u64, u64), PartialMulti>,
@@ -24,22 +37,101 @@ pub(super) struct Cells {
     /// Reverse index for reclaim and pressure notifications. No commit
     /// numbers here: only CellState decides when a pin is satisfied.
     pinning: BTreeMap<u64, BTreeSet<CellId>>,
+    #[cfg(madsim)]
+    observed: HashMap<CellId, Observed>,
+}
+
+// Independent of pin accounting, release requests and replay locator
+// removal. Record actual syncs and the uploader's observed durability.
+#[cfg(madsim)]
+struct Observed {
+    opening: Arc<WalOpening>,
+    durable: u64,
+    synced: BTreeMap<u64, u64>,
 }
 
 impl Cells {
+    #[cfg(madsim)]
+    pub(super) fn observe_durable(&mut self, opening: &Arc<WalOpening>, through: u64) {
+        if let Some(obs) = self.observed.get_mut(&opening.cell)
+            && Arc::ptr_eq(&obs.opening, opening)
+        {
+            obs.durable = obs.durable.max(through);
+            obs.synced.retain(|_, seq| *seq > obs.durable);
+        }
+    }
+
+    /// Adopt the existing replay evidence, never the previous writer's
+    /// release authority. Even a cell with no entries may have a watermark.
+    pub(super) fn open(&mut self, cell: CellId, head_epoch: u64) -> Arc<WalOpening> {
+        // A cancelled multipart append can leave pins without any replayable
+        // record. As on startup, no new opening can finish those partials.
+        if self
+            .cells
+            .get(&cell)
+            .is_some_and(|s| s.entries.is_empty() && s.reset.is_none() && !s.partials.is_empty())
+        {
+            self.discard(cell);
+        }
+        let opening = Arc::new(WalOpening { cell, head_epoch });
+        let state = self.cells.entry(cell).or_default();
+        state.release = Some(Watermark { opening: opening.clone(), through: 0 });
+        #[cfg(madsim)]
+        self.observed.insert(
+            cell,
+            Observed { opening: opening.clone(), durable: 0, synced: BTreeMap::new() },
+        );
+        opening
+    }
+
+    pub(super) fn current(&self, opening: &Arc<WalOpening>) -> bool {
+        self.cells
+            .get(&opening.cell)
+            .and_then(|s| s.release.as_ref())
+            .is_some_and(|r| Arc::ptr_eq(&r.opening, opening))
+    }
+
+    pub(super) fn check_epoch(&self, cell: CellId, epoch: u64) -> Result<(), super::WalError> {
+        if let Some(release) = self.cells.get(&cell).and_then(|s| s.release.as_ref())
+            && release.opening.head_epoch != epoch
+        {
+            return Err(super::WalError::Sync(format!(
+                "stale WAL writer for {cell} at epoch {epoch}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn close(&mut self, opening: &Arc<WalOpening>) {
+        if self.current(opening) && self.cells[&opening.cell].pins.is_empty() {
+            self.cells.remove(&opening.cell);
+            #[cfg(madsim)]
+            self.observed.remove(&opening.cell);
+        }
+    }
+
     pub(super) fn pinning(&self, segment: u64) -> impl Iterator<Item = CellId> + '_ {
         self.pinning.get(&segment).into_iter().flatten().copied()
     }
 
     pub(super) fn can_reclaim(&self, segment: u64) -> bool {
-        !self.pinning.contains_key(&segment)
+        if self.pinning.contains_key(&segment) {
+            return false;
+        }
+        #[cfg(madsim)]
+        for (&cell, obs) in &self.observed {
+            if let Some(seq) = obs.synced.get(&segment) {
+                panic!(
+                    "reclaiming WAL segment {segment} with synced {cell} epoch {} commit {seq} above durable {}",
+                    obs.opening.head_epoch, obs.durable
+                );
+            }
+        }
+        true
     }
 
     fn pin(&mut self, cell: CellId, segment: u64, commit: u64) {
         let state = self.cells.entry(cell).or_default();
-        if commit <= state.released {
-            return;
-        }
         let pin = state.pins.entry(segment).or_insert_with(|| {
             self.pinning.entry(segment).or_default().insert(cell);
             0
@@ -65,15 +157,19 @@ impl Cells {
     pub(super) fn recovered(&self, cutoff: u64) -> Vec<CellId> {
         let mut cells: Vec<_> = self
             .cells
-            .iter()
-            .filter_map(|(&cell, state)| {
-                let pending = state.reset.is_some_and(|p| p.seg_seq <= cutoff)
-                    || state.entries.values().any(|e| e.parts.iter().any(|p| p.seg_seq <= cutoff));
-                pending.then_some(cell)
-            })
+            .keys()
+            .copied()
+            .filter(|&cell| self.has_startup_entries(cell, cutoff))
             .collect();
         cells.sort_unstable();
         cells
+    }
+
+    pub(super) fn has_startup_entries(&self, cell: CellId, cutoff: u64) -> bool {
+        self.cells.get(&cell).is_some_and(|state| {
+            state.reset.is_some_and(|p| p.seg_seq <= cutoff)
+                || state.entries.values().any(|e| e.parts.iter().any(|p| p.seg_seq <= cutoff))
+        })
     }
 
     pub(super) fn has_recovered(&self, cell: CellId) -> bool {
@@ -114,12 +210,23 @@ impl Cells {
 
     pub(super) fn discard(&mut self, cell: CellId) {
         self.retain_pins(cell, |_, _| false);
-        self.cells.remove(&cell);
+        if let Some(state) = self.cells.get_mut(&cell) {
+            let release = state.release.take().map(|mut r| {
+                r.through = 0;
+                r
+            });
+            *state = CellState { release, ..Default::default() };
+        }
     }
 
-    pub(super) fn release(&mut self, cell: CellId, through: u64) {
-        let state = self.cells.entry(cell).or_default();
-        state.released = state.released.max(through);
+    pub(super) fn release(&mut self, opening: &Arc<WalOpening>, through: u64) -> bool {
+        let cell = opening.cell;
+        let Some(state) = self.cells.get_mut(&cell) else { return false };
+        let Some(release) = &mut state.release else { return false };
+        if !Arc::ptr_eq(&release.opening, opening) {
+            return false;
+        }
+        release.through = release.through.max(through);
         state.entries.retain(|&seq, _| seq > through);
         // Remaining entries are strictly post-reset (review 932 #5399).
         if state.reset.is_some_and(|p| p.commit_seq <= through) {
@@ -127,6 +234,7 @@ impl Cells {
         }
         state.partials.retain(|&(_, seq), _| seq > through);
         self.retain_pins(cell, |_, max| max > through);
+        true
     }
 
     pub(super) fn synced(&mut self, cell: CellId, epoch: u64, part: RecoveredPart) {
@@ -135,7 +243,21 @@ impl Cells {
             self.cells.entry(cell).or_default().reset = Some(part);
         } else {
             let state = self.cells.entry(cell).or_default();
-            if part.commit_seq <= state.released {
+            #[cfg(madsim)]
+            if let Some(obs) = self.observed.get_mut(&cell)
+                && obs.opening.head_epoch == epoch
+                && part.commit_seq > obs.durable
+            {
+                obs.synced
+                    .entry(part.seg_seq)
+                    .and_modify(|n| *n = (*n).max(part.commit_seq))
+                    .or_insert(part.commit_seq);
+            }
+            if state
+                .release
+                .as_ref()
+                .is_some_and(|r| r.opening.head_epoch == epoch && part.commit_seq <= r.through)
+            {
                 return;
             }
             index_wal_part(cell, epoch, part, &mut state.partials, &mut state.entries, false);
@@ -330,5 +452,62 @@ fn index_wal_part(
             }
         }
         ChunkKind::Reset => None,
+    }
+}
+
+/// A closing uploader can complete after a new opening even when the
+/// taking was kept. Force the one-segment ENOSPC path before and after
+/// the current uploader releases, with no scheduling luck required.
+#[cfg(all(test, not(madsim), not(feature = "shuttle")))]
+#[tokio::test]
+async fn late_release_cannot_unlink_another_openings_active_segment() {
+    use super::{
+        MIN_SEGMENT_BYTES, MemWalStore, PosixWal, WalAppendItem, WalCommitPayload, WalError,
+        WalOptions,
+    };
+
+    for head_epoch in [7, 9] {
+        let store = MemWalStore::new();
+        store.set_max_segments(Some(1));
+        let options = WalOptions {
+            segment_bytes: MIN_SEGMENT_BYTES,
+            preallocate_segments: 0,
+            max_bytes: None,
+        };
+        let wal = PosixWal::open_with_store(store.clone(), options).await.unwrap();
+        let cell = CellId { tenant: 1, id: 1 };
+        let old = wal.open_cell(cell, 7);
+        let current = wal.open_cell(cell, head_epoch);
+        let dek = extent_keys::Secret::from_bytes(&[42; 32]);
+        let payload = WalCommitPayload::Data {
+            extents: vec![(extent_device::ExtentId::new(1, 1), vec![7; 32768])],
+            frees: Vec::new(),
+            root: None,
+            capacity: None,
+            next_sequence: 2,
+        };
+        let item = |commit_seq| WalAppendItem {
+            cell,
+            head_epoch,
+            commit_seq,
+            dek: &dek,
+            key_id: KeyId { cell: 1, generation: 1 },
+            payload: &payload,
+        };
+        wal.append_commits(&[item(1)]).await.unwrap();
+        old.release_cell_through(10).await;
+        drop(old);
+        assert!(
+            matches!(wal.append_commits(&[item(2)]).await, Err(WalError::Io(e)) if super::is_space_error(&e))
+        );
+        let recovered =
+            PosixWal::open_with_store(store.crash_and_reattach(), options).await.unwrap();
+        let entries = recovered.recovered_entries(cell);
+        assert_eq!(
+            entries.iter().map(|e| (e.head_epoch, e.commit_seq)).collect::<Vec<_>>(),
+            [(head_epoch, 1)]
+        );
+        current.release_cell_through(1).await;
+        wal.append_commits(&[item(2)]).await.unwrap();
     }
 }
