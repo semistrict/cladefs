@@ -28,6 +28,21 @@ pub enum ArenaChoice {
     BypassCache,
 }
 
+impl ArenaChoice {
+    /// A newly created directory cannot already be published. Reject a
+    /// mismatch before allocating a cell ID or acquiring a writer's placement.
+    fn check_creation(&self, of: CellOf) -> Result<(), Error> {
+        let tenant = match of {
+            CellOf::New(tenant) => tenant,
+            CellOf::Named(cell) | CellOf::Minted(cell) | CellOf::Taken(cell) => cell.tenant,
+        };
+        if matches!(self, Self::PublicOnly) && tenant != host_cell::DEFAULT_TENANT {
+            return Err(Errno::EACCES.into());
+        }
+        Ok(())
+    }
+}
+
 /// cladefs: how an open cell is opened, created, or taken ([`Opening::open`], [`Opening::create`],
 /// [`Opening::take`], TASK-165.9).
 pub struct Opening {
@@ -291,6 +306,7 @@ impl Opening {
         of: CellOf,
         kind: Kind,
     ) -> Result<OpenCell, Error> {
+        self.arena.check_creation(of)?;
         let path = path.as_ref();
         let creating = OpenCell::creating(path, async |span| {
             let keeping = self.keeping.clone();
@@ -313,6 +329,7 @@ impl Opening {
         tenant: u64,
         kind: Kind,
     ) -> Result<OpenCell, Error> {
+        self.arena.check_creation(CellOf::New(tenant))?;
         let path = path.as_ref();
         let creating = OpenCell::creating(path, async |span| {
             let (local, bucket, keys) = host_cell::create_ephemeral_on(
@@ -359,6 +376,7 @@ impl Opening {
         token: Option<u64>,
         initial_head: Option<bucket_cell::head::Read>,
     ) -> Result<OpenCell, Error> {
+        self.arena.check_creation(CellOf::Taken(cell))?;
         let path = path.as_ref();
         // cladefs: an open cell made here is opened once, as made, not made, closed and opened
         // again (TASK-449).
@@ -404,6 +422,7 @@ impl Opening {
         of: CellOf,
         url: &str,
     ) -> Result<OpenCell, Error> {
+        self.arena.check_creation(of)?;
         let path = path.as_ref();
         let kept = (Kind::Disk, Some(url), self.keeping.clone());
         let opened =
@@ -783,6 +802,7 @@ impl OpenCell {
         kind: Kind,
         opening: Opening,
     ) -> Result<Self, Error> {
+        opening.arena.check_creation(of)?;
         let staging = staging.as_ref();
         let final_path = final_path.as_ref();
         let opened = Self::made_placed_with_mode_staged_on(
