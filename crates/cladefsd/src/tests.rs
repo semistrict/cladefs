@@ -103,6 +103,47 @@ fn within<T: Send + 'static>(
     finished.recv_timeout(wait)
 }
 
+/// Board 17168. Lose the result of the daemon task after it binds but
+/// before the VM connects, just as a cancelled embedded startup does.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unclaimed_memory_listener_releases_its_cell() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::Duration;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let owner = std::fs::metadata(&root).unwrap();
+    let socket = root.join("mem.sock");
+    control(async {
+        let cell = daemon.create_ephemeral_memory_cell(0, 8 << 20).await.unwrap();
+        let path = host_fs::blocking_async(|| daemon.cell_path(cell)).await.unwrap();
+        let listening = socket.clone();
+        let (ready, bound) = tokio::sync::oneshot::channel();
+        let task = daemon.spawn(async move {
+            let served =
+                daemon.serve_memory_cell(cell, listening, owner.uid(), owner.gid()).await.unwrap();
+            ready.send(()).unwrap();
+            served
+        });
+        bound.await.unwrap();
+        assert!(socket.exists());
+        drop(task);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while socket.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            daemon.embedded_work.done().await;
+            daemon.delete_managed_cell(cell).await.unwrap();
+        })
+        .await
+        .expect("listener retained a cancelled start's cell");
+        assert!(!path.exists());
+    });
+}
+
 /// Board 17167. Disconnect after sizing fails and another request has
 /// claimed the child. Even a rollback that must wait has to finish.
 #[test]
