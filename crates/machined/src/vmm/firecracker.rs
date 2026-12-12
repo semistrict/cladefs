@@ -448,6 +448,7 @@ fn read_snapshot_meta(snapshot_path: &Path) -> Result<SnapshotMeta, Status> {
 
 /// Owned auto-created ephemeral `Kind::Memory` cell and its `ServeMemory` listener handle.
 struct AutoMemCell {
+    memory_work: watch::Receiver<()>,
     cladefs: crate::cladefs::CladefsBackend,
     cell: libcladefs::CellId,
     served: crate::cladefs::ServedMemoryHandle,
@@ -481,6 +482,7 @@ impl AutoMemCell {
     /// reached the daemon. Retry briefly inline, then finish reaping asynchronously past
     /// the 15s deadline so neither the caller blocks for 15s nor the ephemeral memory cell leaks.
     async fn delete_on_start_failure(
+        memory_work: watch::Receiver<()>,
         cladefs: crate::cladefs::CladefsBackend,
         cell: libcladefs::CellId,
     ) {
@@ -488,6 +490,7 @@ impl AutoMemCell {
             Ok(()) => {}
             Err(libcladefs::Errno::EBUSY) => {
                 tokio::spawn(async move {
+                    let _work = memory_work;
                     if let Err(err) =
                         Self::delete_with_retry(&cladefs, cell, 40, Duration::from_millis(500))
                             .await
@@ -509,18 +512,18 @@ impl AutoMemCell {
     /// for its open cell reference to drop, and deletes the ephemeral memory cell on startup
     /// failure (leaving socket unlinking exclusively to the listener thread).
     async fn abort_and_delete(self) {
-        let Self { cladefs, cell, served } = self;
+        let Self { memory_work, cladefs, cell, served } = self;
         if let crate::cladefs::ServedMemoryHandle::Embedded(mut served) = served {
             // `ServedMemory::abort_and_join` joins a short-lived listener thread and cannot panic.
             let _ = tokio::task::spawn_blocking(move || served.abort_and_join()).await;
         }
-        Self::delete_on_start_failure(cladefs, cell).await;
+        Self::delete_on_start_failure(memory_work, cladefs, cell).await;
     }
 
     /// Waits for the `ServeMemory` serving thread to finish after Firecracker exits, then deletes
     /// the ephemeral memory cell.
     async fn join_and_delete(self) {
-        let Self { cladefs, cell, served } = self;
+        let Self { cladefs, cell, served, memory_work: _work } = self;
         let (attempts, interval) = match served {
             crate::cladefs::ServedMemoryHandle::Embedded(mut served) => {
                 // `ServedMemory::join` joins the serving thread after Firecracker exited.
@@ -1033,7 +1036,12 @@ impl Vm {
                         tokio::spawn(async move {
                             match creating.await {
                                 Ok(cell) => {
-                                    AutoMemCell::delete_on_start_failure(backend, cell).await
+                                    AutoMemCell::delete_on_start_failure(
+                                        ctx.memory_work,
+                                        backend,
+                                        cell,
+                                    )
+                                    .await
                                 }
                                 Err(err) => log::debug!("cancelled memory allocation: {err:?}"),
                             }
@@ -1052,20 +1060,34 @@ impl Vm {
                 {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        AutoMemCell::delete_on_start_failure(ctx.cladefs.clone(), mem_cell).await;
+                        AutoMemCell::delete_on_start_failure(
+                            ctx.memory_work,
+                            ctx.cladefs.clone(),
+                            mem_cell,
+                        )
+                        .await;
                         cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(errno_status("serving ephemeral memory cell", e));
                     }
                     Err(cancelled) => {
-                        AutoMemCell::delete_on_start_failure(ctx.cladefs.clone(), mem_cell).await;
+                        AutoMemCell::delete_on_start_failure(
+                            ctx.memory_work,
+                            ctx.cladefs.clone(),
+                            mem_cell,
+                        )
+                        .await;
                         cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(cancelled);
                     }
                 };
-                cleanup.auto_mem =
-                    Some(AutoMemCell { cladefs: ctx.cladefs.clone(), cell: mem_cell, served });
+                cleanup.auto_mem = Some(AutoMemCell {
+                    memory_work: ctx.memory_work.clone(),
+                    cladefs: ctx.cladefs.clone(),
+                    cell: mem_cell,
+                    served,
+                });
             }
         }
 
@@ -1100,20 +1122,13 @@ impl Vm {
         cleanup.jail = Some(jail);
 
         let fc_id = format!("vm-{seq}");
-        let mut child =
-            match or_cancelled(&mut ctx.cancel, spawn_firecracker(&fc_id, spawn_plan, netns_fd))
-                .await
-            {
-                Ok(Ok(c)) => ChildKillOnDrop::new(c),
-                Ok(Err(e)) => {
-                    cleanup.finish(true).await;
-                    return Err(e);
-                }
-                Err(cancelled) => {
-                    cleanup.finish(true).await;
-                    return Err(cancelled);
-                }
-            };
+        let mut child = match spawn_firecracker(&fc_id, spawn_plan, netns_fd, &ctx.cancel).await {
+            Ok(child) => child,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
         let pid = child.as_ref().id();
 
         // Place Firecracker into its own per-VM cgroup v2 leaf BEFORE booting guest memory.
@@ -1600,20 +1615,13 @@ impl Vm {
         cleanup.jail = Some(jail);
 
         let fc_id = format!("vm-{seq}");
-        let mut child =
-            match or_cancelled(&mut ctx.cancel, spawn_firecracker(&fc_id, spawn_plan, netns_fd))
-                .await
-            {
-                Ok(Ok(c)) => ChildKillOnDrop::new(c),
-                Ok(Err(e)) => {
-                    cleanup.finish(true).await;
-                    return Err(e);
-                }
-                Err(cancelled) => {
-                    cleanup.finish(true).await;
-                    return Err(cancelled);
-                }
-            };
+        let mut child = match spawn_firecracker(&fc_id, spawn_plan, netns_fd, &ctx.cancel).await {
+            Ok(child) => child,
+            Err(e) => {
+                cleanup.finish(true).await;
+                return Err(e);
+            }
+        };
         let pid = child.as_ref().id();
 
         let cgroup = match VmCgroup::attach(
@@ -2680,7 +2688,9 @@ impl ChildKillOnDrop {
 impl Drop for ChildKillOnDrop {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            // Last resort if even the task awaiting the spawner disappeared.
             let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -2689,7 +2699,7 @@ struct SpawnRequest {
     fc_id: String,
     jail_plan: JailSpawnPlan,
     netns_fd: Option<Arc<OwnedFd>>,
-    reply: oneshot::Sender<std::io::Result<std::process::Child>>,
+    reply: oneshot::Sender<std::io::Result<ChildKillOnDrop>>,
 }
 
 /// Process-lifetime spawner thread so `PR_SET_PDEATHSIG(SIGKILL)` is tied to a thread that lives
@@ -2715,7 +2725,8 @@ fn firecracker_spawner() -> &'static std::sync::mpsc::Sender<SpawnRequest> {
                         req.jail_plan,
                         req.netns_fd,
                     );
-                    let _ = req.reply.send(res);
+                    // A lost receiver drops the guard, even after send succeeds.
+                    let _ = req.reply.send(res.map(ChildKillOnDrop::new));
                 }
             })
             .expect("spawning machined Firecracker spawner thread");
@@ -2811,15 +2822,34 @@ async fn spawn_firecracker(
     fc_id: &str,
     jail_plan: JailSpawnPlan,
     netns_fd: Option<Arc<OwnedFd>>,
-) -> Result<Child, Status> {
+    cancel: &watch::Receiver<bool>,
+) -> Result<ChildKillOnDrop, Status> {
+    if *cancel.borrow() {
+        return Err(Status::cancelled("machine startup cancelled"));
+    }
     let (reply_tx, reply_rx) = oneshot::channel();
     firecracker_spawner()
         .send(SpawnRequest { fc_id: fc_id.to_owned(), jail_plan, netns_fd, reply: reply_tx })
         .map_err(|_| Status::internal("machined Firecracker spawner thread exited"))?;
-    reply_rx
+    take_spawned(fc_id, cancel, reply_rx).await
+}
+
+/// Once submitted, retain the jail and UID lease until the spawner
+/// answers and a cancelled child has actually been reaped.
+async fn take_spawned(
+    fc_id: &str,
+    cancel: &watch::Receiver<bool>,
+    reply_rx: oneshot::Receiver<std::io::Result<ChildKillOnDrop>>,
+) -> Result<ChildKillOnDrop, Status> {
+    let mut child = reply_rx
         .await
         .map_err(|_| Status::internal("machined Firecracker spawner dropped reply"))?
-        .map_err(|e| Status::internal(format!("spawning isolated Firecracker {fc_id}: {e}")))
+        .map_err(|e| Status::internal(format!("spawning isolated Firecracker {fc_id}: {e}")))?;
+    if *cancel.borrow() {
+        child.kill_and_wait().await;
+        return Err(Status::cancelled("machine startup cancelled"));
+    }
+    Ok(child)
 }
 
 async fn wait_for_socket(api_sock: &Path, child: &mut Child) -> Result<(), Status> {
@@ -2918,4 +2948,25 @@ fn read_fc_log_tail(path: &Path) -> String {
         body = body[cut..].to_owned();
     }
     format!("{prefix}{body}")
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_during_spawn_waits_for_child_reaping() {
+        let (cancel, cancelled) = watch::channel(false);
+        let (reply, spawned) = oneshot::channel();
+        let receiving = take_spawned("test", &cancelled, spawned);
+        tokio::pin!(receiving);
+        assert!(futures::poll!(&mut receiving).is_pending());
+        cancel.send_replace(true);
+        assert!(futures::poll!(&mut receiving).is_pending());
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let process = PathBuf::from(format!("/proc/{}", child.id()));
+        assert!(reply.send(Ok(ChildKillOnDrop::new(child))).is_ok());
+        assert!(matches!(receiving.await, Err(e) if e.code() == Code::Cancelled));
+        assert!(!process.try_exists().unwrap(), "cancelled child is still live or unreaped");
+    }
 }

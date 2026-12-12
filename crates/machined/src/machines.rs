@@ -227,6 +227,9 @@ pub(crate) struct Machines {
     #[cfg(target_os = "linux")]
     uid_pool: Arc<crate::vmm::jail::UidPool>,
     entries: Mutex<Entries>,
+    /// Each Linux start and its deferred memory cleanup owns a receiver.
+    #[cfg(target_os = "linux")]
+    memory_work: watch::Sender<()>,
     /// The next vsock socket's number.
     next_socket: AtomicU32,
 }
@@ -322,6 +325,8 @@ impl Machines {
             #[cfg(target_os = "linux")]
             uid_pool,
             entries: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            memory_work: watch::channel(()).0,
             next_socket: AtomicU32::new(1),
         })
     }
@@ -354,6 +359,8 @@ impl Machines {
             allow_ungoverned_cgroup: self.allow_ungoverned_cgroup,
             #[cfg(target_os = "linux")]
             uid_pool: Arc::clone(&self.uid_pool),
+            #[cfg(target_os = "linux")]
+            memory_work: self.memory_work.subscribe(),
             cancel,
         })
     }
@@ -784,6 +791,9 @@ impl Machines {
             futures::future::join_all(draining_restores),
         )
         .await;
+        // No new starts or restores can register after their turns drain.
+        #[cfg(target_os = "linux")]
+        self.memory_work.closed().await;
     }
 }
 
@@ -815,6 +825,8 @@ mod tests {
         let (cancel, started) = watch::channel(false);
         *lock(&entry.starting_cancel) = Some(cancel);
         let restore = machines.reserve_restore("restoring").unwrap();
+        #[cfg(target_os = "linux")]
+        let deferred_delete = machines.memory_work.subscribe();
         let close = machines.close();
         tokio::pin!(close);
         assert!(futures::poll!(&mut close).is_pending());
@@ -823,6 +835,11 @@ mod tests {
         assert!(futures::poll!(&mut close).is_pending());
         assert!(machines.reserve_restore("late").is_err());
         drop(restore);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(futures::poll!(&mut close).is_pending());
+            drop(deferred_delete);
+        }
         close.await;
         assert!(*entry.deleted.borrow());
     }

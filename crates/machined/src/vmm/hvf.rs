@@ -253,17 +253,9 @@ impl Vm {
                 return Err(Status::internal("spawned helper exited before reporting its PID"));
             }
             let sock = per_vm_cladefs_socket(&vsock_socket);
-            let serving = daemon.serve_vm_cells(grants, &sock, None, None, Some(pid));
-            let served = tokio::select! {
-                result = serving => Some(result),
-                _ = cancel.wait_for(|&c| c) => None,
-            };
-            let Some(served) = served else {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(Status::cancelled("machine startup cancelled"));
-            };
-            match served {
+            // Keep the PID reserved until a pending bind yields its guard.
+            // The cancellable write below closes that guard before reaping.
+            match daemon.serve_vm_cells(grants, &sock, None, None, Some(pid)).await {
                 Ok(guard) => {
                     start.cladefs_socket = sock.to_string_lossy().into_owned();
                     Some(guard)
@@ -547,7 +539,8 @@ impl Vm {
         // Include lock acquisition and the write. A late reply could describe
         // a successful pause or release, so an ambiguous timeout stops the VM.
         let bound = match &kind {
-            command::Kind::Snapshot(_) => Duration::from_secs(120),
+            // Persist alone gets 120s after writing the state and private pages.
+            command::Kind::Snapshot(_) => Duration::from_secs(180),
             _ => Duration::from_secs(30),
         };
         self.command_within(kind, bound).await
@@ -559,11 +552,18 @@ impl Vm {
         bound: Duration,
     ) -> Result<Option<wire::SnapshotReply>, Status> {
         let id = self.next_cmd.fetch_add(1, Ordering::Relaxed);
-        match tokio::time::timeout(bound, self.exchange(id, kind)).await {
+        let snapshot = matches!(kind, command::Kind::Snapshot(_));
+        let mut written = false;
+        match tokio::time::timeout(bound, self.exchange(id, kind, &mut written)).await {
             Ok(result) => result,
             Err(_) => {
                 self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-                self.stop();
+                // A complete snapshot command leaves the machine paused.
+                // The helper serializes later commands behind it. A partial
+                // write, however, leaves the command stream unusable.
+                if !snapshot || !written {
+                    self.stop();
+                }
                 Err(Status::deadline_exceeded("machine helper command timed out"))
             }
         }
@@ -573,6 +573,7 @@ impl Vm {
         &self,
         id: u64,
         kind: command::Kind,
+        written: &mut bool,
     ) -> Result<Option<wire::SnapshotReply>, Status> {
         let (tx, rx) = oneshot::channel();
         self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
@@ -590,6 +591,7 @@ impl Vm {
             self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(Status::failed_precondition(format!("machine helper unavailable: {e}")));
         }
+        *written = true;
         let reply = rx.await.map_err(|_| {
             Status::failed_precondition("the machine's helper exited while handling the request")
         })?;
@@ -706,6 +708,14 @@ mod tests {
             stop_grace: Duration::from_millis(10),
             kill_grace: Duration::from_millis(10),
         };
+        // A slow snapshot on a paused VM can finish after the caller's
+        // deadline. Its late reply must not stop or resume the guest.
+        let snapshot = command::Kind::Snapshot(wire::SnapshotCmd::default());
+        let err = vm.command_within(snapshot, Duration::from_millis(10)).await.unwrap_err();
+        assert_eq!(err.code(), Code::DeadlineExceeded);
+        assert!(!vm.shared.stop_requested.load(Ordering::Acquire));
+        assert!(vm.shared.pending.lock().unwrap().is_empty());
+
         // Even the cooperative Stop cannot write while this lock is held.
         let _blocked_write = vm.shared.to.lock().await;
         tokio::time::timeout(Duration::from_secs(2), async {
