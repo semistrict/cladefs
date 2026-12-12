@@ -1514,8 +1514,7 @@ pub(super) struct New {
 }
 
 /// The cell at `path` on `daemon`, made as `new` says if given and it doesn't exist, keeping it in
-/// the daemon's bucket, and its own extents' pages in `arena`, which it holds, or in the default
-/// arena, without one ([`OpenCell::open_in`]).
+/// the daemon's bucket, and its own extents' pages in `arena`, which it holds.
 ///
 /// Its future boxed, made in a frame of its own (board 16360): an opening's future holds a cell's
 /// whole take and recovery, and each place awaiting it inline held it in its poll's frame too, in
@@ -1525,9 +1524,9 @@ pub(super) fn open_cell_at<'a>(
     daemon: &'a Arc<Daemon>,
     path: &'a Path,
     new: Option<New>,
-    arena: Option<&Arc<Arena>>,
+    arena: &Arc<Arena>,
 ) -> futures::future::BoxFuture<'a, Result<OpenCell, Errno>> {
-    let arena = arena.cloned();
+    let arena = arena.clone();
     Box::pin(opened_at(daemon, path, new, arena, false))
 }
 
@@ -1540,9 +1539,9 @@ pub(super) fn open_cell_around_cache_at<'a>(
     daemon: &'a Arc<Daemon>,
     path: &'a Path,
     new: Option<New>,
-    arena: Option<&Arc<Arena>>,
+    arena: &Arc<Arena>,
 ) -> futures::future::BoxFuture<'a, Result<OpenCell, Errno>> {
-    let arena = arena.cloned();
+    let arena = arena.clone();
     Box::pin(opened_at(daemon, path, new, arena, true))
 }
 
@@ -1551,11 +1550,15 @@ async fn opened_at(
     daemon: &Arc<Daemon>,
     path: &Path,
     new: Option<New>,
-    arena: Option<Arc<Arena>>,
+    arena: Arc<Arena>,
     around_cache: bool,
 ) -> Result<OpenCell, Errno> {
     attached(daemon, path, async |keeping| {
-        let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(arena);
+        let opening = Opening::keeping_on(
+            daemon.host.clone(),
+            keeping,
+            cladefs_core::ArenaChoice::Tenant(arena),
+        );
         let opening = match around_cache {
             true => opening.reading_around_cache(),
             false => opening,
@@ -1808,7 +1811,12 @@ async fn keeping_for_cell(
 /// (board 14314, review 487 #3072).
 async fn open_here_detailed(daemon: &Arc<Daemon>, path: &Path) -> Result<OpenCell, CellError> {
     attached_detailed(daemon, path, async |keeping| {
-        let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+        let opening = Opening::keeping_on(
+            daemon.host.clone(),
+            keeping,
+            cladefs_core::ArenaChoice::BypassCache,
+        )
+        .guest(false);
         OpenCell::open_with(path, opening).await
     })
     .await
@@ -1831,7 +1839,12 @@ async fn inspect_closed(
         let _cleanup = cleanup;
         let _hold = hold;
         attached_detailed(&daemon_bg, &path_bg, async |keeping| {
-            let opening = Opening::keeping_on(daemon_bg.host.clone(), keeping).guest(false);
+            let opening = Opening::keeping_on(
+                daemon_bg.host.clone(),
+                keeping,
+                cladefs_core::ArenaChoice::BypassCache,
+            )
+            .guest(false);
             opening.inspect(&path_bg).await
         })
         .await
@@ -2082,7 +2095,11 @@ pub(super) async fn take_disk_cell_open(
     let open_cell = attached_detailed_for(daemon, final_path, Some(cell), None, async |keeping| {
         let interval = upload_interval.unwrap_or(keeping.interval);
         let keeping = local_cell::upload::Options { interval, fsync, force_drop_wal, ..keeping };
-        let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(Some(arena));
+        let opening = Opening::keeping_on(
+            daemon.host.clone(),
+            keeping,
+            cladefs_core::ArenaChoice::Tenant(arena),
+        );
         OpenCell::create_placed_open_staged_on(
             staging,
             final_path,
@@ -2279,7 +2296,12 @@ async fn take_cell_detailed(
         Ok(None) | Err(_) => None,
     });
     attached_detailed_for(daemon, path, Some(cell), head_wal_hint, |keeping| {
-        let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+        let opening = Opening::keeping_on(
+            daemon.host.clone(),
+            keeping,
+            cladefs_core::ArenaChoice::BypassCache,
+        )
+        .guest(false);
         Box::pin(OpenCell::take_with_head(path, (capacity, cell, None), opening, initial_head))
     })
     .await
@@ -2896,7 +2918,12 @@ pub(super) async fn fork_local_with_fsync(
         fail::fail_point!("cladefsd::fork_kept", |_| Err(Errno::ENOSPC.into()));
         let opened = attached_detailed(daemon, &path, async |keeping| {
             let keeping = local_cell::upload::Options { fsync, ..keeping };
-            let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+            let opening = Opening::keeping_on(
+                daemon.host.clone(),
+                keeping,
+                cladefs_core::ArenaChoice::BypassCache,
+            )
+            .guest(false);
             kept.open_cell.fork_local(&path, (child, token), opening).await
         })
         .await?;
@@ -3577,7 +3604,12 @@ async fn fork_live_local_held(
             !blocking(move || host_fs::exists(&at).map_err(|err| stat_failed(&at, err))).await?;
         let opened = attached_detailed(daemon, &path, async |keeping| {
             let keeping = local_cell::upload::Options { fsync, ..keeping };
-            let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+            let opening = Opening::keeping_on(
+                daemon.host.clone(),
+                keeping,
+                cladefs_core::ArenaChoice::BypassCache,
+            )
+            .guest(false);
             held.open_cell.fork_live_local(&path, (child, token), live, opening).await
         })
         .await;
@@ -5913,7 +5945,12 @@ pub(super) async fn set_fsync_wal(daemon: &Arc<Daemon>, path: PathBuf) -> Result
     let open_cell = attached_detailed(daemon, &path, async |keeping| {
         let keeping =
             local_cell::upload::Options { fsync: bucket_cell::layout::Fsync::Wal, ..keeping };
-        let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+        let opening = Opening::keeping_on(
+            daemon.host.clone(),
+            keeping,
+            cladefs_core::ArenaChoice::BypassCache,
+        )
+        .guest(false);
         OpenCell::open_with(&path, opening).await
     })
     .await?;
@@ -6162,8 +6199,12 @@ async fn drain_recovered_wal_cells(
                             require_wal: Some(wal.id()),
                             ..keeping
                         };
-                        let opening =
-                            Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+                        let opening = Opening::keeping_on(
+                            daemon.host.clone(),
+                            keeping,
+                            cladefs_core::ArenaChoice::BypassCache,
+                        )
+                        .guest(false);
                         OpenCell::open_with(&path, opening).await
                     },
                 )
@@ -6268,7 +6309,12 @@ async fn drain_recovered_wal_cells(
                         require_wal: Some(wal.id()),
                         ..keeping
                     };
-                    let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
+                    let opening = Opening::keeping_on(
+                        daemon.host.clone(),
+                        keeping,
+                        cladefs_core::ArenaChoice::BypassCache,
+                    )
+                    .guest(false);
                     Box::pin(OpenCell::take_with_head(
                         &drain_dir,
                         (drain_capacity, cell_id, drain_token),
