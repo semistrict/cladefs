@@ -554,7 +554,8 @@ pub fn write_all_interruptible(
 fn truncated_and_misdeclared_frames_are_refused() {
     let mut frame = [10, 0, 0, 0, 100, 255, 255, 1, 0, b'x'];
     for end in 0..frame.len() {
-        assert!(Cursor::from_frame(&frame[..end]).is_err());
+        let prefix = frame.get(..end).unwrap();
+        assert!(Cursor::from_frame(prefix).is_err());
     }
     let (_, tag, mut body) = Cursor::from_frame(&frame).unwrap();
     assert_eq!(tag, u16::MAX);

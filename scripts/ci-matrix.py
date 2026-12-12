@@ -238,6 +238,8 @@ def compute(event, files):
             "scripts",
             packages="coccinelle" if need_cocci else "",
             cache_key="scripts",
+            # The subsystem query follows the gofer VM test's data edge into //gpl.
+            submodules=True,
             skip_cocci=not need_cocci,
             skip_firecracker_lock=True,
         ))
