@@ -55,6 +55,8 @@ pub struct GoferVmConfig {
     pub dax_private_mib: u64,
     pub read_only: bool,
     pub vsock_port: u32,
+    #[cfg(test)]
+    pub(crate) init_ficlones: Vec<(String, String)>,
 }
 
 impl GoferVmConfig {
@@ -68,6 +70,8 @@ impl GoferVmConfig {
             dax_private_mib: DEFAULT_DAX_PRIVATE_MIB,
             read_only: false,
             vsock_port: DEFAULT_VSOCK_PORT,
+            #[cfg(test)]
+            init_ficlones: Vec::new(),
         }
     }
 }
@@ -158,10 +162,26 @@ impl GoferVm {
         } else {
             vm_cfg.initrd = Some(build_pid1_initrd_cpio(&bin_bytes)?);
             let ro_flag = if cfg.read_only { " --read-only" } else { "" };
-            vm_cfg.cmdline = Some(format!(
+            let cmdline = format!(
                 "console=hvc0 rdinit=/init -- --init-xfs /dev/kwdax0 --root /mnt/cell --vsock {} --shared-session{ro_flag}",
                 cfg.vsock_port
-            ));
+            );
+            #[cfg(test)]
+            let cmdline = {
+                let mut cmdline = cmdline;
+                for (src, dst) in &cfg.init_ficlones {
+                    assert!(
+                        !src.is_empty()
+                            && !dst.is_empty()
+                            && !src.contains([' ', ':', '/'])
+                            && !dst.contains([' ', ':', '/']),
+                        "invalid test init_ficlone spec {src}:{dst}"
+                    );
+                    cmdline.push_str(&format!(" --ficlone {src}:{dst}"));
+                }
+                cmdline
+            };
+            vm_cfg.cmdline = Some(cmdline);
             let sig = Arc::clone(&ready_signal);
             vm_cfg.console_sink = Some(Arc::new(move |chunk| sig.push(chunk)));
         }
@@ -1266,77 +1286,67 @@ mod tests {
         assert_eq!(Cursor::new(&body).u64().unwrap(), 4096);
     }
 
-    /// Populates `xfs_img` via a loopback mount with real `cp --reflink=always` files:
+    /// Formats `xfs_img` unprivileged via `mkfs.xfs -p <proto>` with base files:
     /// - `src`: 64 KiB (`0x11`)
-    /// - `adj`: reflink of `src` (64 KiB shared `0x11`) + 64 KiB unshared tail (`0x22`)
     /// - `peer`: 128 KiB (`0x33`)
-    /// - `b`: reflink of `peer` (128 KiB shared `0x33`)
     /// - `plain`: 64 KiB (`0x44`, never reflinked)
     ///
-    /// Returns `None` when loop mounting is unavailable (e.g. unprivileged Bazel sandbox).
-    fn populate_reflinked_xfs_image(
+    /// No root, `sudo`, or loopback mount is required; reflinks (`adj` <- `src`, `b` <- `peer`)
+    /// are created inside the `unkernel` DAX XFS guest via `--ficlone` in a seed boot.
+    fn format_xfs_with_base_files(
+        mkfs_xfs: &str,
+        dir: &std::path::Path,
         xfs_img: &std::path::Path,
-        mnt: &std::path::Path,
-    ) -> Option<()> {
-        std::fs::create_dir_all(mnt).unwrap();
-        let script = r#"
-set -eu
-IMG="$1"
-MNT="$2"
-mount -o loop "$IMG" "$MNT"
-trap 'umount "$MNT" 2>/dev/null || true' EXIT
-python3 - "$MNT" <<'PY'
-import os, subprocess, sys
-mnt = sys.argv[1]
-with open(os.path.join(mnt, "src"), "wb") as f:
-    f.write(b"\x11" * (16 * 4096))
-subprocess.run(["cp", "--reflink=always", os.path.join(mnt, "src"), os.path.join(mnt, "adj")], check=True)
-with open(os.path.join(mnt, "adj"), "r+b") as f:
-    f.seek(16 * 4096)
-    f.write(b"\x22" * (16 * 4096))
-with open(os.path.join(mnt, "peer"), "wb") as f:
-    f.write(b"\x33" * (32 * 4096))
-subprocess.run(["cp", "--reflink=always", os.path.join(mnt, "peer"), os.path.join(mnt, "b")], check=True)
-with open(os.path.join(mnt, "plain"), "wb") as f:
-    f.write(b"\x44" * (16 * 4096))
-for name in ("src", "adj", "peer", "b", "plain"):
-    os.chmod(os.path.join(mnt, name), 0o666)
-PY
-sync
-"#;
-        // SAFETY: `geteuid` has no preconditions or side effects.
-        let is_root = unsafe { libc::geteuid() == 0 };
-        let mut cmd = if is_root {
-            let mut c = Command::new("sh");
-            c.args(["-c", script, "populate-reflink"]);
-            c
-        } else if Command::new("sudo").args(["-n", "true"]).status().is_ok_and(|s| s.success()) {
-            let mut c = Command::new("sudo");
-            c.args(["-n", "sh", "-c", script, "populate-reflink"]);
-            c
-        } else {
-            return None;
-        };
-        let out = cmd.arg(xfs_img).arg(mnt).output().ok()?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("Operation not permitted")
-                || stderr.contains("Permission denied")
-                || stderr.contains("failed to setup loop device")
-            {
-                return None;
-            }
-            panic!(
-                "populating reflinked XFS image failed ({}): stdout={} stderr={stderr}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
+    ) {
+        let src_host = dir.path_join_write("seed_src", 16 * 4096, 0x11);
+        let peer_host = dir.path_join_write("seed_peer", 32 * 4096, 0x33);
+        let plain_host = dir.path_join_write("seed_plain", 16 * 4096, 0x44);
+        let proto = dir.join("seed.proto");
+        let proto_text = format!(
+            "/\n0 0\nd--755 0 0\npeer ---666 0 0 {}\nplain ---666 0 0 {}\nsrc ---666 0 0 {}\n$\n",
+            peer_host.display(),
+            plain_host.display(),
+            src_host.display(),
+        );
+        std::fs::write(&proto, proto_text).unwrap();
+        let out = Command::new(mkfs_xfs)
+            .args(["-q", "-b", "size=4096", "-p"])
+            .arg(&proto)
+            .arg(xfs_img)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "mkfs.xfs -p failed ({}): stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    trait SeedDirExt {
+        fn path_join_write(&self, name: &str, len: usize, fill: u8) -> PathBuf;
+    }
+
+    impl SeedDirExt for std::path::Path {
+        fn path_join_write(&self, name: &str, len: usize, fill: u8) -> PathBuf {
+            let p = self.join(name);
+            assert!(
+                !p.to_str().unwrap().chars().any(char::is_whitespace),
+                "tempdir path contains whitespace unsupported by mkfs.xfs -p: {}",
+                p.display()
             );
+            std::fs::write(&p, vec![fill; len]).unwrap();
+            p
         }
-        Some(())
     }
 
     /// End-to-end verification against real Linux 7.3.4 `unkernel` DAX XFS (`reflink=1`,
-    /// `-o dax=always`) + `cladefs-lisafsd` + host `FiemapInterceptChannel` (review #1059 #5743):
+    /// `-o dax=always`) + `cladefs-lisafsd` + host `FiemapInterceptChannel` (review #1059 #5743,
+    /// review #1062 #5751):
+    /// - Runs 100% unprivileged (no root/sudo/loop mount): `mkfs.xfs -p` populates `src`, `peer`,
+    ///   and `plain`, and a seed `unkernel` boot performs real `FICLONE` ioctls (`src -> adj`,
+    ///   `peer -> b`) on DAX XFS and appends an unshared tail to `adj`.
     /// - CoW overwrite on a shared extent invalidates host FIEMAP cache and leaves the source file
     ///   intact.
     /// - Subsequent overwrite on an adjacent UNSHARED extent of the same file (covered by XFS's
@@ -1348,15 +1358,15 @@ sync
     /// - All CoW writes persist across `fsync` + unmount + read-only reopen with host DAX bypass.
     #[test]
     fn gofer_vm_reflink_cow_fiemap_e2e() {
-        let required = std::env::var("CLADEFS_REQUIRE_GOFER_REFLINK_E2E").as_deref() == Ok("1");
+        let required = std::env::var("CLADEFS_REQUIRE_GOFER_E2E").as_deref() == Ok("1");
         if !v8_wasm::is_available() {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_REFLINK_E2E=1 but v8_wasm is not linked");
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but v8_wasm is not linked");
             return;
         }
         let Some((kernel, initrd, lisafsd_bin)) = resolve_unkernel_artifacts() else {
             assert!(
                 !required,
-                "CLADEFS_REQUIRE_GOFER_REFLINK_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
+                "CLADEFS_REQUIRE_GOFER_E2E=1 but unkernel DAX kernel or cladefs-lisafsd not found"
             );
             return;
         };
@@ -1364,7 +1374,7 @@ sync
             .into_iter()
             .find(|bin| Command::new(bin).arg("-V").output().is_ok());
         let Some(mkfs_xfs) = mkfs_xfs else {
-            assert!(!required, "CLADEFS_REQUIRE_GOFER_REFLINK_E2E=1 but mkfs.xfs not installed");
+            assert!(!required, "CLADEFS_REQUIRE_GOFER_E2E=1 but mkfs.xfs not installed");
             return;
         };
 
@@ -1374,27 +1384,59 @@ sync
         let f = std::fs::File::create(&xfs_img).unwrap();
         f.set_len(disk_size).unwrap();
         drop(f);
-        let status =
-            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
-        assert!(status.success(), "mkfs.xfs failed: {status}");
-
-        let mnt = dir.path().join("mnt");
-        if populate_reflinked_xfs_image(&xfs_img, &mnt).is_none() {
-            assert!(
-                !required,
-                "CLADEFS_REQUIRE_GOFER_REFLINK_E2E=1 but loopback mount requires root or passwordless sudo"
-            );
-            eprintln!(
-                "skipping gofer_vm_reflink_cow_fiemap_e2e: loopback mount requires root or passwordless sudo"
-            );
-            return;
-        }
+        format_xfs_with_base_files(mkfs_xfs, dir.path(), &xfs_img);
 
         let vm_sock = crate::test_vm_socket();
         let cell_id = seed_xfs_image_into_cell(vm_sock, &xfs_img, disk_size, disk_size);
+        let cache_path = dir.path().join("reflink-unkernel.v8cache");
+
+        // 0. Seed boot: create real `FICLONE` reflinks (`src -> adj`, `peer -> b`) inside Linux
+        //    7.3.4 `unkernel` DAX XFS, append 64 KiB of unshared `0x22` to `adj`, fsync, and
+        //    cleanly unmount so boot #1 starts with a fresh `MountCowState` and clean XFS mount.
+        {
+            let mut seed_cfg = GoferVmConfig::new(kernel.clone(), lisafsd_bin.clone());
+            // Always use PID 1 `--init-xfs` mode for `--ficlone` seeding.
+            seed_cfg.initrd = None;
+            seed_cfg.wasm_cache = Some(cache_path.clone());
+            seed_cfg.init_ficlones =
+                vec![("src".to_owned(), "adj".to_owned()), ("peer".to_owned(), "b".to_owned())];
+            let seed_vm = GoferVm::start_external(vm_sock, cell_id, &seed_cfg).unwrap();
+
+            let backend = seed_vm.rpc_backend();
+            let sock_path = dir.path().join("gofer-reflink-seed.sock");
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_s = Arc::clone(&stop);
+            let srv = std::thread::spawn(move || {
+                serve_unix_listener(OwnedFd::from(listener), backend, stop_s).unwrap();
+            });
+
+            let mut client = UnixStream::connect(&sock_path).unwrap();
+            let (mid, body) = send_lisafs_sock(&mut client, MID_MOUNT, &[]);
+            assert_eq!(mid, MID_MOUNT);
+            let root_fd = MountResp::decode(&mut Cursor::new(&body)).unwrap().root.control_fd;
+            let adj_fd = lisafs_walk_open(&mut client, root_fd, b"adj", libc::O_RDWR as u32);
+            for page in 16u64..32 {
+                lisafs_pwrite_page(&mut client, adj_fd, page * 4096, 0x22);
+            }
+            let mut w = Writer::new();
+            w.fd_array(&[adj_fd]).unwrap();
+            let (mid, _) = send_lisafs_sock(&mut client, MID_FSYNC, w.as_slice());
+            assert_eq!(mid, MID_FSYNC);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cache_path.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(client);
+            stop.store(true, Ordering::Release);
+            srv.join().unwrap();
+            seed_vm.stop().unwrap();
+        }
 
         let mut vm_cfg = GoferVmConfig::new(kernel, lisafsd_bin);
         vm_cfg.initrd = initrd;
+        vm_cfg.wasm_cache = Some(cache_path);
 
         // 1. RW boot with real reflinked files: drive all CoW-fork + reconnect scenarios.
         {
@@ -1474,9 +1516,9 @@ sync
                 let stats = backend_stats.last_fiemap_stats().expect("fiemap bypass enabled");
                 eprintln!("gofer_vm reflink E2E conn1 stats: {stats:?}");
                 assert!(stats.pread_bypass_hits >= 5, "expected host bypass hits, got {stats:?}");
-                assert!(
-                    stats.pwrite_inplace_preserved >= 1,
-                    "expected proven-unshared `plain` overwrite to preserve cache, got {stats:?}"
+                assert_eq!(
+                    stats.pwrite_inplace_preserved, 1,
+                    "expected only proven-unshared `plain` overwrite to preserve cache (not `adj` or `b`), got {stats:?}"
                 );
             }
 
