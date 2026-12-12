@@ -52,3 +52,16 @@ UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
    # Clean unmount:
    umount /tmp/mnt
    ```
+
+## Checking menu bar windows across Spaces
+
+Repeat this check for **Settings…**, **Mount Image or Cell…** and, with the service running,
+**New Cell…**. Leave the forms unsaved.
+
+1. Open the window from the status menu on a desktop. Enter a recognizable value in a text field.
+2. Take another app full screen. Reveal the menu bar and choose the same CladeFS command.
+3. After the Space transition settles, check that the same form is in front, the value remains,
+   and the full-screen app is still visible behind it. Checking only the window title misses
+   a window left on a different desktop.
+4. Click the other app to check that the form can go behind it. Reopen the form from the menu,
+   close it with the red close button, then reopen it again and check that the draft is gone.

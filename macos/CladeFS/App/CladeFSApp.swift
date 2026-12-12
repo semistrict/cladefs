@@ -741,11 +741,16 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
     private var windows: [Dialog: NSWindow] = [:]
 
     private func show<Content: View>(_ dialog: Dialog, content: (WindowActions) -> Content) {
-        NSApp.activate()
-        if let window = windows[dialog] {
-            window.makeKeyAndOrderFront(nil)
-            return
-        }
+        let window = windows[dialog] ?? makeWindow(dialog, content: content)
+        // A status item can be invoked while another app owns the active Space.
+        // Raise only this window, without leaving it floating above other apps.
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+    }
+
+    private func makeWindow<Content: View>(_ dialog: Dialog, content: (WindowActions) -> Content) -> NSWindow {
         let actions = WindowActions()
         let hosting = NSHostingController(rootView: content(actions))
         let window = NSWindow(contentViewController: hosting)
@@ -753,11 +758,12 @@ final class CladeFSModel: NSObject, NSWindowDelegate {
         actions.window = window
         window.title = dialog.rawValue
         window.styleMask = [.titled, .closable]
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.isReleasedWhenClosed = false
         window.delegate = self
         windows[dialog] = window
         window.center()
-        window.makeKeyAndOrderFront(nil)
+        return window
     }
 
     func windowWillClose(_ notification: Notification) {
