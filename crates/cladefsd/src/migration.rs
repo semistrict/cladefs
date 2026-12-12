@@ -2486,9 +2486,8 @@ pub(super) mod target {
         Release,
     }
 
-    /// Notes, durably, the cell migration `migration`, accepted, took as taken (caller holds
-    /// `taking(child)`): returns `(taken, from_receiving)` where `from_receiving` is true when the
-    /// journal entry still named `Migrating::Receiving { id: migration }`.
+    /// Validate a retried acceptance under `taking(child)`. Preserve the
+    /// receiving state until the promotion transfer and durable note succeed.
     /// - Returns `Ok(None)` if the cell departed, moved to another migration, or was already
     ///   promoted to bucket-backed on disk (`host_ephemeral == Ok(false)`).
     /// - For [`NotePurpose::FinishAccepted`], returns `Err(Status::unavailable)` if the cell's
@@ -2507,7 +2506,7 @@ pub(super) mod target {
         child: CellId,
         migration: u64,
         purpose: NotePurpose,
-    ) -> Result<Option<(Entry, bool)>, Status> {
+    ) -> Result<Option<Entry>, Status> {
         let Some(entry) = host.entry(child).await.map_err(journal)? else {
             daemon.migrations.clear_verified_accepted(migration, child);
             return Ok(None);
@@ -2614,10 +2613,7 @@ pub(super) mod target {
                 }
             }
         }
-        let taken = Entry { migrating: None, ..entry };
-        host.note(&taken).await.map_err(|err| status("noting the cell", err))?;
-        daemon.migrations.note_verified_accepted(migration, child);
-        Ok(Some((taken, from_receiving)))
+        Ok(Some(entry))
     }
 
     /// Notes migration `migration` heard of now (board 5734, board 11653). Never revives a
@@ -3645,8 +3641,7 @@ pub(super) mod target {
                 .await?;
             return Ok(false);
         }
-        let into = entry.path.clone();
-        let into_for_move = into.clone();
+        let into_for_move = entry.path.clone();
         // Its staging directory closed before it goes into place, its footprint the cell's.
         // Rename precedes `host.accept` without writing a target-side `migrating` file because
         // prior builds' post-accept recovery (`retire_if_stale` / `noted_taken`) neither removes
@@ -3667,11 +3662,10 @@ pub(super) mod target {
         cladefs_core::faults::crashpoint!("migration::renamed");
         // Its reference written again before it is accepted (`targetRefersFirst`): a restart since
         // its prepare may have retired it, its entry's removal failing after (board 5721).
-        let taken = Entry { migrating: None, ..entry };
-        let bucket = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &taken.bucket)
+        let bucket = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &entry.bucket)
             .await
             .map_err(|err| status("its bucket", err))?;
-        let (origin, child) = (taken.origin, taken.child);
+        let (origin, child) = (entry.origin, entry.child);
         let referring =
             bucket_cell::lifecycle::refer_ephemeral(&*bucket, origin, host.incarnation(), child);
         match tokio::time::timeout(BUCKET_BOUND, referring).await {
@@ -3680,68 +3674,81 @@ pub(super) mod target {
                 return Err(Status::unavailable(format!("referring to {origin:?} timed out")));
             }
         }
-        let incarnation = host.incarnation();
         fail::fail_point!("migration::accepting");
-        host.accept(migration, taken.child)
-            .await
-            .map_err(|err| status("remembering it accepted", err))?;
-        // Once acceptance is durable, clear renewable state immediately so a post-accept
-        // noting or promotion-transfer failure cannot leave `renew` succeeding (review 337
-        // #2010).
-        daemon.migrations.prepared.lock().unwrap().remove(&migration);
-        daemon.migrations.heard.lock().unwrap().remove(&migration);
-        fail::fail_point!("migration::noting_taken", |_| {
-            Err(status("noting the cell", "failpoint migration::noting_taken"))
-        });
-        if bucket_cell::buggify_fault!("migration::noting_taken_err", 0.10) {
-            return Err(status("noting the cell", "buggify: migration::noting_taken"));
-        }
-        host.note(&taken).await.map_err(|err| status("noting the cell", err))?;
-        daemon.migrations.note_verified_accepted(migration, taken.child);
-        // Transfer any staged `Head::promoting` ownership ONLY AFTER `host.accept` succeeds so a
-        // refused or failed acceptance never leaves the destination owning a live source cell's
-        // staged head; retries after a post-accept timeout finish transfer in the `accepted_before`
-        // branch above (board 15127 #1272, board 15163 / review 246 finding 1318).
-        let transferring = bucket_cell::lifecycle::transfer_promotion(&*bucket, child, incarnation);
-        match tokio::time::timeout(BUCKET_BOUND, transferring).await {
-            Ok(transferred) => {
-                transferred.map_err(|err| status("transferring staged promotion", err))?
-            }
-            Err(_) => {
-                return Err(Status::unavailable(format!(
-                    "transferring staged promotion for {child} timed out"
-                )));
-            }
-        }
-        complete_accepted(&daemon, migration, child, Some(into), true, true);
+        finalize_accepted_held(&daemon, &host, migration, child, Acceptance::Verified(entry))
+            .await?;
         Ok(true)
     }
 
-    /// Post-acceptance completion shared by `take_over`, `finish_accepted`, and
-    /// `refuse`-already-accepted (board 15206, review 352 #2072, review 354 #2086, review 355
-    /// #2093): registers `register_path` in the disk pool when provided, clears target-side
-    /// migration staging state, and records acceptance. Only updates the cell-wide
-    /// `WaitEphemeralHandOver(cell, 0)` outcome when `update_cell_outcome` is true and the
-    /// migration is explicitly proved current (`was_active`, `latest == migration`, or
-    /// `from_receiving`).
+    enum Acceptance {
+        /// The just-verified directory was renamed under both holds. Do not
+        /// scan all live segments again within the hand-over deadline.
+        Verified(Entry),
+        Retry(NotePurpose),
+    }
+
+    /// The sole transition from durable acceptance to a live cell. Caller
+    /// holds taking(child) throughout, including on refusal and release.
+    async fn finalize_accepted_held(
+        daemon: &Daemon,
+        host: &ephemeral_host::Host,
+        migration: u64,
+        child: CellId,
+        acceptance: Acceptance,
+    ) -> Result<(), Status> {
+        // Redo the directory sync on retry before changing the journal.
+        host.accept(migration, child)
+            .await
+            .map_err(|err| status("remembering it accepted", err))?;
+        // Never permit renew after acceptance, even when the next step fails.
+        forget(daemon, migration);
+        let entry = match acceptance {
+            Acceptance::Verified(entry) => {
+                fail::fail_point!("migration::noting_taken", |_| {
+                    Err(status("noting the cell", "failpoint migration::noting_taken"))
+                });
+                if bucket_cell::buggify_fault!("migration::noting_taken_err", 0.10) {
+                    return Err(status("noting the cell", "buggify: migration::noting_taken"));
+                }
+                entry
+            }
+            Acceptance::Retry(purpose) => {
+                let Some(entry) = note_taken_held(daemon, host, child, migration, purpose).await?
+                else {
+                    // Historical acceptance must never register a departed
+                    // cell or overwrite a newer cell-wide outcome.
+                    if purpose == NotePurpose::FinishAccepted {
+                        daemon.migrations.note_incoming_accepted(migration, child, false, false);
+                    }
+                    return Ok(());
+                };
+                entry
+            }
+        };
+        let from_receiving = entry.receiving().is_some();
+        let transferred = host.take_accepted(entry).await.map_err(|err| {
+            if err.is::<tokio::time::error::Elapsed>() {
+                Status::unavailable(format!("transferring staged promotion for {child} timed out"))
+            } else {
+                status("taking accepted cell", err)
+            }
+        })?;
+        complete_accepted(daemon, migration, transferred, from_receiving);
+        Ok(())
+    }
+
     fn complete_accepted(
         daemon: &Daemon,
         migration: u64,
-        child: CellId,
-        register_path: Option<PathBuf>,
-        update_cell_outcome: bool,
+        transferred: ephemeral_host::PromotionTransferred,
         from_receiving: bool,
     ) {
-        if let (Some(pool), Some(path)) = (daemon.disk_pool(), register_path) {
-            pool.register_cell(child, path);
+        let taken = transferred.into_entry();
+        daemon.migrations.note_verified_accepted(migration, taken.child);
+        if let Some(pool) = daemon.disk_pool() {
+            pool.register_cell(taken.child, taken.path);
         }
-        forget(daemon, migration);
-        daemon.migrations.note_incoming_accepted(
-            migration,
-            child,
-            update_cell_outcome,
-            from_receiving,
-        );
+        daemon.migrations.note_incoming_accepted(migration, taken.child, true, from_receiving);
     }
 
     /// Removes any files in `staged` not named in `files`: segments pre-copied in an earlier round
@@ -3826,47 +3833,18 @@ pub(super) mod target {
         // guest writer (review 355 #2093), never skipping `transfer_promotion` (review 356 #2103),
         // and always durably finalizing a `Receiving` journal entry (review 356 #2104).
         let _taking = taking(daemon, child).await;
-        let still_accepted = if !host.accepted(migration).await.map_err(journal)? {
-            false
-        } else {
-            host.accept(migration, child)
-                .await
-                .map_err(|err| status("remembering it accepted", err))?;
-            true
-        };
-        // Ensure renewable state is cleared even when resuming acceptance after a prior failure
-        // (review 337 #2010).
-        forget(daemon, migration);
-        if !still_accepted {
+        if !host.accepted(migration).await.map_err(journal)? {
+            forget(daemon, migration);
             return Ok(());
         }
-        let Some((taken, from_receiving)) =
-            note_taken_held(daemon, host, child, migration, NotePurpose::FinishAccepted).await?
-        else {
-            complete_accepted(daemon, migration, child, None, false, false);
-            return Ok(());
-        };
-        // Complete staged-promotion ownership transfer while still holding `_taking` so no
-        // outgoing hand-over can transfer ownership elsewhere concurrently (board 15163, review
-        // 246 #1318, review 354 #2088, review 356 #2103).
-        let bucket = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &taken.bucket)
-            .await
-            .map_err(|err| status("its bucket", err))?;
-        let transferring =
-            bucket_cell::lifecycle::transfer_promotion(&*bucket, taken.child, host.incarnation());
-        match tokio::time::timeout(BUCKET_BOUND, transferring).await {
-            Ok(transferred) => {
-                transferred.map_err(|err| status("transferring staged promotion", err))?
-            }
-            Err(_) => {
-                return Err(Status::unavailable(format!(
-                    "transferring staged promotion for {} timed out",
-                    taken.child
-                )));
-            }
-        }
-        complete_accepted(daemon, migration, taken.child, Some(taken.path), true, from_receiving);
-        Ok(())
+        finalize_accepted_held(
+            daemon,
+            host,
+            migration,
+            child,
+            Acceptance::Retry(NotePurpose::FinishAccepted),
+        )
+        .await
     }
 
     fn prune_dir(dir: &Path, prefix: &str, keep: &HashSet<&str>) -> std::io::Result<()> {
@@ -3948,36 +3926,14 @@ pub(super) mod target {
                 .map_err(|err| status("reading its acceptance", err))?
             {
                 log::warn!("cladefsd: migration {migration:x} accepted: noted taken, not given up");
-                // Its acceptance made durable again first, as a hand-over asked again makes it: its
-                // writing may have failed past its rename, before its directory's sync, which a crash
-                // then undid, the cell noted taken here while its source, refused, served it again
-                // (Codex's review, hotbed review 86).
-                host.accept(migration, entry.child)
-                    .await
-                    .map_err(|err| status("remembering it accepted", err))?;
-                // Run the same held-state validation as `finish_accepted` before finalizing the
-                // journal entry or publishing a successful `WaitEphemeralHandOver` outcome so idle
-                // reaping never finalizes a damaged `Receiving` cell (review 394 #2392).
-                match note_taken_held(
+                return finalize_accepted_held(
                     daemon,
                     host,
-                    entry.child,
                     migration,
-                    NotePurpose::FinishAccepted,
+                    entry.child,
+                    Acceptance::Retry(NotePurpose::FinishAccepted),
                 )
-                .await?
-                {
-                    Some((taken, from_receiving)) => complete_accepted(
-                        daemon,
-                        migration,
-                        taken.child,
-                        Some(taken.path),
-                        true,
-                        from_receiving,
-                    ),
-                    None => complete_accepted(daemon, migration, entry.child, None, false, false),
-                }
-                return Ok(());
+                .await;
             }
             daemon.migrations.clear_verified_accepted(migration, entry.child);
         }
@@ -4038,7 +3994,7 @@ pub(super) mod target {
     }
 
     /// Forgets this host accepted migration `migration`: its source let the cell go, and asks no
-    /// more (board 5734). The cell noted taken first, durably ([`note_taken_held`]).
+    /// more (board 5734). The cell finalized first, durably ([`finalize_accepted_held`]).
     pub(crate) async fn release(daemon: &Arc<Daemon>, migration: u64) -> Result<(), Status> {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else { return Ok(()) };
         // Return without unlinking when no acceptance record exists so a premature `Release` never
@@ -4060,9 +4016,15 @@ pub(super) mod target {
         // while ALWAYS finalizing any matching `Receiving` entry durably before deleting the
         // acceptance record even if a live writer or opening attempt holds `Claim::Writer`
         // (review 356 #2104).
-        let _ = note_taken_held(daemon, &host, child, migration, NotePurpose::Release).await?;
+        finalize_accepted_held(
+            daemon,
+            &host,
+            migration,
+            child,
+            Acceptance::Retry(NotePurpose::Release),
+        )
+        .await?;
         daemon.migrations.clear_verified_accepted(migration, child);
-        forget(daemon, migration);
         host.release(migration).await.map_err(|err| status("forgetting it accepted", err))
     }
 
