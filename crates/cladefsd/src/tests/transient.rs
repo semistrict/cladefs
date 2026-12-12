@@ -980,10 +980,7 @@ impl Rig {
                 &services.dir.path().join(format!("memory-{round}")),
                 Handshake::Valid,
             ),
-            Surface::ExportVsock => {
-                services.vsock(false);
-                Ok(())
-            }
+            Surface::ExportVsock => services.export(false),
             Surface::Control => services.stat(),
             Surface::Granted => {
                 let cell = CellClient::connect_new(&services.granted, 2, 16 << 20)?;
@@ -1043,7 +1040,8 @@ fn managed_surfaces_recover_after_fault_windows() {
     }
     let full = Rule::no_space().threads(the_daemons());
     let stall = Rule::stalled_disk().threads(the_daemons());
-    let injector = Injector::install([&accepts, &full, &stall], fault_injection::seed());
+    let io_error = Rule::failing_disk().threads(the_daemons());
+    let injector = Injector::install([&accepts, &full, &io_error, &stall], fault_injection::seed());
     injector.exempt();
     let bucket = Bucket::host();
     let services = Arc::new(Services::start());
@@ -1058,11 +1056,12 @@ fn managed_surfaces_recover_after_fault_windows() {
         services.honest(round as u64 + 1).unwrap();
     };
     prove(0);
-    for (index, rule) in [
-        Some(accepts),
-        Some(full.under(services.dir.path())),
-        Some(stall.under(services.dir.path())),
-        None,
+    for (index, (rule, expected)) in [
+        (Some(accepts), Some(Errno::EMFILE)),
+        (Some(full.under(services.dir.path())), Some(Errno::ENOSPC)),
+        (Some(io_error.under(services.dir.path())), Some(Errno::EIO)),
+        (Some(stall.under(services.dir.path())), None),
+        (None, Some(Errno::EIO)),
     ]
     .into_iter()
     .enumerate()
@@ -1099,8 +1098,18 @@ fn managed_surfaces_recover_after_fault_windows() {
         })
         .expect("managed calls hung");
         for (surface, result) in results {
-            if let Err(error) = result {
-                eprintln!("window {index}: {surface:?} returned {error:?}");
+            match result {
+                Ok(()) => {}
+                Err(Failure::Errno(errno)) => {
+                    assert_eq!(Some(errno), expected, "window {index}, {surface:?}");
+                }
+                // Peer and CAS responses carry gRPC statuses instead of a host errno.
+                Err(Failure::Other(message)) => {
+                    assert!(
+                        expected.is_some() && matches!(surface, Surface::Peer | Surface::Cas),
+                        "window {index}, {surface:?}: {message}"
+                    );
+                }
             }
         }
         prove(index + 1);

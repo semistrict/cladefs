@@ -58,6 +58,14 @@ async fn private_reopen_requires_a_tenant_arena_for_mappings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("private");
     let url = format!("memory:///{}", dir.path().file_name().unwrap().to_string_lossy());
+    let denied = Opening::here(ArenaChoice::PublicOnly)
+        .unwrap()
+        .create_kept(&path, 64 << 20, CellOf::New(7), &url)
+        .await
+        .err()
+        .expect("private create");
+    assert_eq!(denied.errno(), Some(Errno::EACCES));
+    assert!(!path.try_exists().unwrap(), "refused create left a directory");
     let held = Arena::new().unwrap();
     let cell = Opening::here(ArenaChoice::Tenant(held.clone()))
         .unwrap()
@@ -292,19 +300,16 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     let (first, second) = (fork("first").await, fork("second").await);
 
     // The first boot reads two of the extent's units, and the other extent's.
-    let one = OpenCell::open(&first).await.unwrap();
+    let tenant = ArenaChoice::Tenant(Arena::new().unwrap());
+    let one = Opening::here(tenant.clone()).unwrap().open(&first).await.unwrap();
     let now = std::time::Instant::now();
     let at = |ms| now + std::time::Duration::from_millis(ms);
     one.guest_read(extent, 3 * UNIT, 1, at(1));
     one.guest_read(extent, UNIT, 1, at(2));
     one.guest_read(freed, 0, 1, at(3));
     one.close().await;
-    let worked_on = Opening::here(crate::ArenaChoice::PublicOnly)
-        .unwrap()
-        .for_host()
-        .open(&second)
-        .await
-        .unwrap();
+    let worked_on =
+        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&second).await.unwrap();
     worked_on.free(freed).unwrap();
     worked_on.commit(None).await.unwrap();
     worked_on.close().await;
@@ -315,7 +320,7 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
         host_fs::may_block(|| bucket_cell::cache::Cache::open(&dir.path().join("cache"), 1 << 30))
             .unwrap();
     let cache = Arc::new(cache);
-    let mut opening = Opening::here(crate::ArenaChoice::PublicOnly).unwrap();
+    let mut opening = Opening::here(tenant).unwrap();
     opening.keeping.cache = Some(cache.clone());
     let before = stats::stats();
     let two = OpenCell::open_with(&second, opening).await.unwrap();

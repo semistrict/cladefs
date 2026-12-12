@@ -900,5 +900,16 @@ fn dirty_commit_scenarios() {
     let disk = InProcessDaxDisk::open(daemon, id, false).unwrap();
     scenarios::run(disk, |state| {
         assert!(!state.pins.lock().unwrap().map.is_empty());
+        // A real storage refusal, with no test rollback between attempts.
+        let offset = 4 << 20;
+        scenarios::write(state, offset, 89);
+        let dirty = scenarios::Report::new(&state.dirty, &[offset], false);
+        crate::disk::set_limit(None, Some(0)).unwrap();
+        let error = state.commit(&dirty).unwrap_err();
+        crate::disk::set_limit(None, None).unwrap();
+        dirty.resumed();
+        assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::ENOSPC), "{error:#}");
+        state.commit(&scenarios::Report::new(&state.dirty, &[], false)).unwrap();
+        scenarios::check(state, offset, 89);
     });
 }

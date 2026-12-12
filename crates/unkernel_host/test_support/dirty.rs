@@ -166,7 +166,22 @@ pub fn run(disk: Disk, inspect: impl FnOnce(&State)) {
                 check(state, 0, if step == 1 { 41 } else { value });
                 check(state, LAST, if step == 2 { 0 } else { 32 });
             }
+            // Discard can remove the only pending page. Its hole still
+            // needs a barrier, even though there are no bytes to capture.
+            write(state, 0, 92);
+            let dirty = Report::new(&state.dirty, &[0], false);
+            state
+                .commit_with(
+                    &dirty,
+                    |_, _| Err(std::io::Error::from_raw_os_error(libc::ENOSPC).into()),
+                    || panic!("failed capture flushed"),
+                )
+                .unwrap_err();
+            dirty.resumed();
+            state.unmap_range(0, PAGE, || {}).unwrap();
             state.commit(&Report::new(&state.dirty, &[], false)).unwrap();
+            state.blocks.abort_staged().unwrap();
+            check(state, 0, 0);
         },
         true,
     );

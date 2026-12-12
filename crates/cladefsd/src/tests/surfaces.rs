@@ -7,7 +7,7 @@
 use super::stream::{Failure, TOKEN, guest_at_within};
 use super::{BLOCK, pattern, read, write};
 use crate::client::CellClient;
-use crate::control::proto::{GrantRequest, StatCellRequest};
+use crate::control::proto::{GrantRequest, Serve9pRequest, StatCellRequest, Stop9pRequest};
 use crate::testing_control::Control;
 use cladefs_core::{CellId, ExtentId};
 use std::os::fd::AsFd;
@@ -26,6 +26,8 @@ pub(super) struct Services {
     pub disk: PathBuf,
     pub alice: CellId,
     pub client: CellClient,
+    export: String,
+    streams: std::sync::Mutex<std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>>,
     vsock: std::sync::Mutex<unkernel_host::vsock::VsockHost>,
     disk_client: CellClient,
     window: std::thread::JoinHandle<()>,
@@ -76,6 +78,15 @@ impl Services {
         let window = super::default_tenant().unwrap().memory_windows().test_disk("pmem", 16 << 20);
         let disk_client = CellClient::connect_new(&socket, 0, 16 << 20).unwrap();
         attach(&disk_client, &disk, Some("pmem"));
+        let (send, streams) = std::sync::mpsc::channel();
+        daemon.exports.use_backend(std::sync::Arc::new(crate::export::testing::Guest(alice, send)));
+        let request = Serve9pRequest {
+            tenant: alice.tenant,
+            cell: alice.id,
+            listen_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        };
+        let export = admin.call(async |c| c.serve9p(request).await).unwrap().address;
         let mut host = unkernel_host::vsock::VsockHost::new(true, std::sync::Arc::new(drop));
         assert_eq!(host.driver_init(3, 4096), 0);
         let vsock = std::sync::Mutex::new(host);
@@ -89,6 +100,8 @@ impl Services {
             alice,
             client,
             vsock,
+            export,
+            streams: std::sync::Mutex::new(streams),
             disk_client,
             window,
             dir,
@@ -96,11 +109,55 @@ impl Services {
     }
 
     pub fn finish(self) {
+        let request = Stop9pRequest {
+            tenant: self.alice.tenant,
+            cell: self.alice.id,
+            version: 0,
+            force: true,
+        };
+        Control::connect(&self.control).unwrap().call(async |c| c.stop9p(request).await).unwrap();
+        assert!(std::net::TcpStream::connect(&self.export).is_err());
         drop(self.disk_client);
         self.window.join().unwrap();
     }
 
-    pub fn vsock(&self, malformed: bool) {
+    pub fn export(&self, malformed: bool) -> Result<(), Failure> {
+        use std::io::{Read, Write};
+        let pair = || -> Result<_, Failure> {
+            let tcp = std::net::TcpStream::connect(&self.export)
+                .map_err(|e| Failure::Other(e.to_string()))?;
+            let wait = Duration::from_secs(4);
+            tcp.set_read_timeout(Some(wait)).unwrap();
+            let guest = self
+                .streams
+                .lock()
+                .unwrap()
+                .recv_timeout(wait)
+                .map_err(|e| Failure::Other(e.to_string()))?;
+            guest.set_read_timeout(Some(wait)).unwrap();
+            Ok((tcp, guest))
+        };
+        if malformed {
+            let (mut tcp, guest) = pair()?;
+            tcp.write_all(&[0xff, 0xff]).unwrap();
+            drop(tcp);
+            let mut partial = Vec::new();
+            guest.take(3).read_to_end(&mut partial).unwrap();
+            assert_eq!(partial, [0xff, 0xff]);
+        }
+        let (mut tcp, mut guest) = pair()?;
+        let mut bytes = [0; 4];
+        tcp.write_all(b"ping").unwrap();
+        guest.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ping");
+        guest.write_all(b"pong").unwrap();
+        tcp.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"pong");
+        self.vsock(malformed);
+        Ok(())
+    }
+
+    fn vsock(&self, malformed: bool) {
         use unkernel_host::vsock::*;
         let mut host = self.vsock.lock().unwrap();
 

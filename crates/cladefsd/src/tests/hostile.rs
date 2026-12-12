@@ -3883,7 +3883,10 @@ fn managed_surfaces_isolate_tenants() {
                     memory_session(&s.dir.path().join("memory"), case).unwrap();
                 }
             }
-            Surface::ExportVsock => s.vsock(true),
+            Surface::ExportVsock => {
+                refused(&s.granted);
+                s.export(true).unwrap();
+            }
             Surface::Control => {
                 let request = ResizeCellRequest { tenant: 1, cell: s.alice.id, capacity: u64::MAX };
                 let rejected = admin.call(async |c| c.resize_cell(request).await);
