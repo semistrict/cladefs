@@ -261,6 +261,9 @@ impl Host {
     pub async fn take_accepted(&self, mut entry: Entry) -> Result<PromotionTransferred, Error> {
         let host = self.host.upgrade().context("ephemeral host context dropped")?;
         let bucket = crate::host_cell::bucket_loaded_on(&host, &entry.bucket).await?;
+        fail::fail_point!("ephemeral_host::transfer_promotion", |_| {
+            Err(anyhow::anyhow!("transferring promotion: injected bucket failure"))
+        });
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
             bucket_cell::lifecycle::transfer_promotion(&*bucket, entry.child, self.incarnation),
@@ -1687,6 +1690,9 @@ async fn write_staged_durably(staged: &Path, path: &Path, bytes: &[u8]) -> Resul
     let Some(parent) = path.parent() else { bail!("{} has no directory", path.display()) };
     // An acceptance renamed into place, its directory not synced: a power cut may lose it, so a
     // migration's target writes it again before it notes the cell taken (board 10705).
+    fail::fail_point!("ephemeral_host::entry_renamed", parent.ends_with(CELLS), |_| {
+        Err(anyhow::anyhow!("syncing {}: failpoint entry_renamed", parent.display()))
+    });
     fail::fail_point!("ephemeral_host::accepted_renamed", parent.ends_with(ACCEPTED), |_| {
         Err(anyhow::anyhow!("syncing {}: failpoint accepted_renamed", parent.display()))
     });

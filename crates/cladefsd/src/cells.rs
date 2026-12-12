@@ -160,7 +160,17 @@ async fn hold_to_fork_within(
 /// waits for any in-flight async close/write-back to release its directory claim before scanning
 /// files on disk (TASK-698.4, board 11530).
 pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
-    let hold = hold_alone_within(daemon, path, CLOSE_WAIT).await?;
+    hold_cell_alone_within(daemon, path, CLOSE_WAIT).await
+}
+
+/// A background sweep or a paused memory swap has no caller to cancel a
+/// blocked table claim. Give those operations their own waiting budget.
+pub(super) async fn hold_cell_alone_within(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    wait: std::time::Duration,
+) -> Result<AloneHold, Errno> {
+    let hold = hold_alone_within(daemon, path, wait).await?;
     cladefs_core::caller::until_gone(local_cell::unclaimed_on(daemon.host.local(), path))
         .await
         .ok_or(Errno::ECONNABORTED)?

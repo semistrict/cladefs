@@ -1449,10 +1449,14 @@ async fn promote_live_memory_inner(
     cladefs_core::caller::finish_to_end(async move {
         let hold_res = match paused.as_mut().and_then(|p| p.take_embedded()) {
             Some(embedded) => embedded.release_for_swap(&path).await,
-            None => crate::cells::hold_cell_alone(&daemon, &path)
-                .await
-                .map(crate::cells::AloneHold::into_hold)
-                .map_err(|errno| (errno, None)),
+            None => crate::cells::hold_cell_alone_within(
+                &daemon,
+                &path,
+                crate::cells::CLOSING_WAIT,
+            )
+            .await
+            .map(crate::cells::AloneHold::into_hold)
+            .map_err(|errno| (errno, None)),
         };
         let (cutover, crossed_barrier, hold) = match hold_res {
             Ok(hold) => {
