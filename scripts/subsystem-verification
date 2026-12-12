@@ -103,6 +103,8 @@ e2e //crates/cladefs:cas_test cladefs/tests/cas.rs blobs_are_read_from_peers_bef
   cas.rs cas/format.rs cas/peer.rs cas/remote.rs cas/service.rs cas/store.rs cas/upload.rs
 e2e //crates/cladefs:migration_test cladefs/tests/migration.rs ephemeral_cells_migrate_live_between_hosts
   migration.rs
+hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/vsock.rs guest_queue_bounds_apply_to_resets_credit_and_data
+  tests/vsock.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromised_vm_process_harms_no_tenant_beside_it
   export_dax.rs memory_backend.rs memory_backend/handler.rs memory_backend/pagemap.rs
   memory_backend/peer.rs memory_backend/uffd.rs memory_backend/window.rs server.rs
