@@ -5629,7 +5629,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     if ordered_recovery_epochs.is_empty() {
                         None
                     } else {
-                        head::ordered_matching_origin(wal_id, cell, &ordered_recovery_epochs, &found)
+                        head::ordered_matching_origin(
+                            wal_id,
+                            cell,
+                            &ordered_recovery_epochs,
+                            &found,
+                        )
                     }
                 });
                 if matched.is_none() {

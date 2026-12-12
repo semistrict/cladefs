@@ -729,11 +729,8 @@ pub async fn take(
         match write(bucket, cell, &found, next).await {
             Ok(held) => {
                 #[cfg(feature = "full")]
-                let held = Held {
-                    opens_later,
-                    ordered_recovery_origin: matched_ordered_origin,
-                    ..held
-                };
+                let held =
+                    Held { opens_later, ordered_recovery_origin: matched_ordered_origin, ..held };
                 #[cfg(not(feature = "full"))]
                 let held = Held { ordered_recovery_origin: matched_ordered_origin, ..held };
                 return Ok(held);

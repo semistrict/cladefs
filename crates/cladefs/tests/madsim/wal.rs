@@ -4007,7 +4007,8 @@ async fn ordered_foreign_takeover_after_mid_take_crash_rejects_stale_wal() {
                 g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
                 let got = g.read(cladefs::ExtentId { cell, sequence: 1 }, 0, 4096).await.unwrap();
                 assert_eq!(got, b1);
-                let err = g.read(cladefs::ExtentId { cell, sequence: 2 }, 0, 4096).await.unwrap_err();
+                let err =
+                    g.read(cladefs::ExtentId { cell, sequence: 2 }, 0, 4096).await.unwrap_err();
                 assert_eq!(err, cladefs::Errno::ENOENT);
                 g.close();
             }
