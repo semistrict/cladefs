@@ -24,12 +24,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
+use unkernel_host::dax::dirty::{DirtyCommit, DirtyPages, DirtyReport};
 use unkernel_host::{
     DAX_DEFAULT_BASE, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE, DaxDevice,
     DaxMemoryLayout,
 };
-use v8_wasm::{DaxOptions, Isolate, WasmMemory};
+use v8_wasm::{Isolate, WasmMemory};
 
 const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
 /// Maximum bytes of shared slab arena pages pinned concurrently by one in-process export VM
@@ -112,12 +113,9 @@ struct InProcessDaxState {
     host_ps: u64,
     is_shared: bool,
     max_pinned_host_pages: usize,
-    state_table: Box<[AtomicU8]>,
-    dirty_list: Box<[AtomicU32]>,
-    dirty_count: Box<AtomicU32>,
-    dirty_cap: u32,
+    dirty: DirtyPages,
     pins: Mutex<PinTable>,
-    fault_lock: Mutex<()>,
+    fault_lock: Mutex<DirtyCommit>,
     fatal_err: Mutex<Option<String>>,
 }
 
@@ -129,33 +127,65 @@ unsafe impl Send for InProcessDaxState {}
 unsafe impl Sync for InProcessDaxState {}
 
 impl InProcessDaxState {
-    fn dax_pfn_for_disk_off(&self, disk_off: u64) -> Option<usize> {
-        let lin = self.phys_base.checked_add(disk_off)?;
-        let rel = lin.checked_sub(self.ram_limit)?;
-        let pfn = (rel / DAX_PAGE_SIZE) as usize;
-        (pfn < self.state_table.len()).then_some(pfn)
+    fn commit(&self, report: &impl DirtyReport) -> Result<()> {
+        self.commit_with(report, |off, bytes| {
+            self.blocks
+                .write(off, bytes)
+                .with_context(|| format!("blocks.write({off:#x}, {})", bytes.len()))
+        })
+    }
+
+    fn commit_with(
+        &self,
+        report: &impl DirtyReport,
+        mut write: impl FnMut(u64, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut commit = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(err) = self.fatal_err.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            bail!("refusing commit after DAX fault failure: {err}");
+        }
+        let result = commit.commit(
+            &self.dirty,
+            report,
+            |off, buf| {
+                // SAFETY: V8 has quiesced writers. The fault lock keeps slab pins
+                // and private mappings in place until the copy completes. The VM
+                // thread can only detach after this commit returns.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        self.base_ptr.add((self.phys_base + off) as usize),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                    );
+                }
+                write(off, buf)
+            },
+            |_, paused| {
+                // BlockDevice owns the captured bytes. Resume before the export's
+                // flush and Uploaded wait, including on an empty commit.
+                drop(paused);
+                self.blocks.flush().context("flushing BlockDevice during DAX commit")?;
+                // This is the VM thread, outside the simulation.
+                self.daemon
+                    .block_on(self.embedded.open_cell().commit(None))
+                    .map_err(|errno| anyhow::anyhow!("sealing OpenCell during DAX commit: {errno}"))
+            },
+        );
+        if let Err(err) = &result {
+            self.fatal_err
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| format!("{err:#}"));
+        }
+        result
     }
 
     fn set_host_page_clean(&self, disk_hp: u64) {
-        let sub_pages = self.host_ps / DAX_PAGE_SIZE;
-        for i in 0..sub_pages {
-            if let Some(pfn) = self.dax_pfn_for_disk_off(disk_hp + i * DAX_PAGE_SIZE) {
-                self.state_table[pfn].store(1, Ordering::Release);
-            }
-        }
+        self.dirty.mark_clean(disk_hp, self.host_ps);
     }
 
     fn is_host_page_mapped(&self, disk_hp: u64) -> bool {
-        let sub_pages = self.host_ps / DAX_PAGE_SIZE;
-        for i in 0..sub_pages {
-            let Some(pfn) = self.dax_pfn_for_disk_off(disk_hp + i * DAX_PAGE_SIZE) else {
-                return false;
-            };
-            if self.state_table[pfn].load(Ordering::Acquire) == 0 {
-                return false;
-            }
-        }
-        true
+        self.dirty.is_mapped(disk_hp, self.host_ps)
     }
 
     fn handle_fault(&self, dax_offset: u64) -> Result<()> {
@@ -298,8 +328,8 @@ impl InProcessDaxState {
 
             let mut any_mapped = false;
             for i in 0..sub_pages {
-                if let Some(pfn) = self.dax_pfn_for_disk_off(victim_hp + i * DAX_PAGE_SIZE)
-                    && self.state_table[pfn].load(Ordering::Acquire) != 0
+                if let Some(pfn) = self.dirty.pfn(victim_hp + i * DAX_PAGE_SIZE)
+                    && self.dirty.state_table[pfn].load(Ordering::Acquire) != 0
                 {
                     any_mapped = true;
                     break;
@@ -607,6 +637,49 @@ impl InProcessDaxDisk {
             state: None,
         })
     }
+
+    fn prepare(
+        &self,
+        span: v8_wasm::MemorySpan,
+        layout: DaxMemoryLayout,
+    ) -> Result<Arc<InProcessDaxState>> {
+        let embedded = self.embedded.as_ref().context("DAX disk already closed")?;
+        let blocks = self.blocks.as_ref().context("DAX disk already closed")?;
+        if !self.read_only {
+            blocks.flush().context("flushing buffered BlockDevice writes before DAX attach")?;
+        }
+
+        ensure!(
+            !span.data.is_null()
+                && (span.byte_length as u64) >= layout.ram_bytes
+                && (span.byte_capacity as u64) >= layout.total_bytes,
+            "DAX backing span too small (byte_length={}, byte_capacity={}, ram_bytes={}, total_bytes={})",
+            span.byte_length,
+            span.byte_capacity,
+            layout.ram_bytes,
+            layout.total_bytes
+        );
+        let dirty = DirtyPages::new(layout, self.disk_size, 0, span.is_shared)?;
+        let max_pinned_host_pages = (MAX_PINNED_BYTES / self.host_ps).max(16) as usize;
+        let state = Arc::new(InProcessDaxState {
+            daemon: Arc::clone(&self.daemon),
+            embedded: Arc::clone(embedded),
+            blocks: Arc::clone(blocks),
+            base_ptr: span.data,
+            ram_limit: layout.ram_limit,
+            phys_base: layout.phys_base,
+            disk_size: self.disk_size,
+            host_ps: self.host_ps,
+            is_shared: span.is_shared,
+            max_pinned_host_pages,
+            dirty,
+            pins: Mutex::new(PinTable::default()),
+            fault_lock: Mutex::default(),
+            fatal_err: Mutex::new(None),
+        });
+
+        Ok(state)
+    }
 }
 
 impl DaxDevice for InProcessDaxDisk {
@@ -684,69 +757,12 @@ impl DaxDevice for InProcessDaxDisk {
     }
 
     fn attach_memory(&mut self, mem: &WasmMemory, layout: DaxMemoryLayout) -> Result<()> {
-        let embedded = self.embedded.as_ref().context("DAX disk already closed")?;
-        let blocks = self.blocks.as_ref().context("DAX disk already closed")?;
-        if !self.read_only {
-            blocks.flush().context("flushing buffered BlockDevice writes before DAX attach")?;
-        }
-        let span = mem.span();
-        ensure!(
-            !span.data.is_null()
-                && (span.byte_length as u64) >= layout.ram_bytes
-                && (span.byte_capacity as u64) >= layout.total_bytes,
-            "DAX backing span too small (byte_length={}, byte_capacity={}, ram_bytes={}, total_bytes={})",
-            span.byte_length,
-            span.byte_capacity,
-            layout.ram_bytes,
-            layout.total_bytes
+        let state = self.prepare(mem.span(), layout)?;
+        let opts = state.dirty.options(
+            Some(on_dax_fault),
+            Arc::as_ptr(&state).cast_mut().cast(),
+            self.read_only,
         );
-        ensure!(
-            layout.ram_limit == layout.ram_bytes && layout.ram_limit <= span.byte_length as u64,
-            "DAX ram_limit ({:#x}) must equal mapped RAM prefix ({:#x}) and stay within byte_length ({:#x})",
-            layout.ram_limit,
-            layout.ram_bytes,
-            span.byte_length
-        );
-        let dax_bytes =
-            layout.total_bytes.checked_sub(layout.ram_limit).context("total_bytes < ram_limit")?;
-        let state_len = (dax_bytes / DAX_PAGE_SIZE) as usize;
-        let dirty_cap =
-            ((layout.window_len / DAX_PAGE_SIZE) * 2).clamp(1024, u32::MAX as u64) as u32;
-
-        let max_pinned_host_pages = (MAX_PINNED_BYTES / self.host_ps).max(16) as usize;
-        let state = Arc::new(InProcessDaxState {
-            daemon: Arc::clone(&self.daemon),
-            embedded: Arc::clone(embedded),
-            blocks: Arc::clone(blocks),
-            base_ptr: span.data,
-            ram_limit: layout.ram_limit,
-            phys_base: layout.phys_base,
-            disk_size: self.disk_size,
-            host_ps: self.host_ps,
-            is_shared: span.is_shared,
-            max_pinned_host_pages,
-            state_table: (0..state_len).map(|_| AtomicU8::new(0)).collect(),
-            dirty_list: (0..dirty_cap as usize).map(|_| AtomicU32::new(0)).collect(),
-            dirty_count: Box::new(AtomicU32::new(0)),
-            dirty_cap,
-            pins: Mutex::new(PinTable::default()),
-            fault_lock: Mutex::new(()),
-            fatal_err: Mutex::new(None),
-        });
-
-        let opts = DaxOptions {
-            ram_limit: layout.ram_limit,
-            dax_total_size: layout.total_bytes,
-            state_table: state.state_table.as_ptr().cast_mut().cast::<u8>(),
-            state_table_len: state.state_table.len(),
-            dirty_list: state.dirty_list.as_ptr().cast_mut().cast::<u32>(),
-            dirty_count: state.dirty_count.as_ptr(),
-            dirty_cap: state.dirty_cap,
-            fault_cb: Some(on_dax_fault),
-            fault_ctx: Arc::as_ptr(&state).cast_mut().cast::<c_void>(),
-            fast_wp_dirty_list: true,
-            read_only: self.read_only,
-        };
         // SAFETY: `state` is stored in `self.state` and kept alive until after `mem.detach_dax()`.
         unsafe {
             mem.attach_dax(&opts).context("WasmMemory::attach_dax")?;
@@ -762,104 +778,8 @@ impl DaxDevice for InProcessDaxDisk {
         let Some(state) = &self.state else {
             return Ok(());
         };
-        if let Some(err) = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            bail!("refusing commit after DAX fault failure: {err}");
-        }
-
-        let _guard = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let max_unique_dirty = (state.disk_size / DAX_PAGE_SIZE) as usize;
-        let cap = (state.dirty_cap as usize).max(max_unique_dirty);
-        let mut pfns = vec![0u32; cap];
-        let total = mem.begin_dax_commit(&mut pfns);
-        if total > pfns.len() {
-            mem.end_dax_commit();
-            let msg = format!(
-                "DAX commit dirty count ({total}) exceeded buffer capacity ({})",
-                pfns.len()
-            );
-            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-            if fatal.is_none() {
-                *fatal = Some(msg.clone());
-            }
-            bail!("{msg}");
-        }
-
-        let mut dirty_disk_pages: Vec<u64> = Vec::with_capacity(total);
-        pfns.truncate(total);
-        for pfn in pfns {
-            let lin = state.ram_limit + u64::from(pfn) * DAX_PAGE_SIZE;
-            if lin >= state.phys_base {
-                let disk_off = lin - state.phys_base;
-                if disk_off < disk_size {
-                    dirty_disk_pages.push(disk_off);
-                }
-            }
-        }
-
-        dirty_disk_pages.sort_unstable();
-        dirty_disk_pages.dedup();
-
-        // Copy dirty runs into `BlockDevice` while `begin_dax_commit` holds concurrent writers.
-        let mut write_res: Result<()> = Ok(());
-        let mut idx = 0;
-        while idx < dirty_disk_pages.len() {
-            let run_start_idx = idx;
-            let start_off = dirty_disk_pages[idx];
-            let mut end_off = start_off + DAX_PAGE_SIZE;
-            idx += 1;
-            while idx < dirty_disk_pages.len()
-                && dirty_disk_pages[idx] == end_off
-                && (end_off - start_off) < (512 * DAX_PAGE_SIZE)
-            {
-                end_off += DAX_PAGE_SIZE;
-                idx += 1;
-            }
-            let len = (end_off - start_off).min(disk_size - start_off) as usize;
-            let mut buf = vec![0u8; len];
-            let src_off = (state.phys_base + start_off) as usize;
-            // SAFETY: `[src_off..src_off + len]` was dirtied by the guest and is mapped RW.
-            unsafe {
-                ptr::copy_nonoverlapping(state.base_ptr.add(src_off), buf.as_mut_ptr(), len);
-            }
-            if let Err(err) = state.blocks.write(start_off, &buf) {
-                // Re-mark unwritten pages dirty and record fatal error so dirty state is never lost.
-                for &disk_off in &dirty_disk_pages[run_start_idx..] {
-                    if let Some(pfn) = state.dax_pfn_for_disk_off(disk_off) {
-                        state.state_table[pfn].store(2, Ordering::Release);
-                    }
-                }
-                let err = anyhow::Error::from(err)
-                    .context(format!("blocks.write({start_off:#x}, {len})"));
-                let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-                if fatal.is_none() {
-                    *fatal = Some(format!("{err:#}"));
-                }
-                write_res = Err(err);
-                break;
-            }
-        }
-
-        mem.end_dax_commit();
-        write_res?;
-
-        if let Err(err) = state.blocks.flush().context("flushing BlockDevice during DAX commit") {
-            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-            if fatal.is_none() {
-                *fatal = Some(format!("{err:#}"));
-            }
-            return Err(err);
-        }
-        let embedded = self.embedded.as_ref().context("DAX disk already closed")?;
-        // Real host in-process unkernel DAX commit runs on the VM thread, outside the simulation.
-        if let Err(errno) = self.daemon.block_on(embedded.open_cell().commit(None)) {
-            let err = anyhow::anyhow!("sealing OpenCell during DAX commit: {errno}");
-            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-            if fatal.is_none() {
-                *fatal = Some(format!("{err:#}"));
-            }
-            return Err(err);
-        }
-        Ok(())
+        ensure!(disk_size == state.disk_size, "DAX commit size changed");
+        state.commit(mem)
     }
 
     fn unmap(&mut self, mem: &WasmMemory, offset: u64, len: u64) -> Result<()> {
@@ -895,8 +815,8 @@ impl DaxDevice for InProcessDaxDisk {
 
         if full_start < full_end {
             for off in (full_start..full_end).step_by(DAX_PAGE_SIZE as usize) {
-                if let Some(pfn) = state.dax_pfn_for_disk_off(off) {
-                    state.state_table[pfn].store(0, Ordering::Release);
+                if let Some(pfn) = state.dirty.pfn(off) {
+                    state.dirty.state_table[pfn].store(0, Ordering::Release);
                 }
             }
             mem.quiesce_dax();
@@ -953,4 +873,41 @@ impl DaxDevice for InProcessDaxDisk {
         self.embedded = None;
         commit_res
     }
+}
+
+#[cfg(test)]
+mod scenarios {
+    use super::{InProcessDaxDisk as Disk, InProcessDaxState as State};
+    include!("../../unkernel_host/test_support/dirty.rs");
+}
+
+#[test]
+fn dirty_commit_scenarios() {
+    crate::tests::host();
+    let daemon = Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    daemon.configure_disks(&[dir.path().join("disk")]).unwrap();
+    let cell = daemon
+        .block_on(daemon.create_embedded(0, scenarios::SIZE, crate::embedded::Kind::Disk))
+        .unwrap();
+    let id = cell.id();
+    drop(cell);
+    let disk = InProcessDaxDisk::open(daemon, id, false).unwrap();
+    scenarios::run(disk, |state, report| {
+        assert!(!state.pins.lock().unwrap().map.is_empty());
+        let result = state.commit_with(report, |off, bytes| {
+            if off != 0 {
+                bail!("interrupted capture");
+            }
+            state.blocks.write(off, bytes)?;
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("interrupted capture"));
+        report.resumed();
+        state.blocks.abort_staged().unwrap();
+        scenarios::check(state, 0, 23);
+        scenarios::check(state, scenarios::SIZE - DAX_PAGE_SIZE, 21);
+        let retry = scenarios::Report::new(&state.dirty, &[], false);
+        assert!(state.commit(&retry).is_err(), "export failure must be terminal");
+    });
 }
