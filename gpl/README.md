@@ -64,7 +64,8 @@ client must return `EBUSY`. The last forced disconnect must release the referenc
 ```sh
 (
     set -eu
-    guests=$(mktemp -d)
+    # The Linux test sandbox has a private /tmp. Use an absolute path outside it.
+    guests=$(mktemp -d "$PWD/.export-guests.XXXXXXXX")
     trap 'rm -rf "$guests"' EXIT
     bazel build --config=musl-aarch64 \
         //crates/cladefs_9p_guest:cladefs-9pd //crates/cladefs_nfs_guest:cladefs-nfsd
