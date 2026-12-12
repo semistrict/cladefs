@@ -4544,7 +4544,7 @@ pub(crate) enum Failure {
 
 impl Failure {
     fn from_fused_commit(error: Error) -> Self {
-        if error.chain().any(|cause| cause.is::<extent_device::BeforeCommit>()) {
+        if error.is::<extent_device::BeforeCommit>() {
             Self::Writing(error)
         } else {
             Self::Committing(error)
