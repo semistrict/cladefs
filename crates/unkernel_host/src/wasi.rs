@@ -131,6 +131,12 @@ impl RamSlice {
         Some(())
     }
 
+    /// One WASI iovec consists of a guest pointer followed by a byte count.
+    fn iovec(&self, array: usize, index: usize) -> Option<(usize, usize)> {
+        let base = array.checked_add(index.checked_mul(8)?)?;
+        Some((self.read_u32(base)? as usize, self.read_u32(base.checked_add(4)?)? as usize))
+    }
+
     pub fn read_u8(&self, off: usize) -> Option<u8> {
         self.get(off, 1)?.first().copied()
     }
@@ -307,21 +313,19 @@ impl WasiHost {
             Some(OpenFd::Stderr) => false,
             _ => return ERRNO_BADF,
         };
-        let mut total = 0usize;
+        let mut total = 0u32;
         for i in 0..iovs_len {
-            let Some(base) = i.checked_mul(8).and_then(|n| iovs_ptr.checked_add(n)) else {
+            let Some((ptr, len)) = ram.iovec(iovs_ptr, i) else {
                 return ERRNO_FAULT;
             };
-            let (Some(ptr), Some(len)) =
-                (ram.read_u32(base), base.checked_add(4).and_then(|off| ram.read_u32(off)))
-            else {
+            let Some(next) = total.checked_add(len as u32) else {
                 return ERRNO_FAULT;
             };
-            let len = len as usize;
+            total = next;
             if len == 0 {
                 continue;
             }
-            let Some(bytes) = ram.get(ptr as usize, len) else {
+            let Some(bytes) = ram.get(ptr, len) else {
                 return ERRNO_FAULT;
             };
             if is_stdout {
@@ -340,9 +344,8 @@ impl WasiHost {
                     self.stderr_tail.drain(..start);
                 }
             }
-            total = total.saturating_add(len);
         }
-        if ram.write_u32(nwritten_ptr, total as u32).is_none() {
+        if ram.write_u32(nwritten_ptr, total).is_none() {
             return ERRNO_FAULT;
         }
         ERRNO_SUCCESS
@@ -356,33 +359,31 @@ impl WasiHost {
         iovs_len: usize,
         nread_ptr: usize,
     ) -> i32 {
-        let mut total = 0usize;
+        let mut total = 0u32;
         match self.fds.get_mut(&fd) {
             Some(OpenFd::Stdin) => {
                 for i in 0..iovs_len {
-                    let Some(base) = i.checked_mul(8).and_then(|n| iovs_ptr.checked_add(n)) else {
+                    let Some((ptr, want)) = ram.iovec(iovs_ptr, i) else {
                         return ERRNO_FAULT;
                     };
-                    let (Some(ptr), Some(len)) =
-                        (ram.read_u32(base), base.checked_add(4).and_then(|off| ram.read_u32(off)))
-                    else {
-                        return ERRNO_FAULT;
-                    };
-                    let want = len as usize;
-                    if ram.checked_ptr(ptr as usize, want).is_none() {
+                    if ram.checked_ptr(ptr, want).is_none() {
                         return ERRNO_FAULT;
                     }
                     let take = want.min(self.stdin.len());
+                    let Some(next) = total.checked_add(take as u32) else {
+                        return ERRNO_FAULT;
+                    };
+                    total = next;
                     if take > 0 {
                         let mut tmp = Vec::with_capacity(take);
                         for _ in 0..take {
                             tmp.push(self.stdin.pop_front().unwrap_or(0));
                         }
-                        if ram.write_bytes(ptr as usize, &tmp).is_none() {
+                        if ram.write_bytes(ptr, &tmp).is_none() {
                             return ERRNO_FAULT;
                         }
                     }
-                    total = total.saturating_add(take);
+
                     if take < want {
                         break;
                     }
@@ -393,25 +394,22 @@ impl WasiHost {
             }
             Some(OpenFd::File { data, pos }) => {
                 for i in 0..iovs_len {
-                    let Some(base) = i.checked_mul(8).and_then(|n| iovs_ptr.checked_add(n)) else {
+                    let Some((ptr, want)) = ram.iovec(iovs_ptr, i) else {
                         return ERRNO_FAULT;
                     };
-                    let (Some(ptr), Some(len)) =
-                        (ram.read_u32(base), base.checked_add(4).and_then(|off| ram.read_u32(off)))
-                    else {
-                        return ERRNO_FAULT;
-                    };
-                    let want = len as usize;
                     let avail = data.len().saturating_sub(*pos);
                     let take = want.min(avail);
+                    let Some(next) = total.checked_add(take as u32) else {
+                        return ERRNO_FAULT;
+                    };
+                    total = next;
                     if take > 0 {
                         let Some(end) = pos.checked_add(take) else { return ERRNO_FAULT };
                         let Some(chunk) = data.get(*pos..end) else { return ERRNO_FAULT };
-                        if ram.write_bytes(ptr as usize, chunk).is_none() {
+                        if ram.write_bytes(ptr, chunk).is_none() {
                             return ERRNO_FAULT;
                         }
                         *pos = end;
-                        total = total.saturating_add(take);
                     }
                     if take < want {
                         break;
@@ -420,7 +418,7 @@ impl WasiHost {
             }
             _ => return ERRNO_BADF,
         }
-        if ram.write_u32(nread_ptr, total as u32).is_none() {
+        if ram.write_u32(nread_ptr, total).is_none() {
             return ERRNO_FAULT;
         }
         ERRNO_SUCCESS
