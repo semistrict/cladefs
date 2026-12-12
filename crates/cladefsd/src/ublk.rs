@@ -612,6 +612,9 @@ pub(crate) struct Ublk {
     /// before adding any device so PID reuse can never hide an orphaned device (board 15966).
     owner: Mutex<Option<OwnerClaim>>,
     /// The queues of the devices it started, while any holds them, plus the drain stop latch.
+    #[cfg(all(test, feature = "shuttle"))]
+    serving: shuttle::sync::Mutex<Serving>,
+    #[cfg(not(all(test, feature = "shuttle")))]
     serving: Mutex<Serving>,
 }
 

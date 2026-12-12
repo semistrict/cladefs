@@ -261,26 +261,32 @@ def ignoring_added_tests(added, removed, old_file):
 
 
 VERIFICATION = "scripts/subsystem-verification"
-SCANNER = re.compile(r"^scripts/(?:[^/]*(?:rules|lint|headers|scope)|check-[^/]+|cocci-guest)\.(?:py|sh)$")
+SCANNER = re.compile(r"^scripts/(?:[^/]*(?:rules|lint|headers|scope)[^/]*|check-[^/]+|cocci-guest)\.(?:py|sh)$")
 
 
 def registered(text):
     crate = None
+    case = ()
     paths = set()
     for line in (text or "").splitlines():
         fields = line.split("#", 1)[0].split()
-        if fields and fields[0] == "crate":
-            crate = fields[1]
+        if not fields:
+            continue
+        if fields[0] == "crate":
+            crate, case = fields[1], ()
         elif crate and line.startswith(" "):
-            paths.update(f"crates/{crate}/src/{name}" for name in fields)
+            paths.update((f"crates/{crate}/src/{name}", case) for name in fields)
+        else:
+            case = tuple(fields)
     return paths
 
 
 def scope_losses(removed, added, old_file, new_file):
     # Never import or run a historical script from a PR in the commit hook.
-    if any(line.path == VERIFICATION for line in removed):
-        for path in sorted(registered(old_file(VERIFICATION)) - registered(new_file(VERIFICATION))):
-            yield Line(VERIFICATION, 0, path)
+    if any(line.path == VERIFICATION for line in (*removed, *added)):
+        previous = registered(old_file(VERIFICATION))
+        for path, case in sorted(previous - registered(new_file(VERIFICATION))):
+            yield Line(VERIFICATION, 0, " ".join((path, *case)))
     # A multiline tuple can lose a crate without changing its assignment or its loop.
     # Include list literals in scripts that select inputs by name.
     for line in removed:

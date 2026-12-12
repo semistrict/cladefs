@@ -2118,3 +2118,34 @@ mod real {
         err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use super::*;
+    use shuttle::{future::block_on, thread};
+
+    #[test]
+    fn a_waiting_export_cannot_reuse_a_slot_removed_during_stop() {
+        shuttle::check_random(
+            || {
+                let state = Arc::new(State::default());
+                let key = (CellId { tenant: 1, id: 2 }, 0, Protocol::NineP);
+                let (stopping, held) = block_on(state.hold(key, true)).unwrap();
+                let restart = {
+                    let state = state.clone();
+                    thread::spawn(move || block_on(state.hold(key, true)).unwrap())
+                };
+                thread::yield_now();
+                state.forget(key, &stopping, &held);
+                drop(held);
+                let (current, guard) = restart.join().unwrap();
+                assert!(!Arc::ptr_eq(&stopping, &current));
+                assert!(state.is_slot(key, &current));
+                state.forget(key, &current, &guard);
+                drop(guard);
+                assert!(block_on(state.hold(key, false)).is_none());
+            },
+            32,
+        );
+    }
+}

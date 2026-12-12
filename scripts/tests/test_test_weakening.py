@@ -235,6 +235,16 @@ class TestWeakeningTest(unittest.TestCase):
         self.commit("swap")
         self.assert_flags("scope-reduced", "crates/log/src/recover.rs")
 
+    def test_a_module_keeps_its_test_kind_target_and_case(self):
+        path = "scripts/subsystem-verification"
+        self.write(path, "crate log production\nshuttle //crates/log:race log/src/lib.rs drains\n  lib.rs\n")
+        self.base = self.commit("schedule log drain")
+        for old, new in [("shuttle", "transient"), (":race", ":other"), ("drains", "another")]:
+            self.edit(path, old, new)
+            head = self.commit("change verification")
+            self.assert_flags("scope-reduced", "crates/log/src/lib.rs")
+            self.base = head
+
     def test_narrower_lint_glob_needs_an_explanation(self):
         self.write("scripts/rust-rules.py", 'files = root.rglob("*.rs")\n')
         self.base = self.commit("scan all")

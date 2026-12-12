@@ -348,35 +348,38 @@ mod shuttle_tests {
 
     #[test]
     fn drain_waits_for_admitted_calls_and_their_cleanup() {
-        shuttle::check_random(
-            || {
-                let daemon = Daemon::new();
-                let finished = Arc::new(AtomicBool::new(false));
-                let caller = {
-                    let daemon = daemon.clone();
-                    let finished = finished.clone();
-                    thread::spawn(move || {
-                        if let Some(call) = daemon.calls_work.begin(&daemon) {
-                            thread::yield_now();
-                            let cleanup = daemon.cleanup_work.track();
-                            drop(call);
-                            thread::yield_now();
-                            assert!(!finished.load(Ordering::Acquire));
-                            drop(cleanup);
-                        }
-                    })
-                };
-                thread::yield_now();
-                daemon.draining.send_replace(true);
-                block_on(daemon.calls_work.done());
-                block_on(daemon.cleanup_work.done());
-                finished.store(true, Ordering::Release);
-                assert!(daemon.calls_work.begin(&daemon).is_none());
-                caller.join().unwrap();
-                assert_eq!(daemon.calls_work.count(), 0);
-                assert_eq!(daemon.cleanup_work.count(), 0);
-            },
-            100,
-        );
+        // The full shutdown future needs the same stack as the cell and DAX schedules.
+        let mut config = shuttle::Config::new();
+        config.stack_size = 4 << 20;
+        shuttle::Runner::new(shuttle::scheduler::RandomScheduler::new(100), config).run(|| {
+            let daemon = Daemon::new();
+            let finished = Arc::new(AtomicBool::new(false));
+            let caller = {
+                let daemon = daemon.clone();
+                let finished = finished.clone();
+                thread::spawn(move || {
+                    if let Some(call) = daemon.calls_work.begin(&daemon) {
+                        thread::yield_now();
+                        let cleanup = daemon.cleanup_work.track();
+                        drop(call);
+                        thread::yield_now();
+                        assert!(!finished.load(Ordering::Acquire));
+                        drop(cleanup);
+                    }
+                })
+            };
+            thread::yield_now();
+            // Tokio supplies the timeout clock. Shuttle drives the actual drain future,
+            // including its ordering of caller completion and background cleanup.
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            let _entered = runtime.enter();
+            block_on(Box::pin(drain_daemon(&daemon, Duration::from_secs(30)))).unwrap();
+            finished.store(true, Ordering::Release);
+            assert!(daemon.calls_work.begin(&daemon).is_none());
+            caller.join().unwrap();
+            assert_eq!(daemon.calls_work.count(), 0);
+            assert_eq!(daemon.cleanup_work.count(), 0);
+        });
     }
 }

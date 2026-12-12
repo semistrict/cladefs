@@ -990,25 +990,24 @@ async fn held_deleted(
     // retire our holder's bucket head directly while reachable.
     let check_host = daemon.host.clone();
     let check_path = path.to_owned();
-    let still_unmade = match blocking(move || unmade_on(&check_host, &check_path)).await {
-        Ok(unmade) => unmade,
-        Err(err) => {
-            log::warn!(
-                "cladefsd: cannot verify failed fork marker at {}: {err}. Preserving the fork for retry",
-                path.display()
-            );
+    match blocking(move || unmade_on(&check_host, &check_path)).await {
+        Ok(true) => {
+            if let Err(err) = remove_unmade_bucket_cell(daemon, path).await {
+                log::warn!(
+                    "cladefsd: deleting failed fork at {} after marker failure (preserving unmade \
+                     state for retry): {err}",
+                    path.display()
+                );
+            }
             return;
         }
-    };
-    if still_unmade {
-        if let Err(err) = remove_unmade_bucket_cell(daemon, path).await {
-            log::warn!(
-                "cladefsd: deleting failed fork at {} after marker failure (preserving unmade \
-                 state for retry): {err}",
-                path.display()
-            );
-        }
-        return;
+        Ok(false) => {}
+        // A read failure authorizes no local removal. The in-memory expected head and the
+        // holder token still fence bucket retirement, even if no marker remains for a retry.
+        Err(err) => log::warn!(
+            "cladefsd: cannot verify failed fork marker at {}: {err}. Retiring only the expected head",
+            path.display()
+        ),
     }
     let bucket_res = bucket_of(daemon, path).await;
     let info_path = path.to_owned();
@@ -6359,5 +6358,47 @@ async fn drain_recovered_wal_cells(
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
         }
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use super::*;
+    use shuttle::{future::block_on, thread};
+    use std::time::Duration;
+
+    #[test]
+    fn exclusive_operations_and_fork_openers_cannot_overlap() {
+        shuttle::check_random(
+            || {
+                let daemon = Daemon::new();
+                let path = Path::new("pending-cell");
+                let fork = {
+                    let daemon = daemon.clone();
+                    thread::spawn(move || {
+                        match block_on(hold_to_fork_within(&daemon, path, Duration::ZERO)) {
+                            Ok(held) => {
+                                thread::yield_now();
+                                assert!(daemon.table.try_hold(&cell_dir_key(path)).is_none());
+                                drop(held);
+                            }
+                            Err(errno) => assert_eq!(errno, Errno::EBUSY),
+                        }
+                    })
+                };
+                match block_on(hold_alone_within(&daemon, path, Duration::ZERO)) {
+                    Ok(held) => {
+                        thread::yield_now();
+                        assert!(daemon.table.try_hold(&cell_dir_key(path)).is_none());
+                        drop(held);
+                    }
+                    Err(errno) => assert_eq!(errno, Errno::EBUSY),
+                }
+                fork.join().unwrap();
+                // Neither a failed claim nor a completed operation may prevent the next migration.
+                block_on(hold_alone_within(&daemon, path, Duration::ZERO)).unwrap();
+            },
+            32,
+        );
     }
 }
