@@ -30,6 +30,7 @@
 (*   in-flight append or while cold < max_wal.                             *)
 (* - reclaimWaitsColdAck: never reclaim WAL entries above cold (Wal) or    *)
 (*   max(cold, ordered_local_durable) (Ordered).                           *)
+(* - epochKeyedRelease: a local release covers only its own taking.        *)
 (* - reclaimKeepsSentinel: keep at least the latest WAL entry pinned while *)
 (*   <C>head.wal = w or attach/detach CAS is in flight so a crash before   *)
 (*   set_wal(None) always leaves the cell discoverable to the drainer.     *)
@@ -63,6 +64,7 @@ AllRules == {
     "preserveWalOnTake",
     "detachWaitsInFlight",
     "reclaimWaitsColdAck",
+    "epochKeyedRelease",
     "reclaimKeepsSentinel",
     "replayOnlyIfHeadMatches",
     "orderedChecksHeadEpoch",
@@ -87,6 +89,7 @@ VARIABLES
     head_lineage_wal,       \* Wals \cup {0}: WAL proven by <C>head.holder recovery lineage (0 if none)
     head_lineage_origin,    \* 0..MaxEpochs: origin epoch proven by <C>head.holder lineage (0 if none)
     cold,                   \* 0..MaxCommits: highest commit acknowledged in cold object storage
+    releases,               \* [Wals -> (epoch, commit)] last local release, possibly from a fenced writer
     wal_entries,            \* [Wals -> SUBSET ((0..MaxEpochs) \X (1..MaxCommits))]: synced (epoch, seq) entries
     ordered_invalidated,    \* [Wals -> SUBSET ((0..MaxEpochs) \X (1..MaxCommits))]: ghost oracle of WAL entries invalidated by a foreign take
     local_log,              \* [Hosts -> 0..MaxCommits]: committed local state on host h (wiped on crash)
@@ -114,7 +117,7 @@ VARIABLES
     multi_wal_served,       \* BOOLEAN: reachability witness (host owning >=2 WALs recovered cell from one)
     crashes                 \* 0..MaxCrashes
 
-vars == <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+vars == <<releases, cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
           head_lineage_wal, head_lineage_origin, cold, wal_entries, ordered_invalidated,
           local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
           ordered_flushed_wal, ordered_opening, ordered_take_origin, ordered_mid_take_crashed,
@@ -143,6 +146,7 @@ OrderedMatchedOrigin(w) ==
        ELSE 0
 
 TypeOK ==
+    /\ releases \in [Wals -> ((0..MaxEpochs) \X (0..MaxCommits))]
     /\ cell_level \in CellLevels
     /\ host_wals \in [Hosts -> SUBSET Wals]
     /\ head_owner \in Hosts \cup {0}
@@ -203,6 +207,7 @@ Init ==
     /\ head_lineage_origin = 0
     /\ cold = 0
     /\ wal_entries = [w \in Wals |-> {}]
+    /\ releases = [w \in Wals |-> <<0, 0>>]
     /\ ordered_invalidated = [w \in Wals |-> {}]
     /\ local_log = [h \in Hosts |-> 0]
     /\ ordered_local_durable = [h \in Hosts |-> 0]
@@ -267,7 +272,9 @@ MountWal(h, w) ==
 \* ---- Opening / taking the cell (head::take + Shared::opened) ----
 
 Take(h, w) ==
-    /\ head_owner = 0
+    \* A foreign Ordered takeover can fence a still-running daemon. Its
+    \* in-memory releases survive until that host crashes (board 17161).
+    /\ head_owner = 0 \/ (cell_level = "ordered" /\ head_owner # h /\ ~ordered_opening)
     /\ head_epoch < MaxEpochs
     /\ w \in host_wals[h]
     /\ LET can_take == IF cell_level = "ordered"
@@ -833,18 +840,19 @@ FinishDetachCas ==
 ReclaimWal ==
     /\ head_owner # 0
     /\ ~ordered_opening
-    /\ LET h == head_owner
-           w == owner_wal
+    /\ LET w == owner_wal
        IN
        /\ w # 0
        /\ wal_entries[w] # {}
        /\ LET pinned == (ctrl_state # "detached" \/ head_wal = w)
               keep_sentinel == On("reclaimKeepsSentinel") /\ pinned
               max_seq == MaxSeq(wal_entries[w])
-              durable_floor ==
-                IF cell_level = "ordered" /\ ordered_local_durable[h] > cold
-                THEN ordered_local_durable[h]
-                ELSE cold
+              \* A release from a prior taking can arrive even after open
+              \* cleared the replay index. Only cold is common to both.
+              local_release ==
+                IF cell_level = "ordered" /\ (~On("epochKeyedRelease") \/ releases[w][1] = head_epoch)
+                THEN releases[w][2] ELSE 0
+              durable_floor == IF local_release > cold THEN local_release ELSE cold
               remaining ==
                 IF On("reclaimWaitsColdAck")
                 THEN IF keep_sentinel
@@ -924,7 +932,7 @@ Crash ==
                       ordered_upgrade_recovered, acked, forced, resurrected,
                       reattached, ordered_replayed, multi_wal_served>>
 
-Next ==
+WithoutLocalReleaseOrCrash ==
     \/ \E h \in Hosts, w \in Wals : UnmountWal(h, w)
     \/ \E h \in Hosts, w \in Wals : MountWal(h, w)
     \/ \E h \in Hosts, w \in Wals : Take(h, w)
@@ -934,7 +942,6 @@ Next ==
     \/ \E h \in Hosts, w \in Wals : ForceDropTake(h, w)
     \/ OrderedCommit
     \/ SyncOrderedWal
-    \/ OrderedFrameLocal
     \/ BeginWalCommit
     \/ SyncWalCommit
     \/ StartAttachCas
@@ -945,7 +952,17 @@ Next ==
     \/ FinishDetachCas
     \/ ReclaimWal
     \/ CleanClose
-    \/ Crash
+
+\* Keep the last notification on each volume, even across a foreign
+\* takeover and failback. This also models delivery delayed until reclaim.
+Next ==
+    \/ /\ WithoutLocalReleaseOrCrash
+       /\ UNCHANGED releases
+    \/ /\ OrderedFrameLocal
+       /\ releases' = [releases EXCEPT ![owner_wal] =
+                         <<head_epoch, ordered_local_durable[head_owner] + 1>>]
+    \/ /\ Crash
+       /\ releases' = [releases EXCEPT ![owner_wal] = <<0, 0>>]
 
 Spec == Init /\ [][Next]_vars
 
@@ -1004,6 +1021,16 @@ NoFullAttachDetachReclaim ==
 NoReattachDrain == ~reattached
 
 NoForceDrop == ~(forced /\ head_wal = 0 /\ head_owner # 0)
+
+\* Reach an A -> B -> A take with a synced commit protected only by
+\* the new epoch, at a number the old release would have covered.
+NoFailbackPin ==
+    ~(cell_level = "ordered" /\ head_owner # 0 /\ head_epoch >= 3
+      /\ releases[owner_wal][1] > 0 /\ releases[owner_wal][1] + 2 <= head_epoch
+      /\ ordered_flushed_host = head_owner /\ ordered_flushed > cold
+      /\ ordered_flushed > ordered_local_durable[head_owner]
+      /\ ordered_flushed <= releases[owner_wal][2]
+      /\ <<head_epoch, ordered_flushed>> \in wal_entries[owner_wal])
 
 NoOrderedWalReplay == ~ordered_replayed
 
