@@ -255,7 +255,6 @@ struct ExternalDaxState {
     /// across failed `blocks.write` / `blocks.flush` calls so a retried `fsync` never drops
     /// unwritten pages after `begin_dax_commit` has already rearmed V8's dirty list.
     fault_lock: Mutex<DirtyCommit>,
-    fatal_err: Mutex<Option<String>>,
     /// Innermost leaf lock synchronizing concurrent host-side reads (`read_disk_bytes`) against
     /// `map_prot_none` during discard (`unmap_range`) and teardown (`revoke_all_mappings_locked`,
     /// `detach_and_close`, `Drop`). Holds `true` while `base_ptr` mappings are live; set to
@@ -912,11 +911,8 @@ impl ExternalDaxState {
         flush: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut commit = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(err) = self.fatal_err.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            bail!("refusing commit after DAX fault failure: {err}");
-        }
         let stage = self.stage.get().context("GoferCustomStage not attached")?;
-        let result = commit.commit(
+        commit.commit(
             &self.dirty,
             report,
             |off, buf| {
@@ -936,21 +932,9 @@ impl ExternalDaxState {
                 // so checking stage liveness fails closed instead of confirming fsync.
                 stage.note_private_disk_pages(self, offsets)
             },
-        );
-        match &result {
-            Ok(()) => {
-                self.commit_count.fetch_add(1, Ordering::Release);
-            }
-            Err(err) if commit.is_truncated() => {
-                self.fatal_err
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert_with(|| format!("{err:#}"));
-            }
-            // Write and flush errors leave all pages pending for the next commit.
-            Err(_) => {}
-        }
-        result
+        )?;
+        self.commit_count.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     fn is_host_page_dirty(&self, hp_idx: u64, pending_dirty: &DirtyCommit) -> bool {
@@ -1252,19 +1236,13 @@ unsafe extern "C" fn on_dax_fault(
         Ok(Err(err)) => {
             let msg = format!("external DAX demand fault failed at {dax_offset:#x}: {err:#}");
             log::error!("cladefs-gofer: {msg}");
-            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-            if fatal.is_none() {
-                *fatal = Some(msg);
-            }
+            state.dirty.fault_failed(msg);
         }
         Err(_) => {
             let msg = format!("panic in external DAX demand fault at {dax_offset:#x}");
             log::error!("cladefs-gofer: {msg}");
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-                if fatal.is_none() {
-                    *fatal = Some(msg);
-                }
+                state.dirty.fault_failed(msg);
             }));
         }
     }
@@ -1399,7 +1377,6 @@ impl ExternalDaxDisk {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
-            fatal_err: Mutex::new(None),
             read_guard: RwLock::new(true),
         });
 
@@ -1536,7 +1513,7 @@ impl DaxDevice for ExternalDaxDisk {
         let Some(state) = &self.state else {
             return Ok(());
         };
-        if state.fatal_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        if state.dirty.failed() {
             // Fatal demand-fault error is already logged and surfaced on guest `commit()`; do not
             // retry or flood logs on every VM loop iteration.
             return Ok(());
@@ -1816,7 +1793,6 @@ mod tests {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
-            fatal_err: Mutex::new(None),
             read_guard: RwLock::new(true),
         });
         let arenas: HashMap<ArenaId, OwnedFd> =
@@ -1951,7 +1927,6 @@ mod tests {
             commit_count: AtomicU64::new(0),
             stage: OnceLock::new(),
             fault_lock: Mutex::default(),
-            fatal_err: Mutex::new(None),
             read_guard: RwLock::new(true),
         });
         let stage = Arc::new(GoferCustomStage {

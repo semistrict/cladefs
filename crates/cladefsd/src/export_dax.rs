@@ -116,10 +116,9 @@ struct InProcessDaxState {
     dirty: DirtyPages,
     pins: Mutex<PinTable>,
     fault_lock: Mutex<DirtyCommit>,
-    fatal_err: Mutex<Option<String>>,
 }
 
-// SAFETY: `InProcessDaxState` synchronizes mutations under `fault_lock`/`pins`/`fatal_err`,
+// SAFETY: `InProcessDaxState` synchronizes mutations under `fault_lock`/`pins` and `DirtyPages`,
 // uses atomics for `state_table`/`dirty_list`/`dirty_count`, and `base_ptr` remains valid
 // until `detach_dax()` completes before this struct drops.
 unsafe impl Send for InProcessDaxState {}
@@ -152,10 +151,7 @@ impl InProcessDaxState {
         finish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut commit = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(err) = self.fatal_err.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            bail!("refusing commit after DAX fault failure: {err}");
-        }
-        let result = commit.commit(
+        commit.commit(
             &self.dirty,
             report,
             |off, buf| {
@@ -177,14 +173,7 @@ impl InProcessDaxState {
                 drop(paused);
                 finish()
             },
-        );
-        if let Err(err) = &result {
-            self.fatal_err
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(|| format!("{err:#}"));
-        }
-        result
+        )
     }
 
     fn unmap_range(&self, offset: u64, len: u64, quiesce: impl FnOnce()) -> Result<()> {
@@ -192,11 +181,13 @@ impl InProcessDaxState {
             .checked_add(len)
             .filter(|&e| e <= self.disk_size)
             .ok_or_else(|| anyhow::Error::new(Errno::EINVAL))?;
-        let _guard = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.blocks
             .discard(offset, len)
             .with_context(|| format!("blocks.discard({offset:#x}, {len})"))?;
 
+        // The discarded mapping may become inaccessible before the next retry.
+        pending.discard(offset..end);
         let first_4k = offset;
         let last_4k = end;
 
@@ -623,20 +614,14 @@ unsafe extern "C" fn on_dax_fault(
         Ok(Err(err)) => {
             let msg = format!("DAX demand fault failed at {dax_offset:#x}: {err:#}");
             log::error!("cladefsd: {msg}");
-            let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-            if fatal.is_none() {
-                *fatal = Some(msg);
-            }
+            state.dirty.fault_failed(msg);
         }
         Err(payload) => {
             let detail = format_panic_payload(payload.as_ref());
             let msg = format!("panic in DAX demand fault at {dax_offset:#x}: {detail}");
             log::error!("cladefsd: {msg}");
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                let mut fatal = state.fatal_err.lock().unwrap_or_else(|e| e.into_inner());
-                if fatal.is_none() {
-                    *fatal = Some(msg);
-                }
+                state.dirty.fault_failed(msg);
             }));
         }
     }
@@ -748,7 +733,6 @@ impl InProcessDaxDisk {
             dirty,
             pins: Mutex::new(PinTable::default()),
             fault_lock: Mutex::default(),
-            fatal_err: Mutex::new(None),
         });
 
         Ok(state)
