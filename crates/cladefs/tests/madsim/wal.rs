@@ -2815,14 +2815,25 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
     .unwrap();
     let _ = checked_tx.send(());
     post_writer.await.unwrap();
-    madsim::time::sleep(Duration::from_millis(100)).await;
-    verify_blocks(
-        node(1),
-        c2,
-        BTreeMap::from([(1, b2_1), (c2_outage_seq, b2_2), (c2_post_seq, b2_3)]),
-    )
-    .await
-    .unwrap();
+    for attempt in 0..100 {
+        match verify_blocks(
+            node(1),
+            c2,
+            BTreeMap::from([
+                (1, b2_1.clone()),
+                (c2_outage_seq, b2_2.clone()),
+                (c2_post_seq, b2_3.clone()),
+            ]),
+        )
+        .await
+        {
+            Ok(()) => break,
+            Err(VerifyError::Harness(msg)) if msg.contains("EBUSY") && attempt + 1 < 100 => {
+                madsim::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(err) => panic!("c2 post-reopen verify failed: {err:?}"),
+        }
+    }
 
     mgr.spawn(async move {
         take_wal_cell(2, c1, 10, false).await.expect("Host 2 must take drained c1");
@@ -2902,6 +2913,8 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
                     kind: CellKind::Disk as i32,
                     token: Some(11),
                     fsync: FsyncLevel::Ordered as i32,
+                    // Keep uploader from framing ahead of the 50 ms `flush_behind` tick.
+                    upload_interval_ms: Some(60_000),
                     ..Default::default()
                 })
                 .await
@@ -2918,9 +2931,16 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
         bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
 
     // Commit an epoch-1 Ordered block on Host 1 (`disk-0`) during a bucket outage so `pvc0` holds
-    // un-uploaded epoch-1 WAL entries for `c`, then crash Host 1 and detach `pvc0`.
+    // un-uploaded epoch-1 WAL entries for `c`, then crash Host 1 and detach `pvc0`. If
+    // `upload_task` wakes before the 50 ms `flush_behind` tick and frames the first commit locally,
+    // it blocks retrying `PUT seg/0` against `BUCKET_OUTAGE`; repeating the Ordered commit once
+    // every 150 ms guarantees a subsequent commit lands unframed in `pvc0` via `flush_behind`.
+    let cid = bucket_cell::layout::CellId { tenant: 0, id: c };
+    let h1_wal0 =
+        crate::daemon_on(nodes[0].id()).expect("Host 1 daemon").disk_wal("disk-0").unwrap().clone();
     let b_stale = wal_block(51, 1, 4096);
     let b_stale_w = b_stale.clone();
+    let h1_wal0_w = h1_wal0.clone();
     let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2929,8 +2949,19 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
         assert!(open_cell_retrying(&g, c).await);
         let _ = opened_tx.send(());
         go_rx.await.unwrap();
-        g.write(cladefs::ExtentId { cell: c, sequence: 1 }, 0, &b_stale_w).await.unwrap();
-        g.commit(cladefs::Commit::Ordered).await.unwrap();
+        let mut synced = false;
+        'persist: for seq in 1u64..41 {
+            g.write(cladefs::ExtentId { cell: c, sequence: seq }, 0, &b_stale_w).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            for _ in 0..4 {
+                if h1_wal0_w.has_recovered(cid) {
+                    synced = true;
+                    break 'persist;
+                }
+                madsim::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        assert!(synced, "Host 1 disk-0 WAL must persist epoch-1 Ordered commit before crash");
         let _ = done_tx.send(());
         std::future::pending::<()>().await;
     });
@@ -2938,7 +2969,10 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
     faults.set(BUCKET_OUTAGE);
     let _ = go_tx.send(());
     done_rx.await.unwrap();
-    madsim::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        h1_wal0.has_recovered(cid),
+        "Host 1 disk-0 WAL must persist epoch-1 Ordered commit before crash"
+    );
     let _ = node_local::kill(nodes[0].id()).await;
     forget_daemon(nodes[0].id());
     drop(w1);
@@ -2963,6 +2997,7 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
             kind: CellKind::Disk as i32,
             token: Some(11),
             fsync: FsyncLevel::Ordered as i32,
+            upload_interval_ms: Some(60_000),
             ..Default::default()
         })
         .await
@@ -2972,26 +3007,44 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
     .await
     .unwrap();
 
+    let h2_wal1 =
+        crate::daemon_on(nodes[1].id()).expect("Host 2 daemon").disk_wal("disk-1").unwrap().clone();
     let b_fresh = wal_block(52, 2, 8192);
     let b_fresh_w = b_fresh.clone();
+    let h2_wal1_w = h2_wal1.clone();
     let (opened2_tx, opened2_rx) = tokio::sync::oneshot::channel::<()>();
     let (go2_tx, go2_rx) = tokio::sync::oneshot::channel::<()>();
-    let (done2_tx, done2_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done2_tx, done2_rx) = tokio::sync::oneshot::channel::<u64>();
     let w2 = node(1).spawn(async move {
         let g = guest().await;
         assert!(open_cell_retrying(&g, c).await);
         let _ = opened2_tx.send(());
         go2_rx.await.unwrap();
-        g.write(cladefs::ExtentId { cell: c, sequence: 2 }, 0, &b_fresh_w).await.unwrap();
-        g.commit(cladefs::Commit::Ordered).await.unwrap();
-        let _ = done2_tx.send(());
+        let mut synced_seq = None;
+        'persist: for seq in 2u64..42 {
+            g.write(cladefs::ExtentId { cell: c, sequence: seq }, 0, &b_fresh_w).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            for _ in 0..4 {
+                if h2_wal1_w.has_recovered(cid) {
+                    synced_seq = Some(seq);
+                    break 'persist;
+                }
+                madsim::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let seq = synced_seq
+            .expect("Host 2 disk-1 WAL must persist current-epoch Ordered commit before crash");
+        let _ = done2_tx.send(seq);
         std::future::pending::<()>().await;
     });
     opened2_rx.await.unwrap();
     faults.set(BUCKET_OUTAGE);
     let _ = go2_tx.send(());
-    done2_rx.await.unwrap();
-    madsim::time::sleep(Duration::from_millis(250)).await;
+    let fresh_seq = done2_rx.await.unwrap();
+    assert!(
+        h2_wal1.has_recovered(cid),
+        "Host 2 disk-1 WAL must persist current-epoch Ordered commit before crash"
+    );
     let _ = node_local::kill(nodes[1].id()).await;
     forget_daemon(nodes[1].id());
     drop(w2);
@@ -3025,7 +3078,6 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
 
     // Confirm both WALs currently hold un-released recovered entries for `c` (disk-0 stale,
     // disk-1 current epoch) right before the guest opens `c` under 3 s S3 latency.
-    let cid = bucket_cell::layout::CellId { tenant: 0, id: c };
     let daemon = crate::daemon_on(nodes[1].id()).expect("Host 2 daemon running");
     let wal0 = daemon.disk_wal("disk-0").expect("disk-0 WAL").clone();
     let wal1 = daemon.disk_wal("disk-1").expect("disk-1 WAL").clone();
@@ -3040,7 +3092,7 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
 
     // Open `c` while S3 latency is 3 s (> 2 s timeout): `resolve_wal_for_cell` must prefer
     // `path_wal` (`disk-1`) over sibling `disk-0` and replay `b_fresh` intact.
-    verify_blocks(node(1), c, BTreeMap::from([(2, b_fresh.clone())])).await.unwrap();
+    verify_blocks(node(1), c, BTreeMap::from([(fresh_seq, b_fresh.clone())])).await.unwrap();
 
     // Heal bucket latency and confirm `disk-0`'s drainer discards the stale epoch-1 entry and
     // `disk-1`'s WAL entries are released while `b_fresh` remains intact.
@@ -3057,5 +3109,5 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
         cleared,
         "both disk-0 (stale) and disk-1 (replayed) WAL entries must clear after S3 heals"
     );
-    verify_blocks(node(1), c, BTreeMap::from([(2, b_fresh)])).await.unwrap();
+    verify_blocks(node(1), c, BTreeMap::from([(fresh_seq, b_fresh)])).await.unwrap();
 }
