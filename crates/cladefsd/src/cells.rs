@@ -5977,6 +5977,17 @@ async fn drain_recovered_wal_cells(
             if !wal.has_recovered(cell_id) {
                 continue;
             }
+            let defer_drainer = (|| {
+                fail::fail_point!("cladefsd::wal_drainer_cell", |arg| match arg {
+                    Some(tid) => format!("{:?}", std::thread::current().id()) == tid,
+                    None => true,
+                });
+                false
+            })();
+            if defer_drainer {
+                retry.push(cell_id);
+                continue;
+            }
             // Read `<C>head` without holding any per-path `Hold` so slow object storage never
             // stalls live guest opens with `EBUSY`. Before acting on the head (discarding OR
             // replaying), acquire `Hold` on any local managed directory for `cell_id` and re-check
@@ -6064,8 +6075,17 @@ async fn drain_recovered_wal_cells(
                 drop(existing_held);
                 continue;
             } else {
-                let matches_epoch =
-                    wal.recovered_entries(cell_id).iter().any(|e| e.head_epoch == head.epoch);
+                let mut candidate_epochs: Vec<u64> =
+                    wal.recovered_entries(cell_id).into_iter().map(|e| e.head_epoch).collect();
+                candidate_epochs.sort_unstable();
+                candidate_epochs.dedup();
+                let matches_epoch = bucket_cell::head::ordered_matching_origin(
+                    wal.id(),
+                    cell_id,
+                    &candidate_epochs,
+                    &head,
+                )
+                .is_some();
                 if !matches_epoch {
                     log::info!(
                         "cladefsd: POSIX WAL drainer discarding stale Ordered entries for \

@@ -1289,6 +1289,9 @@ pub async fn drain_ordered_wal_to_local<D: Dir>(
     if entries.is_empty() {
         return Ok(false);
     }
+    let mut candidate_epochs: Vec<u64> = entries.iter().map(|e| e.head_epoch).collect();
+    candidate_epochs.sort_unstable();
+    candidate_epochs.dedup();
     let kms = runtime.keys.kms.clone();
     for _ in 0..MAX_RETRIES {
         let read = head::read(&*bucket, cell).await?;
@@ -1304,10 +1307,12 @@ pub async fn drain_ordered_wal_to_local<D: Dir>(
             wal.discard_recovered_cell(cell).await;
             return Ok(false);
         }
-        if !entries.iter().any(|e| e.head_epoch == found.epoch) {
+        let Some(matched_origin) =
+            head::ordered_matching_origin(wal.id(), cell, &candidate_epochs, &found)
+        else {
             wal.discard_recovered_cell(cell).await;
             return Ok(false);
-        }
+        };
         if found.deks.is_empty() {
             wal.discard_recovered_cell(cell).await;
             return Ok(false);
@@ -1358,7 +1363,7 @@ pub async fn drain_ordered_wal_to_local<D: Dir>(
             let mut replayed_count: usize = 0;
             let mut replayed_end: u64 = 0;
             for entry in &entries {
-                if entry.head_epoch != found.epoch {
+                if entry.head_epoch != matched_origin {
                     continue;
                 }
                 if entry.commit_seq < expected_seq {
@@ -5676,7 +5681,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // it is of another (`OtherKind`, doc-20). Not a version's, which no writer
         // takes, and any number of hosts open at once. A cell with no head is no cell: its maker
         // makes it, before its cell opens (`lifecycle::create`), and no taking does.
-        let taking = self.taking(holder, placement, recovering.kind());
+        let ordered_recovery_epochs: Vec<u64> = self
+            .options
+            .wal
+            .as_ref()
+            .map(|wal| {
+                let mut epochs: Vec<u64> =
+                    wal.recovered_entries(cell).into_iter().map(|e| e.head_epoch).collect();
+                epochs.sort_unstable();
+                epochs.dedup();
+                epochs
+            })
+            .unwrap_or_default();
+        let taking =
+            self.taking(holder, placement, recovering.kind(), ordered_recovery_epochs.clone());
         // cladefs: this host's own taking of the cell, which its last opening here left, the
         // head's still, its object unwritten since: gone on from with no take, which would wait out
         // the head's last write on GCS (board 16305). Nor of another placement's token, nor when
@@ -5693,14 +5711,23 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 self.options.fsync != bucket_cell::layout::Fsync::Wal
                     || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal)
             });
-        let pre_take_level_seen = read.head()?.and_then(|h| h.level);
-        let (held, cell_keys, pre_take_head_epoch, pre_take_head_level) = match kept {
+        let (held, cell_keys, matched_ordered_origin) = match kept {
             Some(Kept { held }) => {
                 self.holders.lock().unwrap().0 = held.head.holder;
                 let cell_keys = CellKeys::of(cell, &held.head, kms.clone());
-                let prev_epoch = held.head.epoch;
-                let prev_level = held.head.level;
-                (held, cell_keys, prev_epoch, prev_level)
+                let matched = self.options.wal.as_ref().and_then(|wal| {
+                    if ordered_recovery_epochs.is_empty() {
+                        None
+                    } else {
+                        head::ordered_matching_origin(
+                            wal.id(),
+                            cell,
+                            &ordered_recovery_epochs,
+                            &held.head,
+                        )
+                    }
+                });
+                (held, cell_keys, matched)
             }
             None => {
                 // Keep pre-write KMS/key preparation inside `keys::taking_cancellable` cancellable
@@ -5711,8 +5738,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let taking =
                     keys::taking_cancellable(&**bucket, kms, cell, read, taking, cancel.take());
                 let (held, cell_keys) = taking.await?.ok_or(Failure::Cancelled)?;
-                let prev_epoch = held.head.epoch.saturating_sub(1);
-                (held, cell_keys, prev_epoch, pre_take_level_seen)
+                fail::fail_point!("upload::after_take");
+                let matched = held.ordered_recovery_origin;
+                (held, cell_keys, matched)
             }
         };
         // cladefs: the host serves a cell of the tenant's: its pool of new cell KEKs, which forks
@@ -5738,7 +5766,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             options,
             placement,
             lazy,
-            (pre_take_head_epoch, pre_take_head_level),
+            matched_ordered_origin,
         ))
         .await?;
         Ok(Started::Writer(Some(opened)))
@@ -5750,6 +5778,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         holder: u64,
         token: u64,
         kind: Option<bucket_cell::cell::Kind>,
+        ordered_recovery_epochs: Vec<u64>,
     ) -> head::Taking {
         head::Taking {
             holder,
@@ -5763,6 +5792,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             require_wal: self.options.require_wal,
             level: (self.options.fsync == bucket_cell::layout::Fsync::Wal)
                 .then_some(bucket_cell::layout::Fsync::Wal),
+            ordered_recovery_epochs,
         }
     }
 
@@ -6441,7 +6471,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         options: crate::Options,
         placement: u64,
         lazy: bool,
-        (pre_take_head_epoch, pre_take_head_level): (u64, Option<bucket_cell::layout::Fsync>),
+        matched_ordered_origin: Option<u64>,
     ) -> Result<Arc<Writer<B>>, Failure> {
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
@@ -6627,14 +6657,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                 }
             } else if head_wal.is_none()
-                && pre_take_head_level != Some(bucket_cell::layout::Fsync::Wal)
+                && let Some(origin_epoch) = matched_ordered_origin
                 && wal.has_recovered(cell_id)
             {
                 // `Fsync::Ordered` same-host crash recovery: `<C>head.wal` is always `None` on
                 // `Ordered` cells, so replay strictly the contiguous prefix whose `head_epoch`
-                // matches `pre_take_head_epoch` (proving no foreign host took the cell over since
-                // this host crashed), frame it durably onto JBOD immediately, and discard the
-                // prior-epoch WAL entries so double-crashes stay clean without cross-epoch maps.
+                // matches `origin_epoch` (proven by `head::ordered_matching_origin` on the exact
+                // pre-take head replaced by `head::take`, including unbroken same-WAL recovery
+                // lineage across a prior crash after `head::take`; review 1068 #5759), frame it
+                // durably onto JBOD immediately, and discard the prior-epoch WAL entries so
+                // double-crashes stay clean without cross-epoch maps.
                 let entries = wal.recovered_entries(cell_id);
                 let ring_view = keys.of(cell_id.id);
                 let mut reader = wal.recovered_reader();
@@ -6642,7 +6674,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let mut replayed_end: u64 = 0;
                 let mut replayed_count: usize = 0;
                 for entry in entries {
-                    if entry.head_epoch != pre_take_head_epoch {
+                    if entry.head_epoch != origin_epoch {
                         continue;
                     }
                     if entry.commit_seq < expected_seq {
@@ -6670,7 +6702,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if replayed_count > 0 {
                     log::info!(
                         "cladefs: replayed {replayed_count} Ordered POSIX WAL commit(s) for cell \
-                         {cell_id} (head_epoch={pre_take_head_epoch}, local_epoch={replayed_end})"
+                         {cell_id} (origin_epoch={origin_epoch}, local_epoch={replayed_end})"
                     );
                     // Persist replayed Ordered commits durably in a framed segment on JBOD before
                     // discarding prior-epoch WAL entries so a second crash before cold upload
@@ -6691,14 +6723,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 } else {
                     log::info!(
                         "cladefs: discarding stale Ordered POSIX WAL entries for cell {cell_id} \
-                         (pre_take_head_epoch={pre_take_head_epoch})"
+                         (origin_epoch={origin_epoch})"
                     );
                 }
                 wal.discard_cell_on_open(cell_id).await;
             } else if head_wal.is_none() && wal.has_recovered(cell_id) {
-                // `<C>head.wal == None` on an `Fsync::Wal` cell: entries on disk were pre-CAS
-                // un-acked writes or stale entries superseded by `--force-drop-wal`; discard
-                // safely without replaying (`Wal.tla` `replayOnlyIfHeadMatches`, review 916 #5351).
+                // `<C>head.wal == None` with no matching Ordered recovery lineage: entries on disk
+                // were pre-CAS un-acked writes, stale entries superseded by `--force-drop-wal`, or
+                // prior-epoch `Ordered` entries invalidated by a foreign takeover; discard safely
+                // without replaying (`Wal.tla` `replayOnlyIfHeadMatches` / `orderedChecksHeadEpoch`,
+                // review 916 #5351, review 1068 #5759).
                 log::info!(
                     "cladefs: discarding stale POSIX WAL entries for cell {cell_id} (head.wal is \
                      None)"

@@ -40,6 +40,11 @@
 (*   stale entries after another host took the cell and bumped head.epoch).*)
 (* - orderedPreservesFlushed: replay (and frame locally) matching-epoch    *)
 (*   Fsync::Ordered WAL entries on same-host recovery before discarding.   *)
+(* - orderedTakePreservesLineage: when foreground Ordered head::take       *)
+(*   advances head_epoch over matching WAL entries, stamp head.holder with *)
+(*   a deterministic per-WAL lineage proof so a second crash before local  *)
+(*   framing still recovers on the same host while any foreign take breaks *)
+(*   the lineage and discards stale entries (review 1068 #5759).           *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -59,7 +64,8 @@ AllRules == {
     "reclaimKeepsSentinel",
     "replayOnlyIfHeadMatches",
     "orderedChecksHeadEpoch",
-    "orderedPreservesFlushed"
+    "orderedPreservesFlushed",
+    "orderedTakePreservesLineage"
 }
 
 ASSUME Rules \subseteq AllRules
@@ -75,6 +81,8 @@ VARIABLES
     owner_wal,              \* Wals \cup {0}: specific WAL on head_owner bound to the open cell
     head_epoch,             \* 0..MaxEpochs: monotonic <C>head.epoch bumped on every Take / ForceDropTake
     head_wal,               \* Wals \cup {0}: <C>head.wal in object storage
+    head_lineage_wal,       \* Wals \cup {0}: WAL proven by <C>head.holder recovery lineage (0 if none)
+    head_lineage_origin,    \* 0..MaxEpochs: origin epoch proven by <C>head.holder lineage (0 if none)
     cold,                   \* 0..MaxCommits: highest commit acknowledged in cold object storage
     wal_entries,            \* [Wals -> SUBSET ((0..MaxEpochs) \X (1..MaxCommits))]: synced (epoch, seq) entries
     local_log,              \* [Hosts -> 0..MaxCommits]: committed local state on host h (wiped on crash)
@@ -82,6 +90,10 @@ VARIABLES
     ordered_flushed,        \* 0..MaxCommits: highest Ordered commit flushed to PosixWal since foreign take
     ordered_flushed_host,   \* Hosts \cup {0}: host that flushed ordered_flushed (0 if none / foreign-taken)
     ordered_flushed_wal,    \* Wals \cup {0}: specific per-disk WAL on ordered_flushed_host holding ordered_flushed
+    ordered_opening,        \* BOOLEAN: TRUE between Ordered head::take and Shared::opened local framing
+    ordered_take_origin,    \* 0..MaxEpochs: pre-take matched origin epoch carried in memory across Ordered open
+    ordered_mid_take_crashed,   \* BOOLEAN: witness that a crash hit while ordered_opening held unframed WAL entries
+    ordered_mid_take_recovered, \* BOOLEAN: reachability witness (recovered after mid-take crash)
     ctrl_state,             \* CtrlStates: 4-state WalHeadController on head_owner
     in_flight,              \* BOOLEAN: whether an Fsync::Wal append is in progress on head_owner
     append_seq,             \* 0..MaxCommits: commit seq currently written by in-flight WAL append
@@ -95,16 +107,28 @@ VARIABLES
     multi_wal_served,       \* BOOLEAN: reachability witness (host owning >=2 WALs recovered cell from one)
     crashes                 \* 0..MaxCrashes
 
-vars == <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold, wal_entries,
-          local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-          ordered_flushed_wal, ctrl_state, in_flight, append_seq, wal_synced, max_wal, acked,
-          forced, resurrected, reattached, ordered_replayed, multi_wal_served, crashes>>
+vars == <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+          head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+          ordered_local_durable, ordered_flushed, ordered_flushed_host, ordered_flushed_wal,
+          ordered_opening, ordered_take_origin, ordered_mid_take_crashed,
+          ordered_mid_take_recovered, ctrl_state, in_flight, append_seq, wal_synced, max_wal,
+          acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served, crashes>>
 
 On(r) == r \in Rules
 
 MaxSet(S) == IF S = {} THEN 0 ELSE CHOOSE x \in S : \A y \in S : x >= y
 SeqsOf(S) == {p[2] : p \in S}
 MaxSeq(S) == MaxSet(SeqsOf(S))
+
+\* Mirrors bucket_cell::head::ordered_matching_origin(wal_id, cell, candidate_epochs, head):
+\* prefers a direct head_epoch match over a chained same-WAL lineage match (0 if none).
+OrderedMatchedOrigin(w) ==
+    LET epochs == {p[1] : p \in wal_entries[w]}
+    IN IF head_epoch \in epochs
+       THEN head_epoch
+       ELSE IF head_lineage_wal = w /\ head_lineage_origin \in epochs
+            THEN head_lineage_origin
+            ELSE 0
 
 TypeOK ==
     /\ cell_level \in CellLevels
@@ -115,6 +139,10 @@ TypeOK ==
     /\ head_owner # 0 => owner_wal \in host_wals[head_owner]
     /\ head_epoch \in 0..MaxEpochs
     /\ head_wal \in Wals \cup {0}
+    /\ head_lineage_wal \in Wals \cup {0}
+    /\ head_lineage_origin \in 0..MaxEpochs
+    /\ (head_lineage_wal = 0) <=> (head_lineage_origin = 0)
+    /\ head_lineage_wal # 0 => (cell_level = "ordered" /\ head_epoch > head_lineage_origin)
     /\ cold \in 0..MaxCommits
     /\ wal_entries \in [Wals -> SUBSET ((0..MaxEpochs) \X (1..MaxCommits))]
     /\ local_log \in [Hosts -> 0..MaxCommits]
@@ -122,6 +150,12 @@ TypeOK ==
     /\ ordered_flushed \in 0..MaxCommits
     /\ ordered_flushed_host \in Hosts \cup {0}
     /\ ordered_flushed_wal \in Wals \cup {0}
+    /\ ordered_opening \in BOOLEAN
+    /\ ordered_opening => (cell_level = "ordered" /\ head_owner # 0)
+    /\ ordered_take_origin \in 0..MaxEpochs
+    /\ ~ordered_opening => ordered_take_origin = 0
+    /\ ordered_mid_take_crashed \in BOOLEAN
+    /\ ordered_mid_take_recovered \in BOOLEAN
     /\ ctrl_state \in CtrlStates
     /\ in_flight \in BOOLEAN
     /\ append_seq \in 0..MaxCommits
@@ -149,6 +183,8 @@ Init ==
     /\ owner_wal = 0
     /\ head_epoch = 0
     /\ head_wal = 0
+    /\ head_lineage_wal = 0
+    /\ head_lineage_origin = 0
     /\ cold = 0
     /\ wal_entries = [w \in Wals |-> {}]
     /\ local_log = [h \in Hosts |-> 0]
@@ -156,6 +192,10 @@ Init ==
     /\ ordered_flushed = 0
     /\ ordered_flushed_host = 0
     /\ ordered_flushed_wal = 0
+    /\ ordered_opening = FALSE
+    /\ ordered_take_origin = 0
+    /\ ordered_mid_take_crashed = FALSE
+    /\ ordered_mid_take_recovered = FALSE
     /\ ctrl_state = "detached"
     /\ in_flight = FALSE
     /\ append_seq = 0
@@ -178,11 +218,13 @@ UnmountWal(h, w) ==
     /\ w \in host_wals[h]
     /\ ~(head_owner = h /\ owner_wal = w)
     /\ host_wals' = [host_wals EXCEPT ![h] = @ \ {w}]
-    /\ UNCHANGED <<cell_level, head_owner, owner_wal, head_epoch, head_wal, cold, wal_entries,
-                   local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                   ordered_flushed_wal, ctrl_state, in_flight, append_seq, wal_synced, max_wal,
-                   acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                   crashes>>
+    /\ UNCHANGED <<cell_level, head_owner, owner_wal, head_epoch, head_wal,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, in_flight,
+                   append_seq, wal_synced, max_wal, acked, forced, resurrected, reattached,
+                   ordered_replayed, multi_wal_served, crashes>>
 
 \* A host mounts an unmounted WAL volume `w` (acquiring wal.lock flock); a host may hold multiple
 \* WAL volumes simultaneously (e.g. per-disk WALs or reattached PVCs alongside local WALs).
@@ -190,11 +232,13 @@ MountWal(h, w) ==
     /\ cell_level = "wal"
     /\ \A other \in Hosts : w \notin host_wals[other]
     /\ host_wals' = [host_wals EXCEPT ![h] = @ \cup {w}]
-    /\ UNCHANGED <<cell_level, head_owner, owner_wal, head_epoch, head_wal, cold, wal_entries,
-                   local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                   ordered_flushed_wal, ctrl_state, in_flight, append_seq, wal_synced, max_wal,
-                   acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                   crashes>>
+    /\ UNCHANGED <<cell_level, head_owner, owner_wal, head_epoch, head_wal,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, in_flight,
+                   append_seq, wal_synced, max_wal, acked, forced, resurrected, reattached,
+                   ordered_replayed, multi_wal_served, crashes>>
 
 \* ---- Opening / taking the cell (head::take + Shared::opened) ----
 
@@ -227,6 +271,8 @@ Take(h, w) ==
             /\ owner_wal' = w
             /\ head_epoch' = head_epoch + 1
             /\ head_wal' = new_head_wal
+            /\ head_lineage_wal' = 0
+            /\ head_lineage_origin' = 0
             /\ local_log' = [local_log EXCEPT ![h] = new_local]
             /\ ctrl_state' = IF new_head_wal # 0 THEN "attached" ELSE "detached"
             /\ max_wal' = IF new_head_wal # 0 THEN new_local ELSE 0
@@ -241,22 +287,21 @@ Take(h, w) ==
                     THEN [wal_entries EXCEPT ![w] = {}]
                     ELSE wal_entries
             /\ UNCHANGED <<cell_level, host_wals, cold, ordered_local_durable, ordered_flushed,
-                           ordered_flushed_host, ordered_flushed_wal, acked, forced, reattached,
+                           ordered_flushed_host, ordered_flushed_wal, ordered_opening,
+                           ordered_take_origin, ordered_mid_take_crashed,
+                           ordered_mid_take_recovered, acked, forced, reattached,
                            ordered_replayed, crashes>>
           ELSE
-            \* Fsync::Ordered on PosixWal: never attaches head.wal; replays local WAL entries iff
-            \* their stamped head_epoch matches pre-take head_epoch, frames them locally, and
-            \* releases/discards the prior-epoch entries.
-            LET matching == {p \in wal_entries[w] : p[1] = head_epoch}
-                candidates ==
-                    IF On("orderedChecksHeadEpoch")
-                    THEN matching
-                    ELSE wal_entries[w]
-                should_replay ==
-                    IF On("orderedPreservesFlushed")
-                    THEN candidates # {}
-                    ELSE FALSE
-                replayed_max == IF should_replay THEN MaxSeq(candidates) ELSE 0
+            \* Fsync::Ordered step 1 (head::take): advances head_epoch BEFORE Shared::opened
+            \* replays and locally frames prior-epoch WAL entries, leaving an explicit crash
+            \* window (`ordered_opening = TRUE`). With orderedTakePreservesLineage, head.holder
+            \* carries a deterministic same-WAL lineage proof so a second crash in this window
+            \* still recovers on the same host while any foreign take resets lineage to 0.
+            LET matched_origin == OrderedMatchedOrigin(w)
+                next_lineage_wal ==
+                    IF On("orderedTakePreservesLineage") /\ matched_origin # 0 THEN w ELSE 0
+                next_lineage_origin ==
+                    IF On("orderedTakePreservesLineage") /\ matched_origin # 0 THEN matched_origin ELSE 0
                 \* Same-host local framed state is only valid if no foreign host took over;
                 \* foreign takeover starts from cold object storage.
                 same_host == (ordered_flushed_host = h /\ ordered_flushed_wal = w)
@@ -264,18 +309,16 @@ Take(h, w) ==
                     IF same_host /\ ordered_local_durable[h] > cold
                     THEN ordered_local_durable[h]
                     ELSE cold
-                new_local == IF replayed_max > local_base THEN replayed_max ELSE local_base
-                stale_replayed ==
-                    should_replay /\ (\E p \in candidates : p[1] # head_epoch /\ p[2] > local_base)
-                valid_replayed ==
-                    should_replay /\ (matching # {}) /\ MaxSeq(matching) > local_base
             IN
             /\ head_owner' = h
             /\ owner_wal' = w
             /\ head_epoch' = head_epoch + 1
             /\ head_wal' = 0
-            /\ local_log' = [local_log EXCEPT ![h] = new_local]
-            /\ ordered_local_durable' = [ordered_local_durable EXCEPT ![h] = new_local]
+            /\ head_lineage_wal' = next_lineage_wal
+            /\ head_lineage_origin' = next_lineage_origin
+            /\ ordered_opening' = TRUE
+            /\ ordered_take_origin' = matched_origin
+            /\ local_log' = [local_log EXCEPT ![h] = local_base]
             /\ ordered_flushed' = IF same_host THEN ordered_flushed ELSE 0
             /\ ordered_flushed_host' = IF same_host THEN ordered_flushed_host ELSE 0
             /\ ordered_flushed_wal' = IF same_host THEN ordered_flushed_wal ELSE 0
@@ -284,11 +327,98 @@ Take(h, w) ==
             /\ in_flight' = FALSE
             /\ append_seq' = 0
             /\ wal_synced' = FALSE
-            /\ resurrected' = (resurrected \/ stale_replayed)
-            /\ ordered_replayed' = (ordered_replayed \/ valid_replayed)
-            /\ wal_entries' = [wal_entries EXCEPT ![w] = {}]
-            /\ UNCHANGED <<cell_level, host_wals, cold, acked, forced, reattached,
-                           multi_wal_served, crashes>>
+            /\ UNCHANGED <<cell_level, host_wals, cold, wal_entries, ordered_local_durable,
+                           ordered_mid_take_crashed, ordered_mid_take_recovered, acked, forced,
+                           resurrected, reattached, ordered_replayed, multi_wal_served, crashes>>
+
+\* Fsync::Ordered step 2 (Shared::opened): replays matching-origin WAL entries, frames them
+\* durably onto local disk, and discards the cell's prior-epoch WAL entries.
+FinishOrderedOpen ==
+    /\ cell_level = "ordered"
+    /\ head_owner # 0
+    /\ ordered_opening
+    /\ LET h == head_owner
+           w == owner_wal
+           matching ==
+               IF ordered_take_origin # 0
+               THEN {p \in wal_entries[w] : p[1] = ordered_take_origin}
+               ELSE {}
+           candidates ==
+               IF On("orderedChecksHeadEpoch")
+               THEN matching
+               ELSE wal_entries[w]
+           should_replay ==
+               IF On("orderedPreservesFlushed")
+               THEN candidates # {}
+               ELSE FALSE
+           replayed_max == IF should_replay THEN MaxSeq(candidates) ELSE 0
+           local_base == local_log[h]
+           new_local == IF replayed_max > local_base THEN replayed_max ELSE local_base
+           stale_replayed ==
+               should_replay /\ (\E p \in candidates : p[1] # ordered_take_origin /\ p[2] > local_base)
+           valid_replayed ==
+               should_replay /\ (matching # {}) /\ MaxSeq(matching) > local_base
+       IN
+       /\ ordered_opening' = FALSE
+       /\ ordered_take_origin' = 0
+       /\ local_log' = [local_log EXCEPT ![h] = new_local]
+       /\ ordered_local_durable' = [ordered_local_durable EXCEPT ![h] = new_local]
+       /\ resurrected' = (resurrected \/ stale_replayed)
+       /\ ordered_replayed' = (ordered_replayed \/ valid_replayed)
+       /\ ordered_mid_take_recovered' =
+               (ordered_mid_take_recovered \/ (ordered_mid_take_crashed /\ valid_replayed))
+       /\ wal_entries' = [wal_entries EXCEPT ![w] = {}]
+       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                      head_lineage_wal, head_lineage_origin, cold, ordered_flushed,
+                      ordered_flushed_host, ordered_flushed_wal, ordered_mid_take_crashed,
+                      ctrl_state, in_flight, append_seq, wal_synced, max_wal, acked, forced,
+                      reattached, multi_wal_served, crashes>>
+
+\* Background boot drainer (cladefsd::cells::drain_recovered_wal_cells +
+\* drain_ordered_wal_to_local): replays matching-origin Ordered WAL entries locally without
+\* bumping <C>head.epoch, or discards stale entries when no epoch/lineage matches.
+BootDrainOrdered(h, w) ==
+    /\ cell_level = "ordered"
+    /\ head_owner # h
+    /\ w \in host_wals[h]
+    /\ wal_entries[w] # {}
+    /\ LET matched == OrderedMatchedOrigin(w)
+           matching == IF matched # 0 THEN {p \in wal_entries[w] : p[1] = matched} ELSE {}
+           candidates ==
+               IF On("orderedChecksHeadEpoch")
+               THEN matching
+               ELSE wal_entries[w]
+           should_replay ==
+               IF On("orderedPreservesFlushed")
+               THEN candidates # {}
+               ELSE FALSE
+           replayed_max == IF should_replay THEN MaxSeq(candidates) ELSE 0
+           same_host == (ordered_flushed_host = h /\ ordered_flushed_wal = w)
+           local_base ==
+               IF same_host /\ ordered_local_durable[h] > cold
+               THEN ordered_local_durable[h]
+               ELSE cold
+           new_durable == IF replayed_max > local_base THEN replayed_max ELSE local_base
+           stale_replayed ==
+               should_replay /\ (\E p \in candidates : p[1] # matched /\ p[2] > local_base)
+           valid_replayed ==
+               should_replay /\ (matching # {}) /\ MaxSeq(matching) > local_base
+       IN
+       /\ ordered_local_durable' =
+               IF should_replay /\ new_durable > ordered_local_durable[h]
+               THEN [ordered_local_durable EXCEPT ![h] = new_durable]
+               ELSE ordered_local_durable
+       /\ wal_entries' = [wal_entries EXCEPT ![w] = {}]
+       /\ resurrected' = (resurrected \/ stale_replayed)
+       /\ ordered_replayed' = (ordered_replayed \/ valid_replayed)
+       /\ ordered_mid_take_recovered' =
+               (ordered_mid_take_recovered \/ (ordered_mid_take_crashed /\ valid_replayed))
+       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                      head_lineage_wal, head_lineage_origin, cold, local_log,
+                      ordered_flushed, ordered_flushed_host, ordered_flushed_wal,
+                      ordered_opening, ordered_take_origin, ordered_mid_take_crashed,
+                      ctrl_state, in_flight, append_seq, wal_synced, max_wal, acked, forced,
+                      reattached, multi_wal_served, crashes>>
 
 \* Operator disaster-recovery takeover with `force_drop_wal = true`: clears foreign head_wal.
 ForceDropTake(h, w) ==
@@ -302,6 +432,8 @@ ForceDropTake(h, w) ==
     /\ owner_wal' = w
     /\ head_epoch' = head_epoch + 1
     /\ head_wal' = 0
+    /\ head_lineage_wal' = 0
+    /\ head_lineage_origin' = 0
     /\ local_log' = [local_log EXCEPT ![h] = cold]
     /\ ctrl_state' = "detached"
     /\ max_wal' = 0
@@ -310,26 +442,32 @@ ForceDropTake(h, w) ==
     /\ wal_synced' = FALSE
     /\ forced' = TRUE
     /\ UNCHANGED <<cell_level, host_wals, cold, wal_entries, ordered_local_durable,
-                   ordered_flushed, ordered_flushed_host, ordered_flushed_wal, acked, resurrected,
-                   reattached, ordered_replayed, multi_wal_served, crashes>>
+                   ordered_flushed, ordered_flushed_host, ordered_flushed_wal,
+                   ordered_opening, ordered_take_origin, ordered_mid_take_crashed,
+                   ordered_mid_take_recovered, acked, resurrected, reattached,
+                   ordered_replayed, multi_wal_served, crashes>>
 
 \* ---- Fsync::Ordered write path (async local commit + 50ms group-committed PosixWal, no head.wal CAS) ----
 
 OrderedCommit ==
     /\ cell_level = "ordered"
     /\ head_owner # 0
+    /\ ~ordered_opening
     /\ local_log[head_owner] < MaxCommits
     /\ local_log' = [local_log EXCEPT ![head_owner] = @ + 1]
-    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                   wal_entries, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                   ordered_flushed_wal, ctrl_state, in_flight, append_seq, wal_synced, max_wal,
-                   acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                   crashes>>
+    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, in_flight,
+                   append_seq, wal_synced, max_wal, acked, forced, resurrected, reattached,
+                   ordered_replayed, multi_wal_served, crashes>>
 
 \* Background 50ms group-commit syncs all ordered commits through local_log[head_owner] to owner_wal.
 SyncOrderedWal ==
     /\ cell_level = "ordered"
     /\ head_owner # 0
+    /\ ~ordered_opening
     /\ LET h == head_owner
            w == owner_wal
            seq == local_log[h]
@@ -343,9 +481,11 @@ SyncOrderedWal ==
        /\ ordered_flushed' = IF seq > ordered_flushed THEN seq ELSE ordered_flushed
        /\ ordered_flushed_host' = h
        /\ ordered_flushed_wal' = w
-       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                      local_log, ordered_local_durable, ctrl_state, in_flight, append_seq,
-                      wal_synced, max_wal, acked, forced, resurrected, reattached,
+       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                      head_lineage_wal, head_lineage_origin, cold, local_log,
+                      ordered_local_durable, ordered_opening, ordered_take_origin,
+                      ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, in_flight,
+                      append_seq, wal_synced, max_wal, acked, forced, resurrected, reattached,
                       ordered_replayed, multi_wal_served, crashes>>
 
 \* Background segment framing (`flush_framed`) makes an Ordered commit durable on local disk
@@ -353,15 +493,18 @@ SyncOrderedWal ==
 OrderedFrameLocal ==
     /\ cell_level = "ordered"
     /\ head_owner # 0
+    /\ ~ordered_opening
     /\ LET h == head_owner
        IN
        /\ ordered_local_durable[h] < local_log[h]
        /\ ordered_local_durable' = [ordered_local_durable EXCEPT ![h] = @ + 1]
-       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                      wal_entries, local_log, ordered_flushed, ordered_flushed_host,
-                      ordered_flushed_wal, ctrl_state, in_flight, append_seq, wal_synced, max_wal,
-                      acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                      crashes>>
+       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                      head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+                      ordered_flushed, ordered_flushed_host, ordered_flushed_wal,
+                      ordered_opening, ordered_take_origin, ordered_mid_take_crashed,
+                      ordered_mid_take_recovered, ctrl_state, in_flight, append_seq, wal_synced,
+                      max_wal, acked, forced, resurrected, reattached, ordered_replayed,
+                      multi_wal_served, crashes>>
 
 \* ---- Fsync::Wal write path (LocalCell::commit -> PosixWal::append -> WalHeadController::ensure_attached -> ack) ----
 
@@ -377,10 +520,13 @@ BeginWalCommit ==
        /\ in_flight' = TRUE
        /\ append_seq' = next
        /\ wal_synced' = FALSE
-       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                      wal_entries, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                      ordered_flushed_wal, ctrl_state, max_wal, acked, forced, resurrected,
-                      reattached, ordered_replayed, multi_wal_served, crashes>>
+       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                      head_lineage_wal, head_lineage_origin, cold, wal_entries,
+                      ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                      ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                      ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, max_wal,
+                      acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
+                      crashes>>
 
 \* Step 2: Sync append_seq to the cell's bound POSIX WAL (O_DIRECT + fdatasync).
 SyncWalCommit ==
@@ -393,11 +539,13 @@ SyncWalCommit ==
        /\ w # 0
        /\ wal_entries' = [wal_entries EXCEPT ![w] = @ \cup {<<head_epoch, append_seq>>}]
        /\ wal_synced' = TRUE
-       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                      local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                      ordered_flushed_wal, ctrl_state, in_flight, append_seq, max_wal, acked,
-                      forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                      crashes>>
+       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                      head_lineage_wal, head_lineage_origin, cold, local_log,
+                      ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                      ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                      ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, in_flight,
+                      append_seq, max_wal, acked, forced, resurrected, reattached,
+                      ordered_replayed, multi_wal_served, crashes>>
 
 \* Step 3a: WalHeadController::ensure_attached transitions Detached -> Attaching.
 StartAttachCas ==
@@ -409,11 +557,13 @@ StartAttachCas ==
     /\ cold < append_seq
     /\ ctrl_state' = "attaching"
     /\ max_wal' = IF append_seq > max_wal THEN append_seq ELSE max_wal
-    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                   wal_entries, local_log, ordered_local_durable, ordered_flushed,
-                   ordered_flushed_host, ordered_flushed_wal, in_flight, append_seq, wal_synced,
-                   acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                   crashes>>
+    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, in_flight, append_seq,
+                   wal_synced, acked, forced, resurrected, reattached, ordered_replayed,
+                   multi_wal_served, crashes>>
 
 \* Step 3b: Writer::set_wal(Some(w)) CAS lands on <C>head; Attaching -> Attached.
 FinishAttachCas ==
@@ -422,10 +572,13 @@ FinishAttachCas ==
     /\ ctrl_state = "attaching"
     /\ head_wal' = owner_wal
     /\ ctrl_state' = "attached"
-    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, cold, wal_entries,
-                   local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                   ordered_flushed_wal, in_flight, append_seq, wal_synced, max_wal, acked, forced,
-                   resurrected, reattached, ordered_replayed, multi_wal_served, crashes>>
+    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, in_flight, append_seq,
+                   wal_synced, max_wal, acked, forced, resurrected, reattached, ordered_replayed,
+                   multi_wal_served, crashes>>
 
 \* Step 4: Acknowledge Fsync::Wal commit to guest and release in_flight guard.
 AckWalCommit ==
@@ -441,23 +594,28 @@ AckWalCommit ==
     /\ in_flight' = FALSE
     /\ append_seq' = 0
     /\ wal_synced' = FALSE
-    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                   wal_entries, local_log, ordered_local_durable, ordered_flushed,
-                   ordered_flushed_host, ordered_flushed_wal, ctrl_state, forced, resurrected,
-                   reattached, ordered_replayed, multi_wal_served, crashes>>
+    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, forced,
+                   resurrected, reattached, ordered_replayed, multi_wal_served, crashes>>
 
 \* ---- Cold background upload, detach CAS, segment reclamation, and clean close ----
 
 \* Cold uploader uploads and acknowledges one more local commit in object storage.
 ColdAck ==
     /\ head_owner # 0
+    /\ ~ordered_opening
     /\ cold < local_log[head_owner]
     /\ cold' = cold + 1
-    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, wal_entries,
-                   local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                   ordered_flushed_wal, ctrl_state, in_flight, append_seq, wal_synced, max_wal,
-                   acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                   crashes>>
+    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                   head_lineage_wal, head_lineage_origin, wal_entries, local_log,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, in_flight,
+                   append_seq, wal_synced, max_wal, acked, forced, resurrected, reattached,
+                   ordered_replayed, multi_wal_served, crashes>>
 
 \* WalHeadController::maybe_detach transitions Attached -> Detaching once cold caught up.
 StartDetachCas ==
@@ -468,10 +626,12 @@ StartDetachCas ==
        THEN (~in_flight /\ cold >= max_wal)
        ELSE TRUE
     /\ ctrl_state' = "detaching"
-    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                   wal_entries, local_log, ordered_local_durable, ordered_flushed,
-                   ordered_flushed_host, ordered_flushed_wal, in_flight, append_seq, wal_synced,
-                   max_wal, acked, forced, resurrected, reattached, ordered_replayed,
+    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, in_flight, append_seq,
+                   wal_synced, max_wal, acked, forced, resurrected, reattached, ordered_replayed,
                    multi_wal_served, crashes>>
 
 \* Writer::set_wal(None) CAS lands on <C>head; Detaching -> Detached.
@@ -482,10 +642,13 @@ FinishDetachCas ==
     /\ head_wal' = 0
     /\ ctrl_state' = "detached"
     /\ reattached' = (reattached \/ (head_owner = 2 /\ owner_wal = 1 /\ cold > 0))
-    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, cold, wal_entries,
-                   local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                   ordered_flushed_wal, in_flight, append_seq, wal_synced, max_wal, acked, forced,
-                   resurrected, ordered_replayed, multi_wal_served, crashes>>
+    /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
+                   ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, in_flight, append_seq,
+                   wal_synced, max_wal, acked, forced, resurrected, ordered_replayed,
+                   multi_wal_served, crashes>>
 
 \* PosixWal::release_cell_through reclaims WAL entries already durable elsewhere:
 \* - Fsync::Wal: cold-acknowledged (`cold`), retaining at least the latest WAL entry as a
@@ -494,6 +657,7 @@ FinishDetachCas ==
 \*   so WAL usage stays bounded even during bucket outages (review 1040 #5684).
 ReclaimWal ==
     /\ head_owner # 0
+    /\ ~ordered_opening
     /\ LET h == head_owner
            w == owner_wal
        IN
@@ -515,26 +679,31 @@ ReclaimWal ==
           IN
           /\ remaining # wal_entries[w]
           /\ wal_entries' = [wal_entries EXCEPT ![w] = remaining]
-       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal, cold,
-                      local_log, ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                      ordered_flushed_wal, ctrl_state, in_flight, append_seq, wal_synced, max_wal,
-                      acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                      crashes>>
+       /\ UNCHANGED <<cell_level, host_wals, head_owner, owner_wal, head_epoch, head_wal,
+                      head_lineage_wal, head_lineage_origin, cold, local_log,
+                      ordered_local_durable, ordered_flushed, ordered_flushed_host,
+                      ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                      ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, in_flight,
+                      append_seq, wal_synced, max_wal, acked, forced, resurrected, reattached,
+                      ordered_replayed, multi_wal_served, crashes>>
 
 \* Clean close: waits until cold catches up, no append in flight, and head_wal detached.
 CleanClose ==
     /\ head_owner # 0
+    /\ ~ordered_opening
     /\ ~in_flight
     /\ cold >= local_log[head_owner]
     /\ ctrl_state = "detached"
     /\ head_wal = 0
     /\ head_owner' = 0
     /\ owner_wal' = 0
-    /\ UNCHANGED <<cell_level, host_wals, head_epoch, head_wal, cold, wal_entries, local_log,
+    /\ UNCHANGED <<cell_level, host_wals, head_epoch, head_wal,
+                   head_lineage_wal, head_lineage_origin, cold, wal_entries, local_log,
                    ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                   ordered_flushed_wal, ctrl_state, in_flight, append_seq, wal_synced, max_wal,
-                   acked, forced, resurrected, reattached, ordered_replayed, multi_wal_served,
-                   crashes>>
+                   ordered_flushed_wal, ordered_opening, ordered_take_origin,
+                   ordered_mid_take_crashed, ordered_mid_take_recovered, ctrl_state, in_flight,
+                   append_seq, wal_synced, max_wal, acked, forced, resurrected, reattached,
+                   ordered_replayed, multi_wal_served, crashes>>
 
 \* ---- Hard host crash (loses in-memory state; keeps durable WAL + locally framed Ordered segments) ----
 
@@ -542,26 +711,40 @@ Crash ==
     /\ head_owner # 0
     /\ crashes < MaxCrashes
     /\ LET h == head_owner
+           w == owner_wal
+           mid_take_pending ==
+               /\ cell_level = "ordered"
+               /\ ordered_opening
+               /\ ordered_flushed_host = h
+               /\ ordered_flushed_wal = w
+               /\ ordered_flushed > ordered_local_durable[h]
+               /\ ordered_flushed > cold
        IN
        /\ crashes' = crashes + 1
        /\ head_owner' = 0
        /\ owner_wal' = 0
        /\ local_log' = [local_log EXCEPT ![h] = 0]
+       /\ ordered_opening' = FALSE
+       /\ ordered_take_origin' = 0
+       /\ ordered_mid_take_crashed' = (ordered_mid_take_crashed \/ mid_take_pending)
        /\ ctrl_state' = "detached"
        /\ in_flight' = FALSE
        /\ append_seq' = 0
        /\ wal_synced' = FALSE
        /\ max_wal' = 0
        \* Note: host_wals[h] stays mounted until UnmountWal(h, w) detaches a PVC or h restarts.
-       /\ UNCHANGED <<cell_level, host_wals, head_epoch, head_wal, cold, wal_entries,
+       /\ UNCHANGED <<cell_level, host_wals, head_epoch, head_wal,
+                      head_lineage_wal, head_lineage_origin, cold, wal_entries,
                       ordered_local_durable, ordered_flushed, ordered_flushed_host,
-                      ordered_flushed_wal, acked, forced, resurrected, reattached,
-                      ordered_replayed, multi_wal_served>>
+                      ordered_flushed_wal, ordered_mid_take_recovered, acked, forced, resurrected,
+                      reattached, ordered_replayed, multi_wal_served>>
 
 Next ==
     \/ \E h \in Hosts, w \in Wals : UnmountWal(h, w)
     \/ \E h \in Hosts, w \in Wals : MountWal(h, w)
     \/ \E h \in Hosts, w \in Wals : Take(h, w)
+    \/ FinishOrderedOpen
+    \/ \E h \in Hosts, w \in Wals : BootDrainOrdered(h, w)
     \/ \E h \in Hosts, w \in Wals : ForceDropTake(h, w)
     \/ OrderedCommit
     \/ SyncOrderedWal
@@ -592,19 +775,26 @@ AckedNeverLost ==
         /\ (head_owner # 0 => local_log[head_owner] >= acked)
 
 \* Every flushed Fsync::Ordered commit on host h's per-disk WAL (until a foreign host takes over)
-\* is recoverable from cold storage + h's locally framed segments + matching-epoch PosixWal
-\* entries on ordered_flushed_wal, and same-host recovery preserves it (review 1040 #5686).
+\* is recoverable from cold storage + h's locally framed segments + matching-epoch/lineage
+\* PosixWal entries on ordered_flushed_wal, and same-host recovery preserves it even across a
+\* second crash between head::take and local framing (review 1040 #5686, review 1068 #5759).
 OrderedFlushedNeverLost ==
     (cell_level = "ordered" /\ ordered_flushed > cold /\ ordered_flushed_host # 0) =>
         LET h == ordered_flushed_host
             w == ordered_flushed_wal
             durable == IF ordered_local_durable[h] > cold THEN ordered_local_durable[h] ELSE cold
+            matched == OrderedMatchedOrigin(w)
         IN
         /\ w \in host_wals[h]
-        /\ (head_owner = h => local_log[h] >= ordered_flushed)
+        /\ (head_owner = h /\ ~ordered_opening => local_log[h] >= ordered_flushed)
+        /\ (head_owner = h /\ ordered_opening /\ ordered_flushed > durable =>
+                /\ ordered_take_origin # 0
+                /\ \A s \in (durable + 1)..ordered_flushed :
+                       <<ordered_take_origin, s>> \in wal_entries[w])
         /\ (head_owner = 0 /\ ordered_flushed > durable =>
-                \A s \in (durable + 1)..ordered_flushed :
-                    <<head_epoch, s>> \in wal_entries[w])
+                /\ matched # 0
+                /\ \A s \in (durable + 1)..ordered_flushed :
+                       <<matched, s>> \in wal_entries[w])
 
 \* No un-acknowledged pre-CAS, force-dropped, or stale-epoch Ordered WAL entry is ever replayed.
 NoPhantomResurrection == ~resurrected
@@ -629,6 +819,8 @@ NoReattachDrain == ~reattached
 NoForceDrop == ~(forced /\ head_wal = 0 /\ head_owner # 0)
 
 NoOrderedWalReplay == ~ordered_replayed
+
+NoOrderedMidTakeCrashRecovery == ~ordered_mid_take_recovered
 
 NoMultiWalServed == ~multi_wal_served
 
