@@ -474,24 +474,23 @@ impl AutoMemCell {
         Err(libcladefs::Errno::EBUSY)
     }
 
-    /// Cancels any still-pending `ServeMemory` listener via its owned atomic cancel flag, waits
-    /// for its open cell reference to drop, and deletes the ephemeral memory cell on startup
-    /// failure (leaving socket unlinking exclusively to the listener thread).
-    async fn abort_and_delete(self) {
-        let Self { cladefs, cell, served } = self;
-        match served {
-            crate::cladefs::ServedMemoryHandle::Embedded(mut served) => {
-                // `ServedMemory::abort_and_join` joins a short-lived listener thread and cannot panic.
-                let _ = tokio::task::spawn_blocking(move || served.abort_and_join()).await;
+    /// Deletes an ephemeral memory cell after startup fails or is cancelled.
+    ///
+    /// In external-daemon mode, `ServeMemory` uses a 15s connect deadline so the cell may remain
+    /// `EBUSY` if Firecracker never connected or if `Start` was cancelled/errored after the RPC
+    /// reached the external daemon. Retry briefly inline, then finish reaping asynchronously past
+    /// the 15s deadline so neither the caller blocks for 15s nor the ephemeral memory cell leaks.
+    async fn delete_on_start_failure(
+        cladefs: crate::cladefs::CladefsBackend,
+        cell: libcladefs::CellId,
+    ) {
+        match cladefs {
+            crate::cladefs::CladefsBackend::Embedded(_) => {
                 if let Err(err) = Self::delete_with_retry(&cladefs, cell, 1, Duration::ZERO).await {
                     log::warn!("machined: deleting auto-ephemeral memory cell {cell}: {err:?}");
                 }
             }
-            crate::cladefs::ServedMemoryHandle::External => {
-                // External `ServeMemory` uses a 15s connect deadline; if Firecracker never
-                // connected, the cell stays `EBUSY` until that deadline expires. Try briefly
-                // inline, then finish reaping asynchronously past the 15s deadline so neither
-                // the caller blocks for 15s nor the ephemeral memory cell leaks.
+            crate::cladefs::CladefsBackend::External(_) => {
                 match Self::delete_with_retry(&cladefs, cell, 4, Duration::from_millis(50)).await {
                     Ok(()) => {}
                     Err(libcladefs::Errno::EBUSY) => {
@@ -517,6 +516,18 @@ impl AutoMemCell {
                 }
             }
         }
+    }
+
+    /// Cancels any still-pending `ServeMemory` listener via its owned atomic cancel flag, waits
+    /// for its open cell reference to drop, and deletes the ephemeral memory cell on startup
+    /// failure (leaving socket unlinking exclusively to the listener thread).
+    async fn abort_and_delete(self) {
+        let Self { cladefs, cell, served } = self;
+        if let crate::cladefs::ServedMemoryHandle::Embedded(mut served) = served {
+            // `ServedMemory::abort_and_join` joins a short-lived listener thread and cannot panic.
+            let _ = tokio::task::spawn_blocking(move || served.abort_and_join()).await;
+        }
+        Self::delete_on_start_failure(cladefs, cell).await;
     }
 
     /// Waits for the `ServeMemory` serving thread to finish after Firecracker exits, then deletes
@@ -1038,13 +1049,13 @@ impl Vm {
                 {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
-                        let _ = ctx.cladefs.delete_cell(mem_cell).await;
+                        AutoMemCell::delete_on_start_failure(ctx.cladefs.clone(), mem_cell).await;
                         cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(errno_status("serving ephemeral memory cell", e));
                     }
                     Err(cancelled) => {
-                        let _ = ctx.cladefs.delete_cell(mem_cell).await;
+                        AutoMemCell::delete_on_start_failure(ctx.cladefs.clone(), mem_cell).await;
                         cleanup.jail = Some(jail);
                         cleanup.finish(true).await;
                         return Err(cancelled);
