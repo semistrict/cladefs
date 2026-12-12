@@ -2535,8 +2535,7 @@ async fn multi_disk_degraded_boot_disk0_offline_serves_disk1_wal() {
     madsim::time::sleep(Duration::from_millis(150)).await;
 
     // Crash Host 1, KILL disk-0 (EIO on boot!), heal bucket, and restart Host 1.
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer);
     let disk0_root = roots[0].join("disk0");
     host_fs::faults::kill_disk(nodes[0].id(), &disk0_root);
@@ -2716,13 +2715,11 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
     done_rx.await.unwrap();
 
     // Crash Host 1 & stop Host 2, detach pvc1 from Host 1 and attach it as Host 2's pvc1.
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer);
     let pvc1 = host_fs::detach_crashed_volume(nodes[0].id(), &roots[0].join("pvc1"));
 
-    let _ = node_local::kill(nodes[1].id()).await;
-    forget_daemon(nodes[1].id());
+    kill_down(nodes[1].id()).await;
     host_fs::attach_volume(nodes[1].id(), &roots[1].join("pvc1"), &pvc1);
     faults.set(bucket_cell::faults::Odds::NONE);
     node_local::start(nodes[1].id());
@@ -2960,8 +2957,7 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
         h1_wal0.has_recovered(cid),
         "Host 1 disk-0 WAL must persist epoch-1 Ordered commit before crash"
     );
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(w1);
     let stale_pvc0 = host_fs::detach_crashed_volume(nodes[0].id(), &roots[0].join("pvc0"));
 
@@ -3032,8 +3028,7 @@ async fn multi_disk_ordered_reopen_prefers_own_wal_on_slow_head_read() {
         h2_wal1.has_recovered(cid),
         "Host 2 disk-1 WAL must persist current-epoch Ordered commit before crash"
     );
-    let _ = node_local::kill(nodes[1].id()).await;
-    forget_daemon(nodes[1].id());
+    kill_down(nodes[1].id()).await;
     drop(w2);
 
     // Attach Host 1's stale epoch-1 `pvc0` onto Host 2's `disk-0`, while Host 2's `disk-1` retains

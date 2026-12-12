@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tonic::Status;
 
 use crate::checks;
+use crate::cladefs::CladefsBackend;
 use crate::console::Console;
 use crate::proto::{self, MachineState};
 use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, StartContext, Vm};
@@ -198,9 +199,10 @@ pub(crate) struct Machines {
     #[cfg(target_os = "linux")]
     state: PathBuf,
     vsock_dir: PathBuf,
-    /// Embedded cladefs daemon; each VM receives a per-VM cell-scoped Unix socket via
-    /// `libcladefs::Daemon::serve_vm_cells`. `None` only in isolated unit tests with mock helpers.
-    cladefs: Option<libcladefs::Daemon>,
+    /// Extent daemon backend (embedded `libcladefs::Daemon` or external `cladefsd` socket); each
+    /// VM receives a per-VM cell-scoped Unix socket via `CladefsBackend::serve_vm_cells`. `None`
+    /// only in isolated unit tests with mock helpers.
+    cladefs: Option<CladefsBackend>,
     #[cfg(target_os = "linux")]
     cgroup_base: Option<PathBuf>,
     #[cfg(target_os = "linux")]
@@ -229,7 +231,7 @@ impl Machines {
         images: &Path,
         helper: &Path,
         state: &Path,
-        cladefs: libcladefs::Daemon,
+        cladefs: CladefsBackend,
         #[cfg(target_os = "linux")] cgroup_base: Option<PathBuf>,
         #[cfg(target_os = "linux")] allow_ungoverned_cgroup: bool,
         #[cfg(target_os = "linux")] vm_uid_base: Option<u32>,
@@ -247,19 +249,26 @@ impl Machines {
                 format!("the VMM binary {} is not there", helper.display()),
             ));
         }
-        match std::fs::DirBuilder::new().mode(0o700).create(state) {
+        // Resolve relative `--state` paths to absolute so per-VM socket paths passed to an
+        // external `cladefsd` (`ServeVmCells`) do not depend on the external daemon's cwd.
+        let state = if state.is_absolute() {
+            state.to_owned()
+        } else {
+            std::env::current_dir()?.join(state)
+        };
+        match std::fs::DirBuilder::new().mode(0o700).create(&state) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
         // SAFETY: A plain system call, which cannot fail.
         let ours = unsafe { libc::geteuid() };
-        if std::fs::metadata(state)?.uid() != ours {
+        if std::fs::metadata(&state)?.uid() != ours {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("the state directory {} is not machined's user's", state.display()),
             ));
         }
-        std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
         let vsock_dir = state.join("vsock");
         // The longest socket path machined makes or connects to: "<vsock_dir>/<n>_<port>".
         let longest = vsock_dir.join(format!("{}_{}", u32::MAX, u32::MAX));
@@ -286,7 +295,7 @@ impl Machines {
             images: images.to_owned(),
             helper: helper.to_owned(),
             #[cfg(target_os = "linux")]
-            state: state.to_owned(),
+            state,
             vsock_dir,
             cladefs: Some(cladefs),
             #[cfg(target_os = "linux")]

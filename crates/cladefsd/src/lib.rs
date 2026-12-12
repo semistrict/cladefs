@@ -121,6 +121,9 @@ mod export;
 // cladefs: zero-copy in-process memory64 DAX backing for `unkernel_host` exports (board 16258).
 #[cfg(not(madsim))]
 mod export_dax;
+/// Client for connecting to an already-running external `cladefsd` control socket.
+#[cfg(not(madsim))]
+pub mod external;
 // cladefs: every disk cell as a file of a FUSE mount (board 16153), outside the simulation.
 #[cfg(not(madsim))]
 mod fuse;
@@ -181,6 +184,8 @@ pub use run::supervised;
 pub use server::Tenant;
 #[cfg(not(madsim))]
 pub use server::{serve, serve_tenant};
+#[cfg(not(madsim))]
+pub use tonic_health;
 
 /// cladefs: whether the process's default daemon serves VM processes: booted, and not draining.
 #[cfg(not(madsim))]
