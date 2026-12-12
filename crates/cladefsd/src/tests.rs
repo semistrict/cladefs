@@ -1042,3 +1042,6 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod guest_exports;
