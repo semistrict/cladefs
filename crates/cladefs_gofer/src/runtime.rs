@@ -16,15 +16,23 @@ use anyhow::{Context, Result, bail, ensure};
 use cladefs_core::CellId;
 use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
 use cladefs_lisafs_guest::wire::{
-    Cursor, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR, MID_INTERNAL_SHUTDOWN, Mid,
-    SOCK_HEADER_LEN, SockHeader,
+    Cursor, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR, MID_INTERNAL_PREAD_SHM,
+    MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHM_INIT, MID_INTERNAL_SHUTDOWN, MID_PREAD, MID_PWRITE,
+    Mid, SOCK_HEADER_LEN, ShmInitReq, ShmInitResp, ShmIoReq, SockHeader, Writer,
 };
 use std::io::{self, Read as _, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_host::{CpioBuilder, DaxDevice, UnkernelVm, VmConfig, VsockStream, concat_initrd};
+use unkernel_host::{
+    CpioBuilder, DaxDevice, ShmSlotPool, UnkernelVm, VmConfig, VsockStream, concat_initrd,
+};
+
+/// Minimum read/write payload size routed through `kwshm` bulk slots instead of inline vsock.
+const GOFER_SHM_MIN_TRANSFER: usize = 32 * 1024;
+const GOFER_SHM_SLOT_SIZE: u32 = 1024 * 1024;
+const GOFER_SHM_NUM_SLOTS: u32 = 4;
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -102,6 +110,7 @@ pub struct GoferVm {
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
     mount_cow: Arc<MountCowState>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
     boot_stats: GoferBootStats,
 }
 
@@ -204,6 +213,9 @@ impl GoferVm {
                 if cfg.wasm_cache.is_some() {
                     vm.save_wasm_cache_if_missing();
                 }
+                let next_generation = Arc::new(AtomicU64::new(1));
+                let shm_gen = next_generation.fetch_add(1, Ordering::Relaxed);
+                let shm_pool = init_guest_shm_rpc(&vm, cfg.vsock_port, shm_gen);
                 let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
                 let total_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
                 let boot_stats = GoferBootStats {
@@ -218,9 +230,10 @@ impl GoferVm {
                     shutdown_mode,
                     vsock_port: cfg.vsock_port,
                     read_only: cfg.read_only,
-                    next_generation: Arc::new(AtomicU64::new(1)),
+                    next_generation,
                     dax_reader,
                     mount_cow: MountCowState::new(),
+                    shm_pool,
                     boot_stats,
                 })
             }
@@ -242,6 +255,11 @@ impl GoferVm {
         self.dax_reader.as_ref().and_then(|r| r.dax_stats())
     }
 
+    /// Returns `true` when `/dev/kwshm` bulk slots were negotiated with `cladefs-lisafsd`.
+    pub fn shm_enabled(&self) -> bool {
+        self.shm_pool.is_some()
+    }
+
     /// Returns an [`RpcBackend`] that opens `AF_VSOCK` streams to `cladefs-lisafsd` inside this VM.
     pub fn rpc_backend(&self) -> Arc<VsockRpcBackend> {
         Arc::new(VsockRpcBackend {
@@ -251,6 +269,7 @@ impl GoferVm {
             next_generation: Arc::clone(&self.next_generation),
             dax_reader: self.dax_reader.clone(),
             mount_cow: Arc::clone(&self.mount_cow),
+            shm_pool: self.shm_pool.clone(),
             last_fiemap: Mutex::new(None),
         })
     }
@@ -314,6 +333,7 @@ pub struct VsockRpcBackend {
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
     mount_cow: Arc<MountCowState>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
     last_fiemap: Mutex<Option<Arc<FiemapSessionState>>>,
 }
 
@@ -331,6 +351,7 @@ pub struct VsockRpcConnection {
     generation: u64,
     active_client: Arc<AtomicBool>,
     fiemap: Option<Arc<FiemapSessionState>>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
 }
 
 impl Drop for VsockRpcConnection {
@@ -342,10 +363,11 @@ impl Drop for VsockRpcConnection {
 struct RawVsockRpcChannel {
     stream: VsockStream,
     tx_buf: Vec<u8>,
+    shm: Option<Arc<ShmSlotPool>>,
 }
 
-impl RpcChannel for RawVsockRpcChannel {
-    fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+impl RawVsockRpcChannel {
+    fn call_raw(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::from_raw_os_error(libc::EMSGSIZE))?;
         let hdr = SockHeader { payload_len: len, mid }.encode();
@@ -367,6 +389,139 @@ impl RpcChannel for RawVsockRpcChannel {
             self.stream.read_exact(&mut resp_body)?;
         }
         Ok((decoded.mid, resp_body))
+    }
+
+    fn try_pwrite_shm(
+        &mut self,
+        pool: &Arc<ShmSlotPool>,
+        payload: &[u8],
+    ) -> Option<io::Result<(Mid, Vec<u8>)>> {
+        let mut c = Cursor::new(payload);
+        let (Ok(offset), Ok(fd), Ok(count_u32)) = (c.u64(), c.u64(), c.u32()) else {
+            return None;
+        };
+        let count = count_u32 as usize;
+        if count < GOFER_SHM_MIN_TRANSFER || c.remaining() != count {
+            return None;
+        }
+        let Ok(data) = c.take(count) else {
+            return None;
+        };
+        let lease = pool.acquire();
+        let slot_cap = pool.slot_size();
+        let mut total_written: usize = 0;
+        while total_written < data.len() {
+            let chunk_len = (data.len() - total_written).min(slot_cap);
+            let Some(off) = offset.checked_add(total_written as u64) else {
+                return Some(Err(io::Error::from_raw_os_error(libc::EFBIG)));
+            };
+            if let Err(err) = lease.write_from(&data[total_written..total_written + chunk_len]) {
+                return Some(Err(err));
+            }
+            let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+            ShmIoReq { offset: off, fd, count: chunk_len as u32, slot_idx: lease.slot_idx() }
+                .encode(&mut w);
+            let (resp_mid, resp_body) = match self.call_raw(MID_INTERNAL_PWRITE_SHM, w.as_slice()) {
+                Ok(r) => r,
+                Err(err) => return Some(Err(err)),
+            };
+            if resp_mid != MID_INTERNAL_PWRITE_SHM {
+                if total_written > 0 {
+                    break;
+                }
+                return Some(Ok((resp_mid, resp_body)));
+            }
+            let written = match Cursor::new(&resp_body).u64() {
+                Ok(n) if (n as usize) <= chunk_len => n as usize,
+                _ => return Some(Err(io::Error::from_raw_os_error(libc::EIO))),
+            };
+            total_written += written;
+            if written < chunk_len {
+                break;
+            }
+        }
+        let mut w = Writer::with_capacity(8);
+        w.u64(total_written as u64);
+        Some(Ok((MID_PWRITE, w.into_vec())))
+    }
+
+    fn try_pread_shm(
+        &mut self,
+        pool: &Arc<ShmSlotPool>,
+        payload: &[u8],
+    ) -> Option<io::Result<(Mid, Vec<u8>)>> {
+        let mut c = Cursor::new(payload);
+        let (Ok(offset), Ok(fd), Ok(count_u32), Ok(_pad)) = (c.u64(), c.u64(), c.u32(), c.u32())
+        else {
+            return None;
+        };
+        let count = count_u32 as usize;
+        if c.remaining() != 0 || count < GOFER_SHM_MIN_TRANSFER {
+            return None;
+        }
+        if 8u64.saturating_add(u64::from(count_u32)) > u64::from(MAX_ALLOWED_MESSAGE_SIZE) {
+            return None;
+        }
+        let lease = pool.acquire();
+        let slot_cap = pool.slot_size();
+        let mut out = vec![0u8; 8 + count];
+        let mut total_read: usize = 0;
+        while total_read < count {
+            let chunk_len = (count - total_read).min(slot_cap);
+            let Some(off) = offset.checked_add(total_read as u64) else {
+                return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
+            };
+            let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+            ShmIoReq { offset: off, fd, count: chunk_len as u32, slot_idx: lease.slot_idx() }
+                .encode(&mut w);
+            let (resp_mid, resp_body) = match self.call_raw(MID_INTERNAL_PREAD_SHM, w.as_slice()) {
+                Ok(r) => r,
+                Err(err) => return Some(Err(err)),
+            };
+            if resp_mid != MID_INTERNAL_PREAD_SHM {
+                if total_read > 0 {
+                    break;
+                }
+                return Some(Ok((resp_mid, resp_body)));
+            }
+            let got = match Cursor::new(&resp_body).u64() {
+                Ok(n) if (n as usize) <= chunk_len => n as usize,
+                _ => return Some(Err(io::Error::from_raw_os_error(libc::EIO))),
+            };
+            if got > 0 {
+                if let Err(err) = lease.read_into(&mut out[8 + total_read..8 + total_read + got]) {
+                    return Some(Err(err));
+                }
+            }
+            total_read += got;
+            if got < chunk_len {
+                break;
+            }
+        }
+        out.truncate(8 + total_read);
+        out[..8].copy_from_slice(&(total_read as u64).to_le_bytes());
+        Some(Ok((MID_PREAD, out)))
+    }
+}
+
+impl RpcChannel for RawVsockRpcChannel {
+    fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+        if let Some(pool) = self.shm.clone() {
+            match mid {
+                MID_PWRITE => {
+                    if let Some(res) = self.try_pwrite_shm(&pool, payload) {
+                        return res;
+                    }
+                }
+                MID_PREAD => {
+                    if let Some(res) = self.try_pread_shm(&pool, payload) {
+                        return res;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.call_raw(mid, payload)
     }
 }
 
@@ -401,6 +556,7 @@ impl RpcBackend for VsockRpcBackend {
             generation,
             active_client: Arc::clone(&self.active_client),
             fiemap,
+            shm_pool: self.shm_pool.clone(),
         })
     }
 }
@@ -413,7 +569,11 @@ impl RpcConnection for VsockRpcConnection {
             io::Error::other(format!("vsock connect port {}: {err:#}", self.port))
         })?;
         stream.write_all(&self.generation.to_le_bytes())?;
-        let raw = RawVsockRpcChannel { stream, tx_buf: Vec::with_capacity(4096) };
+        let raw = RawVsockRpcChannel {
+            stream,
+            tx_buf: Vec::with_capacity(4096),
+            shm: self.shm_pool.clone(),
+        };
         match &self.fiemap {
             Some(session) => Ok(VsockRpcChannel(VsockRpcChannelInner::Fiemap(
                 FiemapInterceptChannel::new(raw, Arc::clone(session)),
@@ -557,6 +717,102 @@ fn read_exact_vsock_timeout(
         buf = &mut buf[n..];
     }
     Ok(())
+}
+
+fn init_guest_shm_rpc(
+    vm: &Arc<UnkernelVm>,
+    port: u32,
+    generation: u64,
+) -> Option<Arc<ShmSlotPool>> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let stream = match vm.connect_vsock(port, CONNECT_TIMEOUT) {
+        Ok(s) => s,
+        Err(err) => {
+            log::warn!("cladefs-gofer: kwshm connect failed: {err:#}; using inline vsock");
+            return None;
+        }
+    };
+    let mut w = Writer::with_capacity(ShmInitReq::WIRE_SIZE);
+    ShmInitReq { slot_size: GOFER_SHM_SLOT_SIZE, num_slots: GOFER_SHM_NUM_SLOTS }.encode(&mut w);
+    let hdr =
+        SockHeader { payload_len: w.as_slice().len() as u32, mid: MID_INTERNAL_SHM_INIT }.encode();
+    let mut frame = Vec::with_capacity(8 + SOCK_HEADER_LEN + w.as_slice().len());
+    frame.extend_from_slice(&generation.to_le_bytes());
+    frame.extend_from_slice(&hdr);
+    frame.extend_from_slice(w.as_slice());
+    if let Err(err) = stream.write_all_timeout(&frame, Some(deadline)) {
+        log::warn!("cladefs-gofer: kwshm init write failed: {err}; using inline vsock");
+        return None;
+    }
+
+    let mut resp_hdr = [0u8; SOCK_HEADER_LEN];
+    if let Err(err) = read_exact_vsock_timeout(&stream, &mut resp_hdr, deadline) {
+        log::warn!("cladefs-gofer: kwshm init reply header failed: {err}; using inline vsock");
+        return None;
+    }
+    let decoded = SockHeader::decode(&resp_hdr);
+    if decoded.payload_len > MAX_ALLOWED_MESSAGE_SIZE {
+        log::warn!("cladefs-gofer: oversized kwshm init reply ({} bytes)", decoded.payload_len);
+        return None;
+    }
+    let mut body = vec![0u8; decoded.payload_len as usize];
+    if !body.is_empty()
+        && let Err(err) = read_exact_vsock_timeout(&stream, &mut body, deadline)
+    {
+        log::warn!("cladefs-gofer: kwshm init reply body failed: {err}; using inline vsock");
+        return None;
+    }
+    match decoded.mid {
+        MID_INTERNAL_SHM_INIT => match ShmInitResp::decode(&mut Cursor::new(&body)) {
+            Ok(resp) if resp.export_id > 0 && resp.slot_size >= 4096 && resp.num_slots > 0 => {
+                match ShmSlotPool::new(
+                    Arc::clone(vm),
+                    resp.export_id,
+                    resp.slot_size as usize,
+                    resp.num_slots,
+                ) {
+                    Ok(pool) => {
+                        log::info!(
+                            "cladefs-gofer: kwshm bulk transport enabled ({} x {} KiB slots)",
+                            resp.num_slots,
+                            resp.slot_size / 1024
+                        );
+                        Some(Arc::new(pool))
+                    }
+                    Err(err) => {
+                        log::warn!("cladefs-gofer: invalid kwshm pool params: {err}");
+                        None
+                    }
+                }
+            }
+            Ok(resp) => {
+                log::warn!("cladefs-gofer: invalid kwshm init reply: {resp:?}");
+                None
+            }
+            Err(err) => {
+                log::warn!("cladefs-gofer: malformed kwshm init reply: {err:?}");
+                None
+            }
+        },
+        MID_ERROR => {
+            let errno = ErrorResp::decode(&mut Cursor::new(&body))
+                .map(|e| e.errno as i32)
+                .unwrap_or(libc::EIO);
+            if errno == libc::EOPNOTSUPP || errno == libc::ENOSYS {
+                log::info!("cladefs-gofer: kwshm bulk transport unavailable; using inline vsock");
+            } else {
+                log::warn!(
+                    "cladefs-gofer: kwshm init failed ({}); using inline vsock",
+                    io::Error::from_raw_os_error(errno)
+                );
+            }
+            None
+        }
+        other => {
+            log::warn!("cladefs-gofer: unexpected reply mid {other:#x} to MID_INTERNAL_SHM_INIT");
+            None
+        }
+    }
 }
 
 fn shutdown_guest_rpc(vm: &UnkernelVm, port: u32, generation: u64) -> Result<()> {

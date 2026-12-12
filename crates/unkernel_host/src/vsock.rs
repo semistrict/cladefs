@@ -70,18 +70,24 @@ impl VsockHeader {
         })
     }
 
+    pub fn encode_header(self, payload_len: u32) -> [u8; VSOCK_HEADER_SIZE] {
+        let mut hdr = [0u8; VSOCK_HEADER_SIZE];
+        hdr[0..8].copy_from_slice(&self.src_cid.to_le_bytes());
+        hdr[8..16].copy_from_slice(&self.dst_cid.to_le_bytes());
+        hdr[16..20].copy_from_slice(&self.src_port.to_le_bytes());
+        hdr[20..24].copy_from_slice(&self.dst_port.to_le_bytes());
+        hdr[24..28].copy_from_slice(&payload_len.to_le_bytes());
+        hdr[28..30].copy_from_slice(&self.sock_type.to_le_bytes());
+        hdr[30..32].copy_from_slice(&self.op.to_le_bytes());
+        hdr[32..36].copy_from_slice(&self.flags.to_le_bytes());
+        hdr[36..40].copy_from_slice(&self.buf_alloc.to_le_bytes());
+        hdr[40..44].copy_from_slice(&self.fwd_cnt.to_le_bytes());
+        hdr
+    }
+
     pub fn encode_packet(self, payload: &[u8]) -> Vec<u8> {
         let mut pkt = Vec::with_capacity(VSOCK_HEADER_SIZE + payload.len());
-        pkt.extend_from_slice(&self.src_cid.to_le_bytes());
-        pkt.extend_from_slice(&self.dst_cid.to_le_bytes());
-        pkt.extend_from_slice(&self.src_port.to_le_bytes());
-        pkt.extend_from_slice(&self.dst_port.to_le_bytes());
-        pkt.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        pkt.extend_from_slice(&self.sock_type.to_le_bytes());
-        pkt.extend_from_slice(&self.op.to_le_bytes());
-        pkt.extend_from_slice(&self.flags.to_le_bytes());
-        pkt.extend_from_slice(&self.buf_alloc.to_le_bytes());
-        pkt.extend_from_slice(&self.fwd_cnt.to_le_bytes());
+        pkt.extend_from_slice(&self.encode_header(payload.len() as u32));
         pkt.extend_from_slice(payload);
         pkt
     }
@@ -267,24 +273,23 @@ impl StreamShared {
         self.tx_cv.notify_all();
     }
 
-    fn take_tx(&self, max: usize) -> Vec<u8> {
-        let mut tx = self.shared_take_tx_locked(max);
-        tx.shrink_to_fit();
-        tx
-    }
-
-    fn shared_take_tx_locked(&self, max: usize) -> Vec<u8> {
+    fn take_tx_packet(
+        &self,
+        max: usize,
+        encode_hdr: impl FnOnce(usize) -> [u8; VSOCK_HEADER_SIZE],
+    ) -> Option<(Vec<u8>, usize)> {
         let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let n = max.min(tx.buf.len());
-        let mut out = vec![0u8; n];
-        if n > 0 {
-            deque_drain_into(&mut tx.buf, &mut out);
+        if n == 0 {
+            return None;
         }
+        let mut pkt = vec![0u8; VSOCK_HEADER_SIZE + n];
+        let hdr = encode_hdr(n);
+        pkt[..VSOCK_HEADER_SIZE].copy_from_slice(&hdr);
+        deque_drain_into(&mut tx.buf, &mut pkt[VSOCK_HEADER_SIZE..]);
         tx.sync_eventfd();
-        if n > 0 {
-            self.tx_cv.notify_all();
-        }
-        out
+        self.tx_cv.notify_all();
+        Some((pkt, n))
     }
 
     fn tx_is_empty(&self) -> bool {
@@ -717,12 +722,12 @@ impl VsockHost {
             let Some(p) = ram.get(data_ptr, len) else {
                 return (-22, false);
             };
-            p.to_vec()
+            p
         } else {
-            Vec::new()
+            &[]
         };
         let before = self.to_guest.len();
-        self.on_guest_packet(h, &payload);
+        self.on_guest_packet(h, payload);
         (0, self.to_guest.len() > before)
     }
 
@@ -1079,12 +1084,13 @@ impl VsockHost {
                 return;
             }
             let take = credit.min(max_payload);
-            let chunk = c.shared.take_tx(take);
-            if chunk.is_empty() {
+            let hdr_template = c.header(guest_cid, buf_alloc, VSOCK_OP_RW, 0);
+            let Some((pkt, n)) =
+                c.shared.take_tx_packet(take, |len| hdr_template.encode_header(len as u32))
+            else {
                 break;
-            }
-            c.tx_cnt = c.tx_cnt.wrapping_add(chunk.len() as u32);
-            let pkt = c.header(guest_cid, buf_alloc, VSOCK_OP_RW, 0).encode_packet(&chunk);
+            };
+            c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
             self.to_guest.push_back(pkt);
         }
 
