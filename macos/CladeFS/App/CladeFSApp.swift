@@ -356,33 +356,158 @@ final class DaemonController: @unchecked Sendable {
     }
 }
 
-final class CladeFSAppDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class CladeFSAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private lazy var model = CladeFSModel.shared
+    private var statusItem: NSStatusItem?
+    private let extensionItem = NSMenuItem()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Task { @MainActor in
-            CladeFSModel.shared.startServiceOnLaunch()
-        }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = makeMenuBarIcon()
+        item.button?.setAccessibilityLabel("CladeFS")
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        item.menu = menu
+        statusItem = item
+        model.startServiceOnLaunch()
+        refreshExtension()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Drain open cells and flush WAL cleanly before exiting (Docker Desktop / OrbStack model).
-        CladeFSModel.shared.stopServiceSync()
+        model.stopServiceSync()
+    }
+
+    private func refreshExtension() {
+        Task {
+            do {
+                let extensions = try await FSClient.shared.installedExtensions
+                let mine = extensions.first { $0.bundleIdentifier == CladeFSModel.extensionBundleID }
+                let ready = mine?.isEnabled == true
+                extensionItem.title = ready ? "FSKit Ready" : "Enable FSKit Extension…"
+                extensionItem.subtitle = mine == nil ? "Extension not registered" : nil
+                extensionItem.isEnabled = !ready
+            } catch {
+                extensionItem.title = "Check FSKit Extension…"
+                extensionItem.subtitle = error.localizedDescription
+                extensionItem.isEnabled = true
+            }
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        model.syncServiceStatus()
+        menu.removeAllItems()
+        let status = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        let color: NSColor
+        let running: Bool
+        switch model.serviceState {
+        case .running(let bucket, let bytes):
+            running = true
+            color = .systemGreen
+            status.title = "CladeFS Running"
+            let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+            status.subtitle = "\(bucket) · \(size) cache"
+        case .starting:
+            running = false
+            color = .systemBlue
+            status.title = "CladeFS Starting…"
+        case .failed(let message):
+            running = false
+            color = .systemOrange
+            status.title = "CladeFS Service Error"
+            status.subtitle = message
+        case .notConfigured:
+            running = false
+            color = .systemGray
+            status.title = "CladeFS Not Configured"
+        }
+        status.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(paletteColors: [color]))
+        if #available(macOS 27.0, *) { status.preferredImageVisibility = .visible }
+        if extensionItem.title.isEmpty {
+            extensionItem.title = "Checking FSKit…"
+            extensionItem.isEnabled = false
+        }
+        extensionItem.target = model
+        extensionItem.action = #selector(CladeFSModel.openExtensionSettings)
+        menu.addItem(extensionItem)
+        refreshExtension()
+
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Active Mounts"))
+        let mounts = listActiveCladefsMounts()
+        if mounts.isEmpty {
+            menu.addItem(withTitle: "No Active Mounts", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        for mount in mounts {
+            let row = menu.addItem(withTitle: mount.displayName, action: nil, keyEquivalent: "")
+            row.image = NSImage(systemSymbolName: "externaldrive", accessibilityDescription: nil)
+            if #available(macOS 27.0, *) { row.preferredImageVisibility = .visible }
+            row.toolTip = mount.mountPoint
+            let actions = NSMenu(title: mount.displayName)
+            actions.command("Open in Finder") { [model] in model.openInFinder(mount.mountPoint) }
+            actions.command("Copy Mount Path") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(mount.mountPoint, forType: .string)
+            }
+            actions.addItem(.separator())
+            actions.command("Unmount") { [model] in model.unmount(mount) }
+            row.submenu = actions
+        }
+
+        menu.addItem(.separator())
+        menu.command("New Cell…", key: "n", model.openNewXfsCellWindow).isEnabled = running
+        menu.command("Mount Image or Cell…", key: "o", model.openMountWindow)
+        if running {
+            menu.command("Restart Service", model.restartApp)
+        } else if model.serviceState != .starting {
+            menu.command("Configure Service…", model.openConfigureWindow)
+        }
+        menu.command("View Service Log", model.openDaemonLog)
+        menu.addItem(.separator())
+        let login = SMAppService.mainApp.status
+        let enabled = login == .enabled || login == .requiresApproval
+        menu.command("Launch at Login") { [model] in model.setLaunchAtLogin(!enabled) }
+            .state = enabled ? .on : .off
+        if login == .requiresApproval {
+            menu.command("Approve in System Settings…", SMAppService.openSystemSettingsLoginItems)
+        }
+        menu.command("Settings…", key: ",", model.openConfigureWindow)
+        menu.command("Quit CladeFS", key: "q") { NSApp.terminate(nil) }
+    }
+}
+
+private extension NSMenu {
+    @discardableResult
+    func command(_ title: String, key: String = "", _ perform: @escaping @MainActor () -> Void) -> NSMenuItem {
+        let item = addItem(withTitle: title, action: #selector(runCommand), keyEquivalent: key)
+        item.target = self
+        item.representedObject = perform
+        return item
+    }
+
+    @objc func runCommand(_ sender: NSMenuItem) {
+        guard let perform = sender.representedObject as? @MainActor () -> Void else { return }
+        // Finish menu tracking before activating a window or starting a modal session.
+        DispatchQueue.main.async { perform() }
     }
 }
 
 @main
 struct CladeFSApp: App {
     @NSApplicationDelegateAdaptor(CladeFSAppDelegate.self) private var appDelegate
-    @StateObject private var model = CladeFSModel.shared
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuBarContentView(model: model)
-                .frame(width: 350)
-        } label: {
-            Image(nsImage: makeMenuBarIcon())
-                .accessibilityLabel("CladeFS")
-        }
-        .menuBarExtraStyle(.window)
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…", action: CladeFSModel.shared.openConfigureWindow)
+                        .keyboardShortcut(",")
+                }
+            }
     }
 }
 
@@ -394,25 +519,16 @@ enum ServiceState: Equatable {
 }
 
 @MainActor
-final class CladeFSModel: ObservableObject {
+final class CladeFSModel: NSObject, NSWindowDelegate {
     static let shared = CladeFSModel()
 
-    @Published var extensionEnabled: Bool = false
-    @Published var extensionFound: Bool = false
-    @Published var statusMessage: String = "Checking FSKit extension..."
-    @Published var targetText: String = ""
-    @Published var readOnly: Bool = false
-    @Published var activeMounts: [ActiveMount] = []
-    @Published var launchAtLogin: Bool = false
-    @Published var loginItemStatusNote: String?
-    @Published var serviceState: ServiceState = .notConfigured
+    private(set) var lastCellURL = ""
+    private(set) var serviceState: ServiceState = .notConfigured
 
     static let extensionBundleID = "com.semistrict.cladefs.filesystem"
     private static let autoLoginAttemptedKey = "cladefs.didAutoRegisterLoginItem.v2"
 
     private let daemonController = DaemonController()
-    private var configWindow: NSWindow?
-    private var newCellWindow: NSWindow?
 
     var configDirURL: URL {
         realUserHomeDirectory().appendingPathComponent(".cladefs", isDirectory: true)
@@ -430,11 +546,9 @@ final class CladeFSModel: ObservableObject {
         realUserHomeDirectory().appendingPathComponent("Library/Logs/CladeFS/cladefsd.log")
     }
 
-    private init() {
+    private override init() {
+        super.init()
         ensureLaunchAtLoginOnFirstRun()
-        Task {
-            await refreshAll()
-        }
     }
 
     func startServiceOnLaunch() {
@@ -552,35 +666,24 @@ final class CladeFSModel: ObservableObject {
         applyConfigChange()
     }
 
-    func importConfigFolder() {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Import"
-        panel.message = "Choose an existing cladefs config folder containing cladefsd.toml (and optional secrets/)"
-        if panel.runModal() == .OK, let url = panel.url {
-            let srcPath = url.path
-            let dstPath = configDirURL.path
-            let sockPath = socketDirURL.path
-            var errBuf = [CChar](repeating: 0, count: 1024)
-            let rc: Int32 = srcPath.withCString { srcPtr in
-                dstPath.withCString { dstPtr in
-                    sockPath.withCString { sockPtr in
-                        cladefs_daemon_import_config(srcPtr, dstPtr, sockPtr, &errBuf, errBuf.count)
-                    }
+    func importConfigFolder(_ url: URL) throws {
+        let srcPath = url.path
+        let dstPath = configDirURL.path
+        let sockPath = socketDirURL.path
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let rc: Int32 = srcPath.withCString { srcPtr in
+            dstPath.withCString { dstPtr in
+                sockPath.withCString { sockPtr in
+                    cladefs_daemon_import_config(srcPtr, dstPtr, sockPtr, &errBuf, errBuf.count)
                 }
             }
-            if rc == 0 {
-                statusMessage = "Imported configuration into ~/.cladefs."
-                applyConfigChange()
-            } else {
-                let msg = String(cString: errBuf)
-                serviceState = .failed(msg.isEmpty ? "Config import failed" : msg)
-                statusMessage = "Import failed: \(msg)"
-            }
         }
+        guard rc == 0 else {
+            let msg = String(cString: errBuf)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(rc),
+                          userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Config import failed" : msg])
+        }
+        applyConfigChange()
     }
 
     private func applyConfigChange() {
@@ -629,44 +732,49 @@ final class CladeFSModel: ObservableObject {
         }
     }
 
-    func openConfigureWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        if let existing = configWindow {
-            existing.makeKeyAndOrderFront(nil)
+    private enum Dialog: String {
+        case configure = "Configure CladeFS Service"
+        case create = "New XFS Cell"
+        case mount = "Mount Image or Cell"
+    }
+
+    private var windows: [Dialog: NSWindow] = [:]
+
+    private func show<Content: View>(_ dialog: Dialog, content: (WindowActions) -> Content) {
+        NSApp.activate()
+        if let window = windows[dialog] {
+            window.makeKeyAndOrderFront(nil)
             return
         }
-        let view = ConfigureServiceView(model: self) { [weak self] in
-            self?.configWindow?.close()
-            self?.configWindow = nil
-        }
-        let hosting = NSHostingController(rootView: view)
-        let win = NSWindow(contentViewController: hosting)
-        win.title = "Configure CladeFS Service"
-        win.styleMask = [.titled, .closable]
-        win.isReleasedWhenClosed = false
-        win.center()
-        win.makeKeyAndOrderFront(nil)
-        configWindow = win
+        let actions = WindowActions()
+        let hosting = NSHostingController(rootView: content(actions))
+        let window = NSWindow(contentViewController: hosting)
+        window.setContentSize(hosting.view.fittingSize)
+        actions.window = window
+        window.title = dialog.rawValue
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        windows[dialog] = window
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        windows = windows.filter { $0.value !== window }
+    }
+
+    func openConfigureWindow() {
+        show(.configure) { ConfigureServiceView(model: self, actions: $0) }
     }
 
     func openNewXfsCellWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        if let existing = newCellWindow {
-            existing.makeKeyAndOrderFront(nil)
-            return
-        }
-        let view = CreateXfsCellView(model: self) { [weak self] in
-            self?.newCellWindow?.close()
-            self?.newCellWindow = nil
-        }
-        let hosting = NSHostingController(rootView: view)
-        let win = NSWindow(contentViewController: hosting)
-        win.title = "New XFS Cell"
-        win.styleMask = [.titled, .closable]
-        win.isReleasedWhenClosed = false
-        win.center()
-        win.makeKeyAndOrderFront(nil)
-        newCellWindow = win
+        show(.create) { CreateXfsCellView(model: self, actions: $0) }
+    }
+
+    func openMountWindow() {
+        show(.mount) { MountTargetView(model: self, actions: $0) }
     }
 
     func createXfsCell(capacityBytes: UInt64, mountImmediately: Bool) async throws -> String {
@@ -684,34 +792,31 @@ final class CladeFSModel: ObservableObject {
             }
         }
         let cellURL = "cladefs://cell/\(cellID)"
-        targetText = cellURL
-        readOnly = false
-        statusMessage = "Created XFS cell \(cellID)."
+        lastCellURL = cellURL
         syncServiceStatus()
         if mountImmediately {
-            await mountTarget(cellURL, readOnly: false)
+            do {
+                try await mountTarget(cellURL, readOnly: false)
+            } catch {
+                showError("Created \(cellURL), but mounting failed. Retry with Mount Image or Cell…", error)
+            }
         }
         return cellID
     }
 
-    func openConfigDir() {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: configDirURL.path) {
-            do {
-                try fm.createDirectory(at: configDirURL, withIntermediateDirectories: true)
-            } catch {
-                statusMessage = "Failed to create ~/.cladefs: \(error.localizedDescription)"
-                return
-            }
-        }
-        NSWorkspace.shared.open(configDirURL)
+    private func showError(_ title: String, _ error: Error) {
+        NSApp.activate()
+        let alert = NSAlert(error: error)
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
     }
 
     func openDaemonLog() {
-        if FileManager.default.fileExists(atPath: daemonLogURL.path) {
-            NSWorkspace.shared.open(daemonLogURL)
-        } else {
-            openConfigDir()
+        NSWorkspace.shared.open(daemonLogURL, configuration: .init()) { _, error in
+            if let error {
+                Task { @MainActor in self.showError("Couldn’t open the service log", error) }
+            }
         }
     }
 
@@ -723,29 +828,11 @@ final class CladeFSModel: ObservableObject {
                     try service.register()
                     UserDefaults.standard.set(true, forKey: Self.autoLoginAttemptedKey)
                 } catch {
-                    loginItemStatusNote = error.localizedDescription
+                    showError("Couldn’t update Launch at Login", error)
                 }
             } else {
                 UserDefaults.standard.set(true, forKey: Self.autoLoginAttemptedKey)
             }
-        }
-        syncLoginItemStatus()
-    }
-
-    func syncLoginItemStatus() {
-        switch SMAppService.mainApp.status {
-        case .enabled:
-            launchAtLogin = true
-            loginItemStatusNote = nil
-        case .requiresApproval:
-            launchAtLogin = true
-            loginItemStatusNote = "Approve in Login Items"
-        case .notRegistered, .notFound:
-            launchAtLogin = false
-            loginItemStatusNote = nil
-        @unknown default:
-            launchAtLogin = false
-            loginItemStatusNote = nil
         }
     }
 
@@ -757,36 +844,12 @@ final class CladeFSModel: ObservableObject {
             } else {
                 try service.unregister()
             }
-            loginItemStatusNote = nil
         } catch {
-            loginItemStatusNote = error.localizedDescription
-        }
-        syncLoginItemStatus()
-    }
-
-    func refreshAll() async {
-        syncLoginItemStatus()
-        syncServiceStatus()
-        activeMounts = listActiveCladefsMounts()
-        do {
-            let exts = try await FSClient.shared.installedExtensions
-            if let mine = exts.first(where: { $0.bundleIdentifier == Self.extensionBundleID }) {
-                extensionFound = true
-                extensionEnabled = mine.isEnabled
-                statusMessage = mine.isEnabled
-                    ? "FSKit extension is enabled and ready."
-                    : "Extension disabled — enable it in System Settings."
-            } else {
-                extensionFound = false
-                extensionEnabled = false
-                statusMessage = "Extension not registered yet. Move CladeFS.app to /Applications."
-            }
-        } catch {
-            statusMessage = "FSKit status error: \(error.localizedDescription)"
+            showError("Couldn’t update Launch at Login", error)
         }
     }
 
-    func openExtensionSettings() {
+    @objc func openExtensionSettings() {
         if #available(macOS 27.0, *) {
             _ = FSClient.shared.openFileSystemExtensionsSettings()
         } else if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
@@ -794,28 +857,7 @@ final class CladeFSModel: ObservableObject {
         }
     }
 
-    func openLoginItemsSettings() {
-        SMAppService.openSystemSettingsLoginItems()
-    }
-
-    func pickImageOrCellDir() {
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Select"
-        panel.message = "Choose a Linux disk image (.img/.ext4/.xfs/.erofs) or a cladefs cell directory"
-        if panel.runModal() == .OK, let url = panel.url {
-            targetText = url.path
-        }
-    }
-
-    func mountCurrentTarget() async {
-        await mountTarget(targetText, readOnly: readOnly)
-    }
-
-    func mountTarget(_ rawTarget: String, readOnly: Bool) async {
+    func mountTarget(_ rawTarget: String, readOnly: Bool) async throws {
         let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -836,64 +878,57 @@ final class CladeFSModel: ObservableObject {
             opts.append("--rdonly")
         }
 
-        statusMessage = "Mounting via in-process V8 unkernel..."
         if #available(macOS 27.0, *) {
-            do {
-                let mountURL: URL = try await withCheckedThrowingContinuation { cont in
-                    FSClient.shared.mountSingleVolume(
-                        resource: resource,
-                        bundleID: Self.extensionBundleID,
-                        options: opts
-                    ) { url, err in
-                        if let err {
-                            cont.resume(throwing: err)
-                        } else if let url {
-                            cont.resume(returning: url)
-                        } else {
-                            cont.resume(throwing: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-                        }
+            let mountURL: URL = try await withCheckedThrowingContinuation { cont in
+                FSClient.shared.mountSingleVolume(
+                    resource: resource,
+                    bundleID: Self.extensionBundleID,
+                    options: opts
+                ) { url, err in
+                    if let err {
+                        cont.resume(throwing: err)
+                    } else if let url {
+                        cont.resume(returning: url)
+                    } else {
+                        cont.resume(throwing: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
                     }
                 }
-                statusMessage = "Mounted at \(mountURL.path)"
-                activeMounts = listActiveCladefsMounts()
-                openInFinder(mountURL.path)
-            } catch {
-                statusMessage = "Mount failed: \(error.localizedDescription)"
             }
+            openInFinder(mountURL.path)
         } else {
-            statusMessage = "Use CLI: mount -F -t cladefs /dev/diskN /tmp/mnt"
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP), userInfo: [
+                NSLocalizedDescriptionKey: "Mounting from CladeFS requires macOS 27. Use mount -F -t cladefs /dev/diskN /tmp/mnt."
+            ])
         }
     }
 
     func openInFinder(_ path: String) {
         let url = URL(fileURLWithPath: path)
         DispatchQueue.global(qos: .userInitiated).async {
-            let allowed = (try? FileManager.default.contentsOfDirectory(atPath: path)) != nil
-            Task { @MainActor in
-                if allowed {
-                    NSWorkspace.shared.open(url)
-                } else {
-                    self.statusMessage = "Allow CladeFS in Privacy & Security → Files & Folders, then click Open again."
+            do {
+                _ = try FileManager.default.contentsOfDirectory(atPath: path)
+                Task { @MainActor in NSWorkspace.shared.open(url) }
+            } catch {
+                Task { @MainActor in
+                    self.showError("Check CladeFS access in Privacy & Security → Files & Folders", error)
                 }
             }
         }
     }
 
-    func unmount(_ mount: ActiveMount) async {
+    func unmount(_ mount: ActiveMount) {
         let url = URL(fileURLWithPath: mount.mountPoint)
         do {
             try NSWorkspace.shared.unmountAndEjectDevice(at: url)
-            statusMessage = "Unmounted \(mount.displayName)."
         } catch {
-            statusMessage = "Unmount failed: \(error.localizedDescription)"
+            showError("Couldn’t unmount \(mount.displayName)", error)
         }
-        activeMounts = listActiveCladefsMounts()
     }
 }
 
 struct ConfigureServiceView: View {
-    @ObservedObject var model: CladeFSModel
-    let onDismiss: () -> Void
+    let model: CladeFSModel
+    let actions: WindowActions
 
     @State private var bucketURL: String = ""
     @State private var endpointURL: String = ""
@@ -906,8 +941,6 @@ struct ConfigureServiceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("CladeFS Service Configuration")
-                .font(.headline)
             Text("Saved to ~/.cladefs/cladefsd.toml and ~/.cladefs/secrets/cladefsd.env (0600).")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -922,17 +955,12 @@ struct ConfigureServiceView: View {
                 HStack {
                     TextField("Master Key File (optional)", text: $masterKeyFile)
                     Button("Browse…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseFiles = true
-                        panel.canChooseDirectories = false
-                        panel.allowsMultipleSelection = false
-                        if panel.runModal() == .OK, let url = panel.url {
-                            masterKeyFile = url.path
-                        }
+                        actions.browse { masterKeyFile = $0.path }
                     }
                 }
             }
             .formStyle(.grouped)
+            .frame(height: 330)
 
             if let errorMessage {
                 Text(errorMessage)
@@ -942,12 +970,18 @@ struct ConfigureServiceView: View {
 
             HStack {
                 Button("Import Folder…") {
-                    onDismiss()
-                    model.importConfigFolder()
+                    actions.browse(files: false, directories: true, prompt: "Import") { url in
+                        do {
+                            try model.importConfigFolder(url)
+                            actions.close()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
                 }
                 Spacer()
                 Button("Cancel") {
-                    onDismiss()
+                    actions.close()
                 }
                 .keyboardShortcut(.cancelAction)
                 Button("Save & Start") {
@@ -961,7 +995,7 @@ struct ConfigureServiceView: View {
                             kmsURL: kmsURL,
                             masterKeyFile: masterKeyFile
                         )
-                        onDismiss()
+                        actions.close()
                     } catch {
                         errorMessage = error.localizedDescription
                     }
@@ -972,13 +1006,13 @@ struct ConfigureServiceView: View {
             }
         }
         .padding(16)
-        .frame(width: 460)
+        .frame(width: 520)
     }
 }
 
 struct CreateXfsCellView: View {
-    @ObservedObject var model: CladeFSModel
-    let onDismiss: () -> Void
+    let model: CladeFSModel
+    let actions: WindowActions
 
     private static let presetSizesGiB: [Int] = [1, 4, 10, 32]
     @State private var selectedPresetGiB: Int = 4
@@ -1001,8 +1035,6 @@ struct CreateXfsCellView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Create New XFS Cell")
-                .font(.headline)
             Text("Allocates a persistent sparse disk cell in your CladeFS bucket and formats it with XFS v5.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1016,13 +1048,14 @@ struct CreateXfsCellView: View {
                 .pickerStyle(.segmented)
                 .disabled(!customSizeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
 
-                TextField("Custom size in GiB (optional, 0.3–64)", text: $customSizeText, prompt: Text("e.g. 16"))
+                TextField("Custom size (GiB)", text: $customSizeText, prompt: Text("0.3–64"))
                     .disabled(isCreating)
 
                 Toggle("Mount immediately in Finder", isOn: $mountImmediately)
                     .disabled(isCreating)
             }
             .formStyle(.grouped)
+            .frame(height: 165)
 
             if let errorMessage {
                 Text(errorMessage)
@@ -1033,14 +1066,13 @@ struct CreateXfsCellView: View {
             HStack {
                 if isCreating {
                     ProgressView()
-                        .controlSize(.small)
                     Text("Formatting & growing XFS…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Cancel") {
-                    onDismiss()
+                    actions.close()
                 }
                 .keyboardShortcut(.cancelAction)
                 .disabled(isCreating)
@@ -1059,7 +1091,7 @@ struct CreateXfsCellView: View {
                                 mountImmediately: mountImmediately
                             )
                             isCreating = false
-                            onDismiss()
+                            actions.close()
                         } catch {
                             isCreating = false
                             errorMessage = error.localizedDescription
@@ -1072,267 +1104,86 @@ struct CreateXfsCellView: View {
             }
         }
         .padding(16)
-        .frame(width: 420)
+        .frame(width: 490)
     }
 }
 
-struct MenuBarContentView: View {
-    @ObservedObject var model: CladeFSModel
+/// Each form targets its own window even if another form becomes key during an async operation.
+@MainActor
+final class WindowActions {
+    weak var window: NSWindow?
 
-    private static let byteFormatter: ByteCountFormatter = {
-        let f = ByteCountFormatter()
-        f.countStyle = .file
-        return f
-    }()
+    func close() { window?.close() }
 
-    private var serviceDotColor: Color {
-        switch model.serviceState {
-        case .running: return .green
-        case .starting: return .blue
-        case .failed: return .orange
-        case .notConfigured: return .secondary
+    func browse(files: Bool = true, directories: Bool = false, prompt: String = "Select",
+                selected: @escaping (URL) -> Void) {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = files
+        panel.canChooseDirectories = directories
+        panel.prompt = prompt
+        panel.beginSheetModal(for: window) { response in
+            if response == .OK, let url = panel.url { selected(url) }
         }
     }
+}
 
-    private var serviceTitle: String {
-        switch model.serviceState {
-        case .running: return "CladeFS Service Running"
-        case .starting: return "CladeFS Service Starting…"
-        case .failed: return "CladeFS Service Error"
-        case .notConfigured: return "CladeFS Not Configured"
-        }
+struct MountTargetView: View {
+    let model: CladeFSModel
+    let actions: WindowActions
+    @State private var target: String
+    @State private var readOnly = false
+    @State private var mounting = false
+    @State private var errorMessage: String?
+
+    init(model: CladeFSModel, actions: WindowActions) {
+        self.model = model
+        self.actions = actions
+        _target = State(initialValue: model.lastCellURL)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Header
-            HStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 32, height: 32)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("CladeFS")
-                        .font(.headline)
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(model.extensionEnabled ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text(model.extensionEnabled ? "FSKit VFS Ready" : "FSKit Extension Disabled")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                Button {
-                    Task { await model.refreshAll() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .help("Refresh status and mounts")
-            }
-
-            if !model.extensionEnabled {
+            Form {
                 HStack {
-                    Text(model.statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Enable…") {
-                        model.openExtensionSettings()
-                    }
-                    .controlSize(.small)
-                }
-                .padding(8)
-                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            // In-process CladeFS service status
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(serviceDotColor)
-                    .frame(width: 7, height: 7)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(serviceTitle)
-                        .font(.caption.weight(.medium))
-                    switch model.serviceState {
-                    case .running(let bucket, let cacheBytes):
-                        let cacheStr = Self.byteFormatter.string(fromByteCount: Int64(min(cacheBytes, UInt64(Int64.max))))
-                        Text("\(bucket) • Cache \(cacheStr)")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    case .starting:
-                        Text("Booting storage & NVMe cache…")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    case .failed(let msg):
-                        Text(msg)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                            .lineLimit(2)
-                    case .notConfigured:
-                        Text("Configure a bucket in ~/.cladefs")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                if case .running = model.serviceState {
-                    Button("Restart") {
-                        model.restartApp()
-                    }
-                    .controlSize(.small)
-                } else {
-                    Button("Configure…") {
-                        model.openConfigureWindow()
-                    }
-                    .controlSize(.small)
-                }
-                Button {
-                    model.openDaemonLog()
-                } label: {
-                    Image(systemName: "doc.text")
-                }
-                .buttonStyle(.borderless)
-                .help("Open CladeFS service log")
-            }
-            .padding(8)
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
-
-            Divider()
-
-            // Active Mounts
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("ACTIVE MOUNTS")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if case .running = model.serviceState {
-                        Button("New XFS Cell…") {
-                            model.openNewXfsCellWindow()
-                        }
-                        .controlSize(.mini)
-                    }
-                }
-                if model.activeMounts.isEmpty {
-                    Text("No active cladefs mounts")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .padding(.vertical, 2)
-                } else {
-                    ForEach(model.activeMounts) { mnt in
-                        HStack(spacing: 8) {
-                            Image(systemName: "externaldrive.fill")
-                                .foregroundStyle(.orange)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(mnt.displayName)
-                                    .font(.callout.weight(.medium))
-                                    .lineLimit(1)
-                                Text(mnt.mountPoint)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button {
-                                model.openInFinder(mnt.mountPoint)
-                            } label: {
-                                Image(systemName: "folder")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Reveal in Finder")
-
-                            Button {
-                                Task { await model.unmount(mnt) }
-                            } label: {
-                                Image(systemName: "eject.fill")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Unmount")
-                        }
-                        .padding(.vertical, 3)
-                    }
-                }
-            }
-
-            Divider()
-
-            // Quick Mount
-            VStack(alignment: .leading, spacing: 8) {
-                Text("MOUNT IMAGE OR CELL")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 6) {
-                    TextField("/path/to/disk.ext4 or cladefs://…", text: $model.targetText)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
+                    TextField("Path or URL", text: $target, prompt: Text("disk.img or cladefs://…"))
                     Button("Browse…") {
-                        model.pickImageOrCellDir()
+                        actions.browse(directories: true) { target = $0.path }
                     }
-                    .controlSize(.small)
                 }
-                HStack {
-                    Toggle("Read-only", isOn: $model.readOnly)
-                        .toggleStyle(.checkbox)
-                        .controlSize(.small)
-                    Spacer()
-                    Button("Mount") {
-                        Task { await model.mountCurrentTarget() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(model.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                if model.extensionEnabled && !model.statusMessage.isEmpty && model.statusMessage != "FSKit extension is enabled and ready." {
-                    Text(model.statusMessage)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
+                Toggle("Read-only", isOn: $readOnly)
             }
-
-            Divider()
-
-            // Footer: Launch at Login + Config + Quit
+            .formStyle(.grouped)
+            .frame(height: 120)
+            .disabled(mounting)
+            if let errorMessage {
+                Text(errorMessage).foregroundStyle(.red).textSelection(.enabled)
+            }
             HStack {
-                Toggle("Launch at Login", isOn: Binding(
-                    get: { model.launchAtLogin },
-                    set: { model.setLaunchAtLogin($0) }
-                ))
-                .toggleStyle(.checkbox)
-                .controlSize(.small)
-
-                if let note = model.loginItemStatusNote {
-                    Button(note) {
-                        model.openLoginItemsSettings()
-                    }
-                    .buttonStyle(.link)
-                    .font(.caption2)
-                }
-
+                if mounting { ProgressView("Mounting…") }
                 Spacer()
-
-                Button("Settings…") {
-                    model.openConfigureWindow()
+                Button("Cancel", action: actions.close)
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(mounting)
+                Button("Mount") {
+                    mounting = true
+                    errorMessage = nil
+                    Task {
+                        defer { mounting = false }
+                        do {
+                            try await model.mountTarget(target, readOnly: readOnly)
+                            actions.close()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
                 }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-                Button("Quit") {
-                    NSApp.terminate(nil)
-                }
-                .keyboardShortcut("q")
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(mounting || target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(14)
-        .task {
-            await model.refreshAll()
-        }
+        .padding(20)
+        .frame(width: 490)
     }
 }
