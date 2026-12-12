@@ -49,8 +49,10 @@ pub struct InFlight {
 }
 
 impl InFlight {
-    /// Creates an [`InFlight`] counter with the given default budget and optional parent ceiling.
-    pub fn made(default: DefaultBudget, within: Option<Arc<InFlight>>) -> Self {
+    /// Creates a root [`InFlight`] counter with the given default budget. Member pools sharing a
+    /// parent must be created via [`InFlight::within`] so they are registered and keep a reserved
+    /// share.
+    pub fn made(default: DefaultBudget) -> Self {
         Self {
             held: AtomicU64::new(0),
             budget: AtomicU64::new(0),
@@ -58,7 +60,7 @@ impl InFlight {
             peak: AtomicU64::new(0),
             less: event_listener::Event::new(),
             default,
-            within,
+            within: None,
             reserved: 0,
             members: Mutex::new(Vec::new()),
         }

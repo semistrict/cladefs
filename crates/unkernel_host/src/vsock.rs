@@ -37,8 +37,18 @@ const ERR_EINVAL: i32 = -22;
 const FIRST_HOST_PORT: u32 = 49152;
 const DEFAULT_BUF_ALLOC: u32 = 256 << 10;
 const DEFAULT_MAX_PAYLOAD: usize = 64 << 10;
+/// Maximum payload accepted from the guest (`VIRTIO_VSOCK_MAX_PKT_BUF_SIZE` / `kwvsock`'s
+/// `tx_bounce`), independent of the guest's receive buffer size (`rx_max`).
+const MAX_GUEST_TX_PAYLOAD: usize = DEFAULT_MAX_PAYLOAD;
 const MAX_TO_GUEST_PACKETS: usize = 1024;
 const MAX_TO_GUEST_BYTES: usize = 4 << 20;
+/// Headroom inside `to_guest` reserved for established-connection lifecycle packets
+/// (`CREDIT_UPDATE`, `SHUTDOWN`, `RST`) so unsolicited control floods or unread TX bursts cannot
+/// drop them (board 17163, review 1094).
+const CONTROL_RESERVE_PACKETS: usize = 64;
+const CONTROL_RESERVE_BYTES: usize = CONTROL_RESERVE_PACKETS * VSOCK_HEADER_SIZE;
+const DATA_TO_GUEST_PACKETS: usize = MAX_TO_GUEST_PACKETS - CONTROL_RESERVE_PACKETS;
+const DATA_TO_GUEST_BYTES: usize = MAX_TO_GUEST_BYTES - CONTROL_RESERVE_BYTES;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const CREDIT_RETRY: Duration = Duration::from_millis(500);
 
@@ -643,6 +653,7 @@ struct Conn {
     shut_sent: u32,
     shut_write_wanted: bool,
     close_wanted: bool,
+    credit_update_pending: bool,
     credit_retry_at: Option<Instant>,
     close_timeout_at: Option<Instant>,
     connect_reply: Option<ConnectReply>,
@@ -657,6 +668,7 @@ impl Conn {
 
     fn header(&mut self, guest_cid: u64, buf_alloc: u32, op: u16, flags: u32) -> VsockHeader {
         self.sent_fwd = self.fwd_cnt;
+        self.credit_update_pending = false;
         VsockHeader {
             src_cid: VSOCK_HOST_CID,
             dst_cid: guest_cid,
@@ -674,7 +686,8 @@ impl Conn {
 
 /// Bounded host -> guest packet queue: enforces both packet-count and total-byte caps in one
 /// place so neither unsolicited RST/credit floods nor unread TX bursts can grow host memory
-/// unboundedly (board 17163).
+/// unboundedly (board 17163), while keeping reserved headroom for established-connection lifecycle
+/// packets (`CREDIT_UPDATE`, `SHUTDOWN`, `RST`).
 #[derive(Default)]
 struct GuestQueue {
     packets: VecDeque<Vec<u8>>,
@@ -690,24 +703,38 @@ impl GuestQueue {
         self.packets.front().map_or(0, |p| i32::try_from(p.len()).unwrap_or(i32::MAX))
     }
 
-    fn can_queue(&self, len: usize) -> bool {
+    fn can_queue_normal(&self, len: usize) -> bool {
+        self.packets.len() < DATA_TO_GUEST_PACKETS
+            && self.bytes.saturating_add(len) <= DATA_TO_GUEST_BYTES
+    }
+
+    fn can_queue_priority(&self, len: usize) -> bool {
         self.packets.len() < MAX_TO_GUEST_PACKETS
             && self.bytes.saturating_add(len) <= MAX_TO_GUEST_BYTES
     }
 
-    /// Remaining payload bytes that can fit in one queued packet (header excluded), or `None` if
-    /// the queue is at its packet or byte limit.
+    /// Remaining payload bytes that can fit in one queued TX data packet (header excluded), or
+    /// `None` if the normal data/unsolicited tier is at its packet or byte limit.
     fn room_for_payload(&self) -> Option<usize> {
-        if self.packets.len() >= MAX_TO_GUEST_PACKETS {
+        if self.packets.len() >= DATA_TO_GUEST_PACKETS {
             return None;
         }
-        let rem = MAX_TO_GUEST_BYTES.saturating_sub(self.bytes);
+        let rem = DATA_TO_GUEST_BYTES.saturating_sub(self.bytes);
         let payload = rem.checked_sub(VSOCK_HEADER_SIZE)?;
         (payload > 0).then_some(payload)
     }
 
-    fn push(&mut self, pkt: Vec<u8>) -> bool {
-        if !self.can_queue(pkt.len()) {
+    fn push_normal(&mut self, pkt: Vec<u8>) -> bool {
+        if !self.can_queue_normal(pkt.len()) {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(pkt.len());
+        self.packets.push_back(pkt);
+        true
+    }
+
+    fn push_priority(&mut self, pkt: Vec<u8>) -> bool {
+        if !self.can_queue_priority(pkt.len()) {
             return false;
         }
         self.bytes = self.bytes.saturating_add(pkt.len());
@@ -716,12 +743,12 @@ impl GuestQueue {
     }
 
     /// Pushes an unsolicited control packet, coalescing an identical packet already at the tail
-    /// and dropping when full.
+    /// and dropping when the normal tier is full.
     fn push_control(&mut self, pkt: Vec<u8>) -> bool {
         if self.packets.back().is_some_and(|back| back == &pkt) {
             return false;
         }
-        self.push(pkt)
+        self.push_normal(pkt)
     }
 
     fn pop(&mut self) -> Option<Vec<u8>> {
@@ -764,7 +791,8 @@ impl VsockHost {
         }
     }
 
-    fn max_payload(&self) -> usize {
+    /// Largest host -> guest payload the guest's RX buffer (`rx_max`) can receive in one packet.
+    fn max_tx_to_guest_payload(&self) -> usize {
         self.rx_max.saturating_sub(VSOCK_HEADER_SIZE).clamp(4096, DEFAULT_MAX_PAYLOAD)
     }
 
@@ -811,8 +839,7 @@ impl VsockHost {
         let Some(h) = VsockHeader::decode(hdr_bytes) else {
             return (ERR_EINVAL, false);
         };
-        let max_payload = self.max_payload();
-        if len > max_payload || usize::try_from(h.len).ok() != Some(len) {
+        if len > MAX_GUEST_TX_PAYLOAD || usize::try_from(h.len).ok() != Some(len) {
             return (ERR_EINVAL, false);
         }
         let payload: &[u8] = if len > 0 {
@@ -843,7 +870,7 @@ impl VsockHost {
             )));
             return false;
         }
-        if !self.to_guest.can_queue(VSOCK_HEADER_SIZE) {
+        if !self.to_guest.can_queue_normal(VSOCK_HEADER_SIZE) {
             let _ = reply.send(Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "vsock guest RX queue is full",
@@ -868,6 +895,7 @@ impl VsockHost {
             shut_sent: 0,
             shut_write_wanted: false,
             close_wanted: false,
+            credit_update_pending: false,
             credit_retry_at: None,
             close_timeout_at: None,
             connect_reply: Some(reply),
@@ -876,7 +904,7 @@ impl VsockHost {
         let pkt =
             conn.header(self.guest_cid, self.buf_alloc, VSOCK_OP_REQUEST, 0).encode_packet(&[]);
         self.conns.insert((local_port, remote_port), conn);
-        self.to_guest.push(pkt)
+        self.to_guest.push_normal(pkt)
     }
 
     /// Handles a host-side stream action (`WakeTx`, `Consumed`, `ShutdownWrite`, `Close`, `Reset`).
@@ -900,14 +928,23 @@ impl VsockHost {
                         };
                         let in_flight = c.rx_cnt.wrapping_sub(c.sent_fwd);
                         let peer_free = buf.saturating_sub(in_flight);
-                        if peer_free < buf / 2
-                            && c.fwd_cnt != c.sent_fwd
-                            && self.to_guest.can_queue(VSOCK_HEADER_SIZE)
-                        {
-                            let pkt = c
-                                .header(self.guest_cid, self.buf_alloc, VSOCK_OP_CREDIT_UPDATE, 0)
-                                .encode_packet(&[]);
-                            self.to_guest.push(pkt);
+                        if peer_free < buf / 2 && c.fwd_cnt != c.sent_fwd {
+                            if self.to_guest.can_queue_priority(VSOCK_HEADER_SIZE) {
+                                let pkt = c
+                                    .header(
+                                        self.guest_cid,
+                                        self.buf_alloc,
+                                        VSOCK_OP_CREDIT_UPDATE,
+                                        0,
+                                    )
+                                    .encode_packet(&[]);
+                                self.to_guest.push_priority(pkt);
+                            } else {
+                                c.credit_update_pending = true;
+                                if c.credit_retry_at.is_none() {
+                                    c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
+                                }
+                            }
                         }
                     }
                 }
@@ -1117,7 +1154,7 @@ impl VsockHost {
                     let pkt = c
                         .header(self.guest_cid, self.buf_alloc, VSOCK_OP_RST, 0)
                         .encode_packet(&[]);
-                    self.to_guest.push(pkt);
+                    self.to_guest.push_priority(pkt);
                     c.state = ConnState::Closed;
                     c.shared.set_rx_eof();
                     self.conns.remove(&key);
@@ -1148,7 +1185,7 @@ impl VsockHost {
                 return;
             }
             VSOCK_OP_CREDIT_REQUEST => {
-                if self.to_guest.can_queue(VSOCK_HEADER_SIZE) {
+                if self.to_guest.can_queue_normal(VSOCK_HEADER_SIZE) {
                     let pkt = c
                         .header(self.guest_cid, self.buf_alloc, VSOCK_OP_CREDIT_UPDATE, 0)
                         .encode_packet(&[]);
@@ -1163,7 +1200,7 @@ impl VsockHost {
         }
 
         if let Some(c) = self.conns.get_mut(&key) {
-            if c.credit() > before_credit {
+            if c.credit() > before_credit && !c.credit_update_pending {
                 c.credit_retry_at = None;
             }
         }
@@ -1171,7 +1208,7 @@ impl VsockHost {
     }
 
     fn flush_conn(&mut self, key: (u32, u32)) {
-        let max_payload = self.max_payload();
+        let max_payload = self.max_tx_to_guest_payload();
         let guest_cid = self.guest_cid;
         let buf_alloc = self.buf_alloc;
 
@@ -1192,11 +1229,11 @@ impl VsockHost {
             let credit = c.credit() as usize;
             if credit == 0 {
                 if c.credit_retry_at.is_none() {
-                    if self.to_guest.can_queue(VSOCK_HEADER_SIZE) {
+                    if self.to_guest.can_queue_normal(VSOCK_HEADER_SIZE) {
                         let pkt = c
                             .header(guest_cid, buf_alloc, VSOCK_OP_CREDIT_REQUEST, 0)
                             .encode_packet(&[]);
-                        self.to_guest.push(pkt);
+                        self.to_guest.push_normal(pkt);
                     }
                     c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
                 }
@@ -1206,7 +1243,7 @@ impl VsockHost {
                 if c.credit_retry_at.is_none() {
                     c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
                 }
-                return;
+                break;
             };
             let take = credit.min(max_payload).min(room);
             let chunk = c.shared.take_tx(take);
@@ -1216,7 +1253,17 @@ impl VsockHost {
             let len_u32 = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
             c.tx_cnt = c.tx_cnt.wrapping_add(len_u32);
             let pkt = c.header(guest_cid, buf_alloc, VSOCK_OP_RW, 0).encode_packet(&chunk);
-            self.to_guest.push(pkt);
+            self.to_guest.push_normal(pkt);
+        }
+
+        if c.credit_update_pending && c.fwd_cnt != c.sent_fwd {
+            if self.to_guest.can_queue_priority(VSOCK_HEADER_SIZE) {
+                let pkt =
+                    c.header(guest_cid, buf_alloc, VSOCK_OP_CREDIT_UPDATE, 0).encode_packet(&[]);
+                self.to_guest.push_priority(pkt);
+            } else if c.credit_retry_at.is_none() {
+                c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
+            }
         }
 
         // Send SHUTDOWN_SEND / SHUTDOWN_RCV once pending TX has drained.
@@ -1229,7 +1276,7 @@ impl VsockHost {
         }
         let add = want_flags & !c.shut_sent;
         if add != 0 {
-            if !self.to_guest.can_queue(VSOCK_HEADER_SIZE) {
+            if !self.to_guest.can_queue_priority(VSOCK_HEADER_SIZE) {
                 if c.credit_retry_at.is_none() {
                     c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
                 }
@@ -1238,14 +1285,14 @@ impl VsockHost {
             c.shut_sent |= add;
             let pkt =
                 c.header(guest_cid, buf_alloc, VSOCK_OP_SHUTDOWN, c.shut_sent).encode_packet(&[]);
-            self.to_guest.push(pkt);
+            self.to_guest.push_priority(pkt);
         }
 
         let both_done = ((c.shut_sent & VSOCK_SHUTDOWN_SEND) != 0 || c.peer_shut_rcv)
             && (c.peer_shut_send || c.close_wanted);
         if both_done {
             if c.shut_sent != (VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND) {
-                if !self.to_guest.can_queue(VSOCK_HEADER_SIZE) {
+                if !self.to_guest.can_queue_priority(VSOCK_HEADER_SIZE) {
                     if c.credit_retry_at.is_none() {
                         c.credit_retry_at = Instant::now().checked_add(CREDIT_RETRY);
                     }
@@ -1255,7 +1302,7 @@ impl VsockHost {
                 let pkt = c
                     .header(guest_cid, buf_alloc, VSOCK_OP_SHUTDOWN, c.shut_sent)
                     .encode_packet(&[]);
-                self.to_guest.push(pkt);
+                self.to_guest.push_priority(pkt);
             }
             c.state = ConnState::Closing;
             c.close_timeout_at = Instant::now().checked_add(CLOSE_TIMEOUT);
@@ -1268,7 +1315,7 @@ impl VsockHost {
         };
         if c.state != ConnState::Closed {
             let pkt = c.header(self.guest_cid, self.buf_alloc, VSOCK_OP_RST, 0).encode_packet(&[]);
-            self.to_guest.push(pkt);
+            self.to_guest.push_priority(pkt);
             c.state = ConnState::Closed;
         }
         if let Some(reply) = c.connect_reply.take() {

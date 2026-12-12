@@ -56,10 +56,9 @@ impl State {
             governed: AtomicU64::new(u64::MAX),
             held_parts: local_cell::HeldParts::new(),
             tenant_in_flight: Arc::new(AtomicU64::new(DEFAULT_TENANT_IN_FLIGHT)),
-            total_in_flight: Arc::new(InFlight::made(
-                DefaultBudget::Fixed(DEFAULT_TOTAL_IN_FLIGHT),
-                None,
-            )),
+            total_in_flight: Arc::new(InFlight::made(DefaultBudget::Fixed(
+                DEFAULT_TOTAL_IN_FLIGHT,
+            ))),
             idle_empty: Mutex::new(None),
         }
     }

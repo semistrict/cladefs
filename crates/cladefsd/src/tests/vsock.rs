@@ -53,16 +53,26 @@ fn length() -> impl Strategy<Value = u32> {
 
 proptest! {
     #[test]
-    fn guest_lengths_are_checked_before_delivery(n in length(), declared in length(), same in any::<bool>(), small in any::<bool>()) {
+    fn guest_lengths_are_checked_before_delivery(
+        n in length(),
+        declared in length(),
+        same in any::<bool>(),
+        rx_max in prop::sample::select(vec![
+            4096 + VSOCK_HEADER_SIZE as u32,
+            // Realistic KWVSOCK_RX_MAX on 4 KiB-page Wasm kernel (~32.4 KiB): guest TX up to
+            // 64 KiB (VIRTIO_VSOCK_MAX_PKT_BUF_SIZE) must still be accepted (review 1094).
+            32_400u32,
+            (PAYLOAD + VSOCK_HEADER_SIZE) as u32,
+        ]),
+    ) {
         let mut memory = vec![0u8; CREDIT + 128];
         // SAFETY: memory stays allocated and exclusively accessed through ram for this case.
         let ram = unsafe { RamSlice::new(memory.as_mut_ptr(), memory.len()) };
         let mut host = VsockHost::new(true, Arc::new(|_| {}));
-        let max = if small { 4096 } else { PAYLOAD };
-        host.driver_init(3, (max + VSOCK_HEADER_SIZE) as u32);
+        host.driver_init(3, rx_max);
         let stream = connect(&mut host, &ram);
         let declared = if same { n } else { declared };
-        let accepted = n == declared && n as usize <= max;
+        let accepted = n == declared && n as usize <= PAYLOAD;
         let (status, irq) = send(&mut host, &ram, packet(VSOCK_OP_RW, declared), n as usize);
         prop_assert_eq!(status, if accepted { 0 } else { -22 });
         prop_assert!(!irq);
@@ -184,4 +194,58 @@ fn unread_prefix_does_not_double_credit_receive_window() {
     assert_eq!(send(&mut host, &ram, packet(VSOCK_OP_RW, 1), 1), (0, true));
     assert_eq!(stream.try_read(&mut out).unwrap(), CREDIT);
     assert_eq!(stream.try_read(&mut out).unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+#[test]
+fn full_queue_preserves_credit_update_and_reset_for_established_conn() {
+    let mut memory = vec![0u8; PAYLOAD + VSOCK_HEADER_SIZE];
+    // SAFETY: memory outlives the guest RAM view, which has exclusive access.
+    let ram = unsafe { RamSlice::new(memory.as_mut_ptr(), memory.len()) };
+    let mut host = VsockHost::new(true, Arc::new(|_| {}));
+    let stream = connect(&mut host, &ram);
+
+    // Fill the receive window past half so Consumed must emit VSOCK_OP_CREDIT_UPDATE.
+    for _ in 0..3 {
+        assert_eq!(send(&mut host, &ram, packet(VSOCK_OP_RW, PAYLOAD as u32), PAYLOAD), (0, false));
+    }
+    let mut out = vec![0u8; 3 * PAYLOAD];
+    assert_eq!(stream.try_read(&mut out).unwrap(), 3 * PAYLOAD);
+
+    // Saturate the normal tier of to_guest with distinct unsolicited VSOCK_OP_REQUEST floods.
+    for i in 0..PACKETS * 2 {
+        let mut h = packet(VSOCK_OP_REQUEST, 0);
+        h.src_port = 1000 + i as u32;
+        send(&mut host, &ram, h, 0);
+    }
+
+    // Established-connection CREDIT_UPDATE and RST must still fit in reserved control headroom.
+    assert!(host.handle_action(VsockAction::Consumed {
+        local_port: stream.local_port(),
+        remote_port: 9,
+        bytes: (3 * PAYLOAD) as u32,
+    }));
+    assert!(
+        host.handle_action(VsockAction::Reset { local_port: stream.local_port(), remote_port: 9 })
+    );
+
+    let mut count = 0;
+    let mut bytes = 0;
+    let mut saw_credit_update = false;
+    let mut saw_conn_rst = false;
+    while host.driver_rx_len() > 0 {
+        let n = host.driver_recv(&ram, 1, VSOCK_HEADER_SIZE) as usize;
+        count += 1;
+        bytes += n;
+        let h = VsockHeader::decode(ram.get(1, VSOCK_HEADER_SIZE).unwrap()).unwrap();
+        if h.src_port == stream.local_port() && h.dst_port == 9 {
+            if h.op == VSOCK_OP_CREDIT_UPDATE {
+                saw_credit_update = true;
+            } else if h.op == VSOCK_OP_RST {
+                saw_conn_rst = true;
+            }
+        }
+    }
+    assert!(saw_credit_update, "CREDIT_UPDATE was lost under unsolicited RST flood");
+    assert!(saw_conn_rst, "established-connection RST was lost under unsolicited RST flood");
+    assert!(count <= PACKETS && bytes <= BYTES, "{count} packets, {bytes} bytes");
 }
