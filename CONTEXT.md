@@ -333,7 +333,7 @@ The VM manager's saying a host is gone for good, which retires every reference n
 _Avoid_: forget (a shredded tenant's or cell's keys), evict
 
 **Origin**:
-The cell, closed segment number and writer epoch of a version's cut. A fork names this origin as its parent state. The collector keeps the state while the version is named or its origin is referenced.
+The cell, closed segment number and writer epoch of a version's cut. A fork names this origin as its parent state. The collector groups references by cell and closed segment number. A version reader must also check the epoch against the trusted name.
 
 **VM snapshot**:
 A VM's saved state and the record needed to restore it. A persistent snapshot names versions of its disk and memory cells. Before a cross-host restore, wait for `SyncCell` on each. A host-local suspend of ephemeral cells records their identities and commit numbers for in-place resume.

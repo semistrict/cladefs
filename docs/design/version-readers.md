@@ -109,8 +109,11 @@ impl VersionReader {
    layer as the new cut. On disagreement discard the candidate and resolve afresh
    within the retry bound, or refuse.
 4. For a fork or warm request require the current share bit when
-   `layout::crosses` is true. Default-tenant bases can be forked without
-   sharing, but require a live name too.
+   `layout::crosses(cell, request.tenant)` is true. Use the consumer's
+   authorized destination tenant. The reference key carries the source
+   tenant. Substituting that key's `child.tenant` into the share check in
+   `fork_ephemeral_with` would silently authorize a foreign caller.
+   Default-tenant bases can be forked without sharing, but require a live name too.
    Preserve owner `ENOENT`, cross-tenant `EACCES` without disclosing existence,
    shred `EACCES`, and actual storage errors. A shared version grants the existing
    fork rights only. It creates no new permission to export or mount.
@@ -212,6 +215,10 @@ Initialize lazily on first use, with prior-incarnation cleanup scheduled at boot
    caller while the operation still owns a use.
 3. Serialize reservation and last release under the same host slot lock.
    A join either increments a live use before closing or takes a fresh ID.
+   Count the reservation during the joiner's trusted read. If the original
+   user leaves first, the reservation alone keeps the reference alive. On
+   success transfer that use to the reader without a gap. On cancellation
+   or refusal release it under the same lock. Only zero uses permit detaching.
    Detach the closing reference by identity. Never resurrect it. After drain delete
    its reference, then its index. Retry under daemon cleanup tracking with
    backoff, no bucket I/O under the lock. A failure may retain data longer.
@@ -239,12 +246,24 @@ of the single PUT proves it cannot land again. Then delete in order. Never
 use a missing GET to prove an in-flight PUT cannot arrive.
 
 Bound memory with a paginated background reconciliation of this incarnation's
-index (including idle periods). Register publishing, in-use and draining IDs
-before sending requests. For each listed ID check those registrations **after**
-listing under the same lock. Only abandoned IDs are eligible. Since IDs never
-return, cleanup needs no lock over I/O. A never-landed create can leave an
-index-only entry until retirement. Meter these, back off scans, cap pending work
-and expose cleanup debt. A late index after retirement can be removed by another
+index (including idle periods). Register each ID before dispatch and keep it
+registered through publication, reservations, reads and drain. A scan can
+delete an entry only after **both** checks below.
+
+1. After listing, check the ID under the slot lock. Skip any registered ID.
+   Abandoned IDs never return, so release the lock before I/O.
+2. Observe the exact reference in the parent bucket. If it is missing, leave
+   the index in place and revisit it on a later pass. On error retain the
+   index and retry with backoff. Only a positive observation allows the scan
+   to delete the reference and then its index.
+
+For example, a publisher can cancel with its PUT unanswered and give up its
+registration. The next scan sees only the index and leaves it alone. When
+the PUT lands, a later scan can still find and remove the reference. If it
+never lands, the index-only entry may remain until retirement. This also
+covers a lost reply to a successful reference delete. Meter these entries,
+back off scans, cap pending work and expose cleanup debt.
+A late index after retirement can be removed by another
 index drain. It retains no origin. A reference landing after retirement is
 covered by the permanent tombstone and `Collector::retired_ephemeral`, including
 the unchanged-listing check. This is why boot retirement is independent of the
@@ -322,9 +341,12 @@ dependency or live extent needs them.
 ## Verification boundary
 
 [VersionReaders](../../specs/version-readers/VersionReaders.tla) models two
-overlapping reference lifetimes, an always-warm stale candidate, a foreign join, a fork,
-a superseded block and a concurrent pass. The reader host can be partitioned
-while writer and collector progress. The last outstanding use stands for a
+overlapping reference lifetimes, an always-warm stale candidate, a foreign
+join, a fork, a superseded block and a concurrent pass. A second consumer of
+the first reference reserves, checks permission and leaves independently.
+It can outlive the original consumer, even while awaiting authorization.
+The reader host can be partitioned while writer and collector progress.
+The last outstanding use stands for a
 read or mapping. A crash ends all local uses only once external work has
 stopped. The model assumes this quiescence. The implementation must establish
 it even for external workers that survive a daemon crash. The model folds
@@ -346,9 +368,10 @@ the specified invariant or temporal property to fail.
 | --- | --- | --- |
 | Recheck the cut and the caller | NoPostCheck, NoExactOrigin, NoReauthorize | ReachesFailedReclaim, ReachesMismatch, ReachesRejectedHit |
 | Retain the original object through a pass | NoRelist | ReachesColdRead |
+| Serialize same-reference admission and last release | NoJoinClosing, NoHoldReservation | ReachesJoin, ReachesReservation |
 | Close only after the final use | NoDrain, NoHandoff, NoCheckFork | ReachesDraining, ReachesHandoff, ReachesRefusedFork |
 | Isolate retries and concurrent index scans | NoFreshKey, NoCheckOwner | ReachesReopen, ReachesConcurrentScan |
-| Keep unresolved writes discoverable | NoTrackCreate | ReachesCancelledPut |
+| Keep unresolved writes discoverable | NoTrackCreate, NoObservePut | ReachesCancelledPut, ReachesPendingScan |
 | Distinguish a partition from permanent loss | NoRetireDead | ReachesOutage, ReachesRetirement |
 | Reclaim even with delayed requests | NoReapLate | ReachesLatePut, ReachesLastRelease |
 
@@ -356,5 +379,20 @@ This finite model abstracts trusted reads, index routing, bulk recovery,
 physical DAX teardown, keys and byte authenticity. It assumes the existing
 bucket, mirror, ephemeral and reader-pin protocols. It cannot test the Rust
 implementation, prove a partitioned process dead or predict fork cost.
-The work on [board 17046](https://hotbed.semistrict.com/board/17046) includes
-the implementation sequence and its integration, fault and cost checks.
+
+## Implementation order
+
+1. In parallel, extract [shared recovery](https://hotbed.semistrict.com/board/17078)
+   and [reference ownership](https://hotbed.semistrict.com/board/17079).
+   Check one recovery across shards and bounded memory independently of
+   publication, restart, retirement and old-ratchet collection.
+2. Combine them behind [per-consumer admission](https://hotbed.semistrict.com/board/17080).
+   Exercise pending local uploads, refused joins, warm work and restore.
+3. Migrate [ublk](https://hotbed.semistrict.com/board/17066),
+   [forks](https://hotbed.semistrict.com/board/17081) and
+   [read-only exports](https://hotbed.semistrict.com/board/17082) independently.
+   Reproduce the mount gap before changing it. Check inherited reads during
+   making and cold reads through both configured export backends.
+4. [Combine workloads](https://hotbed.semistrict.com/board/17083) in MadSim.
+   Demonstrate reclamation after faults and compare fork latency, bucket
+   calls and memory per reader before retiring the old directory path.
