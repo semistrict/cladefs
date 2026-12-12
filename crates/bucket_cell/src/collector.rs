@@ -90,6 +90,9 @@
 //! reader of a cell watched, went pre-production (board 10545): a dry run's logs say as much,
 //! touching neither the bucket nor its readers' path.
 
+#[cfg(feature = "full")]
+pub mod explain;
+
 use crate::bucket::{self, Bucket, Meta};
 use crate::gc_metrics::{CellSample, ObjectSample, Observer};
 use crate::layout::Head;
@@ -884,7 +887,7 @@ impl Collector {
         }
         let before = pass.extents_before_segments();
         EXTENTS_BEFORE_SEGMENTS.fetch_add(before, std::sync::atomic::Ordering::Relaxed);
-        let doomed = pass.fates(bucket, &self.shredded)?;
+        let doomed = pass.fates(bucket.now(), &self.shredded)?;
         let retired_ephemeral =
             self.retired_ephemeral(bucket, cell, &pass.objects, prechecked.as_ref()).await?;
         // A pass a later one took the lease from stops.
@@ -1073,29 +1076,10 @@ impl Collector {
     /// writing its record, it takes the fork as given up on, as a pass mostly finds it. It goes
     /// over the cell in full, whatever the last pass recorded.
     pub async fn dry_run_cell(&self, bucket: &impl Bucket, cell: CellId) -> Result<DryRun, Error> {
-        if Self::is_foreign_in_single_bucket(bucket, cell).await? {
-            return Ok(DryRun::default());
-        }
-        // Match `Collector::take`'s passability precondition (review 484 #3056, review 485 #3066):
-        // a cell with neither a collector lease nor any cold object/subprefix (including
-        // reference-only/hold-only prefixes that `passed::list` separates out) is skipped by
-        // `collect_cell` and therefore also yields an empty dry run.
-        let found_lease = passed::found(bucket, cell).await?;
-        if found_lease.is_none() && !passable(bucket, cell).await? {
-            return Ok(DryRun::default());
-        }
-        let epoch = match &found_lease {
-            Some(object) => CollectorLease::decode(cell, &object.bytes)?.epoch,
-            None => 0,
-        };
-        let listed = first_listing(bucket, cell).await?;
-        let mut remembered = Remembered::default();
-        let shredded_cell =
-            cell.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&cell.tenant);
-        let surveyed = remembered.survey(bucket, cell, epoch, Writes::None, listed, shredded_cell);
-        let pass = match surveyed.await {
-            Ok(Some(pass)) => pass,
-            Ok(None) => return Ok(DryRun { fenced: true, ..DryRun::default() }),
+        let DrySurvey { epoch, pass, .. } = match self.dry_survey(bucket, cell).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(DryRun::default()),
+            Err(Error::Fenced) => return Ok(DryRun { fenced: true, ..DryRun::default() }),
             // cladefs: the record changing as it read it (doc-33): a pass would delete nothing.
             Err(Error::Left(Left::Reread)) => return Ok(DryRun::default()),
             Err(error) => return Err(error),
@@ -1106,7 +1090,7 @@ impl Collector {
         }
         // cladefs: a shredded tenant's cell the survey read as deleted, as a pass deletes it
         // first ([`Collector::collect_cell`]).
-        let doomed_refs = pass.doomed(bucket, &self.shredded)?;
+        let doomed_refs = pass.doomed(bucket.now(), &self.shredded)?;
         self.observe_pass(bucket, cell, None, &pass, &doomed_refs, &[], None);
         let doomed = doomed_refs.into_iter().cloned().collect();
         let mut retired: Vec<String> = pass.retired().into_iter().map(|(key, _)| key).collect();
@@ -1119,6 +1103,52 @@ impl Collector {
         );
         Ok(DryRun { doomed, retired, fenced: fenced(bucket, cell, epoch).await? })
     }
+
+    /// Keep the lease epoch and the full read-only survey for callers that need the reasons
+    /// behind the pass. A skipped prefix, a race and an empty deletion set are distinct.
+    async fn dry_survey(
+        &self,
+        bucket: &impl Bucket,
+        cell: CellId,
+    ) -> Result<Option<DrySurvey>, Error> {
+        if Self::is_foreign_in_single_bucket(bucket, cell).await? {
+            return Ok(None);
+        }
+        // Match `Collector::take`'s passability precondition (review 484 #3056, review 485 #3066):
+        // a cell with neither a collector lease nor any cold object/subprefix (including
+        // reference-only/hold-only prefixes that `passed::list` separates out) is skipped by
+        // `collect_cell` and therefore also yields an empty dry run.
+        let found_lease = passed::found(bucket, cell).await?;
+        if found_lease.is_none() && !passable(bucket, cell).await? {
+            return Ok(None);
+        }
+        let epoch = match &found_lease {
+            Some(object) => CollectorLease::decode(cell, &object.bytes)?.epoch,
+            None => 0,
+        };
+        let listed = first_listing(bucket, cell).await?;
+        let mut remembered = Remembered::default();
+        let shredded_cell =
+            cell.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&cell.tenant);
+        #[cfg(feature = "full")]
+        let listing = listed.as_ref().map(|first| first.digest);
+        let surveyed = remembered.survey(bucket, cell, epoch, Writes::None, listed, shredded_cell);
+        Ok(Some(DrySurvey {
+            epoch,
+            #[cfg(feature = "full")]
+            listing,
+            pass: surveyed.await?.ok_or(Error::Fenced)?,
+        }))
+    }
+}
+
+struct DrySurvey {
+    epoch: u64,
+    /// Compare the actual first listing even if a pass cannot cache its decision. For example,
+    /// relisting a stale reader pin can also find an existing fork omitted from Listed::objects.
+    #[cfg(feature = "full")]
+    listing: Option<[u8; 32]>,
+    pass: Pass,
 }
 
 /// cladefs: the subset of `incarnations` that have a decommissioned tombstone in `cell`'s bucket
@@ -2283,8 +2313,8 @@ impl Pass {
     /// What goes: everything listed that the live cells and the origins kept do not need, in
     /// the order of its keys ([`Pass::fates`]).
     /// cladefs: the cell's removal too, if it goes whole ([`Pass::removal`], TASK-455).
-    fn doomed(&self, bucket: &impl Bucket, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
-        let mut doomed = self.fates(bucket, shredded)?;
+    fn doomed(&self, now: u64, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
+        let mut doomed = self.fates(now, shredded)?;
         if let Some(removal) = self.removal(&doomed) {
             doomed.extend(removal.head.iter().chain(&removal.lease).copied());
             doomed.sort_by(|a, b| a.key.cmp(&b.key));
@@ -2306,11 +2336,10 @@ impl Pass {
     /// What goes, as [`Pass::doomed`] says, in the order of its keys. cladefs: a cell with no live
     /// cell and no reference, all of it but its records and its object, and the collector's own,
     /// goes. A cell holding moves, of formats before 28, is refused ([`Error::Format`]).
-    fn fates(&self, bucket: &impl Bucket, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
+    fn fates(&self, now: u64, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
         if self.is_mirrored_copy() {
             return Ok(Vec::new());
         }
-        let now = bucket.now();
         let goes = Fate::of;
         // cladefs: the read evidence that goes (TASK-702.2): of versions the head names no more,
         // all of a dead cell's, all of shredded tenants' (board 2940), and all but each tenant's
