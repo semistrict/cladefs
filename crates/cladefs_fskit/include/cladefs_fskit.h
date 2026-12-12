@@ -139,6 +139,7 @@ int32_t cladefs_fskit_unmount(CladefsVolume *vol);
 bool cladefs_fskit_is_read_only(const CladefsVolume *vol);
 int32_t cladefs_fskit_statfs(const CladefsVolume *vol, CladefsStatFs *out);
 int32_t cladefs_fskit_getattr(const CladefsVolume *vol, uint64_t item_id, CladefsStat *out);
+int32_t cladefs_fskit_cached_stat(const CladefsVolume *vol, uint64_t item_id, CladefsStat *out);
 int32_t cladefs_fskit_setattr(
     const CladefsVolume *vol,
     uint64_t item_id,
@@ -224,6 +225,22 @@ int32_t cladefs_fskit_write(
     const uint8_t *src,
     size_t len,
     size_t *out_written);
+int32_t cladefs_fskit_read_stat(
+    const CladefsVolume *vol,
+    uint64_t item_id,
+    uint64_t offset,
+    uint8_t *dst,
+    size_t len,
+    size_t *out_read,
+    CladefsStat *out_stat);
+int32_t cladefs_fskit_write_stat(
+    const CladefsVolume *vol,
+    uint64_t item_id,
+    uint64_t offset,
+    const uint8_t *src,
+    size_t len,
+    size_t *out_written,
+    CladefsStat *out_stat);
 int32_t cladefs_fskit_readdir(
     const CladefsVolume *vol,
     uint64_t dir_id,

@@ -32,7 +32,7 @@ pub const VSOCK_SHUTDOWN_SEND: u32 = 2;
 
 const ENODEV: i32 = 19;
 const FIRST_HOST_PORT: u32 = 49152;
-const DEFAULT_BUF_ALLOC: u32 = 256 * 1024;
+const DEFAULT_BUF_ALLOC: u32 = 2 * 1024 * 1024;
 const DEFAULT_MAX_PAYLOAD: usize = 64 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const CREDIT_RETRY: Duration = Duration::from_millis(500);
