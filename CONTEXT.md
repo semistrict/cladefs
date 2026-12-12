@@ -282,7 +282,7 @@ An authorized handle to one named version. Readers on a host share immutable sta
 _Avoid_: reader pin (the expiring protection for latest uploaded state)
 
 **Reader incarnation** (board 17046):
-A host incarnation for one daemon's version readers, separate from the incarnation of its recoverable ephemeral cells. Each new reference lifetime uses a fresh ID. Its protection survives a bucket outage and ends on release or decommission after proven loss.
+An identity for a group of version readers on one daemon, separate from its recoverable ephemeral cells. Each reference lifetime uses a fresh ID and survives a bucket outage. The daemon can retire the incarnation when all users and publishers are gone. After a crash, its replacement or an operator can retire it once the former owner has stopped.
 
 **SQLite extension**:
 `libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for a placement-free read-only snapshot of its latest uploaded bucket state without a fencing token or head write, board 16957) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).

@@ -51,9 +51,11 @@ stops and the DAX mappings and pinned pages are released. In-flight reads
 also own their source.
 
 A real fork still creates a child. A local fork copies the parent's hold
-into the [uploader](../../crates/local_cell/src/upload.rs) before returning
-to the caller. It keeps the hold until the child's reference and trusted
-check succeed or the failed child is torn down. This check matters even
+into the [child's plan](../../crates/local_cell/src/takings.rs) before
+returning to the caller. If the first opening closes while publication is
+pending, the next opening adopts the same hold. Successful publication
+releases it for everyone after the child's reference and trusted check.
+On failure it lasts through the last opening's teardown. This check matters even
 if the parent can still supply every byte.
 
 ## Why collection is safe
@@ -86,16 +88,22 @@ the last use, delete the reference before its index. A background scan
 retries failed cleanup in pages, checking live IDs **after** listing.
 Each create is dispatched once. If the reference PUT went unanswered,
 a negative HEAD cannot rule out its late arrival. Keep the index until
-the reference is observed or the incarnation is retired. A PUT that never
-lands can leave an index entry until restart, without pinning data.
+the reference is observed or the incarnation is retired. If a PUT never
+lands, the scanner retires the incarnation once no publisher, user or
+release still holds it. New publications wait while the scanner installs
+the replacement ID. A failed retirement blocks publication until retry.
 
 [Reader incarnations](../../crates/cladefs_core/src/ephemeral_host.rs)
 are separate from the host's recoverable ephemeral children. An exclusive
 directory lock stays held through the last reader. On restart, retire the
 prior reader incarnation in all bucket members before publishing under a
-new one. With lost storage or an unmanaged host without a journal, an
-operator must establish that the old process and workers have stopped and
-decommission the logged reader incarnation. A timeout cannot prove that.
+new one in that directory. When no ephemeral journal is configured, a
+degraded boot can place the reader journal on a different managed disk.
+Boot checks every configured disk and retries inaccessible journals
+independently, including when no new reader opens. With lost storage or
+an unmanaged host without a journal, an operator must establish that the
+old process and workers have stopped and decommission the logged reader
+incarnation. A timeout cannot prove that.
 See the [failed lease approach](../../dead-ends/lease-fenced-mirror-deletes.md).
 
 ## Checking the contract
@@ -140,6 +148,7 @@ the specified invariant or temporal property to fail.
 | Isolate retries and concurrent index scans | NoFreshKey, NoCheckOwner | ReachesReopen, ReachesConcurrentScan |
 | Keep unresolved writes discoverable | NoTrackCreate, NoObservePut | ReachesCancelledPut, ReachesPendingScan |
 | Distinguish a partition from permanent loss | NoRetireDead | ReachesOutage, ReachesRetirement |
+| Retire an idle generation only after its final use | NoIdleOnly | ReachesIdleRotation |
 | Reclaim even with delayed requests | NoReapLate | ReachesLatePut, ReachesLastRelease |
 
 This finite model abstracts trusted reads, index routing, bulk recovery,

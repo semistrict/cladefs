@@ -377,6 +377,7 @@ impl InProcessDaxState {
         }
 
         let host_ps = self.host_ps;
+        // Synchronous V8 fault on a VM thread outside the simulation.
         let (cached, within) = self
             .daemon
             .block_on(async {

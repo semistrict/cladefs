@@ -1004,3 +1004,72 @@ fn named_reader_restart_retires_only_dead_readers() {
         }
     });
 }
+
+/// An Ordered local fork can be reopened while its head is still being
+/// made. Losing the publication race does not end a read on that opening.
+#[test]
+fn named_reader_protects_an_adopted_fork_after_publication_fails() {
+    use crate::cells;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    let extent = ExtentId { cell: cell.id, sequence: 1 };
+    let bytes = pattern(84, BLOCK);
+    write(&client, extent, 0, &bytes).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
+    control(cells::sync(daemon, path.clone())).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let (reached, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    fail::cfg_callback("version::record", move || {
+        reached.send(()).unwrap();
+        tokio::task::block_in_place(|| {
+            released.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap()
+        });
+    })
+    .unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let (_, child) =
+        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    let arena = default_tenant().unwrap().memory_arena().clone();
+    let adopted = control(crate::embedded::embed_at(daemon, &child, arena)).unwrap();
+    control(cells::drop_versions(daemon, path.clone(), [version].into())).unwrap();
+    release.send(()).unwrap();
+    fail::remove("version::record");
+    control(daemon.host.local().makings_settled());
+    let open = adopted.open_cell();
+    assert!(control(open.wait_uploaded()).is_err());
+    control(cells::delete(daemon, path)).unwrap();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    control(bucket_cell::collector::collect_cell(&*bucket, cell, 87)).unwrap();
+    let mut got = vec![0; BLOCK];
+    control(open.read_uncached(extent, 0, &mut got)).unwrap();
+    assert_eq!(got, bytes);
+    // A part cached during inheritance alone would let the read pass.
+    // Independently verify the bucket reference survives until teardown.
+    let inc = daemon.versions.incarnation().unwrap();
+    let members = control(bucket.ephemeral_buckets()).unwrap();
+    let refs =
+        || control(bucket_cell::lifecycle::ephemeral_references(&*bucket, &members, inc)).unwrap();
+    assert_eq!(refs().len(), 1);
+    drop(adopted);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !refs().is_empty() {
+        assert!(
+            std::time::Instant::now() < until,
+            "failed fork retained its parent after teardown"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

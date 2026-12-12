@@ -1628,7 +1628,7 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// cladefs: the version the cell is at, if it is one (TASK-476).
     at_version: std::sync::OnceLock<Arc<AtVersion>>,
     // On a failed provisional fork the local child can still have reads in flight.
-    parent_hold: Arc<std::sync::Mutex<Option<Arc<dyn Send + Sync>>>>,
+    parent_hold: std::sync::OnceLock<crate::takings::ParentHold>,
     progress: Mutex<Progress>,
     /// Notified as the progress changes: what waits for uploads listens to it, blocking or not
     /// (TASK-43.6).
@@ -5992,6 +5992,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             keys,
             state,
             layer: None,
+            parent_hold: None,
             token,
             initial_token: placement,
             published,
@@ -6034,8 +6035,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             release,
             protection,
         } = fork;
-        let parent_hold = self.parent_hold.clone();
-        *parent_hold.lock().unwrap() = protection;
+        let parent_hold = protection.map(|hold| Arc::new(std::sync::Mutex::new(Some(hold))));
         if child.cell != cell {
             return Err(Failure::msg(format!(
                 "cell {cell} opened as a fork's child {}",
@@ -6082,6 +6082,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let confirmed_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let making = {
+            let parent_hold = parent_hold.clone();
             let (bucket, head, token, published, confirmed_token) = (
                 bucket.clone(),
                 head.clone(),
@@ -6123,7 +6124,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 match forked {
                     Ok(held) => {
                         made();
-                        parent_hold.lock().unwrap().take();
+                        if let Some(hold) = parent_hold {
+                            hold.lock().unwrap().take();
+                        }
                         confirmed_token
                             .fetch_max(held.head.token, std::sync::atomic::Ordering::Release);
                         // Best-effort post-create raise: NEVER fail making after the fork head
@@ -6197,6 +6200,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             keys,
             state: base.state,
             layer: base.layer,
+            parent_hold,
             token,
             initial_token: placement,
             published,
@@ -6342,6 +6346,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.cell().wake_on_segment_written(self.segment_ready.clone());
         self.hold_ring(&keys);
         self.token.set(placement).expect("an uploader's writers take one placement's token");
+        // An Ordered opening can close, then a different uploader can
+        // adopt this provisional fork before publication finishes.
+        if let Some(hold) = &unborn.parent_hold {
+            assert!(self.parent_hold.set(hold.clone()).is_ok(), "one parent per opening");
+        }
         if let Some(origin) = unborn.head.origin() {
             // Set once, as the cell above: an uploader opens its cell once.
             let _ = self.unborn_fork.set(Forked { origin, ring: keys });

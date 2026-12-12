@@ -27,7 +27,7 @@ type Slot = Arc<AsyncMutex<Weak<VersionReader>>>;
 #[derive(Default)]
 pub(super) struct Versions {
     slots: Mutex<BTreeMap<Key, Slot>>,
-    readers: OnceCell<Arc<Readers>>,
+    readers: OnceCell<Arc<Generation>>,
     publications: Arc<Publications>,
     retired: std::sync::atomic::AtomicBool,
     recovering: std::sync::OnceLock<tokio::sync::Semaphore>,
@@ -36,6 +36,7 @@ pub(super) struct Versions {
 fn reader_dir(daemon: &Daemon) -> (Option<std::path::PathBuf>, Option<u64>) {
     match cladefs_core::ephemeral_host::host_on(&daemon.host) {
         Ok(host) => (Some(host.readers_dir()), Some(host.incarnation())),
+        // host_on returns ENOTSUP only when the host has no ephemeral journal.
         Err(_) => (
             daemon.disk_pool().and_then(|pool| {
                 pool.disks().first()?.cells_dir.parent().map(|dir| dir.join("readers"))
@@ -49,15 +50,53 @@ fn failed(err: impl std::fmt::Display) -> CellError {
     CellError { errno: Errno::EIO, reason: Some(err.to_string()) }
 }
 
-impl Versions {
-    pub(super) fn incarnation(&self) -> Option<u64> {
-        self.readers.get().map(|r| r.incarnation)
+struct Generation {
+    current: AsyncMutex<Arc<Readers>>,
+    // Zero blocks publication while retirement is incomplete, including
+    // after a partial write of tombstones to the registry.
+    published: std::sync::atomic::AtomicU64,
+}
+
+impl Generation {
+    async fn acquire(&self) -> Result<Arc<Readers>, CellError> {
+        let guard = self.current.lock().await;
+        if self.published.load(Ordering::Acquire) == 0 {
+            return Err(Errno::EIO.into());
+        }
+        Ok(guard.clone())
     }
 
-    pub(super) async fn initialize(
-        &self,
-        daemon: &Arc<Daemon>,
-    ) -> Result<&Arc<Readers>, CellError> {
+    async fn clean(&self, work: &Publications, bucket: &RoutedBucket) -> Result<(), CellError> {
+        let inc = self.published.load(Ordering::Acquire);
+        if inc != 0 {
+            work.scan(bucket, inc).await?;
+            if work.debt.load(Ordering::Relaxed) == 0 {
+                return Ok(());
+            }
+        }
+        // A missing PUT may never land. Only retire its index when we can
+        // fence the *whole* incarnation against any late arrival. Each
+        // publication holds an Arc from before dispatch through last use.
+        let mut guard = self.current.lock().await;
+        let Some(idle) = Arc::get_mut(&mut guard) else { return Ok(()) };
+        self.published.store(0, Ordering::Release);
+        idle.replace(bucket).await.map_err(failed)?;
+        self.published.store(idle.incarnation, Ordering::Release);
+        work.debt.store(0, Ordering::Relaxed);
+        log::info!(
+            "cladefsd: reader incarnation {}",
+            cladefs_core::ephemeral_host::said(idle.incarnation)
+        );
+        Ok(())
+    }
+}
+
+impl Versions {
+    pub(super) fn incarnation(&self) -> Option<u64> {
+        self.readers.get().map(|r| r.published.load(Ordering::Acquire)).filter(|&id| id != 0)
+    }
+
+    async fn initialize(&self, daemon: &Arc<Daemon>) -> Result<&Arc<Generation>, CellError> {
         self.readers
             .get_or_try_init(|| async {
                 let bucket = daemon_bucket_on(daemon)?;
@@ -67,7 +106,10 @@ impl Versions {
                     "cladefsd: reader incarnation {}",
                     cladefs_core::ephemeral_host::said(readers.incarnation)
                 );
-                let readers = Arc::new(readers);
+                let readers = Arc::new(Generation {
+                    published: std::sync::atomic::AtomicU64::new(readers.incarnation),
+                    current: AsyncMutex::new(Arc::new(readers)),
+                });
                 let weak = Arc::downgrade(&readers);
                 let work = self.publications.clone();
                 drop(daemon.spawn(async move {
@@ -75,7 +117,7 @@ impl Versions {
                     loop {
                         tokio::time::sleep(Duration::from_secs(delay)).await;
                         let Some(held) = weak.upgrade() else { break };
-                        delay = match work.scan(&bucket, held.incarnation).await {
+                        delay = match held.clean(&work, &bucket).await {
                             Ok(()) => 60,
                             Err(err) => {
                                 log::warn!("cladefsd: scanning released versions: {err}");
@@ -134,25 +176,53 @@ impl Versions {
     /// If the previous daemon ever published, retire it even if no one
     /// opens a version after restart. Bucket trouble only delays readers.
     pub(super) fn recover_on_boot(daemon: &Arc<Daemon>) {
-        let Some(dir) = reader_dir(daemon).0 else { return };
-        let weak = Arc::downgrade(daemon);
-        drop(daemon.spawn(async move {
-            let mut delay = 1;
-            loop {
-                let Some(host) = weak.upgrade() else { return };
-                match host_fs::blocking_async(|| host_fs::exists(&dir)).await {
-                    Ok(false) => return,
-                    Ok(true) => match host.versions.initialize(&host).await {
-                        Ok(_) => return,
-                        Err(err) => log::warn!("cladefsd: recovering reader identity: {err}"),
-                    },
-                    Err(err) => log::warn!("cladefsd: checking reader identity: {err}"),
+        let (selected, primary) = reader_dir(daemon);
+        let Some(selected) = selected else { return };
+        // A degraded boot can choose a different disk. Inspect every
+        // configured root, including offline disks as they return, before
+        // forgetting where an old reader might have published.
+        let mut dirs = std::collections::BTreeSet::from([selected.clone()]);
+        if let Some(pool) = daemon.disk_pool() {
+            for cache in pool.part_cache_dirs() {
+                if let Some(root) = cache.parent() {
+                    dirs.insert(root.join("readers"));
                 }
-                drop(host);
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                delay = (delay * 2).min(300);
             }
-        }));
+        }
+        for dir in dirs {
+            let active = dir == selected;
+            let weak = Arc::downgrade(daemon);
+            drop(daemon.spawn(async move {
+                let mut delay = 1;
+                loop {
+                    let Some(host) = weak.upgrade() else { return };
+                    let recovery = async {
+                        if !host_fs::blocking_async(|| host_fs::exists(&dir))
+                            .await
+                            .map_err(failed)?
+                        {
+                            return Ok::<_, CellError>(());
+                        }
+                        if active {
+                            host.versions.initialize(&host).await?;
+                        } else {
+                            let bucket = daemon_bucket_on(&host)?;
+                            Readers::retire_at(&dir, &bucket, primary).await.map_err(failed)?;
+                        }
+                        Ok(())
+                    };
+                    match recovery.await {
+                        Ok(()) => return,
+                        Err(err) => {
+                            log::warn!("cladefsd: recovering readers in {}: {err}", dir.display())
+                        }
+                    }
+                    drop(host);
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    delay = (delay * 2).min(300);
+                }
+            }));
+        }
     }
 
     fn slot(&self, key: Key) -> Result<Slot, CellError> {
@@ -208,7 +278,7 @@ impl Versions {
             .await
             .map_err(failed)?;
         let bucket = daemon_bucket_on(daemon)?;
-        let readers = self.initialize(daemon).await?.clone();
+        let readers = self.initialize(daemon).await?.acquire().await?;
         let hold = Reference::publish(daemon, bucket.clone(), readers, origin).await?;
         // Survey reads the head before listing references. If this check
         // still sees the name, every survey missing it must see our PUT.
@@ -409,5 +479,43 @@ impl Drop for Reference {
             }
             work.releasing.fetch_sub(1, Ordering::Relaxed);
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cancelled open left only its index. A negative HEAD cannot prove the
+    /// create failed. Once the other reader lets go, a tombstone makes even
+    /// a late PUT safe to reap without restarting the daemon.
+    #[test]
+    fn named_reader_fences_an_unanswered_put_only_when_idle() {
+        crate::tests::host();
+        let daemon = Daemon::process();
+        daemon.block_on(async {
+            let bucket = daemon_bucket_on(daemon).unwrap();
+            let generation = daemon.versions.initialize(daemon).await.unwrap();
+            let held = generation.acquire().await.unwrap();
+            let old = held.incarnation;
+            let work = &daemon.versions.publications;
+            let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
+            let child = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
+            let index = layout::ephemeral_index(old, parent, 42, child);
+            let key = layout::ephemeral_reference(parent, 42, old, child);
+            work.members.lock().unwrap().insert(layout::ephemeral_bucket(parent));
+            bucket.create_reader_reference(&index).await.unwrap();
+            generation.clean(work, &bucket).await.unwrap();
+            assert!(bucket::head(&*bucket, &index).await.unwrap().is_some());
+            assert!(!lifecycle::decommissioned(&*bucket, old, parent).await.unwrap());
+            drop(held);
+            generation.clean(work, &bucket).await.unwrap();
+            assert_ne!(generation.acquire().await.unwrap().incarnation, old);
+            assert!(lifecycle::decommissioned(&*bucket, old, parent).await.unwrap());
+            assert!(bucket::head(&*bucket, &index).await.unwrap().is_none());
+            bucket.create_reader_reference(&key).await.unwrap();
+            bucket_cell::collector::collect_cell(&*bucket, parent, 77).await.unwrap();
+            assert!(bucket::head(&*bucket, &key).await.unwrap().is_none());
+        });
     }
 }

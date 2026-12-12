@@ -204,9 +204,16 @@ Crash ==
     /\ pc' = [r \in Runs |-> "dead"]
     /\ UNCHANGED <<writer, index, refs, pending, child, refused, bad, late, cold>>
 
-\* Restart after exclusive takeover, or operator after permanent loss.
+\* A scanner may replace the incarnation to fence a cancelled PUT that
+\* has not arrived. Exclusive ownership excludes publication and all
+\* remaining uses. The successor uses disjoint IDs, outside this run.
+Idle ==
+    /\ host = "up"
+    /\ \E r \in pending : pc[r] = "closing"
+    /\ ~On("idleOnly") \/ (\A r \in Runs : pc[r] \in {"new", "closed", "closing"})
+
 Retire ==
-    /\ host = "dead" \/ (host = "offline" /\ ~On("retireDead"))
+    /\ host = "dead" \/ (host = "offline" /\ ~On("retireDead")) \/ Idle
     /\ host' = "retired"
     /\ refs' = refs \ index /\ index' = {}
     /\ UNCHANGED <<writer, pc, pending, joiner, child, refused, bad, late, cold>>
@@ -283,6 +290,7 @@ NoDraining == ~(cold /\ pc[1] = "draining" /\ name = "gone")
 NoHandoff == ~(child = "held" /\ refs = {} /\ name = "gone" /\ moved /\ swept /\ bytes)
 NoRefusedFork == ~(child = "aborted" /\ name = "private" /\ host = "up")
 NoOutage == ~(host = "offline" /\ pc[1] = "live" /\ name = "gone" /\ swept /\ bytes)
+NoIdleRotation == ~(host = "retired" /\ pc[1] = "closing" /\ 1 \in pending /\ index = {})
 NoRetirement == ~(host = "retired" /\ cold /\ ~bytes /\ refs = {})
 NoLatePut == ~(host = "retired" /\ refs # {} /\ index = {})
 NoCancelledPut == ~(pc[1] = "closing" /\ 1 \in pending /\ 1 \in index)
