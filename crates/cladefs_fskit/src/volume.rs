@@ -14,9 +14,10 @@ use crate::lisafs_client::{FsResult, LisafsClient};
 use anyhow::{Context, Result, bail, ensure};
 use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
 use cladefs_lisafs_guest::wire::{
-    CreateCommon, Dirent64, Fdid, NO_GID, NO_UID, SetStatReq, StatFs, Statx, WALK_SUCCESS,
+    CreateCommon, Dirent64, Fdid, MAX_BATCH_FDS, NO_GID, NO_UID, SetStatReq, StatFs, Statx,
+    WALK_SUCCESS,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -113,6 +114,11 @@ pub struct MountConfig {
     /// to expand a newly seeded XFS filesystem to fill the underlying cell's full capacity.
     /// Must stay `false` for normal mounts so existing user disk images are never grown unexpectedly.
     pub grow_xfs: bool,
+    /// Pass `--grow` alongside `--init-dev` so `cladefs-lisafsd` runs the mounted filesystem's
+    /// online kernel grow ioctl (`XFS_IOC_FSGROWFSDATA`, `EXT4_IOC_RESIZE_FS`, or
+    /// `BTRFS_IOC_RESIZE`) to expand a newly seeded filesystem to fill the full device capacity.
+    /// Must stay `false` for normal mounts so existing user disk images are never grown unexpectedly.
+    pub grow_fs: bool,
 }
 
 impl MountConfig {
@@ -124,6 +130,7 @@ impl MountConfig {
             memory_mib: 256,
             read_only: false,
             grow_xfs: false,
+            grow_fs: false,
         }
     }
 }
@@ -270,6 +277,8 @@ struct SessionState {
     client: LisafsClient<ClientStream>,
     root_ino: u64,
     items: HashMap<u64, ItemEntry>,
+    dirty_rw_items: HashSet<u64>,
+    needs_syncfs: bool,
     unmounted: bool,
 }
 
@@ -319,10 +328,6 @@ impl SessionState {
             }
         }
         Ok(open_fd)
-    }
-
-    fn all_open_rw_fds(&self) -> Vec<Fdid> {
-        self.items.values().filter_map(|e| e.open_rw).collect()
     }
 }
 
@@ -583,9 +588,15 @@ impl MountedVolume {
         let console = ConsoleReadySignal::new(ready_needle);
 
         let ro_flag = if read_only { " --read-only" } else { "" };
-        let init_flag = if config.grow_xfs && !read_only { "--init-xfs" } else { "--init-dev" };
+        let (init_flag, grow_flag) = if config.grow_xfs && !read_only {
+            ("--init-xfs", "")
+        } else if config.grow_fs && !read_only {
+            ("--init-dev", " --grow")
+        } else {
+            ("--init-dev", "")
+        };
         let cmdline = format!(
-            "console=hvc0 quiet rdinit=/init -- {init_flag} /dev/wda --root /mnt/cell --vsock {vsock_port}{ro_flag}"
+            "console=hvc0 quiet rdinit=/init -- {init_flag} /dev/wda{grow_flag} --root /mnt/cell --vsock {vsock_port}{ro_flag}"
         );
 
         let disk = BackingBlockDisk { backing, read_only };
@@ -659,7 +670,14 @@ impl MountedVolume {
             console,
             read_only,
             ro_cache,
-            state: Mutex::new(SessionState { client, root_ino, items, unmounted: false }),
+            state: Mutex::new(SessionState {
+                client,
+                root_ino,
+                items,
+                dirty_rw_items: HashSet::new(),
+                needs_syncfs: false,
+                unmounted: false,
+            }),
         })
     }
 
@@ -710,6 +728,7 @@ impl MountedVolume {
         let fd = st.control_fd(item_id)?;
         req.fd = fd;
         st.client.set_stat(&req)?;
+        st.needs_syncfs = true;
         st.client.fstat(fd)
     }
 
@@ -842,9 +861,11 @@ impl MountedVolume {
             if let Some(prev) = entry.open_rw.replace(open_fd) {
                 let _ = st.client.close(&[prev]);
             }
+            st.dirty_rw_items.insert(item_id);
         } else {
             let _ = st.client.close(&[open_fd]);
         }
+        st.needs_syncfs = true;
         Ok(ItemAttr { item_id, stat: inode.stat })
     }
 
@@ -872,6 +893,7 @@ impl MountedVolume {
         if let Some(dup) = dup_fd {
             let _ = st.client.close(&[dup]);
         }
+        st.needs_syncfs = true;
         Ok(ItemAttr { item_id, stat: inode.stat })
     }
 
@@ -899,6 +921,7 @@ impl MountedVolume {
         if let Some(dup) = dup_fd {
             let _ = st.client.close(&[dup]);
         }
+        st.needs_syncfs = true;
         Ok(ItemAttr { item_id, stat: inode.stat })
     }
 
@@ -934,6 +957,7 @@ impl MountedVolume {
         if let Some(dup) = dup_fd {
             let _ = st.client.close(&[dup]);
         }
+        st.needs_syncfs = true;
         Ok(ItemAttr { item_id, stat: inode.stat })
     }
 
@@ -944,7 +968,9 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let dir_fd = st.control_fd(dir_id)?;
         let flags = if is_dir { LINUX_AT_REMOVEDIR } else { 0 };
-        st.client.unlink_at(dir_fd, name, flags)
+        st.client.unlink_at(dir_fd, name, flags)?;
+        st.needs_syncfs = true;
+        Ok(())
     }
 
     pub fn rename(
@@ -960,7 +986,9 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let old_dir = st.control_fd(old_dir_id)?;
         let new_dir = st.control_fd(new_dir_id)?;
-        st.client.rename_at(old_dir, old_name, new_dir, new_name, 0)
+        st.client.rename_at(old_dir, old_name, new_dir, new_name, 0)?;
+        st.needs_syncfs = true;
+        Ok(())
     }
 
     pub fn read(&self, item_id: u64, offset: u64, dst: &mut [u8]) -> FsResult<usize> {
@@ -981,7 +1009,11 @@ impl MountedVolume {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let open_fd = st.ensure_open_fd(item_id, true)?;
-        st.client.pwrite(open_fd, offset, src)
+        let written = st.client.pwrite(open_fd, offset, src)?;
+        if written > 0 {
+            st.dirty_rw_items.insert(item_id);
+        }
+        Ok(written)
     }
 
     /// Reads all non-`.`/`..` entries of `dir_id`, assigning the same deterministic `ino`-based
@@ -1049,6 +1081,11 @@ impl MountedVolume {
         let Some(entry) = st.items.remove(&item_id) else {
             return;
         };
+        if st.dirty_rw_items.remove(&item_id) {
+            // Reclaimed item still had unflushed writes in the guest page cache; ensure the next
+            // `sync()` flushes them via `syncfs`.
+            st.needs_syncfs = true;
+        }
         let mut to_close = Vec::with_capacity(3);
         to_close.push(entry.control_fd);
         if let Some(fd) = entry.open_ro {
@@ -1104,7 +1141,9 @@ impl MountedVolume {
         let linux_name = to_linux_xattr_name(macos_name);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
-        st.client.fset_xattr(fd, &linux_name, value, linux_flags)
+        st.client.fset_xattr(fd, &linux_name, value, linux_flags)?;
+        st.needs_syncfs = true;
+        Ok(())
     }
 
     pub fn removexattr(&self, item_id: u64, macos_name: &[u8]) -> FsResult<()> {
@@ -1114,7 +1153,9 @@ impl MountedVolume {
         let linux_name = to_linux_xattr_name(macos_name);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
-        st.client.fremove_xattr(fd, &linux_name)
+        st.client.fremove_xattr(fd, &linux_name)?;
+        st.needs_syncfs = true;
+        Ok(())
     }
 
     pub fn listxattr(&self, item_id: u64) -> FsResult<Vec<Vec<u8>>> {
@@ -1139,8 +1180,12 @@ impl MountedVolume {
         Ok(list)
     }
 
-    /// Flushes all open writable guest FDs to the guest filesystem (and commits dirty DAX pages
-    /// when backed by an in-process VM).
+    /// Flushes dirty guest writes and metadata to the backing store.
+    ///
+    /// Tracks dirty items so repeated `synchronize` calls without intervening writes are O(1)
+    /// no-ops, single/few-file write workloads (`fio --fsync=1`, WAL commits) flush only the
+    /// dirty FDs, and multi-file or metadata flushes (`initdb`, checkpoints) issue one guest
+    /// `syncfs(2)` instead of O(N^2) per-FD `fsync` loops.
     pub fn sync(&self) -> FsResult<()> {
         if self.read_only {
             return Ok(());
@@ -1149,10 +1194,30 @@ impl MountedVolume {
         if st.unmounted {
             return Err(libc::ENXIO);
         }
-        let open_fds = st.all_open_rw_fds();
-        if !open_fds.is_empty() {
-            st.client.fsync(&open_fds)?;
+        if st.dirty_rw_items.is_empty() && !st.needs_syncfs {
+            return Ok(());
         }
+        const DIRECT_FSYNC_THRESHOLD: usize = 4;
+        if !st.needs_syncfs && st.dirty_rw_items.len() <= DIRECT_FSYNC_THRESHOLD {
+            let mut dirty_fds = Vec::with_capacity(st.dirty_rw_items.len());
+            let mut all_open = true;
+            for &id in &st.dirty_rw_items {
+                if let Some(fd) = st.items.get(&id).and_then(|e| e.open_rw) {
+                    dirty_fds.push(fd);
+                } else {
+                    all_open = false;
+                    break;
+                }
+            }
+            if all_open && !dirty_fds.is_empty() {
+                st.client.fsync(&dirty_fds)?;
+                st.dirty_rw_items.clear();
+                return Ok(());
+            }
+        }
+        st.client.internal_syncfs()?;
+        st.dirty_rw_items.clear();
+        st.needs_syncfs = false;
         Ok(())
     }
 
@@ -1179,10 +1244,12 @@ impl MountedVolume {
             all_fds.push(entry.control_fd);
         }
         st.items.clear();
+        st.dirty_rw_items.clear();
+        st.needs_syncfs = false;
 
-        if !all_fds.is_empty() {
+        for chunk in all_fds.chunks(MAX_BATCH_FDS) {
             // Best-effort close before shutdown RPC.
-            let _ = st.client.close(&all_fds);
+            let _ = st.client.close(chunk);
         }
         let shutdown_res = if self.vm.is_some() { st.client.internal_shutdown() } else { Ok(()) };
         drop(st);

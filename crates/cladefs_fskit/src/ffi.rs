@@ -1075,6 +1075,55 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_create_ext4_cell(
+    daemon: *const CladefsDaemon,
+    tenant: u64,
+    capacity_bytes: u64,
+    kernel_path: *const c_char,
+    lisafsd_path: *const c_char,
+    wasm_cache_path: *const c_char,
+    cell_id_buf: *mut c_char,
+    cell_id_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    if daemon.is_null() {
+        write_err(err_buf, err_cap, "CladeFS service is not running");
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<cladefs_core::CellId> {
+        let kernel = unsafe { cstr_to_str(kernel_path) }
+            .ok_or_else(|| anyhow::anyhow!("missing kernel_path"))?;
+        let lisafsd = unsafe { cstr_to_str(lisafsd_path) }
+            .ok_or_else(|| anyhow::anyhow!("missing lisafsd_path"))?;
+        let cache = unsafe { cstr_to_str(wasm_cache_path) }
+            .filter(|s| !s.is_empty())
+            .map(std::path::Path::new);
+        // SAFETY: Checked non-null; caller guarantees valid daemon handle for the call duration.
+        unsafe { &*daemon }.inner.create_ext4_cell(
+            tenant,
+            capacity_bytes,
+            std::path::Path::new(kernel),
+            std::path::Path::new(lisafsd),
+            cache,
+        )
+    })) {
+        Ok(Ok(cell_id)) => {
+            write_err(cell_id_buf, cell_id_cap, &cell_id.to_string());
+            0
+        }
+        Ok(Err(err)) => {
+            write_err(err_buf, err_cap, &format!("{err:#}"));
+            libc::EIO
+        }
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in cladefs_daemon_create_ext4_cell");
+            libc::EIO
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cladefs_daemon_stop(
     daemon: *mut CladefsDaemon,
     timeout_secs: u64,

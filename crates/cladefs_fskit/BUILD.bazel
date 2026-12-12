@@ -39,7 +39,10 @@ _DEPS = [
 ] + all_crate_deps(normal = True)
 
 _SRCS = glob(["src/**/*.rs"])
-_COMPILE_DATA = ["src/xfs_seed.bin"]
+_COMPILE_DATA = [
+    "src/ext4_seed.bin",
+    "src/xfs_seed.bin",
+]
 
 cladefs_rust_library(
     name = "cladefs_fskit",
