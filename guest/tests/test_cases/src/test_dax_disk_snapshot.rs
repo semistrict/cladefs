@@ -712,7 +712,7 @@ mod guest {
     impl Test for TestDaxDiskSnapshot {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", "-m", "reflink=0", DEVICE]);
+            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
             mount_xfs();
 
             let before = pattern(8 * MIB as usize, 0x11);
@@ -770,7 +770,7 @@ mod guest {
     impl Test for TestDaxDiskLiveMigration {
         fn in_guest(self: Box<Self>) {
             assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", "-m", "reflink=0", DEVICE]);
+            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
             mount_xfs();
 
             let base_data = pattern(4 * MIB as usize, 0x41);

@@ -336,7 +336,7 @@ const (
 	// A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
 	// `-o dax=always` and online grow via `resize2fs`).
 	ImportFilesystem_IMPORT_FILESYSTEM_EXT4 ImportFilesystem = 1
-	// A sparse XFS filesystem (`-m reflink=0`) inside a block-device cell (for `F_DISK` /
+	// A sparse XFS filesystem inside a block-device cell (for `F_DISK` /
 	// `/dev/vextN` with `-o dax=always` and online grow via `xfs_growfs`; minimum 300 MiB).
 	ImportFilesystem_IMPORT_FILESYSTEM_XFS ImportFilesystem = 2
 	// A caller-built raw sparse disk image file (e.g. XFS or ext4) streamed directly into a

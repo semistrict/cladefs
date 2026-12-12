@@ -886,7 +886,7 @@ enum ImportFilesystem {
   // A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
   // `-o dax=always` and online grow via `resize2fs`).
   IMPORT_FILESYSTEM_EXT4 = 1;
-  // A sparse XFS filesystem (`-m reflink=0`) inside a block-device cell (for `F_DISK` /
+  // A sparse XFS filesystem inside a block-device cell (for `F_DISK` /
   // `/dev/vextN` with `-o dax=always` and online grow via `xfs_growfs`; minimum 300 MiB).
   IMPORT_FILESYSTEM_XFS = 2;
   // A caller-built raw sparse disk image file (e.g. XFS or ext4) streamed directly into a

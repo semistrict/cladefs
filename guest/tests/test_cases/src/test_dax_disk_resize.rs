@@ -6,11 +6,12 @@
 //! window:
 //!
 //! 1. `grow`: boots a VM with a 1 GiB DAX window and a 320 MiB cell (`initial_disk = 320 MiB`),
-//!    formats XFS (`-m reflink=0`) and mounts it `-o dax=always`, writes `first` (8 MiB, synced),
-//!    verifies online shrink (`ENOTSUP`) and past-window resize (`EINVAL`) are refused, grows the
-//!    cell online via `ResizeCell` to 768 MiB, waits for `/sys/block/vext0/size` to reflect
-//!    768 MiB, runs `xfs_growfs /mnt/disk` while mounted, writes `second` (352 MiB — larger than
-//!    the initial 320 MiB disk!), syncs, unmounts, and runs `xfs_repair -n`.
+//!    formats XFS (with default `reflink=1`) and mounts it `-o dax=always`, writes `first`
+//!    (8 MiB, synced), verifies online shrink (`ENOTSUP`) and past-window resize (`EINVAL`) are
+//!    refused, grows the cell online via `ResizeCell` to 768 MiB, waits for `/sys/block/vext0/size`
+//!    to reflect 768 MiB, runs `xfs_growfs /mnt/disk` while mounted, writes `second` (352 MiB —
+//!    larger than the initial 320 MiB disk!), clones `first` via `FICLONE` and CoW-overwrites the
+//!    clone, syncs, unmounts, and runs `xfs_repair -n`.
 //! 2. `reopen`: boots a second VM on the same cell (1 GiB DAX window), verifies `/dev/vext0`
 //!    reopens at 768 MiB, mounts `-o dax=always`, and checks both `first` and `second` byte for
 //!    byte.
@@ -178,12 +179,19 @@ mod guest {
     use std::ffi::CString;
     use std::fs;
     use std::io::{BufReader, Read, Write};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::FileExt as _;
     use std::time::{Duration, Instant};
 
     const DEVICE: &str = "/dev/vext0";
     const MNT: &str = "/mnt/disk";
     const FIRST: &str = "/mnt/disk/first";
+    const FIRST_CLONE: &str = "/mnt/disk/first-clone";
     const SECOND: &str = "/mnt/disk/second";
+    const FICLONE: u64 = 0x4004_9409;
+    const CLONE_COW_OFFSET: u64 = 16 * 4096 + 73;
+    const CLONE_COW_LEN: usize = 512;
+    const CLONE_COW_BYTE: u8 = 0xE7;
 
     fn disk_bytes() -> u64 {
         let sectors: u64 =
@@ -295,7 +303,7 @@ mod guest {
             match role.as_str() {
                 "grow" => {
                     assert_eq!(disk_bytes(), INITIAL, "initial disk size");
-                    run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", "-m", "reflink=0", DEVICE]);
+                    run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", DEVICE]);
                     mount_xfs();
                     let initial_fs = fs_bytes();
                     assert!(initial_fs <= INITIAL, "initial fs {initial_fs} <= {INITIAL}");
@@ -322,9 +330,35 @@ mod guest {
                         INITIAL * 2
                     );
 
-                    // Write more data than the original 128 MiB disk could ever hold.
+                    // Write more data than the original 320 MiB disk could ever hold.
                     write_file(SECOND, SECOND_LEN, 0x77);
                     assert!(is_dax(SECOND), "{SECOND} must be DAX");
+
+                    // Clone `FIRST` after online `xfs_growfs` and CoW-overwrite an unaligned slice
+                    // to verify reflink + DAX + online grow persistence across VM reopen.
+                    {
+                        let src = fs::File::open(FIRST).unwrap();
+                        let dst = fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(FIRST_CLONE)
+                            .unwrap();
+                        // SAFETY: `dst` and `src` are valid open FDs on the same XFS mount.
+                        let ret =
+                            unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+                        assert_eq!(
+                            ret,
+                            0,
+                            "FICLONE {FIRST} -> {FIRST_CLONE}: {}",
+                            std::io::Error::last_os_error()
+                        );
+                        dst.write_all_at(&[CLONE_COW_BYTE; CLONE_COW_LEN], CLONE_COW_OFFSET)
+                            .unwrap();
+                        dst.sync_all().unwrap();
+                    }
+                    assert!(is_dax(FIRST_CLONE), "{FIRST_CLONE} must be DAX");
                     umount();
                     run("xfs_repair", &["-n", DEVICE]);
                     crate::guest_init::say_out("GROWN");
@@ -332,9 +366,21 @@ mod guest {
                 "reopen" => {
                     assert_eq!(disk_bytes(), GROWN, "reopened disk size must match GROWN");
                     mount_xfs();
-                    assert!(is_dax(FIRST) && is_dax(SECOND), "files must still be DAX");
+                    assert!(
+                        is_dax(FIRST) && is_dax(FIRST_CLONE) && is_dax(SECOND),
+                        "files must still be DAX"
+                    );
                     verify_file(FIRST, FIRST_LEN, 0x33);
                     verify_file(SECOND, SECOND_LEN, 0x77);
+                    // Verify `FIRST_CLONE` persisted its CoW overwrite while `FIRST` stayed intact.
+                    let mut clone_chunk0 = vec![0u8; MIB as usize];
+                    let clone_file = fs::File::open(FIRST_CLONE).unwrap();
+                    clone_file.read_exact_at(&mut clone_chunk0, 0).unwrap();
+                    drop(clone_file);
+                    let mut expected_chunk0 = chunk_pattern(0x33, 0);
+                    let cow_start = CLONE_COW_OFFSET as usize;
+                    expected_chunk0[cow_start..cow_start + CLONE_COW_LEN].fill(CLONE_COW_BYTE);
+                    assert_eq!(clone_chunk0, expected_chunk0, "{FIRST_CLONE} CoW chunk 0 mismatch");
                     umount();
                     println!("OK");
                 }

@@ -10,7 +10,7 @@
 use crate::external_dax::{
     DEFAULT_DAX_PRIVATE_MIB, DaxHostReader, DaxRuntimeStats, ExternalDaxDisk,
 };
-use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats};
+use crate::fiemap_cache::{FiemapInterceptChannel, FiemapSessionState, FiemapStats, MountCowState};
 use crate::transport::{RpcBackend, RpcChannel, RpcConnection};
 use anyhow::{Context, Result, bail, ensure};
 use cladefs_core::CellId;
@@ -97,6 +97,7 @@ pub struct GoferVm {
     read_only: bool,
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
+    mount_cow: Arc<MountCowState>,
     boot_stats: GoferBootStats,
 }
 
@@ -199,6 +200,7 @@ impl GoferVm {
                     read_only: cfg.read_only,
                     next_generation: Arc::new(AtomicU64::new(1)),
                     dax_reader,
+                    mount_cow: MountCowState::new(),
                     boot_stats,
                 })
             }
@@ -228,6 +230,7 @@ impl GoferVm {
             active_client: Arc::new(AtomicBool::new(false)),
             next_generation: Arc::clone(&self.next_generation),
             dax_reader: self.dax_reader.clone(),
+            mount_cow: Arc::clone(&self.mount_cow),
             last_fiemap: Mutex::new(None),
         })
     }
@@ -290,6 +293,7 @@ pub struct VsockRpcBackend {
     active_client: Arc<AtomicBool>,
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
+    mount_cow: Arc<MountCowState>,
     last_fiemap: Mutex<Option<Arc<FiemapSessionState>>>,
 }
 
@@ -365,7 +369,9 @@ impl RpcBackend for VsockRpcBackend {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        let fiemap = self.dax_reader.as_ref().map(|r| FiemapSessionState::new(Arc::clone(r)));
+        let fiemap = self.dax_reader.as_ref().map(|r| {
+            FiemapSessionState::with_mount_cow(Arc::clone(r), Arc::clone(&self.mount_cow))
+        });
         if let Some(session) = &fiemap {
             *self.last_fiemap.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(session));
         }
@@ -842,11 +848,8 @@ mod tests {
         let f = std::fs::File::create(&xfs_img).unwrap();
         f.set_len(initial_size).unwrap();
         drop(f);
-        let status = Command::new(mkfs_xfs)
-            .args(["-q", "-b", "size=4096", "-m", "crc=1,reflink=0"])
-            .arg(&xfs_img)
-            .status()
-            .unwrap();
+        let status =
+            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
         assert!(status.success(), "mkfs.xfs failed: {status}");
 
         let vm_sock = crate::test_vm_socket();
@@ -1130,11 +1133,8 @@ mod tests {
         let f = std::fs::File::create(&xfs_img).unwrap();
         f.set_len(initial_size).unwrap();
         drop(f);
-        let status = Command::new(mkfs_xfs)
-            .args(["-q", "-b", "size=4096", "-m", "crc=1,reflink=0"])
-            .arg(&xfs_img)
-            .status()
-            .unwrap();
+        let status =
+            Command::new(mkfs_xfs).args(["-q", "-b", "size=4096"]).arg(&xfs_img).status().unwrap();
         assert!(status.success(), "mkfs.xfs failed: {status}");
 
         let vm_sock = crate::test_vm_socket();
