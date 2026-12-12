@@ -894,7 +894,7 @@ mod external_tests {
         .unwrap();
 
         // Synchronous teardown via `close().await` must unlink `vm_sock` BEFORE returning.
-        guard.close().await;
+        guard.close().await.expect("ServeVmCells::close must succeed");
         assert!(!vm_sock.exists(), "ServeVmCells::close must unlink socket before returning");
 
         // Wrong peer_pid must refuse connections, and dropping the guard must unlink on cancel.
@@ -963,7 +963,7 @@ mod external_tests {
         assert_eq!(resp.status, PbServingStatus::NotServing as i32);
 
         // Close our active VM socket guard and shut down machined.
-        drain_guard.close().await;
+        drain_guard.close().await.expect("ServeVmCells::close during drain must unlink socket");
         server.shutdown().await.expect("machined shuts down cleanly on external drain");
         assert!(!socket.exists(), "machined.sock must be removed on shutdown");
         assert!(!drain_sock.exists(), "per-VM socket must be unlinked on drain");

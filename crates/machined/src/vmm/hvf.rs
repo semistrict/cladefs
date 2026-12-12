@@ -288,8 +288,10 @@ impl Vm {
             None => {
                 shared.stop_requested.store(true, Ordering::Release);
                 shared.to.lock().await.take();
-                if let Some(guard) = cladefs_guard {
-                    guard.close().await;
+                if let Some(guard) = cladefs_guard
+                    && let Err(e) = guard.close().await
+                {
+                    log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -299,8 +301,10 @@ impl Vm {
                 // Reap the spawned helper before returning an error so restore reservations cannot
                 // release while the child process is still alive (review 437 #2766).
                 shared.to.lock().await.take();
-                if let Some(guard) = cladefs_guard {
-                    guard.close().await;
+                if let Some(guard) = cladefs_guard
+                    && let Err(e) = guard.close().await
+                {
+                    log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -333,8 +337,10 @@ impl Vm {
             reading.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
             // Stop and unlink the PID-scoped cladefsd socket BEFORE reaping `child` so the kernel
             // cannot recycle `pid` while the listener is still open (review 593 #3787).
-            if let Some(guard) = cladefs_guard {
-                guard.close().await;
+            if let Some(guard) = cladefs_guard
+                && let Err(e) = guard.close().await
+            {
+                log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
             }
             let status = {
                 let wait_fut = child.wait();

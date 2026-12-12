@@ -8,7 +8,7 @@
 
 #![cfg(not(madsim))]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cladefs_core::{CellId, Errno, Error};
@@ -27,8 +27,13 @@ use crate::control::proto::{
 };
 
 /// Maximum time [`ExternalVmSocketGuard::close`] waits for the external `cladefsd` to confirm
-/// listener teardown and socket unlink after half-closing the `ServeVmCells` stream.
+/// listener teardown and socket unlink after half-closing the `ServeVmCells` stream before
+/// falling back to local unlink of the socket path.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Connect deadline sent to `Cladefsd.ServeMemory` in external-daemon mode (matches Hotbed's
+/// `memoryBackendConnectDeadline`), bounding how long a failed Firecracker startup can hold an
+/// auto-created ephemeral memory cell before `ServeMemory` times out and releases it.
+const EXTERNAL_SERVE_MEMORY_CONNECT_DEADLINE_MS: u64 = 15_000;
 
 /// A connected client to an external `cladefsd`'s control gRPC Unix socket.
 #[derive(Clone)]
@@ -43,29 +48,63 @@ pub struct ExternalHealthWatch {
 
 /// Guard for a per-VM cell-scoped Unix socket hosted by an external `cladefsd` via
 /// `Cladefsd.ServeVmCells`. Calling [`Self::close`] half-closes the request stream and waits for
-/// the external daemon to stop the listener and unlink the socket before returning. Dropping the
-/// guard without calling [`Self::close`] still cancels the stream so `cladefsd` cleans up.
+/// the external daemon to confirm listener teardown and socket unlink before returning. Dropping
+/// the guard without calling [`Self::close`] still cancels the stream so `cladefsd` cleans up.
 pub struct ExternalVmSocketGuard {
+    socket: PathBuf,
     req_tx: Option<mpsc::Sender<ServeVmCellsRequest>>,
     resp_stream: tonic::Streaming<ServeVmCellsResponse>,
 }
 
 impl ExternalVmSocketGuard {
     /// Synchronously requests teardown of the per-VM socket and waits until the external `cladefsd`
-    /// closes the response stream (confirming the listener stopped and socket was unlinked) or
-    /// [`CLOSE_TIMEOUT`] elapses.
-    pub async fn close(mut self) {
+    /// closes the response stream (confirming the listener stopped and socket was unlinked).
+    ///
+    /// If the stream errors or [`CLOSE_TIMEOUT`] elapses before confirmation, unlinks the socket
+    /// pathname locally so no future process reusing `peer_pid` can connect to it, returning `Err`
+    /// only if the socket path still could not be removed.
+    pub async fn close(mut self) -> std::io::Result<()> {
         drop(self.req_tx.take());
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        let confirmed = tokio::time::timeout(CLOSE_TIMEOUT, async {
             loop {
                 match self.resp_stream.message().await {
-                    // Stream ended cleanly or failed because the external daemon already drained.
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => return Ok(()),
                     Ok(Some(_)) => continue,
+                    Err(status) => return Err(status),
                 }
             }
         })
         .await;
+        match confirmed {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(status)) => {
+                log::warn!(
+                    "cladefsd: ServeVmCells close for {} ended with status {} ({}); ensuring \
+                     socket path is unlinked locally",
+                    self.socket.display(),
+                    status.code(),
+                    status.message(),
+                );
+            }
+            Err(_) => {
+                log::warn!(
+                    "cladefsd: ServeVmCells close for {} timed out after {CLOSE_TIMEOUT:?}; \
+                     unlinking socket path locally before PID reap",
+                    self.socket.display(),
+                );
+            }
+        }
+        let socket = self.socket;
+        // cladefs: outside the simulation (`#[cfg(not(madsim))]`): ensure the per-VM socket path
+        // is gone from the filesystem before the caller reaps `peer_pid` so a recycled PID cannot
+        // connect even if the external daemon stalled or died mid-teardown.
+        tokio::task::spawn_blocking(move || match std::fs::remove_file(&socket) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 }
 
@@ -187,7 +226,8 @@ impl ExternalDaemon {
         gid: Option<u32>,
         peer_pid: Option<u32>,
     ) -> Result<ExternalVmSocketGuard, Errno> {
-        let socket = socket.as_ref().to_str().ok_or(Errno::EINVAL)?.to_owned();
+        let socket_path = socket.as_ref().to_path_buf();
+        let socket = socket_path.to_str().ok_or(Errno::EINVAL)?.to_owned();
         let proto_cells = cells
             .into_iter()
             .map(|g| ProtoVmCellGrant {
@@ -212,7 +252,9 @@ impl ExternalDaemon {
             .map_err(status_errno)?
             .into_inner();
         match resp_stream.message().await.map_err(status_errno)? {
-            Some(_) => Ok(ExternalVmSocketGuard { req_tx: Some(req_tx), resp_stream }),
+            Some(_) => {
+                Ok(ExternalVmSocketGuard { socket: socket_path, req_tx: Some(req_tx), resp_stream })
+            }
             None => Err(Errno::ECONNABORTED),
         }
     }
@@ -273,7 +315,7 @@ impl ExternalDaemon {
                 persist_deadline_ms: 0,
                 uid: Some(uid),
                 gid: Some(gid),
-                connect_deadline_ms: 0,
+                connect_deadline_ms: EXTERNAL_SERVE_MEMORY_CONNECT_DEADLINE_MS,
                 diff_files: Vec::new(),
             })
             .await

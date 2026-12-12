@@ -24,12 +24,14 @@ pub(crate) enum VmSocketHandle {
 }
 
 impl VmSocketHandle {
-    /// Stops the per-VM socket listener and unlinks its socket path before returning.
-    pub(crate) async fn close(self) {
+    /// Stops the per-VM socket listener and ensures its socket path is unlinked before returning.
+    pub(crate) async fn close(self) -> std::io::Result<()> {
         match self {
             Self::Embedded(guard) => {
                 // Blocking `unlink` runs off Tokio worker threads; `VmSocketGuard::drop` cannot panic.
-                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                tokio::task::spawn_blocking(move || drop(guard))
+                    .await
+                    .map_err(std::io::Error::other)
             }
             Self::External(guard) => guard.close().await,
         }

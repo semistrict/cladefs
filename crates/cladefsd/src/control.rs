@@ -3110,7 +3110,11 @@ impl Cladefsd for Control {
         // Channel has capacity 2 and `rx` is still alive, so sending the ready marker cannot fail.
         let _ = tx.send(Ok(ServeVmCellsResponse {})).await;
         let daemon = Arc::clone(&self.daemon);
+        // Track cleanup BEFORE spawning so `drain_daemon`'s `cleanup_work.done()` cannot race
+        // ahead of the keeper task waking up to stop the listener and unlink the socket.
+        let cleanup = self.daemon.cleanup_work.track();
         self.daemon.runtime().spawn(async move {
+            let _cleanup = cleanup;
             let mut draining = daemon.draining.subscribe();
             let extra_msg = tokio::select! {
                 biased;
@@ -3118,10 +3122,6 @@ impl Cladefsd for Control {
                 msg = inbound.message() => matches!(msg, Ok(Some(_))),
                 _ = tx.closed() => false,
             };
-            // Track cleanup so daemon drain awaits the blocking stop + socket unlink, and complete
-            // both before dropping `tx` (response EOF) so a caller waiting before `waitpid` has no
-            // PID-reuse window.
-            let _cleanup = daemon.cleanup_work.track();
             // cladefs: outside the simulation (`#[cfg(not(madsim))]`): stop the real host Unix
             // socket listener and unlink the socket path off Tokio workers before response EOF.
             let _ = tokio::task::spawn_blocking(move || drop(guard)).await;

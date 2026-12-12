@@ -459,21 +459,19 @@ impl AutoMemCell {
     async fn delete_with_retry(
         cladefs: &crate::cladefs::CladefsBackend,
         cell: libcladefs::CellId,
-        external: bool,
-    ) {
-        let attempts = if external { 40 } else { 1 };
+        attempts: usize,
+        interval: Duration,
+    ) -> Result<(), libcladefs::Errno> {
         for attempt in 0..attempts {
             match cladefs.delete_cell(cell).await {
-                Ok(()) => return,
+                Ok(()) | Err(libcladefs::Errno::ENOENT) => return Ok(()),
                 Err(libcladefs::Errno::EBUSY) if attempt + 1 < attempts => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(interval).await;
                 }
-                Err(err) => {
-                    log::warn!("machined: deleting auto-ephemeral memory cell {cell}: {err:?}");
-                    return;
-                }
+                Err(err) => return Err(err),
             }
         }
+        Err(libcladefs::Errno::EBUSY)
     }
 
     /// Cancels any still-pending `ServeMemory` listener via its owned atomic cancel flag, waits
@@ -481,30 +479,61 @@ impl AutoMemCell {
     /// failure (leaving socket unlinking exclusively to the listener thread).
     async fn abort_and_delete(self) {
         let Self { cladefs, cell, served } = self;
-        let external = match served {
+        match served {
             crate::cladefs::ServedMemoryHandle::Embedded(mut served) => {
                 // `ServedMemory::abort_and_join` joins a short-lived listener thread and cannot panic.
                 let _ = tokio::task::spawn_blocking(move || served.abort_and_join()).await;
-                false
+                if let Err(err) = Self::delete_with_retry(&cladefs, cell, 1, Duration::ZERO).await {
+                    log::warn!("machined: deleting auto-ephemeral memory cell {cell}: {err:?}");
+                }
             }
-            crate::cladefs::ServedMemoryHandle::External => true,
-        };
-        Self::delete_with_retry(&cladefs, cell, external).await;
+            crate::cladefs::ServedMemoryHandle::External => {
+                // External `ServeMemory` uses a 15s connect deadline; if Firecracker never
+                // connected, the cell stays `EBUSY` until that deadline expires. Try briefly
+                // inline, then finish reaping asynchronously past the 15s deadline so neither
+                // the caller blocks for 15s nor the ephemeral memory cell leaks.
+                match Self::delete_with_retry(&cladefs, cell, 4, Duration::from_millis(50)).await {
+                    Ok(()) => {}
+                    Err(libcladefs::Errno::EBUSY) => {
+                        tokio::spawn(async move {
+                            if let Err(err) = Self::delete_with_retry(
+                                &cladefs,
+                                cell,
+                                40,
+                                Duration::from_millis(500),
+                            )
+                            .await
+                            {
+                                log::warn!(
+                                    "machined: deferred delete of auto-ephemeral memory cell \
+                                     {cell}: {err:?}"
+                                );
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!("machined: deleting auto-ephemeral memory cell {cell}: {err:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// Waits for the `ServeMemory` serving thread to finish after Firecracker exits, then deletes
     /// the ephemeral memory cell.
     async fn join_and_delete(self) {
         let Self { cladefs, cell, served } = self;
-        let external = match served {
+        let (attempts, interval) = match served {
             crate::cladefs::ServedMemoryHandle::Embedded(mut served) => {
                 // `ServedMemory::join` joins the serving thread after Firecracker exited.
                 let _ = tokio::task::spawn_blocking(move || served.join()).await;
-                false
+                (1, Duration::ZERO)
             }
-            crate::cladefs::ServedMemoryHandle::External => true,
+            crate::cladefs::ServedMemoryHandle::External => (100, Duration::from_millis(50)),
         };
-        Self::delete_with_retry(&cladefs, cell, external).await;
+        if let Err(err) = Self::delete_with_retry(&cladefs, cell, attempts, interval).await {
+            log::warn!("machined: deleting auto-ephemeral memory cell {cell}: {err:?}");
+        }
     }
 }
 
@@ -696,8 +725,10 @@ impl VmCleanup {
         // Drop network, vsock bridge, cell-scoped cladefs listener, and cgroup first.
         drop(self.network.take());
         drop(self.vsock_bridge.take());
-        if let Some(guard) = self.vm_cladefs_guard.take() {
-            guard.close().await;
+        if let Some(guard) = self.vm_cladefs_guard.take()
+            && let Err(e) = guard.close().await
+        {
+            log::warn!("machined: closing per-VM cladefs socket: {e}");
         }
         if let Some(grant) = self.caller_mem_grant.take() {
             if aborted_before_connect {
