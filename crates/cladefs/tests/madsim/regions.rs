@@ -1841,13 +1841,21 @@ async fn mirrored_base_returns_to_its_original_size() {
             .unwrap();
         let head = world.head(CellId { tenant: 0, id: child }).await.unwrap();
         let origin = head.origin().unwrap();
+        // Wait for the mirror run to both mark the copy and release its pin (step 7),
+        // since `collect_copy` rightly keeps `Kind::Retired` marks while a mirror pin exists.
         madsim::time::timeout(Duration::from_secs(60), async {
-            while !world.marked(2, origin).await {
+            while !world.marked(2, origin).await
+                || world
+                    .of_mirrors(2)
+                    .await
+                    .iter()
+                    .any(|key| matches!(layout::kind(key), Kind::Pin { .. }))
+            {
                 madsim::time::sleep(Duration::from_millis(100)).await;
             }
         })
         .await
-        .expect("mirror never marked");
+        .expect("mirror never finished");
         assert!(manager.spawn(delete_on(3, child)).await.unwrap());
         sweep_until_quiet(&collectors).await.unwrap();
         let keys = world.of_mirrors(2).await;
