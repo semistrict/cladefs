@@ -913,6 +913,7 @@ fn dirty_commit_scenarios() {
         dirty.resumed();
         assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::ENOSPC), "{error:#}");
         state.commit(&scenarios::Report::new(&state.dirty, &[], false)).unwrap();
+        state.blocks.abort_staged().unwrap();
         scenarios::check(state, offset, 89);
     });
 }
