@@ -759,11 +759,11 @@ impl ExitMonitor {
     /// that [`Self::begin_reap`] acquires before `child.wait()` releases the PID).
     fn signal_if_alive(&self, pid: libc::pid_t, sig: libc::c_int) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.reaping || guard.exit.is_some() {
+        if pid <= 0 || guard.reaping || guard.exit.is_some() {
             return false;
         }
-        // SAFETY: `pid` is our un-reaped child process; `reap_child` cannot call `waitpid` until
-        // it acquires `self.state` and sets `reaping = true`.
+        // SAFETY: `pid` is our un-reaped child process (`pid > 0`); `reap_child` cannot call
+        // `waitpid` until it acquires `self.state` and sets `reaping = true`.
         let _ = unsafe { libc::kill(pid, sig) };
         true
     }
@@ -1152,10 +1152,20 @@ mod tests {
 
     #[test]
     fn exit_monitor_blocks_signal_once_reaping_begins() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = i32::try_from(child.id()).unwrap();
         let mon = ExitMonitor::new();
         mon.begin_reap();
-        // Passing an invalid sentinel PID (-1) proves `signal_if_alive` never calls `kill` once
-        // reaping has begun.
-        assert!(!mon.signal_if_alive(-1, libc::SIGKILL));
+        assert!(!mon.signal_if_alive(pid, libc::SIGKILL));
+        // Child must still be alive because `signal_if_alive` refused to signal after `begin_reap`.
+        assert!(child.try_wait().unwrap().is_none());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
