@@ -18,6 +18,8 @@
 //!   per-cell controller coordinating `Writer::set_wal(Some(wal_id))` before acking WAL commits
 //!   and clearing `Record::wal = None` as soon as cold uploads catch up or on clean close.
 
+mod cells;
+use cells::{Cells, WalOpening};
 pub mod format;
 pub mod io;
 
@@ -42,7 +44,7 @@ use format::{
 };
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -380,9 +382,62 @@ struct QueueState {
     pending: Vec<PendingAppend>,
 }
 
-struct ClosedSegment {
-    seq: u64,
-    cells_max_commit: HashMap<CellId, u64>,
+/// Release authority retained by the uploader for exactly one opening.
+pub(crate) struct WalLease {
+    wal: Arc<PosixWal>,
+    opening: Arc<WalOpening>,
+}
+
+impl Drop for WalLease {
+    fn drop(&mut self) {
+        self.wal.meta.lock().unwrap().cells.close(&self.opening);
+    }
+}
+
+impl WalLease {
+    /// Releases pre-reset segment pins for `cell` strictly AFTER [`RecoveredReader::verify_reset`]
+    /// has authenticated `reset` under the cell's DEK, while keeping `reset.seg_seq` and any
+    /// post-reset segments pinned until cold object storage catches up (review 916 #5348, #5349).
+    pub(crate) async fn mark_reset_verified(&self, reset: RecoveredPart) {
+        {
+            let mut meta = self.wal.meta.lock().unwrap();
+            if meta.cells.current(&self.opening) {
+                meta.cells.verified(self.opening.cell, reset);
+            }
+        }
+        self.wal.reclaim_eligible_segments().await;
+    }
+
+    /// Discards ALL stale entries, resets, partials, and closed-segment pins for `cell` when an
+    /// exclusive cell opening observes `<C>head.wal == None` (including live entries from an
+    /// earlier opening in this same daemon before a remote `--force-drop-wal`; review 916 #5351).
+    pub(crate) async fn discard_cell_on_open(&self) {
+        {
+            let _active = self.wal.active.lock().await;
+            let mut meta = self.wal.meta.lock().unwrap();
+            if meta.cells.current(&self.opening) {
+                meta.cells.discard(self.opening.cell);
+            }
+        }
+        self.wal.reclaim_eligible_segments().await;
+    }
+
+    #[cfg(madsim)]
+    pub(crate) fn observe_acked(&self, through: u64) {
+        self.wal.meta.lock().unwrap().cells.observe_acked(&self.opening, through);
+    }
+
+    #[cfg(madsim)]
+    pub(crate) fn observe_durable(&self, through: u64) {
+        self.wal.meta.lock().unwrap().cells.observe_durable(&self.opening, through);
+    }
+
+    pub(crate) async fn release_cell_through(&self, through: u64) {
+        let released = self.wal.meta.lock().unwrap().cells.release(&self.opening, through);
+        if released {
+            self.wal.reclaim_eligible_segments().await;
+        }
+    }
 }
 
 struct ActiveWriterState {
@@ -394,7 +449,6 @@ struct ActiveWriterState {
     pending_pred: PredecessorInfo,
     active_sector: u64,
     active_last_crc: u32,
-    active_cells_max: HashMap<CellId, u64>,
     next_batch_seq: u64,
     /// Set if a previous `write_aligned`, `sync_data`, or `roll_segment` failed so the next batch
     /// rolls to a fresh segment instead of reusing a potentially dirty or already-sealed
@@ -412,15 +466,8 @@ struct WalMetaState {
     /// Synced payload bytes written beyond sector 0 in the active segment (`(active_sector - 1) *
     /// SECTOR_SIZE`), used together with `closed_segments` for [`PosixWal::budget_used_bytes`].
     active_used_bytes: u64,
-    closed_segments: VecDeque<ClosedSegment>,
-    released_cells: HashMap<CellId, u64>,
-    /// Per-cell recovered + live un-released commits indexed by `commit_seq` in $O(\log N)$
-    /// ascending order (review 916 #5351, #5355).
-    recovered: HashMap<CellId, BTreeMap<u64, RecoveredEntry>>,
-    recovered_resets: HashMap<CellId, RecoveredPart>,
-    /// Live multi-part / streamed partials accumulated across synced batches before `Last` /
-    /// `StreamEnd` (review 916 #5351).
-    live_partials: BTreeMap<(CellId, u64, u64), PartialMulti>,
+    closed_segments: VecDeque<u64>,
+    cells: Cells,
     /// Statistics for observability and tests.
     total_batches_synced: u64,
     total_entries_synced: u64,
@@ -586,41 +633,24 @@ impl PosixWal {
         // Scan any pre-existing segments and validate predecessor continuity.
         let scanned = scan_segments(&*store, sb).await?;
         let has_existing_segments = scanned.is_some();
-        let (
-            recovered_max_seg_seq,
-            next_seq,
-            pred,
-            next_batch_seq,
-            closed_segments,
-            recovered,
-            recovered_resets,
-        ) = match scanned {
-            Some(s) => (
-                s.last_seq,
-                s.last_seq.saturating_add(1),
-                PredecessorInfo {
-                    seq: s.last_seq,
-                    end_sector: s.last_end_sector,
-                    last_crc: s.last_crc,
-                },
-                s.last_batch_seq.saturating_add(1),
-                s.closed_segments,
-                s.recovered,
-                s.recovered_resets,
-            ),
-            None => (
-                0,
-                1,
-                PredecessorInfo::default(),
-                1,
-                VecDeque::new(),
-                HashMap::new(),
-                HashMap::new(),
-            ),
-        };
+        let (recovered_max_seg_seq, next_seq, pred, next_batch_seq, closed_segments, cells) =
+            match scanned {
+                Some(s) => (
+                    s.last_seq,
+                    s.last_seq.saturating_add(1),
+                    PredecessorInfo {
+                        seq: s.last_seq,
+                        end_sector: s.last_end_sector,
+                        last_crc: s.last_crc,
+                    },
+                    s.last_batch_seq.saturating_add(1),
+                    s.closed_segments,
+                    s.cells,
+                ),
+                None => (0, 1, PredecessorInfo::default(), 1, VecDeque::new(), Cells::default()),
+            };
 
-        let recovered_cell_count =
-            recovered.keys().chain(recovered_resets.keys()).copied().collect::<BTreeSet<_>>().len();
+        let recovered_cell_count = cells.recovered(recovered_max_seg_seq).len();
         let closed_count = closed_segments.len();
 
         let max_inflight_units =
@@ -645,7 +675,6 @@ impl PosixWal {
                 pending_pred: pred,
                 active_sector: 1,
                 active_last_crc: 0,
-                active_cells_max: HashMap::new(),
                 next_batch_seq,
                 roll_on_next: false,
             }),
@@ -655,10 +684,7 @@ impl PosixWal {
                 has_active_segment: false,
                 active_used_bytes: 0,
                 closed_segments,
-                released_cells: HashMap::new(),
-                recovered,
-                recovered_resets,
-                live_partials: BTreeMap::new(),
+                cells,
                 total_batches_synced: 0,
                 total_entries_synced: 0,
             }),
@@ -833,14 +859,7 @@ impl PosixWal {
             let Some(oldest) = meta.closed_segments.front() else {
                 return 0;
             };
-            oldest
-                .cells_max_commit
-                .iter()
-                .filter_map(|(&cell, &max_seq)| {
-                    let released = meta.released_cells.get(&cell).copied().unwrap_or(0);
-                    (released < max_seq).then_some(cell)
-                })
-                .collect()
+            meta.cells.pinning(*oldest).collect()
         };
         if pinning.is_empty() {
             return 0;
@@ -1017,121 +1036,47 @@ impl PosixWal {
         reader.decrypt_entry(entry, keys).await
     }
 
+    pub(crate) fn open_cell(self: &Arc<Self>, cell: CellId, head_epoch: u64) -> WalLease {
+        let opening = self.meta.lock().unwrap().cells.open(cell, head_epoch);
+        WalLease { wal: self.clone(), opening }
+    }
+
     /// Returns all cell IDs that have un-reclaimed startup-scanned entries or unverified reset
     /// records (`seg_seq <= recovered_max_seg_seq`) pending startup/reattach draining (review 916
     /// #5348, #5349).
     pub fn recovered_cells(&self) -> Vec<CellId> {
-        let guard = self.meta.lock().unwrap();
-        let cutoff = self.recovered_max_seg_seq;
-        let mut cells = BTreeSet::new();
-        for (&cell, entries) in &guard.recovered {
-            if entries.values().any(|e| e.parts.iter().any(|p| p.seg_seq <= cutoff)) {
-                cells.insert(cell);
-            }
-        }
-        for (&cell, reset) in &guard.recovered_resets {
-            if reset.seg_seq <= cutoff {
-                cells.insert(cell);
-            }
-        }
-        cells.into_iter().collect()
+        self.meta.lock().unwrap().cells.recovered(self.recovered_max_seg_seq)
+    }
+
+    /// Whether this boot's scan still has work for the drainer. Live writes
+    /// alone never authorize a new drain after a foreground open.
+    pub fn has_startup_entries(&self, cell: CellId) -> bool {
+        self.meta.lock().unwrap().cells.has_startup_entries(cell, self.recovered_max_seg_seq)
     }
 
     /// Returns whether `cell` currently has startup-recovered OR live un-released WAL entries or
     /// reset boundaries pending replay/drain (review 916 #5348, #5351).
     pub fn has_recovered(&self, cell: CellId) -> bool {
-        let guard = self.meta.lock().unwrap();
-        guard.recovered.contains_key(&cell) || guard.recovered_resets.contains_key(&cell)
+        self.meta.lock().unwrap().cells.has_recovered(cell)
     }
 
     /// Clones lightweight recovered (and live un-released) entry locators for `cell` in strictly
     /// ascending `commit_seq` order (review 916 #5351, #5355).
     pub fn recovered_entries(&self, cell: CellId) -> Vec<RecoveredEntry> {
-        self.meta
-            .lock()
-            .unwrap()
-            .recovered
-            .get(&cell)
-            .map(|entries| entries.values().cloned().collect())
-            .unwrap_or_default()
+        self.meta.lock().unwrap().cells.entries(cell)
     }
 
     /// Returns the most recent [`ChunkKind::Reset`] boundary locator recovered or written for
     /// `cell`, if any.
     pub fn recovered_reset(&self, cell: CellId) -> Option<RecoveredPart> {
-        self.meta.lock().unwrap().recovered_resets.get(&cell).copied()
+        self.meta.lock().unwrap().cells.reset(cell)
     }
 
     /// Discards startup-scanned entries and reset records for `cell` (`seg_seq <=
-    /// recovered_max_seg_seq`) without disturbing live post-boot writes or `released_cells`
+    /// recovered_max_seg_seq`) without disturbing live post-boot writes or their releases
     /// (review 899 #5289, #5290; review 916 #5351).
     pub async fn discard_recovered_cell(&self, cell: CellId) {
-        {
-            let mut guard = self.meta.lock().unwrap();
-            let cutoff = self.recovered_max_seg_seq;
-            if let Some(entries) = guard.recovered.get_mut(&cell) {
-                entries.retain(|_, e| e.parts.iter().any(|p| p.seg_seq > cutoff));
-                if entries.is_empty() {
-                    guard.recovered.remove(&cell);
-                }
-            }
-            if guard.recovered_resets.get(&cell).is_some_and(|r| r.seg_seq <= cutoff) {
-                guard.recovered_resets.remove(&cell);
-            }
-            for seg in &mut guard.closed_segments {
-                if seg.seq <= cutoff {
-                    seg.cells_max_commit.remove(&cell);
-                }
-            }
-        }
-        self.reclaim_eligible_segments().await;
-    }
-
-    /// Releases pre-reset segment pins for `cell` strictly AFTER [`RecoveredReader::verify_reset`]
-    /// has authenticated `reset` under the cell's DEK, while keeping `reset.seg_seq` and any
-    /// post-reset segments pinned until cold object storage catches up (review 916 #5348, #5349).
-    pub async fn mark_reset_verified(&self, cell: CellId, reset: RecoveredPart) {
-        {
-            let mut guard = self.meta.lock().unwrap();
-            let post_reset_in_reset_seg = guard
-                .recovered
-                .get(&cell)
-                .map(|entries| {
-                    entries
-                        .values()
-                        .filter(|e| e.parts.iter().any(|p| p.seg_seq == reset.seg_seq))
-                        .map(|e| e.commit_seq)
-                        .max()
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0)
-                .max(reset.commit_seq.max(1));
-            for seg in &mut guard.closed_segments {
-                if seg.seq < reset.seg_seq {
-                    seg.cells_max_commit.remove(&cell);
-                } else if seg.seq == reset.seg_seq {
-                    seg.cells_max_commit.insert(cell, post_reset_in_reset_seg);
-                }
-            }
-        }
-        self.reclaim_eligible_segments().await;
-    }
-
-    /// Discards ALL stale entries, resets, partials, and closed-segment pins for `cell` when an
-    /// exclusive cell opening observes `<C>head.wal == None` (including live entries from an
-    /// earlier opening in this same daemon before a remote `--force-drop-wal`; review 916 #5351).
-    pub async fn discard_cell_on_open(&self, cell: CellId) {
-        {
-            let mut st = self.active.lock().await;
-            st.active_cells_max.remove(&cell);
-            let mut guard = self.meta.lock().unwrap();
-            guard.recovered.remove(&cell);
-            guard.recovered_resets.remove(&cell);
-            guard.live_partials.retain(|k, _| k.0 != cell);
-            for seg in &mut guard.closed_segments {
-                seg.cells_max_commit.remove(&cell);
-            }
-        }
+        self.meta.lock().unwrap().cells.discard_recovered(cell, self.recovered_max_seg_seq);
         self.reclaim_eligible_segments().await;
     }
 
@@ -1453,11 +1398,7 @@ impl PosixWal {
                 }
                 std::mem::take(&mut q.pending)
             };
-            let result = self.write_and_sync_batch(&batch).await;
-            for item in batch {
-                // Caller may have dropped its future while awaiting group commit; ignore send error.
-                let _ = item.done.send(result.clone());
-            }
+            self.write_and_sync_batch(batch).await;
         }
     }
 
@@ -1514,14 +1455,10 @@ impl PosixWal {
                         let candidate = {
                             let meta = self.meta.lock().unwrap();
                             if meta.closed_segments.len() == 1 {
-                                meta.closed_segments.front().and_then(|seg| {
-                                    let all_released =
-                                        seg.cells_max_commit.iter().all(|(c, &max_seq)| {
-                                            meta.released_cells.get(c).copied().unwrap_or(0)
-                                                >= max_seq
-                                        });
-                                    all_released.then_some(seg.seq)
-                                })
+                                meta.closed_segments
+                                    .front()
+                                    .copied()
+                                    .filter(|&seq| meta.cells.can_reclaim(seq))
                             } else {
                                 None
                             }
@@ -1535,7 +1472,7 @@ impl PosixWal {
                                 .is_ok()
                             {
                                 let mut meta = self.meta.lock().unwrap();
-                                if meta.closed_segments.front().is_some_and(|s| s.seq == seq) {
+                                if meta.closed_segments.front().is_some_and(|&s| s == seq) {
                                     meta.closed_segments.pop_front();
                                 }
                                 Some(seq)
@@ -1657,6 +1594,7 @@ impl PosixWal {
         let frame_sectors = (frame.buf.bytes().len() / SECTOR_SIZE) as u64;
         {
             let mut st = self.active.lock().await;
+            self.meta.lock().unwrap().cells.check_epoch(frame.cell, frame.head_epoch)?;
             published_active = self.ensure_active_segment(&mut st).await?;
             if st.roll_on_next {
                 self.roll_segment(&mut st).await?;
@@ -1699,9 +1637,6 @@ impl PosixWal {
             st.active_sector += frame_sectors;
             st.active_last_crc = header_crc;
             st.next_batch_seq = st.next_batch_seq.saturating_add(1);
-            let slot = st.active_cells_max.entry(cell).or_insert(0);
-            *slot = (*slot).max(commit_seq);
-
             let part = RecoveredPart {
                 seg_seq: active_seq,
                 entry_offset: write_offset + BATCH_HEADER_LEN as u64,
@@ -1714,15 +1649,7 @@ impl PosixWal {
             };
             {
                 let mut meta = self.meta.lock().unwrap();
-                let meta = &mut *meta;
-                let _completed = index_wal_part(
-                    cell,
-                    head_epoch,
-                    part,
-                    &mut meta.live_partials,
-                    &mut meta.recovered,
-                    false,
-                );
+                meta.cells.synced(cell, head_epoch, part);
                 meta.active_used_bytes =
                     st.active_sector.saturating_sub(1).saturating_mul(SECTOR_SIZE as u64);
                 meta.total_batches_synced = meta.total_batches_synced.saturating_add(1);
@@ -1787,191 +1714,199 @@ impl PosixWal {
             return Ok(());
         }
         let flat: Vec<&EntryWire> = entries.iter().collect();
-        self.write_and_sync_flat(&flat).await
-    }
-
-    /// Writes all entries of `batch` into one or more 4 KiB-aligned batch frames (each bounded to
-    /// `MAX_BATCH_FRAME_BYTES`), rolling segments automatically when full, and syncs data before
-    /// returning.
-    async fn write_and_sync_batch(
-        self: &Arc<Self>,
-        batch: &[PendingAppend],
-    ) -> Result<(), WalError> {
-        let total_entries: usize = batch.iter().map(|p| p.entries.len()).sum();
-        if total_entries == 0 {
-            return Ok(());
-        }
-        let mut flat: Vec<&EntryWire> = Vec::with_capacity(total_entries);
-        for item in batch {
-            for entry in &item.entries {
-                flat.push(entry);
-            }
-        }
-        self.write_and_sync_flat(&flat).await
-    }
-
-    async fn write_and_sync_flat(self: &Arc<Self>, flat: &[&EntryWire]) -> Result<(), WalError> {
-        let mut rolled = false;
-        let mut reset_any = false;
-        let published_active;
-        {
+        let (published_active, reset_any, rolled) = {
             let mut st = self.active.lock().await;
-            published_active = self.ensure_active_segment(&mut st).await?;
-            if st.roll_on_next {
-                self.roll_segment(&mut st).await?;
-                rolled = true;
-            }
-            let mut idx = 0;
-            while idx < flat.len() {
-                let remaining_bytes = self
-                    .segment_bytes
-                    .saturating_sub(st.active_sector.saturating_mul(SECTOR_SIZE as u64));
-                // Cap every batch frame at `MAX_BATCH_FRAME_BYTES` (4 MiB) so neither group-commit
-                // assembly nor startup scan ever allocates multi-hundred-MiB frames (review 916
-                // #5354).
-                let frame_budget = remaining_bytes.min(MAX_BATCH_FRAME_BYTES as u64);
-                let mut group: Vec<&EntryWire> = Vec::new();
-                let mut payload_bytes: usize = 0;
-                while idx < flat.len() && group.len() < format::MAX_BATCH_RECORDS as usize {
-                    let entry_len = flat[idx].encoded_len()?;
-                    let candidate_raw = BATCH_HEADER_LEN
-                        .checked_add(payload_bytes)
-                        .and_then(|v| v.checked_add(entry_len))
-                        .ok_or_else(|| FormatError::Corrupt("batch size overflow".into()))?;
-                    let candidate_aligned = align_up_sector(candidate_raw)? as u64;
-                    if candidate_aligned > frame_budget {
-                        break;
-                    }
-                    payload_bytes += entry_len;
-                    group.push(flat[idx]);
-                    idx += 1;
-                }
-
-                if group.is_empty() {
-                    if remaining_bytes >= self.segment_bytes.saturating_sub(SECTOR_SIZE as u64) {
-                        return Err(FormatError::Corrupt(
-                            "WAL entry exceeds empty segment capacity".into(),
-                        )
-                        .into());
-                    }
-                    // Active segment has no room for the next entry: close it and roll to
-                    // `active_seq + 1` with predecessor continuity.
-                    self.roll_segment(&mut st).await?;
-                    rolled = true;
-                    continue;
-                }
-
-                let batch_seq = st.next_batch_seq;
-                let (frame, header_crc) =
-                    encode_batch_frame_aligned(self.wal_id, st.active_seq, batch_seq, &group)?;
-                let write_offset = st.active_sector * SECTOR_SIZE as u64;
-                let frame_sectors = (frame.bytes().len() / SECTOR_SIZE) as u64;
-                let active_file = Arc::clone(
-                    st.active_file.as_ref().expect("ensure_active_segment initialized active_file"),
-                );
-
-                // Seal this segment BEFORE dispatching write/sync so if the worker future is
-                // dropped/cancelled mid-I/O, the replacement worker sees `roll_on_next == true`
-                // and rolls to a fresh segment instead of reusing `write_offset` (review 932
-                // #5397). `WalSegmentFile::write_aligned_and_sync` fuses write+sync into one
-                // `pwritev2(RWF_DSYNC)` on production Linux and uses the trait default's separate
-                // `write_aligned` + `sync_data` under `madsim` / `MemWalStore` (review 992 #5571).
-                st.roll_on_next = true;
-                active_file.write_aligned_and_sync(write_offset, frame).await?;
-                st.roll_on_next = false;
-
-                let active_seq = st.active_seq;
-                st.active_sector += frame_sectors;
-                st.active_last_crc = header_crc;
-                st.next_batch_seq = st.next_batch_seq.saturating_add(1);
-
-                let mut rel_offset = BATCH_HEADER_LEN as u64;
-                let mut synced_parts: Vec<(CellId, u64, RecoveredPart)> =
-                    Vec::with_capacity(group.len());
-                let mut reset_cells = Vec::new();
-                for entry in &group {
-                    let entry_len = entry.encoded_len()?;
-                    let entry_offset = write_offset + rel_offset;
-                    rel_offset += entry_len as u64;
-                    let part = RecoveredPart {
-                        seg_seq: active_seq,
-                        entry_offset,
-                        entry_len,
-                        commit_seq: entry.commit_seq,
-                        kind: entry.kind,
-                        part_idx: entry.part_idx,
-                        key_id: entry.key_id,
-                        salt: entry.salt,
-                    };
-                    if entry.kind == ChunkKind::Reset {
-                        st.active_cells_max.remove(&entry.cell);
-                        st.active_cells_max.insert(entry.cell, entry.commit_seq.max(1));
-                        reset_cells.push((entry.cell, part));
-                    } else {
-                        let slot = st.active_cells_max.entry(entry.cell).or_insert(0);
-                        *slot = (*slot).max(entry.commit_seq);
-                        synced_parts.push((entry.cell, entry.head_epoch, part));
-                    }
-                }
-                {
-                    let mut meta = self.meta.lock().unwrap();
-                    if !reset_cells.is_empty() {
-                        reset_any = true;
-                        for (cell, reset_part) in reset_cells {
-                            for seg in &mut meta.closed_segments {
-                                seg.cells_max_commit.remove(&cell);
-                            }
-                            meta.released_cells.remove(&cell);
-                            meta.recovered.remove(&cell);
-                            meta.live_partials.retain(|k, _| k.0 != cell);
-                            meta.recovered_resets.insert(cell, reset_part);
-                        }
-                    }
-                    // Index live synced entries into `meta.recovered` so same-process recovery
-                    // after a local disk failure can replay live un-uploaded WAL commits (review
-                    // 916 #5351). The returned completed-parts list is only needed by
-                    // `scan_segments` for closed-segment pinning; live writes already pin
-                    // `active_cells_max_commit` above.
-                    let meta = &mut *meta;
-                    for (cell, head_epoch, part) in synced_parts {
-                        let _completed = index_wal_part(
-                            cell,
-                            head_epoch,
-                            part,
-                            &mut meta.live_partials,
-                            &mut meta.recovered,
-                            false,
-                        );
-                    }
-                    meta.active_used_bytes =
-                        st.active_sector.saturating_sub(1).saturating_mul(SECTOR_SIZE as u64);
-                    meta.total_batches_synced = meta.total_batches_synced.saturating_add(1);
-                    meta.total_entries_synced =
-                        meta.total_entries_synced.saturating_add(group.len() as u64);
-                }
-
-                // Only roll when the remaining space in the active segment cannot fit the next
-                // entry (NOT merely because we hit `MAX_BATCH_FRAME_BYTES` while room remains!).
-                if idx < flat.len() {
-                    let next_len = flat[idx].encoded_len()?;
-                    let next_aligned = align_up_sector(
-                        BATCH_HEADER_LEN
-                            .checked_add(next_len)
-                            .ok_or_else(|| FormatError::Corrupt("batch size overflow".into()))?,
-                    )? as u64;
-                    let rem_after = self
-                        .segment_bytes
-                        .saturating_sub(st.active_sector.saturating_mul(SECTOR_SIZE as u64));
-                    if next_aligned > rem_after {
-                        self.roll_segment(&mut st).await?;
-                        rolled = true;
-                    }
+            {
+                let meta = self.meta.lock().unwrap();
+                for entry in &flat {
+                    meta.cells.check_epoch(entry.cell, entry.head_epoch)?;
                 }
             }
-        }
-
+            self.write_and_sync_flat_locked(&mut st, &flat).await?
+        };
         self.finish_post_sync(published_active, reset_any, rolled).await;
         Ok(())
+    }
+
+    /// Writes all live entries of `batch` into one or more 4 KiB-aligned batch frames (each bounded
+    /// to `MAX_BATCH_FRAME_BYTES`), rolling segments automatically when full, and syncs data before
+    /// returning. Stale-epoch requests are rejected individually under `self.active` so one fenced
+    /// writer never fails another tenant's group-committed fsync (review 1088 #5794).
+    async fn write_and_sync_batch(self: &Arc<Self>, batch: Vec<PendingAppend>) {
+        let mut live: Vec<PendingAppend> = Vec::with_capacity(batch.len());
+        let mut rejected: Vec<(PendingAppend, WalError)> = Vec::new();
+        let post_sync =
+            {
+                let mut st = self.active.lock().await;
+                {
+                    let meta = self.meta.lock().unwrap();
+                    for item in batch {
+                        match item.entries.iter().try_for_each(|entry| {
+                            meta.cells.check_epoch(entry.cell, entry.head_epoch)
+                        }) {
+                            Ok(()) => live.push(item),
+                            Err(err) => rejected.push((item, err)),
+                        }
+                    }
+                }
+                for (item, err) in rejected {
+                    // Caller may have dropped its future while awaiting group commit; ignore send error.
+                    let _ = item.done.send(Err(err));
+                }
+                let total_entries: usize = live.iter().map(|p| p.entries.len()).sum();
+                if total_entries == 0 {
+                    Ok(None)
+                } else {
+                    let mut flat: Vec<&EntryWire> = Vec::with_capacity(total_entries);
+                    for item in &live {
+                        for entry in &item.entries {
+                            flat.push(entry);
+                        }
+                    }
+                    self.write_and_sync_flat_locked(&mut st, &flat).await.map(Some)
+                }
+            };
+        let result = match post_sync {
+            Ok(Some((published_active, reset_any, rolled))) => {
+                self.finish_post_sync(published_active, reset_any, rolled).await;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(err) => Err(err),
+        };
+        for item in live {
+            // Caller may have dropped its future while awaiting group commit; ignore send error.
+            let _ = item.done.send(result.clone());
+        }
+    }
+
+    async fn write_and_sync_flat_locked(
+        self: &Arc<Self>,
+        st: &mut ActiveWriterState,
+        flat: &[&EntryWire],
+    ) -> Result<(bool, bool, bool), WalError> {
+        let mut rolled = false;
+        let mut reset_any = false;
+        let published_active = self.ensure_active_segment(st).await?;
+        if st.roll_on_next {
+            self.roll_segment(st).await?;
+            rolled = true;
+        }
+        let mut idx = 0;
+        while idx < flat.len() {
+            let remaining_bytes = self
+                .segment_bytes
+                .saturating_sub(st.active_sector.saturating_mul(SECTOR_SIZE as u64));
+            // Cap every batch frame at `MAX_BATCH_FRAME_BYTES` (4 MiB) so neither group-commit
+            // assembly nor startup scan ever allocates multi-hundred-MiB frames (review 916
+            // #5354).
+            let frame_budget = remaining_bytes.min(MAX_BATCH_FRAME_BYTES as u64);
+            let mut group: Vec<&EntryWire> = Vec::new();
+            let mut payload_bytes: usize = 0;
+            while idx < flat.len() && group.len() < format::MAX_BATCH_RECORDS as usize {
+                let entry_len = flat[idx].encoded_len()?;
+                let candidate_raw = BATCH_HEADER_LEN
+                    .checked_add(payload_bytes)
+                    .and_then(|v| v.checked_add(entry_len))
+                    .ok_or_else(|| FormatError::Corrupt("batch size overflow".into()))?;
+                let candidate_aligned = align_up_sector(candidate_raw)? as u64;
+                if candidate_aligned > frame_budget {
+                    break;
+                }
+                payload_bytes += entry_len;
+                group.push(flat[idx]);
+                idx += 1;
+            }
+
+            if group.is_empty() {
+                if remaining_bytes >= self.segment_bytes.saturating_sub(SECTOR_SIZE as u64) {
+                    return Err(FormatError::Corrupt(
+                        "WAL entry exceeds empty segment capacity".into(),
+                    )
+                    .into());
+                }
+                // Active segment has no room for the next entry: close it and roll to
+                // `active_seq + 1` with predecessor continuity.
+                self.roll_segment(st).await?;
+                rolled = true;
+                continue;
+            }
+
+            let batch_seq = st.next_batch_seq;
+            let (frame, header_crc) =
+                encode_batch_frame_aligned(self.wal_id, st.active_seq, batch_seq, &group)?;
+            let write_offset = st.active_sector * SECTOR_SIZE as u64;
+            let frame_sectors = (frame.bytes().len() / SECTOR_SIZE) as u64;
+            let active_file = Arc::clone(
+                st.active_file.as_ref().expect("ensure_active_segment initialized active_file"),
+            );
+
+            // Seal this segment BEFORE dispatching write/sync so if the worker future is
+            // dropped/cancelled mid-I/O, the replacement worker sees `roll_on_next == true`
+            // and rolls to a fresh segment instead of reusing `write_offset` (review 932
+            // #5397). `WalSegmentFile::write_aligned_and_sync` fuses write+sync into one
+            // `pwritev2(RWF_DSYNC)` on production Linux and uses the trait default's separate
+            // `write_aligned` + `sync_data` under `madsim` / `MemWalStore` (review 992 #5571).
+            st.roll_on_next = true;
+            active_file.write_aligned_and_sync(write_offset, frame).await?;
+            st.roll_on_next = false;
+
+            let active_seq = st.active_seq;
+            st.active_sector += frame_sectors;
+            st.active_last_crc = header_crc;
+            st.next_batch_seq = st.next_batch_seq.saturating_add(1);
+
+            let mut rel_offset = BATCH_HEADER_LEN as u64;
+            let mut synced_parts: Vec<(CellId, u64, RecoveredPart)> =
+                Vec::with_capacity(group.len());
+            for entry in &group {
+                let entry_len = entry.encoded_len()?;
+                let entry_offset = write_offset + rel_offset;
+                rel_offset += entry_len as u64;
+                let part = RecoveredPart {
+                    seg_seq: active_seq,
+                    entry_offset,
+                    entry_len,
+                    commit_seq: entry.commit_seq,
+                    kind: entry.kind,
+                    part_idx: entry.part_idx,
+                    key_id: entry.key_id,
+                    salt: entry.salt,
+                };
+                reset_any |= entry.kind == ChunkKind::Reset;
+                synced_parts.push((entry.cell, entry.head_epoch, part));
+            }
+            {
+                let mut meta = self.meta.lock().unwrap();
+                for (cell, head_epoch, part) in synced_parts {
+                    meta.cells.synced(cell, head_epoch, part);
+                }
+                meta.active_used_bytes =
+                    st.active_sector.saturating_sub(1).saturating_mul(SECTOR_SIZE as u64);
+                meta.total_batches_synced = meta.total_batches_synced.saturating_add(1);
+                meta.total_entries_synced =
+                    meta.total_entries_synced.saturating_add(group.len() as u64);
+            }
+
+            // Only roll when the remaining space in the active segment cannot fit the next
+            // entry (NOT merely because we hit `MAX_BATCH_FRAME_BYTES` while room remains!).
+            if idx < flat.len() {
+                let next_len = flat[idx].encoded_len()?;
+                let next_aligned = align_up_sector(
+                    BATCH_HEADER_LEN
+                        .checked_add(next_len)
+                        .ok_or_else(|| FormatError::Corrupt("batch size overflow".into()))?,
+                )? as u64;
+                let rem_after = self
+                    .segment_bytes
+                    .saturating_sub(st.active_sector.saturating_mul(SECTOR_SIZE as u64));
+                if next_aligned > rem_after {
+                    self.roll_segment(st).await?;
+                    rolled = true;
+                }
+            }
+        }
+        Ok((published_active, reset_any, rolled))
     }
 
     async fn roll_segment(&self, st: &mut ActiveWriterState) -> Result<(), WalError> {
@@ -2002,98 +1937,91 @@ impl PosixWal {
         // (where `seg-<new_seq>.wal` already names `pred.end_sector` on disk) can NEVER let a
         // later smaller append write past `pred.end_sector` into `old_seq` (review 916 #5346).
         st.roll_on_next = true;
-        let new_file = match self
-            .store
-            .create_segment(new_seq, self.segment_bytes, header.clone())
-            .await
-        {
-            Ok(file) => file,
-            Err(io_err) if is_space_error(&io_err) => {
-                // First drain any eligible closed segments (including any whose background
-                // reclamation has not finished yet) and retry if anything was freed.
-                let closed_before = self.meta.lock().unwrap().closed_segments.len();
-                self.reclaim_eligible_segments().await;
-                let closed_after = self.meta.lock().unwrap().closed_segments.len();
-                let mut space_err = io_err;
-                let mut retried_file = None;
-                if closed_after < closed_before {
-                    match self
-                        .store
-                        .create_segment(new_seq, self.segment_bytes, header.clone())
-                        .await
-                    {
-                        Ok(file) => retried_file = Some(file),
-                        Err(err) if is_space_error(&err) => space_err = err,
-                        Err(err) => return Err(err.into()),
-                    }
-                }
-                if let Some(file) = retried_file {
-                    file
-                } else {
-                    // Steady-state 1-segment-capacity fallback: if no closed segments remain and
-                    // every cell written to `old_seq` is already durably released to cold storage,
-                    // close `st.active_file` (so POSIX frees its inode blocks on unlink),
-                    // hard-unlink `old_seq` (never recycling into spares), and retry creating
-                    // `new_seq` (PR #12 review).
-                    let _reclaim = self.reclaim_lock.lock().await;
-                    let can_reclaim_active = {
-                        let meta = self.meta.lock().unwrap();
-                        meta.closed_segments.is_empty()
-                            && st.active_cells_max.iter().all(|(c, &max_seq)| {
-                                meta.released_cells.get(c).copied().unwrap_or(0) >= max_seq
-                            })
-                    };
-                    if !can_reclaim_active {
-                        return Err(space_err.into());
-                    }
-                    // Transition to deferred-active state and drop the open fd BEFORE unlinking so
-                    // POSIX reclaims the segment's disk blocks immediately.
-                    st.active_file = None;
-                    let old_cells = std::mem::take(&mut st.active_cells_max);
-                    st.active_seq = new_seq;
-                    st.pending_pred = pred;
-                    st.active_sector = 1;
-                    st.active_last_crc = 0;
-                    st.roll_on_next = false;
-                    {
-                        let mut meta = self.meta.lock().unwrap();
-                        meta.has_active_segment = false;
-                        meta.active_used_bytes = 0;
-                        meta.active_seq = new_seq;
-                        meta.closed_segments
-                            .push_back(ClosedSegment { seq: old_seq, cells_max_commit: old_cells });
-                    }
-                    // `target_spares = 0` forces hard unlink (never recycling into spares).
-                    if let Err(rm_err) =
-                        self.store.recycle_or_remove_segment(old_seq, self.segment_bytes, 0).await
-                    {
-                        log::warn!(
-                            "cladefs: failed to unlink released active WAL segment {old_seq} \
-                             during ENOSPC roll recovery: {rm_err}"
-                        );
-                        return Err(space_err.into());
-                    }
-                    {
-                        let mut meta = self.meta.lock().unwrap();
-                        if meta.closed_segments.front().is_some_and(|s| s.seq == old_seq) {
-                            meta.closed_segments.pop_front();
+        let new_file =
+            match self.store.create_segment(new_seq, self.segment_bytes, header.clone()).await {
+                Ok(file) => file,
+                Err(io_err) if is_space_error(&io_err) => {
+                    // First drain any eligible closed segments (including any whose background
+                    // reclamation has not finished yet) and retry if anything was freed.
+                    let closed_before = self.meta.lock().unwrap().closed_segments.len();
+                    self.reclaim_eligible_segments().await;
+                    let closed_after = self.meta.lock().unwrap().closed_segments.len();
+                    let mut space_err = io_err;
+                    let mut retried_file = None;
+                    if closed_after < closed_before {
+                        match self
+                            .store
+                            .create_segment(new_seq, self.segment_bytes, header.clone())
+                            .await
+                        {
+                            Ok(file) => retried_file = Some(file),
+                            Err(err) if is_space_error(&err) => space_err = err,
+                            Err(err) => return Err(err.into()),
                         }
                     }
-                    self.space_notify.notify(usize::MAX);
-                    let file =
-                        self.store.create_segment(new_seq, self.segment_bytes, header).await?;
-                    st.active_file = Some(file);
-                    {
-                        let mut meta = self.meta.lock().unwrap();
-                        meta.has_active_segment = true;
-                        meta.active_used_bytes = 0;
+                    if let Some(file) = retried_file {
+                        file
+                    } else {
+                        // Steady-state 1-segment-capacity fallback: if no closed segments remain and
+                        // every cell written to `old_seq` is already durably released to cold storage,
+                        // close `st.active_file` (so POSIX frees its inode blocks on unlink),
+                        // hard-unlink `old_seq` (never recycling into spares), and retry creating
+                        // `new_seq` (PR #12 review).
+                        let _reclaim = self.reclaim_lock.lock().await;
+                        let can_reclaim_active = {
+                            let meta = self.meta.lock().unwrap();
+                            meta.closed_segments.is_empty() && meta.cells.can_reclaim(old_seq)
+                        };
+                        if !can_reclaim_active {
+                            return Err(space_err.into());
+                        }
+                        // Transition to deferred-active state and drop the open fd BEFORE unlinking so
+                        // POSIX reclaims the segment's disk blocks immediately.
+                        st.active_file = None;
+                        st.active_seq = new_seq;
+                        st.pending_pred = pred;
+                        st.active_sector = 1;
+                        st.active_last_crc = 0;
+                        st.roll_on_next = false;
+                        {
+                            let mut meta = self.meta.lock().unwrap();
+                            meta.has_active_segment = false;
+                            meta.active_used_bytes = 0;
+                            meta.active_seq = new_seq;
+                            meta.closed_segments.push_back(old_seq);
+                        }
+                        // `target_spares = 0` forces hard unlink (never recycling into spares).
+                        if let Err(rm_err) = self
+                            .store
+                            .recycle_or_remove_segment(old_seq, self.segment_bytes, 0)
+                            .await
+                        {
+                            log::warn!(
+                                "cladefs: failed to unlink released active WAL segment {old_seq} \
+                             during ENOSPC roll recovery: {rm_err}"
+                            );
+                            return Err(space_err.into());
+                        }
+                        {
+                            let mut meta = self.meta.lock().unwrap();
+                            if meta.closed_segments.front().is_some_and(|&s| s == old_seq) {
+                                meta.closed_segments.pop_front();
+                            }
+                        }
+                        self.space_notify.notify(usize::MAX);
+                        let file =
+                            self.store.create_segment(new_seq, self.segment_bytes, header).await?;
+                        st.active_file = Some(file);
+                        {
+                            let mut meta = self.meta.lock().unwrap();
+                            meta.has_active_segment = true;
+                            meta.active_used_bytes = 0;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let old_cells = std::mem::take(&mut st.active_cells_max);
+                Err(err) => return Err(err.into()),
+            };
         st.active_seq = new_seq;
         st.active_file = Some(new_file);
         st.active_sector = 1;
@@ -2101,8 +2029,7 @@ impl PosixWal {
         st.roll_on_next = false;
         {
             let mut meta = self.meta.lock().unwrap();
-            meta.closed_segments
-                .push_back(ClosedSegment { seq: old_seq, cells_max_commit: old_cells });
+            meta.closed_segments.push_back(old_seq);
             meta.active_seq = new_seq;
             meta.active_used_bytes = 0;
         }
@@ -2128,13 +2055,10 @@ impl PosixWal {
                 let Some(oldest) = meta.closed_segments.front() else {
                     break;
                 };
-                let all_released = oldest.cells_max_commit.iter().all(|(c, &max_seq)| {
-                    meta.released_cells.get(c).copied().unwrap_or(0) >= max_seq
-                });
-                if !all_released {
+                if !meta.cells.can_reclaim(*oldest) {
                     break;
                 }
-                oldest.seq
+                *oldest
             };
             let target_spares = self.effective_recycle_target();
             match self
@@ -2144,7 +2068,7 @@ impl PosixWal {
             {
                 Ok(()) => {
                     let mut meta = self.meta.lock().unwrap();
-                    if meta.closed_segments.front().is_some_and(|s| s.seq == next_seq) {
+                    if meta.closed_segments.front().is_some_and(|&s| s == next_seq) {
                         meta.closed_segments.pop_front();
                         reclaimed_any = true;
                     }
@@ -2161,33 +2085,6 @@ impl PosixWal {
         if reclaimed_any {
             self.space_notify.notify(usize::MAX);
         }
-    }
-
-    /// Marks all commits for `cell` up through `through_commit` as durably acknowledged in cold
-    /// object storage, dropping covered recovered entries and reclaiming any prefix of closed WAL
-    /// segments whose cells are all released.
-    pub async fn release_cell_through(&self, cell: CellId, through_commit: u64) {
-        {
-            let mut meta = self.meta.lock().unwrap();
-            let slot = meta.released_cells.entry(cell).or_insert(0);
-            *slot = (*slot).max(through_commit);
-
-            if let Some(entries) = meta.recovered.get_mut(&cell) {
-                entries.retain(|&seq, _| seq > through_commit);
-                if entries.is_empty() {
-                    meta.recovered.remove(&cell);
-                }
-            }
-            // Retire any reset locator whose `commit_seq <= through_commit` even when newer
-            // post-reset commits remain in `meta.recovered`: once cold storage covers the reset's
-            // segment, FIFO reclamation may unlink that segment immediately, and any remaining
-            // entries in `meta.recovered[cell]` are strictly post-reset (review 932 #5399).
-            if meta.recovered_resets.get(&cell).is_some_and(|r| r.commit_seq <= through_commit) {
-                meta.recovered_resets.remove(&cell);
-            }
-            meta.live_partials.retain(|k, _| !(k.0 == cell && k.2 <= through_commit));
-        }
-        self.reclaim_eligible_segments().await;
     }
 
     /// Returns `(total_batches_synced, total_entries_synced, active_seq, closed_segments_count)`.
@@ -2263,193 +2160,8 @@ struct ScannedWal {
     last_end_sector: u64,
     last_crc: u32,
     last_batch_seq: u64,
-    closed_segments: VecDeque<ClosedSegment>,
-    recovered: HashMap<CellId, BTreeMap<u64, RecoveredEntry>>,
-    recovered_resets: HashMap<CellId, RecoveredPart>,
-}
-
-struct PartialMulti {
-    streamed: bool,
-    key_id: KeyId,
-    salt: Salt,
-    parts: Vec<RecoveredPart>,
-}
-
-/// Indexes one non-`Reset` [`RecoveredPart`] into `partials` and `recovered`, returning the
-/// completed [`RecoveredEntry`]'s parts when this part completes a commit (`Full`, `Last`, or
-/// `StreamEnd`) in $O(\log N)$ time (review 916 #5350, #5351, #5355).
-fn index_wal_part(
-    cell: CellId,
-    head_epoch: u64,
-    part: RecoveredPart,
-    partials: &mut BTreeMap<(CellId, u64, u64), PartialMulti>,
-    recovered: &mut HashMap<CellId, BTreeMap<u64, RecoveredEntry>>,
-    collect_completed: bool,
-) -> Option<Vec<RecoveredPart>> {
-    let key = (cell, head_epoch, part.commit_seq);
-    match part.kind {
-        ChunkKind::Full => {
-            partials.remove(&key);
-            let parts = vec![part];
-            let ret = if collect_completed { Some(parts.clone()) } else { None };
-            recovered.entry(cell).or_default().insert(
-                part.commit_seq,
-                RecoveredEntry {
-                    cell,
-                    head_epoch,
-                    commit_seq: part.commit_seq,
-                    key_id: part.key_id,
-                    streamed: false,
-                    parts,
-                },
-            );
-            ret
-        }
-        ChunkKind::First => {
-            partials.insert(
-                key,
-                PartialMulti {
-                    streamed: false,
-                    key_id: part.key_id,
-                    salt: part.salt,
-                    parts: vec![part],
-                },
-            );
-            None
-        }
-        ChunkKind::Middle => {
-            if let Some(acc) = partials.get_mut(&key) {
-                let expected_idx = usize::try_from(part.part_idx);
-                if !acc.streamed
-                    && expected_idx == Ok(acc.parts.len())
-                    && acc.key_id == part.key_id
-                    && acc.salt == part.salt
-                {
-                    acc.parts.push(part);
-                } else {
-                    partials.remove(&key);
-                }
-            }
-            None
-        }
-        ChunkKind::Last => {
-            if let Some(mut acc) = partials.remove(&key) {
-                let expected_idx = usize::try_from(part.part_idx);
-                if !acc.streamed
-                    && expected_idx == Ok(acc.parts.len())
-                    && acc.key_id == part.key_id
-                    && acc.salt == part.salt
-                {
-                    acc.parts.push(part);
-                    let parts = acc.parts.clone();
-                    recovered.entry(cell).or_default().insert(
-                        part.commit_seq,
-                        RecoveredEntry {
-                            cell,
-                            head_epoch,
-                            commit_seq: part.commit_seq,
-                            key_id: acc.key_id,
-                            streamed: false,
-                            parts: acc.parts,
-                        },
-                    );
-                    return Some(parts);
-                }
-            }
-            None
-        }
-        ChunkKind::StreamPart => {
-            if part.part_idx == 0 {
-                partials.insert(
-                    key,
-                    PartialMulti {
-                        streamed: true,
-                        key_id: part.key_id,
-                        salt: part.salt,
-                        parts: vec![part],
-                    },
-                );
-            } else if let Some(acc) = partials.get_mut(&key) {
-                let expected_idx = usize::try_from(part.part_idx);
-                if acc.streamed
-                    && expected_idx == Ok(acc.parts.len())
-                    && acc.key_id == part.key_id
-                    && acc.salt == part.salt
-                {
-                    acc.parts.push(part);
-                } else {
-                    partials.remove(&key);
-                }
-            }
-            None
-        }
-        ChunkKind::StreamEnd => {
-            if part.part_idx == 0 {
-                partials.remove(&key);
-                let parts = vec![part];
-                recovered.entry(cell).or_default().insert(
-                    part.commit_seq,
-                    RecoveredEntry {
-                        cell,
-                        head_epoch,
-                        commit_seq: part.commit_seq,
-                        key_id: part.key_id,
-                        streamed: true,
-                        parts: parts.clone(),
-                    },
-                );
-                Some(parts)
-            } else if let Some(mut acc) = partials.remove(&key) {
-                let expected_idx = usize::try_from(part.part_idx);
-                if acc.streamed
-                    && expected_idx == Ok(acc.parts.len())
-                    && acc.key_id == part.key_id
-                    && acc.salt == part.salt
-                {
-                    acc.parts.push(part);
-                    let parts = acc.parts.clone();
-                    recovered.entry(cell).or_default().insert(
-                        part.commit_seq,
-                        RecoveredEntry {
-                            cell,
-                            head_epoch,
-                            commit_seq: part.commit_seq,
-                            key_id: acc.key_id,
-                            streamed: true,
-                            parts: acc.parts,
-                        },
-                    );
-                    return Some(parts);
-                }
-                None
-            } else {
-                None
-            }
-        }
-        ChunkKind::Reset => None,
-    }
-}
-
-/// Pins every segment referenced by `parts` for `cell` at `commit_seq.max(1)` so only completed
-/// commits and authenticated resets retain segments on startup (review 916 #5348, #5350).
-fn pin_parts_in_segments(
-    cell: CellId,
-    commit_seq: u64,
-    parts: &[RecoveredPart],
-    closed_segments: &mut VecDeque<ClosedSegment>,
-    current_seq: u64,
-    current_cells_max: &mut HashMap<CellId, u64>,
-) {
-    let pin_seq = commit_seq.max(1);
-    for part in parts {
-        if part.seg_seq == current_seq {
-            let slot = current_cells_max.entry(cell).or_insert(0);
-            *slot = (*slot).max(pin_seq);
-        } else if let Some(seg) = closed_segments.iter_mut().find(|s| s.seq == part.seg_seq) {
-            let slot = seg.cells_max_commit.entry(cell).or_insert(0);
-            *slot = (*slot).max(pin_seq);
-        }
-    }
+    closed_segments: VecDeque<u64>,
+    cells: Cells,
 }
 
 /// Probes sectors `(stop_sector + 1)..max_sectors` of the final WAL segment in bounded 1 MiB
@@ -2603,11 +2315,8 @@ async fn scan_segments(
         seg_headers.push((seq, hdr));
     }
 
-    let mut closed_segments: VecDeque<ClosedSegment> = VecDeque::new();
-    let mut recovered: HashMap<CellId, BTreeMap<u64, RecoveredEntry>> = HashMap::new();
-    let mut recovered_resets: HashMap<CellId, RecoveredPart> = HashMap::new();
-    let mut partials: BTreeMap<(CellId, u64, u64), PartialMulti> = BTreeMap::new();
-
+    let mut closed_segments: VecDeque<u64> = VecDeque::new();
+    let mut cells = Cells::default();
     let mut prev: Option<(u64, u64, u32)> = None;
     let mut last_batch_seq: u64 = 0;
 
@@ -2625,7 +2334,6 @@ async fn scan_segments(
 
         let mut sector: u64 = 1;
         let mut seg_last_crc: u32 = 0;
-        let mut cells_max_commit: HashMap<CellId, u64> = HashMap::new();
 
         while sector < cap_sector {
             let Some(offset_u64) = sector.checked_mul(SECTOR_SIZE as u64) else {
@@ -2751,38 +2459,7 @@ async fn scan_segments(
                     key_id: meta.key_id,
                     salt: meta.salt,
                 };
-                if meta.kind == ChunkKind::Reset {
-                    // Record the attachment boundary and clear post-reset replay state, while
-                    // pinning BOTH the reset segment AND all pre-reset segments until `opened()`
-                    // authenticates the reset tag under the cell's DEK (review 916 #5348, #5349).
-                    recovered.remove(&meta.cell);
-                    partials.retain(|k, _| k.0 != meta.cell);
-                    let slot = cells_max_commit.entry(meta.cell).or_insert(0);
-                    *slot = (*slot).max(meta.commit_seq.max(1));
-                    recovered_resets.insert(meta.cell, part);
-                    continue;
-                }
-
-                // Pin segments ONLY once a commit completes (`Full`, `Last`, `StreamEnd`) so
-                // interrupted partial multi-part/streamed commits never block FIFO reclamation on
-                // startup (review 916 #5350).
-                if let Some(completed_parts) = index_wal_part(
-                    meta.cell,
-                    meta.head_epoch,
-                    part,
-                    &mut partials,
-                    &mut recovered,
-                    true,
-                ) {
-                    pin_parts_in_segments(
-                        meta.cell,
-                        meta.commit_seq,
-                        &completed_parts,
-                        &mut closed_segments,
-                        seq,
-                        &mut cells_max_commit,
-                    );
-                }
+                cells.scanned(meta.cell, meta.head_epoch, part);
             }
         }
 
@@ -2809,21 +2486,21 @@ async fn scan_segments(
             .await?;
         }
 
-        closed_segments.push_back(ClosedSegment { seq, cells_max_commit });
+        closed_segments.push_back(seq);
         prev = Some((seq, sector, seg_last_crc));
     }
 
     let Some((last_seq, last_end_sector, last_crc)) = prev else {
         return Ok(None);
     };
+    cells.finish_scan();
     Ok(Some(ScannedWal {
         last_seq,
         last_end_sector,
         last_crc,
         last_batch_seq,
         closed_segments,
-        recovered,
-        recovered_resets,
+        cells,
     }))
 }
 
@@ -2889,7 +2566,7 @@ impl Drop for WalAppendGuard<'_> {
 
 /// RAII guard returned while [`WalHeadController`] remains in `AttachState::Detaching` after
 /// `writer.set_wal(None)` succeeded, keeping new WAL appends and reattachments blocked until
-/// [`PosixWal::release_cell_through`] finishes for the detached attachment (review 1036 #5665).
+/// `WalLease::release_cell_through` finishes for the detached attachment (review 1036 #5665).
 pub struct DetachReleaseGuard {
     ctrl: Arc<WalHeadController>,
 }
@@ -3159,7 +2836,7 @@ impl WalHeadController {
     }
 
     /// Like [`Self::maybe_detach`], but keeps `AttachState::Detaching` held via the returned
-    /// [`DetachReleaseGuard`] so the caller can run [`PosixWal::release_cell_through`] BEFORE
+    /// [`DetachReleaseGuard`] so the caller can run `WalLease::release_cell_through` BEFORE
     /// publishing `AttachState::Detached` and waking new WAL appenders/reattachments
     /// (review 1036 #5665).
     pub async fn maybe_detach_guard<B: Bucket>(
@@ -3232,7 +2909,7 @@ impl WalHeadController {
     /// every WAL commit, waiting for any in-flight attach/detach transition to settle first so
     /// another host can take the cell immediately without waiting for `Options::wal_detach_idle`
     /// (board 16921). Keeps `AttachState::Detaching` held via [`DetachReleaseGuard`] until the
-    /// caller completes [`PosixWal::release_cell_through`] (review 1036 #5665).
+    /// caller completes `WalLease::release_cell_through` (review 1036 #5665).
     pub async fn detach_if_caught_up_guard<B: Bucket>(
         self: &Arc<Self>,
         writer: &Writer<B>,

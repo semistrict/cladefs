@@ -1498,6 +1498,15 @@ fn open_by_connection(daemon: &Daemon, path: &Path) -> Option<Arc<OpenCell>> {
     }
 }
 
+#[cfg(madsim)]
+impl Daemon {
+    /// The live guest's writer, for exercising host barriers such as FUSE Local in MadSim.
+    pub fn open_writer(&self, cell: cladefs_core::CellId) -> Option<Arc<OpenCell>> {
+        let path = host_fs::may_block(|| self.cell_path(cell))?;
+        open_by_connection(self, &path)
+    }
+}
+
 /// A cell a VM process's opening makes, if there is none ([`open_cell_at`]).
 #[derive(Clone, Copy)]
 pub(super) struct New {
@@ -5974,7 +5983,7 @@ async fn drain_recovered_wal_cells(
                 log::info!("cladefsd: stopping POSIX WAL drainer early due to daemon drain");
                 return;
             }
-            if !wal.has_recovered(cell_id) {
+            if !wal.has_startup_entries(cell_id) {
                 continue;
             }
             let defer_drainer = (|| {
@@ -5988,12 +5997,35 @@ async fn drain_recovered_wal_cells(
                 retry.push(cell_id);
                 continue;
             }
-            // Read `<C>head` without holding any per-path `Hold` so slow object storage never
-            // stalls live guest opens with `EBUSY`. Before acting on the head (discarding OR
-            // replaying), acquire `Hold` on any local managed directory for `cell_id` and re-check
-            // `wal` state under `Hold` so this drainer can never discard live Ordered WAL entries
-            // out from under a concurrent `open_cell` that has already bumped `<C>head.epoch` in
-            // `head::take` but not yet reached WAL replay (board 16996).
+            // Read `<C>head` without holding `reserve_cell` or `Hold` (and without any artificial
+            // latency deadline) so slow or cross-region object storage never stalls live guest
+            // opens with `EBUSY` and never wedges WAL reclamation (board 17161, review 1095 #5821).
+            // Scoped per-cell and per-path watches prove that no concurrent `CreateCell`,
+            // foreground open, or other holder touched this cell while `<C>head` was in flight;
+            // once we acquire exclusive ownership below and confirm only our own reservation/hold
+            // ran, acting on `read` (including discard) is race-free.
+            let cell_watch = pool.watch_cell(cell_id);
+            if cell_watch.is_already_reserved() {
+                retry.push(cell_id);
+                continue;
+            }
+            let pool_probe = Arc::clone(&pool);
+            let existing_before = match blocking(move || pool_probe.find_cell(cell_id)).await {
+                Ok(found) => found,
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: POSIX WAL drainer scanning local disks for {cell_id}: {err}; \
+                         retrying"
+                    );
+                    retry.push(cell_id);
+                    continue;
+                }
+            };
+            let path_watch = existing_before.as_ref().map(|p| daemon.table.watch(cell_dir_key(p)));
+            if path_watch.as_ref().is_some_and(|w| w.is_already_active()) {
+                retry.push(cell_id);
+                continue;
+            }
             let read = match bucket_cell::head::read(&*bucket, cell_id).await {
                 Ok(read) => read,
                 Err(err) => {
@@ -6004,16 +6036,16 @@ async fn drain_recovered_wal_cells(
                     continue;
                 }
             };
-            let head = match read.head() {
-                Ok(Some(head)) => Some(head),
-                Ok(None) | Err(bucket_cell::Error::NoCell | bucket_cell::Error::Deleted) => None,
-                Err(err) => {
-                    log::warn!("cladefsd: POSIX WAL drainer reading head for {cell_id}: {err}");
-                    retry.push(cell_id);
-                    continue;
-                }
+            if !wal.has_startup_entries(cell_id) {
+                continue;
+            }
+            // Reserve before lookup, including when there is no directory to
+            // hold. CreateCell must not publish a new path while we decide
+            // whether to discard its only recovery evidence (board 17161).
+            let Ok(_reserved) = pool.reserve_cell(cell_id) else {
+                retry.push(cell_id);
+                continue;
             };
-
             // Check whether this cell already lives on a local managed disk of this host.
             // Preserve `find_cell` errors (e.g. degraded disk returning EIO) and retry rather than
             // staging a duplicate copy on another disk (review 899 #5293).
@@ -6029,20 +6061,48 @@ async fn drain_recovered_wal_cells(
                     continue;
                 }
             };
+            if existing != existing_before {
+                retry.push(cell_id);
+                continue;
+            }
             let existing_held = if let Some(path) = existing {
                 let Ok(held) =
-                    hold_within(daemon, &path, std::time::Duration::from_millis(100)).await
+                    hold_alone_within(daemon, &path, std::time::Duration::from_millis(100)).await
                 else {
                     retry.push(cell_id);
                     continue;
                 };
-                if !wal.has_recovered(cell_id) {
-                    drop(held);
+                if open_by_connection(daemon, &path).is_some() {
+                    retry.push(cell_id);
                     continue;
                 }
                 Some((path, held))
             } else {
                 None
+            };
+
+            // A foreground take or concurrent CreateCell may have advanced the head while we read
+            // `<C>head` unlocked; retry if anything other than our own reservation/hold touched
+            // this cell or its path (review 1095 #5821).
+            if !wal.has_startup_entries(cell_id) {
+                continue;
+            }
+            if !cell_watch.only_own_reservation()
+                || path_watch.as_ref().is_some_and(|w| !w.only_own_hold())
+            {
+                retry.push(cell_id);
+                continue;
+            }
+            drop(path_watch);
+            drop(cell_watch);
+            let head = match read.head() {
+                Ok(Some(head)) => Some(head),
+                Ok(None) | Err(bucket_cell::Error::NoCell | bucket_cell::Error::Deleted) => None,
+                Err(err) => {
+                    log::warn!("cladefsd: POSIX WAL drainer reading head for {cell_id}: {err}");
+                    retry.push(cell_id);
+                    continue;
+                }
             };
 
             let Some(head) = head else {
@@ -6100,22 +6160,7 @@ async fn drain_recovered_wal_cells(
                 true
             };
 
-            if let Some((path, held)) = existing_held {
-                if let Some(cell) = held.instance() {
-                    inspect(daemon, cell, |_| ());
-                    // Live writer already opened the cell and handles replay + upload + detach.
-                    drop(held);
-                    continue;
-                }
-                if open_by_connection(daemon, &path).is_some() {
-                    drop(held);
-                    continue;
-                }
-                if held.wait_closed_async(std::time::Duration::from_millis(100)).await.is_err() {
-                    drop(held);
-                    retry.push(cell_id);
-                    continue;
-                }
+            if let Some((path, _held)) = &existing_held {
                 if is_ordered_recoverable {
                     // Replay matching-epoch `Fsync::Ordered` WAL commits directly into the local
                     // cell's framed segments without taking `<C>head` or populating the part cache,
@@ -6123,17 +6168,13 @@ async fn drain_recovered_wal_cells(
                     // reclamation never stalls behind cells that are not reopened (review 1040
                     // #5683). If the local directory is absent or still marked `UNMADE` (e.g. a
                     // `DropCell` + `CreateCell` / `Ordered -> Fsync::Wal` upgrade crashed after
-                    // `head::take` before settling the replacement directory; review 1086), drop
+                    // `head::take` before settling the replacement directory; review 1086), keep
                     // `held` and fall through to the temporary-staging cold drain guarded by
                     // `require_ordered_lineage` instead of discarding the flushed commits.
-                    if !wal.has_recovered(cell_id) {
-                        drop(held);
-                        continue;
-                    }
                     let mut fall_through_to_cold_drain = false;
                     match cladefs_core::host_cell::drain_ordered_wal_local_on(
                         &daemon.host,
-                        &path,
+                        path,
                         Arc::clone(wal),
                     )
                     .await
@@ -6168,7 +6209,6 @@ async fn drain_recovered_wal_cells(
                             retry.push(cell_id);
                         }
                     }
-                    drop(held);
                     if !fall_through_to_cold_drain {
                         continue;
                     }
@@ -6178,7 +6218,7 @@ async fn drain_recovered_wal_cells(
                     // even when a local managed directory exists on this host (review 934 #5403).
                     let local_open = attached_detailed_for(
                         daemon,
-                        &path,
+                        path,
                         Some(cell_id),
                         Some(wal.id()),
                         async |keeping| {
@@ -6189,7 +6229,7 @@ async fn drain_recovered_wal_cells(
                             };
                             let opening =
                                 Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
-                            OpenCell::open_with(&path, opening).await
+                            OpenCell::open_with(path, opening).await
                         },
                     )
                     .await;
@@ -6227,7 +6267,6 @@ async fn drain_recovered_wal_cells(
                             retry.push(cell_id);
                         }
                     }
-                    drop(held);
                     continue;
                 }
             }
@@ -6239,15 +6278,13 @@ async fn drain_recovered_wal_cells(
             // own WAL volume), replay from `wal`, wait for cold upload, cleanly close (detaching
             // `Record::wal = None` or discarding the now-cold-durable Ordered WAL entries), then
             // remove the temp directory.
-            let Ok(_reserved) = pool.reserve_cell(cell_id) else {
-                // Concurrent CreateCell is already taking this cell.
-                retry.push(cell_id);
-                continue;
-            };
             let pool_recheck = Arc::clone(&pool);
             match blocking(move || pool_recheck.find_cell(cell_id)).await {
                 Ok(None) => {}
-                Ok(Some(found_path)) if is_ordered_recoverable => {
+                Ok(Some(found_path))
+                    if is_ordered_recoverable
+                        && existing_held.as_ref().is_some_and(|(path, _)| *path == found_path) =>
+                {
                     let local = Arc::clone(daemon.host.local());
                     match blocking(move || {
                         local_cell::unmade_marked_host_on(&local, &found_path).map_err(|err| {

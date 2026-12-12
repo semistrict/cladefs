@@ -1674,6 +1674,8 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// (relocation worker) so `host.uploaders` and `Stopped` only fire once every task holding
     /// the cell has dropped (board 14867, hotbed review 266 #1456).
     stop_token: std::sync::OnceLock<std::sync::Weak<RunningUploader>>,
+    /// Bound before replay, even when all earlier commits were released.
+    wal_lease: std::sync::OnceLock<crate::posix_wal::WalLease>,
     /// Per-cell 4-state `Record::wal` CAS controller (`Fsync::Wal`, board 16717).
     wal_head: std::sync::OnceLock<Arc<crate::posix_wal::WalHeadController>>,
     /// Serializes per-cell WAL capture drain + append submission so commits for one cell enter
@@ -1689,7 +1691,7 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// (review 899 #5305).
     wal_cold_floor: std::sync::atomic::AtomicU64,
     /// Mapping `(replay_end_local_epoch, max_wal_commit_seq)` recorded when startup WAL replay
-    /// replayed entries from a prior epoch so `PosixWal::release_cell_through` releases the
+    /// replayed entries from a prior epoch so `WalLease::release_cell_through` releases the
     /// original WAL sequence numbers once cold uploads acknowledge `replay_end_local_epoch`.
     replayed_wal_map: Mutex<Option<(u64, u64)>>,
     /// True once this cell has been opened in `Fsync::Wal` mode (from either `options.fsync` or
@@ -2979,6 +2981,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             pending_drops: Mutex::default(),
             settling: Mutex::default(),
             stop_token: std::sync::OnceLock::new(),
+            wal_lease: std::sync::OnceLock::new(),
             wal_head: std::sync::OnceLock::new(),
             wal_append_lock: futures::lock::Mutex::new(()),
             wal_synced_through: std::sync::atomic::AtomicU64::new(0),
@@ -2991,12 +2994,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         })
     }
 
-    /// Returns this cell's `CellId` for POSIX WAL operations, from either the born writer or the
-    /// unborn WAL context.
-    fn wal_cell_id(&self) -> Option<CellId> {
-        self.writer()
-            .map(|w| w.cell())
-            .or_else(|| self.unborn_wal_ctx.get().map(|(cid, _, _)| *cid))
+    async fn release_wal(&self, through: u64) {
+        if let Some(lease) = self.wal_lease.get() {
+            #[cfg(madsim)]
+            if let Some(cell) = self.cell.get() {
+                let cold = self.progress().head_acknowledged;
+                lease.observe_durable(if self.waits_for_wal() {
+                    cold
+                } else {
+                    cold.max(cell.local_durable())
+                });
+            }
+            lease.release_cell_through(through).await;
+        }
     }
 
     /// For `Fsync::Ordered` cells (`!waits_for_wal`), local framed segments already provide full
@@ -3006,17 +3016,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     async fn release_ordered_wal_if_locally_durable(&self) {
         if !self.waits_for_wal()
             && !self.options.require_ordered_lineage
-            && let Some(wal) = &self.options.wal
-            && let Some(cell_id) = self.wal_cell_id()
+            && self.wal_lease.get().is_some()
         {
             let release_seq = self.cell().local_durable().max(self.progress().head_acknowledged);
             if release_seq > 0 {
-                wal.release_cell_through(cell_id, release_seq).await;
+                self.release_wal(release_seq).await;
             }
         }
     }
 
-    /// Returns the WAL sequence number safe to release in `PosixWal::release_cell_through` once
+    /// Returns the WAL sequence number safe to release in `WalLease::release_cell_through` once
     /// cold object storage has acknowledged commits through `cold_acked` (or once local framing
     /// covers commits for `Fsync::Ordered` cells).
     ///
@@ -3026,6 +3035,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// and `Record::wal = None` still leaves cell `C` discoverable in `PosixWal::open` so the
     /// startup/reattach drainer always clears `<C>head.wal = None` (board 16717).
     fn wal_release_seq(&self, cold_acked: u64, keep_attached_sentinel: bool) -> Option<u64> {
+        self.wal_lease.get()?;
         // Temporary-staging cold drains (`require_ordered_lineage`) keep recovered WAL entries
         // pinned until `drain_recovered_wal_cells` confirms `wait_uploaded()` and discards them
         // explicitly (review 1086).
@@ -4165,9 +4175,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     cell.discard_wal_captures_through(through);
                     self.wal_durable_through
                         .fetch_max(through, std::sync::atomic::Ordering::AcqRel);
+                    #[cfg(madsim)]
+                    if let Some(lease) = self.wal_lease.get() {
+                        lease.observe_acked(through);
+                    }
                     cell.note_wal_durable(through);
                 } else {
                     cell.discard_wal_captures_through(through);
+                    #[cfg(madsim)]
+                    if let Some(lease) = self.wal_lease.get() {
+                        lease.observe_acked(through);
+                    }
                     cell.note_wal_durable(through);
                 }
                 Ok(())
@@ -4198,11 +4216,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 // Keep `AttachState::Detaching` held across `release_cell_through` via
                 // `_detach_guard` so no new attachment or `Reset` can race into the released
                 // replay sequence range (review 1031 #5655, review 1036 #5665).
-                if let Some(wal) = &self.options.wal
-                    && let Some(release_seq) = self.wal_release_seq(cold_acked, false)
+                if let Some(release_seq) = self.wal_release_seq(cold_acked, false)
                     && release_seq > 0
                 {
-                    wal.release_cell_through(self.cell().description().cell, release_seq).await;
+                    self.release_wal(release_seq).await;
                 }
                 Ok(())
             }
@@ -4954,10 +4971,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 }
                             };
                             if detached
-                                && let Some(wal) = &self.options.wal
                                 && let Some(release_seq) = self.wal_release_seq(cold_acked, false)
                             {
-                                wal.release_cell_through(writer.cell(), release_seq).await;
+                                self.release_wal(release_seq).await;
                             }
                         }
                         // cladefs: having uploaded nothing, nor checkpointed (nor relocated,
@@ -5256,17 +5272,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             if acked.is_ok() {
                                 let cold_acked = self.progress().head_acknowledged;
                                 self.cell().discard_wal_captures_through(cold_acked);
+                                #[cfg(madsim)]
+                                if let Some(lease) = self.wal_lease.get() {
+                                    lease.observe_durable(cold_acked);
+                                }
                                 let pinned = if let Some(wal_head) = self.wal_head.get() {
                                     wal_head.note_cold_acked(cold_acked);
                                     wal_head.keeps_wal_pinned()
                                 } else {
                                     false
                                 };
-                                if let Some(wal) = &self.options.wal
-                                    && let Some(release_seq) =
-                                        self.wal_release_seq(cold_acked, pinned)
+                                if let Some(release_seq) = self.wal_release_seq(cold_acked, pinned)
                                 {
-                                    wal.release_cell_through(writer.cell(), release_seq).await;
+                                    self.release_wal(release_seq).await;
                                 }
                             }
                             // A checkpoint every so many acknowledged segments, after the commits
@@ -5339,12 +5357,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             // Keep `AttachState::Detaching` held via `_detach_guard` until
                             // `release_cell_through` completes so no new WAL attachment can race
                             // with releasing a replayed sequence range (review 1036 #5665).
-                            if let Some(wal) = &self.options.wal {
+                            if self.wal_lease.get().is_some() {
                                 let cold_acked = self.progress().head_acknowledged;
                                 if let Some(release_seq) = self.wal_release_seq(cold_acked, false)
                                     && release_seq > 0
                                 {
-                                    wal.release_cell_through(writer.cell(), release_seq).await;
+                                    self.release_wal(release_seq).await;
                                 }
                             }
                             Ok(())
@@ -6262,6 +6280,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // OnceLock: initialized once when the unborn cell opens.
         let _ = self.wal_head.set(Arc::new(crate::posix_wal::WalHeadController::new(None, 0, 0)));
         if use_posix_wal {
+            let wal = self.options.wal.as_ref().expect("use_posix_wal requires a WAL");
+            assert!(self.wal_lease.set(wal.open_cell(cell, unborn.head.epoch)).is_ok());
             // OnceLock: initialized once when the unborn cell opens.
             let _ = self.unborn_wal_ctx.set((cell, unborn.head.epoch, keys.clone()));
             let local_epoch = open_cell
@@ -6582,6 +6602,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
         if let Some(wal) = &self.options.wal {
             let cell_id = writer.cell();
+            assert!(self.wal_lease.set(wal.open_cell(cell_id, writer.epoch())).is_ok());
+            let lease = self.wal_lease.get().expect("installed above");
             if head_wal == Some(wal.id()) {
                 let entries = wal.recovered_entries(cell_id);
                 let ring_view = keys.of(cell_id.id);
@@ -6597,7 +6619,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // segments strictly older than `reset_part.seg_seq` are safe to reclaim while
                     // `reset_part.seg_seq` remains pinned until cold catch-up (review 916 #5348,
                     // #5349).
-                    wal.mark_reset_verified(cell_id, reset_part).await;
+                    lease.mark_reset_verified(reset_part).await;
                     max_wal_seq = max_wal_seq.max(reset_part.commit_seq);
                 }
                 let mut authenticated_local_seqs: BTreeSet<u64> = BTreeSet::new();
@@ -6694,7 +6716,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         Ok(Some((_swapped, _detach_guard))) => {
                             let release_seq = cold_acked.max(max_wal_seq);
                             if release_seq > 0 {
-                                wal.release_cell_through(cell_id, release_seq).await;
+                                self.release_wal(release_seq).await;
                             }
                             wal.discard_recovered_cell(cell_id).await;
                         }
@@ -6782,7 +6804,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 // `wait_uploaded()`). When `replayed_count == 0`, cold storage already holds
                 // every commit so discarding immediately is safe (review 1086).
                 if replayed_count == 0 || !self.options.require_ordered_lineage {
-                    wal.discard_cell_on_open(cell_id).await;
+                    lease.discard_cell_on_open().await;
                 }
             } else if head_wal.is_none() && wal.has_recovered(cell_id) {
                 // `<C>head.wal == None` with no matching Ordered recovery lineage: entries on disk
@@ -6794,7 +6816,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     "cladefs: discarding stale POSIX WAL entries for cell {cell_id} (head.wal is \
                      None)"
                 );
-                wal.discard_cell_on_open(cell_id).await;
+                lease.discard_cell_on_open().await;
             }
         }
 
