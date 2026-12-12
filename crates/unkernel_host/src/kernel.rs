@@ -582,6 +582,7 @@ fn run_vm_thread(
                         && !cache.used_cache
                         && !cache.saved
                         && cache_save_thread.is_none()
+                        // Compiled V8 artifacts live outside the simulation.
                         && !cache.path.exists()
                     {
                         match module.serialize() {

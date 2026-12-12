@@ -257,7 +257,6 @@ def outside_the_seam(path, text):
 # `Path` asks the file system itself.
 OFF_HOST_FS = re.compile(r"\bstd::fs\b|\bstd::os::unix::fs::(FileExt|MetadataExt|OpenOptionsExt)\b|"
                          r"\.(exists|canonicalize|try_exists)\(\)")
-OFF_HOST_FS_CRATES = ("crates/cladefs/src/", "crates/cladefs_core/src/", "crates/cladefs_fs/src/", "crates/cladefs_wire/src/", "crates/cladefsd/src/", "crates/local_cell/src/", "crates/bucket_cell/src/")
 # The files whose reading or writing of the host's file system is outside the simulation as a
 # whole (doc-24): the VM sockets and a VM process's client, procfs, a VM process's memory
 # backend (its userfaultfd, pagemap, pidfd and socket, none built under madsim), the image an import
@@ -281,7 +280,9 @@ def off_host_fs(path, text):
     simulation, or its file is (OFF_HOST_FS_FILES). Its tests aside, a file's test module and what
     follows it among them."""
     posix = path.as_posix()
-    if not any(crate in posix for crate in OFF_HOST_FS_CRATES) \
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    # host_fs itself implements the disk seam.
+    if crate is None or crate[1] == "host_fs" or crate[1] not in simulated_crates() \
             or any(file in posix for file in OFF_HOST_FS_FILES) \
             or posix.endswith("/tests.rs") or "/tests/" in posix:
         return

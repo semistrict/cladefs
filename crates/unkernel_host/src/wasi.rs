@@ -698,6 +698,7 @@ fn fill_random(dst: &mut [u8]) -> std::io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         use std::io::Read as _;
+        // The WASI entropy device lives outside the simulation.
         let mut f = std::fs::File::open("/dev/urandom")?;
         f.read_exact(dst)
     }

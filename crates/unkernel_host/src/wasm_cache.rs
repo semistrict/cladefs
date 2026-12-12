@@ -33,6 +33,7 @@
 
 use sha2::{Digest as _, Sha256};
 use std::collections::hash_map::RandomState;
+// Compiled V8 artifacts live outside the simulation.
 use std::fs::OpenOptions;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write as _};
@@ -136,11 +137,13 @@ pub fn decode(
 /// or mismatch.
 pub fn load(path: &Path, expected_key: WasmCacheKey, expected_v8_version: &str) -> Option<Vec<u8>> {
     // Rebuildable host cache file; missing/unreadable/oversized simply falls back to compiling.
+    // Compiled V8 artifacts live outside the simulation.
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_CACHE_FILE_BYTES {
         return None;
     }
     // An unreadable or invalid compiled artifact is not a usable cache entry.
+    // Compiled V8 artifacts live outside the simulation.
     let bytes = std::fs::read(path).ok()?;
     decode(&bytes, expected_key, expected_v8_version)
 }
@@ -163,6 +166,7 @@ fn random_u64() -> u64 {
     h.finish()
 }
 
+// Compiled V8 artifacts live outside the simulation.
 fn create_unique_tmp(parent: &Path, file_name: &str) -> io::Result<(PathBuf, std::fs::File)> {
     const MAX_ATTEMPTS: usize = 32;
     let pid = std::process::id();
@@ -174,6 +178,7 @@ fn create_unique_tmp(parent: &Path, file_name: &str) -> io::Result<(PathBuf, std
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
+            // Compiled V8 artifacts live outside the simulation.
             use std::os::unix::fs::OpenOptionsExt as _;
             // Never create a world-writable native-code cache even when callers clear umask(0).
             opts.mode(0o644);
@@ -202,6 +207,7 @@ pub fn save(path: &Path, key: WasmCacheKey, v8_version: &str, payload: &[u8]) ->
     let encoded = encode(key, v8_version, payload)?;
     let parent =
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    // Compiled V8 artifacts live outside the simulation.
     std::fs::create_dir_all(parent)?;
     let file_name = path
         .file_name()
@@ -214,12 +220,15 @@ pub fn save(path: &Path, key: WasmCacheKey, v8_version: &str, payload: &[u8]) ->
     })();
     if let Err(err) = write_res {
         // Best-effort cleanup of partial temp file before returning write/fsync error.
+        // Compiled V8 artifacts live outside the simulation.
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
     drop(f);
+    // Compiled V8 artifacts live outside the simulation.
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         // Best-effort cleanup of temp file before returning rename error.
+        // Compiled V8 artifacts live outside the simulation.
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }

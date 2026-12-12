@@ -49,8 +49,7 @@ std::thread::spawn(f);
                     self.assertIn(crate, simulated)
                 expected = {"mixed-orderings", "bytes-copied", "unbounded-semaphore",
                             "silent-fallback", "process-wide-static", "unseeded-rand"}
-                if crate in {"cladefsd", "cladefs_core", "cladefs_wire"}:
-                    expected.add("off-host-fs")
+                expected.add("off-host-fs")
                 if crate == "cladefs_core":
                     expected.add("async-host-fs")
                 if crate == "cladefsd":
