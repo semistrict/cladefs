@@ -986,6 +986,7 @@ impl ExternalDaxState {
         W: FnMut(u64, &[u8]) -> Result<()>,
         F: FnMut() -> Result<()>,
     {
+        let stage = self.stage.get().context("GoferCustomStage not attached")?;
         let disk_size = self.disk_size;
         scratch.clear();
         let had_pending = !pending_dirty.is_empty();
@@ -999,9 +1000,6 @@ impl ExternalDaxState {
                     }
                 }
             }
-            if pending_dirty.is_empty() {
-                return Ok(());
-            }
             scratch.extend(pending_dirty.iter().copied());
         } else {
             for &pfn in new_pfns {
@@ -1013,15 +1011,17 @@ impl ExternalDaxState {
                     }
                 }
             }
-            if scratch.is_empty() {
-                return Ok(());
-            }
             scratch.sort_unstable();
             scratch.dedup();
         }
+        if scratch.is_empty() {
+            // `revoke_all_mappings_locked` zeroes `state_table`, turning
+            // uncommitted dirty pages into an empty V8 report. Fail closed if
+            // the stage was already detached or revoked.
+            return stage.note_private_disk_pages(self, &[]);
+        }
 
         let io_res = (|| -> Result<()> {
-            let stage = self.stage.get().context("GoferCustomStage not attached")?;
             let mut idx = 0;
             while idx < scratch.len() {
                 let start_off = scratch[idx];
@@ -2173,6 +2173,7 @@ mod tests {
         unsafe { ptr::write_bytes(base_ptr.add(host_ps as usize), 0x51, host_ps as usize) };
         state.set_host_page_clean(host_ps);
         state.set_host_page_clean(3 * host_ps);
+        state.state_table[(3 * host_ps / DAX_PAGE_SIZE) as usize].store(2, Ordering::Release);
         state.set_host_page_clean(10 * host_ps);
         {
             let mut st = stage.state.lock().unwrap();
@@ -2214,6 +2215,19 @@ mod tests {
             || panic!("retry flushed a released mapping"),
         );
         assert!(retry.is_err());
+        // After revocation zeroes `state_table`, V8's `RearmDirtyLocked` reports
+        // 0 dirty PFNs; an empty commit must still fail closed rather than
+        // confirming durability over dropped dirty writes.
+        pending.clear();
+        let empty_after_revoke = state.commit_dirty_pages_with(
+            &mut pending,
+            &[],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            |_, _| panic!("empty commit after revocation must not write"),
+            || panic!("empty commit after revocation must not flush"),
+        );
+        assert!(empty_after_revoke.is_err());
         drop(pending);
 
         assert!(!state.is_host_page_mapped(host_ps));
