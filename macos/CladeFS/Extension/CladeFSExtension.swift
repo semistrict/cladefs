@@ -106,12 +106,12 @@ final class CladeFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         let containerID = FSContainerIdentifier(uuid: UUID())
         if let pathRes = resource as? FSPathURLResource {
             let name = pathRes.url.deletingPathExtension().lastPathComponent
-            replyHandler(.usable(name: name.isEmpty ? "CladeFS" : name, containerID: containerID), nil)
+            replyHandler(.usable(name: name.isEmpty ? "Linux Disk" : name, containerID: containerID), nil)
             return
         }
         if let urlRes = resource as? FSGenericURLResource {
             let name = urlRes.url.lastPathComponent
-            replyHandler(.usable(name: name.isEmpty ? "CladeFS" : name, containerID: containerID), nil)
+            replyHandler(.usable(name: name.isEmpty ? "Linux Disk" : name, containerID: containerID), nil)
             return
         }
         if let blockRes = resource as? FSBlockDeviceResource {
@@ -155,7 +155,7 @@ final class CladeFSUnaryFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         let jitOk = probeMapJit()
         logger.notice("loadResource jit=\(jitOk) options=\(options.taskOptions.joined(separator: " "), privacy: .public)")
 
-        var volName = "CladeFS"
+        var volName = "Linux Disk"
         if let pathRes = resource as? FSPathURLResource {
             let name = pathRes.url.deletingPathExtension().lastPathComponent
             if !name.isEmpty { volName = name }
@@ -234,9 +234,9 @@ func mountCladeFSResource(
     var errCode: Int32 = EIO
     var handle: OpaquePointer?
 
-    artifacts.kernel.withCString { kPtr in
-        artifacts.lisafsd.withCString { lPtr in
-            artifacts.cache.withCString { cPtr in
+    try artifacts.kernel.withCString { kPtr in
+        try artifacts.lisafsd.withCString { lPtr in
+            try artifacts.cache.withCString { cPtr in
                 var cfg = CladefsMountConfig(
                     kernel_path: kPtr,
                     lisafsd_path: lPtr,
@@ -279,8 +279,16 @@ func mountCladeFSResource(
                             cfg.read_only = true
                         }
                     }
-                    handle = targetStr.withCString { targetPtr in
-                        cladefs_fskit_mount_target(targetPtr, &cfg, &errBuf, errBuf.count)
+                    if targetStr == url.path {
+                        handle = try GuestTools.withMountGuest(image: url, guest: artifacts.lisafsd) { path in
+                            path.withCString { guest in
+                                var local = cfg
+                                local.lisafsd_path = guest
+                                return cladefs_fskit_mount_target(targetStr, &local, &errBuf, errBuf.count)
+                            }
+                        }
+                    } else {
+                        handle = cladefs_fskit_mount_target(targetStr, &cfg, &errBuf, errBuf.count)
                     }
                 } else if let urlRes = resource as? FSGenericURLResource {
                     let urlStr = urlRes.url.absoluteString
@@ -330,7 +338,7 @@ func mountCladeFSResource(
         throw NSError(
             domain: NSPOSIXErrorDomain,
             code: Int(errCode),
-            userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to mount CladeFS volume" : msg]
+            userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "Failed to mount volume" : msg]
         )
     }
     return rawHandle

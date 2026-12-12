@@ -5,6 +5,7 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
 load(
     "//tools/bazel:rust.bzl",
+    "cladefs_rust_binary",
     "cladefs_rust_library",
     "cladefs_rust_shared_library",
     "cladefs_rust_test",
@@ -38,7 +39,18 @@ _DEPS = [
     "//crates/v8_wasm",
 ] + all_crate_deps(normal = True)
 
-_SRCS = glob(["src/**/*.rs"])
+cladefs_rust_binary(
+    name = "cladefs-setup",
+    srcs = ["src/config_dir.rs", "src/setup.rs"],
+    crate_root = "src/setup.rs",
+    deps = [
+        "//crates/cladefs_config",
+        "//crates/cladefs_core",
+        "@crates//:anyhow",
+    ],
+)
+
+_SRCS = glob(["src/**/*.rs"], exclude = ["src/setup.rs"])
 _COMPILE_DATA = ["src/xfs_seed.bin"]
 
 cladefs_rust_library(

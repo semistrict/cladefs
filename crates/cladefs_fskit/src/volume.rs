@@ -101,7 +101,7 @@ const LINUX_USER_XATTR_PREFIX: &[u8] = b"user.";
 pub struct MountConfig {
     /// Path to `unkernel.wasm` (Linux 7.3 Wasm64 kernel).
     pub kernel_path: PathBuf,
-    /// Path to static `aarch64` Linux `cladefs-lisafsd` binary (used as PID 1 `/init`).
+    /// Static Linux PID 1 executable, or a private initramfs tree with that executable as `init`.
     pub lisafsd_path: PathBuf,
     /// Optional on-disk V8 compiled Wasm module cache file for ~90ms warm boots.
     pub wasm_cache_path: Option<PathBuf>,
@@ -246,15 +246,46 @@ fn validate_aarch64_elf(bytes: &[u8], path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Builds the minimal PID-1 `newc` CPIO initramfs containing only `/dev`, `/proc`, `/mnt/cell`,
-/// and `/init` (`cladefs-lisafsd`).
-fn build_pid1_initrd(lisafsd_bytes: &[u8]) -> Result<Vec<u8>> {
+/// Plain mounts need only PID 1. Tool boots include a small, host-prepared tree.
+/// Never resolve a path from the image or unpack a package into the host filesystem here.
+fn build_pid1_initrd(path: &Path, probe: &[u8], read_only: bool) -> Result<Vec<u8>> {
+    let tree = path.metadata()?.is_dir();
+    let executable = if tree { path.join("init") } else { path.to_owned() };
+    let init = std::fs::read(&executable)
+        .with_context(|| format!("reading lisafsd {}", executable.display()))?;
+    validate_aarch64_elf(&init, &executable)?;
     let mut cpio = CpioBuilder::new();
-    cpio.add_dir("dev", 0o755)?;
-    cpio.add_dir("proc", 0o755)?;
-    cpio.add_dir("mnt", 0o755)?;
-    cpio.add_dir("mnt/cell", 0o755)?;
-    cpio.add_file("init", 0o755, lisafsd_bytes)?;
+    for dir in ["dev", "proc", "mnt", "mnt/cell"] {
+        cpio.add_dir(dir, 0o755)?;
+    }
+    cpio.add_file("init", 0o755, &init)?;
+    if tree {
+        let mut remaining = 16_usize << 20;
+        for dir in ["tools", "lib", "etc"] {
+            cpio.add_dir(dir, 0o755)?;
+            for entry in std::fs::read_dir(path.join(dir))? {
+                let entry = entry?;
+                ensure!(entry.file_type()?.is_file(), "expected regular guest file");
+                let name = entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("invalid guest filename"))?;
+                let mut data = Vec::new();
+                std::fs::File::open(entry.path())?
+                    .take(remaining as u64 + 1)
+                    .read_to_end(&mut data)?;
+                remaining =
+                    remaining.checked_sub(data.len()).context("guest tools exceed 16 MiB")?;
+                if dir == "tools" && name == "request" && data != b"ntfs-3g" {
+                    ensure!(
+                        !read_only && probe.iter().all(|b| *b == 0),
+                        "formatter requires a fresh writable image"
+                    );
+                }
+                cpio.add_file(&format!("{dir}/{name}"), 0o755, &data)?;
+            }
+        }
+    }
     Ok(cpio.finish())
 }
 
@@ -573,10 +604,7 @@ impl MountedVolume {
         backing.read_at(0, &mut probe).context("probing initial 4 KiB block of backing device")?;
         let kernel_bytes = std::fs::read(&config.kernel_path)
             .with_context(|| format!("reading kernel {}", config.kernel_path.display()))?;
-        let lisafsd_bytes = std::fs::read(&config.lisafsd_path)
-            .with_context(|| format!("reading lisafsd {}", config.lisafsd_path.display()))?;
-        validate_aarch64_elf(&lisafsd_bytes, &config.lisafsd_path)?;
-        let initrd = build_pid1_initrd(&lisafsd_bytes)?;
+        let initrd = build_pid1_initrd(&config.lisafsd_path, &probe, read_only)?;
 
         let vsock_port = DEFAULT_VSOCK_PORT;
         let ready_needle = format!("cladefs-lisafsd: ready vsock:{vsock_port}");
@@ -584,8 +612,12 @@ impl MountedVolume {
 
         let ro_flag = if read_only { " --read-only" } else { "" };
         let init_flag = if config.grow_xfs && !read_only { "--init-xfs" } else { "--init-dev" };
+        let owner = match backing.image_owner() {
+            Some((uid, gid)) => format!(" --image-owner {uid}:{gid}"),
+            None => String::new(),
+        };
         let cmdline = format!(
-            "console=hvc0 quiet rdinit=/init -- {init_flag} /dev/wda --root /mnt/cell --vsock {vsock_port}{ro_flag}"
+            "console=hvc0 quiet rdinit=/init -- {init_flag} /dev/wda --root /mnt/cell --vsock {vsock_port}{ro_flag}{owner}"
         );
 
         let disk = BackingBlockDisk { backing, read_only };

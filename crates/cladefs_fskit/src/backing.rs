@@ -17,7 +17,7 @@ use extent_device::DeviceHolder;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use unkernel_host::DAX_PAGE_SIZE;
@@ -237,6 +237,11 @@ pub trait BlockBacking: Send + Sync + 'static {
     /// Whether writes are disallowed.
     fn read_only(&self) -> bool;
 
+    /// Local image owner for filesystems with a single mount-wide uid and gid.
+    fn image_owner(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Reads exactly `buf.len()` bytes starting at `offset` (zero-filling any tail past EOF).
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
 
@@ -254,6 +259,7 @@ pub trait BlockBacking: Send + Sync + 'static {
 
 /// Local disk image file backing (`.img`, `.ext4`, `.xfs`, `.erofs`, etc.).
 pub struct FileBacking {
+    owner: (u32, u32),
     file: File,
     size: u64,
     read_only: bool,
@@ -274,11 +280,15 @@ impl FileBacking {
             "disk image {} is smaller than 4 KiB ({size} bytes)",
             path.display()
         );
-        Ok(Self { file, size, read_only })
+        Ok(Self { file, size, read_only, owner: (meta.uid(), meta.gid()) })
     }
 }
 
 impl BlockBacking for FileBacking {
+    fn image_owner(&self) -> Option<(u32, u32)> {
+        Some(self.owner)
+    }
+
     fn disk_size(&self) -> u64 {
         self.size
     }

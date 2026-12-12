@@ -7,6 +7,9 @@
 //! Usage:
 //!   `cladefs-lisafsd --root DIR (--vsock PORT | --unix PATH | --tcp ADDR) [--read-only] [--shared-session]`
 
+#[cfg(target_os = "linux")]
+mod tools;
+
 #[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("cladefs-lisafsd is supported on Linux only");
@@ -55,6 +58,7 @@ fn main() {
     let mut init_ficlones: Vec<(String, String)> = Vec::new();
     let mut listen: Option<Listen> = None;
     let mut read_only = false;
+    let mut owner = None;
     let mut shared_session = false;
 
     let mut args = std::env::args().skip(1);
@@ -75,6 +79,14 @@ fn main() {
                     args.next()
                         .map(PathBuf::from)
                         .unwrap_or_else(|| usage("missing --init-dev DEV")),
+                ));
+            }
+            "--image-owner" => {
+                let spec = args.next().unwrap_or_else(|| usage("missing image owner"));
+                let (uid, gid) = spec.split_once(':').unwrap_or_else(|| usage("expected uid:gid"));
+                owner = Some((
+                    uid.parse().unwrap_or_else(|_| usage("invalid uid")),
+                    gid.parse().unwrap_or_else(|_| usage("invalid gid")),
                 ));
             }
             "--grow-xfs" => {
@@ -133,32 +145,26 @@ fn main() {
         usage("--ficlone requires writable --init-xfs");
     }
 
-    match &init_mount {
-        Some(InitMount::Xfs(dev)) => {
-            if let Err(err) = mount_init_dev(dev, &root_path, read_only, true) {
-                eprintln!(
-                    "cladefs-lisafsd: init-xfs {} -> {}: {err}",
-                    dev.display(),
-                    root_path.display()
-                );
-                std::process::exit(1);
-            }
+    let driver = match &init_mount {
+        Some(InitMount::Xfs(dev) | InitMount::Auto(dev)) => {
+            let xfs_only = matches!(init_mount, Some(InitMount::Xfs(_)));
+            let driver = mount_init_dev(dev, &root_path, read_only, xfs_only, owner)
+                .unwrap_or_else(|err| {
+                    let mode = if xfs_only { "init-xfs" } else { "init-dev" };
+                    eprintln!(
+                        "cladefs-lisafsd: {mode} {} -> {}: {err}",
+                        dev.display(),
+                        root_path.display()
+                    );
+                    std::process::exit(1);
+                });
             for (src_name, dst_name) in &init_ficlones {
                 if let Err(err) = ficlone_in_root(&root_path, src_name, dst_name) {
                     eprintln!("cladefs-lisafsd: ficlone {src_name} -> {dst_name}: {err}");
                     std::process::exit(1);
                 }
             }
-        }
-        Some(InitMount::Auto(dev)) => {
-            if let Err(err) = mount_init_dev(dev, &root_path, read_only, false) {
-                eprintln!(
-                    "cladefs-lisafsd: init-dev {} -> {}: {err}",
-                    dev.display(),
-                    root_path.display()
-                );
-                std::process::exit(1);
-            }
+            driver
         }
         None => {
             if let Some(dev) = &grow_xfs
@@ -172,8 +178,9 @@ fn main() {
                 );
                 std::process::exit(1);
             }
+            None
         }
-    }
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     install_signal_handlers(Arc::clone(&stop));
@@ -229,7 +236,7 @@ fn main() {
     };
 
     // Move our sole `Arc<ExportRoot>` into `serve_listener_with_shutdown` so every open FD under
-    // `root_path` is closed before `unmount_init_xfs` runs below.
+    // `root_path` is closed before `unmount_init_dev` runs below.
     let responder = match serve_listener_with_shutdown(listener_fd, export, Arc::clone(&stop)) {
         Ok(r) => r,
         Err(err) => {
@@ -239,7 +246,7 @@ fn main() {
     };
 
     if init_mount.is_some() {
-        let umount_res = unmount_init_xfs(&root_path);
+        let umount_res = unmount_init_dev(&root_path).and_then(|()| tools::finish(driver));
         if let Err(errno) = umount_res {
             eprintln!(
                 "cladefs-lisafsd: umount {} failed: {}",
@@ -278,7 +285,8 @@ fn mount_init_dev(
     target: &std::path::Path,
     read_only: bool,
     xfs_only: bool,
-) -> std::io::Result<()> {
+    owner: Option<(u32, u32)>,
+) -> std::io::Result<Option<std::process::Child>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -343,6 +351,18 @@ fn mount_init_dev(
     }
 
     std::fs::create_dir_all(target)?;
+    if !xfs_only
+        && std::process::id() == 1
+        && std::path::Path::new("/tools").try_exists()?
+        && let Some(driver) = tools::prepare(
+            dev,
+            target,
+            read_only,
+            owner.ok_or_else(|| std::io::Error::other("guest tools require a local image"))?,
+        )?
+    {
+        return Ok(Some(driver));
+    }
     let src = CString::new(dev.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
     let dst = CString::new(target.as_os_str().as_bytes())
@@ -389,6 +409,16 @@ fn mount_init_dev(
     let mut last_err = std::io::Error::from_raw_os_error(libc::EINVAL);
     for &(fs, opts_str, force_ro) in attempts {
         let fstype = CString::new(fs).unwrap();
+        // FAT variants cannot chown individual files. Match the owner FSKit
+        // supplies on create, including when the image is opened again.
+        let mount_owner;
+        let opts_str = match (fs, owner) {
+            ("vfat" | "exfat", Some((uid, gid))) => {
+                mount_owner = format!("uid={uid},gid={gid}");
+                mount_owner.as_str()
+            }
+            _ => opts_str,
+        };
         let opts = CString::new(opts_str).unwrap();
         let flags = if force_ro { base_flags | libc::MS_RDONLY } else { base_flags };
         let data_ptr = if opts_str.is_empty() { std::ptr::null() } else { opts.as_ptr().cast() };
@@ -401,7 +431,7 @@ fn mount_init_dev(
             if xfs_only && fs == "xfs" && !read_only && !force_ro {
                 grow_xfs_to_device(dev, target)?;
             }
-            return Ok(());
+            return Ok(None);
         }
         last_err = std::io::Error::last_os_error();
     }
@@ -573,7 +603,7 @@ fn ficlone_in_root(root: &std::path::Path, src_name: &str, dst_name: &str) -> st
 }
 
 #[cfg(target_os = "linux")]
-fn unmount_init_xfs(target: &std::path::Path) -> Result<(), i32> {
+fn unmount_init_dev(target: &std::path::Path) -> Result<(), i32> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
 

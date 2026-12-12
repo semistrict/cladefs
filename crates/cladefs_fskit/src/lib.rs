@@ -10,6 +10,7 @@
 //! with zero VM hypervisor and zero kernel extensions.
 
 pub mod backing;
+mod config_dir;
 pub mod daemon;
 pub mod errno;
 pub mod ffi;

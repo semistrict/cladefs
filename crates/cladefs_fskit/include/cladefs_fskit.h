@@ -35,7 +35,7 @@ enum {
 
 typedef struct CladefsMountConfig {
     const char *kernel_path;
-    const char *lisafsd_path;
+    const char *lisafsd_path; // PID 1 executable or private guest tree (init, tools, lib, etc)
     const char *wasm_cache_path; // nullable
     uint64_t memory_mib;         // 0 => default (256 MiB)
     bool read_only;

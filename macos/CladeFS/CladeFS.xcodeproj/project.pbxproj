@@ -17,6 +17,14 @@
 		AA0000080000000000000001 /* cladefs-lisafsd in Resources */ = {isa = PBXBuildFile; fileRef = BB0000080000000000000001 /* cladefs-lisafsd */; };
 		AA0000090000000000000001 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = BB0000090000000000000001 /* AppIcon.icns */; };
 		AA0000120000000000000001 /* libcladefs_fskit.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000060000000000000001 /* libcladefs_fskit.dylib */; };
+		AA0000130000000000000001 /* BucketSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000130000000000000001; };
+		AA0000160000000000000001 /* DiskImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000160000000000000001; };
+		AA0000170000000000000001 /* GuestTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000170000000000000001; };
+		AC0000170000000000000001 /* GuestTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000170000000000000001; };
+		AA0000180000000000000001 /* GuestCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000180000000000000001; };
+		AC0000180000000000000001 /* GuestCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000180000000000000001; };
+		AA0000150000000000000001 /* SetupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000150000000000000001; };
+		AA0000140000000000000001 /* cladefs-setup in Helpers */ = {isa = PBXBuildFile; fileRef = BB0000140000000000000001; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -52,6 +60,15 @@
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		DD0000030000000000000001 /* Embed Helpers */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 6;
+			files = (AA0000140000000000000001 /* cladefs-setup in Helpers */, );
+			name = "Embed Helpers";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
@@ -64,6 +81,12 @@
 		BB0000070000000000000001 /* unkernel.wasm */ = {isa = PBXFileReference; lastKnownFileType = file; path = staged/unkernel.wasm; sourceTree = "<group>"; };
 		BB0000080000000000000001 /* cladefs-lisafsd */ = {isa = PBXFileReference; lastKnownFileType = file; path = staged/cladefs-lisafsd; sourceTree = "<group>"; };
 		BB0000090000000000000001 /* AppIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = App/AppIcon.icns; sourceTree = "<group>"; };
+		BB0000130000000000000001 /* BucketSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/BucketSetup.swift; sourceTree = "<group>"; };
+		BB0000160000000000000001 /* DiskImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/DiskImage.swift; sourceTree = "<group>"; };
+		BB0000170000000000000001 /* GuestTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestTools.swift; sourceTree = "<group>"; };
+		BB0000180000000000000001 /* GuestCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestCatalog.swift; sourceTree = "<group>"; };
+		BB0000150000000000000001 /* SetupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/SetupTests.swift; sourceTree = "<group>"; };
+		BB0000140000000000000001 /* cladefs-setup */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.executable"; path = staged/cladefs-setup; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -90,6 +113,12 @@
 			isa = PBXGroup;
 			children = (
 				BB0000010000000000000001 /* CladeFSApp.swift */,
+				BB0000130000000000000001 /* BucketSetup.swift */,
+				BB0000160000000000000001 /* DiskImage.swift */,
+				BB0000170000000000000001 /* GuestTools.swift */,
+				BB0000180000000000000001 /* GuestCatalog.swift */,
+				BB0000150000000000000001 /* SetupTests.swift */,
+				BB0000140000000000000001 /* cladefs-setup */,
 				BB0000020000000000000001 /* CladeFSExtension.swift */,
 				BB0000030000000000000001 /* CladeFSVolume.swift */,
 				BB0000060000000000000001 /* libcladefs_fskit.dylib */,
@@ -120,6 +149,7 @@
 				FF0000010000000000000001 /* Frameworks */,
 				RR0000020000000000000001 /* App Resources */,
 				DD0000020000000000000001 /* Embed Frameworks */,
+				DD0000030000000000000001 /* Embed Helpers */,
 				DD0000010000000000000001 /* Embed ExtensionKit Extensions */,
 			);
 			buildRules = (
@@ -213,6 +243,11 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000010000000000000001 /* CladeFSApp.swift in Sources */,
+				AA0000130000000000000001 /* BucketSetup.swift in Sources */,
+				AA0000160000000000000001 /* DiskImage.swift in Sources */,
+				AA0000170000000000000001 /* GuestTools.swift in Sources */,
+				AA0000180000000000000001 /* GuestCatalog.swift in Sources */,
+				AA0000150000000000000001 /* SetupTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -221,6 +256,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000020000000000000001 /* CladeFSExtension.swift in Sources */,
+				AC0000170000000000000001 /* GuestTools.swift in Sources */,
+				AC0000180000000000000001 /* GuestCatalog.swift in Sources */,
 				AA0000030000000000000001 /* CladeFSVolume.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

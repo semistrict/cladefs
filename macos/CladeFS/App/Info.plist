@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>CladeFS</string>
+    <string>Mount Linux FS</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIconFile</key>
@@ -15,7 +15,7 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>$(PRODUCT_NAME)</string>
+    <string>Mount Linux FS</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -31,8 +31,8 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSNetworkVolumesUsageDescription</key>
-    <string>CladeFS opens mounted Linux and cladefs volumes in Finder.</string>
+    <string>Mount Linux FS opens mounted Linux volumes in Finder.</string>
     <key>NSRemovableVolumesUsageDescription</key>
-    <string>CladeFS opens mounted Linux and cladefs volumes in Finder.</string>
+    <string>Mount Linux FS opens mounted Linux volumes in Finder.</string>
 </dict>
 </plist>

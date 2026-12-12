@@ -1,7 +1,7 @@
 # CladeFS for macOS (Standalone FSKit + In-Process V8 Unkernel)
 
 Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`)
-that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `btrfs`, `vfat`, `exfat`, `squashfs`) and
+that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `vfat`, `exfat`, `squashfs`, `NTFS`) and
 `cladefs` `Kind::Disk` cells directly via in-process V8 `unkernel` + `cladefs-lisafsd` (PID 1).
 
 ## Architecture
@@ -29,16 +29,21 @@ that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `btrfs`, `vfat`, `exfat`,
 UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
 ```
 
-> **Note on FSKit signing:** If `xcodebuild` reports a missing provisioning profile for
-> `com.semistrict.cladefs.filesystem` (`com.apple.developer.fskit.fsmodule`), open
-> `macos/CladeFS/CladeFS.xcodeproj` once in Xcode with your Apple Developer account signed in so
-> Xcode generates the `com.semistrict.cladefs.filesystem` provisioning profile.
+> **Signing** requires the FSKit Mounter capability for the host app
+> (`com.semistrict.cladefs`) and the FSKit Module capability for the extension
+> (`com.semistrict.cladefs.filesystem`). If `xcodebuild` reports “No Accounts” or
+> selects the wildcard profile, open `macos/CladeFS/CladeFS.xcodeproj` in Xcode,
+> select the CladeFS scheme and My Mac, and choose **Product → Build** (⌘B).
+> Xcode can provision the app using an existing team account even when the
+> command line cannot see it. Then rerun the build script.
 
 ## Usage
 
 1. Launch `macos/CladeFS/build/CladeFS.app` (or copy it to `/Applications` and launch once).
-2. Enable **CladeFS File System** in **System Settings → General → Login Items & Extensions → File System Extensions**.
-3. Mount a Linux disk image or a hotbed/cladefs bucket cell directly from Terminal:
+2. Enable **Linux File Systems** in **System Settings → General → Login Items & Extensions → File System Extensions**.
+3. Choose **Mount Linux Disk Image…** from the menu bar or mount directly from Terminal.
+   Local images work without an object store or a running service.
+
    ```bash
    mkdir -p /tmp/mnt
 
@@ -52,3 +57,92 @@ UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
    # Clean unmount:
    umount /tmp/mnt
    ```
+
+## Creating local images
+
+On macOS 27 or later, choose **New Disk Image…** (⌘N), select a format and size, then
+choose **Create…** and save to a new filename. Images are sparse raw files with
+no partition table. The maximum is 1 TiB. No object store is required.
+
+| Format | Minimum | Formatter |
+| --- | ---: | --- |
+| ext4 | 64 MiB | Linux `mke2fs` |
+| XFS | 300 MiB | Linux `mkfs.xfs` |
+| FAT32 | 64 MiB | macOS `newfs_msdos` |
+| exFAT | 64 MiB | Linux `mkfs.exfat` |
+| NTFS | 64 MiB | Linux `mkntfs` and `ntfs-3g` |
+
+The Mac downloads each Linux tool and its ARM64 dependencies on first use.
+Ordinary kernel mounts work offline without any downloads. Local NTFS images
+use NTFS-3G through FUSE inside the guest. The driver runs until unmount.
+Creating an NTFS image fetches both the formatter and the driver. The app only
+runs formatters on new temporary images. It mounts each Linux-formatted image
+and waits for clean shutdown before publishing the file.
+
+The app and extension share verified packages in the app group's
+`Library/Caches/GuestTools` directory. Cached packages work offline until the
+cache is cleared. A damaged package fails verification and is removed. Retry
+online to fetch it again. If Alpine retires a pinned package, first use requires
+an updated catalog. The app never substitutes a different package version.
+
+With a running service, **New Cell…** (⇧⌘N) creates a cloud-backed XFS cell.
+
+### Updating and testing the guest tools
+
+Run `python3 macos/CladeFS/scripts/guest-tools.py` on a release machine with
+Docker. It resolves dependencies inside a pinned Alpine image, verifies the
+signed packages with apk, and records URLs, sizes, SHA-256 hashes and the exact
+file ranges for each tool in `GuestCatalog.swift`. Review and commit that file
+with the generator changes. The Mac app signature covers the catalog. Only
+the listed executables, libraries and configuration files enter the initramfs.
+The guest has no package manager or network dependency.
+
+Run `macos/CladeFS/scripts/test-setup.sh --packages` for download, offline and
+corruption checks. Use `--images` to also create every offered format, write a
+file, unmount, reopen read-only and verify the saved bytes and write refusal.
+These tests use an isolated package cache and require network access on first
+use. They also check that an existing destination stays intact.
+
+After installing the build and enabling its extension on macOS 27 or later,
+add `--live` to test the same FSClient call used by the menu. It writes a file
+on a temporary NTFS volume, unmounts it, remounts it read-only, checks the
+contents and verifies that opening the file for writing returns `EROFS`.
+The test host leaves its own extension unembedded so macOS uses the installed
+copy.
+
+## Optional object storage
+
+**Settings…** offers one button per provider on an unconfigured Mac. Each click creates
+a private bucket in the active CLI account and can incur storage charges. Sign in first.
+
+- **Google Cloud Storage** uses the active `gcloud` project, the US multi-region, and
+  application default credentials (`gcloud auth application-default login`).
+- **Amazon S3** uses the AWS CLI region and copies the active profile’s persistent
+  access keys to the private service configuration. Temporary session credentials
+  are refused before creating a bucket.
+- **Cloudflare R2** uses `cf auth login`, automatic placement, and an account token
+  scoped to read and write objects in the new bucket. The account needs R2 and
+  permission to create tokens. Set `CLOUDFLARE_ACCOUNT_ID` in the app environment
+  if the CLI can access multiple accounts.
+
+The app generates a master key, formats the bucket, imports the configuration and
+starts CladeFS. Back up `~/.cladefs/secrets` securely. Losing the key loses access to
+the data. **Resume Setup** reuses the recorded bucket after a formatting failure.
+**Connect Existing Bucket…** accepts a formatted bucket or a configuration folder.
+Existing installations start the service automatically when a bucket is configured.
+
+After staging the app, run `macos/CladeFS/scripts/test-setup.sh` to check the local
+menu and all three setups with fake CLIs and temporary file buckets.
+
+## Checking menu bar windows across Spaces
+
+Repeat this check for **Settings…**, **Mount Image or Cell…** and, with the service running,
+**New Cell…**. Leave the forms unsaved.
+
+1. Open the window from the status menu on a desktop. Enter a recognizable value in a text field.
+2. Take another app full screen. Reveal the menu bar and choose the same CladeFS command.
+3. After the Space transition settles, check that the same form is in front, the value remains,
+   and the full-screen app is still visible behind it. Checking only the window title misses
+   a window left on a different desktop.
+4. Click the other app to check that the form can go behind it. Reopen the form from the menu,
+   close it with the red close button, then reopen it again and check that the draft is gone.
