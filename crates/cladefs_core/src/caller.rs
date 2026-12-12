@@ -35,6 +35,9 @@ where
     // Held by what awaits the answer: dropped with it, which `gone` hears.
     let (waits, gone) = oneshot::channel::<()>();
     let task = tokio::spawn(GONE.scope(Some(gone.shared()), work));
+    // Exercise early disconnects while still observing the detached task's result.
+    let waits =
+        (!bucket_cell::buggify_fault!("caller::detached_disconnect", 0.05)).then_some(waits);
     async move {
         let answered = task.await;
         drop(waits);

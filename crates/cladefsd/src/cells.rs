@@ -850,6 +850,7 @@ pub(super) async fn ensure_capacity(
     capacity: u64,
     source_capacity: u64,
 ) -> Result<(), Errno> {
+    fail::fail_point!("cladefsd::sizing_fork_err", |_| Err(Errno::ENOSPC));
     let cell_cap = open_cell.info()?.capacity;
     if open_cell.kind() == Some(Kind::Disk) {
         let disk_size = read_disk_image_size(open_cell).await?;
@@ -951,7 +952,7 @@ pub(super) fn delete_held_bucket_cell<'a>(
     path: &'a Path,
     expected: bucket_cell::lifecycle::UnmadeHead,
 ) -> futures::future::BoxFuture<'a, ()> {
-    Box::pin(held_deleted(daemon, path, expected))
+    Box::pin(cladefs_core::caller::finish_to_end(held_deleted(daemon, path, expected)))
 }
 
 /// [`delete_held_bucket_cell`]'s deletion, unboxed.
@@ -2290,7 +2291,9 @@ async fn take_cell_detailed(
 /// still exist, leaves `.staging-*` intact so daemon startup (`reap_owned_staging`) retries
 /// retirement instead of erasing the sole local record.
 pub(super) async fn cleanup_staged_cell(daemon: &Arc<Daemon>, staged: &Path) {
-    if let Err(err) = remove_unmade_bucket_cell(daemon, staged).await {
+    if let Err(err) =
+        cladefs_core::caller::finish_to_end(remove_unmade_bucket_cell(daemon, staged)).await
+    {
         log::warn!(
             "cladefsd: preserving staged cell {} for later bucket retirement after {err}",
             staged.display()
@@ -2964,7 +2967,8 @@ pub(super) async fn retire_failed_fork(
     path: PathBuf,
     failed: &CellError,
 ) {
-    match delete_result(daemon, path).await.outcome {
+    fail::fail_point!("cladefsd::retiring_fork");
+    match cladefs_core::caller::finish_to_end(delete_result(daemon, path)).await.outcome {
         Ok(_) => {}
         Err(err) if err.errno == Errno::ENOENT => {}
         Err(err) => {
@@ -3589,10 +3593,7 @@ async fn fork_live_local_held(
                     && let Err(err) = place(daemon, path.clone(), token).await
                 {
                     if fresh {
-                        cladefs_core::caller::finish_to_end(retire_failed_fork(
-                            daemon, child, path, &err,
-                        ))
-                        .await;
+                        retire_failed_fork(daemon, child, path, &err).await;
                     }
                     return Err(err);
                 }
@@ -3600,10 +3601,7 @@ async fn fork_live_local_held(
                     && let Err(err) = set_fsync_wal(daemon, path.clone()).await
                 {
                     if fresh {
-                        cladefs_core::caller::finish_to_end(retire_failed_fork(
-                            daemon, child, path, &err,
-                        ))
-                        .await;
+                        retire_failed_fork(daemon, child, path, &err).await;
                     }
                     return Err(err);
                 }
@@ -3612,10 +3610,7 @@ async fn fork_live_local_held(
             Err(err) => {
                 drop(child_held);
                 if fresh {
-                    cladefs_core::caller::finish_to_end(retire_failed_fork(
-                        daemon, child, path, &err,
-                    ))
-                    .await;
+                    retire_failed_fork(daemon, child, path, &err).await;
                 }
                 Err(err)
             }
