@@ -7,6 +7,11 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Opt-in in-process FFI against unkernel's libunkernel_w2c.a static archive.
+w2c_lib = []
+
 [dependencies]
 anyhow = { workspace = true }
 libc = { workspace = true }

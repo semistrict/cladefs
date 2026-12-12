@@ -31,6 +31,28 @@ rust_library(
     ],
 )
 
+# Opt-in rlib with `w2c_lib` enabled (kept manual so default builds have zero GPL-2.0 linkage;
+# lets CI/clippy verify `src/w2c_lib.rs` compiles cleanly).
+rust_library(
+    name = "unkernel_host_w2c_lib",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/tests.rs"],
+    ),
+    crate_features = ["w2c_lib"],
+    crate_name = "unkernel_host",
+    edition = "2024",
+    tags = ["manual"],
+    deps = [
+        "//crates/v8_wasm:v8_wasm",
+        "@crates//:anyhow",
+        "@crates//:libc",
+        "@crates//:log",
+        "@crates//:sha2",
+        "@crates//:thiserror",
+    ],
+)
+
 rust_test(
     name = "unkernel_host_test",
     srcs = glob(["src/**/*.rs"]),

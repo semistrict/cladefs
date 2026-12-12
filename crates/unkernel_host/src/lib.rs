@@ -18,6 +18,8 @@ pub mod jit;
 pub mod kernel;
 pub mod tty;
 pub mod vsock;
+pub mod w2c;
+pub mod w2c_lib;
 pub mod wasi;
 pub mod wasm_cache;
 
@@ -30,4 +32,9 @@ pub use dax::{
 pub use kernel::{ExitKind, ExitResult, UnkernelVm, VmConfig};
 pub use tty::ExecOutput;
 pub use vsock::VsockStream;
+pub use w2c::{
+    SandboxMode, W2cDiskSpec, W2cProcessConfig, W2cProcessVm, is_native_executable_magic,
+    is_native_w2c_binary, is_process_already_sandboxed,
+};
+pub use w2c_lib::{W2cLibConfig, W2cLibVm};
 pub use wasi::ConsoleSink;

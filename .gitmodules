@@ -10,3 +10,7 @@
 	path = vendor/tlx
 	url = https://github.com/semistrict/tlx.git
 	branch = main
+[submodule "gpl/unkernel-w2c"]
+	path = gpl/unkernel-w2c
+	url = https://github.com/semistrict/unkernel.git
+	branch = t3/build-wasm-unikernels

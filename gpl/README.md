@@ -25,13 +25,16 @@ See also `gpl/unkernel/THIRD-PARTY.md` for full third-party notices carried by `
 
 ---
 
-## Submodule Checkout
+## Submodule Checkouts
 
-Initialize or update the `gpl/unkernel` submodule (pinned to the exact commit recorded in git):
+Initialize or update the `gpl/unkernel` (DAX kernel for `cladefsd`/`cladefs-gofer`) and `gpl/unkernel-w2c` (hardened `wasm2c` AOT ext4/XFS kernel + `unikernel/wabt`) submodules:
 
 ```sh
 git submodule update --init gpl/unkernel
+git submodule update --init --recursive gpl/unkernel-w2c
 ```
+
+> **Hardened `wasm2c` AOT ext4/XFS helper (`gpl/unkernel-w2c`):** Building `unkernel-fs-hardened` via `gpl/unkernel-w2c/kernel/build.sh fs-hardened` and `node gpl/unkernel-w2c/unikernel/tools/native.ts --harden` produces a standalone GPL-2.0 executable spawned per mount by `unkernel_host::W2cProcessVm` (`--sandbox --blk-fd --vsock-fd`). Because it runs in its own OS-sandboxed process, host Rust crates (`crates/unkernel_host`, `crates/cladefs_fskit`, `libcladefs_fskit.dylib`) remain strictly BSD-3-Clause with zero GPL-2.0 linkage.
 
 ---
 

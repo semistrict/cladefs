@@ -1,22 +1,28 @@
-# CladeFS for macOS (Standalone FSKit + In-Process V8 Unkernel)
+# CladeFS for macOS (Standalone FSKit + Hardened AOT `wasm2c` Unkernel)
 
 Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`)
-that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `vfat`, `exfat`, `squashfs`, `NTFS`) and
-`cladefs` `Kind::Disk` cells directly via in-process V8 `unkernel` + `cladefs-lisafsd` (PID 1).
+that mounts Linux disk images (`ext4`, `xfs`, plus optional V8 fallback for `erofs`, `vfat`,
+`exfat`, `squashfs`, `NTFS`) and `cladefs` `Kind::Disk` cells via `unkernel` + `cladefs-lisafsd`
+(PID 1).
 
 ## Architecture
 
-- **`crates/cladefs_fskit`**: Rust engine + C FFI (`libcladefs_fskit.dylib`)
-  - Exposes local disk images (`FileBacking`), FSKit `FSBlockDeviceResource` callbacks
-    (`CallbackBacking`), or `cladefs` `Kind::Disk` cells (`CladefsCellBacking`) to Linux 7.3
-    `unkernel.wasm` as `/dev/wda` (`kwblk`, 512-byte sectors) without requiring custom DAX patches.
+- **`crates/unkernel_host` (`w2c`) & `crates/cladefs_fskit`**: Rust engine + C FFI (`libcladefs_fskit.dylib`)
+  - For local `ext4` and `xfs` disk images, spawns one hardened AOT `wasm2c` helper process per
+    mount (`unkernel-fs-hardened --blk-fd FD[:ro] --vsock-fd FD --initrd /dev/fd/N [--sandbox]`)
+    providing two-layer defense-in-depth (Wasm64 bounds + hardened Linux 7.3.8 kernel inside an
+    OS-sandboxed process), zero JIT / `MAP_JIT`, ~25–30 ms cold boots without a V8 cache, and
+    clean GPL-2.0 process separation from BSD-3-Clause `libcladefs_fskit.dylib`.
+  - Optionally links `libunkernel_w2c.a` (`--config=w2c` / `w2c_lib`) or legacy V8 (`--config=v8` /
+    `unkernel.wasm`) for callback/cell backings (`CallbackBacking`, `CladefsCellBacking`) and
+    non-ext4/XFS filesystems.
   - Synthesizes a minimal PID-1 `newc` CPIO initramfs containing `cladefs-lisafsd --init-dev /dev/wda`,
-    caches V8's compiled Wasm module (`unkernel.wasm.v8cache`) for ~80 ms warm boots, and cleanly
-    unmounts via `MID_INTERNAL_SHUTDOWN`.
+    passed over an unlinked anonymous FD (`/dev/fd/N`), and cleanly unmounts via
+    `MID_INTERNAL_SHUTDOWN`.
   - Translates Linux wire flags/errnos and maps macOS xattrs into Linux's `user.*` namespace.
 - **`macos/CladeFS`**: SwiftUI host app + FSKit `.appex`
-  - Bundles `unkernel.wasm` and static aarch64 `cladefs-lisafsd` inside `CladeFSExtension.appex/Contents/Resources/`
-    and runs V8 `MAP_JIT` directly inside the sandboxed FSKit extension process.
+  - Bundles `unkernel-fs-hardened` (and optional `unkernel.wasm`) plus static aarch64
+    `cladefs-lisafsd` inside `CladeFSExtension.appex/Contents/Resources/`.
   - Declares `FSShortName = cladefs`, `FSSupportsPathURLs`, and `FSSupportsGenericURLs` (`cladefs://`).
 
 ## Building

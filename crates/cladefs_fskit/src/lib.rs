@@ -21,7 +21,8 @@ pub mod xfs_seed;
 pub use backing::{
     BlockBacking, CallbackBacking, CladefsCellBacking, FileBacking, ResourceTarget, open_target,
 };
-pub use volume::{DirEntry, FSKIT_ROOT_ID, ItemAttr, MountConfig, MountedVolume};
+pub use unkernel_host::SandboxMode;
+pub use volume::{DirEntry, FSKIT_ROOT_ID, ItemAttr, MountBackend, MountConfig, MountedVolume};
 
 #[cfg(test)]
 mod tests {
@@ -388,11 +389,13 @@ mod tests {
             assert_eq!(&log_blk[32..36], &[0u8; 4], "clean unmount h_crc must stay 0");
         }
 
-        // When unkernel.wasm + cladefs-lisafsd are provided, mount RW with `grow_xfs = true` to
-        // verify XFS_IOC_FSGROWFSDATA expands past 300 MiB, write a file, unmount, and remount RO.
-        let (Ok(kernel), Ok(lisafsd)) =
-            (std::env::var("CLADEFS_UNKERNEL_WASM"), std::env::var("CLADEFS_LISAFSD"))
-        else {
+        // When a hardened wasm2c binary (`CLADEFS_UNKERNEL_W2C`) or `CLADEFS_UNKERNEL_WASM` +
+        // `CLADEFS_LISAFSD` are provided, mount RW with `grow_xfs = true` to verify
+        // `XFS_IOC_FSGROWFSDATA` expands past 300 MiB, write/read/xattr/symlink/readdir, unmount,
+        // remount RO, and verify persistence + host-enforced EROFS.
+        let kernel = std::env::var("CLADEFS_UNKERNEL_W2C")
+            .or_else(|_| std::env::var("CLADEFS_UNKERNEL_WASM"));
+        let (Ok(kernel), Ok(lisafsd)) = (kernel, std::env::var("CLADEFS_LISAFSD")) else {
             return;
         };
         let mut grow_cfg = MountConfig::new(PathBuf::from(&kernel), PathBuf::from(&lisafsd));
@@ -408,6 +411,11 @@ mod tests {
             );
             let f = vol.create_file(FSKIT_ROOT_ID, b"hello.txt", 0o644, 0, 0).expect("create");
             assert_eq!(vol.write(f.item_id, 0, b"fresh xfs cell").expect("write"), 14);
+            vol.setxattr(f.item_id, b"com.apple.FinderInfo", b"XFSTAG", 0).expect("xfs setxattr");
+            assert_eq!(
+                vol.getxattr(f.item_id, b"com.apple.FinderInfo").expect("xfs getxattr"),
+                b"XFSTAG"
+            );
             vol.sync().expect("sync");
             vol.unmount().expect("unmount");
         }
@@ -420,12 +428,20 @@ mod tests {
             let mut buf = [0u8; 32];
             let n = vol.read(f.item_id, 0, &mut buf).expect("read persisted");
             assert_eq!(&buf[..n], b"fresh xfs cell");
+            assert_eq!(
+                vol.getxattr(f.item_id, b"com.apple.FinderInfo").expect("xfs getxattr RO"),
+                b"XFSTAG"
+            );
+            assert_eq!(
+                vol.create_file(FSKIT_ROOT_ID, b"ro_fail.txt", 0o644, 0, 0).unwrap_err(),
+                libc::EROFS
+            );
             vol.unmount().expect("unmount RO");
         }
     }
 
-    /// End-to-end in-process V8 `unkernel` mount test when `CLADEFS_FSKIT_KERNEL`,
-    /// `CLADEFS_FSKIT_LISAFSD`, and `CLADEFS_FSKIT_TEST_IMG` are provided in the environment.
+    /// End-to-end `unkernel` mount test (hardened `wasm2c` AOT subprocess or legacy V8) when
+    /// `CLADEFS_FSKIT_KERNEL`, `CLADEFS_FSKIT_LISAFSD`, and `CLADEFS_FSKIT_TEST_IMG` are provided.
     #[test]
     fn end_to_end_unkernel_mount_if_configured() {
         let (Ok(kernel), Ok(lisafsd), Ok(img)) = (
@@ -440,11 +456,17 @@ mod tests {
         let mut cfg = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
         cfg.wasm_cache_path = Some(cache_path.clone());
 
-        // Boot 1 (cold): exercise mkdir, create, write, read, xattrs, symlink, hardlink, readdir,
-        // rename, setattr, unlink, sync, and clean unmount.
+        // Boot 1 (RW): exercise mkdir, create, write, read, xattrs, symlink, hardlink, readdir,
+        // rename, unlink, sync, and clean unmount.
+        let used_v8;
         {
             let backing = open_target(&ResourceTarget::parse(&img).unwrap(), false).unwrap();
             let vol = MountedVolume::mount_in_process(backing, &cfg).expect("mount #1");
+            used_v8 = vol.backend_name() == "v8";
+            if !used_v8 && !unkernel_host::is_process_already_sandboxed() {
+                assert_eq!(vol.backend_name(), "w2c-process");
+                assert!(vol.is_sandboxed(), "expected Seatbelt/seccomp sandbox on w2c helper");
+            }
             let stfs = vol.statfs().expect("statfs");
             assert!(stfs.block_size > 0);
 
@@ -480,9 +502,11 @@ mod tests {
             vol.sync().expect("sync");
             vol.unmount().expect("unmount #1");
         }
-        assert!(cache_path.exists(), "V8 Wasm cache should be written after boot #1");
+        if used_v8 {
+            assert!(cache_path.exists(), "V8 Wasm cache should be written after boot #1");
+        }
 
-        // Boot 2 (warm cache): verify persistence across reboot.
+        // Boot 2 (RO): verify persistence across reboot and host-enforced EROFS.
         {
             let backing = open_target(&ResourceTarget::parse(&img).unwrap(), true).unwrap();
             let mut ro_cfg = cfg.clone();
@@ -499,7 +523,24 @@ mod tests {
             );
             let sym = vol.lookup(dir.item_id, b"link.txt").expect("lookup symlink");
             assert_eq!(vol.readlink(sym.item_id).expect("readlink persisted"), b"hello.txt");
+            assert_eq!(
+                vol.create_file(dir.item_id, b"forbidden.txt", 0o644, 0, 0).unwrap_err(),
+                libc::EROFS
+            );
             vol.unmount().expect("unmount #2");
+        }
+
+        // Untrusted corrupt/garbage disk image must fail cleanly without hanging or leaking.
+        {
+            let corrupt_path = cache_dir.path().join("corrupt.img");
+            std::fs::write(&corrupt_path, vec![0xDEu8; 64 * 1024]).expect("write corrupt img");
+            let backing = open_target(&ResourceTarget::File(corrupt_path), true).unwrap();
+            let mut ro_cfg = cfg.clone();
+            ro_cfg.read_only = true;
+            assert!(
+                MountedVolume::mount_in_process(backing, &ro_cfg).is_err(),
+                "corrupt garbage image must fail mount cleanly"
+            );
         }
     }
 
