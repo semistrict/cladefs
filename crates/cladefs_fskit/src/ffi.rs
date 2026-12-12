@@ -374,6 +374,25 @@ pub unsafe extern "C" fn cladefs_fskit_getattr(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_cached_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    out: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out.is_null() {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| unsafe { &*vol }.inner.cached_stat(item_id))) {
+        Ok(Ok(st)) => {
+            unsafe { *out = fill_stat(item_id, &st) };
+            0
+        }
+        Ok(Err(e)) => e,
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn cladefs_fskit_setattr(
     vol: *const CladefsVolume,
     item_id: u64,
@@ -671,6 +690,64 @@ pub unsafe extern "C" fn cladefs_fskit_write(
     })) {
         Ok(Ok(n)) => {
             unsafe { *out_written = n };
+            0
+        }
+        Ok(Err(e)) => e,
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_read_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    offset: u64,
+    dst: *mut u8,
+    len: usize,
+    out_read: *mut usize,
+    out_stat: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out_read.is_null() || out_stat.is_null() || (len > 0 && dst.is_null()) {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let buf = if len == 0 { &mut [] } else { unsafe { slice::from_raw_parts_mut(dst, len) } };
+        unsafe { &*vol }.inner.read_with_stat(item_id, offset, buf)
+    })) {
+        Ok(Ok((n, st))) => {
+            unsafe {
+                *out_read = n;
+                *out_stat = fill_stat(item_id, &st);
+            }
+            0
+        }
+        Ok(Err(e)) => e,
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_write_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    offset: u64,
+    src: *const u8,
+    len: usize,
+    out_written: *mut usize,
+    out_stat: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out_written.is_null() || out_stat.is_null() || (len > 0 && src.is_null()) {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let buf = if len == 0 { &[] } else { unsafe { slice::from_raw_parts(src, len) } };
+        unsafe { &*vol }.inner.write_with_stat(item_id, offset, buf)
+    })) {
+        Ok(Ok((n, st))) => {
+            unsafe {
+                *out_written = n;
+                *out_stat = fill_stat(item_id, &st);
+            }
             0
         }
         Ok(Err(e)) => e,

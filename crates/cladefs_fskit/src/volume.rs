@@ -22,8 +22,23 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unkernel_host::{BlockDisk, ConsoleSink, CpioBuilder, UnkernelVm, VmConfig, VsockStream};
+
+fn now_sec_nsec() -> (i64, u32) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs().min(i64::MAX as u64) as i64, d.subsec_nanos()),
+        Err(_) => (0, 0),
+    }
+}
+
+fn touch_stat_times(stat: &mut Statx) {
+    let (sec, nsec) = now_sec_nsec();
+    stat.mtime.sec = sec;
+    stat.mtime.nsec = nsec;
+    stat.ctime.sec = sec;
+    stat.ctime.nsec = nsec;
+}
 
 struct BackingBlockDisk {
     backing: Arc<dyn BlockBacking>,
@@ -265,12 +280,23 @@ fn build_pid1_initrd(lisafsd_bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(cpio.finish())
 }
 
+/// Batch threshold for lazily closing reclaimed guest FDs via `MID_CLOSE`.
+const PENDING_CLOSE_BATCH: usize = 128;
+
+/// TTL for caching `statfs` results on RW volumes to avoid redundant `MID_FSTAT_FS` RPCs during
+/// create/unlink bursts.
+const RW_STATFS_CACHE_TTL: Duration = Duration::from_millis(250);
+
 #[derive(Debug)]
 struct ItemEntry {
     control_fd: Fdid,
     open_ro: Option<Fdid>,
     open_rw: Option<Fdid>,
     file_type: u16,
+    stat: Statx,
+    /// `Some(false)` when the item is known to have zero `user.*` xattrs (e.g. newly created or
+    /// empty `listxattr`), short-circuiting macOS's per-file `getXattr`/`listXattrs` probes.
+    has_xattrs: Option<bool>,
 }
 
 struct SessionState {
@@ -278,22 +304,57 @@ struct SessionState {
     root_ino: u64,
     items: HashMap<u64, ItemEntry>,
     dirty_rw_items: HashSet<u64>,
+    pending_closes: Vec<Fdid>,
+    rw_statfs_cache: Option<(Instant, StatFs)>,
     needs_syncfs: bool,
     unmounted: bool,
 }
 
 impl SessionState {
-    fn register_inode(&mut self, control_fd: Fdid, stat: &Statx) -> (u64, Option<Fdid>) {
+    fn register_inode(
+        &mut self,
+        control_fd: Fdid,
+        stat: &Statx,
+        known_no_xattrs: bool,
+    ) -> (u64, Option<Fdid>) {
         let id = ino_to_item_id(self.root_ino, stat.ino);
-        if let Some(existing) = self.items.get(&id) {
+        if let Some(existing) = self.items.get_mut(&id) {
+            existing.stat = *stat;
+            if known_no_xattrs {
+                existing.has_xattrs = Some(false);
+            }
             // Item already tracked (e.g., hardlink or repeated lookup); return existing ID and
             // tell the caller to close the duplicate control_fd.
             let dup = (existing.control_fd != control_fd).then_some(control_fd);
             return (id, dup);
         }
         let file_type = stat.mode & POSIX_S_IFMT;
-        self.items.insert(id, ItemEntry { control_fd, open_ro: None, open_rw: None, file_type });
+        self.items.insert(
+            id,
+            ItemEntry {
+                control_fd,
+                open_ro: None,
+                open_rw: None,
+                file_type,
+                stat: *stat,
+                has_xattrs: known_no_xattrs.then_some(false),
+            },
+        );
         (id, None)
+    }
+
+    fn flush_pending_closes(&mut self, force: bool) {
+        if self.unmounted || self.pending_closes.is_empty() {
+            return;
+        }
+        if !force && self.pending_closes.len() < PENDING_CLOSE_BATCH {
+            return;
+        }
+        let fds = std::mem::take(&mut self.pending_closes);
+        for chunk in fds.chunks(MAX_BATCH_FDS) {
+            // Best-effort batched guest FD release.
+            let _ = self.client.close(chunk);
+        }
     }
 
     fn control_fd(&self, item_id: u64) -> FsResult<Fdid> {
@@ -654,6 +715,8 @@ impl MountedVolume {
                 open_ro: None,
                 open_rw: None,
                 file_type: POSIX_S_IFDIR,
+                stat: root_stat,
+                has_xattrs: None,
             },
         );
 
@@ -675,6 +738,8 @@ impl MountedVolume {
                 root_ino,
                 items,
                 dirty_rw_items: HashSet::new(),
+                pending_closes: Vec::new(),
+                rw_statfs_cache: None,
                 needs_syncfs: false,
                 unmounted: false,
             }),
@@ -696,12 +761,39 @@ impl MountedVolume {
             }
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, cached)) = st.rw_statfs_cache
+            && at.elapsed() < RW_STATFS_CACHE_TTL
+        {
+            return Ok(cached);
+        }
         let root_fd = st.control_fd(FSKIT_ROOT_ID)?;
         let res = st.client.fstat_fs(root_fd)?;
         if let Some(cache) = &self.ro_cache {
             cache.write().unwrap_or_else(|e| e.into_inner()).statfs = Some(res);
+        } else {
+            st.rw_statfs_cache = Some((Instant::now(), res));
         }
         Ok(res)
+    }
+
+    /// Returns the last-observed [`Statx`] cached on `item_id` (falling back to an RPC only if
+    /// absent), avoiding extra `MID_FSTAT` round-trips for FSKit v3 inline result attributes.
+    pub fn cached_stat(&self, item_id: u64) -> FsResult<Statx> {
+        if let Some(cache) = &self.ro_cache {
+            if let Some(&stat) = cache.read().unwrap_or_else(|e| e.into_inner()).attrs.get(&item_id)
+            {
+                return Ok(stat);
+            }
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.unmounted {
+            return Err(libc::ENXIO);
+        }
+        if let Some(entry) = st.items.get(&item_id) {
+            return Ok(entry.stat);
+        }
+        drop(st);
+        self.getattr(item_id)
     }
 
     pub fn getattr(&self, item_id: u64) -> FsResult<Statx> {
@@ -714,6 +806,9 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
         let stat = st.client.fstat(fd)?;
+        if let Some(entry) = st.items.get_mut(&item_id) {
+            entry.stat = stat;
+        }
         if let Some(cache) = &self.ro_cache {
             cache.write().unwrap_or_else(|e| e.into_inner()).insert_attr(item_id, stat);
         }
@@ -729,7 +824,11 @@ impl MountedVolume {
         req.fd = fd;
         st.client.set_stat(&req)?;
         st.needs_syncfs = true;
-        st.client.fstat(fd)
+        let stat = st.client.fstat(fd)?;
+        if let Some(entry) = st.items.get_mut(&item_id) {
+            entry.stat = stat;
+        }
+        Ok(stat)
     }
 
     pub fn lookup(&self, dir_id: u64, name: &[u8]) -> FsResult<ItemAttr> {
@@ -754,10 +853,10 @@ impl MountedVolume {
         let outcome = match res {
             Ok(w) if w.status == WALK_SUCCESS && !w.inodes.is_empty() => {
                 let inode = w.inodes[0];
-                let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat);
+                let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat, false);
                 if let Some(dup) = dup_fd {
-                    // Intentionally ignore duplicate close error on already-tracked inode.
-                    let _ = st.client.close(&[dup]);
+                    st.pending_closes.push(dup);
+                    st.flush_pending_closes(false);
                 }
                 Ok(ItemAttr { item_id, stat: inode.stat })
             }
@@ -852,18 +951,21 @@ impl MountedVolume {
         };
         let (inode, open_fd) =
             st.client.open_create_at(common, LINUX_O_RDWR | LINUX_O_TRUNC, name)?;
-        let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat);
+        let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat, true);
         if let Some(dup) = dup_fd {
-            // Intentionally ignore duplicate control_fd cleanup.
-            let _ = st.client.close(&[dup]);
+            st.pending_closes.push(dup);
         }
         if let Some(entry) = st.items.get_mut(&item_id) {
             if let Some(prev) = entry.open_rw.replace(open_fd) {
-                let _ = st.client.close(&[prev]);
+                st.pending_closes.push(prev);
             }
             st.dirty_rw_items.insert(item_id);
         } else {
-            let _ = st.client.close(&[open_fd]);
+            st.pending_closes.push(open_fd);
+        }
+        st.flush_pending_closes(false);
+        if let Some(dir) = st.items.get_mut(&dir_id) {
+            touch_stat_times(&mut dir.stat);
         }
         st.needs_syncfs = true;
         Ok(ItemAttr { item_id, stat: inode.stat })
@@ -889,9 +991,14 @@ impl MountedVolume {
             mode: mode & 0o7777,
         };
         let inode = st.client.mkdir_at(common, name)?;
-        let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat);
+        let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat, true);
         if let Some(dup) = dup_fd {
-            let _ = st.client.close(&[dup]);
+            st.pending_closes.push(dup);
+            st.flush_pending_closes(false);
+        }
+        if let Some(dir) = st.items.get_mut(&dir_id) {
+            dir.stat.nlink = dir.stat.nlink.saturating_add(1);
+            touch_stat_times(&mut dir.stat);
         }
         st.needs_syncfs = true;
         Ok(ItemAttr { item_id, stat: inode.stat })
@@ -917,9 +1024,13 @@ impl MountedVolume {
             name,
             target,
         )?;
-        let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat);
+        let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat, true);
         if let Some(dup) = dup_fd {
-            let _ = st.client.close(&[dup]);
+            st.pending_closes.push(dup);
+            st.flush_pending_closes(false);
+        }
+        if let Some(dir) = st.items.get_mut(&dir_id) {
+            touch_stat_times(&mut dir.stat);
         }
         st.needs_syncfs = true;
         Ok(ItemAttr { item_id, stat: inode.stat })
@@ -953,9 +1064,13 @@ impl MountedVolume {
         let dir_fd = st.control_fd(dir_id)?;
         let target_fd = st.control_fd(target_id)?;
         let inode = st.client.link_at(dir_fd, target_fd, name)?;
-        let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat);
+        let (item_id, dup_fd) = st.register_inode(inode.control_fd, &inode.stat, false);
         if let Some(dup) = dup_fd {
-            let _ = st.client.close(&[dup]);
+            st.pending_closes.push(dup);
+            st.flush_pending_closes(false);
+        }
+        if let Some(dir) = st.items.get_mut(&dir_id) {
+            touch_stat_times(&mut dir.stat);
         }
         st.needs_syncfs = true;
         Ok(ItemAttr { item_id, stat: inode.stat })
@@ -969,6 +1084,12 @@ impl MountedVolume {
         let dir_fd = st.control_fd(dir_id)?;
         let flags = if is_dir { LINUX_AT_REMOVEDIR } else { 0 };
         st.client.unlink_at(dir_fd, name, flags)?;
+        if let Some(dir) = st.items.get_mut(&dir_id) {
+            if is_dir {
+                dir.stat.nlink = dir.stat.nlink.saturating_sub(1);
+            }
+            touch_stat_times(&mut dir.stat);
+        }
         st.needs_syncfs = true;
         Ok(())
     }
@@ -987,33 +1108,83 @@ impl MountedVolume {
         let old_dir = st.control_fd(old_dir_id)?;
         let new_dir = st.control_fd(new_dir_id)?;
         st.client.rename_at(old_dir, old_name, new_dir, new_name, 0)?;
+        if let Some(dir) = st.items.get_mut(&old_dir_id) {
+            touch_stat_times(&mut dir.stat);
+        }
+        if new_dir_id != old_dir_id
+            && let Some(dir) = st.items.get_mut(&new_dir_id)
+        {
+            touch_stat_times(&mut dir.stat);
+        }
         st.needs_syncfs = true;
         Ok(())
     }
 
     pub fn read(&self, item_id: u64, offset: u64, dst: &mut [u8]) -> FsResult<usize> {
-        if dst.is_empty() {
-            return Ok(0);
-        }
+        self.read_with_stat(item_id, offset, dst).map(|(n, _)| n)
+    }
+
+    /// Reads up to `dst.len()` bytes and returns the item's cached [`Statx`] without an extra
+    /// `MID_FSTAT` RPC.
+    pub fn read_with_stat(
+        &self,
+        item_id: u64,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> FsResult<(usize, Statx)> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if dst.is_empty() {
+            let stat = st.items.get(&item_id).ok_or(libc::ENOENT)?.stat;
+            return Ok((0, stat));
+        }
         let open_fd = st.ensure_open_fd(item_id, false)?;
-        st.client.pread(open_fd, offset, dst)
+        let n = st.client.pread(open_fd, offset, dst)?;
+        let stat = st.items.get(&item_id).ok_or(libc::ENOENT)?.stat;
+        Ok((n, stat))
     }
 
     pub fn write(&self, item_id: u64, offset: u64, src: &[u8]) -> FsResult<usize> {
+        self.write_with_stat(item_id, offset, src).map(|(n, _)| n)
+    }
+
+    /// Writes `src` at `offset`, updates the item's cached `size`/`blocks` in memory, and returns
+    /// `(written, updated_stat)` without an extra `MID_FSTAT` RPC.
+    pub fn write_with_stat(
+        &self,
+        item_id: u64,
+        offset: u64,
+        src: &[u8],
+    ) -> FsResult<(usize, Statx)> {
         if self.read_only {
             return Err(libc::EROFS);
         }
-        if src.is_empty() {
-            return Ok(0);
-        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if src.is_empty() {
+            let stat = st.items.get(&item_id).ok_or(libc::ENOENT)?.stat;
+            return Ok((0, stat));
+        }
         let open_fd = st.ensure_open_fd(item_id, true)?;
         let written = st.client.pwrite(open_fd, offset, src)?;
         if written > 0 {
             st.dirty_rw_items.insert(item_id);
         }
-        Ok(written)
+        let stat = if let Some(entry) = st.items.get_mut(&item_id) {
+            let end = offset.saturating_add(written as u64);
+            if end > entry.stat.size {
+                entry.stat.size = end;
+                let min_blocks = end.div_ceil(4096).saturating_mul(8);
+                if min_blocks > entry.stat.blocks {
+                    entry.stat.blocks = min_blocks;
+                }
+            }
+            if written > 0 {
+                touch_stat_times(&mut entry.stat);
+            }
+            entry.stat
+        } else {
+            return Err(libc::ENOENT);
+        };
+        Ok((written, stat))
     }
 
     /// Reads all non-`.`/`..` entries of `dir_id`, assigning the same deterministic `ino`-based
@@ -1086,18 +1257,14 @@ impl MountedVolume {
             // `sync()` flushes them via `syncfs`.
             st.needs_syncfs = true;
         }
-        let mut to_close = Vec::with_capacity(3);
-        to_close.push(entry.control_fd);
+        st.pending_closes.push(entry.control_fd);
         if let Some(fd) = entry.open_ro {
-            to_close.push(fd);
+            st.pending_closes.push(fd);
         }
         if let Some(fd) = entry.open_rw {
-            to_close.push(fd);
+            st.pending_closes.push(fd);
         }
-        if !st.unmounted {
-            // Best-effort guest FD release during kernel vnode reclaim.
-            let _ = st.client.close(&to_close);
-        }
+        st.flush_pending_closes(false);
     }
 
     pub fn getxattr(&self, item_id: u64, macos_name: &[u8]) -> FsResult<Vec<u8>> {
@@ -1114,6 +1281,14 @@ impl MountedVolume {
         }
         let linux_name = to_linux_xattr_name(macos_name);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.unmounted {
+            return Err(libc::ENXIO);
+        }
+        if let Some(entry) = st.items.get(&item_id)
+            && entry.has_xattrs == Some(false)
+        {
+            return Err(HOST_ENOATTR);
+        }
         let fd = st.control_fd(item_id)?;
         let res = st.client.fget_xattr(fd, &linux_name, 0);
         if let Some(cache) = &self.ro_cache
@@ -1142,6 +1317,9 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
         st.client.fset_xattr(fd, &linux_name, value, linux_flags)?;
+        if let Some(entry) = st.items.get_mut(&item_id) {
+            entry.has_xattrs = Some(true);
+        }
         st.needs_syncfs = true;
         Ok(())
     }
@@ -1154,6 +1332,9 @@ impl MountedVolume {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let fd = st.control_fd(item_id)?;
         st.client.fremove_xattr(fd, &linux_name)?;
+        if let Some(entry) = st.items.get_mut(&item_id) {
+            entry.has_xattrs = None;
+        }
         st.needs_syncfs = true;
         Ok(())
     }
@@ -1167,10 +1348,21 @@ impl MountedVolume {
             }
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.unmounted {
+            return Err(libc::ENXIO);
+        }
+        if let Some(entry) = st.items.get(&item_id)
+            && entry.has_xattrs == Some(false)
+        {
+            return Ok(Vec::new());
+        }
         let fd = st.control_fd(item_id)?;
         let raw = st.client.flist_xattr(fd, 0)?;
         let list: Vec<Vec<u8>> =
             raw.into_iter().filter_map(|n| from_linux_xattr_name(&n)).collect();
+        if let Some(entry) = st.items.get_mut(&item_id) {
+            entry.has_xattrs = Some(!list.is_empty());
+        }
         if let Some(cache) = &self.ro_cache {
             cache
                 .write()
@@ -1194,6 +1386,8 @@ impl MountedVolume {
         if st.unmounted {
             return Err(libc::ENXIO);
         }
+        st.rw_statfs_cache = None;
+        st.flush_pending_closes(true);
         if st.dirty_rw_items.is_empty() && !st.needs_syncfs {
             return Ok(());
         }
@@ -1233,7 +1427,7 @@ impl MountedVolume {
         }
         st.unmounted = true;
 
-        let mut all_fds = Vec::new();
+        let mut all_fds = std::mem::take(&mut st.pending_closes);
         for entry in st.items.values() {
             if let Some(fd) = entry.open_ro {
                 all_fds.push(fd);
@@ -1245,6 +1439,7 @@ impl MountedVolume {
         }
         st.items.clear();
         st.dirty_rw_items.clear();
+        st.rw_statfs_cache = None;
         st.needs_syncfs = false;
 
         for chunk in all_fds.chunks(MAX_BATCH_FDS) {
