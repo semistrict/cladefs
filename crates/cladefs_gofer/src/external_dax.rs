@@ -912,6 +912,7 @@ impl ExternalDaxState {
     ) -> Result<()> {
         let mut commit = self.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         let stage = self.stage.get().context("GoferCustomStage not attached")?;
+        let discarded = commit.has_pending_discard();
         commit.commit(
             &self.dirty,
             report,
@@ -922,7 +923,15 @@ impl ExternalDaxState {
                 write(off, buf)
             },
             |offsets, _paused| {
-                if !offsets.is_empty() {
+                if !offsets.is_empty() || discarded {
+                    // On a discard-only barrier there was no capture to check
+                    // stage liveness. Do not start a flush after revocation.
+                    if offsets.is_empty() {
+                        ensure!(
+                            *self.read_guard.read().unwrap_or_else(|e| e.into_inner()),
+                            "external DAX window detached or revoked"
+                        );
+                    }
                     flush()?;
                 }
                 // V8 already rearmed the pages. Never store clean over a new write

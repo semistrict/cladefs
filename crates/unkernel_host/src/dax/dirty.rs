@@ -186,6 +186,8 @@ impl Drop for WritersPaused<'_> {
 pub struct DirtyCommit {
     pfns: Vec<u32>,
     pending: Vec<u64>,
+    // A staged hole needs a barrier even if it erased the last dirty page.
+    pending_discard: bool,
     buffer: Vec<u8>,
 }
 
@@ -194,7 +196,12 @@ impl DirtyCommit {
         self.pending.binary_search(&offset).is_ok()
     }
 
+    pub fn has_pending_discard(&self) -> bool {
+        self.pending_discard
+    }
+
     pub fn discard(&mut self, range: Range<u64>) {
+        self.pending_discard |= !range.is_empty();
         let start = self.pending.partition_point(|&off| off < range.start);
         let end = self.pending.partition_point(|&off| off < range.end);
         if start < end {
@@ -248,6 +255,7 @@ impl DirtyCommit {
         }
         finish(&self.pending, paused)?;
         self.pending.clear();
+        self.pending_discard = false;
         Ok(())
     }
 }
