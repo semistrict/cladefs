@@ -53,6 +53,7 @@ cladefs_rust_binary(
 cladefs_rust_test(
     name = "cladefs_gofer_test",
     aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    compile_data = ["//crates/unkernel_host:test_support/dirty.rs"],
     crate = ":cladefs_gofer",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     target_compatible_with = _COMPAT,
@@ -74,6 +75,7 @@ cladefs_rust_test(
         "--test-threads=1",
         "--nocapture",
     ],
+    compile_data = ["//crates/unkernel_host:test_support/dirty.rs"],
     crate = ":cladefs_gofer",
     data = ["//gpl:vmlinux-dax-file"],
     env = {
