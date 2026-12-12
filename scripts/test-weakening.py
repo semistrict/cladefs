@@ -287,6 +287,14 @@ def scope_losses(removed, added, old_file, new_file):
         previous = registered(old_file(VERIFICATION))
         for path, case in sorted(previous - registered(new_file(VERIFICATION))):
             yield Line(VERIFICATION, 0, " ".join((path, *case)))
+    # A removed feature or a narrower libtest filter can leave a test target in the graph
+    # with no runnable schedules, even when every source registration stays in place.
+    replacements = {(line.path, line.text.strip()) for line in added}
+    for line in removed:
+        if (line.path.endswith("BUILD.bazel") and
+                re.search(r'["\'](?:shuttle|shuttle_tests::)["\']|:.*_shuttle_test["\']', line.text)
+                and (line.path, line.text.strip()) not in replacements):
+            yield line
     # A multiline tuple can lose a crate without changing its assignment or its loop.
     # Include list literals in scripts that select inputs by name.
     for line in removed:

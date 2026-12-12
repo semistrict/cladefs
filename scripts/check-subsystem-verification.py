@@ -76,14 +76,30 @@ def inventory(root, roles, files):
             raise ValueError(f"{crate} has no registered modules")
 
 
-def graph(targets):
+def check_schedules(document, targets):
+    """The source closure survives disabling a feature or narrowing an isolated test filter."""
+    rules = {r.get("name"): r for r in document.findall("rule")}
+    for target in targets:
+        wrapper = rules.get(target)
+        binary = rules.get(target + "_bin")
+        if wrapper is None or binary is None:
+            raise ValueError(f"{target} needs a live isolated test and its binary")
+        features = {entry.get("value") for entry in binary.findall("list[@name='crate_features']/string")}
+        filters = [entry.get("value") for entry in wrapper.findall("list[@name='args']/string")][1:]
+        if "shuttle" not in features or filters != ["shuttle_tests::"]:
+            raise ValueError(f"{target} must enable shuttle and run all shuttle_tests:: cases")
+
+
+def graph(targets, schedules):
     # query sees the union of select() branches, including Apple Silicon tests on Linux.
     expression = 'filter("^//crates/", deps(set(' + " ".join(sorted(targets)) + ')))'
     xml = subprocess.check_output(["bazel", "query", "--noimplicit_deps", "--output=xml",
                                    expression], cwd=ROOT)
+    document = ET.fromstring(xml)
+    check_schedules(document, schedules)
     return {rule.attrib["name"]: (rule.attrib["class"],
             {child.attrib["name"] for child in rule.findall("rule-input")})
-            for rule in ET.fromstring(xml).findall("rule")}
+            for rule in document.findall("rule")}
 
 
 def closure(rules, target):
@@ -120,7 +136,8 @@ def verify(root, files, rules):
 def main():
     roles, files = registry((ROOT / MAP).read_text())
     inventory(ROOT, roles, files)
-    rules = graph({case[1] for case in files.values()})
+    rules = graph({case[1] for case in files.values()},
+                  {case[1] for case in files.values() if case[0] == "shuttle"})
     verify(ROOT, files, rules)
 
 

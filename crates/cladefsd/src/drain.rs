@@ -343,7 +343,7 @@ impl Drop for Doing {
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests {
     use super::*;
-    use shuttle::{future::block_on, thread};
+    use shuttle::thread;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -369,12 +369,25 @@ mod shuttle_tests {
                 })
             };
             thread::yield_now();
-            // Tokio supplies the timeout clock. Shuttle drives the actual drain future,
-            // including its ordering of caller completion and background cleanup.
+            // Even an unmounted daemon spawns a Tokio task to stop FUSE. Let Tokio run
+            // those tasks. Once drain starts waiting for connections and calls, give the
+            // scheduled caller a turn on every pending poll until it releases its work.
             let runtime =
                 tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-            let _entered = runtime.enter();
-            block_on(Box::pin(drain_daemon(&daemon, Duration::from_secs(30)))).unwrap();
+            let mut drain = Box::pin(drain_daemon(&daemon, Duration::from_secs(30)));
+            runtime
+                .block_on(std::future::poll_fn(|cx| {
+                    let result = drain.as_mut().poll(cx);
+                    if result.is_pending()
+                        && *daemon.closing_connections.borrow()
+                        && !caller.is_finished()
+                    {
+                        thread::yield_now();
+                        cx.waker().wake_by_ref();
+                    }
+                    result
+                }))
+                .unwrap();
             finished.store(true, Ordering::Release);
             assert!(daemon.calls_work.begin(&daemon).is_none());
             caller.join().unwrap();

@@ -6,6 +6,7 @@
 
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import script
@@ -46,6 +47,21 @@ class Verification(unittest.TestCase):
         (split / "Cargo.toml").touch()
         with self.assertRaisesRegex(ValueError, "split"):
             check.inventory(self.root, self.roles, self.files)
+
+    def test_schedule_feature_and_filter_are_both_required(self):
+        xml = f"""<query>
+          <rule name="{TARGET}"><list name="args">
+            <string value="bin"/><string value="shuttle_tests::"/>
+          </list></rule>
+          <rule name="{TARGET}_bin"><list name="crate_features">
+            <string value="shuttle"/>
+          </list></rule>
+        </query>"""
+        check.check_schedules(ET.fromstring(xml), {TARGET})
+        for mutation in [xml.replace('value="shuttle"', 'value="testing"'),
+                         xml.replace("shuttle_tests::", "drain::shuttle_tests::")]:
+            with self.assertRaisesRegex(ValueError, "must enable"):
+                check.check_schedules(ET.fromstring(mutation), {TARGET})
 
     def test_registered_target_must_still_build_the_module_and_a_real_case(self):
         check.verify(self.root, self.files, self.rules)

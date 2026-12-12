@@ -241,6 +241,30 @@ class Ci(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(ran_log.read_text().splitlines(), ["cells::open_works"])
 
+    def test_isolated_shuttle_runner_rejects_a_partial_or_empty_listing(self):
+        runner = ROOT / "tools/bazel/run_isolated_rust_test.py"
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            target = "//crates/demo:demo_shuttle_test"
+            registry = tmp / "registry"
+            registry.write_text(f"shuttle {target} demo/src/lib.rs drains\n"
+                                f"shuttle {target} demo/src/lib.rs claims\n")
+            binary = tmp / "binary"
+            binary.write_text('#!/bin/sh\nif [ "$1" = --list ]; then cat "$LIST"; fi\n')
+            binary.chmod(0o755)
+            listing = tmp / "listing"
+            env = dict(os.environ, TEST_TARGET=target, CLADEFS_SHUTTLE_MAP=str(registry),
+                       LIST=str(listing), TESTBRIDGE_TEST_ONLY="drains")
+            for cases in [[], ["drains"], ["drains", "claims"]]:
+                listing.write_text("".join(f"work::shuttle_tests::{case}: test\n" for case in cases))
+                done = subprocess.run(["python3", str(runner), str(binary), "shuttle_tests::"],
+                                      env=env, capture_output=True, text=True)
+                if len(cases) == 2:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                else:
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn("missing Shuttle schedules", done.stderr)
+
     def test_unit_profile_filter_timeout_and_args_check(self):
         """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,
         and rejects unrecognized extra args instead of silently ignoring them."""

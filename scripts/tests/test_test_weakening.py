@@ -245,6 +245,18 @@ class TestWeakeningTest(unittest.TestCase):
             self.assert_flags("scope-reduced", "crates/log/src/lib.rs")
             self.base = head
 
+    def test_filter_or_feature_cannot_silently_disable_a_shuttle_target(self):
+        path = "crates/server/BUILD.bazel"
+        self.write(path, 'crate_features = ["shuttle"]\nargs = ["shuttle_tests::"]\n')
+        self.base = self.commit("schedule all")
+        self.edit(path, '["shuttle"]', '[]')
+        head = self.commit("disable")
+        self.assert_flags("scope-reduced", "crate_features")
+        self.base = head
+        self.edit(path, 'shuttle_tests::', 'drain::shuttle_tests::')
+        self.commit("narrow")
+        self.assert_flags("scope-reduced", "args")
+
     def test_narrower_lint_glob_needs_an_explanation(self):
         self.write("scripts/rust-rules.py", 'files = root.rglob("*.rs")\n')
         self.base = self.commit("scan all")
