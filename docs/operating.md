@@ -47,6 +47,7 @@ for the libmachine path.
   - [Observing the daemon](#observing-the-daemon)
   - [Prometheus alerts](#prometheus-alerts)
   - [`cladefsctl`: the control API from a shell](#cladefsctl-the-control-api-from-a-shell)
+  - [Explaining collection](#explaining-collection)
   - [Upgrading and rolling back a host](#upgrading-and-rolling-back-a-host)
 
 ---
@@ -1168,6 +1169,56 @@ emit a single JSON object; otherwise `name value` lines.
 | Ephemeral cells | `migrate-ephemeral T/C PEER`, `hand-over-ephemeral T/C`, `wait-ephemeral-hand-over [--migration ID] T/C`, `abort-ephemeral-migration T/C`, `prepare-promote-ephemeral [--token N] T/C`, `promote-ephemeral [--token N] T/C`, `abort-promote-ephemeral T/C`, `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |
 | Mounts & exports | `mount-disk T/C VER`, `unmount-disk [--force] T/C VER`, `mounted-disks`, `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
 | Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `add-bucket ROOT URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]` |
+
+## Explaining collection
+
+Run against the cell's home bucket with bucket operator read credentials. Cell IDs use
+Crockford base 32. Copy the hexadecimal ID of an uploaded version from `cladefsctl versions`.
+
+```sh
+cladefs-gc URL --explain 1/2f
+cladefs-gc URL --explain 1/2f --drop-version a
+```
+
+Both commands are read-only. The second models removing just the name `a`. Neither command
+contacts the writer, takes a collector lease, writes a probe or reader pin, starts a mirror, or sweeps.
+Each prints one JSON object. To find what keeps a segment, look up its key under `objects`.
+
+- `data` names the states with live extents there. `recovery` shows which states need the object
+  for recovery. `evidence_for` identifies a boot recording’s head or named origin. A writer may still publish an object marked `in_flight`.
+- Match a source such as `{"origin":7}` to `states` for all version names at that segment and to
+  `references` with the selected cell as `parent` and `at` equal to 7. Follow `child` to its
+  references for nested forks. Even a deleted child can retain its parent through a grandchild.
+  A standing reference keeps the whole origin regardless of what its child has since freed.
+- An expired reader pin no longer counts. A decommissioned host's reference or a reference
+  marked retired still keeps the origin during the pass that retires it. A mirror hold keeps
+  the original until the copy's collector releases it. Another tenant's child is shown as
+  `other tenant` and its descendants are omitted. Another tenant's recording has a null key.
+- `capacity_bytes` is the configured limit when recorded. `logical_bytes` sums live extent lengths,
+  including `inherited_logical_bytes`, without charging sparse holes. The physical totals cover
+  this cell's own objects once each. Inherited objects belong to their ancestors' passes and
+  mirror copies to their own buckets.
+
+In `drop`, `reclaimable_bytes` sums the stored sizes of objects newly marked `reclaimable`,
+including checkpoints and read evidence. `already_collectible` objects would go anyway.
+Publishing a drop can supersede a writer state (`replaced_state`), whose replacement also
+costs space. Neither contributes to the savings. `shared_physical_bytes` counts objects
+that still contain live extents. `recovery_only_physical_bytes` counts the version’s data
+objects kept solely for replay. Another name for the same origin can keep all the data
+(`origin_kept` is true).
+
+A segment with even one surviving extent stays whole. `compaction_logical_bytes` is the
+newly dead payload in those segments. Only a writer relocating the surviving extents can
+make that space collectible while they live. `recovery_only_logical_bytes` needs a later
+checkpoint instead. These logical counts cannot predict compressed sizes or be added to
+physical savings.
+
+The estimate assumes one unrestricted pass at the observed roots. There is no atomic snapshot
+across listings or buckets. Concurrent uploads, expiry, subsequent retirements and local changes
+can alter the result. The command fails without an estimate on a detected change to the
+cell's listing, an unsettled take, a missing version, a required read failure, more than 4096
+cells in the visible fork traversal, or a read phase exceeding two minutes. Retry at a quiet
+cut. Detailed recovery reads more checkpoint data than a normal dry run.
 
 ## Upgrading and rolling back a host
 
