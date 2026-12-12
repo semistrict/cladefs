@@ -10,9 +10,8 @@
 //! searches (`_needs_`).
 
 use super::{
-    DISK_FAULTS, Kept, LOST, SEARCH_SEED, SEARCH_SEED_TIME, block_of, calling, connect,
-    forget_daemon, guest, hosts_keeping, manager, searched, test_path, wal_dir, world,
-    world_spaced,
+    DISK_FAULTS, Kept, LOST, SEARCH_SEED, SEARCH_SEED_TIME, block_of, calling, connect, guest,
+    hosts_keeping, kill_down, manager, searched, test_path, wal_dir, world, world_spaced,
 };
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, RoutedBucket};
 use cladefs::cladefsd::control::proto::{
@@ -616,8 +615,7 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     .unwrap();
 
     // Sudden power loss on Host 1 while writers are still open (and possibly mid-write/mid-sync)!
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer_a);
     drop(writer_b);
 
@@ -647,8 +645,7 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
 
     // Kubernetes StatefulSet PVC reattach onto Host 2: kill Host 2, WIPE Host 2's local JBOD,
     // mount crashed PVC W_1 at Host 2's WAL dir, and boot Host 2!
-    let _ = node_local::kill(nodes[1].id()).await;
-    forget_daemon(nodes[1].id());
+    kill_down(nodes[1].id()).await;
     host_fs::lose(nodes[1].id());
     host_fs::attach_volume(nodes[1].id(), &wal_dir(&roots[1]), &pvc_w1);
     node_local::start(nodes[1].id());
@@ -796,8 +793,7 @@ async fn wal_commits_survive_attrition() {
         let finished = madsim::time::timeout(Duration::from_millis(wait_ms), &mut writer).await;
         if finished.is_err() {
             // Mid-burst kill!
-            let _ = node_local::kill(nodes[h].id()).await;
-            forget_daemon(nodes[h].id());
+            kill_down(nodes[h].id()).await;
             drop(writer);
 
             if madsim::rand::thread_rng().gen_bool(0.5) {
@@ -807,8 +803,7 @@ async fn wal_commits_survive_attrition() {
                 host_fs::lose(nodes[h].id());
                 node_local::start(nodes[h].id());
 
-                let _ = node_local::kill(nodes[next].id()).await;
-                forget_daemon(nodes[next].id());
+                kill_down(nodes[next].id()).await;
                 host_fs::lose(nodes[next].id());
                 host_fs::attach_volume(nodes[next].id(), &wal_dir(&roots[next]), &pvc);
                 node_local::start(nodes[next].id());
@@ -1031,8 +1026,7 @@ async fn wal_force_drop_recovers_after_permanent_volume_loss() {
     ready_rx.await.unwrap();
 
     // Permanently destroy Host 1 and its WAL volume.
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer);
     host_fs::lose(nodes[0].id());
     faults.set(bucket_cell::faults::Odds::NONE);
@@ -1346,8 +1340,7 @@ async fn wal_foreign_takeover_check() -> Result<(), VerifyError> {
     acked_rx.await.unwrap();
 
     // Crash Host 1 and keep its WAL PVC intact (detached).
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer);
     let _pvc = host_fs::detach_crashed_volume(nodes[0].id(), &wal_dir(&roots[0]));
     host_fs::lose(nodes[0].id());
@@ -1421,14 +1414,12 @@ async fn wal_crash_during_recovery_check() -> Result<(), VerifyError> {
     let pre_take_epoch = bucket_cell::head::get(&*bucket, cell_id).await.unwrap().unwrap().epoch;
 
     // Crash Host 1 and move PVC W_1 to Host 2.
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer);
     let pvc = host_fs::detach_crashed_volume(nodes[0].id(), &wal_dir(&roots[0]));
     host_fs::lose(nodes[0].id());
 
-    let _ = node_local::kill(nodes[1].id()).await;
-    forget_daemon(nodes[1].id());
+    kill_down(nodes[1].id()).await;
     host_fs::lose(nodes[1].id());
     host_fs::attach_volume(nodes[1].id(), &wal_dir(&roots[1]), &pvc);
     node_local::start(nodes[1].id());
@@ -1443,8 +1434,7 @@ async fn wal_crash_during_recovery_check() -> Result<(), VerifyError> {
         }
         madsim::time::sleep(Duration::from_micros(100)).await;
     }
-    let _ = node_local::kill(nodes[1].id()).await;
-    forget_daemon(nodes[1].id());
+    kill_down(nodes[1].id()).await;
 
     let stolen =
         mgr.spawn(async move { take_wal_cell(3, cell, 3, false).await.is_ok() }).await.unwrap();
@@ -1658,8 +1648,7 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
     madsim::time::sleep(Duration::from_millis(250)).await;
 
     // Crash Host 1 (without wiping its local disk / auto-local WAL), restore bucket, restart Host 1.
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer);
     faults.set(bucket_cell::faults::Odds::NONE);
     let head =
@@ -1741,8 +1730,7 @@ async fn ordered_auto_local_wal_crash_recovery_and_foreign_takeover() {
     let _ = go2_tx.send(());
     done2_rx.await.unwrap();
     madsim::time::sleep(Duration::from_millis(250)).await;
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer2);
     faults.set(bucket_cell::faults::Odds::NONE);
 
@@ -1926,8 +1914,7 @@ async fn ordered_auto_local_wal_releases_on_local_durable_during_bucket_outage()
     );
 
     // Crash Host 1, restore bucket, restart Host 1, and verify all 8 flushed commits survived.
-    let _ = node_local::kill(nodes[0].id()).await;
-    forget_daemon(nodes[0].id());
+    kill_down(nodes[0].id()).await;
     drop(writer);
     faults.set(bucket_cell::faults::Odds::NONE);
     node_local::start(nodes[0].id());

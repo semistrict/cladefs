@@ -1365,7 +1365,8 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
         // stood stale a while, which another run of its mirror takes over meanwhile.
         if let (Some(node), Some((_, _, killed))) = (stopped, &stopping) {
             if *killed {
-                node_local::kill(node).await;
+                // Replaced by `node_local::restart` after the outage window.
+                let _ = node_local::kill(node).await;
                 madsim::time::sleep(within(3000)).await;
                 node_local::restart(node).await;
                 *reached.entry("crashed at a step").or_default() += 1;
@@ -1637,7 +1638,7 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
     // Its hosts gone, and a week and more: what a sweep leaves for a while, a mirror's stale pin,
     // read evidence and a probe's own object, it leaves no more.
     for node in &world.nodes {
-        node_local::kill(node.id()).await;
+        crate::kill_down(node.id()).await;
     }
     let kept = bucket_cell::evidence::KEPT_FOR + bucket_cell::bucket::PROBE_KEPT;
     madsim::time::sleep(Duration::from_millis(kept) + stale).await;
