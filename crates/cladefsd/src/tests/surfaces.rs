@@ -314,20 +314,18 @@ pub(super) fn memory_session(path: &Path, case: Handshake) -> Result<(), Failure
     // Even a failed send or receive joins the server before releasing RAM.
     let served = server.join().unwrap();
     drop(ram);
-    drop(exchange?);
-    match case {
-        Handshake::Valid => served.map_err(Failure::Other),
-        bad => {
-            let error = served.unwrap_err();
-            let reason = match bad {
-                Handshake::Missing => "in place of a handshake",
-                Handshake::WrongDescriptor => "in place of a userfaultfd",
-                Handshake::Idle => "timed out",
-                Handshake::WrongRegion => "in answer to listing",
-                Handshake::Valid => unreachable!(),
-            };
-            assert!(error.contains(reason), "{error}");
-            Ok(())
+    let reason = match case {
+        Handshake::Valid => {
+            served.map_err(Failure::Other)?;
+            return exchange.map(drop);
         }
-    }
+        Handshake::Missing => "in place of a handshake",
+        Handshake::WrongDescriptor => "in place of a userfaultfd",
+        Handshake::Idle => "timed out",
+        Handshake::WrongRegion => "an answer to map 2, waiting for 1",
+    };
+    drop(exchange?);
+    let error = served.unwrap_err();
+    assert!(error.contains(reason), "{error}");
+    Ok(())
 }

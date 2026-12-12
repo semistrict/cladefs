@@ -892,8 +892,11 @@ fn dirty_commit_scenarios() {
     let daemon = Daemon::process();
     let dir = tempfile::tempdir().unwrap();
     daemon.configure_disks(&[dir.path().join("disk")]).unwrap();
+    let tenant = 7;
+    let dirs = daemon.disk_pool().unwrap().ensure_tenant_dirs(tenant).unwrap();
+    let _grant = crate::server::Tenant::new_many_on(daemon, tenant, &dirs).unwrap();
     let cell = daemon
-        .block_on(daemon.create_embedded(0, scenarios::SIZE, crate::embedded::Kind::Disk))
+        .block_on(daemon.create_embedded(tenant, scenarios::SIZE, crate::embedded::Kind::Disk))
         .unwrap();
     let id = cell.id();
     drop(cell);
@@ -904,9 +907,9 @@ fn dirty_commit_scenarios() {
         let offset = 4 << 20;
         scenarios::write(state, offset, 89);
         let dirty = scenarios::Report::new(&state.dirty, &[offset], false);
-        crate::disk::set_limit(None, Some(0)).unwrap();
+        crate::disk::set_limit(Some(tenant), Some(0)).unwrap();
         let error = state.commit(&dirty).unwrap_err();
-        crate::disk::set_limit(None, None).unwrap();
+        crate::disk::set_limit(Some(tenant), None).unwrap();
         dirty.resumed();
         assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::ENOSPC), "{error:#}");
         state.commit(&scenarios::Report::new(&state.dirty, &[], false)).unwrap();

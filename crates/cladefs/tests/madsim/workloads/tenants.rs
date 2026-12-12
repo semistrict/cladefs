@@ -7,8 +7,9 @@
 
 use crate::{ODDS, connect, hosts, kill_down, manager, world};
 use bucket_cell::faults::Odds;
-use cladefs::Errno;
 use cladefs::cladefsd::control::{errno, proto::*};
+use cladefs::cladefsd::guest::Guest;
+use cladefs::{CellId, Commit, Errno, ExtentId};
 
 type Client = cladefsd_client::CladefsdClient<tonic::transport::Channel>;
 
@@ -73,14 +74,75 @@ async fn tenants_keep_private_versions_across_host_loss_and_shredding() {
                 assert_eq!(child.tenant, target);
                 two.sync_cell(SyncCellRequest { tenant: target, cell: child.cell }).await.unwrap();
             }
-            // A full tenant must not eat into another tenant's disk allowance.
+            (public, private)
+        })
+        .await
+        .unwrap();
+
+    // The manager can create a cell without a VM. Attach real granted
+    // guests before setting a disk limit, so there is an allotment to fill.
+    let (writer, cell) = nodes[1]
+        .spawn(async move {
+            let daemon = crate::current_daemon().unwrap();
+            let guest = host_fs::may_block(|| Guest::connect_tenant(&daemon, 1)).unwrap();
+            let other = host_fs::may_block(|| Guest::connect_tenant(&daemon, 2)).unwrap();
+            let cell = guest.open_new(1, 64 << 20).await.unwrap();
+            assert_eq!(other.open_cell(CellId { tenant: 1, id: cell }).await, Err(Errno::EACCES));
+            other.close();
+            (guest, cell)
+        })
+        .await
+        .unwrap();
+    manager
+        .spawn(async move {
+            let mut two = connect(2).await;
             two.set_disk_limit(SetDiskLimitRequest { tenant: Some(1), bytes: Some(0) })
                 .await
                 .unwrap();
-            let full = two.fork_cell(public.fork(1)).await.unwrap_err();
-            assert_eq!(errno(&full), Some(Errno::ENOSPC));
+            let counted = two
+                .get_tenant_disk(GetTenantDiskRequest { tenant: Some(1) })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(counted.limit_bytes, Some(0));
             assert_eq!(two.fork_cell(public.fork(2)).await.unwrap().into_inner().tenant, 2);
-            (public, private)
+        })
+        .await
+        .unwrap();
+    let writer = nodes[1]
+        .spawn(async move {
+            let extent = ExtentId { cell, sequence: 1 };
+            assert_eq!(writer.write(extent, 0, &[1; 4096]).await, Err(Errno::ENOSPC));
+            writer
+        })
+        .await
+        .unwrap();
+    manager
+        .spawn(async {
+            connect(2)
+                .await
+                .set_disk_limit(SetDiskLimitRequest { tenant: Some(1), bytes: None })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    nodes[1]
+        .spawn(async move {
+            // More sealed data than this tenant's 2 MiB arena can hold.
+            for sequence in 2..=4 {
+                let extent = ExtentId { cell, sequence };
+                writer.write(extent, 0, &vec![sequence as u8; 1 << 20]).await.unwrap();
+            }
+            writer.commit(Commit::Uploaded).await.unwrap();
+            for sequence in [2, 3, 4, 2] {
+                let extent = ExtentId { cell, sequence };
+                assert_eq!(
+                    writer.read(extent, 0, 1 << 20).await.unwrap(),
+                    vec![sequence as u8; 1 << 20]
+                );
+            }
+            writer.close();
         })
         .await
         .unwrap();
@@ -105,7 +167,6 @@ async fn tenants_keep_private_versions_across_host_loss_and_shredding() {
                 let denied = two.fork_cell(private.fork(target)).await.unwrap_err();
                 assert_eq!(errno(&denied), Some(Errno::EACCES));
             }
-            two.set_disk_limit(SetDiskLimitRequest { tenant: Some(1), bytes: None }).await.unwrap();
             assert_eq!(two.fork_cell(private.fork(1)).await.unwrap().into_inner().tenant, 1);
             one.shred_tenant(ShredTenantRequest { tenant: 1 }).await.unwrap();
             two.forget_tenant_keys(ForgetTenantKeysRequest {

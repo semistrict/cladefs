@@ -1041,9 +1041,11 @@ fn managed_surfaces_recover_after_fault_windows() {
     let full = Rule::no_space().threads(the_daemons());
     let stall = Rule::stalled_disk().threads(the_daemons());
     let io_error = Rule::failing_disk().threads(the_daemons());
+    // The S3 service and its proxy represent a remote machine. Only
+    // threads started after installation inherit the daemon's filter.
+    let bucket = Bucket::host();
     let injector = Injector::install([&accepts, &full, &io_error, &stall], fault_injection::seed());
     injector.exempt();
-    let bucket = Bucket::host();
     let services = Arc::new(Services::start());
     let prove = |round: usize| {
         for &surface in Surface::ALL {
@@ -1102,6 +1104,11 @@ fn managed_surfaces_recover_after_fault_windows() {
                 Ok(()) => {}
                 Err(Failure::Errno(errno)) => {
                     assert_eq!(Some(errno), expected, "window {index}, {surface:?}");
+                }
+                Err(Failure::Other(message)) if matches!(surface, Surface::MemoryBackend) => {
+                    // A one-shot VM listener reports accept errors to its owner.
+                    assert_eq!(expected, Some(Errno::EMFILE));
+                    assert!(message.contains("accepting: Too many open files"), "{message}");
                 }
                 // Peer and CAS responses carry gRPC statuses instead of a host errno.
                 Err(Failure::Other(message)) => {
