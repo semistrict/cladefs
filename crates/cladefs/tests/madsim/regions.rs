@@ -1638,7 +1638,7 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
     // Its hosts gone, and a week and more: what a sweep leaves for a while, a mirror's stale pin,
     // read evidence and a probe's own object, it leaves no more.
     for node in &world.nodes {
-        while !node_local::kill(node.id()).await {}
+        crate::kill_down(node.id()).await;
     }
     let kept = bucket_cell::evidence::KEPT_FOR + bucket_cell::bucket::PROBE_KEPT;
     madsim::time::sleep(Duration::from_millis(kept) + stale).await;

@@ -10,9 +10,8 @@
 //! searches (`_needs_`).
 
 use super::{
-    DISK_FAULTS, Kept, LOST, SEARCH_SEED, SEARCH_SEED_TIME, block_of, calling, connect,
-    forget_daemon, guest, hosts_keeping, manager, searched, test_path, wal_dir, world,
-    world_spaced,
+    DISK_FAULTS, Kept, LOST, SEARCH_SEED, SEARCH_SEED_TIME, block_of, calling, connect, guest,
+    hosts_keeping, kill_down, manager, searched, test_path, wal_dir, world, world_spaced,
 };
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, RoutedBucket};
 use cladefs::cladefsd::control::proto::{
@@ -39,15 +38,6 @@ impl Drop for WalLatencyGuard {
     fn drop(&mut self) {
         host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
     }
-}
-
-/// Kills `node` and retries until `node_local::kill` confirms it stayed down through the full
-/// drain window so a delayed `exit_and_restart` timer from an earlier failed boot under
-/// `DISK_FAULTS` cannot leave the node running before `host_fs::lose` or PVC volume operations
-/// (board 17030).
-async fn kill_down(node: madsim::task::NodeId) {
-    while !node_local::kill(node).await {}
-    forget_daemon(node);
 }
 
 fn wal_block(tag: u64, seq: u64, len: usize) -> Vec<u8> {

@@ -377,6 +377,15 @@ fn unfence_host(node: madsim::task::NodeId) {
     fenced_hosts().lock().unwrap().retain(|entry| *entry != key);
 }
 
+/// Kills `node` and retries until `node_local::kill` confirms it stayed down through the full
+/// drain window, then forgets its daemon handle so a delayed `exit_and_restart` timer from an
+/// earlier failed boot cannot leave the node running before `host_fs::lose` or quiet checks
+/// (board 17030).
+async fn kill_down(node: madsim::task::NodeId) {
+    while !node_local::kill(node).await {}
+    forget_daemon(node);
+}
+
 /// Fences `node` so any delayed supervised restart parks before touching disk or bucket, then
 /// kills it until `node_local::kill` observes it stayed down through its full drain (board 16324,
 /// review 696 #4333).
@@ -388,8 +397,7 @@ async fn fence_host(node: madsim::task::NodeId) {
             fenced.push(key);
         }
     }
-    while !node_local::kill(node).await {}
-    forget_daemon(node);
+    kill_down(node).await;
 }
 
 /// cladefs: kills simulated host `node` and starts it again, as `node_local::restart` does, its

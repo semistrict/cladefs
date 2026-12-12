@@ -132,7 +132,7 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
         let n = round.round;
         tasks.push(madsim::task::spawn(async move {
             madsim::time::sleep(dies_after).await;
-            // Collector node has no supervisor or disk loss after kill.
+            // Collector nodes never call `exit_and_restart` and lose no disk after kill.
             let _ = node_local::kill(id).await;
             log::info!("round {n}: its collector killed after {dies_after:?}");
         }));
