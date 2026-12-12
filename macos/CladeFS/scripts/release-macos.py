@@ -198,6 +198,7 @@ def main():
     if not app.is_dir() or not extension.is_dir() or not dylib.is_file():
         raise RuntimeError(f"exported app bundle is incomplete: {exported}")
 
+    check_profile(app, f"{args.team}.com.semistrict.cladefs", "com.apple.developer.fskit.mount")
     check_profile(
         extension,
         f"{args.team}.com.semistrict.cladefs.filesystem",

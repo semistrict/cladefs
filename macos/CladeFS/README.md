@@ -1,7 +1,7 @@
 # CladeFS for macOS (Standalone FSKit + In-Process V8 Unkernel)
 
 Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`)
-that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `vfat`, `exfat`, `squashfs`) and
+that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `vfat`, `exfat`, `squashfs`, `NTFS`) and
 `cladefs` `Kind::Disk` cells directly via in-process V8 `unkernel` + `cladefs-lisafsd` (PID 1).
 
 ## Architecture
@@ -29,10 +29,12 @@ that mounts Linux disk images (`ext4`, `xfs`, `erofs`, `vfat`, `exfat`, `squashf
 UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
 ```
 
-> **Note on FSKit signing:** If `xcodebuild` reports a missing provisioning profile for
-> `com.semistrict.cladefs.filesystem` (`com.apple.developer.fskit.fsmodule`), open
-> `macos/CladeFS/CladeFS.xcodeproj` once in Xcode with your Apple Developer account signed in so
-> Xcode generates the `com.semistrict.cladefs.filesystem` provisioning profile.
+> **Signing** requires the FSKit Mounter capability for the host app
+> (`com.semistrict.cladefs`) and the FSKit Module capability for the extension
+> (`com.semistrict.cladefs.filesystem`). Sign in to Xcode with the development
+> team and run `ALLOW_PROVISIONING_UPDATES=1 ./macos/CladeFS/scripts/build-app.sh`
+> to let Xcode generate the profiles. The app needs the Mounter entitlement for
+> Finder mounts even when the guest mounts an image successfully in process.
 
 ## Usage
 
@@ -63,17 +65,42 @@ no partition table. The maximum is 1 TiB. No object store is required.
 
 | Format | Minimum | Formatter |
 | --- | ---: | --- |
-| ext4 | 64 MiB | Homebrew `e2fsprogs` |
-| XFS | 300 MiB | Docker with `xfsprogs` |
+| ext4 | 64 MiB | Linux `mke2fs` |
+| XFS | 300 MiB | Linux `mkfs.xfs` |
 | FAT32 | 64 MiB | macOS `newfs_msdos` |
-| exFAT | 64 MiB | Docker with `exfatprogs` |
+| exFAT | 64 MiB | Linux `mkfs.exfat` |
+| NTFS | 64 MiB | Linux `mkntfs` and `ntfs-3g` |
 
-The Docker formats use a temporary arm64 Alpine container and need internet
-access to fetch the formatter. Only the temporary image directory is shared.
+The Mac downloads each Linux tool and its ARM64 dependencies on first use.
+Ordinary kernel mounts work offline without any downloads. Local NTFS images
+use NTFS-3G through FUSE inside the guest. The driver runs until unmount.
+Creating an NTFS image fetches both the formatter and the driver. The app only
+runs formatters on new temporary images. It mounts each Linux-formatted image
+and waits for clean shutdown before publishing the file.
+
+The app and extension share verified packages in the app group's
+`Library/Caches/GuestTools` directory. Cached packages work offline until the
+cache is cleared. A damaged package fails verification and is removed. Retry
+online to fetch it again. If Alpine retires a pinned package, first use requires
+an updated catalog. The app never substitutes a different package version.
+
 With a running service, **New Cell…** (⇧⌘N) creates a cloud-backed XFS cell.
 
-Run `macos/CladeFS/scripts/test-setup.sh --images` with these prerequisites to
-exercise creation, overwrite protection and mounting with the bundled kernel.
+### Updating and testing the guest tools
+
+Run `python3 macos/CladeFS/scripts/guest-tools.py` on a release machine with
+Docker. It resolves dependencies inside a pinned Alpine image, verifies the
+signed packages with apk, and records URLs, sizes, SHA-256 hashes and the exact
+file ranges for each tool in `GuestCatalog.swift`. Review and commit that file
+with the generator changes. The Mac app signature covers the catalog. Only
+the listed executables, libraries and configuration files enter the initramfs.
+The guest has no package manager or network dependency.
+
+Run `macos/CladeFS/scripts/test-setup.sh --packages` for download, offline and
+corruption checks. Use `--images` to also create every offered format, write a
+file, unmount, reopen read-only and verify the saved bytes and write refusal.
+These tests use an isolated package cache and require network access on first
+use. They also check that an existing destination stays intact.
 
 ## Optional object storage
 
