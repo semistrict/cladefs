@@ -29,7 +29,7 @@ pub(super) struct Services {
     export: String,
     streams: std::sync::Mutex<std::sync::mpsc::Receiver<std::os::unix::net::UnixStream>>,
     vsock: std::sync::Mutex<unkernel_host::vsock::VsockHost>,
-    disk_client: CellClient,
+    pub disk_client: CellClient,
     window: std::thread::JoinHandle<()>,
     pub dir: tempfile::TempDir,
 }

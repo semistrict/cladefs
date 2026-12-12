@@ -3888,9 +3888,14 @@ fn managed_surfaces_isolate_tenants() {
                 s.export(true).unwrap();
             }
             Surface::Control => {
-                let request = ResizeCellRequest { tenant: 1, cell: s.alice.id, capacity: u64::MAX };
-                let rejected = admin.call(async |c| c.resize_cell(request).await);
-                assert!(rejected.is_err());
+                for request in [
+                    ResizeCellRequest { tenant: 1, cell: s.alice.id, capacity: 0 },
+                    ResizeCellRequest { tenant: 2, cell: s.alice.id, capacity: 16 << 20 },
+                    ResizeCellRequest { tenant: 0, cell: s.disk_client.cell(), capacity: u64::MAX },
+                ] {
+                    let rejected = admin.call(async |c| c.resize_cell(request).await);
+                    assert!(rejected.is_err(), "accepted invalid resize: {request:?}");
+                }
                 s.stat().unwrap();
             }
             Surface::Granted => {
