@@ -133,8 +133,12 @@ private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CCh
 /// Locates `unkernel.wasm` and `cladefs-lisafsd` bundled inside the embedded FSKit extension (or
 /// host app resources) so `CladeFS.app` can format & grow newly created XFS cells in-process.
 func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String, cache: String) {
-    let appexURL = Bundle.main.bundleURL
-        .appendingPathComponent("Contents/Extensions/CladeFSExtension.appex", isDirectory: true)
+    #if SETUP_TESTS
+    let extensions = Bundle.main.bundleURL.deletingLastPathComponent()
+    #else
+    let extensions = Bundle.main.bundleURL.appendingPathComponent("Contents/Extensions")
+    #endif
+    let appexURL = extensions.appendingPathComponent("CladeFSExtension.appex", isDirectory: true)
     let candidates: [Bundle] = [Bundle(url: appexURL), Bundle.main].compactMap { $0 }
     var kernelPath: String?
     var lisafsdPath: String?
@@ -937,38 +941,40 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
             resource = FSPathURLResource(url: url, writable: !readOnly)
         }
 
-        var opts: [String] = []
-        if readOnly {
-            opts.append("--rdonly")
-        }
-
         if #available(macOS 27.0, *) {
-            if let local = resource as? FSPathURLResource {
-                let image = local.url
-                try await Task.detached(priority: .userInitiated) {
-                    try GuestTools.prepareMount(image)
-                }.value
-            }
-            let mountURL: URL = try await withCheckedThrowingContinuation { cont in
-                FSClient.shared.mountSingleVolume(
-                    resource: resource,
-                    bundleID: Self.extensionBundleID,
-                    options: opts
-                ) { url, err in
-                    if let err {
-                        cont.resume(throwing: err)
-                    } else if let url {
-                        cont.resume(returning: url)
-                    } else {
-                        cont.resume(throwing: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
-                    }
-                }
-            }
+            let mountURL = try await Self.mountVolume(resource, readOnly: readOnly)
             openInFinder(mountURL.path)
         } else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP), userInfo: [
                 NSLocalizedDescriptionKey: "Mounting from CladeFS requires macOS 27. Use mount -F -t cladefs /dev/diskN /tmp/mnt."
             ])
+        }
+    }
+
+    // FSClient parses these as mount arguments using FSActivateOptionSyntax.
+    // The undeclared --rdonly flag crashes the macOS 27 option parser.
+    @available(macOS 27.0, *)
+    static func mountVolume(_ resource: FSResource, readOnly: Bool) async throws -> URL {
+        if let local = resource as? FSPathURLResource {
+            let image = local.url
+            try await Task.detached(priority: .userInitiated) {
+                try GuestTools.prepareMount(image)
+            }.value
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            FSClient.shared.mountSingleVolume(
+                resource: resource,
+                bundleID: Self.extensionBundleID,
+                options: readOnly ? ["-o", "ro"] : []
+            ) { url, err in
+                if let err {
+                    cont.resume(throwing: err)
+                } else if let url {
+                    cont.resume(returning: url)
+                } else {
+                    cont.resume(throwing: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)))
+                }
+            }
         }
     }
 

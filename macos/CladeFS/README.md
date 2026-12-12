@@ -31,10 +31,11 @@ UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
 
 > **Signing** requires the FSKit Mounter capability for the host app
 > (`com.semistrict.cladefs`) and the FSKit Module capability for the extension
-> (`com.semistrict.cladefs.filesystem`). Sign in to Xcode with the development
-> team and run `ALLOW_PROVISIONING_UPDATES=1 ./macos/CladeFS/scripts/build-app.sh`
-> to let Xcode generate the profiles. The app needs the Mounter entitlement for
-> Finder mounts even when the guest mounts an image successfully in process.
+> (`com.semistrict.cladefs.filesystem`). If `xcodebuild` reports “No Accounts” or
+> selects the wildcard profile, open `macos/CladeFS/CladeFS.xcodeproj` in Xcode,
+> select the CladeFS scheme and My Mac, and choose **Product → Build** (⌘B).
+> Xcode can provision the app using an existing team account even when the
+> command line cannot see it. Then rerun the build script.
 
 ## Usage
 
@@ -101,6 +102,13 @@ corruption checks. Use `--images` to also create every offered format, write a
 file, unmount, reopen read-only and verify the saved bytes and write refusal.
 These tests use an isolated package cache and require network access on first
 use. They also check that an existing destination stays intact.
+
+After installing the build and enabling its extension on macOS 27 or later,
+add `--live` to test the same FSClient call used by the menu. It writes a file
+on a temporary NTFS volume, unmounts it, remounts it read-only, checks the
+contents and verifies that opening the file for writing returns `EROFS`.
+The test host leaves its own extension unembedded so macOS uses the installed
+copy.
 
 ## Optional object storage
 

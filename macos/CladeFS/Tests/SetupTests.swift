@@ -5,12 +5,13 @@
 #if SETUP_TESTS
 import AppKit
 import Foundation
+import FSKit
 
 /// Run inside the real bundle with isolated CLI doubles. The formatter below only receives file URLs.
 @main
 struct SetupTests {
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         _ = NSApplication.shared
         let menu = NSMenu()
         CladeFSAppDelegate().menuNeedsUpdate(menu)
@@ -34,10 +35,48 @@ struct SetupTests {
         if CommandLine.arguments.contains("--images") {
             try checkImages(in: root)
         }
+        if CommandLine.arguments.contains("--live") {
+            guard #available(macOS 27, *) else { throw SetupError("Live mounts require macOS 27.") }
+            try await checkLiveMount(in: root)
+        }
         for provider in StorageProvider.allCases {
             try check(provider, root: root.appendingPathComponent(provider.tool))
         }
         print("Local menu, provider setup, retries and key-pinned formatting verified")
+    }
+
+    // The in-process tests bypass FSClient, app provisioning and the extension sandbox.
+    @available(macOS 27, *)
+    @MainActor
+    static func checkLiveMount(in root: URL) async throws {
+        let image = root.appendingPathComponent("GuestTest-\(UUID()).img")
+        try DiskImageFormat.ntfs.create(at: image, sizeMiB: 64)
+        let payload = Data("Written through FSKit".utf8)
+        for readOnly in [false, true] {
+            print("Mounting through FSClient (readOnly=\(readOnly))")
+            fflush(stdout)
+            let resource = FSPathURLResource(url: image, writable: !readOnly)
+            let volume = try await CladeFSModel.mountVolume(resource, readOnly: readOnly)
+            let file = volume.appendingPathComponent("roundtrip.txt")
+            do {
+                if readOnly {
+                    let descriptor = open(file.path, O_WRONLY)
+                    if descriptor >= 0 {
+                        close(descriptor)
+                        throw SetupError("Read-only mount allowed writes")
+                    }
+                    guard errno == EROFS else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                } else {
+                    try payload.write(to: file, options: .withoutOverwriting)
+                }
+                guard try Data(contentsOf: file) == payload else { throw SetupError("FSKit contents differ") }
+            } catch {
+                try NSWorkspace.shared.unmountAndEjectDevice(at: volume)
+                throw error
+            }
+            try NSWorkspace.shared.unmountAndEjectDevice(at: volume)
+        }
+        print("Verified live FSKit NTFS write and read-only remount")
     }
 
     static func checkPackages(in cache: URL) throws {
@@ -76,9 +115,9 @@ struct SetupTests {
 
     static func checkImages(in root: URL) throws {
         let fm = FileManager.default
-        let resources = Bundle.main.bundleURL.appendingPathComponent("Contents/Extensions/CladeFSExtension.appex/Contents/Resources")
-        let kernel = resources.appendingPathComponent("unkernel.wasm").path
-        let guest = resources.appendingPathComponent("cladefs-lisafsd").path
+        let artifacts = try locateBundledUnkernelArtifacts()
+        let kernel = artifacts.kernel
+        let guest = artifacts.lisafsd
         let cache = root.appendingPathComponent("kernel.cache").path
         let packages = root.appendingPathComponent("packages")
         for format in DiskImageFormat.allCases {
