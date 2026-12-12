@@ -4293,6 +4293,7 @@ async fn ordered_failback_local_fsync_survives_rollover_and_crash() {
         .await
         .unwrap();
     let cid = cladefs::CellId { tenant: 0, id: cell };
+    const STALE_WATERMARK: u64 = 32;
     let old_faults = faults.clone();
     let a = nodes[0].id();
     node(0)
@@ -4306,16 +4307,18 @@ async fn ordered_failback_local_fsync_survives_rollover_and_crash() {
                 fail_before: 1.0,
                 ..bucket_cell::faults::Odds::NONE
             });
-            for sequence in 1..=8 {
+            for sequence in 1..=STALE_WATERMARK {
                 g.write(cladefs::ExtentId { cell, sequence }, 0, &wal_block(1, sequence, 4096))
                     .await
                     .unwrap();
                 g.commit(cladefs::Commit::Ordered).await.unwrap();
             }
             open.flush().await.unwrap();
-            assert!(wal.has_recovered(cid));
             // Force framing while the bucket is unavailable. Only local durability
-            // can have released the entries when the upload barrier is still pending.
+            // can have released the entries when the upload barrier is still pending
+            // (under BUGGIFY, `interval_sleep` may already have framed and released
+            // them before `flush` returned; either way the epoch-1 watermark reaches
+            // `STALE_WATERMARK`).
             assert!(
                 madsim::time::timeout(Duration::from_secs(1), open.wait_uploaded()).await.is_err()
             );
@@ -4348,9 +4351,7 @@ async fn ordered_failback_local_fsync_survives_rollover_and_crash() {
         })
         .await
         .unwrap();
-    let want =
-        BTreeMap::from([(1, foreign), (2, wal_block(3, 2, 32768)), (3, wal_block(3, 3, 32768))]);
-    let writes = want.clone();
+    let initial_want = BTreeMap::from([(1, foreign)]);
     let (done, ready) = tokio::sync::oneshot::channel();
     let writer = node(0).spawn(async move {
         let g = guest().await;
@@ -4359,28 +4360,40 @@ async fn ordered_failback_local_fsync_survives_rollover_and_crash() {
         let open = daemon.open_writer(cid).unwrap();
         let wal = daemon.wal().unwrap();
         let before = wal.stats().2;
-        for sequence in [2, 3] {
-            g.write(cladefs::ExtentId { cell, sequence }, 0, &writes[&sequence]).await.unwrap();
+        let mut want = initial_want;
+        // Write 32 KiB commits strictly below epoch 1's stale watermark until at least
+        // one flushed entry sits in a closed WAL segment (retrying past any early
+        // BUGGIFY `interval_sleep` local framing that releases an earlier pair).
+        let mut closed_entry_below_stale = false;
+        for sequence in 2..STALE_WATERMARK {
+            let block = wal_block(3, sequence, 32768);
+            g.write(cladefs::ExtentId { cell, sequence }, 0, &block).await.unwrap();
             g.commit(cladefs::Commit::Ordered).await.unwrap();
             // Same barrier as FuseSync::Local. Each write takes over half a segment.
             open.flush().await.unwrap();
+            want.insert(sequence, block);
+            if wal.stats().2 > before
+                && wal.recovered_entries(cid).iter().any(|e| {
+                    e.commit_seq < STALE_WATERMARK
+                        && e.parts.iter().any(|p| p.seg_seq < wal.stats().2)
+                })
+            {
+                closed_entry_below_stale = true;
+                break;
+            }
         }
         assert!(wal.stats().2 > before);
-        assert!(
-            wal.recovered_entries(cid)
-                .iter()
-                .any(|e| e.parts.iter().any(|p| p.seg_seq < wal.stats().2))
-        );
+        assert!(closed_entry_below_stale);
         // An unrelated uploader drives FIFO reclamation while our writer stays open.
         let second = guest().await;
         second.open_cell(cladefs::CellId { tenant: 0, id: other }).await.unwrap();
         second.write(cladefs::ExtentId { cell: other, sequence: 1 }, 0, &[7; 4096]).await.unwrap();
         second.commit(cladefs::Commit::Uploaded).await.unwrap();
         second.close();
-        done.send(()).unwrap();
+        done.send(want).unwrap();
         std::future::pending::<()>().await;
     });
-    ready.await.unwrap();
+    let want = ready.await.unwrap();
     kill_down(a).await;
     drop(writer);
     node_local::start(a);

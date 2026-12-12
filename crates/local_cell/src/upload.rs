@@ -4175,9 +4175,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     cell.discard_wal_captures_through(through);
                     self.wal_durable_through
                         .fetch_max(through, std::sync::atomic::Ordering::AcqRel);
+                    #[cfg(madsim)]
+                    if let Some(lease) = self.wal_lease.get() {
+                        lease.observe_acked(through);
+                    }
                     cell.note_wal_durable(through);
                 } else {
                     cell.discard_wal_captures_through(through);
+                    #[cfg(madsim)]
+                    if let Some(lease) = self.wal_lease.get() {
+                        lease.observe_acked(through);
+                    }
                     cell.note_wal_durable(through);
                 }
                 Ok(())
@@ -5264,6 +5272,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             if acked.is_ok() {
                                 let cold_acked = self.progress().head_acknowledged;
                                 self.cell().discard_wal_captures_through(cold_acked);
+                                #[cfg(madsim)]
+                                if let Some(lease) = self.wal_lease.get() {
+                                    lease.observe_durable(cold_acked);
+                                }
                                 let pinned = if let Some(wal_head) = self.wal_head.get() {
                                     wal_head.note_cold_acked(cold_acked);
                                     wal_head.keeps_wal_pinned()

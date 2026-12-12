@@ -46,11 +46,21 @@ pub(super) struct Cells {
 #[cfg(madsim)]
 struct Observed {
     opening: Arc<WalOpening>,
+    acked: u64,
     durable: u64,
     synced: BTreeMap<u64, u64>,
 }
 
 impl Cells {
+    #[cfg(madsim)]
+    pub(super) fn observe_acked(&mut self, opening: &Arc<WalOpening>, through: u64) {
+        if let Some(obs) = self.observed.get_mut(&opening.cell)
+            && Arc::ptr_eq(&obs.opening, opening)
+        {
+            obs.acked = obs.acked.max(through);
+        }
+    }
+
     #[cfg(madsim)]
     pub(super) fn observe_durable(&mut self, opening: &Arc<WalOpening>, through: u64) {
         if let Some(obs) = self.observed.get_mut(&opening.cell)
@@ -75,7 +85,7 @@ impl Cells {
         #[cfg(madsim)]
         self.observed.insert(
             cell,
-            Observed { opening: opening.clone(), durable: 0, synced: BTreeMap::new() },
+            Observed { opening: opening.clone(), acked: 0, durable: 0, synced: BTreeMap::new() },
         );
         opening
     }
@@ -255,6 +265,21 @@ impl Cells {
                 r
             });
             *state = CellState { release, ..Default::default() };
+        }
+        // A discard (`discard_cell_on_open` or a fresh `ChunkKind::Reset` after a
+        // cold-caught-up detach or an un-acknowledged failed append attempt) drops
+        // prior segment pins; verify no acknowledged commit is still un-durable
+        // before clearing the tracked synced-segment map.
+        #[cfg(madsim)]
+        if let Some(obs) = self.observed.get_mut(&cell) {
+            assert!(
+                obs.acked <= obs.durable,
+                "discarding WAL entries for {cell} epoch {} with acked {} above durable {}",
+                obs.opening.head_epoch,
+                obs.acked,
+                obs.durable,
+            );
+            obs.synced.clear();
         }
     }
 

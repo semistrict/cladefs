@@ -423,6 +423,11 @@ impl WalLease {
     }
 
     #[cfg(madsim)]
+    pub(crate) fn observe_acked(&self, through: u64) {
+        self.wal.meta.lock().unwrap().cells.observe_acked(&self.opening, through);
+    }
+
+    #[cfg(madsim)]
     pub(crate) fn observe_durable(&self, through: u64) {
         self.wal.meta.lock().unwrap().cells.observe_durable(&self.opening, through);
     }
