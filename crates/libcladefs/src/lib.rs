@@ -53,6 +53,9 @@ pub use cladefs_core::{CellId, CellVersion, Errno, Error, Result};
 pub use cladefs_wire::{CellClient, DaemonConnection};
 pub use cladefsd::control::unix_channel;
 pub use cladefsd::embedded::{EmbeddedCell, Kind};
+pub use cladefsd::external::{ExternalDaemon, ExternalHealthWatch, ExternalVmSocketGuard};
+/// The gRPC health service crate, for embedders and external-daemon clients serving health.
+pub use cladefsd::tonic_health;
 pub use cladefsd::{ServedMemory, VmCellGrant, VmSocketGuard};
 /// The gRPC crate [`Daemon::control_service`]'s routes are of, for the process's server.
 pub use tonic;
@@ -126,6 +129,7 @@ impl Config {
             cache_cap: None,
             dirty_budget: None,
             placement: Default::default(),
+            wal_dir: None,
         });
         Self::from_config(config)
     }

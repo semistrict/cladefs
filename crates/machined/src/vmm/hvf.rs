@@ -18,6 +18,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{Code, Status};
 
+use crate::cladefs::CladefsBackend;
 use crate::helper::wire::{self, Command, Event, How, Reply, command, event};
 use crate::proto;
 use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, SnapshotReply, StartContext};
@@ -192,7 +193,7 @@ impl Vm {
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
         cancel: watch::Receiver<bool>,
-        cladefs_setup: Option<(libcladefs::Daemon, Vec<libcladefs::VmCellGrant>)>,
+        cladefs_setup: Option<(CladefsBackend, Vec<libcladefs::VmCellGrant>)>,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
         Self::spawn_with_grace(
             helper,
@@ -214,7 +215,7 @@ impl Vm {
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
         mut cancel: watch::Receiver<bool>,
-        cladefs_setup: Option<(libcladefs::Daemon, Vec<libcladefs::VmCellGrant>)>,
+        cladefs_setup: Option<(CladefsBackend, Vec<libcladefs::VmCellGrant>)>,
         stop_grace: Duration,
         kill_grace: Duration,
     ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
@@ -287,7 +288,11 @@ impl Vm {
             None => {
                 shared.stop_requested.store(true, Ordering::Release);
                 shared.to.lock().await.take();
-                drop(cladefs_guard);
+                if let Some(guard) = cladefs_guard
+                    && let Err(e) = guard.close().await
+                {
+                    log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(Status::cancelled("machine start aborted by forced delete"));
@@ -296,7 +301,11 @@ impl Vm {
                 // Reap the spawned helper before returning an error so restore reservations cannot
                 // release while the child process is still alive (review 437 #2766).
                 shared.to.lock().await.take();
-                drop(cladefs_guard);
+                if let Some(guard) = cladefs_guard
+                    && let Err(e) = guard.close().await
+                {
+                    log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
+                }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(Status::internal(format!("starting the helper: {e}")));
@@ -328,7 +337,11 @@ impl Vm {
             reading.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
             // Stop and unlink the PID-scoped cladefsd socket BEFORE reaping `child` so the kernel
             // cannot recycle `pid` while the listener is still open (review 593 #3787).
-            drop(cladefs_guard);
+            if let Some(guard) = cladefs_guard
+                && let Err(e) = guard.close().await
+            {
+                log::error!("machined: closing per-VM cladefs socket for pid {pid}: {e}");
+            }
             let status = {
                 let wait_fut = child.wait();
                 tokio::pin!(wait_fut);

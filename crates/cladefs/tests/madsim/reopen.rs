@@ -1174,14 +1174,19 @@ async fn compared_on(
         .await
         .map_err(|err| format!("the shadow's openings: {err}"))?;
     let mut reopened = daemon.held();
-    // Wait briefly on the shadow daemon if any reopened cell's lazy open is still settling so
-    // `compare_cells` always has a settled shadow snapshot instead of skipping a `(false, false)`
-    // unsettled pair (review 1036 #5673).
-    if reopened.cells.values().any(|cell| matches!(cell.versions, Some((_, false)))) {
-        let settle_deadline = madsim::time::Instant::now() + Duration::from_secs(1);
-        while reopened.cells.values().any(|cell| matches!(cell.versions, Some((_, false))))
-            && madsim::time::Instant::now() < settle_deadline
-        {
+    // Wait on the shadow daemon if any live reopened cell's lazy open is still settling so
+    // `compare_cells` has a settled shadow snapshot instead of a `(false, false)` unsettled pair
+    // (review 1036 #5673). Use `SHADOW_WITHIN` rather than 1 s because `ObjectBucket::put_opts`
+    // can hold `states::create` up to `ZOMBIE_HOLD` (8 s) under BUGGIFY, and stop early if a
+    // cell's uploader permanently failed so errors are never masked (board 17030).
+    let shadow_settling = |held: &Held| {
+        held.cells
+            .values()
+            .any(|cell| cell.upload_failed.is_none() && matches!(cell.versions, Some((_, false))))
+    };
+    if shadow_settling(&reopened) {
+        let settle_deadline = madsim::time::Instant::now() + SHADOW_WITHIN;
+        while shadow_settling(&reopened) && madsim::time::Instant::now() < settle_deadline {
             madsim::time::sleep(Duration::from_millis(5)).await;
             reopened = daemon.held();
         }
@@ -1456,8 +1461,12 @@ fn thrown_away(
     // The disk's paths are relative to its root, `/`.
     let relative = |path: &Path| path.strip_prefix("/").unwrap_or(path).to_owned();
     let cells = relative(&root.join("cells"));
-    // Auto-local POSIX WAL (`<disks[0]>/wal`) rotates segments and prealloc files on boot.
-    let wal_dir = relative(&root.join("wal"));
+    // Per-disk POSIX WALs (`<disk>/wal`) rotate segments and prealloc files on boot.
+    let wal_dirs: Vec<PathBuf> = std::iter::once(relative(&root.join("wal")))
+        .chain(
+            (1..=KEPT.more_shards).map(|shard| relative(&root.join(format!("cache{shard}/wal")))),
+        )
+        .collect();
     let kept: Vec<PathBuf> = live.open.iter().map(|dir| relative(dir)).collect();
     let pending_discards: Vec<PathBuf> =
         live.pending_version_discards.iter().map(|dir| relative(dir)).collect();
@@ -1496,7 +1505,7 @@ fn thrown_away(
         let pending_discard = pending_discards.iter().any(|dir| path.starts_with(dir));
         let uninitialized = uninitialized_shards.iter().any(|dir| path.starts_with(dir));
         let cache_busy = busy_cache && cache_parts.iter().any(|dir| path.starts_with(dir));
-        let in_wal = path.starts_with(&wal_dir);
+        let in_wal = wal_dirs.iter().any(|dir| path.starts_with(dir));
         !(of_a_cell || kept || pending_discard || uninitialized || cache_busy || in_wal)
     });
     // A directory removed with what it held: said once.

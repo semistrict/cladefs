@@ -1100,7 +1100,7 @@ pub async fn create_unmade_with_kind_staged_on(
             CellOf::Named(cell) => {
                 let kind = expected_kind.unwrap_or(cell::Kind::Disk);
                 check_disk_gate(kind)?;
-                let wal_id = keeping.wal.as_ref().filter(|_| keeping.wal_explicit).map(|w| w.id());
+                let wal_id = keeping.wal.as_ref().map(|w| w.id());
                 match learn_taken(
                     &bucket,
                     cell,
@@ -1129,7 +1129,7 @@ pub async fn create_unmade_with_kind_staged_on(
                 }
             }
             CellOf::Taken(cell) => {
-                let wal_id = keeping.wal.as_ref().filter(|_| keeping.wal_explicit).map(|w| w.id());
+                let wal_id = keeping.wal.as_ref().map(|w| w.id());
                 match learn_taken(
                     &bucket,
                     cell,

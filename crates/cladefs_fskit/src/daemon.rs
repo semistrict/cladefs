@@ -166,6 +166,7 @@ fn apply_macos_layout(
         cache_cap: None,
         dirty_budget: None,
         placement: Default::default(),
+        wal_dir: None,
     }];
     cfg.validate_for_daemon().map_err(anyhow::Error::msg)?;
     Ok(())

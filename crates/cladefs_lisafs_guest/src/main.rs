@@ -52,6 +52,7 @@ fn main() {
     let mut root: Option<PathBuf> = None;
     let mut init_mount: Option<InitMount> = None;
     let mut grow_xfs: Option<PathBuf> = None;
+    let mut init_ficlones: Vec<(String, String)> = Vec::new();
     let mut listen: Option<Listen> = None;
     let mut read_only = false;
     let mut shared_session = false;
@@ -83,6 +84,16 @@ fn main() {
                         .unwrap_or_else(|| usage("missing --grow-xfs DEV")),
                 );
             }
+            "--ficlone" => {
+                let spec = args.next().unwrap_or_else(|| usage("missing --ficlone SRC:DST"));
+                let Some((src, dst)) = spec.split_once(':') else {
+                    usage("invalid --ficlone SRC:DST");
+                };
+                if !is_plain_filename(src) || !is_plain_filename(dst) {
+                    usage("invalid --ficlone SRC:DST (must be plain filenames under --root)");
+                }
+                init_ficlones.push((src.to_owned(), dst.to_owned()));
+            }
             "--vsock" => {
                 let port: u32 = args
                     .next()
@@ -107,7 +118,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV | --init-dev DEV] [--grow-xfs DEV] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
+                    "usage: cladefs-lisafsd --root DIR [--init-xfs DEV | --init-dev DEV] [--grow-xfs DEV] [--ficlone SRC:DST] [--vsock PORT | --unix PATH | --tcp ADDR] [--read-only] [--shared-session]"
                 );
                 std::process::exit(0);
             }
@@ -118,6 +129,10 @@ fn main() {
     let root_path = root.unwrap_or_else(|| usage("missing --root DIR"));
     let listen = listen.unwrap_or(Listen::Vsock(DEFAULT_VSOCK_PORT));
 
+    if !init_ficlones.is_empty() && (!matches!(init_mount, Some(InitMount::Xfs(_))) || read_only) {
+        usage("--ficlone requires writable --init-xfs");
+    }
+
     match &init_mount {
         Some(InitMount::Xfs(dev)) => {
             if let Err(err) = mount_init_dev(dev, &root_path, read_only, true) {
@@ -127,6 +142,12 @@ fn main() {
                     root_path.display()
                 );
                 std::process::exit(1);
+            }
+            for (src_name, dst_name) in &init_ficlones {
+                if let Err(err) = ficlone_in_root(&root_path, src_name, dst_name) {
+                    eprintln!("cladefs-lisafsd: ficlone {src_name} -> {dst_name}: {err}");
+                    std::process::exit(1);
+                }
             }
         }
         Some(InitMount::Auto(dev)) => {
@@ -493,6 +514,61 @@ fn grow_xfs_to_device(dev: &std::path::Path, target: &std::path::Path) -> std::i
         newblocks,
         newblocks.saturating_mul(u64::from(geo.blocksize)),
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn is_plain_filename(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+/// Runs a boot-time `FICLONE` (`_IOW(0x94, 9, int)`) between two plain filenames directly under
+/// `root` before `cladefs-lisafsd` begins serving LISAFS. Host-cmdline only; never exposed on the
+/// LISAFS wire.
+#[cfg(target_os = "linux")]
+fn ficlone_in_root(root: &std::path::Path, src_name: &str, dst_name: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Linux UAPI `FICLONE = _IOW(0x94, 9, int)` (identical on x86_64 and aarch64).
+    const FICLONE: u32 = 0x4004_9409;
+
+    let src_path = root.join(src_name);
+    let dst_path = root.join(dst_name);
+    let src_c = CString::new(src_path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let dst_c = CString::new(dst_path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+
+    // SAFETY: `src_c` is NUL-terminated; `open` returns a new fd or -1.
+    let src_raw =
+        unsafe { libc::open(src_c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
+    if src_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `src_raw` is a newly opened valid fd.
+    let src_fd = unsafe { OwnedFd::from_raw_fd(src_raw) };
+
+    // SAFETY: `dst_c` is NUL-terminated; `open` returns a new fd or -1.
+    let dst_raw = unsafe {
+        libc::open(
+            dst_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o666,
+        )
+    };
+    if dst_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dst_raw` is a newly opened valid fd.
+    let dst_fd = unsafe { OwnedFd::from_raw_fd(dst_raw) };
+
+    // SAFETY: Both `dst_fd` and `src_fd` are valid open regular-file descriptors; `FICLONE` takes
+    // the source fd by value.
+    if unsafe { libc::ioctl(dst_fd.as_raw_fd(), FICLONE as _, src_fd.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
 }
 

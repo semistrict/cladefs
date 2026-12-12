@@ -189,7 +189,12 @@ pub(super) async fn boot_embedded_with_vars(
         log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
     }
 
-    let opened_wal = if let Some(dir) = &config.wal.dir {
+    let opened_wals: Vec<(
+        Option<String>,
+        Option<std::path::PathBuf>,
+        std::path::PathBuf,
+        Arc<local_cell::posix_wal::PosixWal>,
+    )> = if let Some(dir) = &config.wal.dir {
         let mut opts = local_cell::posix_wal::WalOptions::default();
         if let Some(bytes) = config.wal.segment_bytes {
             opts.segment_bytes = bytes.bytes();
@@ -205,54 +210,92 @@ pub(super) async fn boot_embedded_with_vars(
             .with_context(|| format!("opening POSIX WAL at {}", dir.display()))?;
         let recovered = wal.recovered_cells().len();
         log::info!(
-            "cladefsd: opened POSIX WAL {} at {} ({recovered} cell(s) with recovered entries)",
+            "cladefsd: opened shared POSIX WAL {} at {} ({recovered} cell(s) with recovered entries)",
             bucket_cell::layout::format_wal_uuid(wal.id()),
             dir.display()
         );
-        {
-            let daemon = Arc::clone(daemon);
-            let wal = Arc::clone(&wal);
-            let dir = dir.clone();
-            host_fs::blocking_async(move || daemon.set_wal(wal, &dir, true)).await;
-        }
-        Some(wal)
+        vec![(None, None, dir.clone(), wal)]
     } else {
-        // When `[wal].dir` is not configured, open a host-local POSIX WAL on the primary managed
-        // disk (`<disks[0]>/wal`) so `Fsync::Ordered` cells share the exact same group-committed
-        // WAL write path without per-cell raw/log `fdatasync`s, while keeping `Fsync::Wal`
-        // strictly gated on explicit `[wal].dir`. Fail hard if disk 0 is offline or cannot open
-        // its WAL (never silently fall back to another disk or to per-cell raw/log syncs).
-        let disk0_id = config.disks[0].effective_id(0);
-        let disk0 = pool.disks().iter().find(|d| d.id == disk0_id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "opening auto-local POSIX WAL on primary disk {disk0_id}: disk is offline; \
-                 configure [wal].dir explicitly or repair disk {disk0_id}"
-            )
-        })?;
-        let disk0_root = disk0
-            .cells_dir
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("primary disk {disk0_id} has no root directory"))?;
-        let dir = disk0_root.join("wal");
-        let opts = auto_wal_options(disk0);
-        let wal = local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), &dir, opts)
-            .await
-            .with_context(|| format!("opening auto-local POSIX WAL at {}", dir.display()))?;
-        let recovered = wal.recovered_cells().len();
-        log::info!(
-            "cladefsd: opened auto-local POSIX WAL {} at {} (segment_bytes={}, {recovered} \
-             cell(s) with recovered entries)",
-            bucket_cell::layout::format_wal_uuid(wal.id()),
-            dir.display(),
-            wal.segment_bytes(),
-        );
-        {
-            let daemon = Arc::clone(daemon);
-            let wal = Arc::clone(&wal);
-            host_fs::blocking_async(move || daemon.set_wal(wal, &dir, false)).await;
+        // Default multi-WAL architecture (board 16996): open one independent `PosixWal` per
+        // healthy managed disk (`[[disks]].wal_dir` if set, else `<disk_root>/wal`). Each JBOD
+        // disk gets its own writer, segment ring, and persistent RFC 9562 UUIDv7, preserving
+        // per-disk fault isolation (an offline disk in `pool.degraded()` never prevents boot or
+        // affects healthy disks) and unlocking parallel multi-disk WAL I/O for both
+        // `Fsync::Ordered` and `Fsync::Wal`.
+        let custom_wal_dirs: std::collections::HashMap<String, std::path::PathBuf> = config
+            .disks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                entry.wal_dir.as_ref().map(|dir| (entry.effective_id(i), dir.clone()))
+            })
+            .collect();
+        let mut seen_wal_roots: std::collections::HashMap<std::path::PathBuf, String> =
+            std::collections::HashMap::new();
+        let mut opened = Vec::with_capacity(pool.disks().len());
+        for disk in pool.disks() {
+            let dir = match custom_wal_dirs.get(&disk.id) {
+                Some(custom) => custom.clone(),
+                None => {
+                    let disk_root = disk.cells_dir.parent().ok_or_else(|| {
+                        anyhow::anyhow!("managed disk {} has no root directory", disk.id)
+                    })?;
+                    disk_root.join("wal")
+                }
+            };
+            let dir_check = dir.clone();
+            let disk_id_check = disk.id.clone();
+            let canonical_dir = host_fs::blocking_async(move || -> anyhow::Result<_> {
+                host_fs::create_dir_all(&dir_check).with_context(|| {
+                    format!(
+                        "creating POSIX WAL dir for disk {disk_id_check} ({})",
+                        dir_check.display()
+                    )
+                })?;
+                host_fs::canonicalize(&dir_check).with_context(|| {
+                    format!(
+                        "canonicalizing POSIX WAL dir for disk {disk_id_check} ({})",
+                        dir_check.display()
+                    )
+                })
+            })
+            .await?;
+            if let Some(other) = seen_wal_roots.insert(canonical_dir.clone(), disk.id.clone()) {
+                anyhow::bail!(
+                    "disk {} WAL directory {} duplicates disk {other}'s WAL directory",
+                    disk.id,
+                    canonical_dir.display()
+                );
+            }
+            let opts = disk_wal_options(disk, &config.wal)?;
+            let wal =
+                local_cell::posix_wal::PosixWal::open_on(daemon.host.local(), &canonical_dir, opts)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "opening POSIX WAL for disk {} at {}",
+                            disk.id,
+                            canonical_dir.display()
+                        )
+                    })?;
+            let recovered = wal.recovered_cells().len();
+            log::info!(
+                "cladefsd: opened POSIX WAL {} for disk {} at {} (segment_bytes={}, max_bytes={:?}, \
+                 {recovered} cell(s) with recovered entries)",
+                bucket_cell::layout::format_wal_uuid(wal.id()),
+                disk.id,
+                canonical_dir.display(),
+                wal.segment_bytes(),
+                wal.max_bytes(),
+            );
+            opened.push((Some(disk.id.clone()), Some(disk.cells_dir.clone()), canonical_dir, wal));
         }
-        Some(wal)
+        opened
     };
+    {
+        let daemon = Arc::clone(daemon);
+        host_fs::blocking_async(move || daemon.set_wals(opened_wals)).await;
+    }
 
     if governed {
         let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
@@ -383,12 +426,12 @@ pub(super) async fn boot_embedded_with_vars(
 
         crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
-        // Drain any cells recovered from an attached POSIX WAL (`[wal].dir`) in the background
-        // once all fallible startup steps (warm-up, socket bind, FUSE mount) have succeeded, so
-        // reattached PVCs clear `<C>head.wal = None` promptly even if no VM opens those cells on
-        // this host (board 16717).
-        if let Some(wal) = opened_wal {
-            crate::cells::spawn_wal_drainer(daemon, wal);
+        // Drain any cells recovered from each opened POSIX WAL (per-disk or shared `[wal].dir`) in
+        // the background once all fallible startup steps (warm-up, socket bind, FUSE mount) have
+        // succeeded, so reattached PVCs clear `<C>head.wal = None` and Ordered entries frame
+        // locally promptly even if no VM opens those cells on this host (boards 16717, 16996).
+        for entry in daemon.wals() {
+            crate::cells::spawn_wal_drainer(daemon, Arc::clone(&entry.wal), entry.disk_id.clone());
         }
 
         #[cfg(not(madsim))]
@@ -416,12 +459,16 @@ pub(super) async fn boot_embedded_with_vars(
     Ok(())
 }
 
-/// Sizes the auto-local POSIX WAL opened on `<disks[0]>/wal` when `[wal].dir` is unset: 64 MiB
-/// segments on production disks, scaled down on small/capped disks and 64 KiB under MadSim so
-/// in-memory `SimFs` stays compact and frequently exercises segment rolls and recycling, with a
-/// bounded `max_bytes` soft budget derived from the disk's effective allowance so prolonged bucket
-/// outages or idle pinning cells cannot fill disk 0 (review 1040 #5683).
-fn auto_wal_options(disk: &crate::disks::ManagedDisk) -> local_cell::posix_wal::WalOptions {
+/// Sizes a per-disk POSIX WAL from `disk`'s effective allowance and any explicit `[wal]` overrides
+/// (`segment_bytes`, `preallocate_segments`, `max_bytes`): 64 MiB segments on production disks,
+/// scaled down on small/capped disks and 64 KiB under MadSim so in-memory `SimFs` stays compact
+/// and frequently exercises segment rolls and recycling, with a bounded `max_bytes` soft budget
+/// derived from the disk's own effective allowance unless overridden (review 1040 #5683, board
+/// 16996).
+fn disk_wal_options(
+    disk: &crate::disks::ManagedDisk,
+    cfg: &cladefs_config::WalConfig,
+) -> anyhow::Result<local_cell::posix_wal::WalOptions> {
     let default_seg = if cfg!(madsim) {
         local_cell::posix_wal::MIN_SEGMENT_BYTES
     } else {
@@ -432,17 +479,35 @@ fn auto_wal_options(disk: &crate::disks::ManagedDisk) -> local_cell::posix_wal::
         None => disk.host_disk.allowance(),
     };
     let sector = local_cell::posix_wal::format::SECTOR_SIZE as u64;
-    let segment_bytes = (effective_bytes / 16)
-        .clamp(local_cell::posix_wal::MIN_SEGMENT_BYTES, default_seg)
-        & !(sector - 1);
-    let segment_bytes = segment_bytes.max(local_cell::posix_wal::MIN_SEGMENT_BYTES);
-    let max_cap = if cfg!(madsim) { segment_bytes.saturating_mul(2) } else { 2 << 30 };
-    let max_bytes = (effective_bytes / 4).clamp(segment_bytes.saturating_mul(2), max_cap);
-    local_cell::posix_wal::WalOptions {
-        segment_bytes,
-        preallocate_segments: 1,
-        max_bytes: Some(max_bytes),
-    }
+    let segment_bytes = match cfg.segment_bytes {
+        Some(bytes) => bytes.bytes(),
+        None => {
+            let mut seg = (effective_bytes / 16)
+                .clamp(local_cell::posix_wal::MIN_SEGMENT_BYTES, default_seg)
+                & !(sector - 1);
+            if let Some(max) = cfg.max_bytes {
+                seg = seg.min(max.bytes() & !(sector - 1));
+            }
+            seg.max(local_cell::posix_wal::MIN_SEGMENT_BYTES)
+        }
+    };
+    let max_bytes = match cfg.max_bytes {
+        Some(max) => {
+            anyhow::ensure!(
+                max.bytes() >= segment_bytes,
+                "disk {} wal.max_bytes ({}) must be >= segment_bytes ({segment_bytes})",
+                disk.id,
+                max.bytes()
+            );
+            Some(max.bytes())
+        }
+        None => {
+            let max_cap = if cfg!(madsim) { segment_bytes.saturating_mul(2) } else { 2 << 30 };
+            Some((effective_bytes / 4).clamp(segment_bytes.saturating_mul(2), max_cap))
+        }
+    };
+    let preallocate_segments = cfg.preallocate_segments.unwrap_or(1);
+    Ok(local_cell::posix_wal::WalOptions { segment_bytes, preallocate_segments, max_bytes })
 }
 
 /// Wall-clock cap for startup home-bucket formatting / warm-up (`format_for_host`, `probed`,
