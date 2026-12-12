@@ -361,14 +361,32 @@ impl GoferCustomStage {
         dax.private_hp_count.store(st.private_hps.len(), Ordering::Release);
     }
 
-    fn note_private_disk_pages(&self, dax: &ExternalDaxState, disk_offs: &[u64]) {
-        if disk_offs.is_empty() {
-            return;
+    /// Called on the stopped VM thread with fault_lock held. The stage can
+    /// remap or revoke on another thread. Exclude both while copying, then
+    /// release both locks before the write can block on IPC (board 17063).
+    fn copy_commit_run(&self, dax: &ExternalDaxState, off: u64, buf: &mut [u8]) -> Result<()> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let alive = dax.read_guard.read().unwrap_or_else(|e| e.into_inner());
+        ensure!(!st.released && *alive, "external DAX window detached or revoked");
+        // SAFETY: the run consists of rearmed or pending disk pages. The VM
+        // thread excludes guest writes, fault_lock excludes discard and reclaim,
+        // and the guards above keep the mapping readable throughout the copy.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                dax.base_ptr.add((dax.phys_base + off) as usize),
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
         }
+        Ok(())
+    }
+
+    fn note_private_disk_pages(&self, dax: &ExternalDaxState, disk_offs: &[u64]) -> Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.released {
-            return;
-        }
+        ensure!(
+            !st.released && *dax.read_guard.read().unwrap_or_else(|e| e.into_inner()),
+            "external DAX window detached or revoked"
+        );
         let host_ps = self.host_ps;
         let mut prev_hp = u64::MAX;
         for &off in disk_offs {
@@ -379,6 +397,7 @@ impl GoferCustomStage {
             }
         }
         dax.private_hp_count.store(st.private_hps.len(), Ordering::Release);
+        Ok(())
     }
 
     fn clear_private_ranges(&self, ranges: impl IntoIterator<Item = (u64, u64)>) {
@@ -958,8 +977,8 @@ impl ExternalDaxState {
         &self,
         pending_dirty: &mut BTreeSet<u64>,
         new_pfns: &[u32],
-        disk_size: u64,
         scratch: &mut Vec<u64>,
+        buffer: &mut Vec<u8>,
         mut write_run: W,
         mut flush: F,
     ) -> Result<()>
@@ -967,6 +986,7 @@ impl ExternalDaxState {
         W: FnMut(u64, &[u8]) -> Result<()>,
         F: FnMut() -> Result<()>,
     {
+        let disk_size = self.disk_size;
         scratch.clear();
         let had_pending = !pending_dirty.is_empty();
         if had_pending {
@@ -1001,6 +1021,7 @@ impl ExternalDaxState {
         }
 
         let io_res = (|| -> Result<()> {
+            let stage = self.stage.get().context("GoferCustomStage not attached")?;
             let mut idx = 0;
             while idx < scratch.len() {
                 let start_off = scratch[idx];
@@ -1014,13 +1035,16 @@ impl ExternalDaxState {
                     idx += 1;
                 }
                 let len = (end_off - start_off).min(disk_size - start_off) as usize;
-                let src = (self.phys_base + start_off) as usize;
-                // SAFETY: `[src..src+len]` is mapped RW inside our exclusive DAX window and
-                // quiesced by `begin_dax_commit`.
-                let slice = unsafe { std::slice::from_raw_parts(self.base_ptr.add(src), len) };
-                write_run(start_off, slice)?;
+                if buffer.len() < len {
+                    buffer.resize(len, 0);
+                }
+                stage.copy_commit_run(self, start_off, &mut buffer[..len])?;
+                write_run(start_off, &buffer[..len])?;
             }
-            flush()
+            flush()?;
+            // V8 already rearmed these pages. A clean store here could undo
+            // revocation. Publish private pages only while the stage is live.
+            stage.note_private_disk_pages(self, scratch)
         })();
         if let Err(err) = io_res {
             if !had_pending {
@@ -1029,16 +1053,6 @@ impl ExternalDaxState {
             return Err(err);
         }
 
-        for &off in scratch.iter() {
-            if let Some(pfn) = self.dax_pfn_for_disk_off(off) {
-                self.state_table[pfn].store(1, Ordering::Release);
-            }
-        }
-        if let Some(stage) = self.stage.get() {
-            // Every written page broke `MAP_PRIVATE` COW into an anonymous physical page; record
-            // its host page so `reclaim_private_pages` can release it once over budget (board 17007).
-            stage.note_private_disk_pages(self, scratch);
-        }
         pending_dirty.clear();
         Ok(())
     }
@@ -1387,6 +1401,7 @@ pub struct ExternalDaxDisk {
     reader_slot: Arc<RwLock<Option<Weak<ExternalDaxState>>>>,
     commit_pfns: Vec<u32>,
     commit_disk_pages: Vec<u64>,
+    commit_buffer: Vec<u8>,
 }
 
 impl ExternalDaxDisk {
@@ -1444,6 +1459,7 @@ impl ExternalDaxDisk {
             reader_slot: Arc::new(RwLock::new(None)),
             commit_pfns: Vec::new(),
             commit_disk_pages: Vec::new(),
+            commit_buffer: Vec::new(),
         })
     }
 
@@ -1638,6 +1654,7 @@ impl DaxDevice for ExternalDaxDisk {
             bail!("refusing commit after DAX fault failure: {err}");
         }
 
+        ensure!(disk_size == state.disk_size, "DAX commit size changed");
         let mut pending_dirty = state.fault_lock.lock().unwrap_or_else(|e| e.into_inner());
         let max_unique_dirty = (state.disk_size / DAX_PAGE_SIZE) as usize;
         // `commit` runs on the single-vCPU VM thread while guest Wasm execution is paused, so
@@ -1672,8 +1689,8 @@ impl DaxDevice for ExternalDaxDisk {
         let write_res = state.commit_dirty_pages_with(
             &mut pending_dirty,
             &self.commit_pfns[..total],
-            disk_size,
             &mut self.commit_disk_pages,
+            &mut self.commit_buffer,
             |start_off, slice| {
                 state
                     .blocks
@@ -2139,18 +2156,21 @@ mod tests {
             fatal_err: Mutex::new(None),
             read_guard: RwLock::new(true),
         });
-        let stage = GoferCustomStage {
+        let stage = Arc::new(GoferCustomStage {
             dax: Arc::downgrade(&state),
             arenas: HashMap::new(),
             window_len: disk_size,
             host_ps,
             read_only: false,
             state: Mutex::new(StageState::default()),
-        };
+        });
+        assert!(state.stage.set(stage.clone()).is_ok());
 
         // Mark hp 1 (mapped), hp 3 (private), and hp 10 (untracked, as after
         // unmap_locked(Private::End)) non-zero in state_table; revoke_all_mappings_locked must
         // clear ALL non-zero entries fail-closed while leaving untouched zero slots unwritten.
+        // SAFETY: the fixture exclusively owns this writable host page.
+        unsafe { ptr::write_bytes(base_ptr.add(host_ps as usize), 0x51, host_ps as usize) };
         state.set_host_page_clean(host_ps);
         state.set_host_page_clean(3 * host_ps);
         state.set_host_page_clean(10 * host_ps);
@@ -2158,8 +2178,43 @@ mod tests {
             let mut st = stage.state.lock().unwrap();
             st.mapped_hps.insert(1, PhysLocation { arena: ArenaId(0), offset: 0 });
             st.insert_private(3);
-            stage.revoke_all_mappings_locked(&state, &mut st);
         }
+
+        // Revoke the mapped page while the last write is in flight. The
+        // callback must still own readable bytes and the flush must never
+        // republish clean state for the revoked page (board 17063).
+        let mut pending = state.fault_lock.lock().unwrap();
+        pending.insert(host_ps);
+        let mut flushed = false;
+        let result = state.commit_dirty_pages_with(
+            &mut pending,
+            &[],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            |off, bytes| {
+                assert_eq!(off, host_ps);
+                std::thread::scope(|s| s.spawn(|| stage.on_daemon_lost()).join().unwrap());
+                assert_eq!(bytes, &[0x51; DAX_PAGE_SIZE as usize]);
+                Ok(())
+            },
+            || {
+                flushed = true;
+                Ok(())
+            },
+        );
+        assert!(flushed);
+        assert!(result.is_err());
+        assert!(pending.contains(&host_ps));
+        let retry = state.commit_dirty_pages_with(
+            &mut pending,
+            &[],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            |_, _| panic!("capture accessed a released mapping"),
+            || panic!("retry flushed a released mapping"),
+        );
+        assert!(retry.is_err());
+        drop(pending);
 
         assert!(!state.is_host_page_mapped(host_ps));
         assert!(!state.is_host_page_mapped(3 * host_ps));
