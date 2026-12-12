@@ -3805,6 +3805,9 @@ async fn read_only_deleted_before_state() {
     use bucket_cell::layout::{self, Kind};
     use cladefs::cladefsd::control::proto::CellKind;
 
+    // Keep background BUGGIFY checkpointing off so the 3 commits stay acknowledged by GET ahead of
+    // `EpochState` (`at >= head.end`) on every seed.
+    bucket_cell::buggify::disable();
     let (bucket, faults, objects) = world_of_objects();
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts(2, &bucket);
