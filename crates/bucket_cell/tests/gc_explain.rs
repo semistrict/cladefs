@@ -71,6 +71,17 @@ async fn image(bucket: &Arc<Direct>, cell: CellId, names: &[u64]) -> (Writer<Dir
     (writer, origin)
 }
 
+// Every retaining path must lead to a state the operator can find in the report.
+fn assert_sources_resolve(report: &Explanation) {
+    let sources: BTreeSet<_> = report.states.iter().map(|s| s.source).collect();
+    for object in &report.objects {
+        let paths = &object.paths;
+        for source in paths.data.iter().chain(&paths.recovery).chain(&paths.evidence_for) {
+            assert!(sources.contains(source), "missing {source:?} for {object:?}");
+        }
+    }
+}
+
 // Compare keys and stored sizes, including any pre-existing garbage and state turnover.
 // A missing candidate, a spurious one or double counting any shared object fails this check.
 async fn compare(bucket: &Direct, writer: &Writer<Direct>, id: u64) -> Explanation {
@@ -79,6 +90,7 @@ async fn compare(bucket: &Direct, writer: &Writer<Direct>, id: u64) -> Explanati
     let before = bucket.list("").await.unwrap();
     let head = bucket_cell::states::trusted(bucket, cell).await.unwrap();
     let report = gc.explain_cell(bucket, cell, Some(id)).await.unwrap();
+    assert_sources_resolve(&report);
     assert_eq!(bucket.list("").await.unwrap(), before);
     assert_eq!(bucket_cell::states::trusted(bucket, cell).await.unwrap(), head);
     let existing = gc.dry_run_cell(bucket, cell).await.unwrap().doomed;
@@ -140,6 +152,27 @@ fn sparse_version_drop_matches_whole_objects_after_last_name() {
 }
 
 #[test]
+fn versions_at_different_segments_share_replay_until_the_last_drop() {
+    block_on(async {
+        let bucket = Arc::new(Direct(SimBucket::new()));
+        let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
+        // The first origin has its own checkpoint. Two later origins replay from a newer one.
+        let first = commit(&writer, Commit { tag: 4, ..Commit::default() }, &[12]).await;
+        let second = commit(&writer, Commit { tag: 5, ..Commit::default() }, &[13]).await;
+        commit(&writer, Commit { tag: 6, ..Commit::default() }, &[]).await;
+        writer.checkpoint().await.unwrap();
+        let report = compare(&bucket, &writer, 12).await;
+        assert!(report.states.iter().any(|s| s.source == Source::Origin(origin.at)));
+        assert!(report.objects.iter().any(|o| o.kind == "segment"
+            && o.paths.recovery
+                == BTreeSet::from([Source::Origin(first), Source::Origin(second)])));
+        assert_eq!(report.drop.unwrap().reclaimable_bytes, 0);
+        assert!(compare(&bucket, &writer, 13).await.drop.unwrap().reclaimable_bytes > 0);
+        assert!(compare(&bucket, &writer, VERSION).await.drop.unwrap().reclaimable_bytes > 0);
+    });
+}
+
+#[test]
 fn replay_keeps_dead_data_until_the_next_checkpoint() {
     block_on(async {
         let bucket = Arc::new(Direct(SimBucket::new()));
@@ -185,6 +218,10 @@ fn nested_and_cross_tenant_forks_keep_the_origin_without_disclosing_the_other_te
         assert!(inherited.states.iter().all(|s| s.inherited_logical_bytes == 61440));
         assert!(inherited.drop.unwrap().origin_kept);
         lifecycle::delete(&*bucket, child, 25, 3).await.unwrap();
+        let deleted = Collector::new().explain_cell(&*bucket, child, None).await.unwrap();
+        assert_sources_resolve(&deleted);
+        assert_eq!(deleted.states.len(), 1);
+        assert_eq!(deleted.states[0].source, Source::Origin(at));
         let private = CellId { tenant: 987654, id: 124578 };
         writer.share_version(VERSION, true).await.unwrap();
         testing::fork_version(&*bucket, private, VERSION, origin, 29).await.unwrap();

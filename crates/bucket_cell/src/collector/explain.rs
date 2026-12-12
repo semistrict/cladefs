@@ -280,6 +280,9 @@ impl Trace {
         estimate: &mut Option<DropEstimate>,
     ) -> Result<Vec<Object>, Error> {
         let after: BTreeSet<_> = pass.doomed(now, shredded)?.into_iter().map(|m| &m.key).collect();
+        // A deleted cell can still have a head object and a writer state while its forks
+        // retain origins. Only a recovered head is a source for metadata paths.
+        let head = self.states.iter().map(|s| s.source).find(|s| *s == Source::Head);
         let mut objects = Vec::new();
         for (key, meta) in &pass.objects {
             let kind = layout::kind(key);
@@ -293,9 +296,11 @@ impl Trace {
                 Kind::Checkpoint { .. } => "checkpoint",
                 Kind::Evidence { at, tenant, .. } => {
                     private = tenant != pass.cell.tenant;
-                    if !before.contains(key) {
+                    if let Some(head) = head
+                        && !before.contains(key)
+                    {
                         paths.evidence_for = Some(if at == crate::evidence::CELL_BOOT_AT {
-                            Source::Head
+                            head
                         } else {
                             Source::Origin(at)
                         });
@@ -304,7 +309,7 @@ impl Trace {
                 }
                 Kind::State { epoch, n, .. } => {
                     if pass.record.as_ref().and_then(|h| h.state) == Some((epoch, n)) {
-                        paths.recovery.insert(Source::Head);
+                        paths.recovery.extend(head);
                         replaced = estimate.is_some();
                     } else {
                         paths.in_flight = !before.contains(key);
@@ -312,7 +317,7 @@ impl Trace {
                     "state"
                 }
                 Kind::Head { .. } => {
-                    paths.recovery.insert(Source::Head);
+                    paths.recovery.extend(head);
                     "head"
                 }
                 _ => continue,
