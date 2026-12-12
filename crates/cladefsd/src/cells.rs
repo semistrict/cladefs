@@ -38,6 +38,7 @@ pub(super) type Table = CellTable<dyn CellWriter, OpenCell, Kept>;
 /// A cell held (`daemon.table`): by a writer, or by the daemon working on it, which no writer
 /// opens meanwhile; until it is dropped.
 pub(super) type Hold = cell_table::Hold<dyn CellWriter, OpenCell, Kept>;
+pub(super) type AloneHold = cell_table::AloneHold<dyn CellWriter, OpenCell, Kept>;
 
 /// cladefs: what writes a cell the daemon holds (board 13909): a VM process's connection
 /// ([`crate::server::Connection`]), or a cell the daemon's own process has open, with no VM process
@@ -158,8 +159,8 @@ async fn hold_to_fork_within(
 /// cladefs: holds the cell at `path` on `daemon`, which nothing has open (`EBUSY` otherwise), and
 /// waits for any in-flight async close/write-back to release its directory claim before scanning
 /// files on disk (TASK-698.4, board 11530).
-pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
-    let hold = hold_alone(daemon, path).await?;
+pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
+    let hold = hold_alone_within(daemon, path, CLOSE_WAIT).await?;
     cladefs_core::caller::until_gone(local_cell::unclaimed_on(daemon.host.local(), path))
         .await
         .ok_or(Errno::ECONNABORTED)?
@@ -173,7 +174,7 @@ pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result
     Ok(hold)
 }
 
-async fn hold_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
+async fn hold_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
     hold_alone_within(daemon, path, CLOSING_WAIT).await
 }
 
@@ -186,14 +187,9 @@ async fn hold_alone_within(
     daemon: &Arc<Daemon>,
     path: &Path,
     wait: std::time::Duration,
-) -> Result<Hold, Errno> {
+) -> Result<AloneHold, Errno> {
     let hold = hold_within(daemon, path, wait).await?;
-    if let Some(cell) = hold.instance() {
-        inspect(daemon, cell, |_| ());
-        return Err(Errno::EBUSY);
-    }
-    hold.wait_closed_async(wait).await?;
-    Ok(hold)
+    hold.alone(wait).await
 }
 
 /// Runs `work`, which blocks, on one of the runtime's blocking threads, and returns what it
@@ -5547,7 +5543,7 @@ pub(super) async fn place(
 /// Makes the cell at `path` on `daemon` a public base.
 pub(super) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
     let held = hold_alone_within(daemon, &path, CLOSE_WAIT).await?;
-    let here = Here::open(daemon, &path, held).await?;
+    let here = Here::open(daemon, &path, held.into_hold()).await?;
     let making = Arc::clone(here.held());
     let daemon_bg = Arc::clone(daemon);
     // Track the blocking worker in `cleanup_work` BEFORE handing off to the blocking pool so

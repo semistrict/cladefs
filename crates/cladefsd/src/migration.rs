@@ -1398,7 +1398,7 @@ async fn hold_outgoing(
     daemon: &Arc<Daemon>,
     host: Option<&Arc<ephemeral_host::Host>>,
     path: &Path,
-) -> Result<(Option<target::Taking>, crate::cells::Hold), Errno> {
+) -> Result<(Option<target::Taking>, crate::cells::AloneHold), Errno> {
     loop {
         let child = peek_outgoing_child(host, path).await?;
         let taking = match child {
