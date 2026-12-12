@@ -23,6 +23,30 @@ use std::path::{Path, PathBuf};
 /// Default environment variable pointing to a TOML configuration file when `--config` is omitted.
 pub const CONFIG_ENV: &str = "CLADEFS_CONFIG";
 
+/// Parses a `KEY=VALUE` environment file (such as `secrets/cladefsd.env`), skipping blank lines
+/// and `#` comments and trimming optional surrounding single/double quotes from values.
+pub fn parse_env_file(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let bytes =
+        host_fs::read(path).map_err(|err| format!("reading env file {}: {err}", path.display()))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| format!("env file {} is not valid UTF-8: {err}", path.display()))?;
+    let mut vars = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if !k.is_empty() {
+                vars.push((k.to_owned(), v.to_owned()));
+            }
+        }
+    }
+    Ok(vars)
+}
+
 /// What the disk governor leaves free of a filesystem (bytes or percentage of the disk).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskHeadroom {

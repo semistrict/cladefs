@@ -1348,8 +1348,19 @@ impl Registered {
     /// `CLADEFSD_BUCKET_<N>_*`) with structured per-bucket `[buckets.<N>]` overrides from
     /// [`cladefs_config::Config`], without mutating the process environment.
     pub fn from_config_and_env(cfg: &cladefs_config::Config) -> Self {
+        Self::from_config_and_vars(cfg, [])
+    }
+
+    /// Combines ambient cloud bucket-option environment variables with caller-supplied extra
+    /// `(NAME, VALUE)` credential/option pairs (e.g. from a per-mount `cladefsd.env`) and
+    /// structured `[buckets.<N>]` overrides from [`cladefs_config::Config`], without mutating the
+    /// process environment.
+    pub fn from_config_and_vars(
+        cfg: &cladefs_config::Config,
+        extra: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
         let mut vars = env_bucket_options();
-        for (name, value) in cfg.kms_and_bucket_vars() {
+        for (name, value) in extra.into_iter().chain(cfg.kms_and_bucket_vars()) {
             let value = Zeroizing::new(value);
             if is_bucket_option(unnumbered(&name)) {
                 vars.push((name, OptionValue::Valid(value)));

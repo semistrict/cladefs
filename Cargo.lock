@@ -1116,6 +1116,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_fskit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "block_device",
+ "bucket_cell",
+ "cladefs_config",
+ "cladefs_core",
+ "cladefs_fs",
+ "cladefs_lisafs_guest",
+ "cladefs_wire",
+ "cladefsd",
+ "extent_device",
+ "libc",
+ "local_cell",
+ "log",
+ "madsim-tokio",
+ "tempfile",
+ "unkernel_host",
+ "url",
+ "v8_wasm",
+]
+
+[[package]]
 name = "cladefs_gofer"
 version = "0.1.0"
 dependencies = [

@@ -719,6 +719,11 @@ impl Daemon {
         crate::storage::opened_cache(self)
     }
 
+    /// Bytes currently held in the daemon's persistent NVMe part cache (0 if unconfigured).
+    pub fn part_cache_bytes(&self) -> u64 {
+        crate::storage::opened_cache(self).map(|c| c.bytes()).unwrap_or(0)
+    }
+
     /// Its metrics as of now, in Prometheus' text format: what `GET /metrics` answers
     /// (`CLADEFSD_METRICS`), for a process that embeds the daemon and serves them itself, and for
     /// the simulation, whose hosts each say their own.
@@ -899,6 +904,17 @@ impl Daemon {
         config: cladefs_config::Config,
     ) -> anyhow::Result<()> {
         crate::boot::boot_embedded(self, config).await
+    }
+
+    /// As [`Daemon::boot_embedded`], additionally applying per-daemon `(NAME, VALUE)` overrides
+    /// (such as cloud credentials from an `--env-file`) without mutating process environment
+    /// variables.
+    pub async fn boot_embedded_with_vars(
+        self: &Arc<Self>,
+        config: cladefs_config::Config,
+        extra_vars: Vec<(String, String)>,
+    ) -> anyhow::Result<()> {
+        crate::boot::boot_embedded_with_vars(self, config, extra_vars).await
     }
 
     /// cladefs: best-effort startup warm-up of an already-formatted home bucket (gates, identity,

@@ -33,24 +33,39 @@ pub(super) async fn boot_with_config(
 /// (`Daemon::connect_in_process`, `Daemon::serve_vm_process`), and serving from its boot on.
 pub(super) async fn boot_embedded(
     daemon: &Arc<Daemon>,
-    mut config: cladefs_config::Config,
+    config: cladefs_config::Config,
 ) -> anyhow::Result<()> {
-    // Allow an orchestrator (e.g. systemd drop-in) to inject the placement fencing token via
-    // `CLADEFSD_TOKEN` when `[daemon].token` is omitted from the static TOML file.
-    if config.daemon.token.is_none()
-        && let Ok(raw) = node_local::env::var("CLADEFSD_TOKEN")
-        && !raw.is_empty()
-    {
-        let token: u64 = raw
-            .parse()
-            .with_context(|| format!("CLADEFSD_TOKEN must be a positive integer, got {raw:?}"))?;
-        config.daemon.token = Some(token);
+    boot_embedded_with_vars(daemon, config, Vec::new()).await
+}
+
+/// As [`boot_embedded`], additionally supplying per-daemon `(NAME, VALUE)` credential/option
+/// overrides (for example from `--env-file`) without mutating the process environment.
+pub(super) async fn boot_embedded_with_vars(
+    daemon: &Arc<Daemon>,
+    mut config: cladefs_config::Config,
+    extra_vars: Vec<(String, String)>,
+) -> anyhow::Result<()> {
+    // Allow an orchestrator (e.g. systemd drop-in or `--env-file`) to inject the placement
+    // fencing token via `CLADEFSD_TOKEN` when `[daemon].token` is omitted from the static TOML file.
+    if config.daemon.token.is_none() {
+        let token_raw = extra_vars
+            .iter()
+            .rev()
+            .find(|(k, v)| k == "CLADEFSD_TOKEN" && !v.is_empty())
+            .map(|(_, v)| v.clone())
+            .or_else(|| node_local::env::var("CLADEFSD_TOKEN").ok().filter(|v| !v.is_empty()));
+        if let Some(raw) = token_raw {
+            let token: u64 = raw.parse().with_context(|| {
+                format!("CLADEFSD_TOKEN must be a positive integer, got {raw:?}")
+            })?;
+            config.daemon.token = Some(token);
+        }
     }
     config.validate_for_daemon().map_err(anyhow::Error::msg)?;
 
     // Install typed host configuration (home bucket URL, token, KMS & per-bucket overrides,
     // zstd level, bucket & pager worker thread counts) before opening any bucket or cell.
-    daemon.host.configure(&config).map_err(anyhow::Error::msg)?;
+    daemon.host.configure_with_vars(&config, extra_vars).map_err(anyhow::Error::msg)?;
     let _ = daemon.stats_file.set(config.telemetry.stats_file.clone());
     let _ = daemon.peer_tls_dir.set(config.peers.tls_dir.clone());
     let _ = daemon.peer_insecure_disable_mtls.set(config.peers.insecure_disable_mtls);
