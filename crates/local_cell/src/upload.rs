@@ -1299,11 +1299,7 @@ pub async fn drain_ordered_wal_to_local<D: Dir>(
             wal.discard_recovered_cell(cell).await;
             return Ok(false);
         };
-        if found.deleted()
-            || found.shredded
-            || found.wal.is_some()
-            || found.level == Some(layout::Fsync::Wal)
-        {
+        if found.deleted() || found.shredded || found.wal.is_some() {
             wal.discard_recovered_cell(cell).await;
             return Ok(false);
         }

@@ -3460,9 +3460,139 @@ async fn ordered_same_host_second_crash_after_take_preserves_flushed_wal() {
     .await
     .unwrap();
     want.insert(3, b3);
-    verify_blocks(node(0), cell, want)
+    verify_blocks(node(0), cell, want.clone())
         .await
         .expect("foreground open must recover Ordered WAL across repeated mid-take crashes");
+    fail::remove("cladefsd::wal_drainer_cell");
+
+    // Phase 3 (review 1083 #5788): Mid-take crash during an `Ordered -> Fsync::Wal` upgrade!
+    // Sync commit 4 to POSIX WAL only under Ordered, crash, then restart with drainer deferred
+    // and upgrade the cell to `FsyncLevel::Wal` (advancing `head.epoch` and setting
+    // `head.level = Some(Wal)` with `head.wal = None`), crashing right at `upload::after_take`
+    // before framing. On restart, boot drainer must STILL preserve commit 4 via the chained
+    // pre-upgrade lineage without bumping `head.epoch`.
+    mgr.spawn(async move {
+        connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+    })
+    .await
+    .unwrap();
+    let b4 = wal_block(14, 4, 4096);
+    let (opened4_tx, opened4_rx) = futures::channel::oneshot::channel::<()>();
+    let (go4_tx, go4_rx) = futures::channel::oneshot::channel::<()>();
+    let (done4_tx, done4_rx) = futures::channel::oneshot::channel::<()>();
+    let writer4 = node(0).spawn({
+        let b4 = b4.clone();
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+            let _ = opened4_tx.send(());
+            go4_rx.await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: 4 }, 0, &b4).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            let _ = done4_tx.send(());
+            std::future::pending::<()>().await;
+        }
+    });
+    opened4_rx.await.unwrap();
+    faults.set(BUCKET_OUTAGE);
+    let _ = go4_tx.send(());
+    done4_rx.await.unwrap();
+    let mut wal_synced4 = false;
+    for _ in 0..40 {
+        if let Some(daemon) = crate::daemon_on(nodes[0].id())
+            && let Some(wal) = daemon.wal()
+            && wal.has_recovered(cid)
+        {
+            wal_synced4 = true;
+            break;
+        }
+        madsim::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(wal_synced4, "commit 4 must sync to POSIX WAL before upgrade crash");
+    kill_down(nodes[0].id()).await;
+    drop(writer4);
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let head_before_upgrade = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
+
+    fail::cfg("cladefsd::wal_drainer_cell", &drainer_defer_cfg).unwrap();
+    node_local::start(nodes[0].id());
+    mgr.spawn(async move {
+        wait_host_ready(1).await;
+    })
+    .await
+    .unwrap();
+    let stopped_upg = Arc::new(Mutex::new(false));
+    let stopped_upg_cb = Arc::clone(&stopped_upg);
+    fail::cfg_callback("upload::after_take", move || {
+        if std::thread::current().id() != simulation {
+            return;
+        }
+        let current = madsim::plugin::node();
+        if current == target_node {
+            let mut flag = stopped_upg_cb.lock().unwrap();
+            if !*flag {
+                *flag = true;
+                node_local::pause(current);
+            }
+        }
+    })
+    .unwrap();
+    let upg_open = mgr.spawn(async move {
+        let mut client = connect(1).await;
+        client.drop_cell(DropCellRequest { tenant: 0, cell }).await.unwrap();
+        let _ = client
+            .create_cell(CreateCellRequest {
+                tenant: 0,
+                cell,
+                capacity: 64 << 20,
+                kind: CellKind::Disk as i32,
+                token: Some(1),
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            })
+            .await;
+    });
+    for _ in 0..200 {
+        if *stopped_upg.lock().unwrap() {
+            break;
+        }
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(*stopped_upg.lock().unwrap(), "Ordered->Wal upgrade must reach upload::after_take");
+    let head_after_upgrade_take = bucket_cell::head::get(&*bucket, cid).await.unwrap().unwrap();
+    assert_eq!(head_after_upgrade_take.epoch, head_before_upgrade.epoch + 1);
+    assert_eq!(head_after_upgrade_take.level, Some(bucket_cell::layout::Fsync::Wal));
+    assert_eq!(head_after_upgrade_take.wal, None);
+    fail::remove("upload::after_take");
+    kill_down(nodes[0].id()).await;
+    drop(upg_open);
+
+    // Restart Host 1 and retry the `FsyncLevel::Wal` create/open on the same host and disk:
+    // `head::take` + `Shared::opened` must match the chained pre-upgrade lineage and preserve
+    // commit 4 intact (review 1083 #5788).
+    node_local::start(nodes[0].id());
+    mgr.spawn(async move {
+        wait_host_ready(1).await;
+        let mut client = connect(1).await;
+        client
+            .create_cell(CreateCellRequest {
+                tenant: 0,
+                cell,
+                capacity: 64 << 20,
+                kind: CellKind::Disk as i32,
+                token: Some(1),
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    want.insert(4, b4);
+    verify_blocks(node(0), cell, want)
+        .await
+        .expect("flushed Ordered commit must survive mid-take crash during Ordered->Wal upgrade");
     fail::remove("cladefsd::wal_drainer_cell");
 }
 

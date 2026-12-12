@@ -6064,7 +6064,7 @@ async fn drain_recovered_wal_cells(
             let is_wal_attached = head.wal == Some(wal.id());
             let is_ordered_recoverable = if is_wal_attached {
                 false
-            } else if head.wal.is_some() || head.level == Some(bucket_cell::layout::Fsync::Wal) {
+            } else if head.wal.is_some() {
                 log::info!(
                     "cladefsd: POSIX WAL drainer discarding entries for {cell_id} \
                      (head.wal={:?}, head.level={:?})",
@@ -6089,8 +6089,9 @@ async fn drain_recovered_wal_cells(
                 if !matches_epoch {
                     log::info!(
                         "cladefsd: POSIX WAL drainer discarding stale Ordered entries for \
-                         {cell_id} (head.epoch={})",
-                        head.epoch
+                         {cell_id} (head.epoch={}, head.level={:?})",
+                        head.epoch,
+                        head.level,
                     );
                     wal.discard_recovered_cell(cell_id).await;
                     drop(existing_held);
