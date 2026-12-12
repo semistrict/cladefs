@@ -227,6 +227,29 @@ class TestWeakeningTest(unittest.TestCase):
         self.assertIn("spec-config-narrowed: MaxTakes = 1", said)
         self.assertNotIn("Hosts", said)
 
+    def test_scope_swap_loses_a_module_even_with_the_same_count(self):
+        path = "scripts/subsystem-verification"
+        self.write(path, "crate log production\n  append.rs recover.rs\n")
+        self.base = self.commit("register log")
+        self.edit(path, "recover.rs", "other.rs")
+        self.commit("swap")
+        self.assert_flags("scope-reduced", "crates/log/src/recover.rs")
+
+    def test_narrower_lint_glob_needs_an_explanation(self):
+        self.write("scripts/rust-rules.py", 'files = root.rglob("*.rs")\n')
+        self.base = self.commit("scan all")
+        self.edit("scripts/rust-rules.py", "*.rs", "lib.rs")
+        self.commit("only the crate root")
+        self.assert_flags("scope-reduced", 'root.rglob("*.rs")')
+
+    def test_dropping_a_crate_from_a_multiline_selector_needs_an_explanation(self):
+        path = "scripts/rust-rules.py"
+        self.write(path, 'CHECKED = (\n    "daemon",\n    "wire",\n)\n')
+        self.base = self.commit("check both")
+        self.edit(path, '    "wire",\n', '')
+        self.commit("skip wire")
+        self.assert_flags("scope-reduced", '"wire"')
+
     def test_a_mutant_removed_is_flagged(self):
         (self.repo / "specs/bucket/mutations/NoFences.cfg").unlink()
         self.commit("NoFences gone")

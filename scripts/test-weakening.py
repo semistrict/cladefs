@@ -25,6 +25,8 @@ stronger ones more (ImpossibleBench, doc-17). So a commit that does any of these
 - invariant-removed: an invariant or property gone from a TLA+ model's configuration
   (specs/**/*.cfg), and spec-config-narrowed: a constant of one lowered (`MaxTakes = 2` to 1).
 - mutant-removed: a spec mutation or a hand mutant deleted.
+- scope-reduced: a source loses verification, or a lint script drops an input or adds
+  an exclusion. Compare registrations as sets so a replacement cannot mask a loss.
 
 Moved lines aren't flagged: a line removed and added back, anywhere in the commit, is a move.
 
@@ -93,7 +95,7 @@ TEST_FILE = re.compile(r"(^|/)tests?/|_tests?\.rs$|(^|/)tests\.rs$|(^|/)test_[^/
 KNOWN_LISTS = {"scripts/pjdfstest-fuse-known", "guest/sim/known-failures",
                "crates/fxfs-posix/known-panics", "crates/cladefs/tests/madsim-known",
                "crates/cladefs/tests/budget-known"}
-MUTANTS = re.compile(r"^specs/[^/]+/mutations/|^guest/mutants/")
+MUTANTS = re.compile(r"^specs/[^/]+/mutations/|^guest/mutants/|^crates/[^/]+/(?:loom-)?mutants/")
 SPEC_CONFIG = re.compile(r"^specs/.*\.cfg$")
 CONFIG_SECTION = re.compile(r"^([A-Z_]+)\b")
 CHECKED = {"INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"}
@@ -258,10 +260,51 @@ def ignoring_added_tests(added, removed, old_file):
     return found
 
 
-def flags(diff, old_file=lambda path: None):
+VERIFICATION = "scripts/subsystem-verification"
+SCANNER = re.compile(r"^scripts/(?:[^/]*(?:rules|lint|headers|scope)|check-[^/]+|cocci-guest)\.(?:py|sh)$")
+
+
+def registered(text):
+    crate = None
+    paths = set()
+    for line in (text or "").splitlines():
+        fields = line.split("#", 1)[0].split()
+        if fields and fields[0] == "crate":
+            crate = fields[1]
+        elif crate and line.startswith(" "):
+            paths.update(f"crates/{crate}/src/{name}" for name in fields)
+    return paths
+
+
+def scope_losses(removed, added, old_file, new_file):
+    # Never import or run a historical script from a PR in the commit hook.
+    if any(line.path == VERIFICATION for line in removed):
+        for path in sorted(registered(old_file(VERIFICATION)) - registered(new_file(VERIFICATION))):
+            yield Line(VERIFICATION, 0, path)
+    # A multiline tuple can lose a crate without changing its assignment or its loop.
+    # Include list literals in scripts that select inputs by name.
+    for line in removed:
+        if SCANNER.match(line.path) and re.match(r"""^\s*["'][\w./*-]+["']\s*,""", line.text):
+            if not any(a.path == line.path and a.text.strip() == line.text.strip() for a in added):
+                yield line
+    # Also catch edits to the selectors themselves, even if the inventory didn't change.
+    # Arbitrary Python predicates cannot be compared exactly. Require a reason for a
+    # potential narrowing, including swapping equally sized globs and adding exclusions.
+    for before, after, pattern in (
+        (removed, added, r"(?:r?glob|walk|rust_files|ls-files|find |crates/|\.rs['\"]|_CRATES|_FILES)"),
+        (added, removed, r"(?:exclude|ignore|skip|not in|endswith|startswith|\bcontinue\b|\breturn \[\])"),
+    ):
+        kept = {(line.path, line.text.strip()) for line in after}
+        for line in before:
+            if SCANNER.match(line.path) and not line.text.lstrip().startswith("#") and \
+                    (line.path, line.text.strip()) not in kept and re.search(pattern, line.text, re.I):
+                yield line
+
+
+def flags(diff, old_file=lambda path: None, new_file=lambda path: None):
     """What of a commit's diff weakens a check. old_file(path) is a file's text before it."""
     removed, added, deleted = parse(diff)
-    found = []
+    found = [Flag("scope-reduced", line) for line in scope_losses(removed, added, old_file, new_file)]
     moved = Counter(" ".join(line.text.split()) for line in added)
 
     def is_move(line):
@@ -346,7 +389,7 @@ def commits(revisions):
     shas = git("rev-list", "--no-merges", "--reverse", revisions).split()
     for sha in shas:
         diff = git("show", "--format=", "-U0", "-M", "--no-color", "--no-ext-diff", sha)
-        yield sha[:12], diff, git("log", "-1", "--format=%B", sha), old_files(f"{sha}^")
+        yield sha[:12], diff, git("log", "-1", "--format=%B", sha), old_files(f"{sha}^"), old_files(sha)
 
 
 def old_files(revision):
@@ -368,13 +411,13 @@ def main():
     if args.staged:
         message = open(args.message).read() if args.message else ""
         diff = git("diff", "--cached", "-U0", "-M", "--no-color", "--no-ext-diff")
-        checked = [("staged", diff, message, old_files("HEAD"))]
+        checked = [("staged", diff, message, old_files("HEAD"), old_files(""))]
     else:
         checked = commits(args.range)
 
     status = 0
-    for name, diff, message, old_file in checked:
-        found = flags(diff, old_file)
+    for name, diff, message, old_file, new_file in checked:
+        found = flags(diff, old_file, new_file)
         if not found:
             continue
         said = TRAILER.search(message)
