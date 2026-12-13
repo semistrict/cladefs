@@ -155,11 +155,10 @@ impl Host {
 
     /// Signals whether this host is executing a `DrainMode::Wal` shutdown (board 17273), waking
     /// active uploaders so closing cells exit cleanly without waiting for object storage.
+    ///
+    /// Preserves any previously recorded `wal_drain_failure` across repeated drain attempts so a
+    /// failed final durability flush is never forgotten on retry (M-lossy durability failure).
     pub fn set_wal_drain(&self, draining: bool) {
-        if draining {
-            *self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                None;
-        }
         self.wal_drain.send_replace(draining);
     }
 

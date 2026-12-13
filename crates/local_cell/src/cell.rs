@@ -1597,8 +1597,11 @@ impl<D: Dir> Recovering<D> {
         // taken by none, holds no segment of its own to key.
         let paths =
             found.as_ref().map_or(bucket_cell::layout::Paths::FLAT, |found| found.head.paths);
-        // cladefs: the segments its recovery closed again framed, first, under its keys, as nothing
-        // before them is (TASK-411.9).
+        // cladefs: authenticate every recovered segment (both unframed raw/log segments and whole
+        // framed segments' trailer, table, and footer MAC) under `keys` BEFORE framing raw logs,
+        // rebasing, or trusting `local-punch` (C2), then frame any remaining raw logs under `keys`
+        // (TASK-411.9).
+        recovered.verify_read_only(&*dir, cell, &keys)?;
         recovered.close(&*dir, cell, &keys, false, bucket_storage)?;
         // cladefs: what the bucket acknowledged goes into the host's cache by a rename when they
         // share a filesystem, or seeded from in-RAM upload buffers when the cache was explicitly
@@ -6683,34 +6686,39 @@ impl<D: Dir> LocalCell<D> {
                 return Ok(punched_bytes);
             }
 
-            // Step 1: Under `state` lock (microseconds, ZERO disk I/O), snapshot queued metadata
-            // for durable closed segments and enable in-place `Encryption::Sectors` framing while
-            // a backlog is queued.
-            let queued_meta: Vec<(u64, u64, bool, bool, Option<Footer>)> = {
+            // Step 1: Under `state` lock (microseconds, ZERO disk I/O), snapshot up to
+            // `MAX_PUNCH_SCAN_SEGMENTS` durable closed segments starting at the first untaken
+            // segment, and enable in-place `Encryption::Sectors` framing while a backlog exists.
+            const MAX_PUNCH_SCAN_SEGMENTS: usize = 64;
+            let (queued_meta, truncated_scan): (Vec<(u64, u64, bool, bool, Option<Footer>)>, bool) = {
                 let mut state = self.state()?;
-                let meta: Vec<_> = state
+                let mut iter = state
                     .wal
                     .queued_segments()
                     .iter()
                     .take_while(|q| q.last_commit <= local_durable)
-                    .map(|q| {
-                        let seg_id = SegmentId { cell: self.cell.id, number: q.number };
-                        let framing = state.segments.is_framing(seg_id);
-                        (q.number, q.last_commit, q.is_taken(), framing, q.footer.clone())
-                    })
-                    .collect();
+                    .skip_while(|q| q.is_taken());
+                let mut meta = Vec::new();
+                for q in iter.by_ref().take(MAX_PUNCH_SCAN_SEGMENTS) {
+                    let seg_id = SegmentId { cell: self.cell.id, number: q.number };
+                    let framing = state.segments.is_framing(seg_id);
+                    meta.push((q.number, q.last_commit, q.is_taken(), framing, q.footer.clone()));
+                }
+                let truncated = iter.next().is_some();
                 if !meta.is_empty() {
                     state.segments.set_sector_in_place(true);
                 }
-                meta
+                (meta, truncated)
             };
 
             // Step 2: Outside `state` lock, load any evicted footers and inspect `Encryption::Sectors`
             // `data_len` for untaken closed segments.
             let keys = self.keys.of(self.cell.id);
             let mut segs: Vec<(u64, u64, bool, Footer, Option<u64>)> = Vec::new();
+            let mut incomplete_scan = truncated_scan;
             for (seg_num, last_commit, taken, framing, cached_footer) in queued_meta {
                 if framing {
+                    incomplete_scan = true;
                     break;
                 }
                 let seg_id = SegmentId { cell: self.cell.id, number: seg_num };
@@ -6719,19 +6727,26 @@ impl<D: Dir> LocalCell<D> {
                     let path = segment_path(seg_id);
                     let file = match self.dir.open(&path, true) {
                         Ok(f) => f,
-                        Err(err) if not_found(&err) => break,
+                        Err(err) if not_found(&err) => {
+                            incomplete_scan = true;
+                            break;
+                        }
                         Err(err) => {
                             return Err(Error::new(err).context(format!("opening {path}")));
                         }
                     };
                     let Some((parts, raw_footer)) = crate::framed::read_frame(&file, &keys)? else {
+                        incomplete_scan = true;
                         break;
                     };
                     let footer = match cached_footer {
                         Some(f) => f,
                         None => match crate::segments::segment_footer(&raw_footer)? {
                             Some(f) => f,
-                            None => break,
+                            None => {
+                                incomplete_scan = true;
+                                break;
+                            }
                         },
                     };
                     let sector_len = match parts.frame.encryption {
@@ -6745,7 +6760,9 @@ impl<D: Dir> LocalCell<D> {
                 segs.push((seg_num, last_commit, taken, footer, sector_data_len));
             }
             if segs.len() < 2 {
-                self.local_punch.lock().unwrap().last_scanned_durable = local_durable;
+                if !incomplete_scan {
+                    self.local_punch.lock().unwrap().last_scanned_durable = local_durable;
+                }
                 return Ok(punched_bytes);
             }
 
@@ -6760,10 +6777,53 @@ impl<D: Dir> LocalCell<D> {
                 prev_cont = cont;
             }
 
+            // Track transitive punched-dependency chains `[seg_idx ..= covering_free_idx]` seeded
+            // from any already-punched segments in `segs`, so overlapping chains NEVER exceed
+            // `MAX_PUNCH_SPAN_SEGMENTS` (16 <= IN_FLIGHT/2) and gathering can NEVER deadlock (H1).
+            let mut dep_by_idx: BTreeMap<usize, usize> = BTreeMap::new();
+            {
+                let punch = self.local_punch.lock().unwrap();
+                for (i, &(seg_num, _, _, _, _)) in segs.iter().enumerate() {
+                    if let Some(&pt) = punch.punched_through_by_seg.get(&seg_num) {
+                        let target_idx = segs
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (_, lc, _, _, _))| *lc >= pt)
+                            .map_or(segs.len().saturating_sub(1), |(idx, _)| idx);
+                        dep_by_idx.insert(i, target_idx.max(i));
+                    }
+                }
+            }
+            let would_chain_exceed_limit =
+                |deps: &BTreeMap<usize, usize>, s_idx: usize, f_idx: usize| -> bool {
+                    let mut start = s_idx;
+                    let mut end = f_idx;
+                    loop {
+                        let mut expanded = false;
+                        for (&i, &t) in deps {
+                            if i <= end && t >= start {
+                                if i < start {
+                                    start = i;
+                                    expanded = true;
+                                }
+                                if t > end {
+                                    end = t;
+                                    expanded = true;
+                                }
+                            }
+                        }
+                        if !expanded {
+                            break;
+                        }
+                    }
+                    end.saturating_sub(start).saturating_add(1) > MAX_PUNCH_SPAN_SEGMENTS
+                };
+
             // Step 3: For each untaken, non-continuation, version-free `Encryption::Sectors`
             // segment `s_idx`, find whole 1 MiB parts (`extent_frame::PART`) whose overlapping
             // runs are 100% dead within `[s_idx + 1 ..= window_end]` (capped by
-            // `MAX_PUNCH_SPAN_SEGMENTS` and stopping at any `MakeVersion` cut).
+            // `MAX_PUNCH_SPAN_SEGMENTS` transitively across overlapping chains and stopping at any
+            // `MakeVersion` cut).
             struct PartPunch {
                 seg_num: u64,
                 offset: u64,
@@ -6785,13 +6845,14 @@ impl<D: Dir> LocalCell<D> {
                 if data_len < crate::raw::SECTOR {
                     continue;
                 }
-                // Build map of extents freed in `(s_idx + 1 ..= max_f_idx)` before any version cut.
+                // Build map of extents freed in `(s_idx + 1 ..= max_f_idx)` before any version cut,
+                // recording both `(free_commit, f_idx)` so we can enforce transitive chain bounds.
                 let max_f_idx = (s_idx + MAX_PUNCH_SPAN_SEGMENTS - 1).min(segs.len() - 1);
-                let mut freed_in_window: HashMap<ExtentId, u64> = HashMap::new();
+                let mut freed_in_window: HashMap<ExtentId, (u64, usize)> = HashMap::new();
                 for f_idx in (s_idx + 1)..=max_f_idx {
                     let (_, f_last, _, ref f_footer, _) = segs[f_idx];
                     for &freed in &f_footer.contents.frees {
-                        freed_in_window.entry(freed).or_insert(f_last);
+                        freed_in_window.entry(freed).or_insert((f_last, f_idx));
                     }
                     if !f_footer.contents.versions.is_empty() {
                         // Never cross a `MakeVersion` cut when authorizing a punch.
@@ -6818,6 +6879,7 @@ impl<D: Dir> LocalCell<D> {
                     let mut all_dead = true;
                     let mut new_extents = Vec::new();
                     let mut max_part_free_commit: u64 = 0;
+                    let mut max_part_free_idx: usize = s_idx;
                     for &(ext, off, len) in &runs {
                         let run_end = off.saturating_add(len);
                         if off < part_end && run_end > part_start {
@@ -6825,16 +6887,25 @@ impl<D: Dir> LocalCell<D> {
                             if already_punched.contains(&ext) {
                                 continue;
                             }
-                            if let Some(&f_commit) = freed_in_window.get(&ext) {
+                            if let Some(&(f_commit, f_idx)) = freed_in_window.get(&ext) {
                                 new_extents.push(ext);
                                 max_part_free_commit = max_part_free_commit.max(f_commit);
+                                max_part_free_idx = max_part_free_idx.max(f_idx);
                             } else {
                                 all_dead = false;
                                 break;
                             }
                         }
                     }
-                    if any_overlap && all_dead && !new_extents.is_empty() {
+                    if any_overlap
+                        && all_dead
+                        && !new_extents.is_empty()
+                        && !would_chain_exceed_limit(&dep_by_idx, s_idx, max_part_free_idx)
+                    {
+                        dep_by_idx
+                            .entry(s_idx)
+                            .and_modify(|e| *e = (*e).max(max_part_free_idx))
+                            .or_insert(max_part_free_idx);
                         part_punches.push(PartPunch {
                             seg_num,
                             offset: part_start,
@@ -6846,7 +6917,9 @@ impl<D: Dir> LocalCell<D> {
                 }
             }
             if part_punches.is_empty() {
-                self.local_punch.lock().unwrap().last_scanned_durable = local_durable;
+                if !incomplete_scan {
+                    self.local_punch.lock().unwrap().last_scanned_durable = local_durable;
+                }
                 return Ok(punched_bytes);
             }
 
@@ -6911,7 +6984,9 @@ impl<D: Dir> LocalCell<D> {
                     .map(|q| q.number)
                     .collect();
                 let mut punch = self.local_punch.lock().unwrap();
-                punch.last_scanned_durable = local_durable;
+                if !incomplete_scan {
+                    punch.last_scanned_durable = local_durable;
+                }
                 for pp in accepted_punches {
                     if taken_set.contains(&pp.seg_num) || self.punch_pins.is_pinned(pp.seg_num) {
                         continue;
@@ -6951,7 +7026,12 @@ impl<D: Dir> LocalCell<D> {
     /// Durably records the `wal-attached` marker file in this cell's directory before attaching
     /// `<C>head.wal = Some(volume_id)` so O(cells) startup discovery always finds the cell even if
     /// all local segments finish uploading before a crash or fast `SIGTERM` shutdown.
+    ///
+    /// Serialized under `self.opened` (`Option<Claim<D>>`) so it never touches the directory after
+    /// `LocalCell::close` has released the directory claim (C3).
     pub(crate) fn mark_wal_attached(&self) -> Result<(), Error> {
+        let opened = self.opened.with(Mutex::lock);
+        ensure!(opened.is_some(), "cannot mark wal-attached on closed cell {}", self.cell);
         self.dir.replace(crate::wal_volume::WAL_ATTACHED, &[])?;
         self.dir.sync_dir("")?;
         Ok(())
@@ -6959,10 +7039,17 @@ impl<D: Dir> LocalCell<D> {
 
     /// Removes the `wal-attached` marker file after `<C>head.wal = None` has been cleared in the
     /// bucket (best-effort; leaving the marker on error only causes a harmless check on reboot).
+    ///
+    /// Serialized under `self.opened` (`Option<Claim<D>>`): if this opening has already closed and
+    /// released its directory claim, returns without unlinking so an outliving detach future can
+    /// NEVER delete a replacement opening's `wal-attached` marker (C3).
     pub(crate) fn clear_wal_attached(&self) {
-        // Best-effort cleanup after bucket `set_wal(None)`: leaving the marker only triggers a
-        // harmless metadata check on the next startup.
-        let _ = self.dir.remove(crate::wal_volume::WAL_ATTACHED);
+        let opened = self.opened.with(Mutex::lock);
+        if opened.is_some() {
+            // Best-effort cleanup after bucket `set_wal(None)`: leaving the marker only triggers a
+            // harmless metadata check on the next startup.
+            let _ = self.dir.remove(crate::wal_volume::WAL_ATTACHED);
+        }
     }
 
     /// Whether a previous local flush failed transiently and requeued commits for retry.

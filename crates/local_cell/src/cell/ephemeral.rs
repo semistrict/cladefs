@@ -1626,7 +1626,16 @@ impl<D: Dir> LocalCell<D> {
                 }
                 continue;
             }
-            let file = self.lock().segments.closed_file(&*self.dir, segment);
+            // Resolve the segment file handle without doing any disk I/O under `self.lock()` (M22).
+            let file = match self.lock().segments.closed_file_cached(segment) {
+                None => Ok(None),
+                Some(Some(cached)) => Ok(Some(cached)),
+                Some(None) => {
+                    self.dir.open(&segment_path(segment), true).map(|f| Some(Arc::new(f))).map_err(
+                        |err| Error::new(err).context(format!("opening {}", segment_path(segment))),
+                    )
+                }
+            };
             let failed = punch_and_sync_segment(&*self.dir, file, segment, &runs);
             if failed.is_empty() {
                 if self.ephemeral.is_some() {

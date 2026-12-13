@@ -3890,14 +3890,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
             }
             if let Some(volume_head) = self.volume_head.get().cloned() {
-                if !volume_head.can_detach() {
+                let detach_idle =
+                    *self.wal_detach_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if detach_idle.is_none() && !stop {
+                    // Foreground adoption restored "stay attached while writable": cancel any
+                    // already-scheduled background detach work from the startup drainer (M20).
+                    wal_detach_work = None;
+                    wal_detach_wait = None;
+                    wal_detach_ready = false;
+                } else if !volume_head.can_detach() {
                     wal_detach_wait = None;
                     wal_detach_ready = false;
                 } else if wal_detach_work.is_none() && !stop && !wal_drain {
-                    let detach_idle = *self
-                        .wal_detach_idle
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let immediate =
                         wal_detach_ready || detach_idle.is_some_and(|idle| idle.is_zero());
                     if immediate {
@@ -3921,8 +3925,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         && wal_detach_wait.is_none()
                     {
                         wal_detach_wait = Some((self.clock)(idle));
-                    } else if detach_idle.is_none() {
-                        wal_detach_wait = None;
                     }
                 }
             }
@@ -5039,8 +5041,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             spawn(
                 async move {
                     let _counted = counted;
+                    let result = making.await;
+                    if let Err(ref err) = result
+                        && let Some(host) = &host
+                        && host.wal_draining()
+                    {
+                        // Failed unborn creation during `DrainMode::Wal` shutdown must never
+                        // disappear silently when `_counted` drops (H3).
+                        host.record_wal_drain_failure(format!(
+                            "unborn cell head creation failed during WAL drain: {err}"
+                        ));
+                    }
                     // Its openings gone, nothing waits for it: dropped, it says so.
-                    let _ = made.send(making.await);
+                    let _ = made.send(result);
                     // Done, for whichever opening waits for it, or none
                     // ([`crate::takings::Takings::settle`]).
                     let _ = shared.await;
@@ -5329,6 +5342,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     fn unborn_failed(&self, err: Failure) {
         if let Some(cell) = self.cell.get() {
             log::error!("cladefs: making cell {}'s head: {err}", cell.description().cell);
+            if let Some(host) = &self.host
+                && host.wal_draining()
+            {
+                host.record_wal_drain_failure(format!(
+                    "making cell {}'s head failed during WAL drain: {err}",
+                    cell.description().cell
+                ));
+            }
         }
         let mut progress = self.progress();
         progress.failed.get_or_insert(err);
@@ -5404,23 +5425,38 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     /// Writes `writer`'s clean-shutdown checkpoint, unless the uploader is cut short
     /// ([`Uploader::cut_short`]) or enters `DrainMode::Wal` shutdown first (`Err(())` then), so a
-    /// slow checkpoint PUT never stalls a foreground VM waiting to reopen the cell.
+    /// slow checkpoint PUT never stalls a foreground VM waiting to reopen the cell or a fast WAL
+    /// shutdown.
     async fn checkpoint_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
         let mut checkpointing = std::pin::pin!(writer.checkpoint());
+        let mut wal_drain_rx = self.host.as_ref().map(|h| h.wal_drain_rx());
         loop {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
             if self.progress().cut || self.host.as_ref().is_some_and(|h| h.wal_draining()) {
                 return Err(());
             }
-            match futures::future::select(checkpointing.as_mut(), woken).await {
+            let drain_changed = async {
+                match wal_drain_rx.as_mut() {
+                    Some(rx) => {
+                        if rx.changed().await.is_err() {
+                            // Host watch sender gone; stop waking on this branch rather than spinning.
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let mut drain_changed = std::pin::pin!(drain_changed);
+            let cancel = futures::future::select(woken, drain_changed.as_mut());
+            match futures::future::select(checkpointing.as_mut(), cancel).await {
                 futures::future::Either::Left((done, _)) => {
                     if let Err(err) = done {
                         log::warn!("cladefs: checkpointing cell {}: {err}", writer.cell());
                     }
                     return Ok(());
                 }
-                futures::future::Either::Right(((), _)) => continue,
+                futures::future::Either::Right(_) => continue,
             }
         }
     }
@@ -5677,8 +5713,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     break;
                 }
                 if !need_more_for_punch
-                    && group_bytes.saturating_add(seg_total_bytes(next_peek))
-                        > COALESCE_SEGMENT_BYTES * 2
+                    && (cell.segment_punched_through(next_peek.number).is_some()
+                        || cell.is_segment_punched(next_peek.number)
+                        || group_bytes.saturating_add(seg_total_bytes(next_peek))
+                            > COALESCE_SEGMENT_BYTES * 2)
                 {
                     break;
                 }
@@ -5904,9 +5942,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     surviving_own_readers.push(group[seg_idx].own[own_idx].clone());
                 }
 
+                let group_footers: Arc<Vec<extent_frame::segment::Footer>> =
+                    Arc::new(group.iter().map(|s| s.footer.clone()).collect());
+                let max_budget_bytes = writer.budget().limits().bytes;
+
                 // Helper to build a lazy governed `Body` that reads ONLY one chunk's surviving
-                // runs (with full 1 MiB part HMAC-SHA256 verification), frames the segment, and
-                // seeds `part-cache` by reference without cloning.
+                // runs (streaming 1 decoded 1 MiB part at a time with full HMAC-SHA256
+                // verification + authenticated footer match; C2, H5), frames the segment, and seeds
+                // `part-cache` by reference without cloning.
                 let make_repack_body = |chunk_plan: Vec<(
                     extent_device::ExtentId,
                     usize,
@@ -5918,20 +5961,26 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                         seg_key: String| {
                     let files = Arc::clone(&group_files);
                     let seg_nums = Arc::clone(&group_numbers_arc);
+                    let expected_footers = Arc::clone(&group_footers);
                     let ring = Arc::clone(&group_keys);
                     let secret = Arc::clone(&enc_secret);
                     let seed_cache = cache.clone();
                     let format = framing.format;
-                    let budget_len = data_len.saturating_add(64 << 10);
+                    // Reserve peak RAM: plaintext `payload` + encoded output + 1 working 1 MiB
+                    // decoded part + framing overhead, capped at the budget limit so large single
+                    // runs never deadlock admission (H5).
+                    let part_working = if chunk_plan.is_empty() { 0 } else { extent_frame::PART };
+                    let budget_len = data_len
+                        .saturating_mul(2)
+                        .saturating_add(part_working)
+                        .saturating_add(64 << 10)
+                        .min(max_budget_bytes);
                     Body::new(budget_len, move || {
                         blocking(|| {
                             let ring_view = ring.of(cell_id.id);
-                            let mut seg_parts: Vec<
-                                Option<(
-                                    extent_frame::Parts,
-                                    std::collections::HashMap<u64, Vec<u8>>,
-                                )>,
-                            > = (0..files.len()).map(|_| None).collect();
+                            let mut seg_parts: Vec<Option<extent_frame::Parts>> =
+                                (0..files.len()).map(|_| None).collect();
+                            let mut last_part: Option<(usize, u64, Vec<u8>)> = None;
                             let cap = usize::try_from(data_len).map_err(|_| {
                                 std::io::Error::new(
                                     std::io::ErrorKind::InvalidInput,
@@ -5941,7 +5990,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             let mut payload = Vec::with_capacity(cap);
                             for &(_, seg_idx, offset, len) in &chunk_plan {
                                 if seg_parts[seg_idx].is_none() {
-                                    let Some((parts, _)) =
+                                    let Some((parts, raw_footer)) =
                                         crate::framed::read_frame(&*files[seg_idx], &ring_view)
                                             .map_err(std::io::Error::other)?
                                     else {
@@ -5953,20 +6002,55 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                             ),
                                         ));
                                     };
-                                    seg_parts[seg_idx] =
-                                        Some((parts, std::collections::HashMap::new()));
+                                    let authenticated =
+                                        crate::segments::segment_footer(&raw_footer)
+                                            .map_err(std::io::Error::other)?;
+                                    // `Wal::rebase` (`Chain::try_close`) restamps `(epoch, segment)`
+                                    // and floors `contents.next_sequence` after crash recovery
+                                    // without rewriting immutable local framed files, while
+                                    // preserving `cell` and all other `contents` fields verbatim.
+                                    let expected = &expected_footers[seg_idx];
+                                    let matches_expected =
+                                        authenticated.as_ref().is_some_and(|f| {
+                                            f.cell == expected.cell
+                                                && f.contents.commits == expected.contents.commits
+                                                && f.contents.extents == expected.contents.extents
+                                                && f.contents.own == expected.contents.own
+                                                && f.contents.frees == expected.contents.frees
+                                                && f.contents.root == expected.contents.root
+                                                && f.contents.capacity == expected.contents.capacity
+                                                && f.contents.continued
+                                                    == expected.contents.continued
+                                                && f.contents.versions == expected.contents.versions
+                                                && f.contents.next_sequence
+                                                    <= expected.contents.next_sequence
+                                                && f.validate_runs_within(parts.frame.data_len)
+                                                    .is_ok()
+                                        });
+                                    if !matches_expected {
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            format!(
+                                                "segment {} authenticated footer mismatch during coalescing",
+                                                seg_nums[seg_idx]
+                                            ),
+                                        ));
+                                    }
+                                    seg_parts[seg_idx] = Some(parts);
                                 }
-                                let (parts, part_cache) = seg_parts[seg_idx].as_mut().unwrap();
+                                let parts = seg_parts[seg_idx].as_ref().unwrap();
                                 let bytes = crate::framed::read_closed_run(
                                     &files[seg_idx],
                                     parts,
                                     offset,
                                     len,
-                                    part_cache,
+                                    seg_idx,
+                                    &mut last_part,
                                 )
                                 .map_err(std::io::Error::other)?;
                                 payload.extend_from_slice(&bytes);
                             }
+                            drop(last_part);
                             let encoded = bucket_cell::layout::Segment {
                                 data: payload,
                                 footer: footer.clone(),

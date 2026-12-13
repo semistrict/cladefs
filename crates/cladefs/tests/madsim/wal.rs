@@ -4655,27 +4655,31 @@ async fn wal_v21_bit_flip_in_surviving_part_fails_mac_verification() {
     let read_res = node()
         .spawn(async move {
             let g = guest().await;
-            g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await?;
+            // Recovery MUST succeed cleanly (Part 2 footer MAC is intact); only reading `seq_keep`
+            // in corrupted Part 1 must fail HMAC-SHA256 verification with `EIO`.
+            g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
             let res = g.read(cladefs::ExtentId { cell, sequence: seq_keep }, 0, 8192).await;
             g.close();
             res
         })
         .await
         .unwrap();
-    assert!(
-        read_res.is_err(),
-        "bit-flip in surviving Part 1 of punched segment MUST fail HMAC-SHA256 verification, got Ok"
+    assert_eq!(
+        read_res,
+        Err(cladefs::Errno::EIO),
+        "bit-flip in surviving Part 1 of punched segment MUST fail HMAC-SHA256 verification with EIO"
     );
 }
 
 /// Regression (High #8): two independent v21 punched ranges separated by a `MakeVersion` cut AND
-/// followed by a >32-segment backlog MUST upload cleanly without deadlocking the uploader.
+/// followed by a >32-segment backlog MUST upload cleanly without deadlocking the uploader,
+/// preserving both the final state and the intermediate `MakeVersion` snapshot.
 #[madsim::test]
 async fn wal_v21_punched_ranges_across_version_cut_never_deadlock() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::wal());
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
@@ -4779,7 +4783,27 @@ async fn wal_v21_punched_ranges_across_version_cut_never_deadlock() {
     let _ = warm_rx.await.unwrap();
     faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
     let _ = out_tx.send(());
-    let (_ver, seq_k1, seq_k2) = done_rx.await.unwrap();
+    let (ver, seq_k1, seq_k2) = done_rx.await.unwrap();
+
+    // Verify `local-punch` recorded punched parts from BOTH ranges before crashing.
+    let cell_dir = wal_dir(&roots[0])
+        .join("cells")
+        .join(base32_id::Padded(0u64).to_string())
+        .join(base32_id::Padded(cell).to_string());
+    let punched_count = node(0)
+        .spawn(async move {
+            host_fs::may_block(|| {
+                let raw = host_fs::read(cell_dir.join("local-punch")).unwrap();
+                let tail = local_cell::LocalPunchTail::decode(&raw).unwrap();
+                tail.punched_extents.len()
+            })
+        })
+        .await
+        .unwrap();
+    assert!(
+        punched_count >= 2,
+        "expected both punched ranges to be recorded in local-punch, got {punched_count}"
+    );
 
     // Crash, heal bucket, reboot, and verify the drainer uploads BOTH punched ranges + the 40-seg
     // tail without deadlocking!
@@ -4790,5 +4814,161 @@ async fn wal_v21_punched_ranges_across_version_cut_never_deadlock() {
     let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
     wait_head_wal_cleared(&bucket, cell, Duration::from_secs(45)).await.unwrap();
 
-    verify_blocks(node(0), cell, BTreeMap::from([(seq_k1, keep1), (seq_k2, keep2)])).await.unwrap();
+    verify_blocks(node(0), cell, BTreeMap::from([(seq_k1, keep1.clone()), (seq_k2, keep2)]))
+        .await
+        .unwrap();
+
+    // Verify the intermediate `MakeVersion` snapshot `ver` preserved inherited `keep1` cleanly.
+    let fork_got = node(1)
+        .spawn(async move {
+            let g = guest().await;
+            let _fork = g
+                .open_forked(0, cladefs::CellId { tenant: 0, id: cell }, ver, 128 << 20)
+                .await
+                .unwrap();
+            let got = g.read(cladefs::ExtentId { cell, sequence: seq_k1 }, 0, 8192).await.unwrap();
+            g.close();
+            got
+        })
+        .await
+        .unwrap();
+    assert_eq!(fork_got, keep1, "MakeVersion fork must preserve keep1 bytes intact");
+}
+
+/// Regression (H1): an adversarial 35-segment overlapping dependency chain where every segment
+/// `k` frees a 1 MiB part from segment `k - 1` (exceeding `IN_FLIGHT = 32` if chained) MUST cap
+/// transitive punch chains to `<= MAX_PUNCH_SPAN_SEGMENTS` (16) so gathering never deadlocks and
+/// every surviving sibling uploads and reads back byte-for-byte.
+#[madsim::test]
+async fn wal_v21_overlapping_35_segment_punch_chain_never_deadlocks() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+    let mgr = manager();
+
+    let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let _ = mgr.spawn(async move { wait_for_wal_id(2).await }).await.unwrap();
+    let cell = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 256 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Wal as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell
+        })
+        .await
+        .unwrap();
+
+    let filler = wal_block(970, 1, 4096);
+    let dead_part = wal_block(971, 2, extent_frame::PART as usize);
+    let (warm_tx, warm_rx) = futures::channel::oneshot::channel::<u64>();
+    let (out_tx, out_rx) = futures::channel::oneshot::channel::<()>();
+    let (done_tx, done_rx) = futures::channel::oneshot::channel::<BTreeMap<u64, Vec<u8>>>();
+    let b_warm = Arc::clone(&bucket);
+    let writer = node(0).spawn({
+        let (fill, dead) = (filler.clone(), dead_part.clone());
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+            let mut seq = ensure_head_wal_attached(&g, &b_warm, cell, 969, 1, None).await;
+            let _ = warm_tx.send(seq);
+            out_rx.await.unwrap();
+
+            // Fill IN_FLIGHT slots first so the 35-segment chain stays untaken during outage.
+            for _ in 0..(local_cell::upload::IN_FLIGHT + 4) {
+                g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &fill).await.unwrap();
+                g.commit(cladefs::Commit::Ordered).await.unwrap();
+                seq += 1;
+                madsim::time::sleep(Duration::from_secs(65)).await;
+            }
+            // Build the 35-segment overlapping dependency chain: segment `k` writes a 1 MiB dead
+            // part + 8 KiB survivor and frees segment `k - 1`'s 1 MiB dead part.
+            let mut prev_dead: Option<u64> = None;
+            let mut survivors = BTreeMap::new();
+            for step in 0..35u64 {
+                if let Some(old_dead) = prev_dead {
+                    g.free(cladefs::ExtentId { cell, sequence: old_dead }).await.unwrap();
+                }
+                let seq_dead = seq;
+                let seq_keep = seq + 1;
+                seq += 2;
+                let keep_bytes = wal_block(980 + step, step + 1, 8192);
+                g.write(cladefs::ExtentId { cell, sequence: seq_dead }, 0, &dead).await.unwrap();
+                g.write(cladefs::ExtentId { cell, sequence: seq_keep }, 0, &keep_bytes)
+                    .await
+                    .unwrap();
+                g.commit(cladefs::Commit::Ordered).await.unwrap();
+                survivors.insert(seq_keep, keep_bytes);
+                prev_dead = Some(seq_dead);
+                madsim::time::sleep(Duration::from_secs(65)).await;
+            }
+            // One final segment freeing the 35th dead extent and rotating the last segment.
+            if let Some(old_dead) = prev_dead {
+                g.free(cladefs::ExtentId { cell, sequence: old_dead }).await.unwrap();
+            }
+            g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &fill).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            madsim::time::sleep(Duration::from_secs(65)).await;
+            g.write(cladefs::ExtentId { cell, sequence: seq + 1 }, 0, &fill).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            madsim::time::sleep(Duration::from_millis(500)).await;
+            let _ = done_tx.send(survivors);
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let _ = warm_rx.await.unwrap();
+    faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let _ = out_tx.send(());
+    let survivors = done_rx.await.unwrap();
+
+    let cell_dir = wal_dir(&roots[0])
+        .join("cells")
+        .join(base32_id::Padded(0u64).to_string())
+        .join(base32_id::Padded(cell).to_string());
+    let punched_count = node(0)
+        .spawn(async move {
+            host_fs::may_block(|| {
+                let raw = host_fs::read(cell_dir.join("local-punch")).unwrap();
+                let tail = local_cell::LocalPunchTail::decode(&raw).unwrap();
+                tail.punched_extents.len()
+            })
+        })
+        .await
+        .unwrap();
+    assert!(
+        punched_count >= 20,
+        "expected most of the 35-segment overlapping chain to be punched in disjoint <=16 groups, \
+         got {punched_count}"
+    );
+
+    // Crash, heal bucket, reboot, and verify the entire 35-segment overlapping chain drains cleanly
+    // without deadlocking and every single survivor reads back byte-for-byte on Host 2!
+    writer.abort();
+    kill_down(nodes[0].id()).await;
+    faults.set(bucket_cell::faults::Odds::NONE);
+    node_local::start(nodes[0].id());
+    let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    wait_head_wal_cleared(&bucket, cell, Duration::from_secs(60)).await.unwrap();
+
+    mgr.spawn(async move {
+        take_wal_cell(2, cell, 2, false).await.unwrap();
+    })
+    .await
+    .unwrap();
+    verify_blocks(node(1), cell, survivors).await.unwrap();
 }

@@ -3804,9 +3804,27 @@ impl Connection {
             self.daemon().yield_wal_drainer(cell).await;
         }
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
-        let (hold, kept) =
-            cells::hold_to_write_taking_kept(self.daemon(), &cell_dir_key(&resolved), writer)
-                .await?;
+        let (hold, kept) = match cells::hold_to_write_taking_kept(
+            self.daemon(),
+            &cell_dir_key(&resolved),
+            writer.clone(),
+        )
+        .await
+        {
+            Ok(held) => held,
+            Err(Errno::EBUSY)
+                if drainer_cell.is_some_and(|c| self.daemon().wal_drainers.is_active(c)) =>
+            {
+                // A background drainer began its clean-close window between our first yield and
+                // `hold_to_write_taking_kept`: yield it (triggering `cut_short`) and retry once.
+                if let Some(cell) = drainer_cell {
+                    self.daemon().yield_wal_drainer(cell).await;
+                }
+                cells::hold_to_write_taking_kept(self.daemon(), &cell_dir_key(&resolved), writer)
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
         // cladefs: nor one of another tenant's cells (TASK-364).
         let scope = match self.scope(&resolved, &hold, named_cell, read_only) {
             Ok(scope) => scope,

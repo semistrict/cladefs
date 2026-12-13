@@ -184,6 +184,8 @@ pub use deferral::{Deferring, defer_durability_on};
 mod making;
 pub use making::Making;
 mod layout;
+#[cfg(any(test, feature = "testing"))]
+pub use layout::LocalPunchTail;
 mod mem;
 mod metered;
 pub use metered::{Metered, MeteredFile};

@@ -230,9 +230,16 @@ pub(super) async fn boot_embedded_with_vars(
             let canonical_dir = host_fs::canonicalize(&dir_check).with_context(|| {
                 format!("canonicalizing shared durable volume dir {}", dir_check.display())
             })?;
+            let wal_dev = {
+                use host_fs::MetadataExt as _;
+                host_fs::metadata(&canonical_dir)
+                    .with_context(|| format!("stating {}", canonical_dir.display()))?
+                    .dev()
+            };
             // Reject incompatible legacy placement where `[wal].dir` points to a different
-            // mount/tree than the managed disks' `cells/` directories: durable cell_dir volumes
-            // store WAL payloads directly inside each disk's `cells/` directory (board 17308).
+            // mount/filesystem than the managed disks' `cells/` directories (checking BOTH path
+            // ancestry AND filesystem `st_dev` so nested ephemeral mounts beneath `cells/` are
+            // rejected hard; board 17308, H2).
             for (disk_id, cells_dir) in disk_checks {
                 host_fs::create_dir_all(&cells_dir).with_context(|| {
                     format!("creating cells dir for disk {disk_id} ({})", cells_dir.display())
@@ -240,12 +247,19 @@ pub(super) async fn boot_embedded_with_vars(
                 let canonical_cells = host_fs::canonicalize(&cells_dir).with_context(|| {
                     format!("canonicalizing cells dir for disk {disk_id} ({})", cells_dir.display())
                 })?;
+                let cells_dev = {
+                    use host_fs::MetadataExt as _;
+                    host_fs::metadata(&canonical_cells)
+                        .with_context(|| format!("stating {}", canonical_cells.display()))?
+                        .dev()
+                };
                 anyhow::ensure!(
-                    canonical_cells.starts_with(&canonical_dir),
-                    "[wal].dir ({}) cannot be separate from managed disk {disk_id} cells \
-                     directory ({}): durable cell_dir volumes store un-uploaded WAL payloads \
-                     directly in each disk's cells/ directory; mount the durable volume at \
-                     [[disks]].path (and optional local NVMe part-cache via [disk].part_cache_dirs)",
+                    canonical_cells.starts_with(&canonical_dir) && cells_dev == wal_dev,
+                    "[wal].dir ({}, dev={wal_dev}) must be on the same filesystem and contain \
+                     managed disk {disk_id} cells directory ({}, dev={cells_dev}): durable \
+                     cell_dir volumes store un-uploaded WAL payloads directly in each disk's \
+                     cells/ directory; mount the durable volume at [[disks]].path (and optional \
+                     local NVMe part-cache via [disk].part_cache_dirs)",
                     canonical_dir.display(),
                     canonical_cells.display(),
                 );
@@ -287,6 +301,7 @@ pub(super) async fn boot_embedded_with_vars(
                 .parent()
                 .ok_or_else(|| anyhow::anyhow!("managed disk {} has no root directory", disk.id))?;
             let root_check = disk_root.to_path_buf();
+            let cells_check = disk.cells_dir.clone();
             let disk_id_check = disk.id.clone();
             let custom_wal_check = custom_wal_dirs.get(&disk.id).cloned();
             let (canonical_root, legacy_wal_dir) =
@@ -297,31 +312,69 @@ pub(super) async fn boot_embedded_with_vars(
                             root_check.display()
                         )
                     })?;
+                    host_fs::create_dir_all(&cells_check).with_context(|| {
+                        format!(
+                            "creating cells dir for disk {disk_id_check} ({})",
+                            cells_check.display()
+                        )
+                    })?;
                     let canonical_root = host_fs::canonicalize(&root_check).with_context(|| {
                         format!(
                             "canonicalizing durable volume root for disk {disk_id_check} ({})",
                             root_check.display()
                         )
                     })?;
+                    let canonical_cells = host_fs::canonicalize(&cells_check).with_context(|| {
+                        format!(
+                            "canonicalizing cells dir for disk {disk_id_check} ({})",
+                            cells_check.display()
+                        )
+                    })?;
+                    let (root_dev, cells_dev) = {
+                        use host_fs::MetadataExt as _;
+                        (
+                            host_fs::metadata(&canonical_root)
+                                .with_context(|| format!("stating {}", canonical_root.display()))?
+                                .dev(),
+                            host_fs::metadata(&canonical_cells)
+                                .with_context(|| format!("stating {}", canonical_cells.display()))?
+                                .dev(),
+                        )
+                    };
+                    anyhow::ensure!(
+                        canonical_cells.starts_with(&canonical_root) && cells_dev == root_dev,
+                        "disk {disk_id_check}: cells directory ({}, dev={cells_dev}) must reside \
+                         on the same filesystem as durable volume root ({}, dev={root_dev}) (H2)",
+                        canonical_cells.display(),
+                        canonical_root.display(),
+                    );
                     let legacy_wal_dir = match custom_wal_check {
                         Some(wal_dir) => {
-                            let canonical_wal = if host_fs::exists(&wal_dir)? {
-                                host_fs::canonicalize(&wal_dir).with_context(|| {
+                            let (canonical_wal, wal_dev) = if host_fs::exists(&wal_dir)? {
+                                let cw = host_fs::canonicalize(&wal_dir).with_context(|| {
                                     format!(
                                         "canonicalizing wal_dir for disk {disk_id_check} ({})",
                                         wal_dir.display()
                                     )
-                                })?
+                                })?;
+                                let dev = {
+                                    use host_fs::MetadataExt as _;
+                                    host_fs::metadata(&cw)
+                                        .with_context(|| format!("stating {}", cw.display()))?
+                                        .dev()
+                                };
+                                (cw, Some(dev))
                             } else {
-                                wal_dir
+                                (wal_dir, None)
                             };
                             anyhow::ensure!(
-                                canonical_wal == canonical_root
-                                    || canonical_wal == canonical_root.join("wal"),
+                                (canonical_wal == canonical_root
+                                    || canonical_wal == canonical_root.join("wal"))
+                                    && wal_dev.is_none_or(|d| d == root_dev),
                                 "disk {disk_id_check}: [[disks]].wal_dir ({}) cannot be separate \
-                                 from disk root ({}): durable cell_dir volumes store un-uploaded \
-                                 WAL payloads directly in each disk's cells/ directory; mount the \
-                                 durable volume at [[disks]].path",
+                                 from or on a different filesystem than disk root ({}): durable \
+                                 cell_dir volumes store un-uploaded WAL payloads directly in each \
+                                 disk's cells/ directory; mount the durable volume at [[disks]].path",
                                 canonical_wal.display(),
                                 canonical_root.display(),
                             );
@@ -501,8 +554,22 @@ pub(super) async fn boot_embedded_with_vars(
             let mut upgraded = 0usize;
             for cell in &cells {
                 use bucket_cell::Bucket as _;
+                // Resolve the cell's ACTUAL owning member bucket storage gate via
+                // `storage_for_once` (not `RoutedBucket::ratchet()`, which delegates to the home
+                // bucket; H6).
                 let owning_storage = match crate::cells::bucket_of(daemon, &cell.path).await {
-                    Ok(bucket) => bucket.ratchet().storage(),
+                    Ok(bucket) => match bucket.storage_for_once(cell.cell).await {
+                        Ok(storage) => storage,
+                        Err(err) => {
+                            log::warn!(
+                                "cladefsd: deferring startup description check for cell {} at {} \
+                                 (owning member bucket storage gate unavailable: {err})",
+                                cell.cell,
+                                cell.path.display(),
+                            );
+                            continue;
+                        }
+                    },
                     Err(err) => {
                         log::warn!(
                             "cladefsd: deferring startup description check for cell {} at {} \

@@ -1628,6 +1628,16 @@ impl<F: File> Segments<F> {
         Ok(Source::Framed(framed))
     }
 
+    /// Pure in-memory lookup of closed segment `number`'s open file handle (no disk I/O under
+    /// the cell mutex): returns `None` if not tracked/closed, `Some(Some(file))` if already open
+    /// in `self.files`, or `Some(None)` if closed on disk and needs opening outside the lock.
+    pub fn closed_file_cached(&mut self, number: SegmentId) -> Option<Option<Arc<F>>> {
+        if !matches!(self.tracked.get(&number).map(|s| &s.phase), Some(Phase::Closed)) {
+            return None;
+        }
+        Some(self.files.get(number).map(|framed| framed.file.clone()))
+    }
+
     /// cladefs: the underlying file of closed segment `number`, if it is tracked and closed: what
     /// an ephemeral cell punches freed runs out of (board 6905). Failing if it can't be opened,
     /// never taken for one there is none of (board 6908).

@@ -272,7 +272,9 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
             let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
             let pending_makings = daemon.host.local().pending_makings();
-            if uploaded && !wal_drain_failed {
+            // Never release durable volume locks while uploaders are still running, a local
+            // durability error was recorded, or unborn head-makings are still pending (H4).
+            if uploaded && !wal_drain_failed && pending_makings == 0 {
                 let mut total_cells = 0usize;
                 let mut total_bytes = 0u64;
                 if wal_drain && let Some(pool) = daemon.disk_pool() {

@@ -4490,6 +4490,7 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
     if let Err(errno) = check_ephemeral_owned(&daemon.host, &path, false).await {
         return DeleteResult { outcome: Err(errno.into()), local_removed: false };
     }
+    let our_wal = daemon.wal_for_path(&path).map(|w| w.id());
     let check = path.clone();
     let wal_attached_check = match blocking(move || {
         let promoting_blocks = if exists(&check.join(local_cell::PROMOTING_MARKER))? {
@@ -4511,6 +4512,10 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
             false
         };
         let blocked = exists(&check.join(crate::migration::MARKER))? || promoting_blocks;
+        // `mark_wal_attached` + `sync_dir` always precedes `set_wal(Some)` and `clear_wal_attached`
+        // is serialized under `LocalCell::opened` after `set_wal(None)`, so `WAL_ATTACHED` is both
+        // necessary and sufficient to guard durable WAL commits without falsely blocking `DropCell`
+        // on non-WAL (`Ordered`/`Uploaded`) cells during bucket outages (C3).
         let wal_attached = if !blocked
             && !delete_bucket
             && bucket_cell::rules().wal_drop_refuses_attached
@@ -4537,7 +4542,6 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
         // this volume's WAL (`head.wal != Some(our_wal)` or cell deleted), the local `wal-attached`
         // marker is proven stale and `DropCell` may remove the obsolete directory. If the bucket is
         // unreachable or still names our volume, fail closed with `EBUSY` (board 17308).
-        let our_wal = daemon.wal_for_path(&path).map(|w| w.id());
         let authoritative_bucket = bucket_of(daemon, &path).await;
         let proven_stale =
             if let (Some(cell_id), Ok(bucket)) = (maybe_cell_id, authoritative_bucket) {
@@ -5522,15 +5526,26 @@ async fn drain_recovered_wal_cells(
                         if kept(daemon, &cell_dir_key(&path)).is_none()
                             && !drain_guard.is_cancelled()
                             && !*daemon.draining.borrow()
-                            && let Ok(recheck) = bucket_cell::head::read(&*bucket, cell_id).await
-                            && matches!(recheck.head(), Ok(Some(h)) if h.wal.is_none())
                         {
-                            let marker = path.join(local_cell::wal_volume::WAL_ATTACHED);
-                            host_fs::blocking_async(move || {
-                                // Best-effort cleanup of proven-stale marker while holding path hold.
-                                let _ = host_fs::remove_file(&marker);
-                            })
-                            .await;
+                            let recheck = tokio::select! {
+                                biased;
+                                () = crate::drain::started(daemon) => {
+                                    drop(stale_hold);
+                                    return;
+                                }
+                                () = drain_guard.cancelled() => None,
+                                res = bucket_cell::head::read(&*bucket, cell_id) => Some(res),
+                            };
+                            if let Some(Ok(recheck)) = recheck
+                                && matches!(recheck.head(), Ok(Some(h)) if h.wal.is_none())
+                            {
+                                let marker = path.join(local_cell::wal_volume::WAL_ATTACHED);
+                                host_fs::blocking_async(move || {
+                                    // Best-effort cleanup of proven-stale marker while holding path hold.
+                                    let _ = host_fs::remove_file(&marker);
+                                })
+                                .await;
+                            }
                         }
                         drop(stale_hold);
                     }
@@ -5679,6 +5694,7 @@ async fn drain_recovered_wal_cells(
                                             Some(fut) => tokio::select! {
                                                 biased;
                                                 () = crate::drain::started(daemon) => return,
+                                                _ = &mut displaced_rx => Ok(()),
                                                 res = fut => res,
                                             },
                                             None => Ok(()),
@@ -5689,7 +5705,11 @@ async fn drain_recovered_wal_cells(
                                     // `close_hold`) and wire `cut_short` so a foreground VM open
                                     // arriving during the final close checkpoint hurries teardown
                                     // immediately instead of stalling 10s for `EBUSY`.
-                                    if let Some(close_guard) = daemon.wal_drainers.begin(cell_id) {
+                                    let mut closed_or_displaced = weak_held.upgrade().is_none();
+                                    if !closed_or_displaced
+                                        && let Some(close_guard) =
+                                            daemon.wal_drainers.begin(cell_id)
+                                    {
                                         // Use non-displacing `hold_to_fork_within` so we inspect
                                         // `kept` identity BEFORE taking or closing anything (Medium #19).
                                         if let Ok(close_hold) = hold_to_fork_within(
@@ -5718,10 +5738,24 @@ async fn drain_recovered_wal_cells(
                                                     cut();
                                                 }
                                                 close_kept_clean(daemon, taken).await;
+                                                closed_or_displaced = true;
+                                            } else if weak_held.upgrade().is_none() {
+                                                closed_or_displaced = true;
                                             }
                                             drop(close_hold);
                                         }
                                         drop(close_guard);
+                                    }
+                                    if !closed_or_displaced
+                                        && weak_held.upgrade().is_some()
+                                        && !*daemon.draining.borrow()
+                                    {
+                                        // The 100ms close hold expired while our parked cell was
+                                        // still alive (e.g. a concurrent `ForkCell` held the table):
+                                        // requeue so the parked cell is never leaked without an
+                                        // idle-release task (M-parked-cell-leak).
+                                        retry.push(item);
+                                        continue;
                                     }
                                     match detached {
                                         Ok(()) => {
