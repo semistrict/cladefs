@@ -873,3 +873,37 @@ pub async fn prefetch_extents(
         "cladefs: disk boot prefetch done: {total_fetched} parts fetched, {total_paged_in} paged in"
     );
 }
+
+/// Pure-Rust boot-recording and prediction-measurement helpers exposed for integration fuzz tests.
+#[doc(hidden)]
+pub mod fuzz_hooks {
+    use super::*;
+
+    pub fn exercise_boot_and_measure(
+        own: u64,
+        most: usize,
+        reads: &[(ExtentId, u64, u64)],
+        logical_reads: &[(u64, u64)],
+        recordings: &[Vec<Unit>],
+    ) -> [u64; 3] {
+        let of = Of {
+            origin: bucket_cell::layout::Origin {
+                parent: CellId { tenant: 0, id: 1 },
+                at: 1,
+                epoch: 0,
+            },
+            tenant: 0,
+        };
+        let boot = Boot::new(of, own, most.min(MOST_UNITS));
+        let now = Instant::now();
+        for &(extent, off, len) in reads {
+            boot.read(extent, off, len, now);
+        }
+        for &(off, len) in logical_reads {
+            boot.read_logical(off, len, now);
+        }
+        let units = boot.units();
+        let prediction = Prediction::of(recordings);
+        measured(Some(&prediction), &units)
+    }
+}
