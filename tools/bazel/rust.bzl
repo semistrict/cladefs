@@ -351,12 +351,15 @@ def cladefs_rust_fuzz_test(
         name,
         deps = None,
         tags = None,
+        args = None,
         rustc_flags = None,
         **kwargs):
     """A Bazel-native coverage-guided fuzz test backed by `//crates/fuzz_engine`.
 
     Runs fast seed replay + smoke mutations under ordinary `bazel test`, and full LLVM SanCov
     8-bit edge + CmpLog coverage-guided fuzzing under `bazel test --config=fuzz`.
+    Defaults to `--test-threads=1` so multiple fuzz functions in one binary do not contend on
+    process-wide SanCov counters, CmpLog, or `BoundedAlloc` heap limits.
     """
     merged_deps = list(deps) if deps else []
     if "//crates/fuzz_engine" not in merged_deps and "//crates/fuzz_engine:fuzz_engine" not in merged_deps:
@@ -364,11 +367,15 @@ def cladefs_rust_fuzz_test(
     merged_tags = list(tags) if tags else []
     if "fuzz" not in merged_tags:
         merged_tags.append("fuzz")
+    merged_args = list(args) if args else []
+    if "--test-threads=1" not in merged_args:
+        merged_args.append("--test-threads=1")
     merged_rustc_flags = (rustc_flags + _FUZZ_CFG_FLAGS) if rustc_flags != None else _FUZZ_CFG_FLAGS
     cladefs_rust_test(
         name = name,
         deps = merged_deps,
         tags = merged_tags,
+        args = merged_args,
         rustc_flags = merged_rustc_flags,
         **kwargs
     )

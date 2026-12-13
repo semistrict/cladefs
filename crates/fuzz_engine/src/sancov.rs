@@ -171,6 +171,39 @@ mod abi {
     }
 }
 
+/// Collects all unique, non-overlapping registered SanCov 8-bit counter regions.
+///
+/// On ELF/Linux, every CGU linked into one binary passes the same merged
+/// `[__start___sancov_cntrs, __stop___sancov_cntrs)` range to `__sanitizer_cov_8bit_counters_init`.
+/// Deduplicating and merging intervals avoids scanning the same counter section hundreds of times
+/// per fuzz iteration.
+fn unique_regions() -> Vec<(*mut u8, usize)> {
+    let count = REGION_COUNT.load(Ordering::Acquire).min(MAX_REGIONS);
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = REGION_STARTS[i].load(Ordering::Acquire);
+        let len = REGION_LENS[i].load(Ordering::Acquire);
+        if !start.is_null() && len > 0 {
+            let s = start as usize;
+            intervals.push((s, s.saturating_add(len)));
+        }
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            if e > last.1 {
+                last.1 = e;
+            }
+            continue;
+        }
+        merged.push((s, e));
+    }
+    merged.into_iter().map(|(s, e)| (s as *mut u8, e - s)).collect()
+}
+
 /// Returns `true` when LLVM SanCov instrumentation registered at least one edge-counter region.
 pub fn sancov_active() -> bool {
     registered_edge_count() > 0
@@ -178,16 +211,7 @@ pub fn sancov_active() -> bool {
 
 /// Returns the total number of registered 8-bit edge counters across all instrumented crates.
 pub fn registered_edge_count() -> usize {
-    let count = REGION_COUNT.load(Ordering::Acquire).min(MAX_REGIONS);
-    let mut total = 0usize;
-    for i in 0..count {
-        let start = REGION_STARTS[i].load(Ordering::Acquire);
-        let len = REGION_LENS[i].load(Ordering::Acquire);
-        if !start.is_null() {
-            total = total.saturating_add(len);
-        }
-    }
-    total
+    unique_regions().into_iter().map(|(_, len)| len).sum()
 }
 
 /// AFL-style power-of-two hit-count bucketing (maps 1..=255 into 8 distinct bit positions).
@@ -226,17 +250,8 @@ impl Default for CoverageMap {
 impl CoverageMap {
     /// Snapshots all currently registered SanCov regions and zeroes their live counters.
     pub fn new() -> Self {
-        let count = REGION_COUNT.load(Ordering::Acquire).min(MAX_REGIONS);
-        let mut regions = Vec::with_capacity(count);
-        let mut total = 0usize;
-        for i in 0..count {
-            let start = REGION_STARTS[i].load(Ordering::Acquire);
-            let len = REGION_LENS[i].load(Ordering::Acquire);
-            if !start.is_null() && len > 0 {
-                regions.push((start, len));
-                total = total.saturating_add(len);
-            }
-        }
+        let regions = unique_regions();
+        let total: usize = regions.iter().map(|&(_, len)| len).sum();
         let mut map =
             Self { regions, seen: vec![0u8; total], covered_edges: 0, covered_features: 0 };
         map.clear_live_counters();
