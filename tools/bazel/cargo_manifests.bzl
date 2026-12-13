@@ -419,6 +419,7 @@ def _cargo_manifests_ext_impl(mctx):
                 name = cfg.name,
                 vendor_build = cfg.vendor_build,
             )
+    return mctx.extension_metadata(reproducible = True)
 
 _workspace_tag = tag_class(
     attrs = {
