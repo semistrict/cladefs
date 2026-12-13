@@ -1247,9 +1247,11 @@ unsafe extern "C" fn on_dax_fault(
             log::error!("cladefs-gofer: {msg}");
             state.dirty.fault_failed(msg);
         }
+        // Report failure to the caller even on panic.
         Err(_) => {
             let msg = format!("panic in external DAX demand fault at {dax_offset:#x}");
             log::error!("cladefs-gofer: {msg}");
+            // Contain a second panic during FFI cleanup.
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 state.dirty.fault_failed(msg);
             }));

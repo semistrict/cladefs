@@ -587,6 +587,7 @@ impl Drop for OpenCell {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         if self.is_ephemeral() {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
         }
     }
@@ -633,6 +634,7 @@ impl OpenCell {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         if self.is_ephemeral() {
+            // Reclaim what is free now. No caller needs the reclaimed count.
             let _ = self.host.cache().evict_owned_cell(self.cell(), Some(&self.local));
         }
         self.closed = true;
@@ -1708,6 +1710,7 @@ impl OpenCell {
         // cladefs: its pages, unless another open cell that asked for them holds it still, which
         // reads them through itself (TASK-79.7): one that holds it reads them anew.
         if let Some(arena) = self.arenas.of(extent) {
+            // Cache eviction is best-effort; another live opener reloads from storage.
             let _ = self.host.cache().freed(&self.local, arena, extent);
         }
         // cladefs: the window's mappings of it, which kept its pages, map zeros instead: a guest
@@ -1832,8 +1835,9 @@ impl OpenCell {
     }
 
     /// Makes the commits ordered so far durable on the host-shared POSIX WAL and guarantees
-    /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717), then respects upload
-    /// lag bounds.
+    /// `<C>head.wal == Some(wal_id)` via CAS before returning (board 16717, board 17272), then
+    /// respects local cell-disk pressure via [`Self::within_lag`] (ignoring upload lag bounds
+    /// while the local disk has room).
     async fn make_wal_durable(&self) -> Result<()> {
         let epoch = self.local.last_commit().map_err(errno)?;
         if let Some(uploader) = self.uploader.as_ref() {
@@ -1877,7 +1881,7 @@ impl OpenCell {
                 upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
             }
             None => {
-                let _ = self.make_local().await?;
+                self.make_local().await?;
                 Ok(())
             }
         }
@@ -1972,7 +1976,7 @@ impl OpenCell {
                 let admitted = self.admit(Changing::Contents)?;
                 if capacity.is_some() {
                     phase = local_cell::WriteCommitPhase::Commit;
-                    let _ = self.admit(Changing::Capacity)?;
+                    drop(self.admit(Changing::Capacity)?);
                     phase = local_cell::WriteCommitPhase::Write;
                 }
                 let started = std::time::Instant::now();
@@ -2091,7 +2095,7 @@ impl OpenCell {
         span.run_async(async {
             let admitted = self.admit(Changing::Contents)?;
             if capacity.is_some() {
-                let _ = self.admit(Changing::Capacity)?;
+                drop(self.admit(Changing::Capacity)?);
             }
             let started = std::time::Instant::now();
             let committed = self.commit_and_wait(&admitted, root, capacity, request).await;
@@ -2132,9 +2136,11 @@ impl OpenCell {
     }
 
     /// cladefs: returns once the open cell's commits are within the lag its uploader allows
-    /// (doc-12), which every commit level waits for: a lost host costs what is past the bucket, no
-    /// more, and the host's disk holds no more (doc-14). Fails once the uploader failed for good,
-    /// as no commit made since is its cell's (TASK-550, TASK-582).
+    /// (doc-12) for non-WAL cells: a lost host costs what is past the bucket, no more, and the
+    /// host's disk holds no more (doc-14). For `Fsync::Wal` cells backed by a durable POSIX WAL
+    /// (board 17272), `Uploader::lag` bypasses `max_lag` / `max_lag_bytes` while still enforcing
+    /// cell-disk pressure and immediately surfacing any terminal uploader failure (TASK-550,
+    /// TASK-582).
     async fn within_lag(&self) -> Result<()> {
         let Some(uploader) = self.uploader.as_ref() else { return Ok(()) };
         let epoch = self.local.last_commit().map_err(errno)?;
@@ -2619,6 +2625,7 @@ impl OpenCell {
                 continue;
             };
             for (promoted, offset, within) in post_warm {
+                // Speculative warming only. Demand reads report their own failures.
                 let _ = promoted.warm(offset, within).await;
             }
             break;

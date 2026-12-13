@@ -1516,6 +1516,7 @@ fn receive(
                                 .as_mut()
                                 .and_then(|privates| privates.remove(&id))
                             {
+                                // A closed channel means the receiver has gone.
                                 let _ = reply.send(status);
                             }
                         }
@@ -1526,6 +1527,7 @@ fn receive(
                                 .as_mut()
                                 .and_then(|acks| acks.remove(&id))
                             {
+                                // A closed channel means the receiver has gone.
                                 let _ = reply.send(());
                             }
                         }
@@ -1537,6 +1539,7 @@ fn receive(
                                 .as_mut()
                                 .and_then(|acks| acks.remove(&id))
                             {
+                                // A closed channel means the receiver has gone.
                                 let _ = reply.send(
                                     status
                                         .map(|units| (units, file))
@@ -1571,6 +1574,7 @@ fn receive(
                                     .as_mut()
                                     .and_then(|acks| acks.remove(&message.header.id))
                                 {
+                                    // A closed channel means the receiver has gone.
                                     let _ = reply.send(Err(DiskDirtyError::Fatal(errno)));
                                 }
                                 connection.peer.let_go(format_args!(
@@ -1586,6 +1590,7 @@ fn receive(
                                     .as_mut()
                                     .and_then(|privates| privates.remove(&message.header.id))
                             {
+                                // A closed channel means the receiver has gone.
                                 let _ = reply.send(Err(errno));
                             }
                             if message.header.kind == RESIZED_ACK
@@ -3314,6 +3319,7 @@ impl Connection {
         #[cfg(feature = "failpoints")]
         if let Some(version) = failpoint(request.kind()) {
             fail::fail_point!(version, |errno: Option<String>| {
+                // Only a valid errno supplies a diagnostic code.
                 let errno = errno.and_then(|errno| errno.parse().ok());
                 Err(Errno::from_raw(errno.unwrap_or(Errno::EIO.raw())))
             });
@@ -3642,6 +3648,7 @@ impl Connection {
             };
             let cell = ro.cell();
             opening.opened_read_only(Arc::new(ro));
+            // Telemetry only. Missing samples do not authorize allocations.
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }

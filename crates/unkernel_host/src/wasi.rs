@@ -142,15 +142,15 @@ impl RamSlice {
     }
 
     pub fn read_u16(&self, off: usize) -> Option<u16> {
-        Some(u16::from_le_bytes(self.get(off, 2)?.try_into().ok()?))
+        self.get(off, 2)?.first_chunk::<2>().copied().map(u16::from_le_bytes)
     }
 
     pub fn read_u32(&self, off: usize) -> Option<u32> {
-        Some(u32::from_le_bytes(self.get(off, 4)?.try_into().ok()?))
+        self.get(off, 4)?.first_chunk::<4>().copied().map(u32::from_le_bytes)
     }
 
     pub fn read_u64(&self, off: usize) -> Option<u64> {
-        Some(u64::from_le_bytes(self.get(off, 8)?.try_into().ok()?))
+        self.get(off, 8)?.first_chunk::<8>().copied().map(u64::from_le_bytes)
     }
 
     pub fn write_u8(&self, off: usize, v: u8) -> Option<()> {
@@ -240,6 +240,7 @@ impl WasiHost {
 
     pub fn clock_ns(&self, id: u32) -> u64 {
         if id == CLOCK_REALTIME {
+            // Guest WASI runs outside the simulation.
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
         } else {
             self.boot_instant.elapsed().as_nanos() as u64
@@ -538,6 +539,7 @@ impl WasiHost {
         // padding) before reserving host memory or advancing a cursor.
         ram.checked_ptr(inp, nsubs.checked_mul(48)?)?;
         let mut out = Vec::new();
+        // Allocation failure returns None so the WASI syscall rejects the request.
         out.try_reserve_exact(nsubs).ok()?;
         for i in 0..nsubs {
             let b = inp.checked_add(i.checked_mul(48)?)?;
@@ -708,6 +710,7 @@ fn fill_random(dst: &mut [u8]) -> std::io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         use std::io::Read as _;
+        // The WASI entropy device lives outside the simulation.
         let mut f = std::fs::File::open("/dev/urandom")?;
         f.read_exact(dst)
     }
