@@ -210,6 +210,7 @@ cmd_eval() {
     "$bin" check --help || true
 
     local results=()
+    local incr_pkg=""
     local pkg t0 t1 rc out_file summary
     out_file="$(mktemp)"
     trap 'rm -f "${out_file:-}"' RETURN
@@ -229,15 +230,18 @@ cmd_eval() {
         summary="$pkg: check_cold=${rc}($((t1 - t0))ms)"
 
         if [[ $rc -eq 0 ]]; then
-            printf '--- blaze check -p %s (warm) ---\n' "$pkg"
+            printf -- '--- blaze check -p %s (warm) ---\n' "$pkg"
             t0="$(now_ms)"
             rc=0
             "$bin" check -p "$pkg" >"$out_file" 2>&1 || rc=$?
             t1="$(now_ms)"
             printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
             summary+=" check_warm=${rc}($((t1 - t0))ms)"
+            if [[ $rc -eq 0 && -z $incr_pkg && -f "$ROOT/crates/$pkg/src/lib.rs" ]]; then
+                incr_pkg="$pkg"
+            fi
 
-            printf '--- blaze test -p %s ---\n' "$pkg"
+            printf -- '--- blaze test -p %s ---\n' "$pkg"
             t0="$(now_ms)"
             rc=0
             "$bin" test -p "$pkg" >"$out_file" 2>&1 || rc=$?
@@ -249,31 +253,31 @@ cmd_eval() {
         results+=("$summary")
     done
 
-    # Measure a real item edit (check + test) on base32_id if it passed check.
-    if [[ ${results[0]:-} == *"check_warm=0"* ]]; then
-        local target_rs="$ROOT/crates/base32_id/src/lib.rs"
+    # Measure a real item edit (check + test) on the first crate that passed warm check.
+    if [[ -n $incr_pkg ]]; then
+        local target_rs="$ROOT/crates/$incr_pkg/src/lib.rs"
         local backup
         backup="$(mktemp)"
         cp "$target_rs" "$backup"
         trap 'cp "$backup" "$target_rs" 2>/dev/null || true; rm -f "$backup" "${out_file:-}"' RETURN
         printf '\n#[allow(dead_code)]\nfn _blaze_eval_probe() -> u32 { 42 }\n' >> "$target_rs"
-        printf '\n=== blaze check -p base32_id (after item edit) ===\n'
+        printf '\n=== blaze check -p %s (after item edit) ===\n' "$incr_pkg"
         t0="$(now_ms)"
         rc=0
-        "$bin" check -p base32_id >"$out_file" 2>&1 || rc=$?
+        "$bin" check -p "$incr_pkg" >"$out_file" 2>&1 || rc=$?
         t1="$(now_ms)"
         printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
         local edit_check="check=${rc}($((t1 - t0))ms)"
-        printf '--- blaze test -p base32_id (after item edit) ---\n'
+        printf -- '--- blaze test -p %s (after item edit) ---\n' "$incr_pkg"
         t0="$(now_ms)"
         rc=0
-        "$bin" test -p base32_id >"$out_file" 2>&1 || rc=$?
+        "$bin" test -p "$incr_pkg" >"$out_file" 2>&1 || rc=$?
         t1="$(now_ms)"
         printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
         tail -n 20 "$out_file"
         cp "$backup" "$target_rs"
         rm -f "$backup"
-        results+=("base32_id_incr_edit: ${edit_check} test=${rc}($((t1 - t0))ms)")
+        results+=("${incr_pkg}_incr_edit: ${edit_check} test=${rc}($((t1 - t0))ms)")
     fi
 
     printf '\n=== blaze check (full workspace) ===\n'
