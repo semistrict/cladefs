@@ -176,7 +176,11 @@ async fn acquire_exclusive_lock(
 /// Scans legacy `seg-*.wal` files in `legacy_dir` before upgrading `wal.sb` -> `volume.sb` so an
 /// upgrade never silently abandons acknowledged ring-only commits. Fails hard if any legacy
 /// segment matching `wal_id` still contains valid non-`Reset` commit frames or cannot be verified.
-fn ensure_legacy_ring_drained(legacy_dir: &Path, wal_id: [u8; 16]) -> Result<(), Error> {
+fn ensure_legacy_ring_drained(
+    legacy_dir: &Path,
+    wal_id: [u8; 16],
+    expected_segment_bytes: u64,
+) -> Result<(), Error> {
     use crate::posix_wal::format::{
         BATCH_HEADER_LEN, BatchHeader, ChunkKind, MAX_BATCH_FRAME_BYTES, SECTOR_SIZE as WAL_SECTOR,
         SEGMENT_MAGIC, SegmentHeader, parse_segment_filename, scan_batch_frame_meta,
@@ -216,37 +220,37 @@ fn ensure_legacy_ring_drained(legacy_dir: &Path, wal_id: [u8; 16]) -> Result<(),
             .metadata()
             .with_context(|| format!("stating legacy WAL segment {}", path.display()))?
             .len();
-        if file_len == 0 {
-            continue;
-        }
+        // Legacy PosixWal preallocates every published `seg-*.wal` to `superblock.segment_bytes`
+        // and syncs its sector-0 header before publishing: refuse zero-length, truncated, or
+        // mismatched-size files as unverifiable (C1).
         ensure!(
-            file_len >= WAL_SECTOR as u64,
-            "legacy WAL segment {} is truncated ({file_len} bytes < {WAL_SECTOR}); refuse to \
-             abandon unverifiable legacy WAL state",
+            file_len == expected_segment_bytes && file_len >= WAL_SECTOR as u64,
+            "legacy WAL segment {} has unexpected size {file_len} (expected \
+             {expected_segment_bytes}); refuse to abandon unverifiable legacy WAL state",
             path.display(),
         );
         let mut sec0 = [0u8; WAL_SECTOR];
         file.read_exact(&mut sec0)
             .with_context(|| format!("reading header of {}", path.display()))?;
-        if sec0.iter().all(|&b| b == 0) {
-            continue;
-        }
         ensure!(
             sec0.get(0..8) == Some(&SEGMENT_MAGIC),
-            "legacy WAL segment {} has unexpected header magic; refuse to abandon unverifiable \
-             legacy WAL state",
+            "legacy WAL segment {} has unexpected or zeroed header magic; refuse to abandon \
+             unverifiable legacy WAL state",
             path.display(),
         );
         let header = SegmentHeader::decode(&sec0)
             .with_context(|| format!("decoding legacy WAL segment header {}", path.display()))?;
         ensure!(
-            header.wal_id == wal_id && header.segment_seq == file_seq,
-            "legacy WAL segment {} header mismatch (wal_id/seq); refuse to abandon unverifiable \
-             legacy WAL state",
+            header.wal_id == wal_id
+                && header.segment_seq == file_seq
+                && header.segment_bytes == expected_segment_bytes,
+            "legacy WAL segment {} header mismatch (wal_id/seq/size); refuse to abandon \
+             unverifiable legacy WAL state",
             path.display(),
         );
-        let scan_end = file_len.min(header.segment_bytes);
+        let scan_end = expected_segment_bytes;
         let mut offset = WAL_SECTOR as u64;
+        let mut clean_tail_stop = false;
         while offset.saturating_add(BATCH_HEADER_LEN as u64) <= scan_end {
             file.seek(io::SeekFrom::Start(offset))
                 .with_context(|| format!("seeking {} to {offset}", path.display()))?;
@@ -256,6 +260,7 @@ fn ensure_legacy_ring_drained(legacy_dir: &Path, wal_id: [u8; 16]) -> Result<(),
             })?;
             // Clean unused tail of a preallocated legacy segment is all-zero sectors.
             if bh_bytes.iter().all(|&b| b == 0) {
+                clean_tail_stop = true;
                 break;
             }
             let bh = BatchHeader::decode(&bh_bytes).with_context(|| {
@@ -274,6 +279,7 @@ fn ensure_legacy_ring_drained(legacy_dir: &Path, wal_id: [u8; 16]) -> Result<(),
                     "unexpected batch header generation in legacy WAL segment {} at {offset}",
                     path.display(),
                 );
+                clean_tail_stop = true;
                 break;
             }
             let frame_bytes = bh.frame_bytes().with_context(|| {
@@ -313,6 +319,22 @@ fn ensure_legacy_ring_drained(legacy_dir: &Path, wal_id: [u8; 16]) -> Result<(),
                 }
             }
             offset = offset.saturating_add(consumed as u64);
+        }
+        // Reject any truncated non-zero trailing bytes shorter than `BATCH_HEADER_LEN` (C1).
+        if !clean_tail_stop && offset < scan_end {
+            let rem = usize::try_from(scan_end - offset).context("legacy segment tail length")?;
+            let mut tail = vec![0u8; rem];
+            file.seek(io::SeekFrom::Start(offset))
+                .with_context(|| format!("seeking {} to {offset}", path.display()))?;
+            file.read_exact(&mut tail).with_context(|| {
+                format!("reading trailing bytes in {} at {offset}", path.display())
+            })?;
+            ensure!(
+                tail.iter().all(|&b| b == 0),
+                "legacy WAL segment {} has truncated non-zero trailing bytes at {offset}; \
+                 refuse to abandon unverifiable legacy WAL state",
+                path.display(),
+            );
         }
     }
     Ok(())
@@ -393,7 +415,11 @@ impl WalVolume {
                 .with_context(|| format!("decoding legacy {}", legacy_sb.display()))?;
             let scan_dir = legacy_dir.clone();
             let wal_id = decoded.wal_id;
-            host_fs::blocking_async(move || ensure_legacy_ring_drained(&scan_dir, wal_id)).await?;
+            let expected_seg_bytes = decoded.segment_bytes;
+            host_fs::blocking_async(move || {
+                ensure_legacy_ring_drained(&scan_dir, wal_id, expected_seg_bytes)
+            })
+            .await?;
             Some((legacy_dir, decoded.wal_id))
         } else {
             None
@@ -1233,6 +1259,25 @@ mod tests {
         assert!(
             msg.contains("malformed") || msg.contains("unverifiable"),
             "corrupt legacy ring frame must be refused, got: {msg}"
+        );
+
+        // Zero-length published legacy segment must be refused (C1).
+        std::fs::write(&seg_path, &[]).unwrap();
+        assert!(
+            WalVolume::open(dir.path(), Some(&legacy_dir)).await.is_err(),
+            "zero-length legacy segment must be refused"
+        );
+
+        // Zeroed sector 0 followed by an intact commit frame must be refused (C1).
+        {
+            let mut f = std::fs::File::create(&seg_path).unwrap();
+            f.write_all(&[0u8; SECTOR_SIZE]).unwrap();
+            f.write_all(&frame).unwrap();
+            f.set_len(64 << 10).unwrap();
+        }
+        assert!(
+            WalVolume::open(dir.path(), Some(&legacy_dir)).await.is_err(),
+            "legacy segment with zeroed sector 0 and intact commit frame must be refused"
         );
     }
 

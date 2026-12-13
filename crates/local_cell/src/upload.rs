@@ -5944,7 +5944,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
                 let group_footers: Arc<Vec<extent_frame::segment::Footer>> =
                     Arc::new(group.iter().map(|s| s.footer.clone()).collect());
-                let max_budget_bytes = writer.budget().limits().bytes;
 
                 // Helper to build a lazy governed `Body` that reads ONLY one chunk's surviving
                 // runs (streaming 1 decoded 1 MiB part at a time with full HMAC-SHA256
@@ -5966,15 +5965,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     let secret = Arc::clone(&enc_secret);
                     let seed_cache = cache.clone();
                     let format = framing.format;
-                    // Reserve peak RAM: plaintext `payload` + encoded output + 1 working 1 MiB
-                    // decoded part + framing overhead, capped at the budget limit so large single
-                    // runs never deadlock admission (H5).
-                    let part_working = if chunk_plan.is_empty() { 0 } else { extent_frame::PART };
+                    // Reserve full peak RAM: plaintext `payload` + encoded output + 2 working 1 MiB
+                    // part buffers (aligned stored part + decoded copy held simultaneously in
+                    // `framed::read_closed_run`) + framing overhead. Never clamp below true peak:
+                    // `Budget::admit` admits oversized single bodies exclusively once in-flight
+                    // requests drop to 0 while charging their full bytes (H5).
+                    let part_working = if chunk_plan.is_empty() {
+                        0
+                    } else {
+                        extent_frame::PART.saturating_mul(2)
+                    };
                     let budget_len = data_len
                         .saturating_mul(2)
                         .saturating_add(part_working)
-                        .saturating_add(64 << 10)
-                        .min(max_budget_bytes);
+                        .saturating_add(64 << 10);
                     Body::new(budget_len, move || {
                         blocking(|| {
                             let ring_view = ring.of(cell_id.id);

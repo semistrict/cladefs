@@ -6690,14 +6690,29 @@ impl<D: Dir> LocalCell<D> {
             // `MAX_PUNCH_SCAN_SEGMENTS` durable closed segments starting at the first untaken
             // segment, and enable in-place `Encryption::Sectors` framing while a backlog exists.
             const MAX_PUNCH_SCAN_SEGMENTS: usize = 64;
-            let (queued_meta, truncated_scan): (Vec<(u64, u64, bool, bool, Option<Footer>)>, bool) = {
+            let (queued_meta, truncated_scan, initial_prev_cont): (
+                Vec<(u64, u64, bool, bool, Option<Footer>)>,
+                bool,
+                bool,
+            ) = {
                 let mut state = self.state()?;
                 let mut iter = state
                     .wal
                     .queued_segments()
                     .iter()
                     .take_while(|q| q.last_commit <= local_durable)
-                    .skip_while(|q| q.is_taken());
+                    .peekable();
+                // Preserve continuation state across any skipped taken prefix so the untaken
+                // ending segment of a split continuation is NEVER eligible for punching (H1).
+                let mut prev_taken_cont = false;
+                while let Some(q) = iter.peek() {
+                    if !q.is_taken() {
+                        break;
+                    }
+                    prev_taken_cont =
+                        q.footer.as_ref().is_none_or(|f| f.contents.continued.is_some());
+                    iter.next();
+                }
                 let mut meta = Vec::new();
                 for q in iter.by_ref().take(MAX_PUNCH_SCAN_SEGMENTS) {
                     let seg_id = SegmentId { cell: self.cell.id, number: q.number };
@@ -6708,7 +6723,7 @@ impl<D: Dir> LocalCell<D> {
                 if !meta.is_empty() {
                     state.segments.set_sector_in_place(true);
                 }
-                (meta, truncated)
+                (meta, truncated, prev_taken_cont)
             };
 
             // Step 2: Outside `state` lock, load any evicted footers and inspect `Encryption::Sectors`
@@ -6768,7 +6783,7 @@ impl<D: Dir> LocalCell<D> {
 
             // Identify segments that belong to multi-segment continuations so we NEVER punch them.
             let mut in_continuation = vec![false; segs.len()];
-            let mut prev_cont = false;
+            let mut prev_cont = initial_prev_cont;
             for (i, (_, _, _, footer, _)) in segs.iter().enumerate() {
                 let cont = footer.contents.continued.is_some();
                 if prev_cont || cont {
@@ -6850,6 +6865,12 @@ impl<D: Dir> LocalCell<D> {
                 let max_f_idx = (s_idx + MAX_PUNCH_SPAN_SEGMENTS - 1).min(segs.len() - 1);
                 let mut freed_in_window: HashMap<ExtentId, (u64, usize)> = HashMap::new();
                 for f_idx in (s_idx + 1)..=max_f_idx {
+                    if in_continuation[f_idx] {
+                        // Never anchor or bridge a punch dependency across a multi-segment
+                        // continuation: gather requires the full continuation commit unit before
+                        // submitting the punched group, which could push it past `IN_FLIGHT` (H1).
+                        break;
+                    }
                     let (_, f_last, _, ref f_footer, _) = segs[f_idx];
                     for &freed in &f_footer.contents.frees {
                         freed_in_window.entry(freed).or_insert((f_last, f_idx));

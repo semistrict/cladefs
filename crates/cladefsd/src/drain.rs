@@ -250,7 +250,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // landed live only in memory, so we must NOT silently abandon them and report clean
             // success (High #13): await `makings_settled` (0ms when no unborn cells exist) within
             // the drain timeout and surface any remaining pending makings in `Left`.
-            if wal_drain {
+            let makings_settled = if wal_drain {
                 if daemon.host.local().pending_makings() > 0 {
                     let wait = Duration::from_secs(2).min(within.saturating_sub(began.elapsed()));
                     if tokio::time::timeout(wait, daemon.host.local().makings_settled())
@@ -262,19 +262,26 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                              making(s)",
                             daemon.host.local().pending_makings()
                         );
+                        false
+                    } else {
+                        true
                     }
+                } else {
+                    true
                 }
             } else {
                 daemon.host.local().makings_settled().await;
-            }
+                true
+            };
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
             let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
             let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
             let pending_makings = daemon.host.local().pending_makings();
-            // Never release durable volume locks while uploaders are still running, a local
-            // durability error was recorded, or unborn head-makings are still pending (H4).
-            if uploaded && !wal_drain_failed && pending_makings == 0 {
+            // Never release durable volume locks unless makings settled BEFORE the cleanup and
+            // uploader barriers, uploaders reached zero, no durability error was recorded, and no
+            // makings remain pending (H4).
+            if makings_settled && uploaded && !wal_drain_failed && pending_makings == 0 {
                 let mut total_cells = 0usize;
                 let mut total_bytes = 0u64;
                 if wal_drain && let Some(pool) = daemon.disk_pool() {

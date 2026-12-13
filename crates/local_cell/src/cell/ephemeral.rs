@@ -1626,8 +1626,10 @@ impl<D: Dir> LocalCell<D> {
                 }
                 continue;
             }
-            // Resolve the segment file handle without doing any disk I/O under `self.lock()` (M22).
-            let file = match self.lock().segments.closed_file_cached(segment) {
+            // Resolve the segment file handle without doing any disk I/O under `self.lock()` (M22):
+            // bind the cached lookup in its own statement so the mutex guard drops before `open`.
+            let cached = self.lock().segments.closed_file_cached(segment);
+            let file = match cached {
                 None => Ok(None),
                 Some(Some(cached)) => Ok(Some(cached)),
                 Some(None) => {

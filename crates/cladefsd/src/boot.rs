@@ -324,12 +324,13 @@ pub(super) async fn boot_embedded_with_vars(
                             root_check.display()
                         )
                     })?;
-                    let canonical_cells = host_fs::canonicalize(&cells_check).with_context(|| {
-                        format!(
-                            "canonicalizing cells dir for disk {disk_id_check} ({})",
-                            cells_check.display()
-                        )
-                    })?;
+                    let canonical_cells =
+                        host_fs::canonicalize(&cells_check).with_context(|| {
+                            format!(
+                                "canonicalizing cells dir for disk {disk_id_check} ({})",
+                                cells_check.display()
+                            )
+                        })?;
                     let (root_dev, cells_dev) = {
                         use host_fs::MetadataExt as _;
                         (
@@ -348,40 +349,37 @@ pub(super) async fn boot_embedded_with_vars(
                         canonical_cells.display(),
                         canonical_root.display(),
                     );
-                    let legacy_wal_dir = match custom_wal_check {
-                        Some(wal_dir) => {
-                            let (canonical_wal, wal_dev) = if host_fs::exists(&wal_dir)? {
-                                let cw = host_fs::canonicalize(&wal_dir).with_context(|| {
-                                    format!(
-                                        "canonicalizing wal_dir for disk {disk_id_check} ({})",
-                                        wal_dir.display()
-                                    )
-                                })?;
-                                let dev = {
-                                    use host_fs::MetadataExt as _;
-                                    host_fs::metadata(&cw)
-                                        .with_context(|| format!("stating {}", cw.display()))?
-                                        .dev()
-                                };
-                                (cw, Some(dev))
-                            } else {
-                                (wal_dir, None)
-                            };
-                            anyhow::ensure!(
-                                (canonical_wal == canonical_root
-                                    || canonical_wal == canonical_root.join("wal"))
-                                    && wal_dev.is_none_or(|d| d == root_dev),
-                                "disk {disk_id_check}: [[disks]].wal_dir ({}) cannot be separate \
-                                 from or on a different filesystem than disk root ({}): durable \
-                                 cell_dir volumes store un-uploaded WAL payloads directly in each \
-                                 disk's cells/ directory; mount the durable volume at [[disks]].path",
-                                canonical_wal.display(),
-                                canonical_root.display(),
-                            );
-                            canonical_wal
-                        }
-                        None => canonical_root.join("wal"),
+                    let wal_candidate =
+                        custom_wal_check.unwrap_or_else(|| canonical_root.join("wal"));
+                    let (canonical_wal, wal_dev) = if host_fs::exists(&wal_candidate)? {
+                        let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
+                            format!(
+                                "canonicalizing wal_dir for disk {disk_id_check} ({})",
+                                wal_candidate.display()
+                            )
+                        })?;
+                        let dev = {
+                            use host_fs::MetadataExt as _;
+                            host_fs::metadata(&cw)
+                                .with_context(|| format!("stating {}", cw.display()))?
+                                .dev()
+                        };
+                        (cw, Some(dev))
+                    } else {
+                        (wal_candidate, None)
                     };
+                    anyhow::ensure!(
+                        (canonical_wal == canonical_root
+                            || canonical_wal == canonical_root.join("wal"))
+                            && wal_dev.is_none_or(|d| d == root_dev),
+                        "disk {disk_id_check}: WAL directory ({}) cannot be separate \
+                         from or on a different filesystem than disk root ({}): durable \
+                         cell_dir volumes store un-uploaded WAL payloads directly in each \
+                         disk's cells/ directory; mount the durable volume at [[disks]].path",
+                        canonical_wal.display(),
+                        canonical_root.display(),
+                    );
+                    let legacy_wal_dir = canonical_wal;
                     Ok((canonical_root, legacy_wal_dir))
                 })
                 .await?;
