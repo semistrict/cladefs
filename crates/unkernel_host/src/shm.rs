@@ -56,8 +56,7 @@ struct ShmExport {
 }
 
 /// Host state for `kwshm` exports.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct ShmHost {
+pub struct ShmHost {
     enabled: bool,
     exports: HashMap<u32, ShmExport>,
     total_bytes: usize,
@@ -65,12 +64,12 @@ pub(crate) struct ShmHost {
 
 #[allow(dead_code)]
 impl ShmHost {
-    pub(crate) fn new(enabled: bool) -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self { enabled, exports: HashMap::new(), total_bytes: 0 }
     }
 
     /// `wasm_driver_shm_init(req_size: u32) -> i32`
-    pub(crate) fn driver_init(&self, req_size: u32) -> i32 {
+    pub fn driver_init(&self, req_size: u32) -> i32 {
         if !self.enabled || req_size == 0 {
             return -ENODEV;
         }
@@ -78,19 +77,19 @@ impl ShmHost {
     }
 
     /// `wasm_driver_shm_request(buf_ptr, max) -> u32` (no host-originated `/dev/shm` requests).
-    pub(crate) fn driver_request(&self) -> u32 {
+    pub fn driver_request(&self) -> u32 {
         0
     }
 
     /// `wasm_driver_shm_reply(tag, result)` (no-op when no host-originated requests are queued).
-    pub(crate) fn driver_reply(&self, _tag: u32, _result: i32) {}
+    pub fn driver_reply(&self, _tag: u32, _result: i32) {}
 
     /// `wasm_driver_shm_attach(id, flags, gen, size, pages_ptr, npages)`
     ///
     /// Copies and validates the guest's 32-bit linear page table up front, coalescing contiguous
     /// pages into [`ShmRun`] spans. Invalid exports are refused (and any prior mapping for `id` is
     /// dropped so the host never retains stale pages).
-    pub(crate) fn driver_attach(
+    pub fn driver_attach(
         &mut self,
         ram: &RamSlice,
         id: u32,
@@ -176,20 +175,20 @@ impl ShmHost {
     }
 
     /// `wasm_driver_shm_detach(id)`: synchronously drops `id` before Linux unpins its folios.
-    pub(crate) fn driver_detach(&mut self, id: u32) {
+    pub fn driver_detach(&mut self, id: u32) {
         if let Some(prev) = self.exports.remove(&id) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.size);
         }
     }
 
     /// Drops every active export on VM shutdown.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.exports.clear();
         self.total_bytes = 0;
     }
 
     /// Reads `dst.len()` bytes from export `id` starting at `offset` directly out of guest RAM.
-    pub(crate) fn read_export(
+    pub fn read_export(
         &self,
         ram: &RamSlice,
         id: u32,
@@ -251,7 +250,7 @@ impl ShmHost {
     }
 
     /// Writes `src` into writable export `id` starting at `offset` directly in guest RAM.
-    pub(crate) fn write_export(
+    pub fn write_export(
         &self,
         ram: &RamSlice,
         id: u32,

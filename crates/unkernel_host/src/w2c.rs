@@ -416,7 +416,7 @@ fn fd_path_for_child(fd: RawFd) -> String {
 
 /// Non-blocking, trust-boundary-checked decoder for `wasm2c-host.c`'s framed `--vsock-fd` wire:
 /// `[u32 LE total_len][total_len bytes]` where `44 <= total_len <= MAX_VSOCK_FRAME_BYTES`.
-pub(crate) struct FramedPacketReader {
+pub struct FramedPacketReader {
     len_buf: [u8; 4],
     len_filled: usize,
     payload: Vec<u8>,
@@ -424,8 +424,14 @@ pub(crate) struct FramedPacketReader {
     expected_len: Option<usize>,
 }
 
+impl Default for FramedPacketReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FramedPacketReader {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             len_buf: [0u8; 4],
             len_filled: 0,
@@ -437,7 +443,7 @@ impl FramedPacketReader {
 
     /// Consumes bytes from `src`, pushing each complete validated frame into `out`.
     /// Rejects frames shorter than [`VSOCK_HEADER_SIZE`] or longer than [`MAX_VSOCK_FRAME_BYTES`].
-    pub(crate) fn feed(&mut self, mut src: &[u8], out: &mut Vec<Vec<u8>>) -> io::Result<()> {
+    pub fn feed(&mut self, mut src: &[u8], out: &mut Vec<Vec<u8>>) -> io::Result<()> {
         while !src.is_empty() {
             match self.expected_len {
                 None => {

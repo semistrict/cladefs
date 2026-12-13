@@ -19,5 +19,6 @@ log = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+fuzz_engine.workspace = true
 proptest.workspace = true
 sha2.workspace = true
