@@ -2,12 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! In-process V8 `unkernel` + LISAFS filesystem volume engine and C FFI for macOS FSKit.
+//! Hardened `wasm2c` AOT `unkernel` + LISAFS filesystem volume engine and C FFI for macOS FSKit.
 //!
-//! Mounts either local Linux disk images / FSKit block devices (`ext4`, `xfs`, `erofs`, `btrfs`,
-//! `vfat`, `exfat`, `squashfs`) or `cladefs` `Kind::Disk` cells (standalone cell directory or
-//! `cladefsd` VM socket) inside a single-process V8 `unkernel` running `cladefs-lisafsd` as PID 1,
-//! with zero VM hypervisor and zero kernel extensions.
+//! Mounts either local Linux disk images / FSKit block devices (`ext4`, `xfs`) or `cladefs`
+//! `Kind::Disk` cells inside a jailed `wasm2c` AOT `unkernel` running `cladefs-lisafsd` as PID 1,
+//! with zero V8, zero Node.js, zero VM hypervisor, and zero kernel extensions.
 
 pub mod backing;
 mod config_dir;
@@ -458,12 +457,10 @@ mod tests {
 
         // Boot 1 (RW): exercise mkdir, create, write, read, xattrs, symlink, hardlink, readdir,
         // rename, unlink, sync, and clean unmount.
-        let used_v8;
         {
             let backing = open_target(&ResourceTarget::parse(&img).unwrap(), false).unwrap();
             let vol = MountedVolume::mount_in_process(backing, &cfg).expect("mount #1");
-            used_v8 = vol.backend_name() == "v8";
-            if !used_v8 && !unkernel_host::is_process_already_sandboxed() {
+            if !unkernel_host::is_process_already_sandboxed() {
                 assert_eq!(vol.backend_name(), "w2c-process");
                 assert!(vol.is_sandboxed(), "expected Seatbelt/seccomp sandbox on w2c helper");
             }
@@ -476,6 +473,15 @@ mod tests {
             let mut buf = [0u8; 32];
             let n = vol.read(file.item_id, 0, &mut buf).expect("read");
             assert_eq!(&buf[..n], b"hello macOS FSKit!");
+
+            // Multi-packet write/read (> 32 KiB KWVSOCK_RX_MAX) verifies vsock segmentation.
+            let big = vol.create_file(dir.item_id, b"big.bin", 0o644, 0, 0).expect("create big");
+            let big_payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+            assert_eq!(vol.write(big.item_id, 0, &big_payload).expect("write 128K"), big_payload.len());
+            let mut big_back = vec![0u8; big_payload.len()];
+            assert_eq!(vol.read(big.item_id, 0, &mut big_back).expect("read 128K"), big_payload.len());
+            assert_eq!(big_back, big_payload);
+            vol.unlink(dir.item_id, b"big.bin", false).expect("unlink big");
 
             // macOS xattr <-> Linux user.* round-trip
             vol.setxattr(file.item_id, b"com.apple.FinderInfo", b"TAGDATA", 0).expect("setxattr");
@@ -501,9 +507,6 @@ mod tests {
 
             vol.sync().expect("sync");
             vol.unmount().expect("unmount #1");
-        }
-        if used_v8 {
-            assert!(cache_path.exists(), "V8 Wasm cache should be written after boot #1");
         }
 
         // Boot 2 (RO): verify persistence across reboot and host-enforced EROFS.

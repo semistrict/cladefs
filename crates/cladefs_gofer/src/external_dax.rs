@@ -6,8 +6,8 @@
 //!
 //! Connects to `cladefsd`'s existing tenant VM socket via `cladefs_wire::DaemonConnection` /
 //! `CellClient` + `CustomStage` (the exact same untrusted wire boundary Firecracker uses) and
-//! maps `cladefsd`'s shared read-only tenant slab arenas directly into `v8_wasm`'s `memory64`
-//! DAX window with zero changes to `cladefsd`.
+//! maps `cladefsd`'s shared read-only tenant slab arenas directly into `wasm2c`'s `memory64`
+//! DAX window.
 
 use anyhow::{Context, Result, bail, ensure};
 use block_device::{BlockDevice, Contents};
@@ -19,7 +19,9 @@ use cladefs_wire::{CellClient, CustomStage, DaemonConnection, DaemonDevice};
 use extent_device::DeviceHolder;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr;
@@ -29,9 +31,8 @@ use std::time::{Duration, Instant};
 use unkernel_host::dax::dirty::{DirtyCommit, DirtyPages, DirtyReport};
 use unkernel_host::{
     DAX_DEFAULT_BASE, DAX_MAX_LINEAR_BYTES, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE,
-    DaxDevice, DaxMemoryLayout,
+    DaxDevice, DaxMemory, DaxMemoryLayout, MemorySpan,
 };
-use v8_wasm::{Isolate, WasmMemory};
 
 /// Maximum blocks per `BlockDevice` extent (512 * 4 KiB = 2 MiB, matching `cladefsd` `F_DISK`).
 const MAX_EXTENT_BLOCKS: u32 = 512;
@@ -545,6 +546,10 @@ impl GoferCustomStage {
 impl CustomStage for GoferCustomStage {
     fn size(&self) -> u64 {
         self.window_len
+    }
+
+    fn copying(&self) -> bool {
+        !self.read_only
     }
 
     fn map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()> {
@@ -1270,16 +1275,6 @@ unsafe extern "C" fn on_dax_fault(
     }
 }
 
-unsafe extern "C" fn munmap_deleter(data: *mut c_void, length: usize, deleter_data: *mut c_void) {
-    let total = if !deleter_data.is_null() { deleter_data as usize } else { length };
-    if !data.is_null() && total > 0 {
-        // SAFETY: `data` and `total` were produced by `mmap` in `create_memory`.
-        unsafe {
-            libc::munmap(data, total);
-        }
-    }
-}
-
 /// `unkernel_host::DaxDevice` backed by an external `cladefsd` VM socket (`cladefs_wire::CellClient`).
 pub struct ExternalDaxDisk {
     client: Option<Arc<CellClient>>,
@@ -1367,7 +1362,7 @@ impl ExternalDaxDisk {
 
     fn prepare(
         &self,
-        span: v8_wasm::MemorySpan,
+        span: MemorySpan,
         layout: DaxMemoryLayout,
     ) -> Result<Arc<ExternalDaxState>> {
         let client = self.client.as_ref().context("ExternalDaxDisk already closed")?;
@@ -1448,56 +1443,7 @@ impl DaxDevice for ExternalDaxDisk {
         true
     }
 
-    fn create_memory(
-        &mut self,
-        iso: &Isolate,
-        ram_bytes: u64,
-        total_bytes: u64,
-        shared: bool,
-    ) -> Result<Option<WasmMemory>> {
-        let total = total_bytes as usize;
-        let ram = ram_bytes as usize;
-        // SAFETY: Reserve `[0, total)` as `PROT_NONE`, then enable RW on `[0, ram)`.
-        let base = unsafe {
-            let ptr = libc::mmap(
-                ptr::null_mut(),
-                total,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            );
-            if ptr == libc::MAP_FAILED {
-                return Err(std::io::Error::last_os_error())
-                    .with_context(|| format!("mmap(PROT_NONE, {total}) failed"));
-            }
-            if ram > 0 && libc::mprotect(ptr, ram, libc::PROT_READ | libc::PROT_WRITE) != 0 {
-                let err = std::io::Error::last_os_error();
-                libc::munmap(ptr, total);
-                return Err(err).with_context(|| format!("mprotect(RW, {ram}) failed"));
-            }
-            ptr
-        };
-
-        // SAFETY: Ownership of `base` (`total` bytes) transfers to V8 with `munmap_deleter`.
-        let mem = unsafe {
-            iso.new_external_memory64(
-                base,
-                ram,
-                total,
-                shared,
-                Some(munmap_deleter),
-                total as *mut c_void,
-            )
-            .map_err(|err| {
-                libc::munmap(base, total);
-                anyhow::anyhow!("new_external_memory64: {err}")
-            })?
-        };
-        Ok(Some(mem))
-    }
-
-    fn attach_memory(&mut self, mem: &WasmMemory, layout: DaxMemoryLayout) -> Result<()> {
+    fn attach_memory(&mut self, mem: &DaxMemory, layout: DaxMemoryLayout) -> Result<()> {
         let state = self.prepare(mem.span(), layout)?;
         let opts = state.dirty.options(
             Some(on_dax_fault),
@@ -1505,17 +1451,17 @@ impl DaxDevice for ExternalDaxDisk {
             self.read_only,
         );
         // SAFETY: `state` is kept alive in `self.state` until after `mem.detach_dax()`.
-        if let Err(err) = unsafe { mem.attach_dax(&opts) } {
+        if let Err(err) = unsafe { mem.attach_dax(opts) } {
             // Returning the primary `attach_dax` error; best-effort detach while `state` is alive.
             let _ = state.client.detach_custom_window();
-            return Err(anyhow::anyhow!("WasmMemory::attach_dax: {err}"));
+            return Err(anyhow::anyhow!("DaxMemory::attach_dax: {err}"));
         }
         *self.reader_slot.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&state));
         self.state = Some(state);
         Ok(())
     }
 
-    fn commit(&mut self, mem: &WasmMemory, disk_size: u64) -> Result<()> {
+    fn commit(&mut self, mem: &DaxMemory, disk_size: u64) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
@@ -1526,7 +1472,7 @@ impl DaxDevice for ExternalDaxDisk {
         state.commit(mem)
     }
 
-    fn maybe_reclaim(&mut self, mem: &WasmMemory) -> Result<()> {
+    fn maybe_reclaim(&mut self, mem: &DaxMemory) -> Result<()> {
         if self.read_only || self.max_private_bytes == 0 {
             return Ok(());
         }
@@ -1616,7 +1562,7 @@ impl DaxDevice for ExternalDaxDisk {
         Ok(())
     }
 
-    fn unmap(&mut self, mem: &WasmMemory, offset: u64, len: u64) -> Result<()> {
+    fn unmap(&mut self, mem: &DaxMemory, offset: u64, len: u64) -> Result<()> {
         if self.read_only || len == 0 {
             return Ok(());
         }
@@ -1626,7 +1572,7 @@ impl DaxDevice for ExternalDaxDisk {
         state.unmap_range(offset, len, || mem.quiesce_dax())
     }
 
-    fn detach_and_close(&mut self, mem: &WasmMemory, commit_dirty: bool) -> Result<()> {
+    fn detach_and_close(&mut self, mem: &DaxMemory, commit_dirty: bool) -> Result<()> {
         let mut first_err: Option<anyhow::Error> = None;
         if commit_dirty
             && !self.read_only
@@ -1682,6 +1628,120 @@ impl Drop for ExternalDaxDisk {
         self.state = None;
         self.blocks = None;
         self.client = None;
+    }
+}
+
+/// Maximum single read length serviced over `--dax-read-fd` (16 MiB).
+const MAX_DAX_READ_IPC_BYTES: usize = 16 * 1024 * 1024;
+const DAX_READ_OP_READ: u8 = 1;
+const DAX_READ_OP_STATS: u8 = 2;
+
+/// Host-side [`DaxHostReader`] proxy talking to `cladefs-unkernel-dax`'s `--dax-read-fd`
+/// socketpair so `cladefs-gofer` preserves zero-copy `FIEMAP` direct reads and DAX telemetry
+/// across the GPL-2.0 process boundary.
+pub struct SubprocessDaxReader {
+    stream: Mutex<UnixStream>,
+}
+
+impl SubprocessDaxReader {
+    pub fn new(fd: OwnedFd) -> Self {
+        Self { stream: Mutex::new(UnixStream::from(fd)) }
+    }
+}
+
+impl DaxHostReader for SubprocessDaxReader {
+    fn read_disk_bytes(&self, disk_off: u64, out: &mut [u8]) -> std::io::Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let Ok(len_u32) = u32::try_from(out.len()) else {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        if out.len() > MAX_DAX_READ_IPC_BYTES {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let mut req = [0u8; 13];
+        req[0] = DAX_READ_OP_READ;
+        req[1..9].copy_from_slice(&disk_off.to_le_bytes());
+        req[9..13].copy_from_slice(&len_u32.to_le_bytes());
+        let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        s.write_all(&req)?;
+        let mut status = [0u8; 4];
+        s.read_exact(&mut status)?;
+        let errno = i32::from_le_bytes(status);
+        if errno != 0 {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+        s.read_exact(out)
+    }
+
+    fn dax_stats(&self) -> Option<DaxRuntimeStats> {
+        let mut s = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        s.write_all(&[DAX_READ_OP_STATS]).ok()?;
+        let mut resp = [0u8; 33];
+        s.read_exact(&mut resp).ok()?;
+        if resp[0] == 0 {
+            return None;
+        }
+        Some(DaxRuntimeStats {
+            host_page_size: u64::from_le_bytes(resp[1..9].try_into().ok()?),
+            private_pages: u64::from_le_bytes(resp[9..17].try_into().ok()?),
+            reclaimed_pages: u64::from_le_bytes(resp[17..25].try_into().ok()?),
+            commits: u64::from_le_bytes(resp[25..33].try_into().ok()?),
+        })
+    }
+}
+
+/// Server loop run inside `cladefs-unkernel-dax` when `--dax-read-fd` is passed.
+pub fn serve_dax_read_fd(fd: OwnedFd, reader: ExternalDaxReader) {
+    let mut stream = UnixStream::from(fd);
+    let mut op = [0u8; 1];
+    let mut scratch: Vec<u8> = Vec::new();
+    while stream.read_exact(&mut op).is_ok() {
+        match op[0] {
+            DAX_READ_OP_READ => {
+                let mut hdr = [0u8; 12];
+                if stream.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let disk_off = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+                let len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+                if len > MAX_DAX_READ_IPC_BYTES {
+                    let _ = stream.write_all(&(libc::EINVAL as i32).to_le_bytes());
+                    continue;
+                }
+                scratch.resize(len, 0);
+                match reader.read_disk_bytes(disk_off, &mut scratch[..len]) {
+                    Ok(()) => {
+                        if stream.write_all(&0i32.to_le_bytes()).is_err()
+                            || stream.write_all(&scratch[..len]).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let errno = err.raw_os_error().unwrap_or(libc::EIO);
+                        if stream.write_all(&errno.to_le_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            DAX_READ_OP_STATS => {
+                let mut resp = [0u8; 33];
+                if let Some(st) = reader.dax_stats() {
+                    resp[0] = 1;
+                    resp[1..9].copy_from_slice(&st.host_page_size.to_le_bytes());
+                    resp[9..17].copy_from_slice(&st.private_pages.to_le_bytes());
+                    resp[17..25].copy_from_slice(&st.reclaimed_pages.to_le_bytes());
+                    resp[25..33].copy_from_slice(&st.commits.to_le_bytes());
+                }
+                if stream.write_all(&resp).is_err() {
+                    break;
+                }
+            }
+            _ => break,
+        }
     }
 }
 

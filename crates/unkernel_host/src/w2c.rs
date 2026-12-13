@@ -19,9 +19,9 @@
 
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
-use crate::kernel::{ExitKind, ExitResult};
 use crate::vsock::{VSOCK_HEADER_SIZE, VsockAction, VsockHost, VsockStream};
 use crate::wasi::ConsoleSink;
+use crate::{ExitKind, ExitResult};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -80,6 +80,73 @@ impl W2cDiskSpec {
     pub fn dup_from(fd: BorrowedFd<'_>, read_only: bool) -> io::Result<Self> {
         let dup = dup_cloexec(fd.as_raw_fd())?;
         Ok(Self { fd: dup, read_only })
+    }
+}
+
+/// Configuration for spawning the standalone GPL-2.0 zero-copy `kwdax` subprocess
+/// (`cladefs-unkernel-dax`) over `cladefsd`'s tenant VM socket (`--vm-socket`) or a backing disk
+/// file (`--disk-file`, for tests).
+pub struct W2cDaxProcessConfig {
+    /// Path to the standalone GPL-2.0 `cladefs-unkernel-dax` executable.
+    pub binary_path: PathBuf,
+    /// Path to `cladefsd`'s per-export / tenant VM Unix socket (`--vm-socket`), if backed by `cladefsd`.
+    pub vm_socket: Option<PathBuf>,
+    /// Cell ID string (`TENANT/ID`, `--cell`) opened on `vm_socket`.
+    pub cell: Option<String>,
+    /// Optional local disk image path (`--disk-file`, for unit/integration tests without `cladefsd`).
+    pub disk_file: Option<PathBuf>,
+    /// Mount/open the DAX disk read-only (`--read-only`).
+    pub read_only: bool,
+    /// Optional runtime CPIO initramfs bytes (passed via an unlinked FD `--initrd-fd`).
+    pub initrd: Option<Vec<u8>>,
+    /// Optional Linux kernel command line override (`--cmdline`).
+    pub cmdline: Option<String>,
+    /// Guest RAM in MiB (`--mem`, default 256, minimum 64).
+    pub memory_mib: u64,
+    /// Private DAX page reclaim cap in MiB (`--dax-private-mib`, 0 disables reclaim).
+    pub dax_private_mib: u64,
+    /// Enable `AF_VSOCK` framed packet transport over `--vsock-fd` (default `true`).
+    pub vsock: bool,
+    /// Optional pre-opened child end of an `AF_UNIX` socketpair passed as `--dax-read-fd FD` for
+    /// out-of-process `FIEMAP` direct-read bypass and DAX stats queries (`cladefs-gofer`).
+    pub dax_read_fd: Option<OwnedFd>,
+    /// Optional guest console output sink (stdout + stderr from the helper).
+    pub console_sink: Option<ConsoleSink>,
+}
+
+impl W2cDaxProcessConfig {
+    pub fn for_vm_socket(binary_path: PathBuf, vm_socket: PathBuf, cell: String) -> Self {
+        Self {
+            binary_path,
+            vm_socket: Some(vm_socket),
+            cell: Some(cell),
+            disk_file: None,
+            read_only: false,
+            initrd: None,
+            cmdline: None,
+            memory_mib: 256,
+            dax_private_mib: 64,
+            vsock: true,
+            dax_read_fd: None,
+            console_sink: None,
+        }
+    }
+
+    pub fn for_disk_file(binary_path: PathBuf, disk_file: PathBuf) -> Self {
+        Self {
+            binary_path,
+            vm_socket: None,
+            cell: None,
+            disk_file: Some(disk_file),
+            read_only: false,
+            initrd: None,
+            cmdline: None,
+            memory_mib: 256,
+            dax_private_mib: 64,
+            vsock: true,
+            dax_read_fd: None,
+            console_sink: None,
+        }
     }
 }
 
@@ -179,7 +246,7 @@ fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+pub(crate) fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: `F_GETFL`/`F_SETFL` on a valid open FD.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
     if flags < 0 {
@@ -192,7 +259,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn disable_sigpipe(fd: RawFd) -> io::Result<()> {
+pub(crate) fn disable_sigpipe(fd: RawFd) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let on: libc::c_int = 1;
@@ -220,7 +287,7 @@ fn disable_sigpipe(fd: RawFd) -> io::Result<()> {
 /// Sends bytes on an `AF_UNIX` stream socket without raising `SIGPIPE` when the peer has exited
 /// (crucial when loaded as `libcladefs_fskit.dylib` inside Swift's FSKit host where `SIGPIPE`
 /// retains its default fatal disposition).
-fn send_nosigpipe(fd: RawFd, buf: &[u8]) -> isize {
+pub(crate) fn send_nosigpipe(fd: RawFd, buf: &[u8]) -> isize {
     #[cfg(target_os = "linux")]
     let flags: libc::c_int = libc::MSG_NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
@@ -232,13 +299,24 @@ fn send_nosigpipe(fd: RawFd, buf: &[u8]) -> isize {
 
 fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1i32; 2];
-    // SAFETY: `fds` is a valid 2-element `c_int` array.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    #[cfg(target_os = "linux")]
+    let rc = {
+        // SAFETY: `fds` is a valid 2-element `c_int` array; `O_CLOEXEC` prevents races with
+        // concurrent `fork`/`exec` on other threads.
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let rc = {
+        // SAFETY: `fds` is a valid 2-element `c_int` array.
+        unsafe { libc::pipe(fds.as_mut_ptr()) }
+    };
+    if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: Both descriptors were just created by `pipe`.
+    // SAFETY: Both descriptors were just created by `pipe`/`pipe2`.
     let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    #[cfg(not(target_os = "linux"))]
     for fd in [r.as_raw_fd(), w.as_raw_fd()] {
         // SAFETY: Setting `FD_CLOEXEC` on newly created pipe FDs.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
@@ -250,19 +328,41 @@ fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 
 fn create_vsock_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1i32; 2];
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
     // SAFETY: `fds` is a valid 2-element `c_int` array.
-    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
+    if unsafe { libc::socketpair(libc::AF_UNIX, sock_type, 0, fds.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: Both descriptors were freshly created by `socketpair`.
     let host = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let guest = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let sockbuf: libc::c_int = 256 * 1024;
     for fd in [host.as_raw_fd(), guest.as_raw_fd()] {
-        // SAFETY: Setting `FD_CLOEXEC` on newly created socketpair FDs.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: Setting `FD_CLOEXEC` on newly created socketpair FDs.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         disable_sigpipe(fd)?;
+        // Best-effort socket buffer hint (macOS defaults AF_UNIX buffers to 8 KiB); kernel caps
+        // are non-fatal and must not abort startup.
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            // SAFETY: Valid fd and `c_int` option value.
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&raw const sockbuf).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
     }
     Ok((host, guest))
 }
@@ -483,6 +583,13 @@ fn drain_wake_pipe(fd: RawFd) {
     }
 }
 
+/// Safe host -> guest packet cap (header + payload) for `kwvsock`'s order-3 linear skb receive
+/// buffer (`SKB_WITH_OVERHEAD(PAGE_SIZE << PAGE_ALLOC_COSTLY_ORDER)` ~= 32,448 bytes on 4 KiB
+/// pages). Because `--vsock-fd` carries framed virtio-vsock packets rather than the guest's
+/// `wasm_driver_vsock_init(cid, rx_max)` hypercall, the host bridge initializes `VsockHost` to
+/// this cap so host -> guest packets never exceed `KWVSOCK_RX_MAX`.
+const KWVSOCK_SAFE_RX_MAX: u32 = 31 * 1024;
+
 fn run_vsock_bridge(
     vsock_fd: OwnedFd,
     wake_rd: OwnedFd,
@@ -496,6 +603,7 @@ fn run_vsock_bridge(
             notify_queue.push(BridgeCmd::Action(action));
         }),
     );
+    let _ = host.driver_init(3, KWVSOCK_SAFE_RX_MAX);
 
     let mut reader = FramedPacketReader::new();
     let mut frames: Vec<Vec<u8>> = Vec::new();
@@ -903,12 +1011,128 @@ impl W2cProcessVm {
             cmd.arg("--sandbox");
         }
 
+        let res = Self::finish_spawn(
+            cmd,
+            &config.binary_path,
+            inherit_fds,
+            enable_sandbox,
+            console_rd,
+            console_wr,
+            console_wr_err,
+            vsock_host_fd,
+            config.console_sink,
+        );
+        // Drop parent copies of FDs now owned by the child process.
+        drop(initrd_fd);
+        drop(vsock_guest_fd);
+        drop(config.disks);
+        res
+    }
+
+    /// Spawns the standalone GPL-2.0 zero-copy `kwdax` subprocess (`cladefs-unkernel-dax`) over
+    /// `cladefsd`'s tenant VM socket (`--vm-socket`) or a backing disk file (`--disk-file`).
+    pub fn boot_dax(config: W2cDaxProcessConfig) -> Result<Self> {
+        ensure!(
+            config.binary_path.is_file(),
+            "cladefs-unkernel-dax binary not found: {}",
+            config.binary_path.display()
+        );
+        ensure!(
+            config.vm_socket.is_some() != config.disk_file.is_some(),
+            "W2cDaxProcessConfig must specify exactly one of vm_socket or disk_file"
+        );
+        if config.vm_socket.is_some() {
+            ensure!(config.cell.is_some(), "W2cDaxProcessConfig::cell required with vm_socket");
+        }
+
+        let initrd_fd = match &config.initrd {
+            Some(bytes) if !bytes.is_empty() => Some(create_unlinked_initrd_fd(bytes)?),
+            _ => None,
+        };
+
+        let (vsock_host_fd, vsock_guest_fd) = if config.vsock {
+            let (h, g) = create_vsock_socketpair().context("creating vsock socketpair")?;
+            set_nonblocking(h.as_raw_fd()).context("setting vsock host fd nonblocking")?;
+            (Some(h), Some(g))
+        } else {
+            (None, None)
+        };
+
+        let (console_rd, console_wr) = create_cloexec_pipe().context("creating console pipe")?;
+        let console_wr_err = dup_cloexec(console_wr.as_raw_fd()).context("duping console pipe")?;
+
+        let mut cmd = Command::new(&config.binary_path);
+        let mem_mib = config.memory_mib.max(64);
+        cmd.arg("--mem").arg(mem_mib.to_string());
+        cmd.arg("--dax-private-mib").arg(config.dax_private_mib.to_string());
+        if let Some(cmdline) = &config.cmdline {
+            cmd.arg("--cmdline").arg(cmdline);
+        }
+        if let Some(vm_socket) = &config.vm_socket {
+            cmd.arg("--vm-socket").arg(vm_socket);
+        }
+        if let Some(cell) = &config.cell {
+            cmd.arg("--cell").arg(cell);
+        }
+        if let Some(disk_file) = &config.disk_file {
+            cmd.arg("--disk-file").arg(disk_file);
+        }
+        if config.read_only {
+            cmd.arg("--read-only");
+        }
+
+        let mut inherit_fds: Vec<RawFd> = Vec::new();
+        if let Some(ref fd) = initrd_fd {
+            let raw = fd.as_raw_fd();
+            inherit_fds.push(raw);
+            cmd.arg("--initrd-fd").arg(raw.to_string());
+        }
+        if let Some(ref gfd) = vsock_guest_fd {
+            let raw = gfd.as_raw_fd();
+            inherit_fds.push(raw);
+            cmd.arg("--vsock-fd").arg(raw.to_string());
+        }
+        if let Some(ref dfd) = config.dax_read_fd {
+            let raw = dfd.as_raw_fd();
+            inherit_fds.push(raw);
+            cmd.arg("--dax-read-fd").arg(raw.to_string());
+        }
+
+        let res = Self::finish_spawn(
+            cmd,
+            &config.binary_path,
+            inherit_fds,
+            false,
+            console_rd,
+            console_wr,
+            console_wr_err,
+            vsock_host_fd,
+            config.console_sink,
+        );
+        drop(initrd_fd);
+        drop(vsock_guest_fd);
+        drop(config.dax_read_fd);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_spawn(
+        mut cmd: Command,
+        binary_path: &Path,
+        inherit_fds: Vec<RawFd>,
+        sandboxed: bool,
+        console_rd: OwnedFd,
+        console_wr: OwnedFd,
+        console_wr_err: OwnedFd,
+        vsock_host_fd: Option<OwnedFd>,
+        console_sink: Option<ConsoleSink>,
+    ) -> Result<Self> {
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::from(console_wr));
         cmd.stderr(Stdio::from(console_wr_err));
 
         // SAFETY: Only calls async-signal-safe `fcntl(fd, F_SETFD, 0)` on the explicitly
-        // enumerated FDs intended for the child (`--initrd`, `--blk-fd`, `--vsock-fd`).
+        // enumerated FDs intended for the child.
         unsafe {
             cmd.pre_exec(move || {
                 for &fd in &inherit_fds {
@@ -922,18 +1146,12 @@ impl W2cProcessVm {
 
         let child = cmd
             .spawn()
-            .with_context(|| format!("spawning wasm2c helper {}", config.binary_path.display()))?;
+            .with_context(|| format!("spawning wasm2c helper {}", binary_path.display()))?;
         let pid = i32::try_from(child.id()).context("helper PID overflows pid_t")?;
-
-        // Drop parent copies of FDs now owned by the child process.
-        drop(initrd_fd);
-        drop(vsock_guest_fd);
-        drop(config.disks);
 
         let exit_monitor = ExitMonitor::new();
 
         // Start console reader thread (outside madsim simulation).
-        let console_sink = config.console_sink;
         let console_thread = thread::Builder::new()
             .name("cladefs-w2c-console".into())
             .spawn(move || {
@@ -989,7 +1207,7 @@ impl W2cProcessVm {
 
         Ok(Self {
             pid,
-            sandboxed: enable_sandbox,
+            sandboxed,
             vsock_queue,
             exit_monitor,
             vsock_thread: Mutex::new(vsock_thread),

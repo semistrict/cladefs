@@ -4,8 +4,7 @@
 
 //! Mounted FSKit volume backed by `unkernel` running `cladefs-lisafsd` over `AF_VSOCK`
 //! (hardened `wasm2c` AOT subprocess `unkernel-fs-hardened` by default for untrusted ext4/XFS
-//! images, optional in-process `libunkernel_w2c.a` FFI, legacy in-process V8 `unkernel.wasm`, or
-//! an external Unix-socket LISAFS proxy).
+//! images, optional in-process `libunkernel_w2c.a` FFI, or an external Unix-socket LISAFS proxy).
 
 use crate::backing::BlockBacking;
 use crate::errno::{
@@ -25,9 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use unkernel_host::{
-    BlockDisk, ConsoleSink, CpioBuilder, ExitResult, SandboxMode, UnkernelVm, VmConfig,
-    VsockStream, W2cDiskSpec, W2cLibConfig, W2cLibVm, W2cProcessConfig, W2cProcessVm,
-    is_native_w2c_binary,
+    BlockDisk, ConsoleSink, CpioBuilder, ExitResult, SandboxMode, VsockStream, W2cDiskSpec,
+    W2cLibConfig, W2cLibVm, W2cProcessConfig, W2cProcessVm, is_native_w2c_binary,
 };
 
 struct BackingBlockDisk {
@@ -109,28 +107,25 @@ pub enum MountBackend {
     /// - Native Mach-O/ELF binary (e.g. `unkernel-fs-hardened`) -> [`Self::W2cProcess`] (or
     ///   [`Self::W2cLib`] for non-FD backings when `w2c_lib` is linked).
     /// - Empty `kernel_path` with `w2c_lib` linked -> [`Self::W2cLib`].
-    /// - WebAssembly `\0asm` module (`unkernel.wasm`) -> [`Self::V8`].
     #[default]
     Auto,
     /// Hardened AOT `wasm2c` standalone subprocess (`unkernel-fs-hardened --blk-fd --vsock-fd`).
     W2cProcess,
     /// In-process `libunkernel_w2c.a` FFI (`unkernel_host` `w2c_lib` feature).
     W2cLib,
-    /// Legacy in-process V8 Wasm64 engine (`--config=v8`).
-    V8,
 }
 
 /// Runtime configuration for booting an `unkernel` volume.
 #[derive(Clone, Debug)]
 pub struct MountConfig {
-    /// Path to either the hardened AOT `wasm2c` helper binary (`unkernel-fs-hardened`) or a
-    /// WebAssembly `unkernel.wasm` image. May be empty when using [`MountBackend::W2cLib`].
+    /// Path to the hardened AOT `wasm2c` helper binary (`unkernel-fs-hardened`). May be empty when
+    /// using [`MountBackend::W2cLib`].
     pub kernel_path: PathBuf,
     /// Static Linux PID 1 executable, or a private initramfs tree with that executable as `init`.
     pub lisafsd_path: PathBuf,
-    /// Optional on-disk V8 compiled Wasm module cache file (ignored by `wasm2c` backends).
+    /// Reserved legacy field retained for C ABI compatibility (ignored by `wasm2c` backends).
     pub wasm_cache_path: Option<PathBuf>,
-    /// Guest RAM in MiB (default: 128 for `wasm2c`, 256 for V8; minimum: 64).
+    /// Guest RAM in MiB (default: 256; minimum: 64).
     pub memory_mib: u64,
     /// Mount read-only.
     pub read_only: bool,
@@ -163,7 +158,6 @@ impl MountConfig {
 enum MountedVm {
     W2cProcess(Arc<W2cProcessVm>),
     W2cLib(Arc<W2cLibVm>),
-    V8(Arc<UnkernelVm>),
 }
 
 impl MountedVm {
@@ -171,14 +165,13 @@ impl MountedVm {
         match self {
             Self::W2cProcess(_) => "w2c-process",
             Self::W2cLib(_) => "w2c-lib",
-            Self::V8(_) => "v8",
         }
     }
 
     fn is_sandboxed(&self) -> bool {
         match self {
             Self::W2cProcess(vm) => vm.sandboxed(),
-            Self::W2cLib(_) | Self::V8(_) => false,
+            Self::W2cLib(_) => false,
         }
     }
 
@@ -186,7 +179,6 @@ impl MountedVm {
         match self {
             Self::W2cProcess(vm) => vm.exit_result(),
             Self::W2cLib(vm) => vm.exit_result(),
-            Self::V8(vm) => vm.exit_result(),
         }
     }
 
@@ -194,15 +186,13 @@ impl MountedVm {
         match self {
             Self::W2cProcess(vm) => vm.connect_vsock(port, timeout),
             Self::W2cLib(vm) => vm.connect_vsock(port, timeout),
-            Self::V8(vm) => vm.connect_vsock(port, timeout),
         }
     }
 
-    fn stop(&self, commit_dax: bool) -> Result<Option<ExitResult>> {
+    fn stop(&self) -> Result<Option<ExitResult>> {
         match self {
             Self::W2cProcess(vm) => vm.stop(),
             Self::W2cLib(vm) => vm.stop(),
-            Self::V8(vm) => vm.stop(commit_dax),
         }
     }
 }
@@ -668,7 +658,6 @@ fn resolve_mount_backend(config: &MountConfig, backing: &dyn BlockBacking) -> Re
     match config.backend {
         MountBackend::W2cProcess => Ok(MountBackend::W2cProcess),
         MountBackend::W2cLib => Ok(MountBackend::W2cLib),
-        MountBackend::V8 => Ok(MountBackend::V8),
         MountBackend::Auto => {
             if config.kernel_path.as_os_str().is_empty() {
                 if unkernel_host::w2c_lib::is_available() {
@@ -679,23 +668,24 @@ fn resolve_mount_backend(config: &MountConfig, backing: &dyn BlockBacking) -> Re
             let native = is_native_w2c_binary(&config.kernel_path).with_context(|| {
                 format!("probing kernel image {}", config.kernel_path.display())
             })?;
-            if native {
-                if backing.raw_file_fd().is_some() {
-                    Ok(MountBackend::W2cProcess)
-                } else if unkernel_host::w2c_lib::is_available() {
-                    Ok(MountBackend::W2cLib)
-                } else {
-                    Ok(MountBackend::W2cProcess)
-                }
+            ensure!(
+                native,
+                "kernel image {} is not a native wasm2c executable (V8 unkernel.wasm backend was removed)",
+                config.kernel_path.display()
+            );
+            if backing.raw_file_fd().is_some() {
+                Ok(MountBackend::W2cProcess)
+            } else if unkernel_host::w2c_lib::is_available() {
+                Ok(MountBackend::W2cLib)
             } else {
-                Ok(MountBackend::V8)
+                Ok(MountBackend::W2cProcess)
             }
         }
     }
 }
 
 /// Live mounted volume bridging FSKit calls to `cladefs-lisafsd` inside an `unkernel` VM
-/// (hardened `wasm2c` AOT subprocess, optional `libunkernel_w2c.a`, legacy V8, or Unix-socket proxy).
+/// (hardened `wasm2c` AOT subprocess, optional `libunkernel_w2c.a`, or Unix-socket proxy).
 pub struct MountedVolume {
     vm: Option<MountedVm>,
     console: Option<Arc<ConsoleReadySignal>>,
@@ -730,10 +720,10 @@ impl MountedVolume {
 
         let selected = resolve_mount_backend(config, backing.as_ref())?;
         let vm = match selected {
-            MountBackend::W2cProcess => {
+            MountBackend::W2cProcess | MountBackend::Auto => {
                 let raw_fd = backing.raw_file_fd().ok_or_else(|| {
                     anyhow::anyhow!(
-                        "wasm2c helper {} requires a seekable file-backed disk FD; use w2c_lib (--config=w2c) for callback/cell backings",
+                        "wasm2c helper {} requires a seekable file-backed disk FD; use w2c_lib for callback/cell backings",
                         config.kernel_path.display()
                     )
                 })?;
@@ -762,25 +752,10 @@ impl MountedVolume {
                     W2cLibVm::boot(w2c_cfg).context("booting in-process libunkernel_w2c")?,
                 ))
             }
-            MountBackend::V8 | MountBackend::Auto => {
-                let kernel_bytes = std::fs::read(&config.kernel_path)
-                    .with_context(|| format!("reading kernel {}", config.kernel_path.display()))?;
-                let disk = BackingBlockDisk { backing, read_only };
-                let mut vm_cfg = VmConfig::new(kernel_bytes);
-                vm_cfg.initrd = Some(initrd);
-                vm_cfg.cmdline = Some(cmdline);
-                vm_cfg.memory_mib = config.memory_mib.max(64);
-                vm_cfg.wasm_cache = config.wasm_cache_path.clone();
-                vm_cfg.console_sink = Some(console.into_sink());
-                vm_cfg.block.push(Box::new(disk));
-                MountedVm::V8(Arc::new(
-                    UnkernelVm::boot(vm_cfg).context("booting in-process V8 unkernel")?,
-                ))
-            }
         };
 
         if let Err(err) = console.wait(&vm, BOOT_READY_TIMEOUT) {
-            let _ = vm.stop(false);
+            let _ = vm.stop();
             return Err(err);
         }
 
@@ -788,7 +763,7 @@ impl MountedVolume {
             Ok(s) => s,
             Err(err) => {
                 let tail = console.tail();
-                let _ = vm.stop(false);
+                let _ = vm.stop();
                 return Err(err)
                     .with_context(|| format!("connecting vsock:{vsock_port}; console:\n{tail}"));
             }
@@ -1380,8 +1355,8 @@ impl MountedVolume {
         drop(st);
 
         if let Some(vm) = &self.vm {
-            vm.stop(!self.read_only).map_err(|err| {
-                log::error!("cladefs_fskit: UnkernelVm::stop failed: {err:#}");
+            vm.stop().map_err(|err| {
+                log::error!("cladefs_fskit: MountedVm::stop failed: {err:#}");
                 libc::EIO
             })?;
         }

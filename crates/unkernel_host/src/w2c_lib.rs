@@ -13,14 +13,16 @@
 //! Useful when embedding arbitrary [`BlockDisk`] callbacks (such as `CladefsCellBacking` or
 //! FSKit `FSBlockDeviceResource`) in-process without JIT / `MAP_JIT`.
 
+use crate::ExitResult;
 use crate::block::BlockDisk;
-use crate::kernel::ExitResult;
+use crate::dax::DaxDevice;
 use crate::vsock::VsockStream;
 use crate::wasi::ConsoleSink;
 use anyhow::Result;
+use std::os::fd::OwnedFd;
 use std::time::Duration;
 
-/// Configuration for booting an in-process `libunkernel_w2c.a` VM.
+/// Configuration for booting an in-process `libunkernel_w2c.a` / `libunkernel_dax_w2c.a` VM.
 pub struct W2cLibConfig {
     /// Optional runtime CPIO initramfs override.
     pub initrd: Option<Vec<u8>>,
@@ -30,8 +32,15 @@ pub struct W2cLibConfig {
     pub memory_mib: u64,
     /// Attached host block devices (`/dev/wda`, `/dev/wdb`, ...).
     pub disks: Vec<Box<dyn BlockDisk>>,
-    /// Enable `AF_VSOCK` (`kwvsock`). Defaults to `true`.
+    /// Attached host zero-copy `kwdax` devices (`/dev/kwdax0`, ...).
+    pub dax: Vec<Box<dyn DaxDevice>>,
+    /// Enable in-process `AF_VSOCK` (`kwvsock`) host multiplexer. Defaults to `true`.
+    /// Ignored when `raw_vsock_fd` is set.
     pub vsock: bool,
+    /// Optional raw framed vsock socketpair FD (4-byte LE length + 44-byte virtio_vsock_hdr +
+    /// payload) bridged directly to `kwvsock` without an in-process `VsockHost` (used by
+    /// standalone subprocess helpers such as `cladefs-unkernel-dax`).
+    pub raw_vsock_fd: Option<OwnedFd>,
     /// Optional guest console output callback.
     pub console_sink: Option<ConsoleSink>,
 }
@@ -43,7 +52,9 @@ impl W2cLibConfig {
             cmdline: None,
             memory_mib: 128,
             disks: Vec::new(),
+            dax: Vec::new(),
             vsock: true,
+            raw_vsock_fd: None,
             console_sink: None,
         }
     }
@@ -63,20 +74,28 @@ pub const fn is_available() -> bool {
 #[cfg(feature = "w2c_lib")]
 mod imp {
     use super::*;
-    use crate::kernel::ExitKind;
+    use crate::ExitKind;
+    use crate::dax::{DaxHost, DaxMemory, DaxOptions, MemorySpan, apply_dax_mem_limit};
     use crate::vsock::{VSOCK_HEADER_SIZE, VsockAction, VsockHost};
+    use crate::w2c::{
+        FramedPacketReader, disable_sigpipe, encode_framed_packet, send_nosigpipe, set_nonblocking,
+    };
     use anyhow::{Context, anyhow, bail, ensure};
+    use std::cell::UnsafeCell;
     use std::collections::VecDeque;
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr::{self, NonNull};
     use std::slice;
-    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
     const KW_W2C_MAX_DISKS: usize = 16;
+    const KW_W2C_MAX_DAX_DEVS: usize = 16;
     const KW_W2C_BLK_F_RO: u32 = 1 << 0;
     const KW_W2C_BLK_F_FLUSH: u32 = 1 << 1;
     const KW_W2C_BLK_F_DISCARD: u32 = 1 << 2;
@@ -94,6 +113,7 @@ mod imp {
     const ZERO_CHUNK_BYTES: usize = 65_536;
     const MAX_GUEST_TX_PAYLOAD: usize = 64 * 1024;
     const MAX_PENDING_GUEST_TX_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_PENDING_RAW_RX_BYTES: usize = 4 * 1024 * 1024;
     const DELIVER_RETRY_DELAY: Duration = Duration::from_millis(5);
 
     #[repr(C)]
@@ -126,6 +146,41 @@ mod imp {
         on_send: Option<unsafe extern "C" fn(*mut c_void, *const u8, *const u8, u32) -> c_int>,
     }
 
+    type KwW2cDaxFaultCb = Option<unsafe extern "C" fn(*mut c_void, u64, u32, bool)>;
+
+    #[repr(C)]
+    struct KwW2cDaxInfo {
+        phys_base: u64,
+        window_len: u64,
+        disk_size: u64,
+        page_size: u32,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct KwW2cDaxOps {
+        ctx: *mut c_void,
+        info: KwW2cDaxInfo,
+        commit: Option<unsafe extern "C" fn(*mut c_void, u32) -> c_int>,
+        unmap: Option<unsafe extern "C" fn(*mut c_void, u32, u64, u64) -> c_int>,
+        maybe_reclaim: Option<unsafe extern "C" fn(*mut c_void, u32)>,
+    }
+
+    #[repr(C)]
+    struct KwW2cDaxMemCfg {
+        ram_limit: u64,
+        dax_total_size: u64,
+        state_table: *mut u8,
+        state_table_len: usize,
+        dirty_list: *mut u32,
+        dirty_count: *mut u32,
+        dirty_cap: u32,
+        fault_cb: KwW2cDaxFaultCb,
+        fault_ctx: *mut c_void,
+        fast_wp_dirty_list: bool,
+        read_only: bool,
+    }
+
     #[repr(C)]
     struct KwW2cConfig {
         mem_mib: usize,
@@ -138,10 +193,20 @@ mod imp {
         console_write: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize)>,
         console_ctx: *mut c_void,
         stdin_fd: c_int,
+        dax_devs: *const KwW2cDaxOps,
+        num_dax_devs: usize,
+        dax_total_bytes: u64,
     }
 
     unsafe extern "C" {
         fn kw_w2c_create(cfg: *const KwW2cConfig) -> *mut KwW2cVm;
+        fn kw_w2c_memory_data(
+            vm: *mut KwW2cVm,
+            ram_bytes_out: *mut u64,
+            total_bytes_out: *mut u64,
+        ) -> *mut u8;
+        fn kw_w2c_dax_attach(vm: *mut KwW2cVm, cfg: *const KwW2cDaxMemCfg) -> c_int;
+        fn kw_w2c_dax_detach(vm: *mut KwW2cVm);
         fn kw_w2c_destroy(vm: *mut KwW2cVm);
         fn kw_w2c_run(vm: *mut KwW2cVm) -> c_int;
         fn kw_w2c_vsock_deliver(vm: *mut KwW2cVm, pkt: *const u8, len: u32) -> c_int;
@@ -569,13 +634,355 @@ mod imp {
         }));
     }
 
+    struct RawVsockTxState {
+        pkts: VecDeque<Vec<u8>>,
+        bytes: usize,
+        throttled: bool,
+        closed: bool,
+    }
+
+    struct RawVsockTxQueue {
+        wake_wr: OwnedFd,
+        state: Mutex<RawVsockTxState>,
+    }
+
+    impl RawVsockTxQueue {
+        fn new(wake_wr: OwnedFd) -> Arc<Self> {
+            Arc::new(Self {
+                wake_wr,
+                state: Mutex::new(RawVsockTxState {
+                    pkts: VecDeque::new(),
+                    bytes: 0,
+                    throttled: false,
+                    closed: false,
+                }),
+            })
+        }
+
+        fn push_guest_packet(&self, hdr: [u8; VSOCK_HEADER_SIZE], payload: &[u8]) -> c_int {
+            let mut raw = Vec::with_capacity(VSOCK_HEADER_SIZE.saturating_add(payload.len()));
+            raw.extend_from_slice(&hdr);
+            raw.extend_from_slice(payload);
+            let Some(framed) = encode_framed_packet(&raw) else {
+                return -KW_EINVAL;
+            };
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return -KW_EIO;
+            }
+            if st.bytes.saturating_add(framed.len()) > MAX_PENDING_GUEST_TX_BYTES {
+                st.throttled = true;
+                return -KW_EAGAIN;
+            }
+            st.bytes = st.bytes.saturating_add(framed.len());
+            st.pkts.push_back(framed);
+            drop(st);
+            self.signal_wake();
+            0
+        }
+
+        fn drain_into(&self, out: &mut VecDeque<Vec<u8>>) -> (bool, bool) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut drained: usize = 0;
+            while let Some(p) = st.pkts.pop_front() {
+                drained = drained.saturating_add(p.len());
+                out.push_back(p);
+            }
+            st.bytes = st.bytes.saturating_sub(drained);
+            let resume_guest_tx = st.throttled && st.bytes < MAX_PENDING_GUEST_TX_BYTES / 2;
+            if resume_guest_tx {
+                st.throttled = false;
+            }
+            (st.closed, resume_guest_tx)
+        }
+
+        fn close(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            st.pkts.clear();
+            st.bytes = 0;
+            drop(st);
+            self.signal_wake();
+        }
+
+        fn signal_wake(&self) {
+            let b = [1u8; 1];
+            let _ = send_nosigpipe(self.wake_wr.as_raw_fd(), &b);
+        }
+    }
+
+    unsafe extern "C" fn raw_vsock_on_send_cb(
+        ctx: *mut c_void,
+        hdr44: *const u8,
+        data: *const u8,
+        len: u32,
+    ) -> c_int {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if ctx.is_null() || hdr44.is_null() || (data.is_null() && len > 0) {
+                return -KW_EINVAL;
+            }
+            let Ok(payload_len) = usize::try_from(len) else {
+                return -KW_EINVAL;
+            };
+            if payload_len > MAX_GUEST_TX_PAYLOAD {
+                return -KW_EINVAL;
+            }
+            // SAFETY: `ctx` points to a live `RawVsockTxQueue`; `hdr44`/`data` are validated.
+            let queue = unsafe { &*ctx.cast::<RawVsockTxQueue>() };
+            let mut hdr = [0u8; VSOCK_HEADER_SIZE];
+            hdr.copy_from_slice(unsafe { slice::from_raw_parts(hdr44, VSOCK_HEADER_SIZE) });
+            let payload = if payload_len == 0 {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(data, payload_len) }
+            };
+            queue.push_guest_packet(hdr, payload)
+        }));
+        res.unwrap_or(-KW_EIO)
+    }
+
+    fn create_wake_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [-1i32; 2];
+        // SAFETY: `fds` is a 2-element `c_int` array.
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Both descriptors were freshly created by `socketpair`.
+        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [rd.as_raw_fd(), wr.as_raw_fd()] {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            disable_sigpipe(fd)?;
+            set_nonblocking(fd)?;
+        }
+        Ok((rd, wr))
+    }
+
+    fn run_raw_vsock_bridge(
+        raw_fd: OwnedFd,
+        wake_rd: OwnedFd,
+        tx_queue: Arc<RawVsockTxQueue>,
+        vm_ptr: Arc<LiveVmPtr>,
+    ) {
+        let _ = disable_sigpipe(raw_fd.as_raw_fd());
+        let _ = set_nonblocking(raw_fd.as_raw_fd());
+
+        let mut decoder = FramedPacketReader::new();
+        let mut decoded_batch: Vec<Vec<u8>> = Vec::new();
+        let mut rx_pending: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut rx_pending_bytes: usize = 0;
+        let mut tx_wire: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut tx_head_off: usize = 0;
+        let mut read_buf = [0u8; 64 * 1024];
+        let mut wake_buf = [0u8; 64];
+        let mut peer_closed = false;
+
+        loop {
+            let (closed, resume_guest_tx) = tx_queue.drain_into(&mut tx_wire);
+            if resume_guest_tx {
+                vm_ptr.notify_vsock();
+            }
+            if closed {
+                break;
+            }
+
+            // Deliver queued host -> guest packets via peek-then-pop with retry on ring full.
+            let mut retry_deliver = false;
+            while let Some(pkt) = rx_pending.front() {
+                if vm_ptr.deliver_vsock(pkt) {
+                    if let Some(popped) = rx_pending.pop_front() {
+                        rx_pending_bytes = rx_pending_bytes.saturating_sub(popped.len());
+                    }
+                } else {
+                    if !vm_ptr.is_live() {
+                        tx_queue.close();
+                        return;
+                    }
+                    retry_deliver = true;
+                    break;
+                }
+            }
+
+            // Flush guest -> host framed packets to the socketpair without raising SIGPIPE.
+            while let Some(front) = tx_wire.front() {
+                let slice = &front[tx_head_off..];
+                let n = send_nosigpipe(raw_fd.as_raw_fd(), slice);
+                if n > 0 {
+                    tx_head_off = tx_head_off.saturating_add(n as usize);
+                    if tx_head_off >= front.len() {
+                        tx_wire.pop_front();
+                        tx_head_off = 0;
+                    }
+                } else if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    peer_closed = true;
+                    break;
+                } else {
+                    peer_closed = true;
+                    break;
+                }
+            }
+            if peer_closed {
+                vm_ptr.request_stop();
+                break;
+            }
+
+            let mut ev_raw = 0i16;
+            if rx_pending_bytes < MAX_PENDING_RAW_RX_BYTES {
+                ev_raw |= libc::POLLIN;
+            }
+            if !tx_wire.is_empty() {
+                ev_raw |= libc::POLLOUT;
+            }
+            let mut pfds = [
+                libc::pollfd { fd: raw_fd.as_raw_fd(), events: ev_raw, revents: 0 },
+                libc::pollfd { fd: wake_rd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            let timeout_ms: c_int = if retry_deliver { 5 } else { 250 };
+            // SAFETY: `pfds` points to 2 valid `pollfd` entries.
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                loop {
+                    let r = unsafe {
+                        libc::read(wake_rd.as_raw_fd(), wake_buf.as_mut_ptr().cast(), wake_buf.len())
+                    };
+                    if r <= 0 {
+                        break;
+                    }
+                }
+            }
+
+            if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                vm_ptr.request_stop();
+                break;
+            }
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0
+                && rx_pending_bytes < MAX_PENDING_RAW_RX_BYTES
+            {
+                loop {
+                    let r = unsafe {
+                        libc::read(raw_fd.as_raw_fd(), read_buf.as_mut_ptr().cast(), read_buf.len())
+                    };
+                    if r > 0 {
+                        decoded_batch.clear();
+                        if decoder.feed(&read_buf[..r as usize], &mut decoded_batch).is_err() {
+                            peer_closed = true;
+                            break;
+                        }
+                        for pkt in decoded_batch.drain(..) {
+                            rx_pending_bytes = rx_pending_bytes.saturating_add(pkt.len());
+                            rx_pending.push_back(pkt);
+                        }
+                        if rx_pending_bytes >= MAX_PENDING_RAW_RX_BYTES {
+                            break;
+                        }
+                    } else if r == 0 {
+                        peer_closed = true;
+                        break;
+                    } else {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.kind() == io::ErrorKind::WouldBlock {
+                            break;
+                        }
+                        peer_closed = true;
+                        break;
+                    }
+                }
+            }
+            if peer_closed {
+                vm_ptr.request_stop();
+                break;
+            }
+        }
+        tx_queue.close();
+    }
+
+    struct DaxVmContext {
+        // SAFETY: All `kwdax` callbacks (`commit`, `unmap`, `maybe_reclaim`) execute strictly on
+        // the VM thread while `kw_w2c_run` is active, never concurrently with each other.
+        host: UnsafeCell<DaxHost>,
+        mem: OnceLock<DaxMemory>,
+    }
+
+    unsafe extern "C" fn dax_commit_cb(ctx: *mut c_void, idx: u32) -> c_int {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if ctx.is_null() {
+                return -KW_EIO;
+            }
+            // SAFETY: `ctx` points to the pinned `DaxVmContext` owned by the VM thread.
+            let vm_ctx = unsafe { &*ctx.cast::<DaxVmContext>() };
+            let Some(mem) = vm_ctx.mem.get() else {
+                return -KW_EIO;
+            };
+            // SAFETY: Only the VM thread invokes `kwdax` callbacks during `kw_w2c_run`.
+            let host = unsafe { &mut *vm_ctx.host.get() };
+            host.driver_commit(mem, idx)
+        }));
+        res.unwrap_or(-KW_EIO)
+    }
+
+    unsafe extern "C" fn dax_unmap_cb(ctx: *mut c_void, idx: u32, off: u64, len: u64) -> c_int {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if ctx.is_null() {
+                return -KW_EIO;
+            }
+            // SAFETY: `ctx` points to the pinned `DaxVmContext` owned by the VM thread.
+            let vm_ctx = unsafe { &*ctx.cast::<DaxVmContext>() };
+            let Some(mem) = vm_ctx.mem.get() else {
+                return -KW_EIO;
+            };
+            // SAFETY: Only the VM thread invokes `kwdax` callbacks during `kw_w2c_run`.
+            let host = unsafe { &mut *vm_ctx.host.get() };
+            host.driver_unmap(mem, idx, off, len)
+        }));
+        res.unwrap_or(-KW_EIO)
+    }
+
+    unsafe extern "C" fn dax_maybe_reclaim_cb(ctx: *mut c_void, _idx: u32) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if ctx.is_null() {
+                return;
+            }
+            // SAFETY: `ctx` points to the pinned `DaxVmContext` owned by the VM thread.
+            let vm_ctx = unsafe { &*ctx.cast::<DaxVmContext>() };
+            let Some(mem) = vm_ctx.mem.get() else {
+                return;
+            };
+            // SAFETY: Only the VM thread invokes `kwdax` callbacks during `kw_w2c_run`.
+            let host = unsafe { &mut *vm_ctx.host.get() };
+            if let Err(err) = host.maybe_reclaim_all(mem) {
+                log::warn!("unkernel_host: kwdax maybe_reclaim failed: {err:#}");
+            }
+        }));
+    }
+
     struct ExitSignal {
         state: Mutex<Option<ExitResult>>,
+        cv: Condvar,
     }
 
     impl ExitSignal {
         fn new() -> Arc<Self> {
-            Arc::new(Self { state: Mutex::new(None) })
+            Arc::new(Self { state: Mutex::new(None), cv: Condvar::new() })
         }
 
         fn get(&self) -> Option<ExitResult> {
@@ -586,31 +993,66 @@ mod imp {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if g.is_none() {
                 *g = Some(res);
+                self.cv.notify_all();
+            }
+        }
+
+        fn wait(&self) -> ExitResult {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(ref res) = *g {
+                    return res.clone();
+                }
+                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
             }
         }
     }
 
-    /// Live in-process `libunkernel_w2c.a` VM running on a dedicated OS thread.
+    enum VsockTransport {
+        InProcess(Arc<LibVsockQueue>),
+        RawFd(Arc<RawVsockTxQueue>),
+    }
+
+    /// Live in-process `libunkernel_w2c.a` / `libunkernel_dax_w2c.a` VM running on a dedicated OS
+    /// thread.
     pub struct W2cLibVm {
         vm_ptr: Arc<LiveVmPtr>,
-        vsock_queue: Option<Arc<LibVsockQueue>>,
+        vsock_transport: Option<VsockTransport>,
         exit_signal: Arc<ExitSignal>,
         vsock_thread: Mutex<Option<JoinHandle<()>>>,
         thread: Mutex<Option<JoinHandle<()>>>,
     }
 
     impl W2cLibVm {
-        pub fn boot(config: W2cLibConfig) -> Result<Self> {
+        pub fn boot(mut config: W2cLibConfig) -> Result<Self> {
             ensure!(
                 config.disks.len() <= KW_W2C_MAX_DISKS,
                 "too many disks ({} > {KW_W2C_MAX_DISKS})",
                 config.disks.len()
             );
+            ensure!(
+                config.dax.len() <= KW_W2C_MAX_DAX_DEVS,
+                "too many DAX devices ({} > {KW_W2C_MAX_DAX_DEVS})",
+                config.dax.len()
+            );
 
             let vm_ptr = LiveVmPtr::new();
             let exit_signal = ExitSignal::new();
 
-            let (vsock_queue, vsock_thread) = if config.vsock {
+            let (vsock_transport, vsock_thread) = if let Some(raw_fd) = config.raw_vsock_fd.take() {
+                let (wake_rd, wake_wr) =
+                    create_wake_socketpair().context("creating raw vsock wake socketpair")?;
+                let tx_q = RawVsockTxQueue::new(wake_wr);
+                let q_thread = Arc::clone(&tx_q);
+                let vm_thread = Arc::clone(&vm_ptr);
+                let bridge = thread::Builder::new()
+                    .name("cladefs-w2c-raw-vsock".into())
+                    .spawn(move || {
+                        run_raw_vsock_bridge(raw_fd, wake_rd, q_thread, vm_thread);
+                    })
+                    .context("spawning cladefs-w2c-raw-vsock thread")?;
+                (Some(VsockTransport::RawFd(tx_q)), Some(bridge))
+            } else if config.vsock {
                 let queue = LibVsockQueue::new();
                 let q_pump = Arc::clone(&queue);
                 let vm_pump = Arc::clone(&vm_ptr);
@@ -621,14 +1063,18 @@ mod imp {
                         run_w2c_lib_vsock_pump(q_pump, vm_pump);
                     })
                     .context("spawning cladefs-w2c-lib-vsock thread")?;
-                (Some(queue), Some(pump))
+                (Some(VsockTransport::InProcess(queue)), Some(pump))
             } else {
                 (None, None)
             };
 
             let (boot_tx, boot_rx) = mpsc::channel::<Result<()>>();
             let vm_ptr_t = Arc::clone(&vm_ptr);
-            let vsock_t = vsock_queue.clone();
+            let vsock_t = match &vsock_transport {
+                Some(VsockTransport::InProcess(q)) => Some(VsockTransport::InProcess(Arc::clone(q))),
+                Some(VsockTransport::RawFd(q)) => Some(VsockTransport::RawFd(Arc::clone(q))),
+                None => None,
+            };
             let exit_t = Arc::clone(&exit_signal);
 
             // Dedicated thread owns the `kw_w2c_vm_t` lifecycle (outside madsim simulation).
@@ -642,15 +1088,13 @@ mod imp {
             match boot_rx.recv() {
                 Ok(Ok(())) => Ok(Self {
                     vm_ptr,
-                    vsock_queue,
+                    vsock_transport,
                     exit_signal,
                     vsock_thread: Mutex::new(vsock_thread),
                     thread: Mutex::new(Some(handle)),
                 }),
                 Ok(Err(err)) => {
-                    if let Some(q) = &vsock_queue {
-                        q.push(LibVsockEvent::Stop);
-                    }
+                    stop_transport(&vsock_transport);
                     if let Some(p) = vsock_thread {
                         let _ = p.join();
                     }
@@ -658,9 +1102,7 @@ mod imp {
                     Err(err)
                 }
                 Err(_) => {
-                    if let Some(q) = &vsock_queue {
-                        q.push(LibVsockEvent::Stop);
-                    }
+                    stop_transport(&vsock_transport);
                     if let Some(p) = vsock_thread {
                         let _ = p.join();
                     }
@@ -674,12 +1116,25 @@ mod imp {
             self.exit_signal.get()
         }
 
+        /// Blocks until the VM exits and joins its background threads.
+        pub fn wait(&self) -> ExitResult {
+            let res = self.exit_signal.wait();
+            if let Some(h) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = h.join();
+            }
+            if let Some(h) = self.vsock_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = h.join();
+            }
+            res
+        }
+
         pub fn connect_vsock(&self, port: u32, timeout: Duration) -> Result<VsockStream> {
             if let Some(ex) = self.exit_result() {
                 bail!("w2c_lib VM already exited ({:?}: {})", ex.kind, ex.reason);
             }
-            let queue =
-                self.vsock_queue.as_ref().ok_or_else(|| anyhow!("vsock disabled on W2cLibVm"))?;
+            let Some(VsockTransport::InProcess(queue)) = &self.vsock_transport else {
+                bail!("in-process vsock multiplexer disabled on W2cLibVm");
+            };
             let (tx, rx) = mpsc::channel();
             queue.push(LibVsockEvent::Connect { port, timeout, reply: tx });
             match rx.recv_timeout(timeout.saturating_add(Duration::from_secs(1))) {
@@ -690,9 +1145,7 @@ mod imp {
         }
 
         pub fn stop(&self) -> Result<Option<ExitResult>> {
-            if let Some(q) = &self.vsock_queue {
-                q.push(LibVsockEvent::Stop);
-            }
+            stop_transport(&self.vsock_transport);
             if self.exit_signal.get().is_none() {
                 self.vm_ptr.request_stop();
             }
@@ -706,6 +1159,14 @@ mod imp {
         }
     }
 
+    fn stop_transport(transport: &Option<VsockTransport>) {
+        match transport {
+            Some(VsockTransport::InProcess(q)) => q.push(LibVsockEvent::Stop),
+            Some(VsockTransport::RawFd(q)) => q.close(),
+            None => {}
+        }
+    }
+
     impl Drop for W2cLibVm {
         fn drop(&mut self) {
             let _ = self.stop();
@@ -715,11 +1176,50 @@ mod imp {
     fn run_w2c_lib_thread(
         config: W2cLibConfig,
         vm_ptr: Arc<LiveVmPtr>,
-        vsock_queue: Option<Arc<LibVsockQueue>>,
+        vsock_transport: Option<VsockTransport>,
         exit_signal: Arc<ExitSignal>,
         boot_tx: mpsc::Sender<Result<()>>,
     ) {
-        let cmdline_c = match config.cmdline {
+        let mem_mib = config.memory_mib.max(64);
+        let ram_bytes = mem_mib.saturating_mul(1024 * 1024);
+
+        let dax_host = match DaxHost::new(config.dax) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = boot_tx.send(Err(e));
+                return;
+            }
+        };
+        let dax_enabled = dax_host.enabled();
+        let dax_total_bytes = if dax_enabled {
+            match dax_host.required_bytes(ram_bytes) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = boot_tx.send(Err(e));
+                    return;
+                }
+            }
+        } else {
+            0
+        };
+
+        let effective_cmdline = if dax_enabled {
+            let base = config
+                .cmdline
+                .as_deref()
+                .unwrap_or("console=hvc0 earlycon=hvc0 loglevel=3 quiet");
+            match apply_dax_mem_limit(base, ram_bytes) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let _ = boot_tx.send(Err(e));
+                    return;
+                }
+            }
+        } else {
+            config.cmdline
+        };
+
+        let cmdline_c = match effective_cmdline {
             Some(ref s) => match CString::new(s.as_str()) {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -751,17 +1251,42 @@ mod imp {
             });
         }
 
-        let vsock_ops = vsock_queue.as_ref().map(|q| KwW2cVsockOps {
-            ctx: Arc::as_ptr(q).cast_mut().cast::<c_void>(),
-            on_init: Some(vsock_on_init_cb),
-            on_send: Some(vsock_on_send_cb),
+        let dax_infos = dax_host.entry_infos();
+        let dax_ctx = Box::new(DaxVmContext {
+            host: UnsafeCell::new(dax_host),
+            mem: OnceLock::new(),
         });
+        let dax_ctx_ptr = ptr::from_ref::<DaxVmContext>(dax_ctx.as_ref()).cast_mut().cast::<c_void>();
+        let mut dax_ops: Vec<KwW2cDaxOps> = Vec::with_capacity(dax_infos.len());
+        for (phys_base, window_len, disk_size, page_size, flags) in dax_infos {
+            dax_ops.push(KwW2cDaxOps {
+                ctx: dax_ctx_ptr,
+                info: KwW2cDaxInfo { phys_base, window_len, disk_size, page_size, flags },
+                commit: Some(dax_commit_cb),
+                unmap: Some(dax_unmap_cb),
+                maybe_reclaim: Some(dax_maybe_reclaim_cb),
+            });
+        }
+
+        let vsock_ops = match &vsock_transport {
+            Some(VsockTransport::InProcess(q)) => Some(KwW2cVsockOps {
+                ctx: Arc::as_ptr(q).cast_mut().cast::<c_void>(),
+                on_init: Some(vsock_on_init_cb),
+                on_send: Some(vsock_on_send_cb),
+            }),
+            Some(VsockTransport::RawFd(q)) => Some(KwW2cVsockOps {
+                ctx: Arc::as_ptr(q).cast_mut().cast::<c_void>(),
+                on_init: None,
+                on_send: Some(raw_vsock_on_send_cb),
+            }),
+            None => None,
+        };
 
         let console_box = config.console_sink.map(Box::new);
         let initrd = config.initrd;
 
         let cfg = KwW2cConfig {
-            mem_mib: config.memory_mib.max(64) as usize,
+            mem_mib: mem_mib as usize,
             cmdline: cmdline_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
             initrd: initrd.as_ref().map_or(ptr::null(), Vec::as_ptr),
             initrd_len: initrd.as_ref().map_or(0, Vec::len),
@@ -773,6 +1298,9 @@ mod imp {
                 ptr::from_ref::<ConsoleSink>(b.as_ref()).cast_mut().cast()
             }),
             stdin_fd: -1,
+            dax_devs: if dax_ops.is_empty() { ptr::null() } else { dax_ops.as_ptr() },
+            num_dax_devs: dax_ops.len(),
+            dax_total_bytes,
         };
 
         // SAFETY: All pointers in `cfg` remain valid for the duration of `kw_w2c_run` and until
@@ -782,6 +1310,64 @@ mod imp {
             let _ = boot_tx.send(Err(anyhow!("kw_w2c_create returned NULL")));
             return;
         };
+
+        if dax_enabled {
+            let mut ram_out: u64 = 0;
+            let mut total_out: u64 = 0;
+            // SAFETY: `nn_vm` was just created and is exclusively owned here.
+            let mem_data = unsafe { kw_w2c_memory_data(nn_vm.as_ptr(), &mut ram_out, &mut total_out) };
+            if mem_data.is_null() {
+                unsafe { kw_w2c_destroy(nn_vm.as_ptr()) };
+                let _ = boot_tx.send(Err(anyhow!("kw_w2c_memory_data returned NULL")));
+                return;
+            }
+            let span = MemorySpan {
+                data: mem_data,
+                byte_length: ram_out as usize,
+                byte_capacity: total_out as usize,
+                is_memory64: true,
+                is_shared: false,
+            };
+            let vm_addr = nn_vm.as_ptr() as usize;
+            let attach_hook = Arc::new(move |opts: &DaxOptions| -> Result<()> {
+                let c_cfg = KwW2cDaxMemCfg {
+                    ram_limit: opts.ram_limit,
+                    dax_total_size: opts.dax_total_size,
+                    state_table: opts.state_table,
+                    state_table_len: opts.state_table_len,
+                    dirty_list: opts.dirty_list,
+                    dirty_count: opts.dirty_count.cast::<AtomicU32>().cast_mut().cast::<u32>(),
+                    dirty_cap: opts.dirty_cap,
+                    fault_cb: opts.fault_cb,
+                    fault_ctx: opts.fault_ctx,
+                    fast_wp_dirty_list: opts.fast_wp_dirty_list,
+                    read_only: opts.read_only,
+                };
+                // SAFETY: `vm_addr` is `nn_vm` which stays alive until `kw_w2c_destroy` below.
+                let rc = unsafe { kw_w2c_dax_attach(vm_addr as *mut KwW2cVm, &c_cfg) };
+                ensure!(
+                    rc == 0,
+                    "kw_w2c_dax_attach failed (binary built without -DWASM_RT_DAX=1 or invalid layout)"
+                );
+                Ok(())
+            });
+            let detach_hook = Arc::new(move || {
+                // SAFETY: `vm_addr` is `nn_vm` which stays alive until `kw_w2c_destroy` below.
+                unsafe { kw_w2c_dax_detach(vm_addr as *mut KwW2cVm) };
+            });
+            let dax_mem = DaxMemory::new(span, Some(attach_hook), Some(detach_hook));
+            let _ = dax_ctx.mem.set(dax_mem);
+            let mem_ref = dax_ctx.mem.get().expect("just set");
+            // SAFETY: Single-threaded on VM thread before `kw_w2c_run`.
+            let attach_res = unsafe { (*dax_ctx.host.get()).attach_all(mem_ref, ram_out) };
+            if let Err(err) = attach_res {
+                let _ = unsafe { (*dax_ctx.host.get()).close_all(mem_ref, false) };
+                mem_ref.detach_dax();
+                unsafe { kw_w2c_destroy(nn_vm.as_ptr()) };
+                let _ = boot_tx.send(Err(err));
+                return;
+            }
+        }
 
         vm_ptr.set(nn_vm);
         let _ = boot_tx.send(Ok(()));
@@ -795,12 +1381,20 @@ mod imp {
             0
         };
 
+        // Detach DAX devices while the linear-memory reservation is still mapped.
+        if let Some(mem_ref) = dax_ctx.mem.get() {
+            let commit_dirty = rc == 0 || rc == KW_W2C_ERR_STOPPED;
+            // SAFETY: `kw_w2c_run` has returned, so no further guest callbacks can fire.
+            if let Err(err) = unsafe { (*dax_ctx.host.get()).close_all(mem_ref, commit_dirty) } {
+                log::error!("unkernel_host: DAX close_all failed: {err:#}");
+            }
+            mem_ref.detach_dax();
+        }
+
         // Clear the shared handle under the lock before freeing `kw_w2c_vm_t` so no concurrent
         // `kw_w2c_vsock_deliver` / `kw_w2c_request_stop` can race with `kw_w2c_destroy`.
         let to_destroy = vm_ptr.take();
-        if let Some(q) = &vsock_queue {
-            q.push(LibVsockEvent::Stop);
-        }
+        stop_transport(&vsock_transport);
         if let Some(vm) = to_destroy {
             // SAFETY: Exclusive owner after `vm_ptr.take()` returned `Some`.
             unsafe { kw_w2c_destroy(vm.as_ptr()) };
@@ -834,6 +1428,7 @@ mod imp {
 #[cfg(not(feature = "w2c_lib"))]
 mod imp {
     use super::*;
+    use crate::ExitKind;
     use anyhow::bail;
 
     /// Stub handle when `feature = "w2c_lib"` (`libunkernel_w2c.a`) is not linked in this build.
@@ -842,12 +1437,20 @@ mod imp {
     impl W2cLibVm {
         pub fn boot(_config: W2cLibConfig) -> Result<Self> {
             bail!(
-                "in-process libunkernel_w2c.a is not linked in this build (use W2cProcessVm with unkernel-fs-hardened or rebuild with --config=w2c)"
+                "in-process libunkernel_w2c.a is not linked in this build (use W2cProcessVm with unkernel-fs-hardened or cladefs-unkernel-dax)"
             )
         }
 
         pub fn exit_result(&self) -> Option<ExitResult> {
             None
+        }
+
+        pub fn wait(&self) -> ExitResult {
+            ExitResult {
+                code: 255,
+                kind: ExitKind::Fatal,
+                reason: "w2c_lib is not linked in this build".into(),
+            }
         }
 
         pub fn connect_vsock(&self, _port: u32, _timeout: Duration) -> Result<VsockStream> {

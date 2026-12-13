@@ -1,9 +1,8 @@
 # CladeFS for macOS (Standalone FSKit + Hardened AOT `wasm2c` Unkernel)
 
 Standalone macOS `.app` bundling an FSKit `UnaryFileSystemExtension` (`CladeFSExtension.appex`)
-that mounts Linux disk images (`ext4`, `xfs`, plus optional V8 fallback for `erofs`, `vfat`,
-`exfat`, `squashfs`, `NTFS`) and `cladefs` `Kind::Disk` cells via `unkernel` + `cladefs-lisafsd`
-(PID 1).
+that mounts Linux disk images (`ext4`, `xfs`) and `cladefs` `Kind::Disk` cells via `rekernel` /
+`unkernel` (`wasm2c` AOT) + `cladefs-lisafsd` (PID 1) with zero V8 and zero Node.js.
 
 ## Architecture
 
@@ -11,17 +10,14 @@ that mounts Linux disk images (`ext4`, `xfs`, plus optional V8 fallback for `ero
   - For local `ext4` and `xfs` disk images, spawns one hardened AOT `wasm2c` helper process per
     mount (`unkernel-fs-hardened --blk-fd FD[:ro] --vsock-fd FD --initrd /dev/fd/N [--sandbox]`)
     providing two-layer defense-in-depth (Wasm64 bounds + hardened Linux 7.3.8 kernel inside an
-    OS-sandboxed process), zero JIT / `MAP_JIT`, ~25–30 ms cold boots without a V8 cache, and
+    OS-sandboxed process), zero JIT / `MAP_JIT`, ~25–30 ms cold boots with zero V8/Node.js, and
     clean GPL-2.0 process separation from BSD-3-Clause `libcladefs_fskit.dylib`.
-  - Optionally links `libunkernel_w2c.a` (`--config=w2c` / `w2c_lib`) or legacy V8 (`--config=v8` /
-    `unkernel.wasm`) for callback/cell backings (`CallbackBacking`, `CladefsCellBacking`) and
-    non-ext4/XFS filesystems.
   - Synthesizes a minimal PID-1 `newc` CPIO initramfs containing `cladefs-lisafsd --init-dev /dev/wda`,
     passed over an unlinked anonymous FD (`/dev/fd/N`), and cleanly unmounts via
     `MID_INTERNAL_SHUTDOWN`.
   - Translates Linux wire flags/errnos and maps macOS xattrs into Linux's `user.*` namespace.
 - **`macos/CladeFS`**: SwiftUI host app + FSKit `.appex`
-  - Bundles `unkernel-fs-hardened` (and optional `unkernel.wasm`) plus static aarch64
+  - Bundles `unkernel-fs-hardened` plus static aarch64
     `cladefs-lisafsd` inside `CladeFSExtension.appex/Contents/Resources/`.
   - Declares `FSShortName = cladefs`, `FSSupportsPathURLs`, and `FSSupportsGenericURLs` (`cladefs://`).
 
@@ -31,8 +27,8 @@ that mounts Linux disk images (`ext4`, `xfs`, plus optional V8 fallback for `ero
 ./macos/CladeFS/scripts/build-app.sh
 # Or build a Developer ID signed + Apple notarized DMG/zip distribution:
 ./macos/CladeFS/scripts/release-macos.py --team D9G32AG3E5 --notary-profile pablo-notary
-# Or point at a locally built kernel (e.g. from //gpl:unkernel-vmlinux-dax):
-UNKERNEL_WASM=/path/to/unkernel.wasm ./macos/CladeFS/scripts/build-app.sh
+# Or point at a prebuilt unkernel-fs-hardened binary:
+UNKERNEL_W2C_BIN=/path/to/unkernel-fs-hardened ./macos/CladeFS/scripts/build-app.sh
 ```
 
 > **Signing** requires the FSKit Mounter capability for the host app
