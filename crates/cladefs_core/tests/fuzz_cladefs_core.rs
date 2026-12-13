@@ -459,7 +459,7 @@ fn fuzz_protocol_and_evidence() {
         let mut read_out = vec![0u8; c.usize_below(256)];
         cfg_space.read(c.u64(), &mut read_out);
 
-        // Exercise boot read-evidence recording + prediction scoring with bounded read lengths.
+        // Exercise boot read-evidence recording + prediction scoring across unbounded u64 lengths.
         let own = c.u64() % 4;
         let most_units = c.usize_below(64);
         let n_reads = c.usize_below(16);
@@ -467,7 +467,7 @@ fn fuzz_protocol_and_evidence() {
         for _ in 0..n_reads {
             let ext = ExtentId { cell: c.u64() % 4, sequence: c.u64() % 8 };
             let off = c.u64();
-            let rlen = c.u64() % (8 << 20);
+            let rlen = c.u64();
             reads.push((ext, off, rlen));
         }
         let n_logical = c.usize_below(16);
