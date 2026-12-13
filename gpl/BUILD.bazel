@@ -22,27 +22,43 @@ load(
 
 package(default_visibility = ["//visibility:public"])
 
+# Note: `gpl/rekernel` has nested submodules (`unkernel`, `wabt`). Use `allow_empty = True` on
+# globs so `bazel query` (e.g. `scripts/check-subsystem-verification.py` in CI jobs without
+# recursive submodule checkout) loads `//gpl` cleanly; building any manual target still fails hard
+# on missing `rekernel/unkernel/include/kw_emu.h` or empty inputs if submodules are uninitialized.
 filegroup(
     name = "unkernel_llvm_patches",
-    srcs = glob(["rekernel/unkernel/kernel/patches/llvm/*.patch"]),
+    srcs = glob(
+        ["rekernel/unkernel/kernel/patches/llvm/*.patch"],
+        allow_empty = True,
+    ),
 )
 
 filegroup(
     name = "unkernel_linux_patches",
-    srcs = glob([
-        "rekernel/unkernel/kernel/patches/linux/series",
-        "rekernel/unkernel/kernel/patches/linux/*.patch",
-    ]),
+    srcs = glob(
+        [
+            "rekernel/unkernel/kernel/patches/linux/series",
+            "rekernel/unkernel/kernel/patches/linux/*.patch",
+        ],
+        allow_empty = True,
+    ),
 )
 
 filegroup(
     name = "cladefs_unkernel_patches",
-    srcs = glob(["patches/*.patch"], allow_empty = True),
+    srcs = glob(
+        ["patches/*.patch"],
+        allow_empty = True,
+    ),
 )
 
 filegroup(
     name = "unkernel_fake_llvm",
-    srcs = glob(["rekernel/unkernel/kernel/tools/fake-llvm/*"]),
+    srcs = glob(
+        ["rekernel/unkernel/kernel/tools/fake-llvm/*"],
+        allow_empty = True,
+    ),
 )
 
 filegroup(
@@ -55,6 +71,7 @@ filegroup(
             "rekernel/unkernel/src/**",
             "rekernel/unkernel/test/guest/**",
         ],
+        allow_empty = True,
         exclude = [
             "rekernel/unkernel/vendor/**",
             "rekernel/unkernel/zig-out/**",
@@ -76,6 +93,7 @@ filegroup(
             "rekernel/wabt/third_party/picosha2/**",
             "rekernel/wabt/third_party/simde/**",
         ],
+        allow_empty = True,
         exclude = [
             "**/.git",
             "**/.git/**",
@@ -94,6 +112,7 @@ filegroup(
             "rekernel/wabt/wasm2c/**",
             "rekernel/wabt/third_party/simde/simde/**",
         ],
+        allow_empty = True,
         exclude = ["**/.git"],
     ),
 )
