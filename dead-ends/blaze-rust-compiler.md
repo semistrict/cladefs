@@ -1,0 +1,23 @@
+# Indexable Blaze as a fast incremental Rust check/test loop
+
+**Tried:** 2026-12-13, PR #91 (`t3/evaluate-blaze-support`), `scripts/blaze.sh` and `.github/workflows/blaze.yml` across Hotbed `x86_64-unknown-linux-gnu` (`ubu1`, `vultr-cdg-9cd1`), GitHub `ubuntu-24.04-arm` (runs 49155853869, 49157161390, 49160865642), and GitHub `macos-15`.
+**Idea:** `indexable-inc/blaze` is a clean-slate, per-item incremental Rust compiler and test runner targeting sub-second edit-check-test loops without `rustc` or LLVM. Offering optional support alongside Bazel could speed up Rust iteration on cladefs's 45-crate workspace.
+**Result:** Tested on all three platforms; none can check or test cladefs's core crates today:
+
+- **`x86_64-unknown-linux-gnu` (all cladefs Linux CI runners and current Hotbed nodes):**
+  - No working v2 release exists: `stable`/`canary` (`v0.20261203.1`), `v0.20261205.0`, and `v0.20261208.0` ship `aarch64` only (upstream `#3407`, `#3588`, `#3403`).
+  - `v0.20261122.0` (newest release with an `x86_64` tarball) omits its bundled `toolchain/` shelf and immediately fails (`the toolchain manifest ... not there`).
+  - `v0.20261105.4` (obsolete v1 daemon) requires `FICLONE`/reflink and hard-fails on Hotbed's DAX XFS (`reflink=0`, `os error 95: Operation not supported; blaze does not copy instead`).
+  - Bootstrapping upstream `main` (`55ebc0b1`) from source via `./bootstrap.sh` on `ubu1` fails in Stage 1 on 44/50 crates (`crates/blaze-memchr/src/simd/x86.rs:211:26: unknown type '__m256i'` and `blaze-blake3`).
+  - Running `v0.20261208.0` (`aarch64`) under `qemu-aarch64` binfmt fails immediately because Blaze v2 hard-requires `io_uring_setup` (`ENOSYS` under QEMU user-mode; native Hotbed VM kernels have `CONFIG_IO_URING=y`).
+- **`aarch64-unknown-linux-gnu` (`ubuntu-24.04-arm`, Blaze `v0.20261208.0`, kernel 7.0.0 with `io_uring: ok`):**
+  - Cold `blaze check -p base32_id` took **35m 52s** (`2,151,858 ms`) and failed on Blaze's strict `unused-dependency` lint (`proptest` in `crates/base32_id/Cargo.toml`).
+  - Cold `blaze check -p formats` (after std was compiled) took **10m 31s** (`631,264 ms`) and passed (`0 errors`), emitting `blaze-code-db merkle error: duplicate ItemKey` warnings on `crates/formats/src/fingerprint.rs`. Warm `blaze check -p formats` was fast (**745 ms**).
+  - `blaze test -p formats` (27.6s) failed **0/10 tests** and **0/1 doctests** — every test exited 127 inside Blaze's Linux test sandbox (`Linux test sandbox refused: IdMap { which: "setgroups", errno: Acces }` under Ubuntu 24.04's unprivileged userns restriction).
+  - Cold `blaze check -p extent_keys` (`aws-lc-rs`/`aws-lc-sys`) was still running past **13 minutes** when the 60-minute job timed out and cancelled.
+- **`aarch64-apple-darwin` (`macos-15`):**
+  - `v0.20261203.1` (`stable`/`canary`) is broken upstream (`#3536`, missing darwin toolchain manifest).
+  - `v0.20261202.1` failed **12/12 targets** (`base32_id` 203s, full ladder >14m, 0 passing): blocked every `syn`/`proc-macro2`/`unicode-ident` proc-macro (`error[unsafe-blocked]`), panicked inside Blaze's fixed 64 MiB bump allocator (`src/native_module_compile.rs:3580: 'other' is full: 67100110 of its 67108864 bytes used`) on `cladefs_proto` and `gcs_proto`, failed `cladefs_core/build.rs` inside the build-script sandbox (`Os { code: 2, kind: NotFound }` spawning `bash scripts/build-commit.sh`), and upstream `#3378` breaks `aws-lc-sys` on macOS (`-fuse-ld=lld`).
+
+**Why it's dead:** Blaze cannot yet build or test cladefs's core crates on any supported platform: `x86_64` Linux has no working v2 release or source bootstrap; `aarch64` Linux has multi-ten-minute cold builds and fails every test on Ubuntu 24.04's userns sandbox; macOS ARM64 panics in a 64 MiB compiler arena on our proto crates and fails `cladefs_core`'s build script and `aws-lc-sys`. Even where a leaf crate (`formats`) checks warm in 745 ms, Blaze also ignores `.cargo/config.toml` `rustflags` (`-Cforce-frame-pointers=yes`, `-Clink-arg=-fuse-ld=lld`) and covers only Rust (not Bazel's C/V8/Go/TLA+/musl/Firecracker/clippy targets). Optional tooling (`scripts/blaze.sh` and manual `.github/workflows/blaze.yml`) is kept so future Blaze releases can be re-evaluated in one command.
+**Reopen if:** Upstream Blaze ships working releases with bundled toolchains for `x86_64-unknown-linux-gnu` (`#3407`/`#3588`) and `aarch64-apple-darwin` (`#3536`/`#3378`), fixes the 64 MiB `native_module_compile` arena OOM on `protox`/`tonic-build`, runs `blaze test` without failing `setgroups` on Ubuntu 24.04, and cuts cold workspace check times to practical levels. Re-test with `scripts/blaze.sh eval` or the manual `Blaze (Optional)` GitHub workflow.

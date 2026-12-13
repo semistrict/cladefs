@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Optional evaluation of Indexable Blaze (https://github.com/indexable-inc/blaze) on the two
-# Tier-1 platforms where Blaze ships working releases with bundled toolchains:
+# Optional on-demand evaluation of Indexable Blaze (https://github.com/indexable-inc/blaze) on the
+# two Tier-1 platforms where Blaze ships releases with bundled toolchains:
 # Linux ARM64 (ubuntu-24.04-arm) and macOS Apple Silicon (macos-15).
 #
-# Runs only on manual dispatch or on pull requests that touch scripts/blaze.sh or this workflow.
+# Manual dispatch only (see dead-ends/blaze-rust-compiler.md for current blockers).
 name: Blaze (Optional)
 
 on:
@@ -20,10 +20,10 @@ on:
         description: Optional space-separated crate list for scripts/blaze.sh eval
         type: string
         default: ""
-  pull_request:
-    paths:
-      - scripts/blaze.sh
-      - .github/workflows/blaze.yml
+      timeout_secs:
+        description: Per-command timeout in seconds for scripts/blaze.sh eval (default 300)
+        type: string
+        default: "300"
 
 concurrency:
   group: blaze-${{ github.ref }}
@@ -57,9 +57,10 @@ jobs:
       - name: Evaluate Blaze on cladefs crates
         env:
           EVAL_CRATES: ${{ inputs.crates }}
+          EVAL_TIMEOUT: ${{ inputs.timeout_secs }}
         run: |
+          args=(eval --timeout "${EVAL_TIMEOUT:-300}")
           if [[ -n $EVAL_CRATES ]]; then
-            scripts/blaze.sh eval --crates "$EVAL_CRATES"
-          else
-            scripts/blaze.sh eval
+            args+=(--crates "$EVAL_CRATES")
           fi
+          scripts/blaze.sh "${args[@]}"

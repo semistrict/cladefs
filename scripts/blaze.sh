@@ -181,16 +181,40 @@ PY
     fi
 }
 
+run_bounded() {
+    local timeout_secs="$1"
+    local out_file="$2"
+    shift 2
+    python3 - "$timeout_secs" "$out_file" "$@" <<'PY'
+import subprocess, sys
+timeout_secs = int(sys.argv[1])
+out_path = sys.argv[2]
+cmd = sys.argv[3:]
+with open(out_path, "wb") as f:
+    try:
+        proc = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout_secs if timeout_secs > 0 else None)
+        sys.exit(proc.returncode)
+    except subprocess.TimeoutExpired:
+        f.write(f"\nblaze.sh: command timed out after {timeout_secs}s\n".encode())
+        sys.exit(124)
+PY
+}
+
 cmd_eval() {
     local crates="base32_id formats extent_keys extent_frame block_device cladefs_proto local_cell bucket_cell cladefs_core cladefsd cladefs"
+    local timeout_secs=300
     while (($#)); do
         case "$1" in
             --crates)
                 crates="$2"
                 shift 2
                 ;;
+            --timeout)
+                timeout_secs="$2"
+                shift 2
+                ;;
             -h | --help)
-                printf 'Usage: scripts/blaze.sh eval [--crates "pkg1 pkg2 ..."]\n'
+                printf 'Usage: scripts/blaze.sh eval [--crates "pkg1 pkg2 ..."] [--timeout SECS]\n'
                 return 0
                 ;;
             *) die "unknown eval option: $1" ;;
@@ -219,7 +243,7 @@ cmd_eval() {
         printf '\n=== blaze check -p %s (cold) ===\n' "$pkg"
         t0="$(now_ms)"
         rc=0
-        "$bin" check -p "$pkg" >"$out_file" 2>&1 || rc=$?
+        run_bounded "$timeout_secs" "$out_file" "$bin" check -p "$pkg" || rc=$?
         t1="$(now_ms)"
         printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
         head -n 50 "$out_file"
@@ -233,7 +257,7 @@ cmd_eval() {
             printf -- '--- blaze check -p %s (warm) ---\n' "$pkg"
             t0="$(now_ms)"
             rc=0
-            "$bin" check -p "$pkg" >"$out_file" 2>&1 || rc=$?
+            run_bounded "$timeout_secs" "$out_file" "$bin" check -p "$pkg" || rc=$?
             t1="$(now_ms)"
             printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
             summary+=" check_warm=${rc}($((t1 - t0))ms)"
@@ -244,7 +268,7 @@ cmd_eval() {
             printf -- '--- blaze test -p %s ---\n' "$pkg"
             t0="$(now_ms)"
             rc=0
-            "$bin" test -p "$pkg" >"$out_file" 2>&1 || rc=$?
+            run_bounded "$timeout_secs" "$out_file" "$bin" test -p "$pkg" || rc=$?
             t1="$(now_ms)"
             printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
             tail -n 30 "$out_file"
@@ -264,14 +288,14 @@ cmd_eval() {
         printf '\n=== blaze check -p %s (after item edit) ===\n' "$incr_pkg"
         t0="$(now_ms)"
         rc=0
-        "$bin" check -p "$incr_pkg" >"$out_file" 2>&1 || rc=$?
+        run_bounded "$timeout_secs" "$out_file" "$bin" check -p "$incr_pkg" || rc=$?
         t1="$(now_ms)"
         printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
         local edit_check="check=${rc}($((t1 - t0))ms)"
         printf -- '--- blaze test -p %s (after item edit) ---\n' "$incr_pkg"
         t0="$(now_ms)"
         rc=0
-        "$bin" test -p "$incr_pkg" >"$out_file" 2>&1 || rc=$?
+        run_bounded "$timeout_secs" "$out_file" "$bin" test -p "$incr_pkg" || rc=$?
         t1="$(now_ms)"
         printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
         tail -n 20 "$out_file"
@@ -283,7 +307,7 @@ cmd_eval() {
     printf '\n=== blaze check (full workspace) ===\n'
     t0="$(now_ms)"
     rc=0
-    "$bin" check >"$out_file" 2>&1 || rc=$?
+    run_bounded "$timeout_secs" "$out_file" "$bin" check || rc=$?
     t1="$(now_ms)"
     printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
     head -n 80 "$out_file"
@@ -302,7 +326,8 @@ Optional Indexable Blaze wrapper for cladefs (Bazel remains the canonical build 
 Subcommands:
   install [--force]      Install Blaze into $BLAZE_HOME
   doctor                 Check host platform, Blaze binary, toolchain, and kernel support
-  eval [--crates "..."]  Evaluate compatibility and cold/warm/incremental timings across crates
+  eval [--crates "..."] [--timeout SECS]
+                         Evaluate compatibility and cold/warm/incremental timings across crates
   <cmd> [args...]        Run `blaze <cmd> [args...]` with cladefs environment defaults
 EOF
 }
