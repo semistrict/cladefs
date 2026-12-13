@@ -76,24 +76,50 @@ std::thread::spawn(f);
             [1],
         )
         self.assertEqual(
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/common/budgets.rs"), source)],
+            [1],
+        )
+        self.assertEqual(
             [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/cells.rs"), source)],
             [],
         )
-        multiline_cfg_test = textwrap.dedent("""\
-            #[cfg(test)]
-            #[allow(
-                clippy::single_range_in_vec_init,
-                reason = "test"
-            )]
-            mod tests {
-                fn f() { let _ = tempfile::tempfile().unwrap(); }
+        madsim_cfg_src = textwrap.dedent("""\
+            #[cfg(madsim)]
+            fn sim_only() {
+                let _ = tempfile::tempdir().unwrap();
             }
         """)
         with mock.patch.object(rules, "simulated_crates", return_value={"cladefsd"}):
             self.assertEqual(
-                list(rules.madsim_tempfile(Path("crates/cladefsd/src/x.rs"), multiline_cfg_test)),
-                [],
+                [m.line for m in rules.madsim_tempfile(Path("crates/cladefsd/src/x.rs"), madsim_cfg_src)],
+                [3],
             )
+        multiline_cfg_test = textwrap.dedent("""\
+            #[cfg(test)]
+            #[allow(
+                clippy::single_range_in_vec_init,
+                reason = "see https://example.org/details (not a comment)"
+            )]
+            mod tests {
+                fn f() { let _ = tempfile::tempfile().unwrap(); }
+            }
+            fn production() { let _ = tempfile::tempdir().unwrap(); }
+        """)
+        with mock.patch.object(rules, "simulated_crates", return_value={"cladefsd"}):
+            self.assertEqual(
+                [m.line for m in rules.madsim_tempfile(Path("crates/cladefsd/src/x.rs"), multiline_cfg_test)],
+                [9],
+            )
+        quoted_url_attr = textwrap.dedent("""\
+            #[cfg(test)]
+            #[doc = "See https://example.org/details"]
+            fn helper() {}
+            fn production() { read().ok(); }
+        """)
+        self.assertEqual(
+            [m.line for m in rules.silent_fallback(Path("crates/cladefsd/src/x.rs"), quoted_url_attr)],
+            [4],
+        )
 
     def test_new_dependency_and_seeded_draw_next_to_unseeded_draw(self):
         path = Path("crates/next_split/src/lib.rs")

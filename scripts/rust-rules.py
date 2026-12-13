@@ -190,6 +190,40 @@ def built_only_in_tests(lines, number, tests=("test",)):
     return cfg is not None and only_in_tests(cfg_tree(cfg.group(1)), tests)
 
 
+def _strip_strings_and_comments(line):
+    """`line` with string/char literals and `//` line comments stripped so bracket counting
+    ignores `//` or brackets inside quoted attributes (e.g. `#[doc = "https://..."]`)."""
+    out = []
+    i, n = 0, len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "'" and i + 2 < n:
+            if line[i + 1] == "\\" and i + 3 < n and line[i + 3] == "'":
+                i += 4
+                continue
+            if line[i + 1] != "\\" and line[i + 2] == "'":
+                i += 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def brackets(code):
     """How far `code`, a line's, opens brackets of any kind, less how far it closes them."""
     return sum(code.count(opening) for opening in "([{") - sum(code.count(c) for c in ")]}")
@@ -211,7 +245,7 @@ def outside_tests(lines, tests=("test",)):
                 closing = None
             continue
         if attributed:
-            code = line.split("//", 1)[0]
+            code = _strip_strings_and_comments(line)
             if depth == 0 and attr_depth == 0 and (not code.strip() or line.lstrip().startswith("#[")):
                 attr_depth = brackets(code)
                 continue
@@ -769,6 +803,11 @@ def unseeded_rand(path, text):
 
 MADSIM_TEMPFILE = re.compile(r"\btempfile::")
 MADSIM_TEMPFILE_OK = ("outside the simulation", "not(madsim)")
+# Exclude non-madsim test/harness cfgs, while keeping `#[cfg(madsim)]` code scanned.
+NON_MADSIM_TESTS = tuple(t for t in TESTS_AND_HARNESSES if t != "madsim")
+MADSIM_TEST_SRCS = re.compile(
+    r"crates/[^/]+/tests/madsim(?:_fuzz)?(?:/|\.rs$)|crates/cladefs/tests/common/budgets\.rs$"
+)
 
 
 def madsim_tempfile(path, text):
@@ -776,9 +815,9 @@ def madsim_tempfile(path, text):
     `ThreadId`, so concurrent madsim processes collide in `TMPDIR` and trigger `tempfile`'s
     `getrandom::u64()` re-seed — which madsim interposes onto `GlobalRng`, breaking
     `MADSIM_TEST_CHECK_DETERMINISM=1` (board 14617). Forbid `tempfile::` in madsim tests and in
-    non-test production code of simulated crates."""
+    non-test / `#[cfg(madsim)]` code of simulated crates."""
     posix = path.as_posix()
-    in_madsim_test = bool(re.search(r"crates/[^/]+/tests/madsim(?:_fuzz)?(?:/|\.rs$)", posix))
+    in_madsim_test = bool(MADSIM_TEST_SRCS.search(posix))
     crate = re.search(r"crates/([^/]+)/src/", posix)
     in_sim_src = (
         crate is not None
@@ -787,12 +826,12 @@ def madsim_tempfile(path, text):
         and "/src/bin/" not in posix
         and "/sim/" not in posix
         and not posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs"))
-        and not built_only_in(path, TESTS_AND_HARNESSES)
+        and not built_only_in(path, NON_MADSIM_TESTS)
     )
     if not (in_madsim_test or in_sim_src):
         return
     lines = text.splitlines()
-    scan = enumerate(lines, 1) if in_madsim_test else outside_tests(lines, TESTS_AND_HARNESSES)
+    scan = enumerate(lines, 1) if in_madsim_test else outside_tests(lines, NON_MADSIM_TESTS)
     for number, line in scan:
         code = line.split("//", 1)[0]
         if not MADSIM_TEMPFILE.search(code) or said_above(lines, number, MADSIM_TEMPFILE_OK):
