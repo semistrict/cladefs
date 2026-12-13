@@ -361,9 +361,14 @@ def cladefs_rust_fuzz_test(
     Defaults to `--test-threads=1` so multiple fuzz functions in one binary do not contend on
     process-wide SanCov counters, CmpLog, or `BoundedAlloc` heap limits.
     """
-    merged_deps = list(deps) if deps else []
-    if "//crates/fuzz_engine" not in merged_deps and "//crates/fuzz_engine:fuzz_engine" not in merged_deps:
-        merged_deps.append("//crates/fuzz_engine")
+    if deps == None:
+        merged_deps = ["//crates/fuzz_engine"]
+    elif type(deps) == "list":
+        merged_deps = list(deps)
+        if "//crates/fuzz_engine" not in merged_deps and "//crates/fuzz_engine:fuzz_engine" not in merged_deps:
+            merged_deps.append("//crates/fuzz_engine")
+    else:
+        merged_deps = deps + ["//crates/fuzz_engine"]
     merged_tags = list(tags) if tags else []
     if "fuzz" not in merged_tags:
         merged_tags.append("fuzz")
