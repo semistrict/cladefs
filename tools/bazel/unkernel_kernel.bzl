@@ -217,8 +217,47 @@ while IFS= read -r p; do
 done < "$root/gpl/rekernel/unkernel/kernel/patches/linux/series"
 
 # Apply cladefs overlay patches (e.g. kwdax atomic commit coalescing, board 17008).
+# Validate unified diff hunk line counts first: GNU patch stops reading a patch file without
+# failing if a hunk header undercounts its lines, which would silently drop subsequent hunks.
 for p in {extra_patch_list}; do
-    patch -d "$src" -p1 -s < "$p"
+    python3 - "$p" <<'PY'
+import re, sys
+path = sys.argv[1]
+lines = open(path, "r", encoding="utf-8").read().splitlines()
+i = 0
+hunks = 0
+while i < len(lines):
+    m = re.match(r"^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@", lines[i])
+    if not m:
+        i += 1
+        continue
+    hunks += 1
+    want_old = int(m.group(2)) if m.group(2) is not None else 1
+    want_new = int(m.group(4)) if m.group(4) is not None else 1
+    got_old = got_new = 0
+    i += 1
+    while i < len(lines) and not lines[i].startswith(("@@ ", "diff --git ", "--- ")):
+        line = lines[i]
+        if line.startswith("+"):
+            got_new += 1
+        elif line.startswith("-"):
+            got_old += 1
+        elif line.startswith(" ") or line == "":
+            got_old += 1
+            got_new += 1
+        elif line.startswith("\\\\ No newline"):
+            pass
+        else:
+            raise SystemExit(f"{{path}}:{{i+1}}: unexpected hunk line: {{line!r}}")
+        i += 1
+    if (got_old, got_new) != (want_old, want_new):
+        raise SystemExit(
+            f"{{path}}: hunk #{{hunks}} line count mismatch: header (-{{want_old}}, +{{want_new}}) != body (-{{got_old}}, +{{got_new}})"
+        )
+if hunks == 0:
+    raise SystemExit(f"{{path}}: no unified diff hunks found")
+PY
+    patch -d "$src" -p1 -s --fuzz=0 < "$p"
 done
 
 # Keep arch/wasm/include/asm/kw_emu.h synchronized with include/kw_emu.h (matches build.sh).

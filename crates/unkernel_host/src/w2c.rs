@@ -24,9 +24,11 @@ use crate::wasi::ConsoleSink;
 use crate::{ExitKind, ExitResult};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::collections::VecDeque;
+// Real OS subprocess/helper binary file I/O (outside the simulation).
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+// Real OS temporary initrd permissions (outside the simulation).
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
@@ -97,6 +99,10 @@ pub struct W2cDaxProcessConfig {
     pub disk_file: Option<PathBuf>,
     /// Mount/open the DAX disk read-only (`--read-only`).
     pub read_only: bool,
+    /// Backing `cladefsd` VM socket opens an immutable `ReadOnlyCell` (e.g. pinned version export,
+    /// `--read-only-cell`), which requires `copying = false` on `Request::Window`. Live writable
+    /// cells mounted `--read-only` keep `read_only_cell = false`.
+    pub read_only_cell: bool,
     /// Optional runtime CPIO initramfs bytes (passed via an unlinked FD `--initrd-fd`).
     pub initrd: Option<Vec<u8>>,
     /// Optional Linux kernel command line override (`--cmdline`).
@@ -122,6 +128,7 @@ impl W2cDaxProcessConfig {
             cell: Some(cell),
             disk_file: None,
             read_only: false,
+            read_only_cell: false,
             initrd: None,
             cmdline: None,
             memory_mib: 256,
@@ -139,6 +146,7 @@ impl W2cDaxProcessConfig {
             cell: None,
             disk_file: Some(disk_file),
             read_only: false,
+            read_only_cell: false,
             initrd: None,
             cmdline: None,
             memory_mib: 256,
@@ -207,6 +215,7 @@ pub fn is_native_executable_magic(head: &[u8]) -> bool {
 
 /// Probes the first 4 bytes of `path` to determine whether it is a native `wasm2c` binary.
 pub fn is_native_w2c_binary(path: &Path) -> io::Result<bool> {
+    // Probes real executable binary on host filesystem (outside the simulation).
     let mut f = std::fs::File::open(path)?;
     let mut head = [0u8; 4];
     let n = f.read(&mut head)?;
@@ -378,7 +387,8 @@ fn create_unlinked_initrd_fd(bytes: &[u8]) -> Result<OwnedFd> {
         let path = dir.join(format!(".cladefs-w2c-initrd-{pid}-{seq}.cpio"));
         match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
             Ok(mut file) => {
-                // Immediately unlink before writing bytes so crash/kill never leaks a temp file.
+                // Immediately unlink before writing bytes so crash/kill never leaks a temp file
+                // (outside the simulation).
                 let _ = std::fs::remove_file(&path);
                 file.write_all(bytes).context("writing temporary initrd")?;
                 file.seek(SeekFrom::Start(0)).context("rewinding temporary initrd")?;
@@ -509,6 +519,7 @@ pub(crate) fn encode_framed_packet(pkt: &[u8]) -> Option<Vec<u8>> {
     if !(VSOCK_HEADER_SIZE..=MAX_VSOCK_FRAME_BYTES).contains(&pkt.len()) {
         return None;
     }
+    // `pkt.len()` was just bounded by `MAX_VSOCK_FRAME_BYTES <= u32::MAX`.
     let len_u32 = u32::try_from(pkt.len()).ok()?;
     let mut out = Vec::with_capacity(4usize.saturating_add(pkt.len()));
     out.extend_from_slice(&len_u32.to_le_bytes());
@@ -603,6 +614,7 @@ fn run_vsock_bridge(
             notify_queue.push(BridgeCmd::Action(action));
         }),
     );
+    // Return value only signals whether an immediate IRQ is needed; this bridge flushes below.
     let _ = host.driver_init(3, KWVSOCK_SAFE_RX_MAX);
 
     let mut reader = FramedPacketReader::new();
@@ -624,9 +636,11 @@ fn run_vsock_bridge(
         for cmd in cmds.drain(..) {
             match cmd {
                 BridgeCmd::Connect { port, timeout, reply } => {
+                    // Boolean return only indicates whether new TX packets were queued; drained below.
                     let _ = host.start_connect(port, timeout, reply);
                 }
                 BridgeCmd::Action(action) => {
+                    // Boolean return only indicates whether new TX packets were queued; drained below.
                     let _ = host.handle_action(action);
                 }
                 BridgeCmd::Stop => {
@@ -1080,6 +1094,9 @@ impl W2cProcessVm {
         if config.read_only {
             cmd.arg("--read-only");
         }
+        if config.read_only_cell {
+            cmd.arg("--read-only-cell");
+        }
 
         let mut inherit_fds: Vec<RawFd> = Vec::new();
         if let Some(ref fd) = initrd_fd {
@@ -1155,6 +1172,7 @@ impl W2cProcessVm {
         let console_thread = thread::Builder::new()
             .name("cladefs-w2c-console".into())
             .spawn(move || {
+                // Wraps real OS pipe FD for child console stdout/stderr (outside the simulation).
                 let mut reader = std::fs::File::from(console_rd);
                 let mut buf = [0u8; 4096];
                 loop {
@@ -1166,6 +1184,7 @@ impl W2cProcessVm {
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        // Child closed or broke its console pipe on exit; stop draining.
                         Err(_) => break,
                     }
                 }
@@ -1249,6 +1268,7 @@ impl W2cProcessVm {
         }
         if self.exit_monitor.signal_if_alive(self.pid, libc::SIGTERM) {
             if self.exit_monitor.wait_timeout(SIGTERM_EXIT_WAIT).is_none() {
+                // Child may have already exited between wait_timeout and SIGKILL; reaper joins below.
                 let _ = self.exit_monitor.signal_if_alive(self.pid, libc::SIGKILL);
             }
         }
@@ -1258,9 +1278,11 @@ impl W2cProcessVm {
             let _ = h.join();
         }
         if let Some(h) = self.vsock_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Joining for teardown; a panicked worker has already exited.
             let _ = h.join();
         }
         if let Some(h) = self.console_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Joining for teardown; a panicked worker has already exited.
             let _ = h.join();
         }
         Ok(self.exit_monitor.get())

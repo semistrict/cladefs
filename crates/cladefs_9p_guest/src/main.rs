@@ -53,6 +53,7 @@ fn main() {
             "--vsock" => {
                 let port: u32 = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --vsock PORT"));
                 listen = Some(Listen::Vsock(port));
@@ -60,6 +61,7 @@ fn main() {
             "--shutdown-vsock" => {
                 let port: u32 = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --shutdown-vsock PORT"));
                 shutdown_vsock = Some(port);
@@ -116,11 +118,8 @@ fn main() {
             .name("cladefs-9p-shutdown".into())
             .spawn(move || {
                 while !stop_ctrl.load(Ordering::Acquire) {
-                    let mut pfd = libc::pollfd {
-                        fd: ctrl_fd.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
+                    let mut pfd =
+                        libc::pollfd { fd: ctrl_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                     // SAFETY: valid single-element `pollfd`.
                     let n = unsafe { libc::poll(&mut pfd, 1, 100) };
                     if n <= 0 {
@@ -138,6 +137,7 @@ fn main() {
                     if cfd >= 0 {
                         // SAFETY: newly accepted valid socket FD.
                         let file = unsafe { std::fs::File::from_raw_fd(cfd) };
+                        // Main thread may already be exiting on a signal.
                         let _ = tx.send(file);
                         stop_ctrl.store(true, Ordering::Release);
                         break;
@@ -170,6 +170,7 @@ fn main() {
             }
         },
         Listen::Unix(path) => {
+            // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(&path);
             match UnixListener::bind(&path) {
                 Ok(l) => {
@@ -220,7 +221,9 @@ fn main() {
                 Ok(()) => "OK\n".to_owned(),
                 Err(errno) => format!("ERR:{errno}\n"),
             };
+            // Best-effort shutdown status reply; host may already have closed the control socket.
             let _ = ctrl.write_all(reply.as_bytes());
+            // Best-effort flush of shutdown status reply.
             let _ = ctrl.flush();
         }
         // As PID 1 inside `unkernel`, park after replying so the kernel never panics on PID-1
@@ -236,12 +239,14 @@ fn main() {
             std::process::exit(1);
         }
     }
-
-    let _ = stop.load(Ordering::Relaxed);
 }
 
 #[cfg(target_os = "linux")]
-fn mount_init_xfs(dev: &std::path::Path, target: &std::path::Path, read_only: bool) -> std::io::Result<()> {
+fn mount_init_xfs(
+    dev: &std::path::Path,
+    target: &std::path::Path,
+    read_only: bool,
+) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -249,7 +254,10 @@ fn mount_init_xfs(dev: &std::path::Path, target: &std::path::Path, read_only: bo
     let dev_src = CString::new("devtmpfs").unwrap();
     let dev_dst = CString::new("/dev").unwrap();
     // SAFETY: static NUL-terminated strings; EBUSY means already mounted.
-    if unsafe { libc::mount(dev_src.as_ptr(), dev_dst.as_ptr(), dev_src.as_ptr(), 0, std::ptr::null()) } != 0 {
+    if unsafe {
+        libc::mount(dev_src.as_ptr(), dev_dst.as_ptr(), dev_src.as_ptr(), 0, std::ptr::null())
+    } != 0
+    {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::EBUSY) {
             return Err(err);
@@ -260,10 +268,11 @@ fn mount_init_xfs(dev: &std::path::Path, target: &std::path::Path, read_only: bo
         let console = CString::new("/dev/console").unwrap();
         let cfd = unsafe { libc::open(console.as_ptr(), libc::O_RDWR) };
         if cfd >= 0 {
+            // Best-effort console stdio wiring for PID 1 logging.
             unsafe {
-                let _ = libc::dup2(cfd, 0);
-                let _ = libc::dup2(cfd, 1);
-                let _ = libc::dup2(cfd, 2);
+                libc::dup2(cfd, 0);
+                libc::dup2(cfd, 1);
+                libc::dup2(cfd, 2);
                 if cfd > 2 {
                     libc::close(cfd);
                 }
@@ -275,7 +284,16 @@ fn mount_init_xfs(dev: &std::path::Path, target: &std::path::Path, read_only: bo
     let proc_src = CString::new("proc").unwrap();
     let proc_dst = CString::new("/proc").unwrap();
     let proc_flags = libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID;
-    if unsafe { libc::mount(proc_src.as_ptr(), proc_dst.as_ptr(), proc_src.as_ptr(), proc_flags, std::ptr::null()) } != 0 {
+    if unsafe {
+        libc::mount(
+            proc_src.as_ptr(),
+            proc_dst.as_ptr(),
+            proc_src.as_ptr(),
+            proc_flags,
+            std::ptr::null(),
+        )
+    } != 0
+    {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::EBUSY) {
             return Err(err);
@@ -295,7 +313,10 @@ fn mount_init_xfs(dev: &std::path::Path, target: &std::path::Path, read_only: bo
     } else {
         CString::new("dax=always,discard").unwrap()
     };
-    if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, opts.as_ptr().cast()) } != 0 {
+    if unsafe {
+        libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, opts.as_ptr().cast())
+    } != 0
+    {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -344,6 +365,7 @@ fn install_signal_handlers(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) 
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static STOP_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
+    // The first signal handler owns the stop flag.
     let _ = STOP_FLAG.set(stop);
 
     extern "C" fn on_signal(_sig: libc::c_int) {

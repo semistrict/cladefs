@@ -236,6 +236,7 @@ pub unsafe extern "C" fn cladefs_fskit_mount_target(
             write_err(err_buf, err_cap, &format!("{err:#}"));
             ptr::null_mut()
         }
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
             write_err(err_buf, err_cap, "panic inside cladefs_fskit_mount_target");
             ptr::null_mut()
@@ -281,6 +282,7 @@ pub unsafe extern "C" fn cladefs_fskit_mount_block(
             write_err(err_buf, err_cap, &format!("{err:#}"));
             ptr::null_mut()
         }
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
             write_err(err_buf, err_cap, "panic inside cladefs_fskit_mount_block");
             ptr::null_mut()
@@ -306,6 +308,7 @@ pub unsafe extern "C" fn cladefs_fskit_mount_unix_proxy(
             write_err(err_buf, err_cap, &format!("{err:#}"));
             ptr::null_mut()
         }
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
             write_err(err_buf, err_cap, "panic inside cladefs_fskit_mount_unix_proxy");
             ptr::null_mut()
@@ -325,6 +328,7 @@ pub unsafe extern "C" fn cladefs_fskit_unmount(vol: *mut CladefsVolume) -> i32 {
     })) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -352,6 +356,7 @@ pub unsafe extern "C" fn cladefs_fskit_statfs(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -371,6 +376,27 @@ pub unsafe extern "C" fn cladefs_fskit_getattr(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_cached_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    out: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out.is_null() {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| unsafe { &*vol }.inner.cached_stat(item_id))) {
+        Ok(Ok(st)) => {
+            unsafe { *out = fill_stat(item_id, &st) };
+            0
+        }
+        Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -406,6 +432,7 @@ pub unsafe extern "C" fn cladefs_fskit_setattr(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -430,6 +457,7 @@ pub unsafe extern "C" fn cladefs_fskit_lookup(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -454,6 +482,7 @@ pub unsafe extern "C" fn cladefs_fskit_stat_child(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -481,6 +510,7 @@ pub unsafe extern "C" fn cladefs_fskit_create(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -508,6 +538,7 @@ pub unsafe extern "C" fn cladefs_fskit_mkdir(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -537,6 +568,7 @@ pub unsafe extern "C" fn cladefs_fskit_symlink(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -556,6 +588,7 @@ pub unsafe extern "C" fn cladefs_fskit_readlink(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -581,6 +614,7 @@ pub unsafe extern "C" fn cladefs_fskit_link(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -592,16 +626,19 @@ pub unsafe extern "C" fn cladefs_fskit_unlink(
     name: *const u8,
     name_len: usize,
     is_dir: bool,
+    target_id: u64,
 ) -> i32 {
     if vol.is_null() || name.is_null() {
         return libc::EINVAL;
     }
     match catch_unwind(AssertUnwindSafe(|| {
         let name_slice = unsafe { slice::from_raw_parts(name, name_len) };
-        unsafe { &*vol }.inner.unlink(dir_id, name_slice, is_dir)
+        let target = (target_id != 0).then_some(target_id);
+        unsafe { &*vol }.inner.unlink_item(dir_id, name_slice, is_dir, target)
     })) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -615,6 +652,8 @@ pub unsafe extern "C" fn cladefs_fskit_rename(
     new_dir_id: u64,
     new_name: *const u8,
     new_name_len: usize,
+    moved_id: u64,
+    over_id: u64,
 ) -> i32 {
     if vol.is_null() || old_name.is_null() || new_name.is_null() {
         return libc::EINVAL;
@@ -622,10 +661,15 @@ pub unsafe extern "C" fn cladefs_fskit_rename(
     match catch_unwind(AssertUnwindSafe(|| {
         let old_slice = unsafe { slice::from_raw_parts(old_name, old_name_len) };
         let new_slice = unsafe { slice::from_raw_parts(new_name, new_name_len) };
-        unsafe { &*vol }.inner.rename(old_dir_id, old_slice, new_dir_id, new_slice)
+        let moved = (moved_id != 0).then_some(moved_id);
+        let over = (over_id != 0).then_some(over_id);
+        unsafe { &*vol }
+            .inner
+            .rename_item(old_dir_id, old_slice, new_dir_id, new_slice, moved, over)
     })) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -651,6 +695,7 @@ pub unsafe extern "C" fn cladefs_fskit_read(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -676,6 +721,67 @@ pub unsafe extern "C" fn cladefs_fskit_write(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_read_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    offset: u64,
+    dst: *mut u8,
+    len: usize,
+    out_read: *mut usize,
+    out_stat: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out_read.is_null() || out_stat.is_null() || (len > 0 && dst.is_null()) {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let buf = if len == 0 { &mut [] } else { unsafe { slice::from_raw_parts_mut(dst, len) } };
+        unsafe { &*vol }.inner.read_with_stat(item_id, offset, buf)
+    })) {
+        Ok(Ok((n, st))) => {
+            unsafe {
+                *out_read = n;
+                *out_stat = fill_stat(item_id, &st);
+            }
+            0
+        }
+        Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
+        Err(_) => libc::EIO,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_write_stat(
+    vol: *const CladefsVolume,
+    item_id: u64,
+    offset: u64,
+    src: *const u8,
+    len: usize,
+    out_written: *mut usize,
+    out_stat: *mut CladefsStat,
+) -> i32 {
+    if vol.is_null() || out_written.is_null() || out_stat.is_null() || (len > 0 && src.is_null()) {
+        return libc::EINVAL;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        let buf = if len == 0 { &[] } else { unsafe { slice::from_raw_parts(src, len) } };
+        unsafe { &*vol }.inner.write_with_stat(item_id, offset, buf)
+    })) {
+        Ok(Ok((n, st))) => {
+            unsafe {
+                *out_written = n;
+                *out_stat = fill_stat(item_id, &st);
+            }
+            0
+        }
+        Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -715,6 +821,7 @@ pub unsafe extern "C" fn cladefs_fskit_readdir(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -741,6 +848,7 @@ pub unsafe extern "C" fn cladefs_fskit_reclaim(vol: *const CladefsVolume, item_i
     if vol.is_null() {
         return;
     }
+    // Contain a second panic during FFI cleanup.
     let _ = catch_unwind(AssertUnwindSafe(|| {
         unsafe { &*vol }.inner.reclaim(item_id);
     }));
@@ -754,6 +862,7 @@ pub unsafe extern "C" fn cladefs_fskit_sync(vol: *const CladefsVolume) -> i32 {
     match catch_unwind(AssertUnwindSafe(|| unsafe { &*vol }.inner.sync())) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -778,6 +887,7 @@ pub unsafe extern "C" fn cladefs_fskit_getxattr(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -803,6 +913,7 @@ pub unsafe extern "C" fn cladefs_fskit_setxattr(
     })) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -823,6 +934,7 @@ pub unsafe extern "C" fn cladefs_fskit_removexattr(
     })) {
         Ok(Ok(())) => 0,
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -847,6 +959,7 @@ pub unsafe extern "C" fn cladefs_fskit_listxattr(
             0
         }
         Ok(Err(e)) => e,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
@@ -933,6 +1046,7 @@ pub unsafe extern "C" fn cladefs_daemon_save_config(
             write_err(err_buf, err_cap, &format!("{err:#}"));
             libc::EINVAL
         }
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
             write_err(err_buf, err_cap, "panic in cladefs_daemon_save_config");
             libc::EIO
@@ -966,6 +1080,7 @@ pub unsafe extern "C" fn cladefs_daemon_import_config(
             write_err(err_buf, err_cap, &format!("{err:#}"));
             libc::EINVAL
         }
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
             write_err(err_buf, err_cap, "panic in cladefs_daemon_import_config");
             libc::EIO
@@ -995,6 +1110,7 @@ pub unsafe extern "C" fn cladefs_daemon_start(
             write_err(err_buf, err_cap, &format!("{err:#}"));
             ptr::null_mut()
         }
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
             write_err(err_buf, err_cap, "panic in cladefs_daemon_start");
             ptr::null_mut()
@@ -1023,12 +1139,15 @@ pub unsafe extern "C" fn cladefs_daemon_status(
         write_err(bucket_buf, bucket_cap, &st.bucket_url);
     })) {
         Ok(()) => 0,
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => libc::EIO,
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
+#[allow(clippy::too_many_arguments)]
+unsafe fn daemon_create_formatted_cell(
+    fs: crate::daemon::CellFilesystem,
+    fn_name: &str,
     daemon: *const CladefsDaemon,
     tenant: u64,
     capacity_bytes: u64,
@@ -1053,7 +1172,8 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
             .filter(|s| !s.is_empty())
             .map(std::path::Path::new);
         // SAFETY: Checked non-null; caller guarantees valid daemon handle for the call duration.
-        unsafe { &*daemon }.inner.create_xfs_cell(
+        unsafe { &*daemon }.inner.create_formatted_cell(
+            fs,
             tenant,
             capacity_bytes,
             std::path::Path::new(kernel),
@@ -1069,10 +1189,73 @@ pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
             write_err(err_buf, err_cap, &format!("{err:#}"));
             libc::EIO
         }
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
-            write_err(err_buf, err_cap, "panic in cladefs_daemon_create_xfs_cell");
+            write_err(err_buf, err_cap, &format!("panic in {fn_name}"));
             libc::EIO
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
+    daemon: *const CladefsDaemon,
+    tenant: u64,
+    capacity_bytes: u64,
+    kernel_path: *const c_char,
+    lisafsd_path: *const c_char,
+    wasm_cache_path: *const c_char,
+    cell_id_buf: *mut c_char,
+    cell_id_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    unsafe {
+        daemon_create_formatted_cell(
+            crate::daemon::CellFilesystem::Xfs,
+            "cladefs_daemon_create_xfs_cell",
+            daemon,
+            tenant,
+            capacity_bytes,
+            kernel_path,
+            lisafsd_path,
+            wasm_cache_path,
+            cell_id_buf,
+            cell_id_cap,
+            err_buf,
+            err_cap,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_create_ext4_cell(
+    daemon: *const CladefsDaemon,
+    tenant: u64,
+    capacity_bytes: u64,
+    kernel_path: *const c_char,
+    lisafsd_path: *const c_char,
+    wasm_cache_path: *const c_char,
+    cell_id_buf: *mut c_char,
+    cell_id_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    unsafe {
+        daemon_create_formatted_cell(
+            crate::daemon::CellFilesystem::Ext4,
+            "cladefs_daemon_create_ext4_cell",
+            daemon,
+            tenant,
+            capacity_bytes,
+            kernel_path,
+            lisafsd_path,
+            wasm_cache_path,
+            cell_id_buf,
+            cell_id_cap,
+            err_buf,
+            err_cap,
+        )
     }
 }
 
@@ -1096,6 +1279,7 @@ pub unsafe extern "C" fn cladefs_daemon_stop(
             write_err(err_buf, err_cap, &format!("{err:#}"));
             libc::ETIMEDOUT
         }
+        // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
             write_err(err_buf, err_cap, "panic in cladefs_daemon_stop");
             libc::EIO

@@ -198,7 +198,17 @@ cargo_manifests.tlx(
     name = "tlx_cargo_manifests",
     vendor_build = "//vendor:BUILD.bazel",
 )
-use_repo(cargo_manifests, "cladefs_cargo_manifests", "firecracker_cargo_manifests", "tlx_cargo_manifests")
+cargo_manifests.sashiko(
+    name = "sashiko_cargo_manifests",
+    vendor_build = "//vendor:BUILD.bazel",
+)
+use_repo(
+    cargo_manifests,
+    "cladefs_cargo_manifests",
+    "firecracker_cargo_manifests",
+    "sashiko_cargo_manifests",
+    "tlx_cargo_manifests",
+)
 
 _SUPPORTED_TRIPLES = [
     "x86_64-unknown-linux-gnu",
@@ -383,7 +393,31 @@ crate.from_cargo(
     ],
 )
 
-use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates", "tlx_crates", "wasm_bindgen_crates")
+# sashiko code review engine crate universe (resolved from vendor/sashiko/Cargo.lock, local-review + cache deps).
+crate.from_cargo(
+    name = "sashiko_crates",
+    cargo_lockfile = "@sashiko_cargo_manifests//:Cargo.lock",
+    manifests = ["@sashiko_cargo_manifests//:Cargo.toml"],
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ],
+)
+
+# libsql-ffi's build.rs reads bundled/bindings/bindgen.rs via compile-time env!("CARGO_MANIFEST_DIR"),
+# which bakes in the build-script compile sandbox path that no longer exists when the script runs.
+# Setting it to "." resolves relative to the build script's runtime cwd (its manifest dir).
+crate.annotation(
+    build_script_rustc_env = {
+        "CARGO_MANIFEST_DIR": ".",
+    },
+    crate = "libsql-ffi",
+    repositories = ["sashiko_crates"],
+)
+
+use_repo(crate, "crates", "firecracker_crates", "guest_tests_crates", "sashiko_crates", "tlx_crates", "wasm_bindgen_crates")
 
 # -----------------------------------------------------------------------------
 # Go Toolchain & Dependencies (pinned via go/go.mod: Go 1.26.0)

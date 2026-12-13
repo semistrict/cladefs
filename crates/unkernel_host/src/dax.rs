@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Host demand-fault callback invoked by `wasm2c` (`WASM_RT_DAX`) on cold DAX accesses.
-pub type DaxFaultCb =
-    Option<unsafe extern "C" fn(ctx: *mut c_void, dax_offset: u64, access_size: u32, is_write: bool)>;
+pub type DaxFaultCb = Option<
+    unsafe extern "C" fn(ctx: *mut c_void, dax_offset: u64, access_size: u32, is_write: bool),
+>;
 
 /// Contiguous linear-memory view exposed by `wasm2c` (`WASM_RT_DAX`) or a test reservation.
 #[derive(Clone, Copy, Debug)]

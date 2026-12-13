@@ -51,12 +51,14 @@ fn main() {
             "--port" => {
                 port = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --port PORT"));
             }
             "--vsock" => {
                 vsock_port = Some(
                     args.next()
+                        // Invalid numeric input follows the same path as an omitted option.
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_else(|| usage("invalid --vsock PORT")),
                 );
@@ -64,6 +66,7 @@ fn main() {
             "--shutdown-vsock" => {
                 shutdown_vsock = Some(
                     args.next()
+                        // Invalid numeric input follows the same path as an omitted option.
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_else(|| usage("invalid --shutdown-vsock PORT")),
                 );
@@ -71,6 +74,7 @@ fn main() {
             "--threads" => {
                 threads = args
                     .next()
+                    // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --threads N"));
             }
@@ -146,11 +150,8 @@ fn main() {
             .name("cladefs-nfs-shutdown".into())
             .spawn(move || {
                 while !stop_ctrl.load(Ordering::Acquire) {
-                    let mut pfd = libc::pollfd {
-                        fd: ctrl_fd.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
+                    let mut pfd =
+                        libc::pollfd { fd: ctrl_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                     let n = unsafe { libc::poll(&mut pfd, 1, 100) };
                     if n <= 0 {
                         continue;
@@ -165,6 +166,7 @@ fn main() {
                     };
                     if cfd >= 0 {
                         let file = unsafe { std::fs::File::from_raw_fd(cfd) };
+                        // Main thread may already be exiting on a signal.
                         let _ = tx.send(file);
                         stop_ctrl.store(true, Ordering::Release);
                         break;
@@ -180,6 +182,7 @@ fn main() {
     let run_res = run(&cfg, Arc::clone(&stop));
     stop.store(true, Ordering::Release);
     if let Some(h) = bridge_handle {
+        // Joining for teardown; a panicked bridge thread has already stopped.
         let _ = h.join();
     }
 
@@ -200,7 +203,9 @@ fn main() {
                 (_, Err(errno)) => format!("ERR:{errno}\n"),
                 (Err(err), Ok(())) => format!("ERR:{err}\n"),
             };
+            // Best-effort shutdown status reply; host may already have closed the control socket.
             let _ = ctrl.write_all(reply.as_bytes());
+            // Best-effort flush of shutdown status reply.
             let _ = ctrl.flush();
         }
         if unsafe { libc::getpid() } == 1 {
@@ -221,11 +226,8 @@ fn main() {
     fn run_vsock_tcp_bridge(listener: OwnedFd, nfs_port: u16, stop: Arc<AtomicBool>) {
         let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, nfs_port);
         while !stop.load(Ordering::Acquire) {
-            let mut pfd = libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            let mut pfd =
+                libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             let n = unsafe { libc::poll(&mut pfd, 1, 100) };
             if n <= 0 {
                 continue;
@@ -243,10 +245,12 @@ fn main() {
             }
             // SAFETY: `cfd` is a freshly accepted AF_VSOCK socket.
             let vsock_file = unsafe { std::fs::File::from_raw_fd(cfd) };
+            // Dropping `vsock_file` on spawn failure closes the connection so the client sees EOF.
             let _ = std::thread::Builder::new().name("cladefs-nfs-conn".into()).spawn(move || {
                 let Ok(tcp) = TcpStream::connect(target) else {
                     return;
                 };
+                // Socket tuning hint only; connection remains usable.
                 let _ = tcp.set_nodelay(true);
                 let Ok(mut tcp_rd) = tcp.try_clone() else {
                     return;
@@ -258,14 +262,18 @@ fn main() {
                 let mut vsock_rd = vsock_file;
                 let vfd_wr = vsock_wr.as_raw_fd();
                 let t = std::thread::spawn(move || {
+                    // Proxy stops on EOF or peer reset; half-close propagates closure below.
                     let _ = std::io::copy(&mut vsock_rd, &mut tcp_wr);
+                    // Peer may already be disconnected during proxy teardown.
                     let _ = tcp_wr.shutdown(Shutdown::Write);
                 });
+                // Proxy stops on EOF or peer reset; half-close propagates closure below.
                 let _ = std::io::copy(&mut tcp_rd, &mut vsock_wr);
-                // SAFETY: `vfd_wr` is open while `vsock_wr` is in scope.
+                // SAFETY: `vfd_wr` is open while `vsock_wr` is in scope; peer may already be gone.
                 unsafe {
-                    let _ = libc::shutdown(vfd_wr, libc::SHUT_WR);
+                    libc::shutdown(vfd_wr, libc::SHUT_WR);
                 }
+                // Joining proxy pump on teardown; a panicked pump has already exited.
                 let _ = t.join();
             });
         }
@@ -387,10 +395,11 @@ fn mount_init_xfs_and_loopback(
         let console = CString::new("/dev/console").unwrap();
         let cfd = unsafe { libc::open(console.as_ptr(), libc::O_RDWR) };
         if cfd >= 0 {
+            // Best-effort console stdio wiring for PID 1 logging.
             unsafe {
-                let _ = libc::dup2(cfd, 0);
-                let _ = libc::dup2(cfd, 1);
-                let _ = libc::dup2(cfd, 2);
+                libc::dup2(cfd, 0);
+                libc::dup2(cfd, 1);
+                libc::dup2(cfd, 2);
                 if cfd > 2 {
                     libc::close(cfd);
                 }
@@ -413,8 +422,9 @@ fn mount_init_xfs_and_loopback(
     } else {
         CString::new("dax=always,discard").unwrap()
     };
-    if unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, opts.as_ptr().cast()) }
-        != 0
+    if unsafe {
+        libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, opts.as_ptr().cast())
+    } != 0
     {
         return Err(std::io::Error::last_os_error());
     }
@@ -462,6 +472,7 @@ fn install_signal_handlers(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) 
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static STOP_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
+    // The first signal handler owns the stop flag.
     let _ = STOP_FLAG.set(stop);
 
     extern "C" fn on_signal(_sig: libc::c_int) {

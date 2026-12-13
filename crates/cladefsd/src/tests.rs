@@ -843,6 +843,9 @@ mod transient;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod stream;
 
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod surfaces;
+
 mod vsock;
 
 /// The mount's source is still the last reader when the writer disappears.
@@ -914,7 +917,11 @@ fn named_reader_exports_share_one_cut_and_reject_new_opens() {
         fn needs_vm_socket(&self) -> bool {
             true
         }
-        fn start(&self, _daemon: &Arc<crate::Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
+        fn start(
+            &self,
+            _daemon: &Arc<crate::Daemon>,
+            spec: Spec,
+        ) -> Result<Box<dyn Export>, Errno> {
             assert!(spec.read_only);
             let reader = spec.version.unwrap();
             assert_eq!(reader.cell(), spec.key.0);

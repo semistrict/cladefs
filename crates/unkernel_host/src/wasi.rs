@@ -4,6 +4,8 @@
 
 //! Minimal guest RAM slice and console sink types shared by `unkernel_host` drivers.
 
+#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 use std::sync::Arc;
 
 /// Callback invoked with bytes written by the guest kernel to `hvc0` / console.
@@ -42,6 +44,16 @@ impl RamSlice {
         Some(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len) })
     }
 
+    pub fn get_mut(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        // SAFETY: `[offset..end]` is within `self.len` of the mapped RAM prefix and `&mut self`
+        // ensures no other Rust reference aliases this view.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), len) })
+    }
+
     pub fn checked_ptr(&self, offset: usize, len: usize) -> Option<*mut u8> {
         let end = offset.checked_add(len)?;
         if end > self.len {
@@ -62,14 +74,22 @@ impl RamSlice {
         Some(())
     }
 
+    pub fn read_u8(&self, offset: usize) -> Option<u8> {
+        self.get(offset, 1)?.first().copied()
+    }
+
     pub fn read_u32(&self, offset: usize) -> Option<u32> {
         let b = self.get(offset, 4)?;
-        Some(u32::from_le_bytes(b.try_into().ok()?))
+        // `self.get(offset, 4)` guarantees a 4-byte slice.
+        let arr: [u8; 4] = b.try_into().ok()?;
+        Some(u32::from_le_bytes(arr))
     }
 
     pub fn read_u64(&self, offset: usize) -> Option<u64> {
         let b = self.get(offset, 8)?;
-        Some(u64::from_le_bytes(b.try_into().ok()?))
+        // `self.get(offset, 8)` guarantees an 8-byte slice.
+        let arr: [u8; 8] = b.try_into().ok()?;
+        Some(u64::from_le_bytes(arr))
     }
 
     pub fn write_u16(&self, offset: usize, val: u16) -> Option<()> {

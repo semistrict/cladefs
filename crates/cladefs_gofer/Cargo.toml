@@ -26,6 +26,7 @@ extent_device.workspace = true
 unkernel_host.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 futures.workspace = true
 libcladefs.workspace = true
 tempfile.workspace = true

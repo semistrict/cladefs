@@ -407,15 +407,19 @@ mod imp {
             for ev in events.drain(..) {
                 match ev {
                     LibVsockEvent::Init { guest_cid, rx_max } => {
+                        // Return value only indicates whether packets were queued; delivered below.
                         let _ = host.driver_init(guest_cid, rx_max);
                     }
                     LibVsockEvent::GuestPacket { hdr, payload } => {
+                        // Invalid guest packets are ignored by VsockHost; replies delivered below.
                         let _ = host.handle_raw_guest_packet(&hdr, &payload);
                     }
                     LibVsockEvent::Connect { port, timeout, reply } => {
+                        // Boolean return only indicates whether TX packets were queued; delivered below.
                         let _ = host.start_connect(port, timeout, reply);
                     }
                     LibVsockEvent::Action(action) => {
+                        // Boolean return only indicates whether TX packets were queued; delivered below.
                         let _ = host.handle_action(action);
                     }
                     LibVsockEvent::Stop => {
@@ -435,6 +439,7 @@ mod imp {
             let mut deliver_retry: Option<Instant> = None;
             while let Some(pkt) = host.peek_to_guest_packet() {
                 if vm_ptr.deliver_vsock(pkt) {
+                    // Pop the exact packet just peeked and delivered above.
                     let _ = host.pop_to_guest_packet();
                 } else {
                     if !vm_ptr.is_live() {
@@ -581,6 +586,7 @@ mod imp {
     }
 
     unsafe extern "C" fn vsock_on_init_cb(ctx: *mut c_void, guest_cid: u32, rx_max: u32) {
+        // Void extern "C" callback cannot unwind across FFI boundary.
         let _ = catch_unwind(AssertUnwindSafe(|| {
             if ctx.is_null() {
                 return;
@@ -623,6 +629,7 @@ mod imp {
     }
 
     unsafe extern "C" fn console_write_cb(ctx: *mut c_void, data: *const u8, len: usize) {
+        // Void extern "C" callback cannot unwind across FFI boundary.
         let _ = catch_unwind(AssertUnwindSafe(|| {
             if ctx.is_null() || data.is_null() || len == 0 {
                 return;
@@ -707,6 +714,7 @@ mod imp {
 
         fn signal_wake(&self) {
             let b = [1u8; 1];
+            // Best-effort non-blocking wakeup on the socketpair (EAGAIN => already woken).
             let _ = send_nosigpipe(self.wake_wr.as_raw_fd(), &b);
         }
     }
@@ -766,7 +774,9 @@ mod imp {
         tx_queue: Arc<RawVsockTxQueue>,
         vm_ptr: Arc<LiveVmPtr>,
     ) {
+        // Parent already configures socketpair flags; best-effort safety belt if passed raw FD.
         let _ = disable_sigpipe(raw_fd.as_raw_fd());
+        // Best-effort non-blocking setup; poll/read handles any subsequent I/O error explicitly.
         let _ = set_nonblocking(raw_fd.as_raw_fd());
 
         let mut decoder = FramedPacketReader::new();
@@ -848,7 +858,8 @@ mod imp {
             ];
             let timeout_ms: c_int = if retry_deliver { 5 } else { 250 };
             // SAFETY: `pfds` points to 2 valid `pollfd` entries.
-            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+            let n =
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -860,7 +871,11 @@ mod imp {
             if (pfds[1].revents & libc::POLLIN) != 0 {
                 loop {
                     let r = unsafe {
-                        libc::read(wake_rd.as_raw_fd(), wake_buf.as_mut_ptr().cast(), wake_buf.len())
+                        libc::read(
+                            wake_rd.as_raw_fd(),
+                            wake_buf.as_mut_ptr().cast(),
+                            wake_buf.len(),
+                        )
                     };
                     if r <= 0 {
                         break;
@@ -958,6 +973,7 @@ mod imp {
     }
 
     unsafe extern "C" fn dax_maybe_reclaim_cb(ctx: *mut c_void, _idx: u32) {
+        // Void extern "C" callback cannot unwind across FFI boundary.
         let _ = catch_unwind(AssertUnwindSafe(|| {
             if ctx.is_null() {
                 return;
@@ -1071,7 +1087,9 @@ mod imp {
             let (boot_tx, boot_rx) = mpsc::channel::<Result<()>>();
             let vm_ptr_t = Arc::clone(&vm_ptr);
             let vsock_t = match &vsock_transport {
-                Some(VsockTransport::InProcess(q)) => Some(VsockTransport::InProcess(Arc::clone(q))),
+                Some(VsockTransport::InProcess(q)) => {
+                    Some(VsockTransport::InProcess(Arc::clone(q)))
+                }
                 Some(VsockTransport::RawFd(q)) => Some(VsockTransport::RawFd(Arc::clone(q))),
                 None => None,
             };
@@ -1096,16 +1114,21 @@ mod imp {
                 Ok(Err(err)) => {
                     stop_transport(&vsock_transport);
                     if let Some(p) = vsock_thread {
+                        // Joining for startup rollback while preserving the primary boot error.
                         let _ = p.join();
                     }
+                    // Joining for startup rollback while preserving the primary boot error.
                     let _ = handle.join();
                     Err(err)
                 }
+                // Channel closed means the VM thread exited before sending its boot status.
                 Err(_) => {
                     stop_transport(&vsock_transport);
                     if let Some(p) = vsock_thread {
+                        // Joining for startup rollback before returning the exit error.
                         let _ = p.join();
                     }
+                    // Joining for startup rollback before returning the exit error.
                     let _ = handle.join();
                     bail!("cladefs-w2c-lib thread exited before reporting boot status")
                 }
@@ -1120,9 +1143,11 @@ mod imp {
         pub fn wait(&self) -> ExitResult {
             let res = self.exit_signal.wait();
             if let Some(h) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // Joining VM thread on teardown; a panicked thread has already exited.
                 let _ = h.join();
             }
             if let Some(h) = self.vsock_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // Joining vsock thread on teardown; a panicked thread has already exited.
                 let _ = h.join();
             }
             res
@@ -1150,9 +1175,11 @@ mod imp {
                 self.vm_ptr.request_stop();
             }
             if let Some(h) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // Joining VM thread on teardown; a panicked thread has already exited.
                 let _ = h.join();
             }
             if let Some(h) = self.vsock_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // Joining vsock thread on teardown; a panicked thread has already exited.
                 let _ = h.join();
             }
             Ok(self.exit_signal.get())
@@ -1169,6 +1196,7 @@ mod imp {
 
     impl Drop for W2cLibVm {
         fn drop(&mut self) {
+            // Drop cannot return teardown errors; ensure VM and threads always stop.
             let _ = self.stop();
         }
     }
@@ -1186,6 +1214,7 @@ mod imp {
         let dax_host = match DaxHost::new(config.dax) {
             Ok(h) => h,
             Err(e) => {
+                // Caller may have dropped `boot_rx` after timing out.
                 let _ = boot_tx.send(Err(e));
                 return;
             }
@@ -1195,6 +1224,7 @@ mod imp {
             match dax_host.required_bytes(ram_bytes) {
                 Ok(n) => n,
                 Err(e) => {
+                    // Caller may have dropped `boot_rx` after timing out.
                     let _ = boot_tx.send(Err(e));
                     return;
                 }
@@ -1204,13 +1234,12 @@ mod imp {
         };
 
         let effective_cmdline = if dax_enabled {
-            let base = config
-                .cmdline
-                .as_deref()
-                .unwrap_or("console=hvc0 earlycon=hvc0 loglevel=3 quiet");
+            let base =
+                config.cmdline.as_deref().unwrap_or("console=hvc0 earlycon=hvc0 loglevel=3 quiet");
             match apply_dax_mem_limit(base, ram_bytes) {
                 Ok(s) => Some(s),
                 Err(e) => {
+                    // Caller may have dropped `boot_rx` after timing out.
                     let _ = boot_tx.send(Err(e));
                     return;
                 }
@@ -1223,6 +1252,7 @@ mod imp {
             Some(ref s) => match CString::new(s.as_str()) {
                 Ok(c) => Some(c),
                 Err(e) => {
+                    // Caller may have dropped `boot_rx` after timing out.
                     let _ = boot_tx.send(Err(anyhow!("cmdline contains NUL byte: {e}")));
                     return;
                 }
@@ -1252,11 +1282,10 @@ mod imp {
         }
 
         let dax_infos = dax_host.entry_infos();
-        let dax_ctx = Box::new(DaxVmContext {
-            host: UnsafeCell::new(dax_host),
-            mem: OnceLock::new(),
-        });
-        let dax_ctx_ptr = ptr::from_ref::<DaxVmContext>(dax_ctx.as_ref()).cast_mut().cast::<c_void>();
+        let dax_ctx =
+            Box::new(DaxVmContext { host: UnsafeCell::new(dax_host), mem: OnceLock::new() });
+        let dax_ctx_ptr =
+            ptr::from_ref::<DaxVmContext>(dax_ctx.as_ref()).cast_mut().cast::<c_void>();
         let mut dax_ops: Vec<KwW2cDaxOps> = Vec::with_capacity(dax_infos.len());
         for (phys_base, window_len, disk_size, page_size, flags) in dax_infos {
             dax_ops.push(KwW2cDaxOps {
@@ -1307,6 +1336,7 @@ mod imp {
         // `kw_w2c_destroy` finishes below.
         let raw_vm = unsafe { kw_w2c_create(&cfg) };
         let Some(nn_vm) = NonNull::new(raw_vm) else {
+            // Caller may have dropped `boot_rx` after timing out.
             let _ = boot_tx.send(Err(anyhow!("kw_w2c_create returned NULL")));
             return;
         };
@@ -1315,9 +1345,11 @@ mod imp {
             let mut ram_out: u64 = 0;
             let mut total_out: u64 = 0;
             // SAFETY: `nn_vm` was just created and is exclusively owned here.
-            let mem_data = unsafe { kw_w2c_memory_data(nn_vm.as_ptr(), &mut ram_out, &mut total_out) };
+            let mem_data =
+                unsafe { kw_w2c_memory_data(nn_vm.as_ptr(), &mut ram_out, &mut total_out) };
             if mem_data.is_null() {
                 unsafe { kw_w2c_destroy(nn_vm.as_ptr()) };
+                // Caller may have dropped `boot_rx` after timing out.
                 let _ = boot_tx.send(Err(anyhow!("kw_w2c_memory_data returned NULL")));
                 return;
             }
@@ -1356,20 +1388,24 @@ mod imp {
                 unsafe { kw_w2c_dax_detach(vm_addr as *mut KwW2cVm) };
             });
             let dax_mem = DaxMemory::new(span, Some(attach_hook), Some(detach_hook));
+            // `dax_ctx.mem` is freshly created in this function and only initialized once.
             let _ = dax_ctx.mem.set(dax_mem);
             let mem_ref = dax_ctx.mem.get().expect("just set");
             // SAFETY: Single-threaded on VM thread before `kw_w2c_run`.
             let attach_res = unsafe { (*dax_ctx.host.get()).attach_all(mem_ref, ram_out) };
             if let Err(err) = attach_res {
+                // Best-effort rollback of partially attached DAX devices before returning `err`.
                 let _ = unsafe { (*dax_ctx.host.get()).close_all(mem_ref, false) };
                 mem_ref.detach_dax();
                 unsafe { kw_w2c_destroy(nn_vm.as_ptr()) };
+                // Caller may have dropped `boot_rx` after timing out.
                 let _ = boot_tx.send(Err(err));
                 return;
             }
         }
 
         vm_ptr.set(nn_vm);
+        // Caller may have dropped `boot_rx` after timing out.
         let _ = boot_tx.send(Ok(()));
 
         // SAFETY: Runs the wasm2c kernel on this dedicated thread until exit, trap, or stop.

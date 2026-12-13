@@ -78,6 +78,7 @@ if part clippy; then
                 //crates/local_cell:local_cell_shuttle_lib_test \
                 //crates/local_cell:shuttle_test \
                 //crates/cladefs_core:cladefs_core_shuttle_test \
+                //crates/cladefsd:cladefsd_shuttle_test \
                 //crates/cladefs_core:cladefs_core_loom_test \
                 //crates/virtio_extent:virtio_extent_loom_test
             # libmachine's crates (doc-30) and machined's: all of clippy's default lints, including
@@ -176,6 +177,9 @@ fi
 # stopped applying would test nothing (guest/sim's need a kernel tree, so are CI's guest-sim job's,
 # but for those of its model of Fxfs, which crates/fxfs-sim-diff runs).
 if part scripts; then
+    "$root/scripts/check-subsystem-verification.py"
+    "$root/scripts/rust-rules.py"
+    "$root/scripts/rust-rules.py" --mutants
     python3 - "$root/scripts/tests" "${CLADEFS_SKIP_COCCI:-0}" <<'PY'
 import concurrent.futures, os, re, subprocess, sys, time
 from pathlib import Path
@@ -338,12 +342,12 @@ if part firecracker; then
                 CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
                     bazel_run_filtered_tests --sequential '.' //vendor:vmm_test
             else
+                # Exercise pmem slot teardown and restore address checks alongside PCI.
+                kvm_regex='(transport::pci::|device_manager::(pci_mngr|persist)::|pmem::|builder::tests::test_(pmem_|restore_rejects_pmem))'
                 tap=/sys/class/net/hostname/owner
                 if (( EUID != 0 )) && ! [[ -r $tap && $(< "$tap") == "$EUID" ]]; then
-                    kvm_regex='^(?!.*::test_device_manager_persistence$).*(transport::pci::|device_manager::(pci_mngr|persist)::)'
+                    kvm_regex='^(?!.*::test_device_manager_persistence$).*'"$kvm_regex"
                     echo "scripts/test.sh: the VMM's persistence tests open the tap device hostname, which needs root or one of this user's (ip tuntap add dev hostname mode tap user $(id -un)), and are left out" >&2
-                else
-                    kvm_regex='(transport::pci::|device_manager::(pci_mngr|persist)::)'
                 fi
                 bazel_run_filtered_tests --sequential "$kvm_regex" //vendor:vmm_test
             fi

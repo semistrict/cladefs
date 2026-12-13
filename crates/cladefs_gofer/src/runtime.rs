@@ -17,17 +17,23 @@ use anyhow::{Context, Result, bail};
 use cladefs_core::CellId;
 use cladefs_lisafs_guest::DEFAULT_VSOCK_PORT;
 use cladefs_lisafs_guest::wire::{
-    Cursor, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR, MID_INTERNAL_SHUTDOWN, Mid,
-    SOCK_HEADER_LEN, SockHeader,
+    Cursor, DEFAULT_MAX_MESSAGE_SIZE, ErrorResp, MAX_ALLOWED_MESSAGE_SIZE, MID_ERROR,
+    MID_INTERNAL_PREAD_SHM, MID_INTERNAL_PWRITE_SHM, MID_INTERNAL_SHUTDOWN, MID_MOUNT, MID_PREAD,
+    MID_PWRITE, Mid, MountResp, SOCK_HEADER_LEN, ShmIoReq, SockHeader, Writer,
 };
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_host::{CpioBuilder, VsockStream, W2cDaxProcessConfig, W2cProcessVm};
+use unkernel_host::{
+    CpioBuilder, ShmBacking, ShmSlotPool, VsockStream, W2cDaxProcessConfig, W2cProcessVm,
+};
+
+/// Minimum read/write payload size routed through `kwshm` bulk slots instead of inline vsock.
+const GOFER_SHM_MIN_TRANSFER: usize = 32 * 1024;
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,6 +57,9 @@ pub struct GoferVmConfig {
     pub dax_private_mib: u64,
     pub read_only: bool,
     pub vsock_port: u32,
+    /// Negotiate `/dev/kwshm` sealed-memfd bulk slots at boot (default `true`). When enabled,
+    /// setup failures fail hard instead of silently falling back to inline vsock.
+    pub enable_shm: bool,
     #[cfg(test)]
     pub(crate) init_ficlones: Vec<(String, String)>,
 }
@@ -66,6 +75,7 @@ impl GoferVmConfig {
             dax_private_mib: DEFAULT_DAX_PRIVATE_MIB,
             read_only: false,
             vsock_port: DEFAULT_VSOCK_PORT,
+            enable_shm: false,
             #[cfg(test)]
             init_ficlones: Vec::new(),
         }
@@ -90,6 +100,7 @@ pub struct GoferVm {
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
     mount_cow: Arc<MountCowState>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
     boot_stats: GoferBootStats,
 }
 
@@ -152,11 +163,13 @@ impl GoferVm {
         let sig = Arc::clone(&ready_signal);
         proc_cfg.console_sink = Some(Arc::new(move |chunk| sig.push(chunk)));
 
-        let vm = Arc::new(W2cProcessVm::boot_dax(proc_cfg).context("booting cladefs-unkernel-dax")?);
+        let vm =
+            Arc::new(W2cProcessVm::boot_dax(proc_cfg).context("booting cladefs-unkernel-dax")?);
         let vm_init_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
         let ready_t0 = Instant::now();
 
         if let Err(err) = ready_signal.wait(&vm, READY_TIMEOUT) {
+            // Returning the primary setup error; best-effort VM teardown without commit.
             let _ = vm.stop();
             return Err(err);
         }
@@ -176,6 +189,7 @@ impl GoferVm {
             next_generation: Arc::new(AtomicU64::new(1)),
             dax_reader: Some(host_reader),
             mount_cow: MountCowState::new(),
+            shm_pool: None,
             boot_stats,
         })
     }
@@ -190,6 +204,11 @@ impl GoferVm {
         self.dax_reader.as_ref().and_then(|r| r.dax_stats())
     }
 
+    /// Returns `true` when `/dev/kwshm` bulk slots were negotiated with `cladefs-lisafsd`.
+    pub fn shm_enabled(&self) -> bool {
+        self.shm_pool.is_some()
+    }
+
     /// Returns an [`RpcBackend`] that opens `AF_VSOCK` streams to `cladefs-lisafsd` inside this VM.
     pub fn rpc_backend(&self) -> Arc<VsockRpcBackend> {
         Arc::new(VsockRpcBackend {
@@ -199,6 +218,7 @@ impl GoferVm {
             next_generation: Arc::clone(&self.next_generation),
             dax_reader: self.dax_reader.clone(),
             mount_cow: Arc::clone(&self.mount_cow),
+            shm_pool: self.shm_pool.clone(),
             last_fiemap: Mutex::new(None),
         })
     }
@@ -232,6 +252,7 @@ pub struct VsockRpcBackend {
     next_generation: Arc<AtomicU64>,
     dax_reader: Option<Arc<dyn DaxHostReader>>,
     mount_cow: Arc<MountCowState>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
     last_fiemap: Mutex<Option<Arc<FiemapSessionState>>>,
 }
 
@@ -249,6 +270,8 @@ pub struct VsockRpcConnection {
     generation: u64,
     active_client: Arc<AtomicBool>,
     fiemap: Option<Arc<FiemapSessionState>>,
+    shm_pool: Option<Arc<ShmSlotPool>>,
+    max_message_size: Arc<AtomicU32>,
 }
 
 impl Drop for VsockRpcConnection {
@@ -260,10 +283,218 @@ impl Drop for VsockRpcConnection {
 struct RawVsockRpcChannel {
     stream: VsockStream,
     tx_buf: Vec<u8>,
+    shm: Option<Arc<ShmSlotPool>>,
+    max_message_size: Arc<AtomicU32>,
 }
 
-impl RpcChannel for RawVsockRpcChannel {
-    fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn try_pwrite_shm_with<B, F>(
+    pool: &ShmSlotPool<B>,
+    payload: &[u8],
+    mut call_raw: F,
+) -> Option<io::Result<(Mid, Vec<u8>)>>
+where
+    B: ShmBacking,
+    F: FnMut(Mid, &[u8]) -> io::Result<(Mid, Vec<u8>)>,
+{
+    let mut c = Cursor::new(payload);
+    let (Ok(offset), Ok(fd), Ok(count_u32)) = (c.u64(), c.u64(), c.u32()) else {
+        return None;
+    };
+    let Ok(count) = usize::try_from(count_u32) else {
+        return None;
+    };
+    if count < GOFER_SHM_MIN_TRANSFER || c.remaining() != count {
+        return None;
+    }
+    let Ok(data) = c.take(count) else {
+        return None;
+    };
+    let mut lease = match pool.acquire() {
+        Ok(l) => l,
+        Err(err) => return Some(Err(err)),
+    };
+    let slot_cap = pool.slot_size();
+    let mut total_written: usize = 0;
+    while total_written < data.len() {
+        let Some(rem) = data.len().checked_sub(total_written) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let chunk_len = rem.min(slot_cap);
+        let Some(end) = total_written.checked_add(chunk_len) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let Some(chunk) = data.get(total_written..end) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let Ok(written_u64) = u64::try_from(total_written) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EFBIG)));
+        };
+        let Some(off) = offset.checked_add(written_u64) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EFBIG)));
+        };
+        let Ok(chunk_u32) = u32::try_from(chunk_len) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EMSGSIZE)));
+        };
+        if let Err(err) = lease.write_from(chunk) {
+            return Some(Err(err));
+        }
+        let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+        ShmIoReq { offset: off, fd, count: chunk_u32, slot_idx: lease.slot_idx() }.encode(&mut w);
+        lease.mark_in_flight();
+        let (resp_mid, resp_body) = match call_raw(MID_INTERNAL_PWRITE_SHM, w.as_slice()) {
+            Ok(r) => {
+                lease.mark_idle();
+                r
+            }
+            Err(err) => return Some(Err(err)),
+        };
+        if resp_mid != MID_INTERNAL_PWRITE_SHM {
+            if total_written > 0 {
+                break;
+            }
+            return Some(Ok((resp_mid, resp_body)));
+        }
+        let Ok(written_u64) = Cursor::new(&resp_body).u64() else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let Ok(written) = usize::try_from(written_u64) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        if written > chunk_len {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        }
+        let Some(next_total) = total_written.checked_add(written) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        total_written = next_total;
+        if written < chunk_len {
+            break;
+        }
+    }
+    let Ok(total_u64) = u64::try_from(total_written) else {
+        return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+    };
+    let mut w = Writer::with_capacity(8);
+    w.u64(total_u64);
+    Some(Ok((MID_PWRITE, w.into_vec())))
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn try_pread_shm_with<B, F>(
+    pool: &ShmSlotPool<B>,
+    negotiated_max_message_size: u32,
+    payload: &[u8],
+    mut call_raw: F,
+) -> Option<io::Result<(Mid, Vec<u8>)>>
+where
+    B: ShmBacking,
+    F: FnMut(Mid, &[u8]) -> io::Result<(Mid, Vec<u8>)>,
+{
+    let mut c = Cursor::new(payload);
+    let (Ok(offset), Ok(fd), Ok(count_u32), Ok(_pad)) = (c.u64(), c.u64(), c.u32(), c.u32()) else {
+        return None;
+    };
+    let Ok(count) = usize::try_from(count_u32) else {
+        return None;
+    };
+    if c.remaining() != 0 || count < GOFER_SHM_MIN_TRANSFER {
+        return None;
+    }
+    let max_msg = negotiated_max_message_size.min(MAX_ALLOWED_MESSAGE_SIZE);
+    let Some(wire_resp_len) = u64::from(count_u32).checked_add(8) else {
+        return None;
+    };
+    if wire_resp_len > u64::from(max_msg) {
+        return None;
+    }
+    let Some(out_cap) = count.checked_add(8) else {
+        return None;
+    };
+    let mut lease = match pool.acquire() {
+        Ok(l) => l,
+        Err(err) => return Some(Err(err)),
+    };
+    let slot_cap = pool.slot_size();
+    let mut out = vec![0u8; out_cap];
+    let mut total_read: usize = 0;
+    while total_read < count {
+        let Some(rem) = count.checked_sub(total_read) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let chunk_len = rem.min(slot_cap);
+        let Ok(read_u64) = u64::try_from(total_read) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
+        };
+        let Some(off) = offset.checked_add(read_u64) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EINVAL)));
+        };
+        let Ok(chunk_u32) = u32::try_from(chunk_len) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EMSGSIZE)));
+        };
+        let mut w = Writer::with_capacity(ShmIoReq::WIRE_SIZE);
+        ShmIoReq { offset: off, fd, count: chunk_u32, slot_idx: lease.slot_idx() }.encode(&mut w);
+        lease.mark_in_flight();
+        let (resp_mid, resp_body) = match call_raw(MID_INTERNAL_PREAD_SHM, w.as_slice()) {
+            Ok(r) => {
+                lease.mark_idle();
+                r
+            }
+            Err(err) => return Some(Err(err)),
+        };
+        if resp_mid != MID_INTERNAL_PREAD_SHM {
+            if total_read > 0 {
+                break;
+            }
+            return Some(Ok((resp_mid, resp_body)));
+        }
+        let Ok(got_u64) = Cursor::new(&resp_body).u64() else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        let Ok(got) = usize::try_from(got_u64) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        if got > chunk_len {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        }
+        if got > 0 {
+            let Some(dst_start) = total_read.checked_add(8) else {
+                return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+            };
+            let Some(dst_end) = dst_start.checked_add(got) else {
+                return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+            };
+            let Some(dst) = out.get_mut(dst_start..dst_end) else {
+                return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+            };
+            if let Err(err) = lease.read_into(dst) {
+                return Some(Err(err));
+            }
+        }
+        let Some(next_total) = total_read.checked_add(got) else {
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        };
+        total_read = next_total;
+        if got < chunk_len {
+            break;
+        }
+    }
+    let Some(final_len) = total_read.checked_add(8) else {
+        return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+    };
+    let Ok(total_u64) = u64::try_from(total_read) else {
+        return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+    };
+    out.truncate(final_len);
+    let Some(hdr_dst) = out.get_mut(..8) else {
+        return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+    };
+    hdr_dst.copy_from_slice(&total_u64.to_le_bytes());
+    Some(Ok((MID_PREAD, out)))
+}
+
+impl RawVsockRpcChannel {
+    fn call_raw(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
         let len = u32::try_from(payload.len())
             .map_err(|_| io::Error::from_raw_os_error(libc::EMSGSIZE))?;
         let hdr = SockHeader { payload_len: len, mid }.encode();
@@ -285,6 +516,41 @@ impl RpcChannel for RawVsockRpcChannel {
             self.stream.read_exact(&mut resp_body)?;
         }
         Ok((decoded.mid, resp_body))
+    }
+}
+
+impl RpcChannel for RawVsockRpcChannel {
+    fn call(&mut self, mid: Mid, payload: &[u8]) -> io::Result<(Mid, Vec<u8>)> {
+        if let Some(pool) = self.shm.clone() {
+            match mid {
+                MID_PWRITE => {
+                    if let Some(res) =
+                        try_pwrite_shm_with(&pool, payload, |m, p| self.call_raw(m, p))
+                    {
+                        return res;
+                    }
+                }
+                MID_PREAD => {
+                    let max_msg = self.max_message_size.load(Ordering::Acquire);
+                    if let Some(res) =
+                        try_pread_shm_with(&pool, max_msg, payload, |m, p| self.call_raw(m, p))
+                    {
+                        return res;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let res = self.call_raw(mid, payload)?;
+        if mid == MID_MOUNT
+            && res.0 == MID_MOUNT
+            && let Ok(mount) = MountResp::decode(&mut Cursor::new(&res.1))
+            && mount.max_message_size >= 4096
+        {
+            self.max_message_size
+                .store(mount.max_message_size.min(MAX_ALLOWED_MESSAGE_SIZE), Ordering::Release);
+        }
+        Ok(res)
     }
 }
 
@@ -319,6 +585,8 @@ impl RpcBackend for VsockRpcBackend {
             generation,
             active_client: Arc::clone(&self.active_client),
             fiemap,
+            shm_pool: self.shm_pool.clone(),
+            max_message_size: Arc::new(AtomicU32::new(DEFAULT_MAX_MESSAGE_SIZE)),
         })
     }
 }
@@ -331,7 +599,12 @@ impl RpcConnection for VsockRpcConnection {
             io::Error::other(format!("vsock connect port {}: {err:#}", self.port))
         })?;
         stream.write_all(&self.generation.to_le_bytes())?;
-        let raw = RawVsockRpcChannel { stream, tx_buf: Vec::with_capacity(4096) };
+        let raw = RawVsockRpcChannel {
+            stream,
+            tx_buf: Vec::with_capacity(4096),
+            shm: self.shm_pool.clone(),
+            max_message_size: Arc::clone(&self.max_message_size),
+        };
         match &self.fiemap {
             Some(session) => Ok(VsockRpcChannel(VsockRpcChannelInner::Fiemap(
                 FiemapInterceptChannel::new(raw, Arc::clone(session)),
@@ -566,8 +839,8 @@ mod tests {
     }
 
     fn resolve_unkernel_artifacts() -> Option<(PathBuf, Option<PathBuf>, PathBuf)> {
-        let kernel = if let Ok(k) = std::env::var("UNKERNEL_DAX_BIN")
-            .or_else(|_| std::env::var("UNKERNEL_KERNEL"))
+        let kernel = if let Ok(k) =
+            std::env::var("UNKERNEL_DAX_BIN").or_else(|_| std::env::var("UNKERNEL_KERNEL"))
         {
             let p = PathBuf::from(k);
             if !p.exists() {
@@ -1389,5 +1662,151 @@ mod tests {
             assert!(stats.pread_bypass_hits >= 9, "expected host bypass hits, got {stats:?}");
             gofer_vm.stop().unwrap();
         }
+    }
+
+    #[derive(Clone)]
+    struct MockShmRegion {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl MockShmRegion {
+        fn new(size: usize) -> Self {
+            Self { bytes: Arc::new(Mutex::new(vec![0u8; size])) }
+        }
+    }
+
+    impl ShmBacking for MockShmRegion {
+        fn shm_read_slice(&self, _export_id: u32, offset: usize, dst: &mut [u8]) -> io::Result<()> {
+            let mem = self.bytes.lock().unwrap();
+            dst.copy_from_slice(&mem[offset..offset + dst.len()]);
+            Ok(())
+        }
+
+        fn shm_write_slice(&self, _export_id: u32, offset: usize, src: &[u8]) -> io::Result<()> {
+            let mut mem = self.bytes.lock().unwrap();
+            mem[offset..offset + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gofer_shm_pread_pwrite_roundtrip_bounds_and_quarantine() {
+        let slot_size = 64 * 1024usize;
+        let num_slots = 2u32;
+        let region = MockShmRegion::new(slot_size * num_slots as usize);
+        let pool = ShmSlotPool::new(region.clone(), 7, slot_size, num_slots).unwrap();
+
+        // Backing simulated file for guest PWRITE_SHM / PREAD_SHM.
+        let file_buf = Mutex::new(vec![0u8; 256 * 1024]);
+
+        // 1. Sub-threshold transfer (< 32 KiB) returns None so inline path handles it.
+        let mut small_w = Writer::with_capacity(64);
+        small_w.u64(0);
+        small_w.u64(1);
+        small_w.u32(4096);
+        small_w.bytes(&vec![0xAA; 4096]);
+        assert!(try_pwrite_shm_with(&pool, small_w.as_slice(), |_, _| unreachable!()).is_none());
+
+        // 2. Multi-slot PWrite (150 KiB across 3 x 64 KiB chunks) + PRead round-trip.
+        let payload: Vec<u8> =
+            (0..150 * 1024usize).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect();
+        let mut pw_req = Writer::with_capacity(20 + payload.len());
+        pw_req.u64(1024);
+        pw_req.u64(42);
+        pw_req.u32(payload.len() as u32);
+        pw_req.bytes(&payload);
+
+        let mut pwrite_chunks = 0usize;
+        let (mid, body) = try_pwrite_shm_with(&pool, pw_req.as_slice(), |m, req_bytes| {
+            assert_eq!(m, MID_INTERNAL_PWRITE_SHM);
+            let req = ShmIoReq::decode(&mut Cursor::new(req_bytes)).unwrap();
+            assert_eq!(req.fd, 42);
+            pwrite_chunks += 1;
+            let slot_off = req.slot_idx as usize * slot_size;
+            let mem = region.bytes.lock().unwrap();
+            let mut file = file_buf.lock().unwrap();
+            let off = req.offset as usize;
+            let len = req.count as usize;
+            file[off..off + len].copy_from_slice(&mem[slot_off..slot_off + len]);
+            let mut w = Writer::with_capacity(8);
+            w.u64(u64::from(req.count));
+            Ok((MID_INTERNAL_PWRITE_SHM, w.into_vec()))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(mid, MID_PWRITE);
+        assert_eq!(pwrite_chunks, 3);
+        assert_eq!(Cursor::new(&body).u64().unwrap(), payload.len() as u64);
+        assert_eq!(pool.live_slots(), 2);
+
+        // Multi-slot PRead + EOF truncation (request 200 KiB from 1024 when file has 256 KiB;
+        // return short read at 150 KiB).
+        let mut pr_req = Writer::with_capacity(24);
+        pr_req.u64(1024);
+        pr_req.u64(42);
+        pr_req.u32(200 * 1024);
+        pr_req.u32(0);
+        let eof_limit = 1024 + payload.len();
+        let (mid, body) =
+            try_pread_shm_with(&pool, 512 * 1024, pr_req.as_slice(), |m, req_bytes| {
+                assert_eq!(m, MID_INTERNAL_PREAD_SHM);
+                let req = ShmIoReq::decode(&mut Cursor::new(req_bytes)).unwrap();
+                let off = req.offset as usize;
+                let avail = eof_limit.saturating_sub(off).min(req.count as usize);
+                let slot_off = req.slot_idx as usize * slot_size;
+                let file = file_buf.lock().unwrap();
+                let mut mem = region.bytes.lock().unwrap();
+                mem[slot_off..slot_off + avail].copy_from_slice(&file[off..off + avail]);
+                let mut w = Writer::with_capacity(8);
+                w.u64(avail as u64);
+                Ok((MID_INTERNAL_PREAD_SHM, w.into_vec()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(mid, MID_PREAD);
+        let mut c = Cursor::new(&body);
+        assert_eq!(c.u64().unwrap(), payload.len() as u64);
+        assert_eq!(c.take(payload.len()).unwrap(), payload.as_slice());
+        assert_eq!(pool.live_slots(), 2);
+
+        // 3. Negotiated max_message_size enforcement: count exceeding negotiated limit (even though
+        //    under MAX_ALLOWED_MESSAGE_SIZE) returns None so inline path enforces ENOBUFS.
+        assert!(
+            try_pread_shm_with(&pool, 128 * 1024, pr_req.as_slice(), |_, _| unreachable!())
+                .is_none()
+        );
+
+        // 4. Hostile guest reply claiming got > chunk_len fails with EIO, while still releasing
+        //    the slot (guest sent a complete reply frame).
+        let err = try_pread_shm_with(&pool, 512 * 1024, pr_req.as_slice(), |_, _| {
+            let mut w = Writer::with_capacity(8);
+            w.u64((slot_size as u64) + 1);
+            Ok((MID_INTERNAL_PREAD_SHM, w.into_vec()))
+        })
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert_eq!(pool.live_slots(), 2);
+
+        // 5. Protocol MID_ERROR reply propagates and returns the slot to the free list.
+        let (mid, body) = try_pread_shm_with(&pool, 512 * 1024, pr_req.as_slice(), |_, _| {
+            let mut w = Writer::with_capacity(4);
+            ErrorResp { errno: libc::EBADF as u32 }.encode(&mut w);
+            Ok((MID_ERROR, w.into_vec()))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(mid, MID_ERROR);
+        assert_eq!(ErrorResp::decode(&mut Cursor::new(&body)).unwrap().errno, libc::EBADF as u32);
+        assert_eq!(pool.live_slots(), 2);
+
+        // 6. Transport I/O error mid-RPC quarantines the slot so a stale guest worker cannot race.
+        let err = try_pread_shm_with(&pool, 512 * 1024, pr_req.as_slice(), |_, _| {
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "generation superseded"))
+        })
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(pool.live_slots(), 1, "transport error must quarantine in-flight slot");
     }
 }

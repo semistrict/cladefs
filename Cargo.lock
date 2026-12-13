@@ -1152,6 +1152,7 @@ dependencies = [
  "libc",
  "libcladefs",
  "log",
+ "proptest",
  "tempfile",
  "unkernel_host",
 ]
@@ -1262,6 +1263,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "shuttle",
  "tempfile",
  "tokio-stream",
  "tonic-health",
@@ -5352,6 +5354,8 @@ dependencies = [
  "anyhow",
  "libc",
  "log",
+ "proptest",
+ "sha2 0.11.0",
  "thiserror",
 ]
 

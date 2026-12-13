@@ -16,6 +16,7 @@
 pub mod block;
 pub mod cpio;
 pub mod dax;
+pub mod shm;
 pub mod vsock;
 pub mod w2c;
 pub mod w2c_lib;
@@ -28,6 +29,7 @@ pub use dax::{
     DaxDevice, DaxFaultCb, DaxHost, DaxMemory, DaxMemoryLayout, DaxOptions, MemoryDaxDisk,
     MemorySpan,
 };
+pub use shm::{ShmBacking, ShmSlotLease, ShmSlotPool};
 pub use vsock::VsockStream;
 pub use w2c::{
     SandboxMode, W2cDaxProcessConfig, W2cDiskSpec, W2cProcessConfig, W2cProcessVm,

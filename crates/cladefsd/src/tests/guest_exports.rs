@@ -143,10 +143,8 @@ fn read_after_drop() {
     .unwrap();
     let version = version.unwrap();
     let artifact = |name: &str| Some(PathBuf::from(std::env::var_os(name).expect(name)));
-    let runtime = UnkernelRuntimeConfig {
-        kernel: artifact("CLADEFS_EXPORT_KERNEL"),
-        ..Default::default()
-    };
+    let runtime =
+        UnkernelRuntimeConfig { kernel: artifact("CLADEFS_EXPORT_KERNEL"), ..Default::default() };
     daemon.exports.configure(
         Serve9pConfig {
             enabled: true,

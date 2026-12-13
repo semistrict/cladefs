@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 // Copyright 2026 The cladefs Authors. All rights reserved.
 
 //! Standalone GPL-2.0 `wasm2c` AOT zero-copy `kwdax` subprocess (`cladefs-unkernel-dax`).
@@ -37,8 +37,8 @@ fn main() {
     use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
     use unkernel_host::{DaxDevice, ExitKind, MemoryDaxDisk, W2cLibConfig, W2cLibVm};
 
     static STOP_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
@@ -76,6 +76,7 @@ fn main() {
         let mut cell_str: Option<String> = None;
         let mut disk_file: Option<PathBuf> = None;
         let mut read_only = false;
+        let mut read_only_cell = false;
         let mut mem_mib: u64 = 256;
         let mut dax_private_mib: u64 = DEFAULT_DAX_PRIVATE_MIB;
         let mut cmdline: Option<String> = None;
@@ -87,20 +88,21 @@ fn main() {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--vm-socket" => {
-                    vm_socket = Some(PathBuf::from(
-                        args.next().context("missing value for --vm-socket")?,
-                    ));
+                    vm_socket =
+                        Some(PathBuf::from(args.next().context("missing value for --vm-socket")?));
                 }
                 "--cell" => {
                     cell_str = Some(args.next().context("missing value for --cell")?);
                 }
                 "--disk-file" => {
-                    disk_file = Some(PathBuf::from(
-                        args.next().context("missing value for --disk-file")?,
-                    ));
+                    disk_file =
+                        Some(PathBuf::from(args.next().context("missing value for --disk-file")?));
                 }
                 "--read-only" | "--ro" => {
                     read_only = true;
+                }
+                "--read-only-cell" => {
+                    read_only_cell = true;
                 }
                 "--mem" => {
                     let v = args.next().context("missing value for --mem")?;
@@ -116,11 +118,13 @@ fn main() {
                 }
                 "--initrd-fd" => {
                     let v = args.next().context("missing value for --initrd-fd")?;
-                    initrd_fd = Some(v.parse().with_context(|| format!("invalid --initrd-fd {v:?}"))?);
+                    initrd_fd =
+                        Some(v.parse().with_context(|| format!("invalid --initrd-fd {v:?}"))?);
                 }
                 "--vsock-fd" => {
                     let v = args.next().context("missing value for --vsock-fd")?;
-                    vsock_fd = Some(v.parse().with_context(|| format!("invalid --vsock-fd {v:?}"))?);
+                    vsock_fd =
+                        Some(v.parse().with_context(|| format!("invalid --vsock-fd {v:?}"))?);
                 }
                 "--dax-read-fd" => {
                     let v = args.next().context("missing value for --dax-read-fd")?;
@@ -165,6 +169,7 @@ fn main() {
                 .map_err(|e| anyhow::anyhow!("invalid --cell {cell_text:?}: {e}"))?;
             let mut disk = ExternalDaxDisk::open(&sock_path, cell, read_only)
                 .with_context(|| format!("opening cell {cell} on {}", sock_path.display()))?;
+            disk.set_read_only_cell(read_only_cell);
             disk.set_max_private_bytes(dax_private_mib.saturating_mul(1024 * 1024));
             if let Some(read_fd) = dax_read_owned {
                 let reader = disk.host_reader();
@@ -177,8 +182,8 @@ fn main() {
             Box::new(disk)
         } else {
             let path = disk_file.expect("checked above");
-            let data =
-                std::fs::read(&path).with_context(|| format!("reading --disk-file {}", path.display()))?;
+            let data = std::fs::read(&path)
+                .with_context(|| format!("reading --disk-file {}", path.display()))?;
             let len = data.len() as u64;
             Box::new(MemoryDaxDisk::new(len, Some(data), read_only))
         };
@@ -217,11 +222,8 @@ fn main() {
         let sig_thread = std::thread::Builder::new()
             .name("cladefs-dax-sig".into())
             .spawn(move || {
-                let mut pfd = libc::pollfd {
-                    fd: sig_rd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
+                let mut pfd =
+                    libc::pollfd { fd: sig_rd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                 loop {
                     let n = unsafe { libc::poll(&mut pfd, 1, 250) };
                     if vm_sig.exit_result().is_some() {

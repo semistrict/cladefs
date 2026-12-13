@@ -35,7 +35,9 @@ pub const VSOCK_SHUTDOWN_SEND: u32 = 2;
 const ERR_ENODEV: i32 = -19;
 const ERR_EINVAL: i32 = -22;
 const FIRST_HOST_PORT: u32 = 49152;
-const DEFAULT_BUF_ALLOC: u32 = 256 << 10;
+pub const DEFAULT_BUF_ALLOC: u32 = 256 << 10;
+const MIN_BUF_ALLOC: u32 = 64 << 10;
+pub const MAX_BUF_ALLOC: u32 = 2 << 20;
 const DEFAULT_MAX_PAYLOAD: usize = 64 << 10;
 /// Maximum payload accepted from the guest (`VIRTIO_VSOCK_MAX_PKT_BUF_SIZE` / `kwvsock`'s
 /// `tx_bounce`), independent of the guest's receive buffer size (`rx_max`).
@@ -72,32 +74,53 @@ impl VsockHeader {
             return None;
         }
         Some(Self {
+            // Invalid fields reject the entire vsock header.
             src_cid: u64::from_le_bytes(pkt.get(0..8)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             dst_cid: u64::from_le_bytes(pkt.get(8..16)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             src_port: u32::from_le_bytes(pkt.get(16..20)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             dst_port: u32::from_le_bytes(pkt.get(20..24)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             len: u32::from_le_bytes(pkt.get(24..28)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             sock_type: u16::from_le_bytes(pkt.get(28..30)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             op: u16::from_le_bytes(pkt.get(30..32)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             flags: u32::from_le_bytes(pkt.get(32..36)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             buf_alloc: u32::from_le_bytes(pkt.get(36..40)?.try_into().ok()?),
+            // Invalid fields reject the entire vsock header.
             fwd_cnt: u32::from_le_bytes(pkt.get(40..44)?.try_into().ok()?),
         })
     }
 
+    pub fn encode_header(self, payload_len: u32) -> [u8; VSOCK_HEADER_SIZE] {
+        let mut hdr = [0u8; VSOCK_HEADER_SIZE];
+        let mut write = |range: std::ops::Range<usize>, bytes: &[u8]| {
+            if let Some(slot) = hdr.get_mut(range) {
+                slot.copy_from_slice(bytes);
+            }
+        };
+        write(0..8, &self.src_cid.to_le_bytes());
+        write(8..16, &self.dst_cid.to_le_bytes());
+        write(16..20, &self.src_port.to_le_bytes());
+        write(20..24, &self.dst_port.to_le_bytes());
+        write(24..28, &payload_len.to_le_bytes());
+        write(28..30, &self.sock_type.to_le_bytes());
+        write(30..32, &self.op.to_le_bytes());
+        write(32..36, &self.flags.to_le_bytes());
+        write(36..40, &self.buf_alloc.to_le_bytes());
+        write(40..44, &self.fwd_cnt.to_le_bytes());
+        hdr
+    }
+
     pub fn encode_packet(self, payload: &[u8]) -> Vec<u8> {
-        let mut pkt = Vec::with_capacity(VSOCK_HEADER_SIZE.saturating_add(payload.len()));
-        pkt.extend_from_slice(&self.src_cid.to_le_bytes());
-        pkt.extend_from_slice(&self.dst_cid.to_le_bytes());
-        pkt.extend_from_slice(&self.src_port.to_le_bytes());
-        pkt.extend_from_slice(&self.dst_port.to_le_bytes());
         let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-        pkt.extend_from_slice(&len_u32.to_le_bytes());
-        pkt.extend_from_slice(&self.sock_type.to_le_bytes());
-        pkt.extend_from_slice(&self.op.to_le_bytes());
-        pkt.extend_from_slice(&self.flags.to_le_bytes());
-        pkt.extend_from_slice(&self.buf_alloc.to_le_bytes());
-        pkt.extend_from_slice(&self.fwd_cnt.to_le_bytes());
+        let mut pkt = Vec::with_capacity(VSOCK_HEADER_SIZE.saturating_add(payload.len()));
+        pkt.extend_from_slice(&self.encode_header(len_u32));
         pkt.extend_from_slice(payload);
         pkt
     }
@@ -300,24 +323,26 @@ impl StreamShared {
         self.tx_cv.notify_all();
     }
 
-    fn take_tx(&self, max: usize) -> Vec<u8> {
-        let mut tx = self.shared_take_tx_locked(max);
-        tx.shrink_to_fit();
-        tx
-    }
-
-    fn shared_take_tx_locked(&self, max: usize) -> Vec<u8> {
+    fn take_tx_packet(
+        &self,
+        max: usize,
+        encode_hdr: impl FnOnce(usize) -> [u8; VSOCK_HEADER_SIZE],
+    ) -> Option<(Vec<u8>, usize)> {
         let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         let n = max.min(tx.buf.len());
-        let mut out = vec![0u8; n];
-        if n > 0 {
-            deque_drain_into(&mut tx.buf, &mut out);
+        if n == 0 {
+            return None;
+        }
+        let total = VSOCK_HEADER_SIZE.checked_add(n)?;
+        let mut pkt = vec![0u8; total];
+        let hdr = encode_hdr(n);
+        if let Some((hdr_dst, body_dst)) = pkt.split_at_mut_checked(VSOCK_HEADER_SIZE) {
+            hdr_dst.copy_from_slice(&hdr);
+            deque_drain_into(&mut tx.buf, body_dst);
         }
         tx.sync_eventfd();
-        if n > 0 {
-            self.tx_cv.notify_all();
-        }
-        out
+        self.tx_cv.notify_all();
+        Some((pkt, n))
     }
 
     fn tx_is_empty(&self) -> bool {
@@ -751,6 +776,18 @@ impl GuestQueue {
         self.push_normal(pkt)
     }
 
+    // A failed guest write leaves the packet and its budget in place for retry.
+    // A null destination explicitly consumes the packet without copying.
+    fn recv(&mut self, ram: &RamSlice, buf_ptr: usize, max: usize) -> Option<usize> {
+        if buf_ptr != 0 {
+            let pkt = self.packets.front()?;
+            ram.write_bytes(buf_ptr, pkt.get(..pkt.len().min(max))?)?;
+        }
+        let pkt = self.packets.pop_front()?;
+        self.bytes = self.bytes.saturating_sub(pkt.len());
+        Some(pkt.len())
+    }
+
     fn pop(&mut self) -> Option<Vec<u8>> {
         let pkt = self.packets.pop_front()?;
         self.bytes = self.bytes.saturating_sub(pkt.len());
@@ -791,6 +828,13 @@ impl VsockHost {
         }
     }
 
+    /// Configures the per-connection vsock receive/transmit buffer window advertised to the guest,
+    /// clamped to `[64 KiB, MAX_BUF_ALLOC]`.
+    pub fn with_buf_alloc(mut self, buf_alloc: u32) -> Self {
+        self.buf_alloc = buf_alloc.clamp(MIN_BUF_ALLOC, MAX_BUF_ALLOC);
+        self
+    }
+
     /// Largest host -> guest payload the guest's RX buffer (`rx_max`) can receive in one packet.
     fn max_tx_to_guest_payload(&self) -> usize {
         self.rx_max.saturating_sub(VSOCK_HEADER_SIZE).clamp(4096, DEFAULT_MAX_PAYLOAD)
@@ -812,16 +856,8 @@ impl VsockHost {
     }
 
     pub fn driver_recv(&mut self, ram: &RamSlice, buf_ptr: usize, max: usize) -> i32 {
-        let Some(pkt) = self.to_guest.pop() else {
-            return 0;
-        };
-        if buf_ptr != 0 {
-            let n = pkt.len().min(max);
-            if let Some(slice) = pkt.get(..n) {
-                let _ = ram.write_bytes(buf_ptr, slice);
-            }
-        }
-        i32::try_from(pkt.len()).unwrap_or(i32::MAX)
+        let len = self.to_guest.recv(ram, buf_ptr, max).unwrap_or(0);
+        i32::try_from(len).unwrap_or(i32::MAX)
     }
 
     /// Peeks the next queued host -> guest virtio-vsock packet (`44-byte header + payload`)
@@ -846,9 +882,7 @@ impl VsockHost {
         let Some(h) = VsockHeader::decode(hdr44) else {
             return (ERR_EINVAL, false);
         };
-        if payload.len() > MAX_GUEST_TX_PAYLOAD
-            || usize::try_from(h.len).ok() != Some(payload.len())
-        {
+        if payload.len() > MAX_GUEST_TX_PAYLOAD || usize::try_from(h.len) != Ok(payload.len()) {
             return (ERR_EINVAL, false);
         }
         let before = self.to_guest.len();
@@ -868,7 +902,10 @@ impl VsockHost {
         let Some(hdr_bytes) = ram.get(hdr_ptr, VSOCK_HEADER_SIZE) else {
             return (ERR_EINVAL, false);
         };
-        if len > MAX_GUEST_TX_PAYLOAD {
+        let Some(h) = VsockHeader::decode(hdr_bytes) else {
+            return (ERR_EINVAL, false);
+        };
+        if len > MAX_GUEST_TX_PAYLOAD || usize::try_from(h.len) != Ok(len) {
             return (ERR_EINVAL, false);
         }
         let payload: &[u8] = if len > 0 {
@@ -891,6 +928,7 @@ impl VsockHost {
         reply: ConnectReply,
     ) -> bool {
         if self.closed || !self.enabled {
+            // A closed channel means the receiver has gone.
             let _ = reply.send(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "vsock host is closed",
@@ -898,6 +936,7 @@ impl VsockHost {
             return false;
         }
         if !self.to_guest.can_queue_normal(VSOCK_HEADER_SIZE) {
+            // The caller may have abandoned the connection before receiving the refusal.
             let _ = reply.send(Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "vsock guest RX queue is full",
@@ -1063,6 +1102,7 @@ impl VsockHost {
         self.to_guest.clear();
         for (_, mut c) in self.conns.drain() {
             if let Some(reply) = c.connect_reply.take() {
+                // A closed channel means the receiver has gone.
                 let _ = reply
                     .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "unkernel exited")));
             }
@@ -1204,6 +1244,7 @@ impl VsockHost {
                     removed.state = ConnState::Closed;
                     if was_connecting {
                         if let Some(reply) = removed.connect_reply.take() {
+                            // A closed channel means the receiver has gone.
                             let _ = reply.send(Err(io::Error::new(
                                 io::ErrorKind::ConnectionRefused,
                                 format!("vsock port {} refused by guest", removed.remote_port),
@@ -1280,13 +1321,14 @@ impl VsockHost {
                 break;
             };
             let take = credit.min(max_payload).min(room);
-            let chunk = c.shared.take_tx(take);
-            if chunk.is_empty() {
+            let hdr_template = c.header(guest_cid, buf_alloc, VSOCK_OP_RW, 0);
+            let Some((pkt, n)) = c.shared.take_tx_packet(take, |len| {
+                hdr_template.encode_header(u32::try_from(len).unwrap_or(u32::MAX))
+            }) else {
                 break;
-            }
-            let len_u32 = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            };
+            let len_u32 = u32::try_from(n).unwrap_or(u32::MAX);
             c.tx_cnt = c.tx_cnt.wrapping_add(len_u32);
-            let pkt = c.header(guest_cid, buf_alloc, VSOCK_OP_RW, 0).encode_packet(&chunk);
             self.to_guest.push_normal(pkt);
         }
 
@@ -1353,6 +1395,7 @@ impl VsockHost {
             c.state = ConnState::Closed;
         }
         if let Some(reply) = c.connect_reply.take() {
+            // A closed channel means the receiver has gone.
             let _ = reply.send(Err(io::Error::new(
                 err_kind,
                 format!("vsock connect to port {} failed", c.remote_port),

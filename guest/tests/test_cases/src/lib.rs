@@ -169,7 +169,26 @@ impl Shard {
 pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
-        TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk)),
+        TestCase::new("dax-disk", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Ext4)),
+        TestCase::new("dax-disk-sparse", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDisk::Sparse)),
+        // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
+        TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
+        TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
+        TestCase::new(
+            "dax-disk-profile-16g",
+            &[Tag::Manual],
+            Box::new(TestDaxDisk::Profile(16 << 30)),
+        ),
+        TestCase::new(
+            "dax-disk-profile-64g",
+            &[Tag::Manual],
+            Box::new(TestDaxDisk::Profile(64 << 30)),
+        ),
+        TestCase::new(
+            "dax-disk-profile-256g",
+            &[Tag::Manual],
+            Box::new(TestDaxDisk::Profile(256 << 30)),
+        ),
         TestCase::new(
             "dax-disk-import-xfs",
             &[Tag::E2e, Tag::Nightly],
