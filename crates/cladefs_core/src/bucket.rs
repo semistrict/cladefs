@@ -2510,8 +2510,9 @@ mod tests {
             max_lag_bytes: 4096,
             ..Default::default()
         };
-        let open =
-            Arc::new(kept_in(dir.path().join("cell"), (1 << 30, None), &bucket, options).await.unwrap());
+        let open = Arc::new(
+            kept_in(dir.path().join("cell"), (1 << 30, None), &bucket, options).await.unwrap(),
+        );
 
         // Seed the first commit before black-holing the bucket.
         write(&open, 1, &pattern(1, BLOCK)).await;
