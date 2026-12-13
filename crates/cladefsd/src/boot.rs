@@ -349,8 +349,12 @@ pub(super) async fn boot_embedded_with_vars(
                         canonical_cells.display(),
                         canonical_root.display(),
                     );
-                    let wal_candidate =
-                        custom_wal_check.unwrap_or_else(|| canonical_root.join("wal"));
+                    // Normalize away trailing slashes / `.` so `symlink_metadata` inspects the
+                    // final path component itself rather than traversing a dangling symlink (H2).
+                    let wal_candidate: std::path::PathBuf = custom_wal_check
+                        .unwrap_or_else(|| canonical_root.join("wal"))
+                        .components()
+                        .collect();
                     let (canonical_wal, wal_dev) = match host_fs::symlink_metadata(&wal_candidate) {
                         Ok(meta) => {
                             anyhow::ensure!(

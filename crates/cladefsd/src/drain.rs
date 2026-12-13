@@ -224,6 +224,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let mut cas_failed = false;
+    let mut makings_timed_out = false;
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
             daemon.accepting_work.done().await;
@@ -250,7 +251,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // landed live only in memory, so we must NOT silently abandon them and report clean
             // success (High #13): await `makings_settled` (0ms when no unborn cells exist) within
             // the drain timeout and surface any remaining pending makings in `Left`.
-            let makings_settled = if wal_drain {
+            if wal_drain {
                 if daemon.host.local().pending_makings() > 0 {
                     let wait = Duration::from_secs(2).min(within.saturating_sub(began.elapsed()));
                     if tokio::time::timeout(wait, daemon.host.local().makings_settled())
@@ -262,17 +263,12 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                              making(s)",
                             daemon.host.local().pending_makings()
                         );
-                        false
-                    } else {
-                        true
+                        makings_timed_out = true;
                     }
-                } else {
-                    true
                 }
             } else {
                 daemon.host.local().makings_settled().await;
-                true
-            };
+            }
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
             let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
@@ -281,7 +277,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // Never release durable volume locks unless makings settled BEFORE the cleanup and
             // uploader barriers, uploaders reached zero, no durability error was recorded, and no
             // makings remain pending (H4).
-            if makings_settled && uploaded && !wal_drain_failed && pending_makings == 0 {
+            if !makings_timed_out && uploaded && !wal_drain_failed && pending_makings == 0 {
                 let mut total_cells = 0usize;
                 let mut total_bytes = 0u64;
                 if wal_drain && let Some(pool) = daemon.disk_pool() {
@@ -316,7 +312,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.control_shutdown.send_replace(true);
             daemon.control_listener_work.done().await;
-            (uploaded, undetached, pending_makings, wal_drain_failed, makings_settled)
+            (uploaded, undetached, pending_makings, wal_drain_failed)
         })
         .await
     };
@@ -327,11 +323,11 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     let exports_left = exports_failed.max(crate::export::count(daemon));
     let pending_makings = daemon.host.local().pending_makings();
     let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
-    let makings_settled = drained.as_ref().is_ok_and(|(_, _, _, _, settled)| *settled);
     match drained {
-        Ok((true, 0, 0, false, true))
+        Ok((true, 0, 0, false))
             if !health
                 && !cas_failed
+                && !makings_timed_out
                 && exports_left == 0
                 && fuse_failed == 0
                 && pending_makings == 0
@@ -354,11 +350,15 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             },
             cleanup: daemon.cleanup_work.count(),
             mounted: crate::mounted::count(daemon),
-            undetached: drained.as_ref().map_or(0, |(_, undetached, _, _, _)| *undetached),
+            undetached: drained.as_ref().map_or(0, |(_, undetached, _, _)| *undetached),
             exports: exports_left,
             fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
-            pending_makings: if makings_settled { pending_makings } else { pending_makings.max(1) },
+            pending_makings: if makings_timed_out {
+                pending_makings.max(1)
+            } else {
+                pending_makings
+            },
             wal_drain_failed,
             cas: cas_failed,
         }),

@@ -5451,8 +5451,13 @@ async fn drain_recovered_wal_cells(
             if !still_has {
                 continue;
             }
-            // Coordinate with foreground opens and daemon shutdown via `WalDrainerCoord`.
+            // Coordinate with foreground opens, parked closers, and daemon shutdown via
+            // `WalDrainerCoord`. Requeue on contention unless draining so an upload retry is never
+            // permanently discarded behind a parked closer from an earlier failed attempt (M19).
             let Some(drain_guard) = daemon.wal_drainers.begin(cell_id) else {
+                if !*daemon.draining.borrow() {
+                    retry.push(item);
+                }
                 continue;
             };
             // Resolve this cell's authoritative bucket (supports non-default buckets; High #14).
