@@ -17,14 +17,15 @@
 #   scripts/blaze.sh <cmd> [args...]          Run `blaze <cmd> [args...]` with cladefs env defaults
 #
 # Environment overrides:
-#   BLAZE_HOME      Isolated Blaze home (default: ${XDG_CACHE_HOME:-$HOME/.cache}/cladefs-blaze)
+#   BLAZE_HOME      Blaze home directory (default: $HOME/.blaze; releases before 62e81da0 read
+#                   $HOME/.blaze/toolchain directly even when BLAZE_HOME is overridden)
 #   BLAZE_BIN       Path to an existing blaze binary (skips $BLAZE_HOME/bin/blaze lookup)
 #   BLAZE_VERSION   Explicit Blaze release version (overrides per-platform default)
 #   BLAZE_CHANNEL   Release channel when BLAZE_VERSION is set to "channel" (stable|canary)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-BLAZE_HOME="${BLAZE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/cladefs-blaze}"
+BLAZE_HOME="${BLAZE_HOME:-$HOME/.blaze}"
 export BLAZE_HOME
 
 # Default pinned releases per platform (as of 2026-12-13):
@@ -220,7 +221,11 @@ cmd_eval() {
         "$bin" check -p "$pkg" >"$out_file" 2>&1 || rc=$?
         t1="$(now_ms)"
         printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
-        head -n 60 "$out_file"
+        head -n 50 "$out_file"
+        if [[ $(wc -l < "$out_file") -gt 50 ]]; then
+            printf '... (tail) ...\n'
+            tail -n 30 "$out_file"
+        fi
         summary="$pkg: check_cold=${rc}($((t1 - t0))ms)"
 
         if [[ $rc -eq 0 ]]; then
@@ -244,23 +249,31 @@ cmd_eval() {
         results+=("$summary")
     done
 
-    # Measure a real 1-line incremental edit on base32_id if it passed check.
+    # Measure a real item edit (check + test) on base32_id if it passed check.
     if [[ ${results[0]:-} == *"check_warm=0"* ]]; then
         local target_rs="$ROOT/crates/base32_id/src/lib.rs"
         local backup
         backup="$(mktemp)"
         cp "$target_rs" "$backup"
         trap 'cp "$backup" "$target_rs" 2>/dev/null || true; rm -f "$backup" "${out_file:-}"' RETURN
-        printf '\n// blaze incremental eval touch\n' >> "$target_rs"
-        printf '\n=== blaze check -p base32_id (1-line comment edit) ===\n'
+        printf '\n#[allow(dead_code)]\nfn _blaze_eval_probe() -> u32 { 42 }\n' >> "$target_rs"
+        printf '\n=== blaze check -p base32_id (after item edit) ===\n'
         t0="$(now_ms)"
         rc=0
         "$bin" check -p base32_id >"$out_file" 2>&1 || rc=$?
         t1="$(now_ms)"
         printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
+        local edit_check="check=${rc}($((t1 - t0))ms)"
+        printf '--- blaze test -p base32_id (after item edit) ---\n'
+        t0="$(now_ms)"
+        rc=0
+        "$bin" test -p base32_id >"$out_file" 2>&1 || rc=$?
+        t1="$(now_ms)"
+        printf 'rc=%d elapsed=%dms\n' "$rc" "$((t1 - t0))"
+        tail -n 20 "$out_file"
         cp "$backup" "$target_rs"
         rm -f "$backup"
-        results+=("base32_id_incr_edit: check=${rc}($((t1 - t0))ms)")
+        results+=("base32_id_incr_edit: ${edit_check} test=${rc}($((t1 - t0))ms)")
     fi
 
     printf '\n=== blaze check (full workspace) ===\n'
