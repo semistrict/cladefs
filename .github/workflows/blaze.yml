@@ -1,0 +1,65 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Optional evaluation of Indexable Blaze (https://github.com/indexable-inc/blaze) on the two
+# Tier-1 platforms where Blaze ships working releases with bundled toolchains:
+# Linux ARM64 (ubuntu-24.04-arm) and macOS Apple Silicon (macos-15).
+#
+# Runs only on manual dispatch or on pull requests that touch scripts/blaze.sh or this workflow.
+name: Blaze (Optional)
+
+on:
+  workflow_dispatch:
+    inputs:
+      blaze_version:
+        description: Optional Blaze version override (empty uses platform default in scripts/blaze.sh)
+        type: string
+        default: ""
+      crates:
+        description: Optional space-separated crate list for scripts/blaze.sh eval
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - scripts/blaze.sh
+      - .github/workflows/blaze.yml
+
+concurrency:
+  group: blaze-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  evaluate:
+    name: blaze (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+          - name: macos-arm64
+            runner: macos-15
+    env:
+      CLADEFS_BUILD_COMMIT: ${{ github.sha }}
+      BLAZE_VERSION: ${{ inputs.blaze_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blaze
+        run: scripts/blaze.sh install
+      - name: Blaze doctor
+        run: scripts/blaze.sh doctor
+      - name: Evaluate Blaze on cladefs crates
+        env:
+          EVAL_CRATES: ${{ inputs.crates }}
+        run: |
+          if [[ -n $EVAL_CRATES ]]; then
+            scripts/blaze.sh eval --crates "$EVAL_CRATES"
+          else
+            scripts/blaze.sh eval
+          fi
