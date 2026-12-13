@@ -632,6 +632,12 @@ impl OpenCell {
         }
         if let Err(err) = self.local.close().await {
             log::error!("cladefs: closing an extent store: {err:#}");
+            if self.host.local().wal_draining() {
+                self.host.local().record_wal_drain_failure(format!(
+                    "closing extent store for cell {} failed: {err:#}",
+                    self.cell()
+                ));
+            }
         }
         if self.is_ephemeral() {
             // Reclaim what is free now. No caller needs the reclaimed count.
@@ -1899,6 +1905,14 @@ impl OpenCell {
         }
     }
 
+    /// Updates the idle grace window for background `<C>head.wal = None` detachment when a
+    /// foreground open adopts a drainer-parked cell (Medium #20).
+    pub fn set_wal_detach_idle(&self, idle: Option<std::time::Duration>) {
+        if let Some(uploader) = &self.uploader {
+            uploader.set_wal_detach_idle(idle);
+        }
+    }
+
     /// cladefs: what the open cell's uploader has done, and has left to do, if it has one
     /// (TASK-50.5).
     pub fn upload_status(&self) -> Result<Option<local_cell::upload::UploadStatus>> {
@@ -1923,9 +1937,9 @@ impl OpenCell {
         let uploader = self.uploader.as_ref().ok_or(Errno::ENOTSUP)?;
         let epoch = self.local.last_commit().map_err(errno)?;
         let uploaded = uploader.uploaded(epoch);
-        Ok(Box::pin(async move {
-            upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno)
-        }))
+        Ok(Box::pin(
+            async move { upload_wait(epoch).run_async(uploaded).await.map_err(upload_errno) },
+        ))
     }
 
     /// Writes `slices` at offset 0 of `extent` and immediately commits `root` (and optional

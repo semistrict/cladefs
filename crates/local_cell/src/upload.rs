@@ -1533,11 +1533,15 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// (relocation worker) so `host.uploaders` and `Stopped` only fire once every task holding
     /// the cell has dropped (board 14867, hotbed review 266 #1456).
     stop_token: std::sync::OnceLock<std::sync::Weak<RunningUploader>>,
-    /// Per-cell 4-state `Record::wal` CAS controller (`Fsync::Wal`, boards 16717, 17308).
+    /// Per-cell 5-state `Record::wal` CAS controller (`Fsync::Wal`, boards 16717, 17308).
     volume_head: std::sync::OnceLock<Arc<crate::wal_volume::VolumeHeadAttachment>>,
     /// True once this cell has been opened in `Fsync::Wal` mode (from either `options.fsync` or
     /// the persisted `head.level == Some(Fsync::Wal)`).
     wal_active: std::sync::atomic::AtomicBool,
+    /// Dynamic idle grace window before background `<C>head.wal = None` detachment; initialized
+    /// from `options.wal_detach_idle` and updated when a foreground open adopts a drainer-parked
+    /// cell (Medium #20).
+    wal_detach_idle: Mutex<Option<Duration>>,
 }
 
 /// Refcounted teardown guard for an uploader and its child tasks: decrements `host.uploaders` and
@@ -2059,6 +2063,15 @@ impl<D: Dir> Uploader<D> {
     ) -> impl std::future::Future<Output = Result<(), Failure>> + Send + use<D> {
         let shared = self.shared.clone();
         async move { shared.detach_wal_if_caught_up().await }
+    }
+
+    /// Updates the idle grace window for background `<C>head.wal = None` detachment (used when a
+    /// foreground open adopts a startup-drainer-parked cell so the foreground detach policy
+    /// replaces the drainer's immediate-detach policy; Medium #20).
+    pub fn set_wal_detach_idle(&self, idle: Option<Duration>) {
+        *self.shared.wal_detach_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            idle;
+        self.shared.wake.notify_one();
     }
 
     /// What waiting for the commits up to `epoch` uploaded waits for, if they aren't, their
@@ -2895,6 +2908,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         (clock, spawn): (Clock, Spawn),
         keys: keys::Host,
     ) -> Arc<Self> {
+        let wal_detach_idle = options.wal_detach_idle;
         Arc::new(Self {
             host,
             cell: std::sync::OnceLock::new(),
@@ -2922,6 +2936,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             stop_token: std::sync::OnceLock::new(),
             volume_head: std::sync::OnceLock::new(),
             wal_active: std::sync::atomic::AtomicBool::new(false),
+            wal_detach_idle: Mutex::new(wal_detach_idle),
         })
     }
 
@@ -2973,35 +2988,38 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 )));
             }
         }
-        // Persist the `wal-attached` marker BEFORE the first `set_wal(Some(volume_id))` CAS so
-        // O(cells) startup discovery always finds this cell even if all local segments finish
-        // uploading before a crash or fast `SIGTERM` shutdown (WalPresenceInvariant).
-        if !volume_head.is_attached_to(volume.id()) {
-            let cell = self.cell().clone();
-            host_fs::blocking_async(move || cell.mark_wal_attached())
-                .await
-                .map_err(|err| Failure::Local(Arc::new(err)))?;
-        }
         // Attach `<C>head.wal = Some(volume.id())` once on first write (0 RTTs thereafter).
-        if bucket_cell::rules().wal_cas_before_ack
-            && let Err(err) = volume_head.ensure_attached(&writer, volume.id(), through).await
-        {
-            let failure = Failure::from(err);
-            if matches!(
-                &failure,
-                Failure::Bucket(
-                    bucket_cell::Error::Fenced
-                        | bucket_cell::Error::Stale
-                        | bucket_cell::Error::Deleted
-                        | bucket_cell::Error::NoCell
-                        | bucket_cell::Error::Lost(_)
-                        | bucket_cell::Error::Corrupt(_)
-                )
-            ) {
-                self.fail(&writer, failure.clone());
-                self.wake.notify_one();
+        // Persist the `wal-attached` marker strictly inside `ensure_attached`'s exclusive
+        // `Attaching` state BEFORE `set_wal(Some)` so it can never race with marker removal in
+        // `Detaching` (Critical #2, #5; WalPresenceInvariant).
+        if bucket_cell::rules().wal_cas_before_ack {
+            let cell = self.cell().clone();
+            let attached = volume_head
+                .ensure_attached(&writer, volume.id(), through, || async move {
+                    host_fs::blocking_async(move || cell.mark_wal_attached()).await
+                })
+                .await;
+            if let Err(err) = attached {
+                let failure = match err {
+                    Ok(bucket_err) => Failure::from(bucket_err),
+                    Err(local_err) => Failure::Local(Arc::new(local_err)),
+                };
+                if matches!(
+                    &failure,
+                    Failure::Bucket(
+                        bucket_cell::Error::Fenced
+                            | bucket_cell::Error::Stale
+                            | bucket_cell::Error::Deleted
+                            | bucket_cell::Error::NoCell
+                            | bucket_cell::Error::Lost(_)
+                            | bucket_cell::Error::Corrupt(_)
+                    )
+                ) {
+                    self.fail(&writer, failure.clone());
+                    self.wake.notify_one();
+                }
+                return Err(failure);
             }
-            return Err(failure);
         }
         // Wake the uploader loop without setting `wanted = true`: commits are already durable in
         // `cell_dir` on the WAL volume, so we must NOT force-close a tiny 1-commit segment on
@@ -3026,14 +3044,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             return Ok(());
         };
         let cold_acked = self.progress().head_acknowledged;
-        match volume_head.detach_if_caught_up(&writer, cold_acked).await {
-            Ok(detached) => {
-                if detached || volume_head.attached_wal().is_none() {
-                    let cell = self.cell().clone();
-                    host_fs::blocking_async(move || cell.clear_wal_attached()).await;
-                }
-                Ok(())
-            }
+        let cell = self.cell().clone();
+        match volume_head
+            .detach_if_caught_up(&writer, cold_acked, || async move {
+                host_fs::blocking_async(move || cell.clear_wal_attached()).await;
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
             Err(err) => {
                 let failure = Failure::from(err);
                 if matches!(
@@ -3639,6 +3657,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             "cladefs: WAL-drain final local flush for cell {} failed: {err:#}",
                             writer.cell()
                         );
+                        if let Some(host) = &self.host {
+                            host.record_wal_drain_failure(format!(
+                                "final local flush for cell {} failed: {err:#}",
+                                writer.cell()
+                            ));
+                        }
                     }
                 }
                 return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
@@ -3745,21 +3769,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             || (uncheckpointed > 0 && no_checkpoint_yet)
                             || uncheckpointed_free
                             || uncheckpointed_version;
-                        if checkpointing && let Err(err) = writer.checkpoint().await {
-                            log::warn!("cladefs: checkpointing cell {}: {err}", writer.cell());
+                        if checkpointing && self.checkpoint_unless_cut(&writer).await.is_err() {
+                            return self
+                                .fail(&writer, Failure::msg("the uploader stopped, cut short"));
                         }
                         // Clean shutdown: all durable local commits are now cold-acknowledged, so
                         // clear `Record::wal = None` via CAS before close returns (boards 16717,
                         // 17308).
                         if let Some(volume_head) = self.volume_head.get() {
                             let cold_acked = self.progress().head_acknowledged;
-                            match volume_head.detach_if_caught_up(&writer, cold_acked).await {
-                                Ok(true) => {
-                                    let cell = self.cell().clone();
+                            let cell = self.cell().clone();
+                            match volume_head
+                                .detach_if_caught_up(&writer, cold_acked, || async move {
                                     host_fs::blocking_async(move || cell.clear_wal_attached())
                                         .await;
-                                }
-                                Ok(false) => {}
+                                })
+                                .await
+                            {
+                                Ok(_) => {}
                                 Err(err) => {
                                     log::warn!(
                                         "cladefs: detaching durable volume marker on close for cell {}: {err}",
@@ -3867,8 +3894,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     wal_detach_wait = None;
                     wal_detach_ready = false;
                 } else if wal_detach_work.is_none() && !stop && !wal_drain {
-                    let immediate = wal_detach_ready
-                        || self.options.wal_detach_idle.is_some_and(|idle| idle.is_zero());
+                    let detach_idle = *self
+                        .wal_detach_idle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let immediate =
+                        wal_detach_ready || detach_idle.is_some_and(|idle| idle.is_zero());
                     if immediate {
                         wal_detach_wait = None;
                         wal_detach_ready = false;
@@ -3877,19 +3908,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         let cold_acked = self.progress().head_acknowledged;
                         wal_detach_work = Some(
                             async move {
-                                let res = volume_head.detach_if_caught_up(&writer, cold_acked).await;
-                                if matches!(res, Ok(true)) {
-                                    host_fs::blocking_async(move || cell.clear_wal_attached())
-                                        .await;
-                                }
-                                res
+                                volume_head
+                                    .detach_if_caught_up(&writer, cold_acked, || async move {
+                                        host_fs::blocking_async(move || cell.clear_wal_attached())
+                                            .await;
+                                    })
+                                    .await
                             }
                             .boxed(),
                         );
-                    } else if let Some(idle) = self.options.wal_detach_idle
+                    } else if let Some(idle) = detach_idle
                         && wal_detach_wait.is_none()
                     {
                         wal_detach_wait = Some((self.clock)(idle));
+                    } else if detach_idle.is_none() {
+                        wal_detach_wait = None;
                     }
                 }
             }
@@ -4023,9 +4056,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // On v21 (`storage >= 9`) cells, reclaim dead 4 KiB sectors in closed
                     // untaken segments off the guest `fsync` reply path whenever new segments
                     // finish framing during lag or outage (board 17310).
-                    if !stop
-                        && let Err(err) = self.cell().punch_dead_local_segments().await
-                    {
+                    if !stop && let Err(err) = self.cell().punch_dead_local_segments().await {
                         log::warn!(
                             "cladefs: punching dead local segments for cell {}: {err:#}",
                             writer.cell()
@@ -5053,8 +5084,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let open_cell = blocking(|| recovering.open(options, opening))?;
         // OnceLock: initialized once when the unborn cell opens.
-        let _ =
-            self.volume_head.set(Arc::new(crate::wal_volume::VolumeHeadAttachment::new(None, 0, 0)));
+        let _ = self
+            .volume_head
+            .set(Arc::new(crate::wal_volume::VolumeHeadAttachment::new(None, 0, 0)));
         if is_wal {
             self.wal_active.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -5252,19 +5284,22 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             self.progress().wanted = true;
             self.wake.notify_one();
         } else if head_wal.is_some()
-            && !(self.options.wal_detach_idle.is_none()
+            && !(*self.wal_detach_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                == None
                 && self.options.require_wal.is_none()
                 && is_wal)
         {
             // Cold object storage already holds every commit from `cell_dir`, and this opening
             // does not keep `Record::wal` attached across idle periods (e.g. a startup drainer or
             // explicit `wal_detach_idle`): clear `Record::wal = None` right away.
-            match volume_head.detach_if_caught_up(&writer, cold_acked).await {
-                Ok(true) => {
-                    let cell = open_cell.clone();
+            let cell = open_cell.clone();
+            match volume_head
+                .detach_if_caught_up(&writer, cold_acked, || async move {
                     host_fs::blocking_async(move || cell.clear_wal_attached()).await;
-                }
-                Ok(false) => {}
+                })
+                .await
+            {
+                Ok(_) => {}
                 Err(err) => {
                     log::warn!(
                         "cladefs: clearing caught-up volume marker for cell {}: {err}",
@@ -5359,6 +5394,29 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 futures::future::Either::Left((settled, _)) => {
                     if let Err(err) = settled {
                         log::warn!("cladefs: counting the first state of {}: {err}", writer.cell());
+                    }
+                    return Ok(());
+                }
+                futures::future::Either::Right(((), _)) => continue,
+            }
+        }
+    }
+
+    /// Writes `writer`'s clean-shutdown checkpoint, unless the uploader is cut short
+    /// ([`Uploader::cut_short`]) or enters `DrainMode::Wal` shutdown first (`Err(())` then), so a
+    /// slow checkpoint PUT never stalls a foreground VM waiting to reopen the cell.
+    async fn checkpoint_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
+        let mut checkpointing = std::pin::pin!(writer.checkpoint());
+        loop {
+            let mut woken = std::pin::pin!(self.wake.notified());
+            woken.as_mut().enable();
+            if self.progress().cut || self.host.as_ref().is_some_and(|h| h.wal_draining()) {
+                return Err(());
+            }
+            match futures::future::select(checkpointing.as_mut(), woken).await {
+                futures::future::Either::Left((done, _)) => {
+                    if let Err(err) = done {
+                        log::warn!("cladefs: checkpointing cell {}: {err}", writer.cell());
                     }
                     return Ok(());
                 }
@@ -5522,24 +5580,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // Partition `closed` into tumbling upload groups (board 17309):
         // - Never split a multi-segment continuation (`continued.is_some()`).
         // - Always stop a group at a `MakeVersion` cut (`!versions.is_empty()`).
-        // - When any segment has punched dead runs (v21 `local-punch`, board 17310), extend the
-        //   group at least through `punched_through_commit` (deferring if `closed` has not yet
-        //   reached `punched_through_commit`).
-        // - Single-segment dense groups with no elided or punched extents take the zero-copy
-        //   verbatim fast path (restamping `footer.segment` only if an earlier coalesced group
-        //   shifted `in_flight.next_bucket_segment`).
-        // - Multi-segment or sparse/punched groups fold seals + frees and repack only surviving
-        //   live extents via `SegmentBuilder` (`Continued` + ending segment), seeding NVMe
-        //   `part-cache` via `Cache::keep_framed_object`.
+        // - When any segment has punched dead 1 MiB parts (v21 `local-punch`, board 17310), extend
+        //   the group at least through that group's per-segment `segment_punched_through`
+        //   watermark (deferring cleanly if `closed` has not yet reached it).
+        // - Single-segment dense groups with no elided or punched extents (or segments finishing a
+        //   split verbatim continuation) take the zero-copy verbatim fast path (restamping
+        //   `footer.segment` AND recomputing `own` keys from the stamped footer if an earlier
+        //   coalesced group shifted `in_flight.next_bucket_segment`).
+        // - Multi-segment or sparse/punched groups fold seals + frees in pure metadata and create
+        //   lazy `Body` closures so `Writer::upload` acquires `writer.budget()` BEFORE reading or
+        //   framing any surviving extent bytes, seeding NVMe `part-cache` without cloning.
         const COALESCE_SEGMENT_BYTES: u64 = 32 << 20;
         const COALESCE_PACK_LIMIT: u64 = 32 << 20;
         // Under MadSim BUGGIFY, drop the repacked chunk limit to 32 KiB so small simulation
         // bursts exercise multi-segment `Continued` + ending `Coalesced` upload groups.
-        let coalesce_segment_bytes =
-            if bucket_cell::buggify!(0.25) { 32 << 10 } else { COALESCE_SEGMENT_BYTES };
+        let budget_chunk_cap = (writer.budget().limits().bytes / 3).max(64 << 10);
+        let coalesce_segment_bytes = if bucket_cell::buggify!(0.25) {
+            32 << 10
+        } else {
+            COALESCE_SEGMENT_BYTES.min(budget_chunk_cap)
+        };
         let cover_punched = bucket_cell::rules().wal_coalesce_covers_punched;
 
-        let punched_through = cell.punched_through_commit();
         let cell_id = writer.cell();
         let writer_epoch = writer.epoch();
         let paths = writer.framing().paths;
@@ -5548,11 +5610,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let cell_dev = cell.dir().disk().and_then(|d| d.dev());
             c.allows_cross_device() && !cell_dev.is_some_and(|dev| c.has_disk(dev))
         });
+        let seg_total_bytes = |s: &crate::uploads::Closed<D::File>| -> u64 {
+            s.data_len.saturating_add(s.own.iter().fold(0u64, |acc, o| acc.saturating_add(o.size)))
+        };
 
         // Build complete tumbling groups over `closed`. If a trailing partial continuation or an
         // incomplete punched range cannot be submitted yet, leave it untaken for the next pass.
-        let mut groups: Vec<Vec<crate::uploads::Closed<D::File>>> = Vec::new();
+        let mut groups: Vec<(Vec<crate::uploads::Closed<D::File>>, bool)> = Vec::new();
         let mut deferred_numbers: Vec<u64> = Vec::new();
+        let mut force_verbatim_cont = in_flight.verbatim_continuation;
         let mut iter = closed.into_iter().peekable();
         while let Some(first) = iter.next() {
             let mut group = vec![first];
@@ -5573,19 +5639,37 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     break;
                 }
                 // Leading partial continuation (e.g. a commit spanning > `IN_FLIGHT` segments):
-                // submit verbatim so forward progress never deadlocks.
-                groups.push(group);
+                // submit verbatim so forward progress never deadlocks, and force the remaining
+                // segments of this continuation onto the verbatim path too (High #9).
+                force_verbatim_cont = true;
+                groups.push((group, true));
                 break;
             }
-            let mut group_bytes: u64 = group.iter().map(|s| s.data_len).sum();
-            let mut has_punched = group.iter().any(|s| cell.is_segment_punched(s.number));
+            if force_verbatim_cont {
+                // This group finishes an earlier split continuation submitted verbatim: upload its
+                // segments verbatim so `Queue::acknowledge` sees uniform `AckSpec::Single` entries
+                // across the entire split commit (High #9).
+                force_verbatim_cont = false;
+                groups.push((group, true));
+                continue;
+            }
+            let mut group_bytes: u64 = group.iter().map(seg_total_bytes).sum();
+            let mut group_punched_through: u64 = group
+                .iter()
+                .filter_map(|s| cell.segment_punched_through(s.number))
+                .max()
+                .unwrap_or(0);
+            let mut has_punched = group_punched_through > 0
+                || group.iter().any(|s| cell.is_segment_punched(s.number));
             // Coalesce subsequent complete segments into this tumbling group while:
             // - current tail has no `MakeVersion` cut, AND
-            // - either we still must reach `punched_through` OR total bytes stay within budget.
+            // - either we still must reach this group's `group_punched_through` OR total bytes
+            //   (including own extents) stay within budget.
             while group.last().is_some_and(|s| s.footer.contents.versions.is_empty()) {
                 let need_more_for_punch = cover_punched
                     && has_punched
-                    && group.last().is_some_and(|s| s.last() < punched_through);
+                    && group_punched_through > 0
+                    && group.last().is_some_and(|s| s.last() < group_punched_through);
                 let Some(next_peek) = iter.peek() else { break };
                 if !cover_punched && has_punched {
                     // Negative-rule test (`NoCoalesceCoversPunched`): stop before covering the
@@ -5593,12 +5677,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     break;
                 }
                 if !need_more_for_punch
-                    && group_bytes.saturating_add(next_peek.data_len) > COALESCE_SEGMENT_BYTES * 2
+                    && group_bytes.saturating_add(seg_total_bytes(next_peek))
+                        > COALESCE_SEGMENT_BYTES * 2
                 {
                     break;
                 }
-                // Only pull in the next commit unit if it completes inside `iter` (or we are
-                // forced to extend for a punched range).
+                // Only pull in the next commit unit if it completes inside `iter`.
                 let next = iter.next().unwrap();
                 let mut unit = vec![next];
                 while unit.last().is_some_and(|s| s.footer.contents.continued.is_some()) {
@@ -5612,17 +5696,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     break;
                 }
                 group_bytes =
-                    group_bytes.saturating_add(unit.iter().map(|s| s.data_len).sum::<u64>());
-                has_punched |= unit.iter().any(|s| cell.is_segment_punched(s.number));
+                    group_bytes.saturating_add(unit.iter().map(seg_total_bytes).sum::<u64>());
+                for s in &unit {
+                    if let Some(pt) = cell.segment_punched_through(s.number) {
+                        group_punched_through = group_punched_through.max(pt);
+                        has_punched = true;
+                    } else if cell.is_segment_punched(s.number) {
+                        has_punched = true;
+                    }
+                }
                 group.extend(unit);
             }
-            // Never upload a punched segment without covering its freeing commit `punched_through`.
-            if cover_punched && has_punched && group.last().is_some_and(|s| s.last() < punched_through) {
+            // Never upload a punched segment without covering its freeing commit.
+            if cover_punched
+                && has_punched
+                && group_punched_through > 0
+                && group.last().is_some_and(|s| s.last() < group_punched_through)
+            {
                 deferred_numbers.extend(group.iter().map(|s| s.number));
-                waiting_for_background_framer = true;
+                deferred_retry = true;
                 break;
             }
-            groups.push(group);
+            groups.push((group, false));
         }
         if !deferred_numbers.is_empty() {
             cell.untake_closed(&deferred_numbers);
@@ -5632,15 +5727,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut next_seg = in_flight.next_bucket_segment;
         let mut data: u64 = 0;
         let mut prepared: Vec<(Objects, crate::cell::AckSpec, u64, bool, bool)> = Vec::new();
-        for group in groups {
+        for (group, force_verbatim) in groups {
             let group_numbers: Vec<u64> = group.iter().map(|s| s.number).collect();
-            let punched_flags: Vec<bool> =
-                group.iter().map(|s| cell.is_segment_punched(s.number)).collect();
-            let any_punched = punched_flags.iter().any(|&p| p);
+            let any_punched = group.iter().any(|s| cell.is_segment_punched(s.number));
             let is_complete_commit =
                 group.last().is_some_and(|s| s.footer.contents.continued.is_none());
 
-            // Fold seals + frees across the tumbling group to measure elided dead bytes.
+            // Fold seals + frees across the tumbling group in pure metadata.
             let mut sealed_runs: BTreeMap<extent_device::ExtentId, (usize, u64, u64)> =
                 BTreeMap::new();
             let mut run_order: Vec<extent_device::ExtentId> = Vec::new();
@@ -5690,7 +5783,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 && surviving_bytes.saturating_mul(4) <= total_raw_data.saturating_mul(3);
             let must_repack =
                 any_punched || elided_runs > 0 || !elided_own.is_empty() || dead_intra_segment;
-            let want_repack = is_complete_commit
+            let want_repack = !force_verbatim
+                && is_complete_commit
                 && (must_repack || (group.len() >= 2 && surviving_bytes <= COALESCE_PACK_LIMIT));
 
             if !want_repack {
@@ -5711,14 +5805,27 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     };
                     let seg_key = paths.segment(cell_id, next_seg, writer_epoch);
                     next_seg += 1;
+                    // Derive own-extent keys from the FINAL stamped footer so renumbered dense
+                    // segments never retain stale pre-shift segment numbers in `own.key` (High #10).
+                    let own_keys: Vec<String> =
+                        closed.footer.own(paths).map(|(_, loc)| loc.key.to_string()).collect();
+                    if own_keys.len() != closed.own.len() {
+                        return Err(Failure::msg(format!(
+                            "segment {} own extent count {} != stamped footer {}",
+                            closed.number,
+                            closed.own.len(),
+                            own_keys.len(),
+                        )));
+                    }
                     let (own, size) = blocking(|| -> Result<_, Failure> {
                         let own = closed
                             .own
                             .iter()
-                            .map(|own| {
+                            .zip(own_keys)
+                            .map(|(own, key)| {
                                 let reader = own.clone();
                                 let body = Body::new(own.size, move || blocking(|| reader.bytes()));
-                                Ok((own.key.clone(), body))
+                                Ok((key, body))
                             })
                             .collect::<Result<_, Failure>>()?;
                         let size =
@@ -5750,74 +5857,25 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     ));
                 }
             } else {
-                // Coalesced repack path: read ONLY surviving extents and pack into `k >= 1`
-                // atomic `Continued` + ending bucket segments (board 17309).
+                // Coalesced repack path: build `Continued` + ending `Footer`s in pure metadata and
+                // attach lazy `Body` closures so `Writer::upload` acquires `writer.budget()`
+                // BEFORE reading or framing any surviving extent or own-extent bytes (boards
+                // 17309, High #11).
                 let last_tag = group.last().expect("non-empty group").tag();
-                let versions = group.last().expect("non-empty group").footer.contents.versions.clone();
-                let encrypting = writer.keys().try_encrypting().map_err(Failure::from)?;
+                let versions =
+                    group.last().expect("non-empty group").footer.contents.versions.clone();
+                let (enc_secret, enc_key_id) =
+                    writer.keys().try_encrypting().map_err(Failure::from)?;
                 let framing = writer.framing();
 
-                let (surviving_extents, surviving_own_preframed) = blocking(|| -> Result<_, Failure> {
-                    let ring_view = group[0].keys.of(cell_id.id);
-                    // Open `Parts` lazily ONLY for local segments that actually have surviving runs.
-                    let mut seg_parts: Vec<
-                        Option<(extent_frame::Parts, std::collections::HashMap<u64, Vec<u8>>)>,
-                    > = (0..group.len()).map(|_| None).collect();
-                    let mut extents = Vec::with_capacity(sealed_runs.len());
-                    for ext in &run_order {
-                        let Some(&(seg_idx, offset, len)) = sealed_runs.get(ext) else {
-                            continue;
-                        };
-                        if seg_parts[seg_idx].is_none() {
-                            let Some((parts, _)) = crate::framed::read_frame(
-                                &*group[seg_idx].file,
-                                &ring_view,
-                            )
-                            .map_err(|err| {
-                                Failure::Local(Arc::new(err.context("reading segment frame")))
-                            })?
-                            else {
-                                return Err(Failure::msg(format!(
-                                    "segment {} framed tail unreadable during coalescing",
-                                    group[seg_idx].number
-                                )));
-                            };
-                            seg_parts[seg_idx] = Some((parts, std::collections::HashMap::new()));
-                        }
-                        let (parts, part_cache) = seg_parts[seg_idx].as_mut().unwrap();
-                        let bytes = crate::framed::read_closed_run(
-                            &group[seg_idx].file,
-                            parts,
-                            offset,
-                            len,
-                            &ring_view,
-                            punched_flags[seg_idx],
-                            part_cache,
-                        )
-                        .map_err(|err| {
-                            Failure::Local(Arc::new(err.context("reading surviving extent")))
-                        })?;
-                        extents.push((*ext, bytes));
-                    }
-                    let mut own_preframed = Vec::with_capacity(sealed_own.len());
-                    for ext in &own_order {
-                        let Some(&(seg_idx, own_idx, seq, logical_len)) = sealed_own.get(ext) else {
-                            continue;
-                        };
-                        let framed = group[seg_idx].own[own_idx]
-                            .bytes()
-                            .map_err(|err| Failure::local(err, "reading surviving own extent"))?;
-                        own_preframed.push((seq, logical_len, framed));
-                    }
-                    Ok((extents, own_preframed))
-                })?;
-
-                // Split surviving in-segment extents into <= 32 MiB chunks for `Continued` + ender.
-                let mut chunks: Vec<Vec<(extent_device::ExtentId, Vec<u8>)>> = Vec::new();
-                let mut cur_chunk: Vec<(extent_device::ExtentId, Vec<u8>)> = Vec::new();
+                // Partition surviving extent metadata (ZERO payload reads yet!) into bounded chunks.
+                let mut chunks: Vec<Vec<(extent_device::ExtentId, usize, u64, u64)>> = Vec::new();
+                let mut cur_chunk: Vec<(extent_device::ExtentId, usize, u64, u64)> = Vec::new();
                 let mut cur_bytes: u64 = 0;
-                for (ext, bytes) in surviving_extents {
-                    let len = bytes.len() as u64;
+                for ext in &run_order {
+                    let Some(&(seg_idx, offset, len)) = sealed_runs.get(ext) else {
+                        continue;
+                    };
                     if !cur_chunk.is_empty()
                         && cur_bytes.saturating_add(len) > coalesce_segment_bytes
                     {
@@ -5825,12 +5883,106 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         cur_bytes = 0;
                     }
                     cur_bytes = cur_bytes.saturating_add(len);
-                    cur_chunk.push((ext, bytes));
+                    cur_chunk.push((*ext, seg_idx, offset, len));
                 }
-                let final_extents = cur_chunk;
+                let final_chunk = cur_chunk;
 
-                let mut chain =
-                    Chain::new(cell_id, writer_epoch, next_seg, max_next_sequence);
+                let group_files: Arc<Vec<Arc<D::File>>> =
+                    Arc::new(group.iter().map(|s| Arc::clone(&s.file)).collect());
+                let group_numbers_arc: Arc<Vec<u64>> = Arc::new(group_numbers.clone());
+                let group_keys = Arc::clone(&group[0].keys);
+
+                // Collect surviving own-extent metadata + lazy readers (ZERO disk reads yet!).
+                let mut surviving_own_meta: Vec<(u64, u64)> = Vec::with_capacity(sealed_own.len());
+                let mut surviving_own_readers: Vec<crate::uploads::ClosedOwn> =
+                    Vec::with_capacity(sealed_own.len());
+                for ext in &own_order {
+                    let Some(&(seg_idx, own_idx, seq, logical_len)) = sealed_own.get(ext) else {
+                        continue;
+                    };
+                    surviving_own_meta.push((seq, logical_len));
+                    surviving_own_readers.push(group[seg_idx].own[own_idx].clone());
+                }
+
+                // Helper to build a lazy governed `Body` that reads ONLY one chunk's surviving
+                // runs (with full 1 MiB part HMAC-SHA256 verification), frames the segment, and
+                // seeds `part-cache` by reference without cloning.
+                let make_repack_body = |chunk_plan: Vec<(
+                    extent_device::ExtentId,
+                    usize,
+                    u64,
+                    u64,
+                )>,
+                                        footer: extent_frame::segment::Footer,
+                                        data_len: u64,
+                                        seg_key: String| {
+                    let files = Arc::clone(&group_files);
+                    let seg_nums = Arc::clone(&group_numbers_arc);
+                    let ring = Arc::clone(&group_keys);
+                    let secret = Arc::clone(&enc_secret);
+                    let seed_cache = cache.clone();
+                    let format = framing.format;
+                    let budget_len = data_len.saturating_add(64 << 10);
+                    Body::new(budget_len, move || {
+                        blocking(|| {
+                            let ring_view = ring.of(cell_id.id);
+                            let mut seg_parts: Vec<
+                                Option<(
+                                    extent_frame::Parts,
+                                    std::collections::HashMap<u64, Vec<u8>>,
+                                )>,
+                            > = (0..files.len()).map(|_| None).collect();
+                            let cap = usize::try_from(data_len).map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "repacked segment exceeds usize",
+                                )
+                            })?;
+                            let mut payload = Vec::with_capacity(cap);
+                            for &(_, seg_idx, offset, len) in &chunk_plan {
+                                if seg_parts[seg_idx].is_none() {
+                                    let Some((parts, _)) =
+                                        crate::framed::read_frame(&*files[seg_idx], &ring_view)
+                                            .map_err(std::io::Error::other)?
+                                    else {
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            format!(
+                                                "segment {} framed tail unreadable during coalescing",
+                                                seg_nums[seg_idx]
+                                            ),
+                                        ));
+                                    };
+                                    seg_parts[seg_idx] =
+                                        Some((parts, std::collections::HashMap::new()));
+                                }
+                                let (parts, part_cache) = seg_parts[seg_idx].as_mut().unwrap();
+                                let bytes = crate::framed::read_closed_run(
+                                    &files[seg_idx],
+                                    parts,
+                                    offset,
+                                    len,
+                                    part_cache,
+                                )
+                                .map_err(std::io::Error::other)?;
+                                payload.extend_from_slice(&bytes);
+                            }
+                            let encoded = bucket_cell::layout::Segment {
+                                data: payload,
+                                footer: footer.clone(),
+                            }
+                            .encode_as((&*secret, enc_key_id), format);
+                            if let Some(cache) = &seed_cache
+                                && let Err(err) = cache.keep_framed_object(&seg_key, &encoded)
+                            {
+                                log::debug!("cladefs: seeding part-cache for {seg_key}: {err}");
+                            }
+                            Ok(encoded)
+                        })
+                    })
+                };
+
+                let mut chain = Chain::new(cell_id, writer_epoch, next_seg, max_next_sequence);
                 let mut overrides: std::collections::HashMap<
                     extent_device::ExtentId,
                     extent_frame::segment::Location,
@@ -5838,95 +5990,104 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let mut sizes: Vec<(String, u64)> = Vec::new();
 
                 for chunk in chunks {
-                    let unframed =
-                        bucket_cell::batch::SegmentBuilder::continued(last_tag, chunk, &mut chain);
-                    let seg_key = paths.segment(cell_id, unframed.footer.segment, writer_epoch);
+                    let mut offset = 0u64;
+                    let mut runs = Vec::with_capacity(chunk.len());
+                    let mut chunk_next_seq = 0u64;
+                    for &(ext, _, _, len) in &chunk {
+                        runs.push((ext, offset, len));
+                        offset = offset.saturating_add(len);
+                        chunk_next_seq = chunk_next_seq.max(ext.sequence.saturating_add(1));
+                    }
+                    let chunk_data_len = offset;
+                    let contents = extent_frame::segment::Contents {
+                        next_sequence: chunk_next_seq,
+                        continued: Some(extent_frame::segment::Continued {
+                            commit: last_tag,
+                            extents: runs,
+                        }),
+                        ..Default::default()
+                    };
+                    let footer = chain.close(contents);
+                    let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);
                     let key_arc: Arc<str> = Arc::from(seg_key.as_str());
-                    for &(ext, offset, len) in unframed.footer.contents.runs() {
+                    for &(ext, off, len) in footer.contents.runs() {
                         overrides.insert(
                             ext,
                             extent_frame::segment::Location {
                                 key: Arc::clone(&key_arc),
-                                offset,
+                                offset: off,
                                 len,
                             },
                         );
                     }
-                    let mut objects = unframed.frame_as(&encrypting, framing);
-                    sizes.push((seg_key.clone(), objects.data_len));
-                    data = data.saturating_add(objects.data_len);
-                    if let Some(cache) = cache.clone() {
-                        let inner = objects.segment;
-                        let body_len = inner.len();
-                        let cache_key = seg_key;
-                        objects.segment = Body::new(body_len, move || {
-                            let bytes = inner.read()?;
-                            let cache = Arc::clone(&cache);
-                            let cache_key = cache_key.clone();
-                            let bytes_for_cache = bytes.clone();
-                            blocking(move || {
-                                if let Err(err) =
-                                    cache.keep_framed_object(&cache_key, &bytes_for_cache)
-                                {
-                                    log::debug!(
-                                        "cladefs: seeding part-cache for {cache_key}: {err}"
-                                    );
-                                }
-                            });
-                            Ok(bytes)
-                        });
-                    }
-                    prepared.push((objects, crate::cell::AckSpec::Continued, last_tag, true, false));
+                    sizes.push((seg_key.clone(), chunk_data_len));
+                    data = data.saturating_add(chunk_data_len);
+                    let body = make_repack_body(chunk, footer.clone(), chunk_data_len, seg_key);
+                    let objects = Objects {
+                        footer,
+                        segment: body,
+                        own: Vec::new(),
+                        data_len: chunk_data_len,
+                    };
+                    prepared.push((
+                        objects,
+                        crate::cell::AckSpec::Continued,
+                        last_tag,
+                        true,
+                        false,
+                    ));
                 }
 
                 let has_frees = !all_frees.is_empty();
-                let final_commit = bucket_cell::batch::Commit {
-                    tag: last_tag,
-                    extents: final_extents,
-                    own: Vec::new(),
-                    own_preframed: surviving_own_preframed,
+                let mut final_offset = 0u64;
+                let mut final_runs = Vec::with_capacity(final_chunk.len());
+                let mut final_next_seq = max_next_sequence;
+                for &(ext, _, _, len) in &final_chunk {
+                    final_runs.push((ext, final_offset, len));
+                    final_offset = final_offset.saturating_add(len);
+                    final_next_seq = final_next_seq.max(ext.sequence.saturating_add(1));
+                }
+                let final_data_len = final_offset;
+                let final_contents = extent_frame::segment::Contents {
+                    commits: vec![last_tag],
+                    extents: final_runs,
+                    own: surviving_own_meta,
                     frees: all_frees,
                     root: final_root,
                     capacity: final_capacity,
-                    next_sequence: max_next_sequence,
+                    next_sequence: final_next_seq,
+                    versions,
+                    continued: None,
                 };
-                let unframed = bucket_cell::batch::SegmentBuilder::from(final_commit)
-                    .close_with_versions(&mut chain, versions);
-                let seg_key = paths.segment(cell_id, unframed.footer.segment, writer_epoch);
+                let footer = chain.close(final_contents);
+                let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);
                 let key_arc: Arc<str> = Arc::from(seg_key.as_str());
-                for &(ext, offset, len) in unframed.footer.contents.runs() {
+                for &(ext, off, len) in footer.contents.runs() {
                     overrides.insert(
                         ext,
                         extent_frame::segment::Location {
                             key: Arc::clone(&key_arc),
-                            offset,
+                            offset: off,
                             len,
                         },
                     );
                 }
                 let own_locs: Vec<(extent_device::ExtentId, extent_frame::segment::Location)> =
-                    unframed.footer.own(paths).collect();
-                let mut objects = unframed.frame_as(&encrypting, framing);
-                sizes.push((seg_key.clone(), objects.data_len));
-                data = data.saturating_add(objects.data_len);
-                if let Some(cache) = cache.clone() {
-                    let inner = objects.segment;
-                    let body_len = inner.len();
-                    let cache_key = seg_key;
-                    objects.segment = Body::new(body_len, move || {
-                        let bytes = inner.read()?;
-                        let cache = Arc::clone(&cache);
-                        let cache_key = cache_key.clone();
-                        let bytes_for_cache = bytes.clone();
-                        blocking(move || {
-                            if let Err(err) = cache.keep_framed_object(&cache_key, &bytes_for_cache)
-                            {
-                                log::debug!("cladefs: seeding part-cache for {cache_key}: {err}");
-                            }
-                        });
-                        Ok(bytes)
-                    });
-                }
+                    footer.own(paths).collect();
+                let own_bodies: Vec<(String, Body)> = own_locs
+                    .iter()
+                    .zip(surviving_own_readers)
+                    .map(|((_, loc), reader)| {
+                        let size = reader.size;
+                        let body = Body::new(size, move || blocking(|| reader.bytes()));
+                        (loc.key.to_string(), body)
+                    })
+                    .collect();
+                sizes.push((seg_key.clone(), final_data_len));
+                data = data.saturating_add(final_data_len);
+                let body = make_repack_body(final_chunk, footer.clone(), final_data_len, seg_key);
+                let objects =
+                    Objects { footer, segment: body, own: own_bodies, data_len: final_data_len };
                 next_seg = chain.next_segment();
                 prepared.push((
                     objects,
@@ -5947,6 +6108,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         bucket_cell::buggify::maybe_yield("upload::coalesce_before_submit").await;
         untake.numbers.clear();
         in_flight.next_bucket_segment = next_seg;
+        in_flight.verbatim_continuation = force_verbatim_cont;
         let mut segments = Vec::with_capacity(prepared.len());
         let mut freed = None;
         for (objects, spec, tag, continues, frees) in prepared {
@@ -5980,7 +6142,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ) -> Result<(usize, AckOutcome), Failure> {
         failing!("upload::acknowledged");
         let acked = in_flight.acknowledged(through);
-        let count = acked.len();
+        // Count the logical local WAL segments covered by these acknowledged bucket objects so
+        // periodic checkpoints fire on schedule even when pre-upload coalescing collapses several
+        // local segments into fewer bucket objects.
+        let count: usize = acked
+            .iter()
+            .map(|u| match &u.spec {
+                crate::cell::AckSpec::Single { .. } => 1,
+                crate::cell::AckSpec::Continued => 0,
+                crate::cell::AckSpec::Coalesced { numbers, .. } => numbers.len(),
+            })
+            .sum();
         // Record cold-head acknowledgement immediately once the cold head CAS succeeds so local
         // version reporting matches the bucket head even if local WAL acknowledgement later fails
         // (board 15110). The commits' upload waiters are told now too, not after the record on the
@@ -6459,6 +6631,10 @@ struct InFlight {
     /// cleanly even when pre-upload coalescing collapses `m` local segments into `k < m` bucket
     /// segments; board 17309).
     next_bucket_segment: u64,
+    /// True after a leading partial continuation (`continued.is_some()`) was submitted verbatim,
+    /// forcing the remaining segments of that continuation + its ender onto the verbatim path so
+    /// `Queue::acknowledge` never mixes `AckSpec::Single` and `AckSpec::Coalesced` (High #9).
+    verbatim_continuation: bool,
     segments: VecDeque<Uploading>,
     uploads: FuturesUnordered<BoxFuture<'static, Result<u64, bucket_cell::Error>>>,
     /// Segment numbers (in `Writer`'s numbering) whose PUTs finished and await head swap.

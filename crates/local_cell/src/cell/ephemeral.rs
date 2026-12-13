@@ -1628,20 +1628,20 @@ impl<D: Dir> LocalCell<D> {
             }
             let file = self.lock().segments.closed_file(&*self.dir, segment);
             let failed = punch_and_sync_segment(&*self.dir, file, segment, &runs);
-            if self.ephemeral.is_some() {
-                if failed.is_empty() {
+            if failed.is_empty() {
+                if self.ephemeral.is_some() {
                     for (offset, len) in runs {
                         retired.push((segment.number, offset, len));
                     }
-                } else {
-                    let failed_set: std::collections::HashSet<(u64, u64)> =
-                        failed.iter().copied().collect();
-                    for (offset, len) in runs {
-                        if !failed_set.contains(&(offset, len)) {
-                            retired.push((segment.number, offset, len));
-                        } else {
-                            deferred.push((segment, offset, len));
-                        }
+                }
+            } else {
+                let failed_set: std::collections::HashSet<(u64, u64)> =
+                    failed.iter().copied().collect();
+                for (offset, len) in runs {
+                    if failed_set.contains(&(offset, len)) {
+                        deferred.push((segment, offset, len));
+                    } else if self.ephemeral.is_some() {
+                        retired.push((segment.number, offset, len));
                     }
                 }
             }

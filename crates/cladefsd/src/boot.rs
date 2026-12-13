@@ -221,21 +221,44 @@ pub(super) async fn boot_embedded_with_vars(
         Arc<local_cell::wal_volume::WalVolume>,
     )> = if let Some(dir) = &config.wal.dir {
         let dir_check = dir.clone();
+        let disk_checks: Vec<(String, std::path::PathBuf)> =
+            pool.disks().iter().map(|d| (d.id.clone(), d.cells_dir.clone())).collect();
         let canonical_dir = host_fs::blocking_async(move || -> anyhow::Result<_> {
             host_fs::create_dir_all(&dir_check).with_context(|| {
                 format!("creating shared durable volume dir {}", dir_check.display())
             })?;
-            host_fs::canonicalize(&dir_check).with_context(|| {
+            let canonical_dir = host_fs::canonicalize(&dir_check).with_context(|| {
                 format!("canonicalizing shared durable volume dir {}", dir_check.display())
-            })
+            })?;
+            // Reject incompatible legacy placement where `[wal].dir` points to a different
+            // mount/tree than the managed disks' `cells/` directories: durable cell_dir volumes
+            // store WAL payloads directly inside each disk's `cells/` directory (board 17308).
+            for (disk_id, cells_dir) in disk_checks {
+                host_fs::create_dir_all(&cells_dir).with_context(|| {
+                    format!("creating cells dir for disk {disk_id} ({})", cells_dir.display())
+                })?;
+                let canonical_cells = host_fs::canonicalize(&cells_dir).with_context(|| {
+                    format!("canonicalizing cells dir for disk {disk_id} ({})", cells_dir.display())
+                })?;
+                anyhow::ensure!(
+                    canonical_cells.starts_with(&canonical_dir),
+                    "[wal].dir ({}) cannot be separate from managed disk {disk_id} cells \
+                     directory ({}): durable cell_dir volumes store un-uploaded WAL payloads \
+                     directly in each disk's cells/ directory; mount the durable volume at \
+                     [[disks]].path (and optional local NVMe part-cache via [disk].part_cache_dirs)",
+                    canonical_dir.display(),
+                    canonical_cells.display(),
+                );
+            }
+            Ok(canonical_dir)
         })
         .await?;
-        let volume = local_cell::wal_volume::WalVolume::open(
-            &canonical_dir,
-            Some(canonical_dir.as_path()),
-        )
-        .await
-        .with_context(|| format!("opening durable volume at {}", canonical_dir.display()))?;
+        let volume =
+            local_cell::wal_volume::WalVolume::open(&canonical_dir, Some(canonical_dir.as_path()))
+                .await
+                .with_context(|| {
+                    format!("opening durable volume at {}", canonical_dir.display())
+                })?;
         log::info!(
             "cladefsd: opened shared durable volume {} at {}",
             bucket_cell::layout::format_wal_uuid(volume.id()),
@@ -245,8 +268,8 @@ pub(super) async fn boot_embedded_with_vars(
     } else {
         // Default per-disk durable volume architecture (boards 16996, 17308): open one
         // `WalVolume` (`volume.sb` + `volume.lock`) at the root of each healthy managed disk,
-        // automatically upgrading any legacy `<disk>/wal/wal.sb` (or `[[disks]].wal_dir/wal.sb`)
-        // on startup by inheriting its exact RFC 9562 UUIDv7.
+        // automatically upgrading any legacy `<disk>/wal/wal.sb` on startup by inheriting its
+        // exact RFC 9562 UUIDv7 once the legacy ring is drained.
         let custom_wal_dirs: std::collections::HashMap<String, std::path::PathBuf> = config
             .disks
             .iter()
@@ -259,26 +282,56 @@ pub(super) async fn boot_embedded_with_vars(
             std::collections::HashMap::new();
         let mut opened = Vec::with_capacity(pool.disks().len());
         for disk in pool.disks() {
-            let disk_root = disk.cells_dir.parent().ok_or_else(|| {
-                anyhow::anyhow!("managed disk {} has no root directory", disk.id)
-            })?;
+            let disk_root = disk
+                .cells_dir
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("managed disk {} has no root directory", disk.id))?;
             let root_check = disk_root.to_path_buf();
             let disk_id_check = disk.id.clone();
-            let canonical_root = host_fs::blocking_async(move || -> anyhow::Result<_> {
-                host_fs::create_dir_all(&root_check).with_context(|| {
-                    format!(
-                        "creating durable volume root for disk {disk_id_check} ({})",
-                        root_check.display()
-                    )
-                })?;
-                host_fs::canonicalize(&root_check).with_context(|| {
-                    format!(
-                        "canonicalizing durable volume root for disk {disk_id_check} ({})",
-                        root_check.display()
-                    )
+            let custom_wal_check = custom_wal_dirs.get(&disk.id).cloned();
+            let (canonical_root, legacy_wal_dir) =
+                host_fs::blocking_async(move || -> anyhow::Result<_> {
+                    host_fs::create_dir_all(&root_check).with_context(|| {
+                        format!(
+                            "creating durable volume root for disk {disk_id_check} ({})",
+                            root_check.display()
+                        )
+                    })?;
+                    let canonical_root = host_fs::canonicalize(&root_check).with_context(|| {
+                        format!(
+                            "canonicalizing durable volume root for disk {disk_id_check} ({})",
+                            root_check.display()
+                        )
+                    })?;
+                    let legacy_wal_dir = match custom_wal_check {
+                        Some(wal_dir) => {
+                            let canonical_wal = if host_fs::exists(&wal_dir)? {
+                                host_fs::canonicalize(&wal_dir).with_context(|| {
+                                    format!(
+                                        "canonicalizing wal_dir for disk {disk_id_check} ({})",
+                                        wal_dir.display()
+                                    )
+                                })?
+                            } else {
+                                wal_dir
+                            };
+                            anyhow::ensure!(
+                                canonical_wal == canonical_root
+                                    || canonical_wal == canonical_root.join("wal"),
+                                "disk {disk_id_check}: [[disks]].wal_dir ({}) cannot be separate \
+                                 from disk root ({}): durable cell_dir volumes store un-uploaded \
+                                 WAL payloads directly in each disk's cells/ directory; mount the \
+                                 durable volume at [[disks]].path",
+                                canonical_wal.display(),
+                                canonical_root.display(),
+                            );
+                            canonical_wal
+                        }
+                        None => canonical_root.join("wal"),
+                    };
+                    Ok((canonical_root, legacy_wal_dir))
                 })
-            })
-            .await?;
+                .await?;
             if let Some(other) = seen_roots.insert(canonical_root.clone(), disk.id.clone()) {
                 anyhow::bail!(
                     "disk {} durable volume root {} duplicates disk {other}'s root",
@@ -286,10 +339,6 @@ pub(super) async fn boot_embedded_with_vars(
                     canonical_root.display()
                 );
             }
-            let legacy_wal_dir = custom_wal_dirs
-                .get(&disk.id)
-                .cloned()
-                .unwrap_or_else(|| canonical_root.join("wal"));
             let volume = local_cell::wal_volume::WalVolume::open(
                 &canonical_root,
                 Some(legacy_wal_dir.as_path()),
@@ -322,9 +371,7 @@ pub(super) async fn boot_embedded_with_vars(
         host_fs::blocking_async(move || daemon.set_wals(opened_wals)).await;
     }
     if config.daemon.drain_mode == cladefs_config::DrainMode::Wal && !daemon.has_wal() {
-        anyhow::bail!(
-            "[daemon].drain_mode = \"wal\" requires at least one open durable volume"
-        );
+        anyhow::bail!("[daemon].drain_mode = \"wal\" requires at least one open durable volume");
     }
 
     if governed {
@@ -434,10 +481,9 @@ pub(super) async fn boot_embedded_with_vars(
     anyhow::ensure!(config.fuse.mountpoint.is_none(), "a simulated host mounts no FUSE disk files");
 
     // Discover cells with un-uploaded local segments in O(cells) across all managed disks and
-    // automatically upgrade existing local `store` descriptions to the bucket's ratcheted storage
-    // version (e.g. v20 -> v21 at `storage >= 9`) BEFORE opening VM/control listeners (boards
-    // 17308, 17310).
-    let target_storage = crate::cells::daemon_bucket_storage_on(daemon);
+    // automatically upgrade each cell's local `store` description strictly according to its OWN
+    // bucket's ratcheted storage version (never applying the home bucket's gate to another
+    // bucket's cell; boards 17308, 17310).
     let discovered_by_disk: Vec<(
         String,
         Arc<local_cell::wal_volume::WalVolume>,
@@ -448,17 +494,51 @@ pub(super) async fn boot_embedded_with_vars(
             let Some(vol) = daemon.disk_wal(&disk.id).cloned() else { continue };
             let cells_dir = disk.cells_dir.clone();
             let disk_id = disk.id.clone();
-            let cells = host_fs::blocking_async(move || {
-                local_cell::wal_volume::discover_and_upgrade_cells(&cells_dir, target_storage)
-            })
-            .await
-            .with_context(|| format!("discovering cells on disk {disk_id}"))?;
-            let upgraded = cells.iter().filter(|c| c.upgraded).count();
+            let cells =
+                host_fs::blocking_async(move || local_cell::wal_volume::discover_cells(&cells_dir))
+                    .await
+                    .with_context(|| format!("discovering cells on disk {disk_id}"))?;
+            let mut upgraded = 0usize;
+            for cell in &cells {
+                use bucket_cell::Bucket as _;
+                let owning_storage = match crate::cells::bucket_of(daemon, &cell.path).await {
+                    Ok(bucket) => bucket.ratchet().storage(),
+                    Err(err) => {
+                        log::warn!(
+                            "cladefsd: deferring startup description check for cell {} at {} \
+                             (owning bucket unreachable: {err})",
+                            cell.cell,
+                            cell.path.display(),
+                        );
+                        continue;
+                    }
+                };
+                if cell.needs_upgrade(owning_storage) {
+                    let upgrade_path = cell.path.clone();
+                    let did = host_fs::blocking_async(move || {
+                        local_cell::wal_volume::upgrade_cell_description(
+                            &upgrade_path,
+                            owning_storage,
+                        )
+                    })
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "upgrading cell {} at {} to storage v{owning_storage}",
+                            cell.cell,
+                            cell.path.display()
+                        )
+                    })?;
+                    if did {
+                        upgraded += 1;
+                    }
+                }
+            }
             let unuploaded: Vec<_> = cells.into_iter().filter(|c| c.has_unuploaded).collect();
             if upgraded > 0 || !unuploaded.is_empty() {
                 log::info!(
-                    "cladefsd: disk {} boot scan upgraded {upgraded} cell description(s) to \
-                     storage v{target_storage} and found {} cell(s) with un-uploaded local data",
+                    "cladefsd: disk {} boot scan upgraded {upgraded} cell description(s) and \
+                     found {} cell(s) with un-uploaded local data",
                     disk.id,
                     unuploaded.len()
                 );

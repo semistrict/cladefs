@@ -2969,11 +2969,9 @@ impl Cladefsd for Control {
                     DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
                 } as i32;
                 let (wal_id, wal_used_bytes, wal_max_bytes) = match daemon.wal_for_disk(&disk.id) {
-                    Some(entry) => (
-                        bucket_cell::layout::format_wal_uuid(entry.wal.id()),
-                        hd.cells.bytes(),
-                        0,
-                    ),
+                    Some(entry) => {
+                        (bucket_cell::layout::format_wal_uuid(entry.wal.id()), hd.cells.bytes(), 0)
+                    }
                     None => (String::new(), 0, 0),
                 };
                 out.push(DiskInfo {

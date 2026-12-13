@@ -938,34 +938,34 @@ impl WalConfig {
         {
             return Err("wal.dir must not be empty when set".to_owned());
         }
-        if let Some(size) = self.segment_bytes {
-            let bytes = size.bytes();
-            if !(Self::MIN_SEGMENT_BYTES..=Self::MAX_SEGMENT_BYTES).contains(&bytes)
-                || !bytes.is_multiple_of(Self::SECTOR_BYTES)
-            {
-                return Err(format!(
-                    "wal.segment_bytes must be a 4 KiB multiple in {}..={}, got {bytes}",
-                    Self::MIN_SEGMENT_BYTES,
-                    Self::MAX_SEGMENT_BYTES
-                ));
-            }
+        // Retired host-shared POSIX WAL ring controls (boards 17271, 17308): reject explicitly
+        // rather than silently accepting knobs that no longer have live enforcement.
+        if self.segment_bytes.is_some() {
+            return Err(
+                "wal.segment_bytes was retired with the POSIX WAL ring; durable cell_dir volumes \
+                 use per-cell segments governed by [[disks]].cap and headroom"
+                    .to_owned(),
+            );
         }
-        if let Some(n) = self.preallocate_segments
-            && n > Self::MAX_PREALLOCATE_SEGMENTS
-        {
-            return Err(format!(
-                "wal.preallocate_segments must be <= {}, got {n}",
-                Self::MAX_PREALLOCATE_SEGMENTS
-            ));
+        if self.preallocate_segments.is_some() {
+            return Err(
+                "wal.preallocate_segments was retired with the POSIX WAL ring; remove it from [wal]"
+                    .to_owned(),
+            );
         }
-        if let Some(max) = self.max_bytes
-            && max.bytes() < Self::SECTOR_BYTES
-        {
-            return Err(format!(
-                "wal.max_bytes must be >= {}, got {}",
-                Self::SECTOR_BYTES,
-                max.bytes()
-            ));
+        if self.max_bytes.is_some() {
+            return Err(
+                "wal.max_bytes was retired with the POSIX WAL ring; govern durable volume space \
+                 via [[disks]].cap and [[disks]].headroom"
+                    .to_owned(),
+            );
+        }
+        if self.reserve_bytes.is_some() {
+            return Err(
+                "wal.reserve_bytes was retired with the POSIX WAL ring; govern durable volume \
+                 headroom via [[disks]].headroom"
+                    .to_owned(),
+            );
         }
         Ok(())
     }
@@ -1511,19 +1511,30 @@ mod tests {
             [[disks]]
             id = "nvme0"
             path = "/mnt/nvme0"
-            wal_dir = "/mnt/wal0"
+            wal_dir = "/mnt/nvme0/wal"
             [[disks]]
             id = "nvme1"
             path = "/mnt/nvme1"
-            wal_dir = "/mnt/wal1"
+            wal_dir = "/mnt/nvme1/wal"
             [wal]
-            segment_bytes = "64MiB"
-            max_bytes = "1GiB"
+            detach_idle_secs = 5
             "#,
         )
         .expect("valid per-disk wal_dir config");
-        assert_eq!(ok.disks[0].wal_dir.as_deref(), Some(Path::new("/mnt/wal0")));
-        assert_eq!(ok.disks[1].wal_dir.as_deref(), Some(Path::new("/mnt/wal1")));
+        assert_eq!(ok.disks[0].wal_dir.as_deref(), Some(Path::new("/mnt/nvme0/wal")));
+        assert_eq!(ok.disks[1].wal_dir.as_deref(), Some(Path::new("/mnt/nvme1/wal")));
+        assert_eq!(ok.wal.detach_idle_secs, Some(5));
+
+        // Retired POSIX WAL ring controls are refused explicitly so operators are never misled.
+        for (field, val) in [
+            ("segment_bytes", "\"64MiB\""),
+            ("preallocate_segments", "2"),
+            ("max_bytes", "\"1GiB\""),
+            ("reserve_bytes", "\"16GiB\""),
+        ] {
+            let err = Config::from_toml_str(&format!("[wal]\n{field} = {val}\n")).unwrap_err();
+            assert!(err.contains("retired"), "expected retired error for {field}, got: {err}");
+        }
 
         // Empty per-disk wal_dir is refused.
         let empty = Config::from_toml_str(

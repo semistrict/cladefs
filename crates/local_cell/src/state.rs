@@ -469,11 +469,8 @@ impl<F: File> State<F> {
         for (extent, held) in self.kept.entries_mut() {
             let placed = match &held.entry.data {
                 Data::Pieces(pieces) => match pieces[..] {
-                    [piece] if seg_set.contains(&piece.segment) => overrides
-                        .get(extent)
-                        .cloned()
-                        .map(Data::Bucket)
-                        .or_else(|| {
+                    [piece] if seg_set.contains(&piece.segment) => {
+                        overrides.get(extent).cloned().map(Data::Bucket).or_else(|| {
                             // Elided inside the coalesced group (freed <= group's last commit);
                             // release its local segment pin cleanly.
                             Some(Data::Bucket(Location {
@@ -481,7 +478,8 @@ impl<F: File> State<F> {
                                 offset: 0,
                                 len: held.entry.len,
                             }))
-                        }),
+                        })
+                    }
                     _ => None,
                 },
                 Data::Own => own_map

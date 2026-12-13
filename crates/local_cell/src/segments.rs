@@ -532,37 +532,9 @@ impl<F: File> Segments<F> {
         self.sector_in_place = self.ephemeral || enabled;
     }
 
-    /// Marks `number` as having punched dead sectors so reads use sector-by-sector AES-XTS
-    /// [`Source::Raw`] instead of 1 MiB part tags (board 17310).
+    /// Marks `number` as having punched dead 1 MiB parts (board 17310).
     pub fn mark_punched(&mut self, number: SegmentId) {
         self.punched.insert(number);
-    }
-
-    /// Returns whether closed segment `number` is durably framed on disk as `Encryption::Sectors`
-    /// and therefore safe to hole-punch at 4 KiB sector boundaries.
-    pub fn is_sector_framed<D: Dir<File = F>>(
-        &mut self,
-        dir: &D,
-        number: SegmentId,
-    ) -> Result<bool, Error> {
-        if !matches!(self.tracked.get(&number).map(|s| &s.phase), Some(Phase::Closed)) {
-            return Ok(false);
-        }
-        let framed = match self.files.get(number) {
-            Some(framed) => framed,
-            None => {
-                let path = segment_path(number);
-                let keys = self.keys.of(number.cell);
-                let framed = Arc::new(Framed::open(
-                    dir.open(&path, true)?,
-                    &path,
-                    &keys,
-                    crate::framed::unpacked_for(dir.host()),
-                )?);
-                self.files.insert(number, framed)
-            }
-        };
-        Ok(matches!(framed.parts.frame.encryption, extent_frame::Encryption::Sectors { .. }))
     }
 
     /// The segment taking writes.
@@ -1641,10 +1613,10 @@ impl<F: File> Segments<F> {
                 self.files.insert(number, framed)
             }
         };
-        if self.ephemeral || self.punched.contains(&number) {
+        if self.ephemeral {
             let extent_frame::Encryption::Sectors { key, salt } = framed.parts.frame.encryption
             else {
-                bail!("sector-punched segment {number:?} is not sector-encrypted");
+                bail!("ephemeral segment {number:?} is not sector-encrypted");
             };
             let keys = self.keys.of(number.cell);
             let dek = keys
@@ -1714,6 +1686,7 @@ impl<F: File> Segments<F> {
         let mut reaped = Vec::with_capacity(dead.len());
         for number in dead {
             self.empty.remove(&number);
+            self.punched.remove(&number);
             let segment = self.tracked.remove(&number).unwrap();
             self.files.remove(number);
             let key = segment.acknowledged.expect("a segment reaped is acknowledged");

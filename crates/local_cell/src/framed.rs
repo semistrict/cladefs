@@ -594,41 +594,24 @@ impl<F> Packed<F> {
 /// Reads `len` plaintext bytes at logical offset `at` from a closed framed segment `file` for
 /// pre-upload extent coalescing (board 17309).
 ///
-/// When `sector_direct` is true (a closed `Encryption::Sectors` segment with punched dead runs,
-/// board 17310), reads only the target 4 KiB sectors via AES-XTS so punched sibling sectors in
-/// the same 1 MiB part never fail part-level MAC verification. Otherwise unpacks and verifies each
-/// 1 MiB part once into `part_cache`.
+/// Always unpacks and verifies each 1 MiB part's authenticated MAC once into `part_cache` (never
+/// bypassing part authentication, even on v21 punched segments whose surviving runs always live in
+/// intact 1 MiB parts).
 pub(crate) fn read_closed_run<F: File>(
     file: &Arc<F>,
     parts: &Parts,
     at: u64,
     len: u64,
-    keys: &dyn Keys,
-    sector_direct: bool,
     part_cache: &mut std::collections::HashMap<u64, Vec<u8>>,
 ) -> Result<Vec<u8>, Error> {
-    let end = at.checked_add(len).ok_or_else(|| anyhow::anyhow!("extent run offset+len overflow"))?;
+    let end =
+        at.checked_add(len).ok_or_else(|| anyhow::anyhow!("extent run offset+len overflow"))?;
     let frame = &parts.frame;
     if end > frame.data_len {
         anyhow::bail!("{len} bytes at {at} past framed segment's {}", frame.data_len);
     }
     if len == 0 {
         return Ok(Vec::new());
-    }
-    if sector_direct {
-        let extent_frame::Encryption::Sectors { key, salt } = frame.encryption else {
-            anyhow::bail!("sector_direct read requested on non-Sectors framed segment");
-        };
-        let dek = keys
-            .dek(key)
-            .ok_or_else(|| anyhow::anyhow!("missing DEK {key:?} for sector-encrypted segment"))?;
-        let raw = crate::raw::RawFile::from_arc(
-            Arc::clone(file),
-            Arc::new(crate::raw::RawEncryption::of(dek, key, salt)),
-        );
-        let mut buf = vec![0u8; usize::try_from(len).context("extent run length")?];
-        raw.read_at(&mut buf, at)?;
-        return Ok(buf);
     }
     let mut out = Vec::with_capacity(usize::try_from(len).context("extent run length")?);
     for part_idx in frame.parts_of(at..end) {

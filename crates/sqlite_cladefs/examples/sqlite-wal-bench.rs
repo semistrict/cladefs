@@ -473,9 +473,8 @@ fn bench_hot_accounts(cell_id: u64, put_rtt: Duration, upload_interval: Duration
     let db = Database::open(DeviceHolder::new(counting), DbOptions::default()).unwrap();
     let vfs = next_vfs("hot-accounts");
     let reg = register(&vfs, Arc::clone(&db)).unwrap();
-    let conn =
-        Connection::open_with_flags_and_vfs("bench.db", OpenFlags::default(), vfs.as_str())
-            .unwrap();
+    let conn = Connection::open_with_flags_and_vfs("bench.db", OpenFlags::default(), vfs.as_str())
+        .unwrap();
 
     const ACCOUNTS: i64 = 2_000;
     const HOT_SET: i64 = 64;
@@ -626,9 +625,8 @@ fn bench_kv_overwrite(cell_id: u64, put_rtt: Duration, upload_interval: Duration
     let db = Database::open(DeviceHolder::new(counting), DbOptions::default()).unwrap();
     let vfs = next_vfs("kv-overwrite");
     let reg = register(&vfs, Arc::clone(&db)).unwrap();
-    let conn =
-        Connection::open_with_flags_and_vfs("bench.db", OpenFlags::default(), vfs.as_str())
-            .unwrap();
+    let conn = Connection::open_with_flags_and_vfs("bench.db", OpenFlags::default(), vfs.as_str())
+        .unwrap();
 
     const KEYS: i64 = 256;
     const VAL_LEN: usize = 4096;

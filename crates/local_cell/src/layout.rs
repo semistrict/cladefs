@@ -324,11 +324,17 @@ pub const LOCAL_CHECKPOINT: &str = "local-checkpoint";
 /// with the minimum commit boundary `punched_through_commit` that coalesced upload must cover
 /// atomically before releasing those segments.
 pub const LOCAL_PUNCH: &str = "local-punch";
+/// Shared upper bound on the encoded byte size of `<cell_dir>/local-punch`, enforced identically
+/// by both the writer and crash recovery so a long overwrite backlog can never produce a journal
+/// that recovery refuses to open.
+pub const MAX_LOCAL_PUNCH_BYTES: usize = 16 << 20;
 
 /// Authenticated cell-directory v21 (`storage >= 9`, board 17310) record of dead extents whose
 /// sectors were punched via `FALLOC_FL_PUNCH_HOLE` in closed un-uploaded local segments prior to
 /// coalesced upload.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint,
+)]
 pub struct LocalPunchTail {
     /// Highest durably synced local commit that freed one or more extents in `punched_extents`.
     /// Any coalesced upload group covering a segment with punched extents must include at least
@@ -369,9 +375,8 @@ impl LocalPunchTail {
         use bincode::Options as _;
         let payload_len =
             bytes.len().checked_sub(4).ok_or_else(|| anyhow!("local-punch truncated"))?;
-        let (payload, crc_slice) = bytes
-            .split_at_checked(payload_len)
-            .ok_or_else(|| anyhow!("local-punch truncated"))?;
+        let (payload, crc_slice) =
+            bytes.split_at_checked(payload_len).ok_or_else(|| anyhow!("local-punch truncated"))?;
         let crc_bytes: [u8; 4] = crc_slice.try_into()?;
         let expected_crc = u32::from_le_bytes(crc_bytes);
         let actual_crc = extent_frame::crc(payload);

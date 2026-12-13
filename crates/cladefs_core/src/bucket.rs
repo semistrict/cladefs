@@ -2380,8 +2380,7 @@ mod tests {
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects.clone()));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag").unrouted());
-        let volume =
-            local_cell::wal_volume::WalVolume::open(dir.path(), None).await.unwrap();
+        let volume = local_cell::wal_volume::WalVolume::open(dir.path(), None).await.unwrap();
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
             max_lag: 2,

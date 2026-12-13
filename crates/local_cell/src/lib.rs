@@ -175,9 +175,9 @@ mod held;
 pub use held::{HeldCounts, HeldParts};
 mod cell;
 mod deferral;
-pub mod wal_volume;
 mod host;
 mod kept;
+pub mod wal_volume;
 #[cfg(not(madsim))]
 pub use deferral::defer_durability;
 pub use deferral::{Deferring, defer_durability_on};

@@ -3655,7 +3655,7 @@ impl Connection {
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }
-        let (resolved, effective_how, named_cell, read_only) = if let Some(pool) =
+        let (resolved, effective_how, named_cell, drainer_cell, read_only) = if let Some(pool) =
             self.daemon().disk_pool()
         {
             let AuthorizedCell { cell: req_cell, read_only, .. } = self.named(path)?;
@@ -3683,7 +3683,13 @@ impl Connection {
                 .await?;
             }
             if req_cell.id != 0 {
-                (cells::managed_cell_dir(pool, req_cell).await?, how, None, read_only)
+                (
+                    cells::managed_cell_dir(pool, req_cell).await?,
+                    how,
+                    None,
+                    Some(req_cell),
+                    read_only,
+                )
             } else {
                 let daemon = self.daemon();
                 let disk = pool.pick_disk()?;
@@ -3698,7 +3704,7 @@ impl Connection {
                     codec::Opening::Create(_, _) => {
                         let (final_path, cell) =
                             cells::new_managed_cell(daemon, &disk, req_cell.tenant).await?;
-                        (final_path, how, Some(cell), false)
+                        (final_path, how, Some(cell), Some(cell), false)
                     }
                     codec::Opening::CreateEphemeral(capacity, kind) => {
                         let disk_for_stage = Arc::clone(&disk);
@@ -3751,7 +3757,7 @@ impl Connection {
                                 return Err(err);
                             }
                         };
-                        (final_path, codec::Opening::Existing, None, false)
+                        (final_path, codec::Opening::Existing, None, Some(made), false)
                     }
                     codec::Opening::ForkOf { tenant, .. } => {
                         // Allocate the child cell ID up front so `open_held` forks and opens it
@@ -3772,7 +3778,7 @@ impl Connection {
                             Ok(crate::disks::DiskPool::cell_path(&disk_prep, child))
                         })
                         .await?;
-                        (final_path, how, Some(child), false)
+                        (final_path, how, Some(child), Some(child), false)
                     }
                 }
             }
@@ -3789,12 +3795,12 @@ impl Connection {
                 )
                 .await?;
             }
-            (path.to_owned(), how, None, false)
+            (path.to_owned(), how, None, None, false)
         };
-        if let Some(cell) = named_cell {
-            // If the background POSIX WAL startup drainer is currently opening or staging this
-            // cell, yield it immediately before taking our table hold so foreground opens never
-            // stall behind cold uploads (board 17273).
+        if let Some(cell) = drainer_cell {
+            // If the background durable-volume startup drainer is currently opening or staging
+            // this cell, yield it immediately before taking our table hold so foreground opens
+            // never stall behind cold uploads (boards 17273, 17308).
             self.daemon().yield_wal_drainer(cell).await;
         }
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
@@ -3813,13 +3819,17 @@ impl Connection {
         // place so foreground VM opens resume immediately without closing, re-taking from the
         // bucket, or waiting on background cold uploads (board 17273).
         let adopted = if let Some(kept) = kept {
-            let adopt_tenant = named_cell
+            let adopt_tenant = drainer_cell
                 .map(|c| c.tenant)
                 .or_else(|| self.tenant.granted())
                 .unwrap_or(cladefs_core::host_cell::DEFAULT_TENANT);
             if matches!(effective_how, codec::Opening::Existing) && !read_only {
                 match kept.try_adopt(adopt_tenant, Some(self.arena())) {
                     Ok(open_cell) => {
+                        // Restore the daemon's foreground detach policy so an adopted cell does
+                        // not keep the startup drainer's immediate-detach (`Duration::ZERO`)
+                        // policy (Medium #20).
+                        open_cell.set_wal_detach_idle(self.daemon().wal_detach_idle());
                         if let Err(err) = hold.open(&open_cell) {
                             cladefs_core::open_cell::release(open_cell).await;
                             return Err(err);

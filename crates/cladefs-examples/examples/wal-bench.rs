@@ -361,11 +361,20 @@ async fn bench_multi_cell(cells: usize, ops_per_cell: usize) {
             lats
         });
     }
-    let mut lats: Vec<Duration> = futures::future::join_all(tasks).await.into_iter().flatten().collect();
+    let mut lats: Vec<Duration> =
+        futures::future::join_all(tasks).await.into_iter().flatten().collect();
     let total = t0.elapsed();
     let cpu = cpu_micros() - cpu0;
     let alloc = snap.elapsed();
-    report(&format!("multi-cell ({cells}x{ops_per_cell})"), lats.len(), total, &mut lats, cpu, alloc, &[]);
+    report(
+        &format!("multi-cell ({cells}x{ops_per_cell})"),
+        lats.len(),
+        total,
+        &mut lats,
+        cpu,
+        alloc,
+        &[],
+    );
     for (_, cell, uploader) in handles {
         uploader.close().await;
         cell.close().await.unwrap();
@@ -514,16 +523,8 @@ async fn bench_overwrite_coalesce(
     let live_bytes = (slots * block_len) as u64;
     let uploaded_bytes = after_segs.0.saturating_sub(baseline_segs.0);
     let uploaded_segs = after_segs.1.saturating_sub(baseline_segs.1);
-    let reduction = if uploaded_bytes > 0 {
-        raw_bytes as f64 / uploaded_bytes as f64
-    } else {
-        0.0
-    };
-    let live_amp = if live_bytes > 0 {
-        uploaded_bytes as f64 / live_bytes as f64
-    } else {
-        0.0
-    };
+    let reduction = if uploaded_bytes > 0 { raw_bytes as f64 / uploaded_bytes as f64 } else { 0.0 };
+    let live_amp = if live_bytes > 0 { uploaded_bytes as f64 / live_bytes as f64 } else { 0.0 };
     println!(
         "  coalesce[{name}]: raw={:.2} MiB, live={:.2} MiB, uploaded={:.2} MiB ({uploaded_segs} segs), \
          reduction={reduction:.2}x, write_amp={live_amp:.2}x, peak_local={:.2} MiB, drain={:.1} ms",

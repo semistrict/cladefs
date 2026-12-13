@@ -1542,10 +1542,11 @@ async fn ordered_local_ssd_ephemeral_crash_and_foreign_takeover() {
         }
     });
     up_rx.await.unwrap();
-    let head = bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
-        .await
-        .unwrap()
-        .unwrap();
+    let head =
+        bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
+            .await
+            .unwrap()
+            .unwrap();
     assert!(head.wal.is_none(), "Fsync::Ordered must never attach head.wal");
 
     faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
@@ -1647,7 +1648,7 @@ async fn multi_disk_per_disk_wals_isolation_and_parallel_speedup() {
     // prematurely detaches `head.wal` between warmup commits and `StatCell` / timed benchmark start.
     let (bucket, faults, _) = world_spaced(Duration::from_secs(10));
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::multi_disk(1).with_wal_max_bytes(4 << 20));
+    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::multi_disk(1));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let handle = madsim::runtime::Handle::current();
     let node = || handle.get_node(nodes[0].id()).unwrap();
@@ -1993,13 +1994,8 @@ async fn multi_disk_per_disk_wals_isolation_and_parallel_speedup() {
             let bucket = Arc::clone(&shared_bucket);
             let root = shared_root_boot.clone();
             async move {
-                super::boot(
-                    2,
-                    &root,
-                    super::Home::Shared(bucket),
-                    Kept::multi_disk_shared_wal(1).with_wal_max_bytes(4 << 20),
-                )
-                .await;
+                super::boot(2, &root, super::Home::Shared(bucket), Kept::multi_disk_shared_wal(1))
+                    .await;
             }
         },
     );
@@ -2079,7 +2075,9 @@ async fn multi_disk_per_disk_wals_isolation_and_parallel_speedup() {
     );
     // With per-cell directories directly on each disk, both per-disk and shared `[wal].dir`
     // identities commit in parallel across `disk-0` and `disk-1` without ring contention.
-    assert!(dual_wal_elapsed < Duration::from_secs(30) && shared_wal_elapsed < Duration::from_secs(30));
+    assert!(
+        dual_wal_elapsed < Duration::from_secs(30) && shared_wal_elapsed < Duration::from_secs(30)
+    );
 }
 
 /// Board 16996: Degraded JBOD boot when `disk-0` is offline (`EIO`):
@@ -2277,8 +2275,7 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
     // can detach `head.wal` while both cells complete their warmup attachment before the outage.
     let (bucket, faults, _) = world_spaced(Duration::from_secs(10));
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, roots) =
-        hosts_keeping(2, &bucket, Kept::multi_disk_pvc_wals(1).with_wal_max_bytes(4 << 20));
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::multi_disk_pvc_wals(1));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
@@ -2612,11 +2609,15 @@ async fn wal_fast_shutdown_during_outage_and_immediate_foreground_adoption() {
     // attached (protecting un-uploaded b2) before restarting Host 1.
     kill_down(nodes[0].id()).await;
     faults.set(bucket_cell::faults::Odds::NONE);
-    let head = bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(head.wal.is_some(), "DrainMode::Wal must preserve head.wal while un-uploaded commits exist");
+    let head =
+        bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        head.wal.is_some(),
+        "DrainMode::Wal must preserve head.wal while un-uploaded commits exist"
+    );
 
     // Restart Host 1 with bucket healed and IMMEDIATELY open cell in foreground (racing/adopting
     // the startup drainer's `keep_draining` cell with zero EBUSY).
@@ -2719,10 +2720,11 @@ async fn wal_bucket_drain_mode_waits_for_cold_upload() {
         .unwrap();
     assert!(drain_res.is_ok(), "DrainMode::Bucket must complete cleanly: {drain_res:?}");
 
-    let head = bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
-        .await
-        .unwrap()
-        .unwrap();
+    let head =
+        bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant: 0, id: cell })
+            .await
+            .unwrap()
+            .unwrap();
     assert!(head.wal.is_none(), "DrainMode::Bucket must clear head.wal before returning");
 }
 
@@ -2935,10 +2937,8 @@ async fn wal_storage_v8_rollback_keeps_v20_store_without_local_punch() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket_v8, faults_v8) = world();
     faults_v8.set(bucket_cell::faults::Odds::NONE);
-    let gates_v8 = formats::gates::Gates {
-        storage: 8,
-        removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
-    };
+    let gates_v8 =
+        formats::gates::Gates { storage: 8, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
     bucket_cell::Bucket::put(
         &*bucket_v8,
         bucket_cell::layout::FORMATS,
@@ -3050,8 +3050,11 @@ async fn wal_v21_local_hole_punch_survives_sibling_read_and_crash_recovery() {
             .await
             .unwrap();
 
+        // Part 0 is 1 MiB (`extent_frame::PART`) filled by `dead_extent`; Part 1 holds
+        // `sibling_keep` (8 KiB). Whole-part punching reclaims Part 0 physically while keeping
+        // Part 1's HMAC-SHA256 part tag 100% intact!
+        let dead_extent = wal_block(202, 11, extent_frame::PART as usize);
         let sibling_keep = wal_block(201, 10, 8192);
-        let dead_extent = wal_block(202, 11, 32768);
         let live_after = wal_block(203, 12, 8192);
 
         let (warm_tx, warm_rx) = futures::channel::oneshot::channel::<u64>();
@@ -3059,7 +3062,8 @@ async fn wal_v21_local_hole_punch_survives_sibling_read_and_crash_recovery() {
         let (written_tx, written_rx) = futures::channel::oneshot::channel::<(u64, u64)>();
         let b_warm = Arc::clone(&bucket);
         let writer = node().spawn({
-            let (keep, dead, after) = (sibling_keep.clone(), dead_extent.clone(), live_after.clone());
+            let (keep, dead, after) =
+                (sibling_keep.clone(), dead_extent.clone(), live_after.clone());
             async move {
                 let g = guest().await;
                 g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
@@ -3078,15 +3082,16 @@ async fn wal_v21_local_hole_punch_survives_sibling_read_and_crash_recovery() {
                     madsim::time::sleep(Duration::from_secs(65)).await;
                 }
 
-                // Segment A (untaken, sector-framed): seal both `keep` and `dead` together, then
-                // age past `segment_age` (60s) and commit `seq_rot1` so Seg A rotates & frames!
-                let seq_keep = seq;
-                let seq_dead = seq + 1;
+                // Segment A (untaken, sector-framed): seal 1 MiB `dead` (Part 0) then 8 KiB
+                // `keep` (Part 1), then age past `segment_age` (60s) and commit `seq_rot1` so
+                // Seg A rotates & frames!
+                let seq_dead = seq;
+                let seq_keep = seq + 1;
                 let seq_rot1 = seq + 2;
                 let seq_after = seq + 3;
                 let seq_rot2 = seq + 4;
-                g.write(cladefs::ExtentId { cell, sequence: seq_keep }, 0, &keep).await.unwrap();
                 g.write(cladefs::ExtentId { cell, sequence: seq_dead }, 0, &dead).await.unwrap();
+                g.write(cladefs::ExtentId { cell, sequence: seq_keep }, 0, &keep).await.unwrap();
                 g.commit(cladefs::Commit::Ordered).await.unwrap();
                 madsim::time::sleep(Duration::from_secs(65)).await;
                 g.write(cladefs::ExtentId { cell, sequence: seq_rot1 }, 0, &after).await.unwrap();
@@ -3102,7 +3107,8 @@ async fn wal_v21_local_hole_punch_survives_sibling_read_and_crash_recovery() {
                 g.commit(cladefs::Commit::Ordered).await.unwrap();
                 madsim::time::sleep(Duration::from_millis(200)).await;
 
-                // Surviving sibling extent in Segment A must remain readable even after local punch!
+                // Surviving sibling extent in Part 1 of Segment A must remain readable with full
+                // HMAC-SHA256 verification even after Part 0 was physically punched!
                 assert_eq!(
                     g.read(cladefs::ExtentId { cell, sequence: seq_keep }, 0, keep.len() as u64)
                         .await
@@ -3115,23 +3121,43 @@ async fn wal_v21_local_hole_punch_survives_sibling_read_and_crash_recovery() {
         });
 
         let _ = warm_rx.await.unwrap();
-        faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+        faults
+            .set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
         let _ = out_tx.send(());
         let (seq_keep, seq_after) = written_rx.await.unwrap();
 
-        // Give uploader event loop time to process SegmentReady and punch dead local runs.
+        // Give uploader event loop time to process SegmentReady and punch dead local 1 MiB part.
         madsim::time::sleep(Duration::from_millis(400)).await;
 
         let cell_dir = wal_dir(&roots[0])
             .join("cells")
             .join(base32_id::Padded(0u64).to_string())
             .join(base32_id::Padded(cell).to_string());
-        let (desc, has_local_punch) = node()
+        let (desc, has_local_punch, punched_zeroed) = node()
             .spawn(async move {
                 host_fs::may_block(|| {
+                    use host_fs::FileExt as _;
                     let desc = host_fs::read_to_string(cell_dir.join("store")).unwrap();
                     let has_punch = host_fs::metadata(cell_dir.join("local-punch")).is_ok();
-                    (desc, has_punch)
+                    // Verify physical reclamation: find the >= 1 MiB segment file and check that
+                    // its Part 0 bytes were physically zeroed by `FALLOC_FL_PUNCH_HOLE`.
+                    let segs_dir =
+                        cell_dir.join("segments").join(base32_id::Padded(cell).to_string());
+                    let mut zeroed = false;
+                    if let Ok(entries) = host_fs::read_dir(&segs_dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if host_fs::metadata(&p).is_ok_and(|m| m.len() >= extent_frame::PART) {
+                                let f = host_fs::File::open(&p).unwrap();
+                                let mut first_sector = [0xffu8; 4096];
+                                f.read_exact_at(&mut first_sector, 0).unwrap();
+                                if first_sector.iter().all(|&b| b == 0) {
+                                    zeroed = true;
+                                }
+                            }
+                        }
+                    }
+                    (desc, has_punch, zeroed)
                 })
             })
             .await
@@ -3142,7 +3168,11 @@ async fn wal_v21_local_hole_punch_survives_sibling_read_and_crash_recovery() {
         );
         assert!(
             has_local_punch,
-            "v21 cell must persist local-punch tail when punching dead sectors in untaken Seg A"
+            "v21 cell must persist local-punch tail when punching dead 1 MiB part in untaken Seg A"
+        );
+        assert!(
+            punched_zeroed,
+            "FALLOC_FL_PUNCH_HOLE must have physically zeroed Part 0 of punched Segment A on disk"
         );
 
         // Hard crash while un-uploaded & punched, heal bucket, restart, and verify full recovery!
@@ -3536,10 +3566,8 @@ async fn wal_full_stack_chaos_attrition() {
     faults.set(bucket_cell::faults::Odds::NONE);
 
     // Start at storage = 8 (v20) to exercise live 8 -> 9 ratchet + on-startup auto-upgrade.
-    let gates_v8 = formats::gates::Gates {
-        storage: 8,
-        removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
-    };
+    let gates_v8 =
+        formats::gates::Gates { storage: 8, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
     bucket_cell::Bucket::put(
         &*bucket,
         bucket_cell::layout::FORMATS,
@@ -3550,9 +3578,8 @@ async fn wal_full_stack_chaos_attrition() {
     .unwrap();
     bucket_cell::Bucket::ratchet(&*bucket).load(gates_v8).unwrap();
 
-    let kept = Kept::wal()
-        .with_drain_mode(cladefs_core::config::DrainMode::Wal)
-        .with_nvme_part_cache();
+    let kept =
+        Kept::wal().with_drain_mode(cladefs_core::config::DrainMode::Wal).with_nvme_part_cache();
     let (nodes, roots) = hosts_keeping(3, &bucket, kept);
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let handle = madsim::runtime::Handle::current();
@@ -3655,9 +3682,15 @@ async fn wal_full_stack_chaos_attrition() {
         let writer = node(owner_idx).spawn(async move {
             let g = guest().await;
             assert!(open_cell_retrying(&g, cell).await, "round {round} open failed");
-            let after_warm =
-                ensure_head_wal_attached(&g, &b_round, cell, 550 + round, warm_seq, Some(&warm_data_w))
-                    .await;
+            let after_warm = ensure_head_wal_attached(
+                &g,
+                &b_round,
+                cell,
+                550 + round,
+                warm_seq,
+                Some(&warm_data_w),
+            )
+            .await;
             let _ = attached_tx.send(after_warm);
             go_rx.await.unwrap();
             for (idx, (seq, data)) in round_writes_w.iter().enumerate() {
@@ -3676,10 +3709,8 @@ async fn wal_full_stack_chaos_attrition() {
 
         let _ = attached_rx.await.unwrap();
         live.insert(warm_seq, warm_data);
-        faults.set(bucket_cell::faults::Odds {
-            fail_before: 1.0,
-            ..bucket_cell::faults::Odds::NONE
-        });
+        faults
+            .set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
         let _ = go_tx.send(());
         done_rx.await.unwrap();
         writer.await.unwrap();
@@ -3938,7 +3969,7 @@ fn wal_needs_drop_refuses_attached() {
 /// uploads alone with corrupted zeros for `dead`, witnessing data corruption on foreign recovery.
 async fn wal_coalesce_punched_check() -> Result<(), VerifyError> {
     let _latency = WalLatencyGuard::nvme();
-    let (bucket, faults, objects) = world_spaced(Duration::ZERO);
+    let (bucket, faults, _objects) = world_spaced(Duration::ZERO);
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
@@ -3971,7 +4002,9 @@ async fn wal_coalesce_punched_check() -> Result<(), VerifyError> {
         .await
         .unwrap();
 
-    let dead_data = wal_block(801, 2, 65536);
+    // Part 0 is a full 1 MiB dead extent so whole-part punching reclaims Part 0 physically while
+    // Part 1 holds `keep_data` with its HMAC-SHA256 tag intact.
+    let dead_data = wal_block(801, 2, extent_frame::PART as usize);
     let keep_data = vec![0u8; 4096];
     let (warm_tx, warm_rx) = futures::channel::oneshot::channel::<u64>();
     let (out_tx, out_rx) = futures::channel::oneshot::channel::<()>();
@@ -4026,65 +4059,29 @@ async fn wal_coalesce_punched_check() -> Result<(), VerifyError> {
     });
 
     let _ = warm_rx.await.map_err(|e| VerifyError::Harness(e.to_string()))?;
-    let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
 
     faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
     let _ = out_tx.send(());
     let seq_dead = punched_rx.await.map_err(|e| VerifyError::Harness(e.to_string()))?;
 
-    // Crash and reboot Host 1 so the 32 fillers no longer sit in 8s outage backoff: on reboot,
-    // `wal_drainer` adopts the cell with persisted `local-punch`, collapses the 32 fillers into 1
-    // tiny coalesced segment, and then submits Seg A (carrying 64 KiB of AES-XTS-decrypted punched
-    // zeros -> >= 48 KiB when `wal_coalesce_covers_punched` is disabled) and Seg B separately.
-    // Under transient 50% faults, poll `objects` every 1ms and kill Host 1 the instant a >= 48 KiB
-    // segment lands with a contiguous `0..=idx` prefix (so Host 2 recovery reaches Seg A!).
+    // Crash and reboot Host 1 with bucket healed:
+    // - With `wal_coalesce_covers_punched == true`: the drainer coalesces Seg A + Seg B together,
+    //   eliding `seq_dead` without reading punched Part 0, and clears `<C>head.wal = None`.
+    // - With `wal_coalesce_covers_punched == false`: the drainer attempts to repack Seg A alone,
+    //   reads punched Part 0 through HMAC-SHA256-verified `read_closed_run`, fails with Corrupt,
+    //   and `<C>head.wal` never clears!
     writer.abort();
     kill_down(nodes[0].id()).await;
-    use futures::TryStreamExt as _;
-    use object_store::ObjectStore as _;
-    let prefix = object_store::path::Path::from(cell_id.prefix());
-    faults.set(bucket_cell::faults::Odds { fail_before: 0.5, ..bucket_cell::faults::Odds::NONE });
-    node_local::start(nodes[0].id());
-    let mut last_segs = 0usize;
-    let mut quiet_ticks = 0u32;
-    for _ in 0..10_000 {
-        if let Ok(objs) = objects.list(Some(&prefix)).try_collect::<Vec<_>>().await {
-            let mut present = std::collections::BTreeSet::<u64>::new();
-            let mut large_idx = None;
-            for m in &objs {
-                if let Some((_, name)) = m.location.as_ref().rsplit_once("/seg/")
-                    && let Ok(idx) = u64::from_str_radix(name, 36)
-                {
-                    present.insert(idx);
-                    if m.size >= 48_000 {
-                        large_idx = Some(idx);
-                    }
-                }
-            }
-            if let Some(idx) = large_idx
-                && (0..=idx).all(|i| present.contains(&i))
-            {
-                break;
-            }
-            if present.len() > last_segs {
-                last_segs = present.len();
-                quiet_ticks = 0;
-            } else if present.len() >= 2 {
-                quiet_ticks += 1;
-                if quiet_ticks >= 2000 {
-                    // 2s virtual time quiet after coalesced drain completed (healthy run).
-                    break;
-                }
-            }
-        }
-        madsim::time::sleep(Duration::from_millis(1)).await;
-    }
     faults.set(bucket_cell::faults::Odds::NONE);
+    node_local::start(nodes[0].id());
+    if wait_head_wal_cleared(&bucket, cell, Duration::from_secs(12)).await.is_err() {
+        return Err(VerifyError::Lost(format!(
+            "uploader failed to clear head.wal after punched segment (seq_dead={seq_dead} \
+             repacked without covering its freeing commit)"
+        )));
+    }
     kill_down(nodes[0].id()).await;
 
-    // Take on Host 2 with force_drop_wal to inspect the exact cold-bucket state acknowledged at
-    // crash time: if Seg A was acknowledged without Seg B, `seq_dead` is STILL LIVE in the bucket
-    // holding AES-XTS-decrypted punched zeros -> data mismatch!
     mgr.spawn(async move { take_wal_cell(2, cell, 10, true).await })
         .await
         .map_err(|e| VerifyError::Harness(e.to_string()))?
@@ -4190,14 +4187,10 @@ impl extent_device::Device for MadsimGuestDevice {
         mut buffer: extent_device::buffer::MutableBufferRef<'_>,
     ) -> Result<(), anyhow::Error> {
         let len = buffer.len() as u64;
-        let bytes = self
-            .guest
-            .read(extent, offset, len)
-            .await
-            .map_err(|e| match e {
-                cladefs::Errno::ENOENT => anyhow::Error::new(extent_device::NoExtent(extent)),
-                other => anyhow::anyhow!("guest read {extent:?} at {offset}: {other:?}"),
-            })?;
+        let bytes = self.guest.read(extent, offset, len).await.map_err(|e| match e {
+            cladefs::Errno::ENOENT => anyhow::Error::new(extent_device::NoExtent(extent)),
+            other => anyhow::anyhow!("guest read {extent:?} at {offset}: {other:?}"),
+        })?;
         buffer.as_mut_slice().copy_from_slice(&bytes);
         Ok(())
     }
@@ -4230,10 +4223,7 @@ impl extent_device::Device for MadsimGuestDevice {
     }
 
     async fn next_sequence(&self) -> Result<u64, anyhow::Error> {
-        self.guest
-            .next_sequence()
-            .await
-            .map_err(|e| anyhow::anyhow!("guest next_sequence: {e:?}"))
+        self.guest.next_sequence().await.map_err(|e| anyhow::anyhow!("guest next_sequence: {e:?}"))
     }
 
     async fn sequence_floor(&self) -> Result<u64, anyhow::Error> {
@@ -4244,10 +4234,7 @@ impl extent_device::Device for MadsimGuestDevice {
     }
 
     async fn free(&self, extent: extent_device::ExtentId) -> Result<(), anyhow::Error> {
-        self.guest
-            .free(extent)
-            .await
-            .map_err(|e| anyhow::anyhow!("guest free {extent:?}: {e:?}"))
+        self.guest.free(extent).await.map_err(|e| anyhow::anyhow!("guest free {extent:?}: {e:?}"))
     }
 
     async fn root(&self) -> Result<Vec<u8>, anyhow::Error> {
@@ -4425,17 +4412,12 @@ async fn wal_block_device_overwrite_coalescing_and_snapshots() {
             }
 
             bd.flush_async().await.unwrap();
-            if round % 8 == 7 {
-                bd.reclaim_dying_now().await;
-            }
             if round == 39 {
-                bd.reclaim_dying_now().await;
                 guest_handle.commit(cladefs::Commit::Ordered).await.unwrap();
                 v2 = guest_handle.make_version().await.unwrap();
                 expected_v2 = reference.clone();
             }
         }
-        bd.reclaim_dying_now().await;
         guest_handle.commit(cladefs::Commit::Ordered).await.unwrap();
         bd.flush_async().await.unwrap();
         let _ = done_tx.send((v2, expected_v2, reference));
@@ -4530,4 +4512,283 @@ async fn wal_block_device_overwrite_coalescing_and_snapshots() {
 
     verify_bd(node(1), fork_v1, DISK_BYTES, expected_v1, "v1").await;
     verify_bd(node(1), fork_v2, DISK_BYTES, expected_v2, "v2").await;
+}
+
+/// Regression (Critical #3): flipping a single byte in a surviving Part 1 sibling of a v21
+/// punched `Encryption::Sectors` segment MUST fail HMAC-SHA256 verification (`EIO`), never return
+/// corrupted plaintext.
+#[madsim::test]
+async fn wal_v21_bit_flip_in_surviving_part_fails_mac_verification() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::wal());
+    let _ended = crate::Ended(vec![nodes[0].id()]);
+    let handle = madsim::runtime::Handle::current();
+    let node = || handle.get_node(nodes[0].id()).unwrap();
+    let mgr = manager();
+
+    let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let cell = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Wal as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell
+        })
+        .await
+        .unwrap();
+
+    let dead_extent = wal_block(901, 1, extent_frame::PART as usize);
+    // Keep `sibling_keep` a full 1 MiB part (Part 1) and follow it with `sibling_tail` so the
+    // segment footer lands in Part 2: that way recovery opens cleanly (Part 2 MAC valid) and the
+    // 1-bit flip in Part 1 specifically exercises Part 1 HMAC-SHA256 verification on read.
+    let sibling_keep = wal_block(902, 2, extent_frame::PART as usize);
+    let live_after = wal_block(903, 3, 8192);
+
+    let (warm_tx, warm_rx) = futures::channel::oneshot::channel::<u64>();
+    let (out_tx, out_rx) = futures::channel::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = futures::channel::oneshot::channel::<u64>();
+    let b_warm = Arc::clone(&bucket);
+    let writer = node().spawn({
+        let (dead, keep, after) = (dead_extent.clone(), sibling_keep.clone(), live_after.clone());
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+            let mut seq = ensure_head_wal_attached(&g, &b_warm, cell, 900, 1, None).await;
+            let _ = warm_tx.send(seq);
+            out_rx.await.unwrap();
+
+            for _ in 0..(local_cell::upload::IN_FLIGHT + 16) {
+                g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &after).await.unwrap();
+                g.commit(cladefs::Commit::Ordered).await.unwrap();
+                seq += 1;
+                madsim::time::sleep(Duration::from_secs(65)).await;
+            }
+            let seq_dead = seq;
+            let seq_keep = seq + 1;
+            let seq_tail = seq + 2;
+            let seq_rot1 = seq + 3;
+            let seq_after = seq + 4;
+            let seq_rot2 = seq + 5;
+            g.write(cladefs::ExtentId { cell, sequence: seq_dead }, 0, &dead).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: seq_keep }, 0, &keep).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: seq_tail }, 0, &after).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            madsim::time::sleep(Duration::from_secs(65)).await;
+            g.write(cladefs::ExtentId { cell, sequence: seq_rot1 }, 0, &after).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+
+            g.free(cladefs::ExtentId { cell, sequence: seq_dead }).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: seq_after }, 0, &after).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            madsim::time::sleep(Duration::from_secs(65)).await;
+            g.write(cladefs::ExtentId { cell, sequence: seq_rot2 }, 0, &after).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            madsim::time::sleep(Duration::from_millis(400)).await;
+            let _ = ready_tx.send(seq_keep);
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let _ = warm_rx.await.unwrap();
+    faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let _ = out_tx.send(());
+    let seq_keep = ready_rx.await.unwrap();
+
+    // Flip 1 bit in Part 1 of the punched segment on disk (synced) BEFORE crashing the daemon so
+    // `kill_down` clears all in-memory page/part caches while preserving the synced corruption;
+    // on restart, reading `seq_keep` MUST fail HMAC-SHA256 verification!
+    writer.abort();
+    let cell_dir = wal_dir(&roots[0])
+        .join("cells")
+        .join(base32_id::Padded(0u64).to_string())
+        .join(base32_id::Padded(cell).to_string());
+    node()
+        .spawn(async move {
+            host_fs::may_block(|| {
+                use host_fs::FileExt as _;
+                assert!(
+                    host_fs::metadata(cell_dir.join("local-punch")).is_ok(),
+                    "expected local-punch tail before corruption injection"
+                );
+                let segs_dir = cell_dir.join("segments").join(base32_id::Padded(cell).to_string());
+                let mut flipped = false;
+                for entry in host_fs::read_dir(&segs_dir).unwrap().flatten() {
+                    let p = entry.path();
+                    if host_fs::metadata(&p).is_ok_and(|m| m.len() >= 2 * extent_frame::PART + 4096)
+                    {
+                        let f =
+                            host_fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+                        let mut byte = [0u8; 1];
+                        f.read_exact_at(&mut byte, extent_frame::PART + 17).unwrap();
+                        byte[0] ^= 0x01;
+                        f.write_all_at(&byte, extent_frame::PART + 17).unwrap();
+                        f.sync_all().unwrap();
+                        flipped = true;
+                    }
+                }
+                assert!(flipped, "expected >= 2 MiB + 4 KiB punched segment file to corrupt");
+            });
+        })
+        .await
+        .unwrap();
+    kill_down(nodes[0].id()).await;
+
+    // Heal bucket so the daemon can load home-bucket format gates and start its control API;
+    // `seq_keep` was never uploaded and its corrupted Part 1 cannot pass MAC verification to
+    // upload either, so reading `seq_keep` must fail HMAC-SHA256 verification.
+    faults.set(bucket_cell::faults::Odds::NONE);
+    node_local::start(nodes[0].id());
+    let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let read_res = node()
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await?;
+            let res = g.read(cladefs::ExtentId { cell, sequence: seq_keep }, 0, 8192).await;
+            g.close();
+            res
+        })
+        .await
+        .unwrap();
+    assert!(
+        read_res.is_err(),
+        "bit-flip in surviving Part 1 of punched segment MUST fail HMAC-SHA256 verification, got Ok"
+    );
+}
+
+/// Regression (High #8): two independent v21 punched ranges separated by a `MakeVersion` cut AND
+/// followed by a >32-segment backlog MUST upload cleanly without deadlocking the uploader.
+#[madsim::test]
+async fn wal_v21_punched_ranges_across_version_cut_never_deadlock() {
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+    let mgr = manager();
+
+    let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let _ = mgr.spawn(async move { wait_for_wal_id(2).await }).await.unwrap();
+    let cell = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: 0,
+                    capacity: 128 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Wal as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .cell
+        })
+        .await
+        .unwrap();
+
+    let dead1 = wal_block(951, 1, extent_frame::PART as usize);
+    let keep1 = wal_block(952, 2, 8192);
+    let dead2 = wal_block(953, 3, extent_frame::PART as usize);
+    let keep2 = wal_block(954, 4, 8192);
+    let filler = wal_block(955, 5, 4096);
+
+    let (warm_tx, warm_rx) = futures::channel::oneshot::channel::<u64>();
+    let (out_tx, out_rx) = futures::channel::oneshot::channel::<()>();
+    let (done_tx, done_rx) = futures::channel::oneshot::channel::<(u64, u64, u64)>();
+    let b_warm = Arc::clone(&bucket);
+    let writer = node(0).spawn({
+        let (d1, k1, d2, k2, fill) =
+            (dead1.clone(), keep1.clone(), dead2.clone(), keep2.clone(), filler.clone());
+        async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: cell }).await.unwrap();
+            let mut seq = ensure_head_wal_attached(&g, &b_warm, cell, 950, 1, None).await;
+            let _ = warm_tx.send(seq);
+            out_rx.await.unwrap();
+
+            // Fill all IN_FLIGHT slots during outage.
+            for _ in 0..(local_cell::upload::IN_FLIGHT + 8) {
+                g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &fill).await.unwrap();
+                g.commit(cladefs::Commit::Ordered).await.unwrap();
+                seq += 1;
+                madsim::time::sleep(Duration::from_secs(65)).await;
+            }
+            // Punched range 1 (before MakeVersion cut).
+            let seq_d1 = seq;
+            let seq_k1 = seq + 1;
+            seq += 2;
+            g.write(cladefs::ExtentId { cell, sequence: seq_d1 }, 0, &d1).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: seq_k1 }, 0, &k1).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            madsim::time::sleep(Duration::from_secs(65)).await;
+            g.free(cladefs::ExtentId { cell, sequence: seq_d1 }).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &fill).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            seq += 1;
+            madsim::time::sleep(Duration::from_secs(65)).await;
+
+            // Version cut separating punched range 1 from punched range 2!
+            let ver = g.make_version().await.unwrap();
+            madsim::time::sleep(Duration::from_secs(65)).await;
+
+            // Punched range 2 (after MakeVersion cut).
+            let seq_d2 = seq;
+            let seq_k2 = seq + 1;
+            seq += 2;
+            g.write(cladefs::ExtentId { cell, sequence: seq_d2 }, 0, &d2).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: seq_k2 }, 0, &k2).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            madsim::time::sleep(Duration::from_secs(65)).await;
+            g.free(cladefs::ExtentId { cell, sequence: seq_d2 }).await.unwrap();
+            g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &fill).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            seq += 1;
+            madsim::time::sleep(Duration::from_secs(65)).await;
+
+            // Push another 40 segments past the second punched range (exceeding IN_FLIGHT=32).
+            for _ in 0..40 {
+                g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &fill).await.unwrap();
+                g.commit(cladefs::Commit::Ordered).await.unwrap();
+                seq += 1;
+                madsim::time::sleep(Duration::from_secs(65)).await;
+            }
+            madsim::time::sleep(Duration::from_millis(400)).await;
+            let _ = done_tx.send((ver, seq_k1, seq_k2));
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let _ = warm_rx.await.unwrap();
+    faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let _ = out_tx.send(());
+    let (_ver, seq_k1, seq_k2) = done_rx.await.unwrap();
+
+    // Crash, heal bucket, reboot, and verify the drainer uploads BOTH punched ranges + the 40-seg
+    // tail without deadlocking!
+    writer.abort();
+    kill_down(nodes[0].id()).await;
+    faults.set(bucket_cell::faults::Odds::NONE);
+    node_local::start(nodes[0].id());
+    let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    wait_head_wal_cleared(&bucket, cell, Duration::from_secs(45)).await.unwrap();
+
+    verify_blocks(node(0), cell, BTreeMap::from([(seq_k1, keep1), (seq_k2, keep2)])).await.unwrap();
 }

@@ -91,9 +91,6 @@ struct Kept {
     /// at a separate top-level PVC directory (`<root>/pvc{i}`) via `[[disks]].wal_dir` so per-disk
     /// WAL PVCs can be detached and reattached independently across hosts.
     per_disk_wal_pvcs: bool,
-    /// Optional explicit `[wal].max_bytes` override for tests comparing per-disk WALs against a
-    /// shared `[wal].dir` under identical WAL budgets.
-    wal_max_bytes: Option<u64>,
     /// Optional `[wal].detach_idle_secs` override for tests exercising idle detach while open.
     wal_detach_idle_secs: Option<u64>,
     /// Optional `[daemon].drain_mode` override (`Bucket` default, `Wal` for fast SIGTERM).
@@ -114,7 +111,6 @@ impl Kept {
         wal: false,
         extra_rw_disks: 0,
         per_disk_wal_pvcs: false,
-        wal_max_bytes: None,
         wal_detach_idle_secs: None,
         drain_mode: cladefs_core::config::DrainMode::Bucket,
         nvme_part_cache: false,
@@ -141,12 +137,6 @@ impl Kept {
     /// per-disk multi-WAL behavior on identical JBOD topologies).
     const fn multi_disk_shared_wal(extra: u8) -> Self {
         Self { wal: true, extra_rw_disks: extra, ..Self::NONE }
-    }
-
-    /// Overrides `[wal].max_bytes` on booted hosts.
-    const fn with_wal_max_bytes(mut self, bytes: u64) -> Self {
-        self.wal_max_bytes = Some(bytes);
-        self
     }
 
     /// Overrides `[wal].detach_idle_secs` on booted hosts.
@@ -277,7 +267,9 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.memory.bytes = Some(ByteSize(256 << 20));
     if kept.extra_rw_disks > 0 {
         for idx in 0..=kept.extra_rw_disks {
-            let disk_path = if kept.per_disk_wal_pvcs && !kept.wal {
+            let disk_path = if kept.wal {
+                wal_dir(root).join(format!("disk{idx}"))
+            } else if kept.per_disk_wal_pvcs {
                 root.join(format!("pvc{idx}"))
             } else {
                 root.join(format!("disk{idx}"))
@@ -334,9 +326,6 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     }
     if kept.wal && kept.extra_rw_disks > 0 {
         cfg.wal.dir = Some(wal_dir(root));
-    }
-    if let Some(max_bytes) = kept.wal_max_bytes {
-        cfg.wal.max_bytes = Some(ByteSize(max_bytes));
     }
     if let Some(secs) = kept.wal_detach_idle_secs {
         cfg.wal.detach_idle_secs = Some(secs);

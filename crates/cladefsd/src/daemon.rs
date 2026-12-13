@@ -581,10 +581,7 @@ impl Daemon {
     }
 
     /// The durable volume bound to managed disk `disk_id` (or the single shared `[wal].dir`).
-    pub fn disk_wal(
-        &self,
-        disk_id: &str,
-    ) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
+    pub fn disk_wal(&self, disk_id: &str) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
         self.wal_for_disk(disk_id).map(|entry| &entry.wal)
     }
 

@@ -530,8 +530,8 @@ fn keep_draining(
         Err(kept) => {
             // `hold.keep` failed (something else open there): extract `OpenCell` back to caller.
             drop(kept.displaced);
-            let HeldCell { open_cell, _then } =
-                Arc::try_unwrap(kept.held).unwrap_or_else(|_| unreachable!("sole ref to rejected kept cell"));
+            let HeldCell { open_cell, _then } = Arc::try_unwrap(kept.held)
+                .unwrap_or_else(|_| unreachable!("sole ref to rejected kept cell"));
             drop(_then);
             drop(kept.closed);
             Err(Arc::try_unwrap(open_cell)
@@ -1662,13 +1662,6 @@ fn resolve_wal_for_cell(
         return daemon.wal_by_id(wal_id).map(|entry| Arc::clone(&entry.wal)).or(path_wal);
     }
     path_wal
-}
-
-/// Returns the home bucket's ratcheted storage format version for boot-time cell upgrades, or `0`
-/// when no home bucket is configured (standalone hosts).
-pub(super) fn daemon_bucket_storage_on(daemon: &Arc<Daemon>) -> u32 {
-    use bucket_cell::Bucket as _;
-    daemon_bucket_on(daemon).map_or(0, |b| b.ratchet().storage())
 }
 
 /// How `daemon`'s cell at `path` keeps itself in its bucket for a brand-new import/staging path.
@@ -3342,7 +3335,7 @@ pub(super) async fn delete_result(daemon: &Arc<Daemon>, path: PathBuf) -> Delete
 /// The bucket the cell at `path`, or the fork whose handle it is, keeps its branch in (loading
 /// the target bucket's `formats` gate asynchronously so simulated deletes never write above the
 /// bucket gate; review 290 finding 1672).
-async fn bucket_of(
+pub(super) async fn bucket_of(
     daemon: &Arc<Daemon>,
     path: &Path,
 ) -> Result<Arc<bucket_cell::object_bucket::RoutedBucket>, Errno> {
@@ -4539,37 +4532,37 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
     if let Some(maybe_cell_id) = wal_attached_check {
-        // Verify against `<C>head.wal` before refusing: if another host force-dropped or detached
+        // Verify against `<C>head.wal` in the cell's AUTHORITATIVE bucket (`bucket_of`, not the
+        // home bucket alone; High #14) before refusing: if another host force-dropped or detached
         // this volume's WAL (`head.wal != Some(our_wal)` or cell deleted), the local `wal-attached`
         // marker is proven stale and `DropCell` may remove the obsolete directory. If the bucket is
         // unreachable or still names our volume, fail closed with `EBUSY` (board 17308).
         let our_wal = daemon.wal_for_path(&path).map(|w| w.id());
-        let proven_stale = if let (Some(cell_id), Ok(bucket)) =
-            (maybe_cell_id, daemon_bucket_on(daemon))
-        {
-            match tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                bucket_cell::head::read(&*bucket, cell_id),
-            )
-            .await
-            {
-                Ok(Ok(read)) => match read.head() {
-                    Ok(Some(head)) => match head.wal {
-                        None => true,
-                        Some(w) => our_wal.is_some_and(|ours| w != ours),
+        let authoritative_bucket = bucket_of(daemon, &path).await;
+        let proven_stale =
+            if let (Some(cell_id), Ok(bucket)) = (maybe_cell_id, authoritative_bucket) {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    bucket_cell::head::read(&*bucket, cell_id),
+                )
+                .await
+                {
+                    Ok(Ok(read)) => match read.head() {
+                        Ok(Some(head)) => match head.wal {
+                            None => true,
+                            Some(w) => our_wal.is_some_and(|ours| w != ours),
+                        },
+                        Ok(None)
+                        | Err(bucket_cell::Error::NoCell | bucket_cell::Error::Deleted) => true,
+                        // Any unreadable/corrupt head fails closed (`EBUSY`) to protect local WAL data.
+                        Err(_) => false,
                     },
-                    Ok(None) | Err(bucket_cell::Error::NoCell | bucket_cell::Error::Deleted) => {
-                        true
-                    }
-                    // Any unreadable/corrupt head fails closed (`EBUSY`) to protect local WAL data.
-                    Err(_) => false,
-                },
-                // Bucket unreachable or timed out: fail closed (`EBUSY`) rather than dropping WAL.
-                Ok(Err(_)) | Err(_) => false,
-            }
-        } else {
-            false
-        };
+                    // Bucket unreachable or timed out: fail closed (`EBUSY`) rather than dropping WAL.
+                    Ok(Err(_)) | Err(_) => false,
+                }
+            } else {
+                false
+            };
         if !proven_stale {
             log::warn!(
                 "cladefsd: refusing DropCell on {}: durable WAL commits still attached \
@@ -5415,12 +5408,6 @@ async fn drain_recovered_wal_cells(
     _disk_id: Option<&str>,
     discovered: Vec<local_cell::wal_volume::DiscoveredCell>,
 ) {
-    let Ok(bucket) = daemon_bucket_on(daemon) else {
-        log::warn!(
-            "cladefsd: durable-volume drainer could not open home bucket; leaving cells for open"
-        );
-        return;
-    };
     let mut pending = discovered;
     let mut backoff = std::time::Duration::from_millis(200);
     while !pending.is_empty() {
@@ -5464,6 +5451,23 @@ async fn drain_recovered_wal_cells(
             let Some(drain_guard) = daemon.wal_drainers.begin(cell_id) else {
                 continue;
             };
+            // Resolve this cell's authoritative bucket (supports non-default buckets; High #14).
+            let bucket = tokio::select! {
+                biased;
+                () = crate::drain::started(daemon) => return,
+                () = drain_guard.cancelled() => continue,
+                res = bucket_of(daemon, &path) => res,
+            };
+            let bucket = match bucket {
+                Ok(bucket) => bucket,
+                Err(err) => {
+                    log::warn!(
+                        "cladefsd: durable-volume drainer resolving bucket for {cell_id}: {err}"
+                    );
+                    retry.push(item);
+                    continue;
+                }
+            };
             // Read `<C>head` without holding any per-path `Hold`, cancelling immediately if a
             // foreground opener yields this cell or `SIGTERM` begins draining.
             let read = tokio::select! {
@@ -5488,7 +5492,9 @@ async fn drain_recovered_wal_cells(
                     continue;
                 }
                 Err(err) => {
-                    log::warn!("cladefsd: durable-volume drainer reading head for {cell_id}: {err}");
+                    log::warn!(
+                        "cladefsd: durable-volume drainer reading head for {cell_id}: {err}"
+                    );
                     retry.push(item);
                     continue;
                 }
@@ -5505,21 +5511,36 @@ async fn drain_recovered_wal_cells(
                 None => {
                     // `head.wal` is unset (`Fsync::Ordered`, already detached, or force-dropped
                     // onto another host): never take in the background drainer, which could fence
-                    // an active writer on another host. Clean up any stale `wal-attached` marker.
-                    let marker = path.join(local_cell::wal_volume::WAL_ATTACHED);
-                    host_fs::blocking_async(move || {
-                        // Best-effort cleanup of stale marker when head.wal is already None.
-                        let _ = host_fs::remove_file(&marker);
-                    })
-                    .await;
+                    // an active writer on another host. Serialize stale `wal-attached` marker
+                    // cleanup under a non-displacing path hold + re-read of `<C>head.wal` so a
+                    // concurrent foreground open that just reattached can never lose its marker
+                    // (Critical #5).
+                    if let Ok(stale_hold) =
+                        hold_to_fork_within(daemon, &path, std::time::Duration::from_millis(50))
+                            .await
+                    {
+                        if kept(daemon, &cell_dir_key(&path)).is_none()
+                            && !drain_guard.is_cancelled()
+                            && !*daemon.draining.borrow()
+                            && let Ok(recheck) = bucket_cell::head::read(&*bucket, cell_id).await
+                            && matches!(recheck.head(), Ok(Some(h)) if h.wal.is_none())
+                        {
+                            let marker = path.join(local_cell::wal_volume::WAL_ATTACHED);
+                            host_fs::blocking_async(move || {
+                                // Best-effort cleanup of proven-stale marker while holding path hold.
+                                let _ = host_fs::remove_file(&marker);
+                            })
+                            .await;
+                        }
+                        drop(stale_hold);
+                    }
                     None
                 }
             }) else {
                 continue;
             };
 
-            let Ok(held) =
-                hold_within(daemon, &path, std::time::Duration::from_millis(100)).await
+            let Ok(held) = hold_within(daemon, &path, std::time::Duration::from_millis(100)).await
             else {
                 // Foreground open already holds the path; let it drive uploads.
                 continue;
@@ -5541,16 +5562,43 @@ async fn drain_recovered_wal_cells(
                 None => Arena::new_on(&daemon.host).ok(),
             };
             let adoptable = Some(AdoptableFor { tenant: cell_id.tenant, shared_arena });
-            // Do NOT cancel `OpenCell::open_with` mid-flight via `select!`: once `LocalCell` is
-            // constructed inside `open_with`, dropping the future would drop `LocalCell` unclosed
-            // instead of calling `open_cell.close().await`. We already checked cancellation before
-            // starting and re-check immediately on return below.
-            let opened = attached_detailed_for(
-                daemon,
-                &path,
-                Some(cell_id),
-                require_wal,
-                async |keeping| {
+            // Wire `drain_guard.set_cut_short` + daemon drain cancellation into
+            // `cladefs_core::caller::with_cancel` so a stalled bucket/KMS call during recovery
+            // open cancels promptly for foreground openers and `SIGTERM` shutdown, while still
+            // running `open_cell.close().await` if `open_with` already reached the irreversible
+            // point (Medium #18).
+            let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
+            let cancel_slot = Arc::new(std::sync::Mutex::new(Some(cancel_tx)));
+            let cancel_for_guard = Arc::clone(&cancel_slot);
+            if !drain_guard.set_cut_short(Arc::new(move || {
+                if let Some(tx) = cancel_for_guard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    // Receiver already dropped means `open_with` already returned.
+                    let _ = tx.send(());
+                }
+            })) {
+                drop(held);
+                continue;
+            }
+            let cancel_for_drain = Arc::clone(&cancel_slot);
+            let daemon_for_drain = Arc::clone(daemon);
+            let drain_watcher = daemon.spawn(async move {
+                crate::drain::started(&daemon_for_drain).await;
+                if let Some(tx) = cancel_for_drain
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    // Receiver already dropped means `open_with` already returned.
+                    let _ = tx.send(());
+                }
+            });
+            let opened = cladefs_core::caller::with_cancel(
+                cancel_rx,
+                attached_detailed_for(daemon, &path, Some(cell_id), require_wal, async |keeping| {
                     let keeping = local_cell::upload::Options {
                         volume: Some(Arc::clone(volume)),
                         require_wal,
@@ -5561,13 +5609,13 @@ async fn drain_recovered_wal_cells(
                         Some(arena) => cladefs_core::ArenaChoice::Tenant(arena),
                         None => cladefs_core::ArenaChoice::BypassCache,
                     };
-                    let opening =
-                        Opening::keeping_on(daemon.host.clone(), keeping, arena_choice)
-                            .guest(false);
+                    let opening = Opening::keeping_on(daemon.host.clone(), keeping, arena_choice)
+                        .guest(false);
                     OpenCell::open_with(&path, opening).await
-                },
+                }),
             )
             .await;
+            drain_watcher.abort();
 
             match opened {
                 Ok(open_cell) => {
@@ -5636,23 +5684,44 @@ async fn drain_recovered_wal_cells(
                                             None => Ok(()),
                                         }
                                     };
-                                    if let Ok(close_hold) = hold_within(
-                                        daemon,
-                                        &path,
-                                        std::time::Duration::from_millis(100),
-                                    )
-                                    .await
-                                    {
-                                        let is_ours = kept(daemon, &path).is_some_and(|cur| {
-                                            weak_held
-                                                .upgrade()
-                                                .is_some_and(|w| Arc::ptr_eq(&cur, &w))
-                                        });
-                                        if is_ours {
-                                            let taken = close_hold.take_kept();
-                                            close_kept_clean(daemon, taken).await;
+                                    // Coordinate clean close with foreground opens via
+                                    // `WalDrainerCoord` (same lock order: `close_guard` before
+                                    // `close_hold`) and wire `cut_short` so a foreground VM open
+                                    // arriving during the final close checkpoint hurries teardown
+                                    // immediately instead of stalling 10s for `EBUSY`.
+                                    if let Some(close_guard) = daemon.wal_drainers.begin(cell_id) {
+                                        // Use non-displacing `hold_to_fork_within` so we inspect
+                                        // `kept` identity BEFORE taking or closing anything (Medium #19).
+                                        if let Ok(close_hold) = hold_to_fork_within(
+                                            daemon,
+                                            &path,
+                                            std::time::Duration::from_millis(100),
+                                        )
+                                        .await
+                                        {
+                                            let is_ours = !close_guard.is_cancelled()
+                                                && !*daemon.draining.borrow()
+                                                && kept(daemon, &cell_dir_key(&path)).is_some_and(
+                                                    |cur| {
+                                                        weak_held
+                                                            .upgrade()
+                                                            .is_some_and(|w| Arc::ptr_eq(&cur, &w))
+                                                    },
+                                                );
+                                            if is_ours {
+                                                let taken = close_hold.take_kept();
+                                                if let Some(cut) = taken
+                                                    .as_ref()
+                                                    .and_then(|k| k.held.open_cell.cut_short())
+                                                    && !close_guard.set_cut_short(Arc::clone(&cut))
+                                                {
+                                                    cut();
+                                                }
+                                                close_kept_clean(daemon, taken).await;
+                                            }
+                                            drop(close_hold);
                                         }
-                                        drop(close_hold);
+                                        drop(close_guard);
                                     }
                                     match detached {
                                         Ok(()) => {
@@ -5674,18 +5743,19 @@ async fn drain_recovered_wal_cells(
                                     log::warn!(
                                         "cladefsd: durable-volume drainer uploading {cell_id}: {err}"
                                     );
-                                    if let Ok(close_hold) = hold_within(
+                                    if let Ok(close_hold) = hold_to_fork_within(
                                         daemon,
                                         &path,
                                         std::time::Duration::from_millis(100),
                                     )
                                     .await
                                     {
-                                        let is_ours = kept(daemon, &path).is_some_and(|cur| {
-                                            weak_held
-                                                .upgrade()
-                                                .is_some_and(|w| Arc::ptr_eq(&cur, &w))
-                                        });
+                                        let is_ours = kept(daemon, &cell_dir_key(&path))
+                                            .is_some_and(|cur| {
+                                                weak_held
+                                                    .upgrade()
+                                                    .is_some_and(|w| Arc::ptr_eq(&cur, &w))
+                                            });
                                         if is_ours {
                                             let taken = close_hold.take_kept();
                                             close_kept(daemon, taken).await;
