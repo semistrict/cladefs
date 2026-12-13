@@ -2251,6 +2251,35 @@ impl BlockDevice {
         }
     }
 
+    /// Prompts immediate retirement of accumulated `reclaim.dying` extents even when fewer than
+    /// `DYING_KEPT` have accumulated, strictly off the guest `fsync` reply path (called from
+    /// background housekeeping and before `SyncCell` so small overwrite bursts emit `FREE` records
+    /// for pre-upload coalescing; board 17309). Respects all active DAX/fetch/run safety guards.
+    pub async fn reclaim_dying_now(&self) {
+        let mut inner = self.inner.lock_async().await;
+        if inner.failed.is_some() {
+            return;
+        }
+        if self.window.is_some()
+            && (inner.fetches > 0 || inner.pages.stale_chunks() > 0 || !inner.stale_phys.is_empty())
+        {
+            return;
+        }
+        let dying = {
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            if reclaim.failed || reclaim.dying.is_empty() || reclaim.active_runs > 0 {
+                return;
+            }
+            std::mem::take(&mut reclaim.dying)
+        };
+        let t_free = crate::Timer::start();
+        let failed = free(&**self.device, &dying).await;
+        inner.flush_stats.free_ns += t_free.elapsed_ns();
+        if !failed.is_empty() {
+            self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
+        }
+    }
+
     /// Commits the root naming `plan`'s tree: the plan's extents written first, the last write
     /// carrying the root; and the plan's dead among the dying, freed once a batch of them waits
     /// ([`DYING_KEPT`]), their root durable. A failure before the root changes nothing, but that

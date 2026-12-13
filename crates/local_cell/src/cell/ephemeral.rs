@@ -196,7 +196,7 @@ pub(crate) fn rest_written(version: u32, bytes: &[u8]) -> Result<String, Error> 
         ensure!(found == version, "expected version {version}, found {found}");
         match version {
             18 => Ok(format!("{:#?}", options.deserialize::<v18::Rest>(payload)?)),
-            19 | 20 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
+            19 | 20 | 21 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
             _ => bail!("no local checkpoint rest decoder for version {version}"),
         }
     })
@@ -213,7 +213,7 @@ pub(crate) fn rest_read(bytes: &[u8]) -> Result<(), Error> {
 pub(crate) fn rest_fingerprint(version: u32) -> Option<String> {
     match version {
         18 => Some(<v18::Rest as TypeFingerprint>::fingerprint()),
-        19 | 20 => Some(<Rest as TypeFingerprint>::fingerprint()),
+        19 | 20 | 21 => Some(<Rest as TypeFingerprint>::fingerprint()),
         _ => None,
     }
 }
@@ -949,6 +949,8 @@ impl<D: Dir> Recovering<D> {
             checkpoint_bytes,
             bucket_storage,
             paths: PATHS,
+            local_punch_enabled: false,
+            local_punch: LocalPunchState::default(),
         };
         Ok(LocalCell::assemble(
             (dir, taken, claim),
@@ -1538,7 +1540,7 @@ impl<D: Dir> LocalCell<D> {
                 let whole =
                     whole.with_context(|| format!("{:?} first no more", segment(*number)))?;
                 for queued in &whole {
-                    state.release_kept(footer_last(&queued.footer));
+                    state.release_kept(queued.last_commit);
                 }
             }
             state.trim_kept(state.epoch);

@@ -184,6 +184,21 @@ pub struct Config {
     pub wal: WalConfig,
 }
 
+/// What `SIGTERM`/`SIGINT`/`SIGHUP` graceful drain waits for before exiting (`[daemon].drain_mode`,
+/// board 17273).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DrainMode {
+    /// Wait for every open cell's commits to be uploaded to object storage before exiting
+    /// (default for ephemeral local NVMe hosts).
+    #[default]
+    Bucket,
+    /// Sync accepted commits to the durable POSIX WAL / local storage, stop uploaders cleanly
+    /// without waiting on object storage, preserve `Record::wal` in the bucket, release the WAL
+    /// lock, and exit within seconds (for hosts with reattachable EBS/PVC WAL volumes).
+    Wal,
+}
+
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +220,10 @@ pub struct DaemonConfig {
     /// Maximum seconds to wait for clean drain on SIGTERM/SIGINT/SIGHUP (default 60).
     #[serde(default)]
     pub drain_secs: Option<u64>,
+    /// Graceful drain mode on SIGTERM/SIGINT/SIGHUP (`"bucket"` default, or `"wal"` for fast
+    /// WAL-preserving shutdown on reattachable EBS/PVC volumes; board 17273).
+    #[serde(default)]
+    pub drain_mode: DrainMode,
     /// Polling interval in milliseconds for global control-plane bucket events.
     #[serde(default)]
     pub events_poll_ms: Option<u64>,
@@ -386,6 +405,12 @@ pub struct DiskDefaultsConfig {
     /// Whether the daemon opens a part-cache shard on each managed disk (default `true`).
     #[serde(default = "default_true")]
     pub part_cache: bool,
+    /// Optional explicit part-cache directories (e.g., local ephemeral NVMe mounts) kept separate
+    /// from durable EBS/PVC `[[disks]]` cell directories (board 17308). When non-empty, the daemon
+    /// opens `PartCache` exclusively on these directories in cross-device mode (zero `part-cache`
+    /// data stored on EBS).
+    #[serde(default)]
+    pub part_cache_dirs: Vec<PathBuf>,
 }
 
 impl Default for DiskDefaultsConfig {
@@ -397,6 +422,7 @@ impl Default for DiskDefaultsConfig {
             dirty_budget: None,
             ephemeral_journal: None,
             part_cache: true,
+            part_cache_dirs: Vec::new(),
         }
     }
 }
@@ -912,8 +938,6 @@ impl WalConfig {
         {
             return Err("wal.dir must not be empty when set".to_owned());
         }
-        let effective_segment_bytes =
-            self.segment_bytes.map(|size| size.bytes()).unwrap_or(Self::DEFAULT_SEGMENT_BYTES);
         if let Some(size) = self.segment_bytes {
             let bytes = size.bytes();
             if !(Self::MIN_SEGMENT_BYTES..=Self::MAX_SEGMENT_BYTES).contains(&bytes)
@@ -935,10 +959,11 @@ impl WalConfig {
             ));
         }
         if let Some(max) = self.max_bytes
-            && max.bytes() < effective_segment_bytes
+            && max.bytes() < Self::SECTOR_BYTES
         {
             return Err(format!(
-                "wal.max_bytes must be >= wal.segment_bytes ({effective_segment_bytes}), got {}",
+                "wal.max_bytes must be >= {}, got {}",
+                Self::SECTOR_BYTES,
                 max.bytes()
             ));
         }
@@ -1247,6 +1272,18 @@ impl Config {
             && cap.bytes() == 0
         {
             return Err("disk.cap must be positive".to_owned());
+        }
+        let mut seen_part_cache_dirs = std::collections::HashSet::new();
+        for dir in &self.disk.part_cache_dirs {
+            if dir.as_os_str().is_empty() {
+                return Err("disk.part_cache_dirs entries must not be empty".to_owned());
+            }
+            if !seen_part_cache_dirs.insert(dir.clone()) {
+                return Err(format!(
+                    "disk.part_cache_dirs contains duplicate path {}",
+                    dir.display()
+                ));
+            }
         }
         if let Some(cap) = self.disk.cache_cap
             && cap.bytes() == 0

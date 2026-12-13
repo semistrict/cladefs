@@ -95,9 +95,13 @@ dirty_budget = "256MiB"      # optional per-disk cell page-cache dirty budget
 placement = "read_write"     # read_write | drain | read_only
 ```
 
-`cladefsd` owns the on-disk layout under each disk root (`<path>/cells/<TENANT>/<CELL>`,
-`<path>/part-cache/`) and chooses which disk holds each new cell based on placement mode, health
-state, and remaining spare capacity. Control RPCs identify cells by `(tenant, cell)`.
+`cladefsd` owns the on-disk layout under each disk root (`<path>/volume.sb`, `<path>/volume.lock`,
+`<path>/cells/<TENANT>/<CELL>`, and `<path>/part-cache/` unless `[disk].part_cache_dirs` places
+the part-cache on separate ephemeral NVMe volumes) and chooses which disk holds each new cell based
+on placement mode, health state, and remaining spare capacity. On startup, `cladefsd` automatically
+upgrades legacy `<path>/wal/wal.sb` volumes to `<path>/volume.sb` (inheriting the exact UUIDv7) and
+upgrades local cell `store` descriptions to the bucket's ratcheted storage version (e.g. v20 -> v21
+for local EBS hole-punching at `storage >= 9`). Control RPCs identify cells by `(tenant, cell)`.
 Paths for other resources, such as an import's source image or a VM's memory socket, must be
 accessible on the daemon's host.
 
@@ -1316,8 +1320,15 @@ matching `insecure_disable_mtls` on all hosts):
    - VM sockets, control API (`UNAVAILABLE`), mounted disks, remote exports (`Serve9p`/`ServeNfs`),
      and FUSE disk files stop accepting new work and flush/close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control
-     calls finish, open fork versions close, CAS flushes, and every cell's uploader finishes
-     uploading local commits and stops.
+     calls finish, open fork versions close, and CAS flushes.
+   - under the default `[daemon].drain_mode = "bucket"` (ephemeral local NVMe hosts), every cell's
+     uploader finishes uploading local commits to object storage, checkpoints if due, clears
+     `Record::wal = None`, and stops.
+   - under `[daemon].drain_mode = "wal"` (hosts with durable, reattachable EBS/PVC WAL volumes),
+     accepted commits are synced to the POSIX WAL / local storage, uploaders stop cleanly without
+     waiting for object storage, `Record::wal` stays attached, remaining un-uploaded cells/bytes
+     are logged, and each WAL closes cleanly releasing `wal.lock`. On restart, foreground opens
+     adopt recovered cells cleanly without waiting for background cold uploads to finish.
    - Clean completion logs `"drained in ...: every store closed"` and exits `0`. Timeout logs what
      remained and exits `1` (local commits remain on disk and are uploaded on next open).
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`,

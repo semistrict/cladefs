@@ -57,6 +57,7 @@ pub mod slabs;
 pub mod stacks;
 pub mod stats;
 pub mod sync;
+pub mod wal_drainer;
 #[cfg(test)]
 pub mod test_checkpoints;
 #[cfg(any(test, feature = "testing"))]

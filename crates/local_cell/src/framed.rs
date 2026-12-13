@@ -591,6 +591,83 @@ impl<F> Packed<F> {
     }
 }
 
+/// Reads `len` plaintext bytes at logical offset `at` from a closed framed segment `file` for
+/// pre-upload extent coalescing (board 17309).
+///
+/// When `sector_direct` is true (a closed `Encryption::Sectors` segment with punched dead runs,
+/// board 17310), reads only the target 4 KiB sectors via AES-XTS so punched sibling sectors in
+/// the same 1 MiB part never fail part-level MAC verification. Otherwise unpacks and verifies each
+/// 1 MiB part once into `part_cache`.
+pub(crate) fn read_closed_run<F: File>(
+    file: &Arc<F>,
+    parts: &Parts,
+    at: u64,
+    len: u64,
+    keys: &dyn Keys,
+    sector_direct: bool,
+    part_cache: &mut std::collections::HashMap<u64, Vec<u8>>,
+) -> Result<Vec<u8>, Error> {
+    let end = at.checked_add(len).ok_or_else(|| anyhow::anyhow!("extent run offset+len overflow"))?;
+    let frame = &parts.frame;
+    if end > frame.data_len {
+        anyhow::bail!("{len} bytes at {at} past framed segment's {}", frame.data_len);
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if sector_direct {
+        let extent_frame::Encryption::Sectors { key, salt } = frame.encryption else {
+            anyhow::bail!("sector_direct read requested on non-Sectors framed segment");
+        };
+        let dek = keys
+            .dek(key)
+            .ok_or_else(|| anyhow::anyhow!("missing DEK {key:?} for sector-encrypted segment"))?;
+        let raw = crate::raw::RawFile::from_arc(
+            Arc::clone(file),
+            Arc::new(crate::raw::RawEncryption::of(dek, key, salt)),
+        );
+        let mut buf = vec![0u8; usize::try_from(len).context("extent run length")?];
+        raw.read_at(&mut buf, at)?;
+        return Ok(buf);
+    }
+    let mut out = Vec::with_capacity(usize::try_from(len).context("extent run length")?);
+    for part_idx in frame.parts_of(at..end) {
+        let opened = parts.part(part_idx)?;
+        let place = opened.place.clone();
+        let from = at.max(place.start);
+        let to = end.min(place.end);
+        let skip = usize::try_from(from - place.start).context("part skip")?;
+        let take = usize::try_from(to - from).context("part take")?;
+        let plain = match part_cache.get(&part_idx) {
+            Some(buf) => buf.as_slice(),
+            None => {
+                let stored_offset = opened.stored.offset;
+                let read_len = usize::try_from(
+                    (stored_offset + opened.stored.len).next_multiple_of(ALIGN) - stored_offset,
+                )
+                .context("stored part aligned len")?;
+                let mut stored = read_aligned(&**file, stored_offset, read_len)?;
+                let part_len = usize::try_from(opened.len()).context("part len")?;
+                let decoded = match opened.stored.encoding {
+                    Encoding::Raw => {
+                        opened.open(stored.as_mut_slice()).map_err(unread)?;
+                        stored.as_slice()[..part_len].to_vec()
+                    }
+                    Encoding::Zstd => {
+                        let mut buf = vec![0u8; part_len];
+                        opened.unpack_into(stored.as_mut_slice(), &mut buf).map_err(unread)?;
+                        buf
+                    }
+                };
+                part_cache.insert(part_idx, decoded);
+                part_cache[&part_idx].as_slice()
+            }
+        };
+        out.extend_from_slice(&plain[skip..skip + take]);
+    }
+    Ok(out)
+}
+
 /// How many parts stored compressed this process unpacked.
 static UNPACKS: AtomicU64 = AtomicU64::new(0);
 

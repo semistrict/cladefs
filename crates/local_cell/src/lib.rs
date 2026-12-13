@@ -175,6 +175,7 @@ mod held;
 pub use held::{HeldCounts, HeldParts};
 mod cell;
 mod deferral;
+pub mod wal_volume;
 mod host;
 mod kept;
 #[cfg(not(madsim))]
@@ -187,7 +188,6 @@ mod mem;
 mod metered;
 pub use metered::{Metered, MeteredFile};
 pub mod footprint;
-pub mod hot_budget;
 mod on_disk;
 pub mod pages;
 pub mod pool;

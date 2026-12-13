@@ -1446,8 +1446,11 @@ async fn run_connection(
         let _ = behind.await;
     }
     // cladefs: and in the bucket, as the daemon drains, the open segment's commits too, which a
-    // cell closed leaves for the next to open it to upload (TASK-141.4).
+    // cell closed leaves for the next to open it to upload (TASK-141.4). In `DrainMode::Wal`
+    // (board 17273), skip waiting for S3 upload: local commits are already durable in `cell_dir`
+    // and will be drained on restart.
     if crate::drain::draining(&daemon)
+        && !daemon.host.local().wal_draining()
         && let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell())
         && let Err(errno) = cells::uploaded(open_cell).await
     {
@@ -3788,14 +3791,60 @@ impl Connection {
             }
             (path.to_owned(), how, None, false)
         };
+        if let Some(cell) = named_cell {
+            // If the background POSIX WAL startup drainer is currently opening or staging this
+            // cell, yield it immediately before taking our table hold so foreground opens never
+            // stall behind cold uploads (board 17273).
+            self.daemon().yield_wal_drainer(cell).await;
+        }
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
-        let hold = cells::hold_to_write(self.daemon(), &cell_dir_key(&resolved), writer).await?;
+        let (hold, kept) =
+            cells::hold_to_write_taking_kept(self.daemon(), &cell_dir_key(&resolved), writer)
+                .await?;
         // cladefs: nor one of another tenant's cells (TASK-364).
-        let scope = self.scope(&resolved, &hold, named_cell, read_only)?;
+        let scope = match self.scope(&resolved, &hold, named_cell, read_only) {
+            Ok(scope) => scope,
+            Err(err) => {
+                cells::close_kept(self.daemon(), kept).await;
+                return Err(err);
+            }
+        };
+        // Adopt a compatible parked `OpenCell` (e.g. opened by `drain_recovered_wal_cells`) in
+        // place so foreground VM opens resume immediately without closing, re-taking from the
+        // bucket, or waiting on background cold uploads (board 17273).
+        let adopted = if let Some(kept) = kept {
+            let adopt_tenant = named_cell
+                .map(|c| c.tenant)
+                .or_else(|| self.tenant.granted())
+                .unwrap_or(cladefs_core::host_cell::DEFAULT_TENANT);
+            if matches!(effective_how, codec::Opening::Existing) && !read_only {
+                match kept.try_adopt(adopt_tenant, Some(self.arena())) {
+                    Ok(open_cell) => {
+                        if let Err(err) = hold.open(&open_cell) {
+                            cladefs_core::open_cell::release(open_cell).await;
+                            return Err(err);
+                        }
+                        Some(open_cell)
+                    }
+                    Err(kept) => {
+                        cells::close_kept(self.daemon(), Some(kept)).await;
+                        None
+                    }
+                }
+            } else {
+                cells::close_kept(self.daemon(), Some(kept)).await;
+                None
+            }
+        } else {
+            None
+        };
         // cladefs: a cell it makes, within its disk and its tenant's limits, as its making admits
         // it (doc-22).
         // Closed before its hold lets its path go, if it fails here.
-        let open_cell = self.open_held(scope, &effective_how).await?;
+        let open_cell = match adopted {
+            Some(open_cell) => open_cell,
+            None => self.open_held(scope, &effective_how).await?,
+        };
         let capacity = match open_cell.info() {
             Ok(info) => info.capacity,
             Err(err) => {

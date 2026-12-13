@@ -178,7 +178,12 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
              {REPORTING:?}: draining all the same"
         );
     }
+    let wal_drain = daemon.drain_mode() == cladefs_config::DrainMode::Wal && daemon.has_wal();
+    if wal_drain {
+        daemon.host.local().set_wal_drain(true);
+    }
     daemon.draining.send_replace(true);
+    daemon.wal_drainers.cancel_all();
     // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
     // unmount in flight (hotbed review 516 #3307).
     crate::mounted::stop_reads(daemon);
@@ -228,10 +233,56 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // cell told made at the Ordered level is lost with its host alone, not a drain. Before
             // the cleanup work: a making settling with its cell's commits left not uploaded queues
             // their upload there, counted before its making is (hotbed review 701 #4347).
-            daemon.host.local().makings_settled().await;
+            // In `DrainMode::Wal` (board 17273), do not stall shutdown waiting on bucket head
+            // creation during an outage; accepted commits remain durable on local WAL/disk.
+            if wal_drain {
+                let pending = daemon.host.local().pending_makings();
+                if pending > 0 {
+                    log::info!(
+                        "cladefsd: WAL drain skipping wait for {pending} background cell head \
+                         making(s)"
+                    );
+                }
+            } else {
+                daemon.host.local().makings_settled().await;
+            }
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
             let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
+            if uploaded {
+                let mut total_cells = 0usize;
+                let mut total_bytes = 0u64;
+                if wal_drain
+                    && let Some(pool) = daemon.disk_pool()
+                {
+                    let dirs: Vec<std::path::PathBuf> =
+                        pool.disks().iter().map(|d| d.cells_dir.clone()).collect();
+                    let (cells, bytes) = host_fs::blocking_async(move || {
+                        let mut c = 0usize;
+                        let mut b = 0u64;
+                        for dir in dirs {
+                            let (dc, db) =
+                                local_cell::wal_volume::unuploaded_volume_summary(&dir);
+                            c += dc;
+                            b = b.saturating_add(db);
+                        }
+                        (c, b)
+                    })
+                    .await;
+                    total_cells = cells;
+                    total_bytes = bytes;
+                }
+                for entry in daemon.wals() {
+                    entry.wal.shutdown().await;
+                }
+                if wal_drain {
+                    log::info!(
+                        "cladefsd: WAL drain preserved {total_cells} cell(s) ({total_bytes} local \
+                         bytes) and released {} durable volume lock(s)",
+                        daemon.wals().len(),
+                    );
+                }
+            }
             // Stop the published control API listener and wait for its socket + flock to release
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.control_shutdown.send_replace(true);
