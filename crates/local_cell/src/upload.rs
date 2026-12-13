@@ -5965,18 +5965,23 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     let secret = Arc::clone(&enc_secret);
                     let seed_cache = cache.clone();
                     let format = framing.format;
-                    // Reserve full peak RAM: plaintext `payload` + encoded output + 2 working 1 MiB
-                    // part buffers (aligned stored part + decoded copy held simultaneously in
-                    // `framed::read_closed_run`) + framing overhead. Never clamp below true peak:
-                    // `Budget::admit` admits oversized single bodies exclusively once in-flight
-                    // requests drop to 0 while charging their full bytes (H5).
+                    // Reserve full peak RAM: plaintext `payload` (`data_len`) + `Packer` output
+                    // growth up to `2 * (data_len + footer_bytes)` (incompressible payload +
+                    // Vec doubling on footer append) + 2 working 1 MiB part buffers (aligned
+                    // stored part + decoded copy held simultaneously in `framed::read_closed_run`)
+                    // + framing overhead. Never clamp below true peak: `Budget::admit` admits
+                    // oversized single bodies exclusively once in-flight requests drop to 0 while
+                    // charging their full bytes (H5).
+                    let footer_bytes =
+                        bucket_cell::layout::encode_segment_footer_as(&footer, format).len() as u64;
                     let part_working = if chunk_plan.is_empty() {
                         0
                     } else {
                         extent_frame::PART.saturating_mul(2)
                     };
                     let budget_len = data_len
-                        .saturating_mul(2)
+                        .saturating_mul(3)
+                        .saturating_add(footer_bytes.saturating_mul(2))
                         .saturating_add(part_working)
                         .saturating_add(64 << 10);
                     Body::new(budget_len, move || {

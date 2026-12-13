@@ -1740,25 +1740,33 @@ impl<D: Dir> Recovering<D> {
                     let _ = dir.remove(crate::layout::LOCAL_PUNCH);
                 } else {
                     // Build authenticated seal -> free map across `wal.segments()` respecting
-                    // `MakeVersion` cuts so tampered/unfreed `local-punch` entries are refused.
+                    // `MakeVersion` cuts and continuation boundaries (H1a) so tampered or
+                    // un-gatherable `local-punch` entries are refused on recovery.
                     let wal_segs: Vec<_> = wal.segments().collect();
                     let mut sealed_in: HashMap<ExtentId, (usize, u64)> = HashMap::new();
-                    let mut freed_after: HashMap<ExtentId, (u64, u64)> = HashMap::new();
+                    let mut freed_after: HashMap<ExtentId, (usize, u64, usize, u64)> =
+                        HashMap::new();
                     let mut prev_continued = false;
                     for (idx, (footer, number)) in wal_segs.iter().enumerate() {
                         let seg_last = crate::segments::footer_last(footer);
                         let is_cont = prev_continued || footer.contents.continued.is_some();
                         prev_continued = footer.contents.continued.is_some();
+                        if is_cont {
+                            // Never anchor or bridge a persisted punch across a multi-segment
+                            // continuation (H1a).
+                            sealed_in.clear();
+                            continue;
+                        }
                         for &freed in &footer.contents.frees {
-                            if let Some((_, seal_seg)) = sealed_in.remove(&freed) {
-                                freed_after.insert(freed, (seal_seg, seg_last));
+                            if let Some((seal_idx, seal_seg)) = sealed_in.remove(&freed) {
+                                freed_after.insert(freed, (seal_idx, seal_seg, idx, seg_last));
                             }
                         }
-                        if footer.contents.versions.is_empty() && !is_cont {
+                        if footer.contents.versions.is_empty() {
                             for &(ext, _, _) in footer.contents.runs() {
                                 sealed_in.insert(ext, (idx, *number));
                             }
-                        } else if !footer.contents.versions.is_empty() {
+                        } else {
                             sealed_in.clear();
                         }
                     }
@@ -1768,6 +1776,7 @@ impl<D: Dir> Recovering<D> {
                             unuploaded_runs.insert(ext);
                         }
                     }
+                    let mut recovered_deps: BTreeMap<usize, usize> = BTreeMap::new();
                     for &ext in &tail.punched_extents {
                         ensure!(
                             ext.cell == cell.id,
@@ -1779,8 +1788,13 @@ impl<D: Dir> Recovering<D> {
                             "local-punch names still-live extent {ext:?}"
                         );
                         if unuploaded_runs.contains(&ext) {
-                            let Some(&(seal_seg, free_commit)) = freed_after.get(&ext) else {
-                                bail!("local-punch names unfreed or version-pinned extent {ext:?}");
+                            let Some(&(seal_idx, seal_seg, free_idx, free_commit)) =
+                                freed_after.get(&ext)
+                            else {
+                                bail!(
+                                    "local-punch names unfreed, continuation-crossing, or \
+                                     version-pinned extent {ext:?}"
+                                );
                             };
                             ensure!(
                                 free_commit <= tail.punched_through_commit,
@@ -1788,6 +1802,10 @@ impl<D: Dir> Recovering<D> {
                                  punched_through_commit {}",
                                 tail.punched_through_commit
                             );
+                            recovered_deps
+                                .entry(seal_idx)
+                                .and_modify(|e| *e = (*e).max(free_idx))
+                                .or_insert(free_idx);
                             local_punch.punched_segments.insert(seal_seg);
                             local_punch
                                 .punched_through_by_seg
@@ -1795,6 +1813,33 @@ impl<D: Dir> Recovering<D> {
                                 .and_modify(|m| *m = (*m).max(free_commit))
                                 .or_insert(free_commit);
                             segments.mark_punched(SegmentId { cell: cell.id, number: seal_seg });
+                        }
+                    }
+                    // Verify recovered transitive punch chains respect `MAX_PUNCH_SPAN_SEGMENTS`
+                    // (16 <= IN_FLIGHT/2) so recovery can never restore an un-gatherable chain
+                    // (H1a).
+                    let mut cur_span: Option<(usize, usize)> = None;
+                    for (s_idx, f_idx) in recovered_deps {
+                        match cur_span {
+                            Some((start, end)) if s_idx <= end => {
+                                let new_end = end.max(f_idx);
+                                ensure!(
+                                    new_end.saturating_sub(start).saturating_add(1)
+                                        <= MAX_PUNCH_SPAN_SEGMENTS,
+                                    "recovered local-punch dependency chain [{start}..={new_end}] \
+                                     exceeds MAX_PUNCH_SPAN_SEGMENTS ({MAX_PUNCH_SPAN_SEGMENTS})"
+                                );
+                                cur_span = Some((start, new_end));
+                            }
+                            _ => {
+                                ensure!(
+                                    f_idx.saturating_sub(s_idx).saturating_add(1)
+                                        <= MAX_PUNCH_SPAN_SEGMENTS,
+                                    "recovered local-punch dependency [{s_idx}..={f_idx}] exceeds \
+                                     MAX_PUNCH_SPAN_SEGMENTS ({MAX_PUNCH_SPAN_SEGMENTS})"
+                                );
+                                cur_span = Some((s_idx, f_idx));
+                            }
                         }
                     }
                     local_punch.punched_through_commit = tail.punched_through_commit;

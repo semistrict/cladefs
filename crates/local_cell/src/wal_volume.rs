@@ -258,8 +258,28 @@ fn ensure_legacy_ring_drained(
             file.read_exact(&mut bh_bytes).with_context(|| {
                 format!("reading batch header in {} at {offset}", path.display())
             })?;
-            // Clean unused tail of a preallocated legacy segment is all-zero sectors.
+            // Clean unused tail of a preallocated legacy segment must be all-zero through
+            // `scan_end`: verify the entire remainder rather than stopping at one zeroed header,
+            // so a zeroed sector followed by intact current-generation commits is refused (C1).
             if bh_bytes.iter().all(|&b| b == 0) {
+                let mut check_off = offset;
+                let mut buf = vec![0u8; 64 << 10];
+                file.seek(io::SeekFrom::Start(check_off))
+                    .with_context(|| format!("seeking {} to {check_off}", path.display()))?;
+                while check_off < scan_end {
+                    let take = usize::try_from((scan_end - check_off).min(buf.len() as u64))
+                        .context("legacy tail chunk length")?;
+                    file.read_exact(&mut buf[..take]).with_context(|| {
+                        format!("verifying zeroed tail in {} at {check_off}", path.display())
+                    })?;
+                    ensure!(
+                        buf[..take].iter().all(|&b| b == 0),
+                        "legacy WAL segment {} has non-zero bytes past zeroed header at {offset} \
+                         (found near {check_off}); refuse to abandon unverifiable legacy WAL state",
+                        path.display(),
+                    );
+                    check_off = check_off.saturating_add(take as u64);
+                }
                 clean_tail_stop = true;
                 break;
             }
@@ -1278,6 +1298,20 @@ mod tests {
         assert!(
             WalVolume::open(dir.path(), Some(&legacy_dir)).await.is_err(),
             "legacy segment with zeroed sector 0 and intact commit frame must be refused"
+        );
+
+        // Valid sector 0 followed by a zeroed sector 1 and an intact commit frame in sector 2
+        // must be refused rather than stopping early on the zeroed batch header (C1).
+        {
+            let mut f = std::fs::File::create(&seg_path).unwrap();
+            f.write_all(&seg_hdr.encode()).unwrap();
+            f.write_all(&[0u8; SECTOR_SIZE]).unwrap();
+            f.write_all(&frame).unwrap();
+            f.set_len(64 << 10).unwrap();
+        }
+        assert!(
+            WalVolume::open(dir.path(), Some(&legacy_dir)).await.is_err(),
+            "legacy segment with zeroed batch sector followed by intact commit frame must be refused"
         );
     }
 

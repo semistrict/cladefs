@@ -5750,87 +5750,13 @@ async fn drain_recovered_wal_cells(
                                         && weak_held.upgrade().is_some()
                                         && !*daemon.draining.borrow()
                                     {
-                                        // The 100ms close hold expired while our parked cell was
-                                        // still alive (e.g. a concurrent `ForkCell` held the table):
-                                        // spawn a tracked closer keyed on `weak_held` independently
-                                        // of discovery/detach so the parked cell can NEVER leak
-                                        // once `head.wal` is detached (M19).
-                                        let daemon_close = Arc::clone(daemon);
-                                        let cleanup = daemon.cleanup_work.track();
-                                        let close_path = path.clone();
-                                        drop(daemon.spawn(async move {
-                                            let _cleanup = cleanup;
-                                            let mut drained = daemon_close.draining.subscribe();
-                                            loop {
-                                                if weak_held.upgrade().is_none()
-                                                    || *drained.borrow()
-                                                {
-                                                    return;
-                                                }
-                                                tokio::select! {
-                                                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-                                                    res = drained.changed() => {
-                                                        if res.is_err() || *drained.borrow() {
-                                                            return;
-                                                        }
-                                                    }
-                                                }
-                                                if weak_held.upgrade().is_none()
-                                                    || *drained.borrow()
-                                                {
-                                                    return;
-                                                }
-                                                if let Some(close_guard) =
-                                                    daemon_close.wal_drainers.begin(cell_id)
-                                                {
-                                                    if let Ok(close_hold) = hold_to_fork_within(
-                                                        &daemon_close,
-                                                        &close_path,
-                                                        std::time::Duration::from_millis(100),
-                                                    )
-                                                    .await
-                                                    {
-                                                        let still_in_kept = kept(
-                                                            &daemon_close,
-                                                            &cell_dir_key(&close_path),
-                                                        )
-                                                        .is_some_and(|cur| {
-                                                            weak_held.upgrade().is_some_and(|w| {
-                                                                Arc::ptr_eq(&cur, &w)
-                                                            })
-                                                        });
-                                                        if !still_in_kept {
-                                                            // Adopted, displaced, or dropped.
-                                                            drop(close_hold);
-                                                            drop(close_guard);
-                                                            return;
-                                                        }
-                                                        if !close_guard.is_cancelled()
-                                                            && !*drained.borrow()
-                                                        {
-                                                            let taken = close_hold.take_kept();
-                                                            if let Some(cut) = taken
-                                                                .as_ref()
-                                                                .and_then(|k| {
-                                                                    k.held.open_cell.cut_short()
-                                                                })
-                                                                && !close_guard
-                                                                    .set_cut_short(Arc::clone(&cut))
-                                                            {
-                                                                cut();
-                                                            }
-                                                            close_kept_clean(&daemon_close, taken)
-                                                                .await;
-                                                            drop(close_hold);
-                                                            drop(close_guard);
-                                                            return;
-                                                        }
-                                                        drop(close_hold);
-                                                    }
-                                                    drop(close_guard);
-                                                }
-                                            }
-                                        }));
+                                        spawn_drainer_parked_closer(
+                                            daemon,
+                                            cell_id,
+                                            path.clone(),
+                                            weak_held,
+                                            true,
+                                        );
                                     }
                                     match detached {
                                         Ok(()) => {
@@ -5852,12 +5778,14 @@ async fn drain_recovered_wal_cells(
                                     log::warn!(
                                         "cladefsd: durable-volume drainer uploading {cell_id}: {err}"
                                     );
-                                    if let Ok(close_hold) = hold_to_fork_within(
-                                        daemon,
-                                        &path,
-                                        std::time::Duration::from_millis(100),
-                                    )
-                                    .await
+                                    let mut closed_or_displaced = weak_held.upgrade().is_none();
+                                    if !closed_or_displaced
+                                        && let Ok(close_hold) = hold_to_fork_within(
+                                            daemon,
+                                            &path,
+                                            std::time::Duration::from_millis(100),
+                                        )
+                                        .await
                                     {
                                         let is_ours = kept(daemon, &cell_dir_key(&path))
                                             .is_some_and(|cur| {
@@ -5868,8 +5796,23 @@ async fn drain_recovered_wal_cells(
                                         if is_ours {
                                             let taken = close_hold.take_kept();
                                             close_kept(daemon, taken).await;
+                                            closed_or_displaced = true;
+                                        } else if weak_held.upgrade().is_none() {
+                                            closed_or_displaced = true;
                                         }
                                         drop(close_hold);
+                                    }
+                                    if !closed_or_displaced
+                                        && weak_held.upgrade().is_some()
+                                        && !*daemon.draining.borrow()
+                                    {
+                                        spawn_drainer_parked_closer(
+                                            daemon,
+                                            cell_id,
+                                            path.clone(),
+                                            weak_held,
+                                            false,
+                                        );
                                     }
                                     if !*daemon.draining.borrow() {
                                         retry.push(item);
@@ -5919,6 +5862,78 @@ async fn drain_recovered_wal_cells(
             backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
         }
     }
+}
+
+/// Spawns a `cleanup_work`-tracked closer keyed on `weak_held` whenever a drainer's inline 100ms
+/// close hold expires while the parked cell is still alive (e.g. behind a concurrent `ForkCell`),
+/// retrying close independently of discovery/detach so parked cells never leak (M19).
+fn spawn_drainer_parked_closer(
+    daemon: &Arc<Daemon>,
+    cell_id: CellId,
+    close_path: PathBuf,
+    weak_held: Weak<HeldCell>,
+    clean: bool,
+) {
+    let daemon_close = Arc::clone(daemon);
+    let cleanup = daemon.cleanup_work.track();
+    drop(daemon.spawn(async move {
+        let _cleanup = cleanup;
+        let mut drained = daemon_close.draining.subscribe();
+        loop {
+            if weak_held.upgrade().is_none() || *drained.borrow() {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                res = drained.changed() => {
+                    if res.is_err() || *drained.borrow() {
+                        return;
+                    }
+                }
+            }
+            if weak_held.upgrade().is_none() || *drained.borrow() {
+                return;
+            }
+            if let Some(close_guard) = daemon_close.wal_drainers.begin(cell_id) {
+                if let Ok(close_hold) = hold_to_fork_within(
+                    &daemon_close,
+                    &close_path,
+                    std::time::Duration::from_millis(100),
+                )
+                .await
+                {
+                    let still_in_kept = kept(&daemon_close, &cell_dir_key(&close_path))
+                        .is_some_and(|cur| {
+                            weak_held.upgrade().is_some_and(|w| Arc::ptr_eq(&cur, &w))
+                        });
+                    if !still_in_kept {
+                        drop(close_hold);
+                        drop(close_guard);
+                        return;
+                    }
+                    if !close_guard.is_cancelled() && !*drained.borrow() {
+                        let taken = close_hold.take_kept();
+                        if clean {
+                            if let Some(cut) =
+                                taken.as_ref().and_then(|k| k.held.open_cell.cut_short())
+                                && !close_guard.set_cut_short(Arc::clone(&cut))
+                            {
+                                cut();
+                            }
+                            close_kept_clean(&daemon_close, taken).await;
+                        } else {
+                            close_kept(&daemon_close, taken).await;
+                        }
+                        drop(close_hold);
+                        drop(close_guard);
+                        return;
+                    }
+                    drop(close_hold);
+                }
+                drop(close_guard);
+            }
+        }
+    }));
 }
 
 #[cfg(all(test, feature = "shuttle"))]

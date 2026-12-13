@@ -351,22 +351,34 @@ pub(super) async fn boot_embedded_with_vars(
                     );
                     let wal_candidate =
                         custom_wal_check.unwrap_or_else(|| canonical_root.join("wal"));
-                    let (canonical_wal, wal_dev) = if host_fs::exists(&wal_candidate)? {
-                        let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
-                            format!(
-                                "canonicalizing wal_dir for disk {disk_id_check} ({})",
-                                wal_candidate.display()
-                            )
-                        })?;
-                        let dev = {
-                            use host_fs::MetadataExt as _;
-                            host_fs::metadata(&cw)
-                                .with_context(|| format!("stating {}", cw.display()))?
-                                .dev()
-                        };
-                        (cw, Some(dev))
-                    } else {
-                        (wal_candidate, None)
+                    let (canonical_wal, wal_dev) = match host_fs::symlink_metadata(&wal_candidate) {
+                        Ok(meta) => {
+                            anyhow::ensure!(
+                                !meta.file_type().is_symlink(),
+                                "disk {disk_id_check}: WAL directory ({}) cannot be a symlink (H2)",
+                                wal_candidate.display(),
+                            );
+                            let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
+                                format!(
+                                    "canonicalizing wal_dir for disk {disk_id_check} ({})",
+                                    wal_candidate.display()
+                                )
+                            })?;
+                            let dev = {
+                                use host_fs::MetadataExt as _;
+                                host_fs::metadata(&cw)
+                                    .with_context(|| format!("stating {}", cw.display()))?
+                                    .dev()
+                            };
+                            (cw, Some(dev))
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            (wal_candidate, None)
+                        }
+                        Err(err) => {
+                            return Err(anyhow::Error::new(err)
+                                .context(format!("stating {}", wal_candidate.display())));
+                        }
                     };
                     anyhow::ensure!(
                         (canonical_wal == canonical_root

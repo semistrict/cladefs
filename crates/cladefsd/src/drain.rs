@@ -316,7 +316,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.control_shutdown.send_replace(true);
             daemon.control_listener_work.done().await;
-            (uploaded, undetached, pending_makings, wal_drain_failed)
+            (uploaded, undetached, pending_makings, wal_drain_failed, makings_settled)
         })
         .await
     };
@@ -327,8 +327,9 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     let exports_left = exports_failed.max(crate::export::count(daemon));
     let pending_makings = daemon.host.local().pending_makings();
     let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
+    let makings_settled = drained.as_ref().is_ok_and(|(_, _, _, _, settled)| *settled);
     match drained {
-        Ok((true, 0, 0, false))
+        Ok((true, 0, 0, false, true))
             if !health
                 && !cas_failed
                 && exports_left == 0
@@ -353,11 +354,11 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             },
             cleanup: daemon.cleanup_work.count(),
             mounted: crate::mounted::count(daemon),
-            undetached: drained.as_ref().map_or(0, |(_, undetached, _, _)| *undetached),
+            undetached: drained.as_ref().map_or(0, |(_, undetached, _, _, _)| *undetached),
             exports: exports_left,
             fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
-            pending_makings,
+            pending_makings: if makings_settled { pending_makings } else { pending_makings.max(1) },
             wal_drain_failed,
             cas: cas_failed,
         }),
