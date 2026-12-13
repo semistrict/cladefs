@@ -204,15 +204,21 @@ def outside_tests(lines, tests=("test",)):
     closing = None
     attributed = False
     depth = 0
+    attr_depth = 0
     for number, line in enumerate(lines, 1):
         if closing is not None:
             if line.startswith(closing + "}"):
                 closing = None
             continue
         if attributed:
-            if line.lstrip().startswith("#["):
+            code = line.split("//", 1)[0]
+            if depth == 0 and attr_depth == 0 and (not code.strip() or line.lstrip().startswith("#[")):
+                attr_depth = brackets(code)
                 continue
-            depth += brackets(line.split("//", 1)[0])
+            if attr_depth > 0:
+                attr_depth += brackets(code)
+                continue
+            depth += brackets(code)
             if depth <= 0:
                 attributed, depth = False, 0
             continue
@@ -761,6 +767,42 @@ def unseeded_rand(path, text):
                     "or explain why it is outside the simulation (board 12982)")
 
 
+MADSIM_TEMPFILE = re.compile(r"\btempfile::")
+MADSIM_TEMPFILE_OK = ("outside the simulation", "not(madsim)")
+
+
+def madsim_tempfile(path, text):
+    """`tempfile` seeds `fastrand` from `Instant::now()` (simulated `0ns` under madsim) and
+    `ThreadId`, so concurrent madsim processes collide in `TMPDIR` and trigger `tempfile`'s
+    `getrandom::u64()` re-seed — which madsim interposes onto `GlobalRng`, breaking
+    `MADSIM_TEST_CHECK_DETERMINISM=1` (board 14617). Forbid `tempfile::` in madsim tests and in
+    non-test production code of simulated crates."""
+    posix = path.as_posix()
+    in_madsim_test = bool(re.search(r"crates/[^/]+/tests/madsim(?:_fuzz)?(?:/|\.rs$)", posix))
+    crate = re.search(r"crates/([^/]+)/src/", posix)
+    in_sim_src = (
+        crate is not None
+        and crate.group(1) in simulated_crates()
+        and "/tests/" not in posix
+        and "/src/bin/" not in posix
+        and "/sim/" not in posix
+        and not posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs"))
+        and not built_only_in(path, TESTS_AND_HARNESSES)
+    )
+    if not (in_madsim_test or in_sim_src):
+        return
+    lines = text.splitlines()
+    scan = enumerate(lines, 1) if in_madsim_test else outside_tests(lines, TESTS_AND_HARNESSES)
+    for number, line in scan:
+        code = line.split("//", 1)[0]
+        if not MADSIM_TEMPFILE.search(code) or said_above(lines, number, MADSIM_TEMPFILE_OK):
+            continue
+        yield Match(path, number, "madsim-tempfile",
+                    "`tempfile::` under madsim collides across concurrent runs and calls "
+                    "interposed `getrandom`, breaking determinism (board 14617); use a "
+                    "PID/slot-based directory without `tempfile`/`fastrand`/`getrandom`")
+
+
 # Each rule, and the mutants of the bugs it is from.
 RULES = [
     (outside_the_seam, []),
@@ -769,6 +811,7 @@ RULES = [
     (silent_fallback, []),
     (process_wide_static, []),
     (unseeded_rand, []),
+    (madsim_tempfile, []),
     (mixed_orderings, [
         "occurrence-happens-relaxed", "occurrence-listens-relaxed", "answers-release-no-capacity",
         "capacities-read-relaxed",

@@ -31,6 +31,7 @@ class SplitCrates(unittest.TestCase):
 read().ok();
 let x = rand::random::<u64>();
 let t = SystemTime::now();
+let dir = tempfile::tempdir().unwrap();
 slot.load(Ordering::Acquire);
 slot.load(Ordering::Relaxed);
 Bytes::copy_from_slice(buf);
@@ -48,7 +49,8 @@ std::thread::spawn(f);
                 if crate != "cladefs_gofer":
                     self.assertIn(crate, simulated)
                 expected = {"mixed-orderings", "bytes-copied", "unbounded-semaphore",
-                            "silent-fallback", "process-wide-static", "unseeded-rand"}
+                            "silent-fallback", "process-wide-static", "unseeded-rand",
+                            "madsim-tempfile"}
                 expected.add("off-host-fs")
                 if crate == "cladefs_core":
                     expected.add("async-host-fs")
@@ -59,8 +61,39 @@ std::thread::spawn(f);
                     hits = rules.check([tmp])
                 self.assertEqual({m.rule for m in hits}, expected)
                 self.assertEqual([m.line for m in hits if m.rule == "unseeded-rand"], [3, 4])
+                self.assertEqual([m.line for m in hits if m.rule == "madsim-tempfile"], [5])
                 seen.update(expected)
         self.assertEqual(seen, {fn.__name__.replace("_", "-") for fn, _ in rules.RULES})
+
+    def test_madsim_tempfile_flags_madsim_tests_and_allows_non_madsim_tests(self):
+        source = "let dir = tempfile::tempdir().unwrap();\n"
+        self.assertEqual(
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/madsim/regions.rs"), source)],
+            [1],
+        )
+        self.assertEqual(
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/madsim.rs"), source)],
+            [1],
+        )
+        self.assertEqual(
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/cells.rs"), source)],
+            [],
+        )
+        multiline_cfg_test = textwrap.dedent("""\
+            #[cfg(test)]
+            #[allow(
+                clippy::single_range_in_vec_init,
+                reason = "test"
+            )]
+            mod tests {
+                fn f() { let _ = tempfile::tempfile().unwrap(); }
+            }
+        """)
+        with mock.patch.object(rules, "simulated_crates", return_value={"cladefsd"}):
+            self.assertEqual(
+                list(rules.madsim_tempfile(Path("crates/cladefsd/src/x.rs"), multiline_cfg_test)),
+                [],
+            )
 
     def test_new_dependency_and_seeded_draw_next_to_unseeded_draw(self):
         path = Path("crates/next_split/src/lib.rs")
