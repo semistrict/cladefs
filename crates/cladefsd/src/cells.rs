@@ -531,10 +531,11 @@ fn keep_draining(
             // `hold.keep` failed (something else open there): extract `OpenCell` back to caller.
             drop(kept.displaced);
             let HeldCell { open_cell, _then } =
-                Arc::try_unwrap(kept.held).ok().expect("sole ref to rejected kept cell");
+                Arc::try_unwrap(kept.held).unwrap_or_else(|_| unreachable!("sole ref to rejected kept cell"));
             drop(_then);
             drop(kept.closed);
-            Err(Arc::try_unwrap(open_cell).ok().expect("sole ref to rejected open_cell"))
+            Err(Arc::try_unwrap(open_cell)
+                .unwrap_or_else(|_| unreachable!("sole ref to rejected open_cell")))
         }
     }
 }
@@ -4497,7 +4498,7 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
         return DeleteResult { outcome: Err(errno.into()), local_removed: false };
     }
     let check = path.clone();
-    match blocking(move || {
+    let wal_attached_check = match blocking(move || {
         let promoting_blocks = if exists(&check.join(local_cell::PROMOTING_MARKER))? {
             if exists(&check.join(local_cell::DESCRIPTION))? {
                 match local_cell::host_ephemeral(&check) {
@@ -4516,27 +4517,67 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
         } else {
             false
         };
-        let wal_attached_blocks = !delete_bucket
+        let blocked = exists(&check.join(crate::migration::MARKER))? || promoting_blocks;
+        let wal_attached = if !blocked
+            && !delete_bucket
             && bucket_cell::rules().wal_drop_refuses_attached
-            && exists(&check.join(local_cell::wal_volume::WAL_ATTACHED))?;
-        if wal_attached_blocks {
-            log::warn!(
-                "cladefsd: refusing DropCell on {}: durable WAL commits still attached \
-                 (wal-attached); sync cell first",
-                check.display()
-            );
-        }
-        Ok(exists(&check.join(crate::migration::MARKER))?
-            || promoting_blocks
-            || wal_attached_blocks)
+            && exists(&check.join(local_cell::wal_volume::WAL_ATTACHED))?
+        {
+            // Reading `store` best-effort here: if unreadable, `Some(None)` fails closed below.
+            Some(local_cell::host_cell(&check).ok())
+        } else {
+            None
+        };
+        Ok((blocked, wal_attached))
     })
     .await
     {
-        Ok(true) => {
+        Ok((true, _)) => {
             return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
         }
-        Ok(false) => {}
+        Ok((false, wal_attached)) => wal_attached,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+    };
+    if let Some(maybe_cell_id) = wal_attached_check {
+        // Verify against `<C>head.wal` before refusing: if another host force-dropped or detached
+        // this volume's WAL (`head.wal != Some(our_wal)` or cell deleted), the local `wal-attached`
+        // marker is proven stale and `DropCell` may remove the obsolete directory. If the bucket is
+        // unreachable or still names our volume, fail closed with `EBUSY` (board 17308).
+        let our_wal = daemon.wal_for_path(&path).map(|w| w.id());
+        let proven_stale = if let (Some(cell_id), Ok(bucket)) =
+            (maybe_cell_id, daemon_bucket_on(daemon))
+        {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                bucket_cell::head::read(&*bucket, cell_id),
+            )
+            .await
+            {
+                Ok(Ok(read)) => match read.head() {
+                    Ok(Some(head)) => match head.wal {
+                        None => true,
+                        Some(w) => our_wal.is_some_and(|ours| w != ours),
+                    },
+                    Ok(None) | Err(bucket_cell::Error::NoCell | bucket_cell::Error::Deleted) => {
+                        true
+                    }
+                    // Any unreadable/corrupt head fails closed (`EBUSY`) to protect local WAL data.
+                    Err(_) => false,
+                },
+                // Bucket unreachable or timed out: fail closed (`EBUSY`) rather than dropping WAL.
+                Ok(Err(_)) | Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if !proven_stale {
+            log::warn!(
+                "cladefsd: refusing DropCell on {}: durable WAL commits still attached \
+                 (wal-attached); sync cell first",
+                path.display()
+            );
+            return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
+        }
     }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let pending = daemon
@@ -5414,6 +5455,7 @@ async fn drain_recovered_wal_cells(
                     .map_err(|_| Errno::EIO)
             })
             .await
+            // Fail safe (`true`): if local re-check fails, proceed to bucket check rather than skipping.
             .unwrap_or(true);
             if !still_has {
                 continue;
@@ -5487,12 +5529,15 @@ async fn drain_recovered_wal_cells(
                 continue;
             }
             #[cfg(not(madsim))]
-            let shared_arena =
-                crate::embedded::shared_arena_of(daemon, cell_id.tenant).ok().flatten();
+            let shared_arena = crate::embedded::shared_arena_of(daemon, cell_id.tenant)
+                // Optional arena for in-place foreground adoption; falls back to `BypassCache` below.
+                .ok()
+                .flatten();
             #[cfg(madsim)]
             let shared_arena = None;
             let arena = match shared_arena.clone() {
                 Some(shared) => Some(shared),
+                // Background drainer only uploads; `BypassCache` works without an extent arena.
                 None => Arena::new_on(&daemon.host).ok(),
             };
             let adoptable = Some(AdoptableFor { tenant: cell_id.tenant, shared_arena });
