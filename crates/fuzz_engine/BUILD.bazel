@@ -39,6 +39,7 @@ cladefs_rust_test(
 cladefs_rust_test(
     name = "fuzz_engine_sancov_test",
     srcs = ["tests/sancov_integration.rs"],
+    tags = ["fuzz"],
     deps = [
         ":fuzz_engine",
         ":sancov_probe_target",
