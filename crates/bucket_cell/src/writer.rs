@@ -1123,13 +1123,47 @@ impl<B: Bucket> Writer<B> {
             if let Some(error) = &self.inner().stopped {
                 return Err(error.clone());
             }
-            let grant = if acquire_budget {
+            let mut grant = if acquire_budget {
                 Some(self.budget.hold(Priority::Demand, body.len).await)
             } else {
                 None
             };
-            match body.read() {
-                Ok(bytes) => return Ok((bytes, grant)),
+            // Offload synchronous disk reads, CRC verification, and coalesced repacking onto
+            // Tokio's blocking pool so async bucket workers stay responsive for HTTP/TLS I/O and
+            // multiple segments / own-extents read in parallel (board 17253). Wrap in
+            // `without_block_in_place` because `Body::read` closures may call `host_fs::blocking`.
+            #[cfg(all(feature = "full", not(madsim)))]
+            let read_res = match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let body = body.clone();
+                    match handle
+                        .spawn_blocking(move || {
+                            host_fs::without_block_in_place(|| host_fs::may_block(|| body.read()))
+                        })
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(err) => Err(std::io::Error::other(err)),
+                    }
+                }
+                // Outside a Tokio runtime (e.g. Shuttle or synchronous caller): read inline.
+                Err(_) => body.read(),
+            };
+            #[cfg(not(all(feature = "full", not(madsim))))]
+            let read_res = body.read();
+            match read_res {
+                Ok(mut bytes) => {
+                    // Release oversized Vec-doubling slack from repacked/encoded payloads before
+                    // shrinking the budget slot so the slot reflects actual heap bytes held across
+                    // the network PUT (board 17253).
+                    if bytes.capacity().saturating_sub(bytes.len()) > (1 << 20) {
+                        bytes.shrink_to_fit();
+                    }
+                    if let Some(grant) = grant.as_mut() {
+                        grant.shrink(bytes.capacity() as u64);
+                    }
+                    return Ok((bytes, grant));
+                }
                 Err(err) => {
                     drop(grant);
                     if transient_local_resource(&err) {

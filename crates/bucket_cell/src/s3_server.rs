@@ -86,8 +86,18 @@ struct Stored {
 }
 
 #[derive(Default)]
+struct MultipartUpload {
+    key: String,
+    parts: BTreeMap<u32, (Bytes, String)>,
+}
+
+#[derive(Default)]
 struct Objects {
     objects: BTreeMap<String, Stored>,
+    /// Active in-progress S3 multipart uploads keyed by `UploadId` (board 17253).
+    uploads: BTreeMap<String, MultipartUpload>,
+    /// Monotonic counter for allocating multipart `UploadId`s.
+    next_upload: u64,
     /// The number of the last version stored, whose ETag it is.
     versions: u64,
     /// The requests served, by kind.
@@ -241,6 +251,12 @@ impl S3Server {
     pub fn request_bytes(&self) -> BTreeMap<&'static str, u64> {
         let objects = self.objects.as_ref().expect("a server of its own");
         objects.lock().unwrap().bytes.clone()
+    }
+
+    /// Number of currently open (neither completed nor aborted) multipart uploads on this server.
+    pub fn active_multipart_uploads(&self) -> usize {
+        let objects = self.objects.as_ref().expect("a server of its own");
+        objects.lock().unwrap().uploads.len()
     }
 
     /// Has it answer every request with HTTP status `answer` from now on, or, `None`, serve them
@@ -600,6 +616,31 @@ async fn serve(
             Response::new(Full::new(Bytes::from(xml)))
         }
         (&Method::PUT, key) => {
+            let query: BTreeMap<_, _> =
+                url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
+            if let (Some(part_num), Some(upload_id)) =
+                (query.get("partNumber"), query.get("uploadId"))
+            {
+                let Ok(part_num) = part_num.parse::<u32>() else {
+                    return status(StatusCode::BAD_REQUEST);
+                };
+                if part_num == 0 {
+                    return status(StatusCode::BAD_REQUEST);
+                }
+                objects.count("put-part");
+                objects.count_bytes("put", body.len());
+                objects.count_bytes("put-part", body.len());
+                objects.versions += 1;
+                let e_tag = format!("\"p{}\"", objects.versions);
+                let Some(upload) = objects.uploads.get_mut(upload_id.as_ref()) else {
+                    return status(StatusCode::NOT_FOUND);
+                };
+                if upload.key != key {
+                    return status(StatusCode::NOT_FOUND);
+                }
+                upload.parts.insert(part_num, (body, e_tag.clone()));
+                return Response::builder().header("etag", e_tag).body(Full::default()).unwrap();
+            }
             objects.count("put");
             objects.count_bytes("put", body.len());
             let there = objects.objects.get(key);
@@ -721,7 +762,107 @@ async fn serve(
             xml += "</DeleteResult>";
             Response::new(Full::new(Bytes::from(xml)))
         }
+        (&Method::POST, key) => {
+            let query: BTreeMap<_, _> =
+                url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
+            if query.contains_key("uploads") {
+                objects.count("create-multipart");
+                objects.next_upload += 1;
+                let upload_id = format!("u{}", objects.next_upload);
+                objects.uploads.insert(
+                    upload_id.clone(),
+                    MultipartUpload { key: key.to_owned(), parts: BTreeMap::new() },
+                );
+                let xml = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <InitiateMultipartUploadResult>\
+                     <Bucket>{BUCKET}</Bucket><Key>{}</Key><UploadId>{upload_id}</UploadId>\
+                     </InitiateMultipartUploadResult>",
+                    escaped(key)
+                );
+                return Response::new(Full::new(Bytes::from(xml)));
+            }
+            if let Some(upload_id) = query.get("uploadId") {
+                objects.count("complete-multipart");
+                let Some(upload) = objects.uploads.get(upload_id.as_ref()) else {
+                    return status(StatusCode::NOT_FOUND);
+                };
+                if upload.key != key {
+                    return status(StatusCode::NOT_FOUND);
+                }
+                let if_none_match = match header("if-none-match") {
+                    Ok(v) => v,
+                    Err(code) => return status(code),
+                };
+                if let Some(any) = if_none_match {
+                    assert_eq!(any, "*");
+                    if objects.objects.contains_key(key) {
+                        return status(StatusCode::PRECONDITION_FAILED);
+                    }
+                }
+                let Ok(req_xml) = std::str::from_utf8(&body) else {
+                    return status(StatusCode::BAD_REQUEST);
+                };
+                let mut requested_parts: Vec<(u32, String)> = Vec::new();
+                for chunk in req_xml.split("<Part>").skip(1) {
+                    let Some((_, after_num)) = chunk.split_once("<PartNumber>") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Some((num_str, rest)) = after_num.split_once("</PartNumber>") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Ok(num) = num_str.trim().parse::<u32>() else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Some((_, after_etag)) = rest.split_once("<ETag>") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Some((etag_str, _)) = after_etag.split_once("</ETag>") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    requested_parts.push((num, etag_str.trim().to_owned()));
+                }
+                if requested_parts.is_empty()
+                    || requested_parts.windows(2).any(|w| w[0].0 >= w[1].0)
+                {
+                    return status(StatusCode::BAD_REQUEST);
+                }
+                let mut combined = Vec::new();
+                for (num, etag) in &requested_parts {
+                    let Some((part_bytes, stored_etag)) = upload.parts.get(num) else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    if stored_etag != etag {
+                        return status(StatusCode::BAD_REQUEST);
+                    }
+                    combined.extend_from_slice(part_bytes);
+                }
+                objects.uploads.remove(upload_id.as_ref());
+                objects.versions += 1;
+                let e_tag = format!("\"{}-{}\"", objects.versions, requested_parts.len());
+                let stored = Stored {
+                    bytes: Bytes::from(combined),
+                    e_tag: e_tag.clone(),
+                    modified: clock.now(),
+                };
+                objects.objects.insert(key.to_owned(), stored);
+                let xml = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>",
+                    escaped(&e_tag)
+                );
+                return Response::new(Full::new(Bytes::from(xml)));
+            }
+            status(StatusCode::NOT_IMPLEMENTED)
+        }
         (&Method::DELETE, key) => {
+            let query: BTreeMap<_, _> =
+                url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes()).collect();
+            if let Some(upload_id) = query.get("uploadId") {
+                objects.count("abort-multipart");
+                objects.uploads.remove(upload_id.as_ref());
+                return status(StatusCode::NO_CONTENT);
+            }
             objects.count("delete");
             objects.objects.remove(key);
             status(StatusCode::NO_CONTENT)
