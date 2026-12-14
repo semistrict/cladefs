@@ -33,7 +33,9 @@ CladeFS high-density stack out of the box:
   `memory_backend_socket` or an automatically managed host-local ephemeral `Kind::Memory` cell.
   The guest's RAM must hold what its `virtio_extent` driver pins for the windows at probe (about
   35 MiB a TiB) twice over (board 17376); a host whose KVM has no TDP MMU (`kvm.tdp_mmu`,
-  `kvm_intel.ept`, `kvm_amd.npt`) takes at most 512 GiB of windows a VM (board 17371).
+  `kvm_intel.ept`, `kvm_amd.npt`) takes at most 512 GiB of windows a VM, as does a restore of a
+  snapshot whose guest sees VMX or SVM (booted before machined hid them); the snapshot sidecar
+  records the windows so a restore checks them before Firecracker loads it (board 17371).
 - **Virtio-balloon (`balloon: true`):** configures `free_page_reporting: true`, `deflate_on_oom:
   true`, `stats_polling_interval_s: 0` (zero idle polling wakeups).
 - **Zero-thread userspace networking (`Network`):** creates a point-to-point TAP interface per
