@@ -14,6 +14,12 @@
 //! window) with a minimal single-binary PID-1 initrd (`cladefs-9pd --init-xfs` or
 //! `cladefs-nfsd --init-xfs`) — zero V8, zero Node.js, zero BusyBox, and zero GPL-2.0 linkage
 //! into `cladefsd`.
+//!
+//! The helper runs sandboxed (board 17372; `unkernel_host::w2c`): no inherited environment, an
+//! unprivileged user when this daemon is root, its VM socket handed over connected, seccomp before
+//! its guest boots, and killed with this daemon. An export whose helper exits or whose guest stops
+//! answering fails, and is torn down at once, releasing its VM socket and version pin (board
+//! 17375), for the next `Serve*` to start afresh.
 
 use crate::{Daemon, cells};
 use cladefs_config::{Serve9pConfig, ServeNfsConfig};
@@ -103,6 +109,61 @@ pub(crate) struct Spec {
     pub vm_socket: Option<PathBuf>,
     pub tls_dir: Option<PathBuf>,
     pub max_connections: u32,
+    /// What the export calls once it fails by itself (see [`Reaper`]).
+    pub reaper: Reaper,
+}
+
+/// Tears an export down once it fails by itself (its helper exited, its guest stopped answering),
+/// which its backend calls as it finds the failure: the failed slot would otherwise stay, hidden
+/// from `List*Exports` but counted, holding its VM socket and version pin until the next
+/// `Serve*` of its key (board 17375).
+#[derive(Clone)]
+pub(crate) struct Reaper(Arc<dyn Fn() + Send + Sync>);
+
+impl Reaper {
+    /// Reaps `key`'s export of `daemon`, on the daemon's runtime, if it has failed by then.
+    fn of(daemon: &Arc<Daemon>, key: Key) -> Self {
+        let daemon = Arc::downgrade(daemon);
+        Self(Arc::new(move || {
+            // A daemon gone has torn its exports down already.
+            let Some(daemon) = daemon.upgrade() else {
+                return;
+            };
+            let work = Arc::clone(&daemon);
+            let cleanup = daemon.cleanup_work.track();
+            // Nobody awaits the reap; it logs its own failure.
+            drop(daemon.spawn(async move {
+                let _cleanup = cleanup;
+                reap(&work, key).await;
+            }));
+        }))
+    }
+
+    #[cfg_attr(madsim, allow(dead_code, reason = "no real unkernel runtime runs under madsim"))]
+    pub(crate) fn reap(&self) {
+        (self.0)()
+    }
+}
+
+/// Tears down `key`'s export if it has failed: what `Serve*` would before starting it again.
+async fn reap(daemon: &Arc<Daemon>, key: Key) {
+    let Some((slot, mut held)) = daemon.exports.hold(key, false).await else {
+        return;
+    };
+    // A `Serve*` that restarted the export first leaves a healthy one, which stays.
+    if let Some(errno) = held.as_ref().and_then(|a| a.export.failed()) {
+        log::warn!(
+            "cladefsd: export {:?} of {} (version {:x}) failed ({errno}): tearing it down",
+            key.2,
+            key.0,
+            key.1
+        );
+        // A failed export's teardown fails as its runtime did; its resources are released anyway.
+        if let Err(errno) = tear_down(daemon, &mut held, true).await {
+            log::warn!("cladefsd: tearing down failed export {key:?}: {errno}");
+        }
+    }
+    daemon.exports.forget(key, &slot, &held);
 }
 
 /// Runtime backend that launches and bridges exports (out-of-process `cladefs-unkernel-dax` or test double).
@@ -242,6 +303,12 @@ impl State {
                 return Some((slot, held));
             }
         }
+    }
+
+    /// Whether `key` has a slot, a failed export's included.
+    #[cfg(all(test, target_os = "linux", not(madsim)))]
+    pub(crate) fn holds(&self, key: Key) -> bool {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&key)
     }
 
     fn is_slot(&self, key: Key, slot: &Slot) -> bool {
@@ -548,6 +615,7 @@ async fn start_now(
         vm_socket,
         tls_dir,
         max_connections,
+        reaper: Reaper::of(daemon, key),
     };
     let daemon_for_start = Arc::clone(daemon);
     let started = cells::blocking(move || backend.start(&daemon_for_start, spec)).await;
@@ -856,6 +924,7 @@ mod real {
 
             let health_vm = Arc::clone(&vm);
             let protocol = spec.key.2;
+            let liveness = Mutex::new(Liveness::new(Instant::now()));
             let health_check: Arc<dyn Fn() -> Option<Errno> + Send + Sync> = Arc::new(move || {
                 if let Some(ex) = health_vm.exit_result() {
                     log::error!(
@@ -864,10 +933,21 @@ mod real {
                         ex.kind,
                         ex.reason
                     );
-                    Some(Errno::EIO)
-                } else {
-                    None
+                    return Some(Errno::EIO);
                 }
+                let mut liveness = liveness.lock().unwrap_or_else(PoisonError::into_inner);
+                let hung = liveness.hung(Instant::now(), || {
+                    // Opening and closing a connection is all a probe does: what failed it is
+                    // the answer.
+                    health_vm.connect_vsock(guest_port, LIVENESS_PROBE_TIMEOUT).is_ok()
+                });
+                hung.then(|| {
+                    log::error!(
+                        "cladefsd: unkernel {protocol:?} guest answered no probe for \
+                         {LIVENESS_GRACE:?}: taking it for hung"
+                    );
+                    Errno::ETIMEDOUT
+                })
             });
 
             let runtime = Box::new(SubprocessVmRuntime { vm: Arc::clone(&vm), shutdown_port });
@@ -882,7 +962,76 @@ mod real {
                 open_guest,
                 Some(health_check),
                 runtime,
+                spec.reaper,
             )
+        }
+    }
+
+    /// How often an export probes that its guest answers.
+    const LIVENESS_INTERVAL: Duration = Duration::from_secs(10);
+    /// How long a probe waits for the guest's answer.
+    const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// How long a guest may answer no probe before it is taken for hung: longer than a demand
+    /// fault waits out storage trouble, so that a guest stalled on storage either answers again
+    /// or gives up and exits first.
+    const LIVENESS_GRACE: Duration =
+        unkernel_host::dax::FAULT_RETRY_BUDGET.saturating_add(Duration::from_secs(30));
+
+    /// Whether an export's guest still answers (board 17372). Its helper alive is not enough: a
+    /// guest kernel looping in a crafted image's code burns a CPU and serves nothing, and only
+    /// this daemon's death would otherwise end it. The probe opens a vsock connection to the
+    /// guest's server port and closes it: the guest kernel answers the handshake itself, without
+    /// the server's help, as long as it runs.
+    struct Liveness {
+        probed: Instant,
+        answered: Instant,
+    }
+
+    impl Liveness {
+        fn new(now: Instant) -> Self {
+            Self { probed: now, answered: now }
+        }
+
+        /// Probes with `probe` once [`LIVENESS_INTERVAL`] has passed since the last probe, and
+        /// says whether the guest has answered none for [`LIVENESS_GRACE`].
+        fn hung(&mut self, now: Instant, probe: impl FnOnce() -> bool) -> bool {
+            if now.saturating_duration_since(self.probed) < LIVENESS_INTERVAL {
+                return false;
+            }
+            self.probed = now;
+            if probe() {
+                self.answered = now;
+                return false;
+            }
+            now.saturating_duration_since(self.answered) >= LIVENESS_GRACE
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The probe runs once an interval, a guest answering never counts as hung, and one
+        /// answering nothing is hung exactly once the grace has passed since its last answer,
+        /// whenever in an interval that falls (a probe that answers late resets it).
+        #[test]
+        fn a_guest_is_hung_only_after_the_grace_without_an_answer() {
+            let start = Instant::now();
+            let at = |secs: u64| start + Duration::from_secs(secs);
+            let mut liveness = Liveness::new(start);
+            assert!(!liveness.hung(at(1), || panic!("probed before the interval")));
+            let interval = LIVENESS_INTERVAL.as_secs();
+            let grace = LIVENESS_GRACE.as_secs();
+            let mut t = interval;
+            while t < grace {
+                assert!(!liveness.hung(at(t), || false), "hung at {t}s");
+                t += interval;
+            }
+            assert!(liveness.hung(at(t), || false), "not hung at {t}s");
+            assert!(!liveness.hung(at(t + interval), || true));
+            assert!(!liveness.hung(at(t + 2 * interval), || false));
+            assert!(liveness.hung(at(t + interval + grace), || false));
+            assert!(!liveness.hung(at(t + interval + grace + 1), || panic!("probed twice")));
         }
     }
 
@@ -1042,6 +1191,7 @@ mod real {
         open_guest: Arc<dyn Fn() -> std::io::Result<G> + Send + Sync>,
         health_check: Option<Arc<dyn Fn() -> Option<Errno> + Send + Sync>>,
         runtime: Box<dyn ExportRuntime>,
+        reaper: Reaper,
     ) -> Result<Box<dyn Export>, Errno> {
         let bound_addr = listener.local_addr().map_err(|err| errno_of(&err))?.to_string();
         let counters = Arc::new(Counters::default());
@@ -1069,6 +1219,7 @@ mod real {
                         admission,
                         stop_flag,
                         failed_flag,
+                        reaper,
                     );
                 },
             ) {
@@ -1186,6 +1337,7 @@ mod real {
         admission: Arc<Mutex<Admission>>,
         stop_flag: Arc<AtomicBool>,
         failed: Arc<AtomicI32>,
+        reaper: Reaper,
     ) {
         let mut conns = Vec::new();
         let mut last_health = Instant::now();
@@ -1197,6 +1349,9 @@ mod real {
                 if let Some(errno) = check() {
                     failed.store(errno.raw(), Ordering::Release);
                     stop_flag.store(true, Ordering::Release);
+                    // Its slot goes now, not at the next `Serve*` (board 17375): the reap waits
+                    // for this thread, which `LiveExport::stop` joins, after the loop below.
+                    reaper.reap();
                     break;
                 }
             }
@@ -1782,6 +1937,7 @@ pub(crate) mod testing {
                 }),
                 None,
                 Box::new(Guest(self.0, self.1.clone())),
+                spec.reaper,
             )
         }
     }
@@ -1792,6 +1948,64 @@ pub(crate) mod testing {
         }
         fn shutdown(&mut self, _: bool) -> Result<(), Errno> {
             Ok(())
+        }
+    }
+
+    /// A backend of version exports that fail once `fail` is set, as an export's helper exiting
+    /// or its guest hanging does: through the live export's health check. It keeps what each
+    /// export held, for a test to see it released.
+    #[derive(Default)]
+    pub(crate) struct Failing {
+        pub fail: Arc<std::sync::atomic::AtomicBool>,
+        pub versions: Mutex<Vec<std::sync::Weak<cladefs_core::read_only::VersionReader>>>,
+        pub sockets: Mutex<Vec<std::path::PathBuf>>,
+    }
+
+    struct Failed(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Backend for Failing {
+        fn available(&self, _: Protocol) -> bool {
+            true
+        }
+
+        fn needs_vm_socket(&self) -> bool {
+            true
+        }
+
+        fn start(&self, _: &Arc<Daemon>, spec: Spec) -> Result<Box<dyn Export>, Errno> {
+            let version = spec.version.as_ref().expect("a version export");
+            self.versions.lock().unwrap().push(Arc::downgrade(version));
+            self.sockets.lock().unwrap().push(spec.vm_socket.clone().expect("its VM socket"));
+            let listener = std::net::TcpListener::bind(spec.listen_addr).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let fail = Arc::clone(&self.fail);
+            real::start_live_export(
+                listener,
+                "9p",
+                spec.read_only,
+                None,
+                u64::from(spec.max_connections),
+                real::HANDSHAKE_TIMEOUT,
+                Arc::new(|| -> std::io::Result<UnixStream> {
+                    Err(std::io::ErrorKind::ConnectionRefused.into())
+                }),
+                Some(Arc::new(move || {
+                    fail.load(std::sync::atomic::Ordering::Acquire).then_some(Errno::EIO)
+                })),
+                Box::new(Failed(Arc::clone(&self.fail))),
+                spec.reaper,
+            )
+        }
+    }
+
+    impl real::ExportRuntime for Failed {
+        fn check_failed(&self) -> Option<Errno> {
+            self.0.load(std::sync::atomic::Ordering::Acquire).then_some(Errno::EIO)
+        }
+
+        /// As a helper that exited: its teardown fails.
+        fn shutdown(&mut self, _: bool) -> Result<(), Errno> {
+            self.check_failed().map_or(Ok(()), Err)
         }
     }
 }
