@@ -122,10 +122,12 @@ cc_test(
     name = "fd_disk_test",
     size = "small",
     srcs = [
-        "fd_disk_test.c",
+        "tests/fd_disk_test.c",
         "rekernel/unkernel/unikernel/include/unkernel_fd_disk.h",
         "rekernel/unkernel/unikernel/include/unkernel_w2c.h",
     ],
+    # CI invokes this explicitly after initializing the nested submodule.
+    tags = ["manual"],
 )
 
 unkernel_wasm_ld(

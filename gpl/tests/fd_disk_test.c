@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 // Copyright 2026 The cladefs Authors.
 
 // Exercise the standalone hosts' --blk-fd callbacks, including the syscall
@@ -10,24 +10,30 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "rekernel/unkernel/unikernel/include/unkernel_w2c.h"
+#include "gpl/rekernel/unkernel/unikernel/include/unkernel_w2c.h"
 
 #define KW_EIO 5
 #define KW_EROFS 30
 
 static int syncs, full_syncs;
 
+static int interrupt_first(int *calls) {
+	if (++*calls != 1)
+		return 0;
+	errno = EINTR;
+	return 1;
+}
+
 #ifdef __APPLE__
 static int counted_fcntl(int fd, int cmd, ...) {
 	if (cmd != F_FULLFSYNC)
 		abort();
-	++full_syncs;
-	return fcntl(fd, cmd);
+	return interrupt_first(&full_syncs) ? -1 : fcntl(fd, cmd);
 }
 #define fcntl counted_fcntl
 #endif
-#define fsync(fd) (++syncs, fsync(fd))
-#include "rekernel/unkernel/unikernel/include/unkernel_fd_disk.h"
+#define fsync(fd) (interrupt_first(&syncs) ? -1 : fsync(fd))
+#include "gpl/rekernel/unkernel/unikernel/include/unkernel_fd_disk.h"
 #undef fsync
 #undef fcntl
 
@@ -53,11 +59,12 @@ int main(void) {
 	CHECK(ops[1].write(ops[1].ctx, 0, &byte, 1) == -KW_EROFS);
 	CHECK(syncs == 0 && full_syncs == 0);
 	CHECK(ops[0].write(ops[0].ctx, 0, &byte, 1) == 0);
+	// An interrupted barrier must complete before success is reported.
 	CHECK(ops[0].flush(ops[0].ctx) == 0);
 #ifdef __APPLE__
-	CHECK(full_syncs == 1 && syncs == 0);
+	CHECK(full_syncs == 2 && syncs == 0);
 #else
-	CHECK(syncs == 1 && full_syncs == 0);
+	CHECK(syncs == 2 && full_syncs == 0);
 #endif
 
 	// Fail one real barrier, then restore an otherwise working descriptor.
@@ -69,7 +76,7 @@ int main(void) {
 	byte = 7;
 	CHECK(ops[0].write(ops[0].ctx, 0, &byte, 1) == -KW_EIO);
 	CHECK(ops[0].read(ops[0].ctx, 0, &byte, 1) == 0 && byte == 42);
-	CHECK(syncs + full_syncs == 2);
+	CHECK(syncs + full_syncs == 3);
 
 	// Failure belongs to this attachment only.
 	CHECK(add_fd_disk(disks, ops, &count, fd, 0, 0) == 0);
