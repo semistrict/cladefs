@@ -190,38 +190,63 @@ def built_only_in_tests(lines, number, tests=("test",)):
     return cfg is not None and only_in_tests(cfg_tree(cfg.group(1)), tests)
 
 
-def _strip_strings_and_comments(line):
-    """`line` with string/char literals and `//` line comments stripped so bracket counting
-    ignores `//` or brackets inside quoted attributes (e.g. `#[doc = "https://..."]`)."""
+def _strip_strings_and_comments(line, state=None):
+    """`line` with string/raw-string/char literals and `//` line comments stripped so bracket
+    counting ignores `//` or brackets inside literals (e.g. `#[doc = "https://..."]`, multiline
+    strings, or `r"foo\\"`). Returns `(stripped, next_state)` to carry multiline literal state."""
     out = []
     i, n = 0, len(line)
-    in_str = False
     while i < n:
         ch = line[i]
-        if in_str:
+        if state == "str":
             if ch == "\\" and i + 1 < n:
                 i += 2
                 continue
             if ch == '"':
-                in_str = False
+                state = None
+            i += 1
+            continue
+        if isinstance(state, tuple):
+            hashes = state[1]
+            if ch == '"' and line[i + 1:i + 1 + hashes] == "#" * hashes:
+                state = None
+                i += 1 + hashes
+                continue
             i += 1
             continue
         if ch == "/" and i + 1 < n and line[i + 1] == "/":
             break
+        if ch == "r" and (
+            i == 0
+            or not (line[i - 1].isalnum() or line[i - 1] == "_")
+            or (
+                line[i - 1] in "bc"
+                and (i == 1 or not (line[i - 2].isalnum() or line[i - 2] == "_"))
+            )
+        ):
+            j = i + 1
+            while j < n and line[j] == "#":
+                j += 1
+            if j < n and line[j] == '"':
+                state = ("raw", j - (i + 1))
+                i = j + 1
+                continue
         if ch == '"':
-            in_str = True
+            state = "str"
             i += 1
             continue
         if ch == "'" and i + 2 < n:
-            if line[i + 1] == "\\" and i + 3 < n and line[i + 3] == "'":
-                i += 4
-                continue
-            if line[i + 1] != "\\" and line[i + 2] == "'":
+            if line[i + 1] == "\\":
+                end = line.find("'", i + 3)
+                if end != -1:
+                    i = end + 1
+                    continue
+            elif line[i + 2] == "'":
                 i += 3
                 continue
         out.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(out), state
 
 
 def brackets(code):
@@ -239,22 +264,28 @@ def outside_tests(lines, tests=("test",)):
     attributed = False
     depth = 0
     attr_depth = 0
+    str_state = None
     for number, line in enumerate(lines, 1):
         if closing is not None:
             if line.startswith(closing + "}"):
                 closing = None
             continue
         if attributed:
-            code = _strip_strings_and_comments(line)
-            if depth == 0 and attr_depth == 0 and (not code.strip() or line.lstrip().startswith("#[")):
+            was_in_str = str_state is not None
+            code, str_state = _strip_strings_and_comments(line, str_state)
+            if not was_in_str and depth == 0 and attr_depth == 0 and (
+                not code.strip() or line.lstrip().startswith("#[")
+            ):
                 attr_depth = brackets(code)
                 continue
             if attr_depth > 0:
                 attr_depth += brackets(code)
                 continue
+            if was_in_str and depth == 0 and not code.strip():
+                continue
             depth += brackets(code)
-            if depth <= 0:
-                attributed, depth = False, 0
+            if depth <= 0 and str_state is None:
+                attributed, depth, attr_depth = False, 0, 0
             continue
         if starts_tests(lines, number, tests):
             indent = line[:len(line) - len(line.lstrip())]
@@ -803,8 +834,9 @@ def unseeded_rand(path, text):
 
 MADSIM_TEMPFILE = re.compile(r"\btempfile::")
 MADSIM_TEMPFILE_OK = ("outside the simulation", "not(madsim)")
-# Exclude non-madsim test/harness cfgs, while keeping `#[cfg(madsim)]` code scanned.
-NON_MADSIM_TESTS = tuple(t for t in TESTS_AND_HARNESSES if t != "madsim")
+# Exclude unit/shuttle/loom test cfgs, while keeping `#[cfg(madsim)]` and `feature = "testing"`
+# code scanned because `madsim_test` links `*_testing` / `feature = "testing"` helpers.
+NON_MADSIM_TESTS = ("test", 'feature="shuttle"', 'feature="loom"')
 MADSIM_TEST_SRCS = re.compile(
     r"crates/[^/]+/tests/madsim(?:_fuzz)?(?:/|\.rs$)|crates/cladefs/tests/common/budgets\.rs$"
 )
@@ -815,7 +847,7 @@ def madsim_tempfile(path, text):
     `ThreadId`, so concurrent madsim processes collide in `TMPDIR` and trigger `tempfile`'s
     `getrandom::u64()` re-seed — which madsim interposes onto `GlobalRng`, breaking
     `MADSIM_TEST_CHECK_DETERMINISM=1` (board 14617). Forbid `tempfile::` in madsim tests and in
-    non-test / `#[cfg(madsim)]` code of simulated crates."""
+    non-test, `#[cfg(madsim)]`, and `feature = "testing"` code of simulated crates."""
     posix = path.as_posix()
     in_madsim_test = bool(MADSIM_TEST_SRCS.search(posix))
     crate = re.search(r"crates/([^/]+)/src/", posix)
@@ -825,7 +857,7 @@ def madsim_tempfile(path, text):
         and "/tests/" not in posix
         and "/src/bin/" not in posix
         and "/sim/" not in posix
-        and not posix.endswith(("/tests.rs", "_tests.rs", "/testing.rs"))
+        and not posix.endswith(("/tests.rs", "_tests.rs"))
         and not built_only_in(path, NON_MADSIM_TESTS)
     )
     if not (in_madsim_test or in_sim_src):

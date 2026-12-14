@@ -120,6 +120,35 @@ std::thread::spawn(f);
             [m.line for m in rules.silent_fallback(Path("crates/cladefsd/src/x.rs"), quoted_url_attr)],
             [4],
         )
+        multiline_and_raw_attr = textwrap.dedent("""\
+            #[cfg(test)]
+            #[doc = "See
+            more"]
+            fn helper1() {}
+            #[cfg(test)]
+            #[doc = r"foo\\"]
+            fn helper2() {}
+            fn production() { read().ok(); }
+        """)
+        self.assertEqual(
+            [m.line for m in rules.silent_fallback(Path("crates/cladefsd/src/x.rs"), multiline_and_raw_attr)],
+            [8],
+        )
+        testing_feature_src = textwrap.dedent("""\
+            #[cfg(feature = "testing")]
+            fn helper() {
+                let _ = tempfile::tempdir().unwrap();
+            }
+        """)
+        with mock.patch.object(rules, "simulated_crates", return_value={"bucket_cell"}):
+            self.assertEqual(
+                [m.line for m in rules.madsim_tempfile(Path("crates/bucket_cell/src/testing.rs"), testing_feature_src)],
+                [3],
+            )
+            self.assertEqual(
+                [m.line for m in rules.madsim_tempfile(Path("crates/bucket_cell/src/gcs_server.rs"), testing_feature_src)],
+                [3],
+            )
 
     def test_new_dependency_and_seeded_draw_next_to_unseeded_draw(self):
         path = Path("crates/next_split/src/lib.rs")

@@ -1544,7 +1544,8 @@ where
                     accept_failed.get().map(|e| std::io::Error::new(e.kind(), e.to_string()))
                 })
                 .unwrap_or_else(|| std::io::Error::other("the peer listener ended"));
-            // Receiver is dropped only when `serve_on_with` has already exited.
+            // Receiver is dropped if `serve_on_with`'s `select!` already took another teardown
+            // branch; any listener error remains stored in `accept_failed`.
             let _ = fatal_tx.send(err);
         }
     })));
@@ -1601,7 +1602,7 @@ where
         }
     };
     if let Some(handle) = accept_task.0.take() {
-        // Join the accept task before teardown; accept errors are reported through `failed` below.
+        // Wait for the accept task to finish dropping the listener before teardown.
         let _ = handle.await;
     }
     // Wake every lingering detached connection task so it closes its OS descriptor and drops its
