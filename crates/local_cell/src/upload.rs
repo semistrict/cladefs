@@ -3396,6 +3396,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(writer) = writer {
             writer.abandon_first();
+            writer.drain_blocking_reads().await;
         }
         if let Some((abort, gone)) = settling {
             abort.abort();
@@ -6833,7 +6834,8 @@ impl InFlight {
             }
         }
         for uploading in segments {
-            let (writer, segment) = (writer.clone(), uploading.segment);
+            let (writer, writer_drain, segment) =
+                (writer.clone(), writer.clone(), uploading.segment);
             let (tx, rx) = futures::channel::oneshot::channel();
             let (abort, reg) = futures::future::AbortHandle::new_pair();
             let child_token = stop_token.get().and_then(std::sync::Weak::upgrade);
@@ -6847,6 +6849,12 @@ impl InFlight {
                         if let Ok(result) = work.await {
                             // Receiver drops only when `InFlight` is dropped on cancellation/stop.
                             let _ = tx.send(result);
+                        } else {
+                            // Wait for any detached `spawn_blocking` body read to finish and drop
+                            // its `Body` (DiskFile/Cached/PartCache), buffer, and `fetch::Slot`
+                            // before releasing `ChildGuard._running` (`RunningUploader` /
+                            // `Stopped` / `DirHold`; board 17253).
+                            writer_drain.drain_blocking_reads().await;
                         }
                     }
                     .boxed(),

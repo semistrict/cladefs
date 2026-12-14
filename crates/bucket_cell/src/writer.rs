@@ -229,6 +229,29 @@ pub struct Writer<B: Bucket> {
     paths: layout::Paths,
     /// cladefs: its lazy open's first state, until a GET counted it ([`Open::Lazy`]).
     first: Option<First>,
+    /// Count of in-flight offloaded `spawn_blocking` [`Body::read`] closures (incremented before
+    /// submission and decremented only after `body`, `res`, and `grant` have all dropped), so
+    /// uploader teardown can wait for detached blocking reads to drain before releasing
+    /// `RunningUploader` / `DirHold` (board 17253).
+    blocking_reads: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+#[cfg(all(feature = "full", not(madsim)))]
+struct BlockingReadGuard(Arc<tokio::sync::watch::Sender<usize>>);
+
+#[cfg(all(feature = "full", not(madsim)))]
+impl BlockingReadGuard {
+    fn enter(counter: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+        counter.send_modify(|n| *n += 1);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(all(feature = "full", not(madsim)))]
+impl Drop for BlockingReadGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 /// Maximum recent version snapshots retained in memory per [`Writer`] so live forks pass
@@ -581,6 +604,7 @@ impl<B: Bucket> Writer<B> {
             holder,
             paths,
             first: None,
+            blocking_reads: Arc::new(tokio::sync::watch::channel(0usize).0),
         };
         match (opens_later, lazy) {
             (false, _) => {}
@@ -1106,6 +1130,15 @@ impl<B: Bucket> Writer<B> {
     /// (board 15186, matching `local_cell::upload::MAX_LOCAL_EIO_RETRIES`).
     const MAX_BODY_EIO_RETRIES: u32 = 20;
 
+    /// Waits until every offloaded `spawn_blocking` [`Body::read`] task started by this writer has
+    /// finished executing and dropped its captured `Body`, read buffer, and [`fetch::Slot`]
+    /// (board 17253).
+    pub async fn drain_blocking_reads(&self) {
+        let mut rx = self.blocking_reads.subscribe();
+        // `self` holds the `Sender`, so `wait_for` only returns `Ok` once active count reaches 0.
+        let _ = rx.wait_for(|&n| n == 0).await;
+    }
+
     /// Reads `body` for upload, retrying transient local resource shortages (`EMFILE`, `ENFILE`,
     /// `ENOMEM`, `ENOSPC`, `EDQUOT`, `ENOBUFS`, `EAGAIN`, `Interrupted`, `WouldBlock`) and bounded
     /// local `EIO` without permanently stopping the writer (board 15186). When `acquire_budget` is
@@ -1132,23 +1165,30 @@ impl<B: Bucket> Writer<B> {
             // Tokio's blocking pool so async bucket workers stay responsive for HTTP/TLS I/O and
             // multiple segments / own-extents read in parallel (board 17253). Wrap in
             // `without_block_in_place` because `Body::read` closures may call `host_fs::blocking`.
-            // Move `grant` into the blocking closure and return `(res, grant)` so if this future
-            // is aborted mid-read, the blocking thread keeps `grant` until `body.read()` exits and
-            // drops its buffer (tuple drop order frees `res` before `grant`).
+            // Move `grant` and a `BlockingReadGuard` into the blocking closure and return
+            // `(res, grant, guard)` after explicitly dropping `body` inside the closure so if this
+            // future is aborted mid-read (or while queued), `body` drops first, then tuple drop
+            // order frees `res` (Vec), then `grant` (Slot), and finally `guard` (unblocking
+            // `drain_blocking_reads`).
             #[cfg(all(feature = "full", not(madsim)))]
             let (read_res, mut grant) = match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
                     let body = body.clone();
+                    let guard = BlockingReadGuard::enter(&self.blocking_reads);
                     match handle
                         .spawn_blocking(move || {
                             let res = host_fs::without_block_in_place(|| {
                                 host_fs::may_block(|| body.read())
                             });
-                            (res, grant)
+                            drop(body);
+                            (res, grant, guard)
                         })
                         .await
                     {
-                        Ok((res, grant)) => (res, grant),
+                        Ok((res, grant, guard)) => {
+                            drop(guard);
+                            (res, grant)
+                        }
                         Err(err) => (Err(std::io::Error::other(err)), None),
                     }
                 }
@@ -2322,22 +2362,29 @@ mod read_body_tests {
             let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
             crate::lifecycle::create(&*bucket, cell, 1).await.unwrap();
             let budget = Budget::new(Limits { requests: 1, bytes: 100 });
-            let writer =
-                Writer::open(bucket, cell, 1, 1).await.unwrap().uploading_within(budget.clone());
+            let writer = Arc::new(
+                Writer::open(bucket, cell, 1, 1).await.unwrap().uploading_within(budget.clone()),
+            );
 
             let (entered_tx, entered_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+            let body_alive = Arc::new(());
+            let body_weak = Arc::downgrade(&body_alive);
             let body = Body::new(80, move || {
+                let _keep = &body_alive;
                 let _ = entered_tx.send(());
                 let _ = release_rx.lock().unwrap().recv();
                 Ok(vec![0x55u8; 80])
             });
 
             let (abort, reg) = futures::future::AbortHandle::new_pair();
+            let writer_task = Arc::clone(&writer);
             let task = tokio::spawn(async move {
                 futures::future::Abortable::new(
-                    async move { writer.read_body_for_upload("segments/test", &body, true).await },
+                    async move {
+                        writer_task.read_body_for_upload("segments/test", &body, true).await
+                    },
                     reg,
                 )
                 .await
@@ -2351,19 +2398,21 @@ mod read_body_tests {
             abort.abort();
             assert!(task.await.unwrap().is_err());
 
-            // Budget slot must remain held until the blocking thread exits and drops its Vec.
+            // Budget slot, body captures, and `drain_blocking_reads` must all remain held until
+            // the blocking thread exits and drops `body`, `res`, and `grant`.
             assert_eq!(
                 budget.held().0,
                 80,
                 "budget slot dropped before aborted spawn_blocking body.read() exited"
             );
+            assert!(body_weak.upgrade().is_some());
+            let mut drain = std::pin::pin!(writer.drain_blocking_reads());
+            assert!(futures::poll!(drain.as_mut()).is_pending());
 
             release_tx.send(()).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while budget.held().0 != 0 && std::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            assert_eq!(budget.held().0, 0);
+            drain.await;
+            assert!(body_weak.upgrade().is_none(), "body captures must be dropped before drain");
+            assert_eq!(budget.held().0, 0, "budget slot must be released before drain");
         });
     }
 }
