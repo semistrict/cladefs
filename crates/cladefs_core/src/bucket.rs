@@ -2493,39 +2493,31 @@ mod tests {
     /// the disk by weight, as the daemon's governor shares it.
     #[tokio::test(flavor = "multi_thread")]
     async fn disk_pressure_stalls_only_the_tenant_past_its_share() {
-        noisy_neighbour(Quiet::Allotted).await;
+        noisy_neighbour(true).await;
     }
 
-    /// Board 17374: as [`disk_pressure_stalls_only_the_tenant_past_its_share`], the cells in no
-    /// allotment: each cell open on the disk has an equal part of it.
+    /// Board 17374: a disk under pressure with a lone tenant has that tenant's commits wait for
+    /// its uploads: its share is of the line the pressure begins at, which it is past, not of the
+    /// allowance, which it would reach only to have its writes refused.
     #[tokio::test(flavor = "multi_thread")]
-    async fn disk_pressure_stalls_only_the_cell_past_its_part() {
-        noisy_neighbour(Quiet::Unallotted).await;
+    async fn disk_pressure_stalls_a_lone_tenant() {
+        noisy_neighbour(false).await;
     }
 
-    /// Board 17374: a disk under pressure with a single cell open has that cell's commits wait
-    /// for its uploads: its part of the disk is the line the pressure begins at, which it is
-    /// past, not the allowance, which it would reach only to be refused its writes.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn disk_pressure_stalls_a_lone_cell() {
-        noisy_neighbour(Quiet::None).await;
+    /// Opens a gated bucket as it goes: a test failing with its cells' commits not uploaded and
+    /// the bucket shut would hang dropping them, as a cell dropped waits for its uploads.
+    struct Reopen(Arc<Gated>);
+
+    impl Drop for Reopen {
+        fn drop(&mut self) {
+            self.0.shut.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
-    /// The quiet tenant beside the noisy one ([`noisy_neighbour`]).
-    #[derive(Clone, Copy, PartialEq)]
-    enum Quiet {
-        /// Each tenant's cell in its tenant's allotment.
-        Allotted,
-        /// Each tenant's cell in no allotment.
-        Unallotted,
-        /// No quiet tenant: the noisy one's cell alone on the disk.
-        None,
-    }
-
-    /// The noisy tenant's cell, and the quiet one's as `quiet` says, on one disk: the noisy one's
-    /// backlog fills the disk into pressure, during a bucket outage, its governor's line 1 MiB
-    /// below what the cells take; only the noisy one's commits wait for it.
-    async fn noisy_neighbour(quiet: Quiet) {
+    /// The noisy tenant's cell, and the quiet one's if `quiet`, each in its tenant's allotment on
+    /// one disk: the noisy one's backlog fills the disk into pressure, during a bucket outage, its
+    /// governor's line 1 MiB below what the cells take; only the noisy one's commits wait for it.
+    async fn noisy_neighbour(quiet: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         const PIECE: usize = 64 * BLOCK;
         const HEADROOM: u64 = 2 << 20;
@@ -2540,13 +2532,14 @@ mod tests {
         let url = format!("memory:///noisy-neighbour-{:p}", Arc::as_ptr(&bucket));
         crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
         let tenants = ["noisy", "quiet"].map(|tenant| dir.path().join(tenant));
+        let tenants = &tenants[..if quiet { 2 } else { 1 }];
         tenants.iter().for_each(|tenant| std::fs::create_dir(tenant).unwrap());
-        let allotments = (quiet == Quiet::Allotted).then(|| {
-            tenants.each_ref().map(|tenant| {
+        let allotments: Vec<_> = (tenants.iter())
+            .map(|tenant| {
                 host_fs::blocking(|| local_cell::footprint::allotment_on(host.local(), tenant))
                     .unwrap()
             })
-        });
+            .collect();
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
             ..Default::default()
@@ -2561,9 +2554,9 @@ mod tests {
             opening.create_kept(tenant.join("cell"), 1 << 30, of, &url)
         };
         let noisy = Arc::new(open(&tenants[0]).await.unwrap());
-        let quiet = match quiet {
-            Quiet::None => None,
-            Quiet::Allotted | Quiet::Unallotted => Some(open(&tenants[1]).await.unwrap()),
+        let quiet = match tenants.get(1) {
+            Some(tenant) => Some(open(tenant).await.unwrap()),
+            None => None,
         };
         let cells = || std::iter::once(&*noisy).chain(quiet.as_ref());
         for cell in cells() {
@@ -2572,6 +2565,8 @@ mod tests {
         }
 
         // The bucket out, the noisy tenant commits a backlog of 8 MiB, the quiet one a block.
+        // Dropped before the cells, whatever fails.
+        let _reopen = Reopen(gated.clone());
         gated.shut.store(true, Relaxed);
         for seq in 2..=33u64 {
             write(&noisy, seq, &pattern(seq as u8, PIECE)).await;
@@ -2585,15 +2580,16 @@ mod tests {
         assert_eq!(cells().map(|cell| cell.uploader().unwrap().stalls()).sum::<u64>(), 0);
 
         // The disk under pressure, as its governor puts it once what its cells take is past its
-        // allowance less its headroom, here by 1 MiB, the tenants sharing it alike: the noisy
-        // tenant past its share, the quiet one within it.
+        // allowance less its headroom, here by 1 MiB, and shares it as the governor does, the
+        // tenants alike: the noisy tenant past its share, the quiet one within it.
         let footprint = |cell: &OpenCell| local_cell::Dir::footprint(cell.local().dir()).cloned();
         let noisy_print = footprint(&noisy).unwrap();
         let disk = noisy_print.disk().unwrap().clone();
         let allowance = disk.cells.charged() + HEADROOM - (1 << 20);
-        for allotment in allotments.iter().flatten() {
-            allotment.set_share(Some(allowance / 2));
-            allotment.set_lag_share(Some((allowance - HEADROOM) / 2));
+        let tenants = allotments.len() as u64;
+        for allotment in &allotments {
+            allotment.set_share(Some(allowance / tenants));
+            allotment.set_lag_share(Some((allowance - HEADROOM) / tenants));
         }
         disk.govern(allowance, HEADROOM, true);
         assert!(noisy_print.over_share(), "{disk:?}");
@@ -2609,31 +2605,23 @@ mod tests {
             async move { noisy.commit_ordered(Some(b"noisy-34")).await }
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while noisy.uploader().unwrap().stalls() == 0 && tokio::time::Instant::now() < deadline {
+        while noisy.uploader().unwrap().stalls() == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "the noisy tenant never waited");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let noisy_stalls = noisy.uploader().unwrap().stalls();
 
         // The quiet tenant writes and commits on, never waiting for its uploads.
-        let mut quiet_committed = None;
         if let Some(quiet) = &quiet {
             write(quiet, 3, &pattern(3, BLOCK)).await;
             let committed = quiet.commit_ordered(Some(b"quiet-3"));
             let committed = tokio::time::timeout(Duration::from_secs(30), committed).await;
-            quiet_committed = Some((committed, quiet.uploader().unwrap().stalls()));
-        }
-        let noisy_done = waiting.is_finished();
-        // The bucket back before anything is asserted: a cell dropped with commits not uploaded
-        // waits for their upload, which would hang a failing test rather than fail it.
-        gated.shut.store(false, Relaxed);
-        assert!(noisy_stalls > 0, "the noisy tenant never waited");
-        assert!(!noisy_done, "the noisy tenant's commit went past its share");
-        if let Some((committed, quiet_stalls)) = quiet_committed {
             assert!(matches!(committed, Ok(Ok(_))), "the quiet tenant's commit: {committed:?}");
-            assert_eq!(quiet_stalls, 0, "the quiet tenant waited");
+            assert_eq!(quiet.uploader().unwrap().stalls(), 0, "the quiet tenant waited");
         }
+        assert!(!waiting.is_finished(), "the noisy tenant's commit went past its share");
 
-        // The noisy tenant's uploads land and its commit is done.
+        // The bucket back, the noisy tenant's uploads land and its commit is done.
+        gated.shut.store(false, Relaxed);
         waiting.await.unwrap().unwrap();
         disk.govern(u64::MAX, 0, false);
         // Every commit of each acknowledged by the bucket (the host's keys its own, which

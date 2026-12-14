@@ -1969,6 +1969,9 @@ struct Progress {
     cut: bool,
     /// The writer's taking of the cell's head, once it took it.
     taking: Option<Taking>,
+    /// The epoch of the cell's last commit the bucket held as its writer took it: uploaded, though
+    /// `head_acknowledged` comes to say so only once a lazy open's first state is counted.
+    in_bucket: u64,
     /// The cell's latest commits not uploaded, as the uploader saw them, and when it did: the
     /// first is when the oldest commit waiting was seen first (TASK-50.5).
     seen: VecDeque<(u64, SystemTime)>,
@@ -2019,6 +2022,11 @@ pub struct UploadStatus {
 }
 
 impl Progress {
+    /// The epoch the cell's commits are in the bucket through, as far as its uploader knows.
+    fn uploaded_through(&self) -> u64 {
+        self.head_acknowledged.max(self.in_bucket)
+    }
+
     /// Notes the cell's commits through `epoch` acknowledged in the bucket head, clearing their
     /// unuploaded age entries so `upload_oldest_pending_seconds` reflects only commits not yet
     /// acknowledged in the bucket (board 16616, board 16774).
@@ -3170,14 +3178,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     /// Whether what its cell committed and didn't upload is fenced: its head names its durable
     /// volume (`Record::wal`, as last attached, not attaching, detaching or unknown), or there is
-    /// nothing of it. Never asked holding its progress, which it locks.
+    /// nothing of it ([`Shared::all_uploaded`]). Never asked holding its progress.
     fn wal_fenced(&self) -> bool {
         let attached = self.volume_head.get().is_some_and(|head| head.attached_wal().is_some());
-        attached
-            || self.cell.get().is_some_and(|cell| {
-                let acknowledged = self.progress().head_acknowledged;
-                cell.last_commit().is_ok_and(|last| last <= acknowledged)
-            })
+        attached || self.all_uploaded()
+    }
+
+    /// Whether every commit its cell made is in the bucket, as far as it knows: none if its cell
+    /// isn't open, or its last commit can't be read. Never asked holding its progress, which it
+    /// locks.
+    fn all_uploaded(&self) -> bool {
+        self.cell.get().is_some_and(|cell| {
+            let uploaded = self.progress().uploaded_through();
+            cell.last_commit().is_ok_and(|last| last <= uploaded)
+        })
     }
 
     /// Durable volume UUIDv7 advertised to bucket `head::take` / `check_takeable_for` when a
@@ -3308,9 +3322,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// Whether its cell's disk is under pressure and the cell past its fair share of it
     /// ([`crate::footprint::Footprint::over_share`], board 17374): what has its commits wait for
     /// its uploads. One disk's pressure is every cell's on it, the noisy tenant's backlog that
-    /// caused it and its neighbours' alike; its share is its own, so that the tenant filling the
-    /// disk waits, and a tenant within its share commits on. A directory no footprint counts has
-    /// no share: its cell waits on its disk's pressure alone.
+    /// caused it and its neighbours' alike; a tenant's share is its own, so that the tenant
+    /// filling the disk waits, and a tenant within its share commits on. A directory no footprint
+    /// counts has no share: its cell waits on its disk's pressure alone.
     fn pressed(&self) -> bool {
         let dir = self.cell().dir();
         let Some(disk) = crate::dir::Dir::disk(dir) else { return false };
@@ -4018,12 +4032,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 || (!stop && self.cell().local_punch_enabled())
                 || ((waiting_for_framing || (self.options.upload_closed && !more))
                     && gather_retry_wait.is_none());
-            // The drain begun since this turn asked (as it gathered, say): its waking, which no
-            // `wal_drain_wait` armed now would see, is taken up by turning again at once.
-            if stop && !wal_drain && self.wal_drains() {
-                continue;
-            }
-            let mut wal_drain_wait = wal_drain_rx.as_mut().filter(|rx| !*rx.borrow()).map(|rx| {
+            // Armed whatever the drain says now: `changed` is ready at once for a drain begun
+            // since it was last seen (as this turn gathered, say), and never again after.
+            let mut wal_drain_wait = wal_drain_rx.as_mut().map(|rx| {
                 Box::pin(async move {
                     // Sender lives as long as `local_cell::Host`; closed means host is gone.
                     let _ = rx.changed().await;
@@ -4438,21 +4449,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         } else {
             bucket_cell::buggify::probe("upload_fail_other");
         }
-        let stopping = progress.stop;
-        let acknowledged = progress.head_acknowledged;
         progress.failed = Some(err.clone());
         drop(progress);
         self.clear_pending_drops();
-        // An uploader stopping in a `DrainMode::Wal` drain that its cell's level has upload what
-        // it committed (an `Fsync::Ordered` cell's, [`Shared::wal_drains`]) and leaving some of
-        // it not uploaded fails the drain, which would otherwise find its uploaders gone and say
-        // it is clean, nothing fencing those commits (board 17370).
-        if stopping
-            && !self.wal_drains()
-            && let Some(host) = &self.host
+        // An uploader failing in a `DrainMode::Wal` drain, stopping or not (a connection's going
+        // uploads before its cell closes), that leaves commits not uploaded and nothing fencing
+        // them ([`Shared::wal_drains`]: an `Fsync::Ordered` cell's, an unfenced `Fsync::Wal`
+        // cell's) fails the drain, which would otherwise find its uploaders gone and say it is
+        // clean (board 17370).
+        if let Some(host) = &self.host
             && host.wal_draining()
-            && let Some(cell) = self.cell.get()
-            && !cell.last_commit().is_ok_and(|last| last <= acknowledged)
+            && !self.wal_drains()
+            && !self.all_uploaded()
         {
             host.record_wal_drain_failure(format!(
                 "cell {}'s uploader stopped with commits not uploaded: {err}",
@@ -5486,10 +5494,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.unborn.store(false, std::sync::atomic::Ordering::Release);
         // madsim supplies the virtual clock through clock_gettime and gettimeofday.
         let taking = Taking { token, epoch: writer.epoch(), taken: SystemTime::now() };
+        let recovered = writer.state().last_commit;
         let mut progress = self.progress();
         (progress.next_sequence, progress.taking) = (writer.chain().next_sequence(), Some(taking));
+        progress.in_bucket = recovered.map_or(0, epoch_of);
         drop(progress);
-        self.counted(writer, writer.state().last_commit);
+        self.counted(writer, recovered);
     }
 
     /// cladefs: `writer`'s lazy open's first state counted ([`Writer::settle`]), unless the

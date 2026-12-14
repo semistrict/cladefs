@@ -1514,6 +1514,14 @@ async fn run_connection(
         && let Err(errno) = cells::uploaded(open_cell).await
     {
         log::error!("cladefsd: uploading a cell's last commits as the daemon drains: {errno}");
+        // Its commits left with nothing fencing them: a `DrainMode::Wal` drain fails (board
+        // 17370). (A `DrainMode::Bucket` drain's failing so is board 17395's.)
+        if daemon.host.local().wal_draining() {
+            daemon.host.local().record_wal_drain_failure(format!(
+                "uploading cell {}'s last commits as the daemon drains: {errno}",
+                open_cell.cell()
+            ));
+        }
     }
     finish_connection(connection).await;
     // Its cell goes, with its window and open extents, before another connection may open it:
