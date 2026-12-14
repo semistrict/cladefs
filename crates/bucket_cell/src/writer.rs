@@ -152,7 +152,9 @@ impl<B: Bucket> Drop for InFlightStateGuard<'_, B> {
 pub struct Body {
     /// About how many bytes it holds once read: what the budget counts.
     len: u64,
-    read: Arc<dyn Fn() -> std::io::Result<Vec<u8>> + Send + Sync>,
+    read: Arc<
+        dyn Fn() -> futures::future::BoxFuture<'static, std::io::Result<Vec<u8>>> + Send + Sync,
+    >,
 }
 
 impl Body {
@@ -161,12 +163,27 @@ impl Body {
         len: u64,
         read: impl Fn() -> std::io::Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
-        Self { len, read: Arc::new(read) }
+        let read = Arc::new(read);
+        Self {
+            len,
+            read: Arc::new(move || {
+                let read = Arc::clone(&read);
+                Box::pin(async move { read() })
+            }),
+        }
+    }
+
+    /// The bytes `read` reads asynchronously, about `len` of them.
+    pub fn new_async<F>(len: u64, read: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
+    {
+        Self { len, read: Arc::new(move || Box::pin(read())) }
     }
 
     /// Its bytes.
-    pub fn read(&self) -> std::io::Result<Vec<u8>> {
-        (self.read)()
+    pub async fn read(&self) -> std::io::Result<Vec<u8>> {
+        (self.read)().await
     }
 
     /// Approximate byte length used for upload budget accounting.
@@ -1128,7 +1145,7 @@ impl<B: Bucket> Writer<B> {
             } else {
                 None
             };
-            match body.read() {
+            match body.read().await {
                 Ok(bytes) => return Ok((bytes, grant)),
                 Err(err) => {
                     drop(grant);

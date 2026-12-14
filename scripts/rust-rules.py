@@ -258,17 +258,11 @@ def outside_the_seam(path, text):
 OFF_HOST_FS = re.compile(r"\bstd::fs\b|\bstd::os::unix::fs::(FileExt|MetadataExt|OpenOptionsExt)\b|"
                          r"\.(exists|canonicalize|try_exists)\(\)")
 # The files whose reading or writing of the host's file system is outside the simulation as a
-# whole (doc-24): the VM sockets and a VM process's client, procfs, a VM process's memory
-# backend (its userfaultfd, pagemap, pidfd and socket, none built under madsim), the image an import
-# reads, a file bucket, the tools; and those that are tests' alone. Mounted disks' ublk devices
-# (cladefsd/src/ublk.rs, none built under madsim either) say so at each use (hotbed review 500).
+# whole (doc-24): the image an import reads, a file bucket, CLI binaries, and test-only modules.
+# Daemon/core modules (VM sockets, procfs, cgroups, userfaultfd, memory backend, ublk) justify
+# each individual use with an `outside the simulation` comment instead of whole-file exemptions.
 OFF_HOST_FS_FILES = (
-    "/cladefsd/src/grants.rs", "/cladefsd/src/lib.rs",
-    "/cladefsd/src/memory_backend/", "/cladefs_wire/src/memory_backend.rs",
-    "/cladefs_wire/src/client.rs", "/cladefsd/src/governor.rs", "/cladefsd/src/process.rs", "/dax/uffd.rs",
-    "/import.rs", "/import/", "/storage/", "/bucket_cell/src/local.rs", "/bucket_cell/src/faults.rs",
-    "/src/bin/", "/testing.rs", "_faults.rs", "/bucket/lifecycle.rs", "/bucket/write_budgets.rs",
-    "/upload/encrypted.rs", "/memory_cell.rs",
+    "/import.rs", "/import/", "/bucket_cell/src/local.rs", "/src/bin/", "/testing.rs",
 )
 
 
@@ -328,6 +322,17 @@ ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
 # Modules fully migrated to per-syscall `host_fs::aio`; grows as each Stage 2 subsystem lands.
 ASYNC_HOST_FS_FILES = (
     "/cladefs_core/src/ephemeral_host.rs",
+    "/local_cell/src/wal_volume.rs",
+    "/local_cell/src/wal.rs",
+    "/local_cell/src/segments.rs",
+    "/local_cell/src/cell.rs",
+    "/local_cell/src/upload.rs",
+    "/bucket_cell/src/cache.rs",
+    "/cladefsd/src/promote.rs",
+    "/cladefsd/src/cells.rs",
+    "/cladefsd/src/migration.rs",
+    "/cladefsd/src/cas/store.rs",
+    "/cladefsd/src/cas/upload.rs",
 )
 
 

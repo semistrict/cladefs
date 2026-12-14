@@ -1709,21 +1709,15 @@ impl Cladefsd for Control {
                     Err(Errno::EBUSY) => return Err(status(Errno::EEXIST)),
                     Err(errno) => return Err(status(errno)),
                 };
-                let pool_check = Arc::clone(&pool);
                 let host = Arc::clone(&self.daemon.host);
-                let still_exists = cells::blocking(move || {
-                    cells::removed_if_unmade_marked_on(&host, &existing)?;
-                    if cells::entry_exists(&existing)? {
-                        return Ok(true);
-                    }
-                    pool_check.forget_cell(target_id);
-                    Ok(false)
-                })
-                .await
-                .map_err(status)?;
-                if still_exists {
+                let existing_unmade = existing.clone();
+                cells::blocking(move || cells::removed_if_unmade_marked_on(&host, &existing_unmade))
+                    .await
+                    .map_err(status)?;
+                if cells::entry_exists(&existing).await.map_err(status)? {
                     return Err(status(Errno::EEXIST));
                 }
+                pool.forget_cell(target_id);
             }
             // Stage explicit-ID creation before publishing the canonical `<TENANT>/<CELL>`
             // directory so a crash mid-creation never leaves an unmarked partial directory that
