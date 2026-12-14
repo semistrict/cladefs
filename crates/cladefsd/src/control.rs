@@ -1711,9 +1711,11 @@ impl Cladefsd for Control {
                 };
                 let host = Arc::clone(&self.daemon.host);
                 let existing_unmade = existing.clone();
-                cells::blocking(move || cells::removed_if_unmade_marked_on(&host, &existing_unmade))
-                    .await
-                    .map_err(status)?;
+                cells::blocking(move || {
+                    cells::removed_if_unmade_marked_on(&host, &existing_unmade)
+                })
+                .await
+                .map_err(status)?;
                 if cells::entry_exists(&existing).await.map_err(status)? {
                     return Err(status(Errno::EEXIST));
                 }

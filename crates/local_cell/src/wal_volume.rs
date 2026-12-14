@@ -118,9 +118,8 @@ impl std::fmt::Debug for WalVolume {
 /// Reads a regular (non-symlink) file bounded to `max_len` bytes before allocating, refusing
 /// symlinks, special files, and oversized files at the trust boundary.
 async fn read_regular_bounded(path: &Path, max_len: usize) -> Result<Vec<u8>, Error> {
-    let meta = aio::symlink_metadata(path)
-        .await
-        .with_context(|| format!("stating {}", path.display()))?;
+    let meta =
+        aio::symlink_metadata(path).await.with_context(|| format!("stating {}", path.display()))?;
     ensure!(!meta.file_type().is_symlink(), "refusing symlink {}", path.display());
     ensure!(meta.is_file(), "refusing non-regular file {}", path.display());
     ensure!(
@@ -143,10 +142,7 @@ async fn read_regular_bounded(path: &Path, max_len: usize) -> Result<Vec<u8>, Er
     Ok(bytes)
 }
 
-async fn acquire_exclusive_lock(
-    lock_path: &Path,
-    label: &Path,
-) -> Result<aio::Flock, Error> {
+async fn acquire_exclusive_lock(lock_path: &Path, label: &Path) -> Result<aio::Flock, Error> {
     if let Ok(meta) = aio::symlink_metadata(lock_path).await {
         ensure!(!meta.file_type().is_symlink(), "refusing symlink lock {}", lock_path.display());
         ensure!(meta.is_file(), "refusing non-regular lock {}", lock_path.display());
@@ -194,10 +190,8 @@ async fn ensure_legacy_ring_drained(
         }
     };
     let mut segments: Vec<(u64, PathBuf)> = Vec::new();
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .with_context(|| format!("iterating {}", legacy_dir.display()))?
+    while let Some(entry) =
+        entries.next_entry().await.with_context(|| format!("iterating {}", legacy_dir.display()))?
     {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else { continue };
@@ -597,11 +591,8 @@ pub async fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Err
                 continue;
             }
             let desc_path = cell_path.join(DESCRIPTION);
-            let raw = match read_regular_bounded(
-                &desc_path,
-                crate::MAX_DESCRIPTION_BYTES as usize,
-            )
-            .await
+            let raw = match read_regular_bounded(&desc_path, crate::MAX_DESCRIPTION_BYTES as usize)
+                .await
             {
                 Ok(raw) => raw,
                 Err(err)
@@ -660,7 +651,10 @@ pub async fn discover_cells(cells_dir: &Path) -> Result<Vec<DiscoveredCell>, Err
 /// its **owning bucket's** ratcheted storage version (`owning_storage`), returning `Ok(true)` if
 /// upgraded, `Ok(false)` if already at or above `format_for_storage(owning_storage)`, or an error
 /// on any read/parse/encode/rename failure.
-pub async fn upgrade_cell_description(cell_path: &Path, owning_storage: u32) -> Result<bool, Error> {
+pub async fn upgrade_cell_description(
+    cell_path: &Path,
+    owning_storage: u32,
+) -> Result<bool, Error> {
     let target_format = format_for_storage(owning_storage);
     let desc_path = cell_path.join(DESCRIPTION);
     let raw = read_regular_bounded(&desc_path, crate::MAX_DESCRIPTION_BYTES as usize).await?;
@@ -763,9 +757,7 @@ async fn rewrite_description_atomic(cell_dir: &Path, new_text: &str) -> Result<(
     aio::rename(&tmp, &dest)
         .await
         .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))?;
-    aio::sync_dir(cell_dir)
-        .await
-        .with_context(|| format!("syncing {}", cell_dir.display()))?;
+    aio::sync_dir(cell_dir).await.with_context(|| format!("syncing {}", cell_dir.display()))?;
     Ok(())
 }
 

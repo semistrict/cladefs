@@ -394,10 +394,7 @@ pub mod aio {
         mut offset: u64,
     ) -> io::Result<()> {
         while !buf.is_empty() {
-            debug_assert!(
-                aligned(buf, offset),
-                "O_DIRECT read_at requires DIRECT_BLOCK alignment"
-            );
+            debug_assert!(aligned(buf, offset), "O_DIRECT read_at requires DIRECT_BLOCK alignment");
             match file.read_at(buf, offset).await {
                 Ok(0) => {
                     buf.fill(0);
@@ -438,11 +435,7 @@ pub mod aio {
     }
 
     /// Reads `buf.len()` bytes at `offset` in `file`, bypassing the page cache.
-    pub async fn read_at(
-        file: &host_fs::aio::File,
-        buf: &mut [u8],
-        offset: u64,
-    ) -> io::Result<()> {
+    pub async fn read_at(file: &host_fs::aio::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
         let range = offset..offset + buf.len() as u64;
         if buf.is_empty() || aligned(buf, offset) {
             return read_fully(file, buf, offset).await;
@@ -466,8 +459,7 @@ pub mod aio {
         if bytes.is_empty() {
             return Ok(());
         }
-        if offset.is_multiple_of(DIRECT_BLOCK)
-            && (bytes.len() as u64).is_multiple_of(DIRECT_BLOCK)
+        if offset.is_multiple_of(DIRECT_BLOCK) && (bytes.len() as u64).is_multiple_of(DIRECT_BLOCK)
         {
             tail.held = None;
             if (bytes.as_ptr() as usize).is_multiple_of(DIRECT_BLOCK as usize) {

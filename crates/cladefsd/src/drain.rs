@@ -286,7 +286,8 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                     let mut cells = 0usize;
                     let mut bytes = 0u64;
                     for dir in dirs {
-                        let (dc, db) = local_cell::wal_volume::unuploaded_volume_summary(&dir).await;
+                        let (dc, db) =
+                            local_cell::wal_volume::unuploaded_volume_summary(&dir).await;
                         cells += dc;
                         bytes = bytes.saturating_add(db);
                     }

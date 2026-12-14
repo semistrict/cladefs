@@ -1168,8 +1168,10 @@ pub async fn inspect_cancellable_on<D: Dir>(
                 host.and_then(|host| host.takings.peek_unborn(cell, claimed.bucket()))
             {
                 cancel.check()?;
-                return host_fs::blocking_async(|| inspect_unborn_plan(&claimed, &unborn, &options))
-                    .await;
+                return host_fs::blocking_async(|| {
+                    inspect_unborn_plan(&claimed, &unborn, &options)
+                })
+                .await;
             }
             if before_unborn.is_some() && attempt + 1 < MAX_INSPECT_RETRIES {
                 continue;
@@ -1202,8 +1204,10 @@ pub async fn inspect_cancellable_on<D: Dir>(
                     true,
                 )?;
                 cancel.check()?;
-                return host_fs::blocking_async(|| inspect_unborn_plan(&claimed, &unborn, &options))
-                    .await;
+                return host_fs::blocking_async(|| {
+                    inspect_unborn_plan(&claimed, &unborn, &options)
+                })
+                .await;
             }
             if before_unborn.is_some() && attempt + 1 < MAX_INSPECT_RETRIES {
                 continue;
@@ -5286,11 +5290,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 writer.cell(),
                 writer.prior_level()
             );
-            recovering = host_fs::blocking_async(move || -> Result<Recovering<D>, anyhow::Error> {
-                recovering.drop_wal()?;
-                Ok(recovering)
-            })
-            .await?;
+            recovering =
+                host_fs::blocking_async(move || -> Result<Recovering<D>, anyhow::Error> {
+                    recovering.drop_wal()?;
+                    Ok(recovering)
+                })
+                .await?;
         }
         let state = writer.state();
         let cold_acked = state.last_commit.map_or(0, epoch_of);

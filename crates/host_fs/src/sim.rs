@@ -240,10 +240,7 @@ pub fn clear_thread_state() {
     {
         let mut cut = CRASH_CUT.lock().unwrap();
         cut.retain(|((_, tid), _)| *tid != thread);
-        CRASH_CUT_COUNT.store(
-            cut.iter().filter(|(_, s)| s.active).count(),
-            Ordering::Release,
-        );
+        CRASH_CUT_COUNT.store(cut.iter().filter(|(_, s)| s.active).count(), Ordering::Release);
     }
 }
 
@@ -579,8 +576,8 @@ pub mod faults {
             cut.crash_odds
         );
         let simulation = super::current_sim();
-        let active =
-            cut.yield_odds > 0.0 || (cut.crash_odds > 0.0 && cut.max_crashes > 0 && !cut.nodes.is_empty());
+        let active = cut.yield_odds > 0.0
+            || (cut.crash_odds > 0.0 && cut.max_crashes > 0 && !cut.nodes.is_empty());
         let mut all = super::CRASH_CUT.lock().unwrap();
         all.retain(|(of, _)| super::sim_alive(*of));
         if let Some((_, existing)) = all.iter_mut().find(|(of, _)| *of == simulation) {
@@ -630,13 +627,7 @@ struct CrashCutState {
 
 impl CrashCutState {
     fn new(config: faults::CrashCut, active: bool) -> Self {
-        Self {
-            active,
-            config,
-            crashes: 0,
-            yields: 0,
-            last_crash_by_node: BTreeMap::new(),
-        }
+        Self { active, config, crashes: 0, yields: 0, last_crash_by_node: BTreeMap::new() }
     }
 }
 

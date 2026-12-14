@@ -8,7 +8,8 @@ use super::*;
 fn free_space_admission_reserves_space_for_unwritten_fills() {
     for pending_tail in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let cache = Arc::new(futures::executor::block_on(Cache::open(dir.path(), 8 * PART)).unwrap());
+        let cache =
+            Arc::new(futures::executor::block_on(Cache::open(dir.path(), 8 * PART)).unwrap());
         let object = Object::noise(KEY, PART, 1);
         if !pending_tail {
             object.keep_tail(&cache);

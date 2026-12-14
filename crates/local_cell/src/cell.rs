@@ -2345,7 +2345,11 @@ fn remove_leaving<D: Dir>(dir: &D, paths: Vec<String>) {
 /// bucket at their keys, if given: into the host's cache, `cache`, if it takes them, the file
 /// renamed; or removed (TASK-165.8). What fails to leave is logged, and removed, the bucket
 /// holding it.
-async fn leave_async<D: Dir>(dir: &D, cache: Option<&Cache>, leaving: Vec<(String, Option<String>)>) {
+async fn leave_async<D: Dir>(
+    dir: &D,
+    cache: Option<&Cache>,
+    leaving: Vec<(String, Option<String>)>,
+) {
     // Only attempt same-FS `rename(2)` adoption when a cache shard shares this directory's
     // filesystem (`has_disk`). When `part-cache` lives on separate NVMe storage (`cross_device`,
     // board 17308), uploaded segments are seeded from upload buffers and the EBS copy is unlinked.

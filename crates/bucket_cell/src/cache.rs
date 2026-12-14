@@ -850,7 +850,8 @@ async fn load_or_create_disk_id(root: &Path) -> io::Result<u64> {
     let tmp = root.join(".disk-id.new");
     let content = format!("{id}\n");
     {
-        let file = aio::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).await?;
+        let file =
+            aio::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).await?;
         file.write_all_at(content.as_bytes(), 0).await?;
         file.sync_all().await?;
     }
@@ -1283,11 +1284,8 @@ impl Shard {
                 }
             }
         }
-        let mut guard = DrainGuard {
-            shard: self,
-            remaining: batch.into_iter().collect(),
-            current: None,
-        };
+        let mut guard =
+            DrainGuard { shard: self, remaining: batch.into_iter().collect(), current: None };
         let mut gone = Vec::new();
         while let Some(key) = guard.remaining.pop_front() {
             let busy = {
@@ -1978,8 +1976,11 @@ impl Shard {
             done => done,
         };
         let mut done = Ok(());
-        let mut guard =
-            EvictGuard { shard: self, queue: std::collections::VecDeque::from(evicted), current: None };
+        let mut guard = EvictGuard {
+            shard: self,
+            queue: std::collections::VecDeque::from(evicted),
+            current: None,
+        };
         while let Some(next) = guard.queue.pop_front() {
             guard.current = Some(next);
             match guard.current.as_ref().unwrap() {
@@ -2982,7 +2983,9 @@ impl Cache {
             if !self.shards[0].allows_fills() {
                 return Ok(false);
             }
-            return self.shards[0].keep_part_inner(key, part, bytes, Some(verified), Some(tail)).await;
+            return self.shards[0]
+                .keep_part_inner(key, part, bytes, Some(verified), Some(tail))
+                .await;
         }
         for shard in &self.shards {
             if shard.allows_fills() && shard.has_key(key) {
@@ -3498,7 +3501,10 @@ impl Files {
                         frame.any = true;
                     }
                     None => {
-                        log::warn!("cladefs: removing {} from the cache: no object", path.display());
+                        log::warn!(
+                            "cladefs: removing {} from the cache: no object",
+                            path.display()
+                        );
                         aio::remove_file(&path).await?;
                     }
                 }

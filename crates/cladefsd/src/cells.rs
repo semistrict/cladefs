@@ -4126,10 +4126,7 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => {
                     log::error!("cladefsd: boot scan stating {}: {err}", tenant_dir.display());
-                    anyhow::bail!(
-                        "scanning disks for tombstoned deletions failed: {}",
-                        Errno::EIO
-                    );
+                    anyhow::bail!("scanning disks for tombstoned deletions failed: {}", Errno::EIO);
                 }
             }
             let mut cells = match host_fs::aio::read_dir(&tenant_dir).await {
@@ -4137,10 +4134,7 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => {
                     log::error!("cladefsd: boot scan reading {}: {err}", tenant_dir.display());
-                    anyhow::bail!(
-                        "scanning disks for tombstoned deletions failed: {}",
-                        Errno::EIO
-                    );
+                    anyhow::bail!("scanning disks for tombstoned deletions failed: {}", Errno::EIO);
                 }
             };
             while let Some(cell_entry) = cells.next_entry().await.map_err(|err| {
@@ -4509,7 +4503,8 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
                 // finishing removal (review 337 #2009).
                 let check = path.clone();
                 blocking(move || {
-                    Ok(!local_cell::deleting_host(&check).map_err(|err| stat_failed(&check, err))?)
+                    Ok(!local_cell::deleting_host(&check)
+                        .map_err(|err| stat_failed(&check, err))?)
                 })
                 .await?
             }
@@ -4596,8 +4591,7 @@ async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) 
         let check_path = path.clone();
         let still_original_tombstone = match async {
             let inode = blocking(move || {
-                local_cell::host_dir_inode(&check_path)
-                    .map_err(|err| stat_failed(&check_path, err))
+                local_cell::host_dir_inode(&check_path).map_err(|err| stat_failed(&check_path, err))
             })
             .await?;
             if inode != Some(pending.orig_inode) {
@@ -4876,11 +4870,7 @@ async fn check_ephemeral_owned(
     match cladefs_core::ephemeral_host::host_on(host) {
         Ok(eph) => match eph.entry(cell).await {
             Ok(Some(entry)) if same_dir_checked(&entry.path, path).await? => {
-                if entry.migrating.is_some() {
-                    Err(Errno::EBUSY)
-                } else {
-                    Ok(true)
-                }
+                if entry.migrating.is_some() { Err(Errno::EBUSY) } else { Ok(true) }
             }
             Ok(Some(_)) if unmade => Ok(true),
             Ok(Some(_)) => Err(Errno::EBUSY),

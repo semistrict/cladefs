@@ -288,10 +288,12 @@ async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, S
     if crate::cells::exists(&path.join(crate::migration::MARKER)).await.map_err(control_errno)? {
         return Err(control_errno(Errno::EBUSY));
     }
-    let promoting =
-        crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER)).await.map_err(control_errno)?;
-    let promoted =
-        crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER)).await.map_err(control_errno)?;
+    let promoting = crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER))
+        .await
+        .map_err(control_errno)?;
+    let promoted = crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER))
+        .await
+        .map_err(control_errno)?;
     let d = Arc::clone(daemon);
     let p = path.to_path_buf();
     let meta = crate::cells::blocking(move || Ok(read_meta_local(&d, &p, promoting, promoted)))
@@ -314,7 +316,11 @@ async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, S
                 control_errno(Errno::EIO)
             })?;
             match entry {
-                Some(e) if crate::cells::same_dir_checked(&e.path, path).await.map_err(control_errno)? => {
+                Some(e)
+                    if crate::cells::same_dir_checked(&e.path, path)
+                        .await
+                        .map_err(control_errno)? =>
+                {
                     if e.migrating.is_some() {
                         return Err(control_errno(Errno::EBUSY));
                     }

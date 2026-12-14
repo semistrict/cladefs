@@ -1822,12 +1822,13 @@ pub(super) async fn wait_hand_over_on(
                         // when `migration != 0`, and running full keyed checkpoint + live-segment
                         // verification for both finalized forked entries and standalone cells.
                         let local = Arc::clone(daemon.host.local());
-                        let blocked_by_marker = crate::cells::exists(
-                            &check_dir.join(crate::migration::MARKER),
-                        )
-                        .await
-                        .map_err(control_errno)?
-                            || crate::cells::exists(&check_dir.join(local_cell::PROMOTING_MARKER))
+                        let blocked_by_marker =
+                            crate::cells::exists(&check_dir.join(crate::migration::MARKER))
+                                .await
+                                .map_err(control_errno)?
+                                || crate::cells::exists(
+                                    &check_dir.join(local_cell::PROMOTING_MARKER),
+                                )
                                 .await
                                 .map_err(control_errno)?;
                         let ready_on_disk = if blocked_by_marker {
@@ -2135,7 +2136,10 @@ async fn let_go(
                 let rm_path = path.clone();
                 crate::cells::blocking(move || {
                     local_cell::remove_cell_dir_on(&rm_local, &rm_path).map_err(|err| {
-                        log::warn!("cladefsd: removing {}, handed over: {err:#}", rm_path.display());
+                        log::warn!(
+                            "cladefsd: removing {}, handed over: {err:#}",
+                            rm_path.display()
+                        );
                         Errno::EIO
                     })
                 })
@@ -4420,8 +4424,11 @@ pub(super) mod target {
             assert_eq!(std::fs::metadata(staged.join("small")).unwrap().len(), 1 << 20);
             disk.govern(u64::MAX, 0, false);
             drop(staging);
-            futures::executor::block_on(drop_staged(cladefs_core::Host::process().local(), &staged))
-                .unwrap();
+            futures::executor::block_on(drop_staged(
+                cladefs_core::Host::process().local(),
+                &staged,
+            ))
+            .unwrap();
             assert!(!staged.exists());
             assert_eq!(disk.cells.bytes(), before);
         }
@@ -5084,7 +5091,10 @@ pub(super) mod target {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("kept"), b"x").unwrap();
             let digest = |path: &str, len| FileDigest { path: path.to_owned(), len, crc: None };
-            assert_eq!(futures::executor::block_on(lacking(dir.path(), &[digest("kept", 1)])), None);
+            assert_eq!(
+                futures::executor::block_on(lacking(dir.path(), &[digest("kept", 1)])),
+                None
+            );
             assert_eq!(
                 futures::executor::block_on(lacking(
                     dir.path(),

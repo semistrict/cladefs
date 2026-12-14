@@ -4879,10 +4879,9 @@ async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
 
     let expected = acked.lock().unwrap().clone();
     assert!(expected.len() >= 2, "expected committed blocks beyond baseline: {}", expected.len());
-    let local_lost =
-        again_on(|| node(0), || lost_in(cell, cell, expected.clone(), Blocks::new()))
-            .await
-            .unwrap();
+    let local_lost = again_on(|| node(0), || lost_in(cell, cell, expected.clone(), Blocks::new()))
+        .await
+        .unwrap();
     assert!(
         local_lost.is_empty(),
         "host 1 lost acknowledged blocks after {hits} mid-syscall crashes: {local_lost:?}"
@@ -4901,10 +4900,9 @@ async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
         })
         .await
         .unwrap();
-    let remote_lost =
-        again_on(|| node(1), || lost_in(cell, cell, expected.clone(), Blocks::new()))
-            .await
-            .unwrap();
+    let remote_lost = again_on(|| node(1), || lost_in(cell, cell, expected.clone(), Blocks::new()))
+        .await
+        .unwrap();
     assert!(
         remote_lost.is_empty(),
         "host 2 lost acknowledged blocks after takeover following {hits} mid-syscall crashes: \

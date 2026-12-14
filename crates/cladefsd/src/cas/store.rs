@@ -2296,7 +2296,8 @@ async fn append_cache(
     let at = current.end;
     let stored = record.stored_at(at);
     let bytes = record.encode();
-    let written = direct::aio::write_at(&current.file, &mut current.tail, &bytes, current.end).await;
+    let written =
+        direct::aio::write_at(&current.file, &mut current.tail, &bytes, current.end).await;
     if let Err(err) = written {
         log::error!(
             "cladefsd: CAS: appending to {}: {err}: closing it at its last whole blob",

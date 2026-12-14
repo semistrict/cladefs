@@ -452,9 +452,8 @@ pub async fn read<B: Bucket>(
 
 /// Upper bounds for host-wide object-storage upload PUT duration histograms, in seconds
 /// (board 17254).
-pub const UPLOAD_PUT_DURATION_BOUNDS_SECS: [f64; 14] = [
-    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
-];
+pub const UPLOAD_PUT_DURATION_BOUNDS_SECS: [f64; 14] =
+    [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
 
 /// Upper bounds for host-wide object-storage upload PUT payload size histograms, in bytes
 /// (4 KiB through 128 MiB; board 17254).
