@@ -61,7 +61,9 @@ VARIABLES
     didPartialDiscard,
     didRevokeDuringCommit,
     didReclaimRefault,
-    didRevokeDuringFault
+    didRevokeDuringFault,
+    didUnmapEnd,
+    didUnmapEndCommit
 
 hwVars == <<pte, arenaLive, pageData, diskData>>
 trackerVars == <<stateTbl, revoked, trackedArena, trackedPrivate, reclaiming, pinned, inRead>>
@@ -70,7 +72,8 @@ opVars == <<faultPc, commitPc, commitSub, commitSnap, pendingDirty, mustBeDurabl
 errVars == <<segfault, uaf, confirmedAfterRevoke, reclaimedWhilePinned,
              reclaimedWhileDirty, lostDirty>>
 witVars == <<didFaultRead, didCowWrite, didTransientRetry, didPartialDiscard,
-             didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault>>
+             didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault,
+             didUnmapEnd, didUnmapEndCommit>>
 vars == <<hwVars, trackerVars, opVars, errVars, witVars>>
 
 AllMapped == \A s \in Sub : stateTbl[s] # 0
@@ -115,6 +118,8 @@ Init ==
     /\ didRevokeDuringCommit = FALSE
     /\ didReclaimRefault = FALSE
     /\ didRevokeDuringFault = FALSE
+    /\ didUnmapEnd = FALSE
+    /\ didUnmapEndCommit = FALSE
 
 \* ---------------------------------------------------------------------------
 \* Demand fault: begin_fault -> STAGE_MAP -> publish_mapped_pages (or anon zero)
@@ -122,6 +127,7 @@ Init ==
 
 BeginFault ==
     /\ faultPc = "idle"
+    /\ reclaimPc = "idle"
     /\ ~revoked
     /\ ~AllMapped
     /\ faultPc' = "ipc"
@@ -172,7 +178,8 @@ FinishFaultPublish ==
                    commitPc, commitSub, commitSnap, pendingDirty, mustBeDurable,
                    hadTransientErr, discardPc, reclaimPc, reclaimDidOnce,
                    errVars, didFaultRead, didCowWrite, didTransientRetry,
-                   didPartialDiscard, didRevokeDuringCommit>>
+                   didPartialDiscard, didRevokeDuringCommit,
+                   didUnmapEnd, didUnmapEndCommit>>
 
 \* ---------------------------------------------------------------------------
 \* Concurrent host reader (`try_read_mapped_slice`)
@@ -191,7 +198,8 @@ StartHostRead ==
                    confirmedAfterRevoke, reclaimedWhilePinned,
                    reclaimedWhileDirty, lostDirty,
                    didCowWrite, didTransientRetry, didPartialDiscard,
-                   didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault>>
+                   didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault,
+                   didUnmapEnd, didUnmapEndCommit>>
 
 EndHostRead ==
     /\ inRead
@@ -243,7 +251,8 @@ GuestWrite(s) ==
                    segfault, confirmedAfterRevoke, reclaimedWhilePinned,
                    reclaimedWhileDirty, lostDirty,
                    didFaultRead, didTransientRetry, didPartialDiscard,
-                   didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault>>
+                   didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault,
+                   didUnmapEnd, didUnmapEndCommit>>
 
 \* ---------------------------------------------------------------------------
 \* Dirty commit (`drain_dirty` + `copy_commit_run` + write + `finish_commit_handoff`)
@@ -262,7 +271,7 @@ BeginCommit ==
                   /\ commitPc' = "written"
                   /\ UNCHANGED <<stateTbl, segfault, uaf>>
              ELSE \* Non-empty commit: rearm dirty slots 2 -> 1 and copy under stage_lock
-                  /\ IF ~revoked /\ PageBacked
+                  /\ IF ~revoked /\ (PageBacked \/ AllMapped)
                      THEN /\ stateTbl' = [s \in Sub |-> IF stateTbl[s] = 2 THEN 1 ELSE stateTbl[s]]
                           /\ pendingDirty' = {}
                           /\ commitSub' = dirtySet
@@ -318,15 +327,18 @@ FinishCommit ==
                /\ lostDirty' = (lostDirty \/
                     (\E s \in mustBeDurable :
                         stateTbl[s] # 2 /\ s \notin pendingDirty /\ diskData[s] # 2))
-               /\ trackedPrivate' = IF commitSub # {} /\ (~On("checkBackedOnCommitHandoff") \/ PageBacked)
+               /\ trackedPrivate' = IF commitSub # {} /\ (~On("checkBackedOnCommitHandoff") \/ PageBacked \/ AllMapped)
                                     THEN TRUE
                                     ELSE trackedPrivate
                /\ didTransientRetry' = (didTransientRetry \/
                     (hadTransientErr /\ commitSub # {} /\ ~revoked))
+               /\ didUnmapEndCommit' = (didUnmapEndCommit \/
+                    (didUnmapEnd /\ commitSub # {} /\ ~revoked))
                /\ UNCHANGED <<pendingDirty, didRevokeDuringCommit>>
           ELSE /\ pendingDirty' = pendingDirty \cup commitSub
                /\ didRevokeDuringCommit' = TRUE
-               /\ UNCHANGED <<confirmedAfterRevoke, lostDirty, trackedPrivate, didTransientRetry>>
+               /\ UNCHANGED <<confirmedAfterRevoke, lostDirty, trackedPrivate,
+                              didTransientRetry, didUnmapEndCommit>>
     /\ commitSub' = {}
     /\ commitPc' = "idle"
     /\ UNCHANGED <<hwVars, stateTbl, revoked, trackedArena, reclaiming, pinned,
@@ -334,7 +346,7 @@ FinishCommit ==
                    discardPc, reclaimPc, reclaimDidOnce, segfault, uaf,
                    reclaimedWhilePinned, reclaimedWhileDirty,
                    didFaultRead, didCowWrite, didPartialDiscard,
-                   didReclaimRefault, didRevokeDuringFault>>
+                   didReclaimRefault, didRevokeDuringFault, didUnmapEnd>>
 
 \* ---------------------------------------------------------------------------
 \* Partial-host-page discard (`discard_subpage_edge` on sub-page 1)
@@ -344,7 +356,6 @@ BeginPartialDiscard ==
     /\ discardPc = "idle"
     /\ commitPc = "idle"
     /\ ~revoked
-    /\ PageBacked
     /\ AllMapped
     /\ discardPc' = "quiesce"
     /\ UNCHANGED <<hwVars, trackerVars, faultPc, commitPc, commitSub, commitSnap,
@@ -353,7 +364,7 @@ BeginPartialDiscard ==
 
 FinishPartialDiscard ==
     /\ discardPc = "quiesce"
-    /\ IF ~revoked /\ PageBacked /\ AllMapped
+    /\ IF ~revoked /\ AllMapped
        THEN /\ segfault' = (segfault \/ pte = "none")
             /\ uaf' = (uaf \/ (pte = "arena" /\ ~arenaLive))
             /\ pte' = "private"
@@ -380,7 +391,8 @@ FinishPartialDiscard ==
                    reclaimDidOnce, confirmedAfterRevoke, reclaimedWhilePinned,
                    reclaimedWhileDirty, lostDirty,
                    didFaultRead, didCowWrite, didTransientRetry,
-                   didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault>>
+                   didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault,
+                   didUnmapEnd, didUnmapEndCommit>>
 
 \* ---------------------------------------------------------------------------
 \* Private-page reclaim (`reclaim_private_pages`)
@@ -388,6 +400,7 @@ FinishPartialDiscard ==
 
 BeginReclaim ==
     /\ reclaimPc = "idle"
+    /\ faultPc = "idle"
     /\ ~reclaimDidOnce
     /\ ~revoked
     /\ trackedPrivate
@@ -466,7 +479,71 @@ StageUnmapKeep ==
                    inRead, opVars, segfault, confirmedAfterRevoke,
                    reclaimedWhilePinned, reclaimedWhileDirty, lostDirty,
                    didFaultRead, didTransientRetry, didPartialDiscard,
-                   didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault>>
+                   didRevokeDuringCommit, didReclaimRefault, didRevokeDuringFault,
+                   didUnmapEnd, didUnmapEndCommit>>
+
+\* STAGE_UNMAP(Private::End): breaks COW in place (keeping RAM mapped and stateTbl non-zero)
+\* while clearing both `trackedArena` and `trackedPrivate` so a future `STAGE_MAP` may replace it.
+StageUnmapEnd ==
+    /\ ~revoked
+    /\ (trackedArena \/ trackedPrivate)
+    /\ IF trackedArena
+       THEN IF On("cowBreakBeforeUnmap")
+            THEN /\ pte' = "private"
+                 /\ arenaLive' = FALSE
+                 /\ uaf' = uaf
+            ELSE /\ arenaLive' = FALSE
+                 /\ uaf' = (uaf \/ pte = "arena")
+                 /\ UNCHANGED pte
+       ELSE UNCHANGED <<pte, arenaLive, uaf>>
+    /\ trackedArena' = FALSE
+    /\ trackedPrivate' = FALSE
+    /\ didUnmapEnd' = TRUE
+    /\ UNCHANGED <<pageData, diskData, stateTbl, revoked, reclaiming, pinned,
+                   inRead, opVars, segfault, confirmedAfterRevoke,
+                   reclaimedWhilePinned, reclaimedWhileDirty, lostDirty,
+                   didFaultRead, didCowWrite, didTransientRetry,
+                   didPartialDiscard, didRevokeDuringCommit,
+                   didReclaimRefault, didRevokeDuringFault, didUnmapEndCommit>>
+
+\* STAGE_REMAP(Private::End, Anew::Map): atomically unmaps then installs a fresh arena mapping
+\* under `stage_lock` (skipped if reclaiming; daemon only sends Private::End remap for clean/
+\* guest-initiated ranges, never clobbering uncommitted dirty guest pages).
+StageRemap ==
+    /\ ~revoked
+    /\ ~reclaiming
+    /\ ~AnyDirty
+    /\ arenaLive
+    /\ (trackedArena \/ trackedPrivate)
+    /\ pte' = "arena"
+    /\ pageData' = diskData
+    /\ trackedArena' = TRUE
+    /\ trackedPrivate' = FALSE
+    /\ UNCHANGED <<arenaLive, diskData, stateTbl, revoked, reclaiming, pinned,
+                   inRead, opVars, errVars, witVars>>
+
+\* Full-host-page discard (`discard_full_pages`): transitions the whole host page to PROT_NONE
+\* under `stage_lock` + `read_guard.write()` and drops dirty/pending state for the discarded page.
+FullDiscard ==
+    /\ ~revoked
+    /\ commitPc = "idle"
+    /\ discardPc = "idle"
+    /\ (PageBacked \/ AllMapped)
+    /\ (IF On("readGuardOnProtNone") THEN ~inRead ELSE TRUE)
+    /\ segfault' = (segfault \/ inRead)
+    /\ pte' = "none"
+    /\ pageData' = [s \in Sub |-> 0]
+    /\ diskData' = [s \in Sub |-> 0]
+    /\ stateTbl' = [s \in Sub |-> 0]
+    /\ trackedArena' = FALSE
+    /\ trackedPrivate' = FALSE
+    /\ reclaiming' = FALSE
+    /\ pendingDirty' = {}
+    /\ mustBeDurable' = {}
+    /\ UNCHANGED <<arenaLive, revoked, pinned, inRead, faultPc, commitPc,
+                   commitSub, commitSnap, hadTransientErr, discardPc,
+                   reclaimPc, reclaimDidOnce, uaf, confirmedAfterRevoke,
+                   reclaimedWhilePinned, reclaimedWhileDirty, lostDirty, witVars>>
 
 RevokeAll ==
     /\ ~revoked
@@ -504,6 +581,9 @@ Next ==
     \/ AbortReclaim
     \/ FinishReclaim
     \/ StageUnmapKeep
+    \/ StageUnmapEnd
+    \/ StageRemap
+    \/ FullDiscard
     \/ RevokeAll
 
 Spec == Init /\ [][Next]_vars
@@ -531,4 +611,5 @@ NoPartialDiscard == ~didPartialDiscard
 NoRevokeDuringCommit == ~didRevokeDuringCommit
 NoReclaimRefault == ~didReclaimRefault
 NoRevokeDuringFault == ~didRevokeDuringFault
+NoUnmapEndCommit == ~didUnmapEndCommit
 ===========================================================================

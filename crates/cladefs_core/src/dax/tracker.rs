@@ -850,7 +850,7 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         let first_hp = off / self.host_ps;
         let last_hp = (end - 1) / self.host_ps;
         for hp_idx in first_hp..=last_hp {
-            if !st.is_page_backed(hp_idx) {
+            if !st.is_page_backed(hp_idx) && !self.is_host_page_mapped(hp_idx * self.host_ps) {
                 return Err(revoked_err());
             }
         }
@@ -870,10 +870,12 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         for &off in disk_offs {
             let hp_idx = off / self.host_ps;
             if hp_idx != prev_hp {
-                // Only record `hp_idx` as private if it is still backed (arena-mapped or private):
-                // a concurrent reclaim or full-page discard may have transitioned it to PROT_NONE
-                // while disk I/O ran outside `stage_lock` (caught by `DaxRevocation.tla`).
-                if st.is_page_backed(hp_idx) {
+                // Only record `hp_idx` as private if it is still backed or mapped: a concurrent
+                // reclaim or full-page discard may have transitioned it to PROT_NONE while disk
+                // I/O ran outside `stage_lock` (caught by `DaxRevocation.tla`), while a page
+                // COW-broken by `STAGE_UNMAP(Private::End)` remains mapped in `state_table` and
+                // must be re-tracked as private for future reclaim.
+                if st.is_page_backed(hp_idx) || self.is_host_page_mapped(hp_idx * self.host_ps) {
                     st.insert_private(hp_idx);
                 }
                 prev_hp = hp_idx;
@@ -988,7 +990,7 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
             if !st.is_live_for_ops() || !*alive {
                 return Err(revoked_err());
             }
-            if !st.is_page_backed(hp_idx) || !self.is_host_page_mapped(hp) {
+            if !self.is_host_page_mapped(hp) {
                 return Ok(false);
             }
         }
@@ -1003,7 +1005,7 @@ impl<P: PageOps, S: PageStateTable> DaxWindowTracker<P, S> {
         if !st.is_live_for_ops() || !*alive {
             return Err(revoked_err());
         }
-        if !st.is_page_backed(hp_idx) || !self.is_host_page_mapped(hp) {
+        if !self.is_host_page_mapped(hp) {
             return Ok(false);
         }
         self.page_ops.zero_subpage(edge_start, edge_end)?;
@@ -1679,5 +1681,46 @@ mod tests {
         assert_eq!(tracker.publish_mapped_pages(0, 1).unwrap(), vec![false]);
         let mut buf = [0u8; 16];
         assert_eq!(tracker.try_read_mapped_slice(0, &mut buf).unwrap(), false);
+    }
+
+    /// Regression test for `STAGE_UNMAP(Private::End)` followed by dirty commit or partial-host-page
+    /// discard: `stage_unmap(Private::End)` breaks COW in place (keeping the page mapped in RAM and
+    /// `state_table` non-zero) while dropping `mapped_hps`/`private_hps` so a future `STAGE_MAP`
+    /// may replace it. Until unmapped to `PROT_NONE`, both `copy_commit_run` and
+    /// `discard_subpage_edge` must continue to operate on the live mapped page rather than failing
+    /// commits or silently skipping sub-page zeroing.
+    #[test]
+    fn stage_unmap_private_end_keeps_mapped_page_committable_and_discardable() {
+        let host_ps = 16384u64;
+        let guest_ps = 4096u64;
+        let disk_size = host_ps;
+        let pt = SoftwarePageTable::new(1, host_ps);
+        let phys = PhysLocation { arena: ArenaId(0), offset: 0 };
+        pt.seed_arena(phys, vec![0x66; host_ps as usize]);
+        let table = AtomicStateTable::new(disk_size, guest_ps);
+        let tracker =
+            DaxWindowTracker::new(pt.clone(), table.clone(), disk_size, disk_size, host_ps, false)
+                .unwrap();
+
+        tracker.stage_map(0, phys, host_ps).unwrap();
+        assert_eq!(tracker.publish_mapped_pages(0, 1).unwrap(), vec![true]);
+
+        // Guest writes dirty bytes to subpage 0, then daemon delivers STAGE_UNMAP(Private::End)
+        // and immediately recycles the arena slab.
+        pt.guest_write(0, &vec![0x99; guest_ps as usize]);
+        table.store(0, 2);
+        tracker.stage_unmap(0, host_ps, Private::End).unwrap();
+        pt.recycle_arena(phys);
+
+        // Commit capture MUST succeed on the still-mapped COW page (no spurious BrokenPipe).
+        let mut copy = vec![0u8; guest_ps as usize];
+        tracker.copy_commit_run(0, &mut copy).unwrap();
+        assert!(copy.iter().all(|&b| b == 0x99));
+
+        // Partial-host-page discard of subpage 1 MUST zero subpage 1 (not silently skip!).
+        assert!(tracker.discard_subpage_edge(guest_ps, 2 * guest_ps, || {}).unwrap());
+        let mut s1 = vec![0xffu8; guest_ps as usize];
+        assert!(tracker.try_read_mapped_slice(guest_ps, &mut s1).unwrap());
+        assert!(s1.iter().all(|&b| b == 0), "subpage 1 was not zeroed after Private::End");
     }
 }
