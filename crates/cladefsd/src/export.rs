@@ -473,8 +473,9 @@ async fn cleanup_resources(_daemon: &Arc<Daemon>, active: ActiveExport) {
     // Keep the reference through guest shutdown and DAX teardown.
     drop(export);
     // Wait for the per-export VM socket listener thread and every accepted connection to finish
-    // tearing down so their `Tenant` / `VersionReader` handles are released before `stop` returns
-    // (board 17360).
+    // tearing down so their `Tenant` / `VersionReader` handles and any mapped DAX pages are
+    // fully released before dropping `_version` or returning from `stop` (board 17360; during
+    // daemon drain, `stop_all` bounds this wait with `within`).
     #[cfg(not(madsim))]
     if let Some(vm_socket) = vm_socket {
         vm_socket.close_and_drain().await;

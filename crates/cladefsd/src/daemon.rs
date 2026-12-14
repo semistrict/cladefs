@@ -50,7 +50,8 @@ pub struct VmCellGrant {
 /// Guard for a per-VM cell-scoped Unix socket listener started by
 /// [`Daemon::serve_vm_socket_for_cell`], [`Daemon::serve_vm_socket_for_cells`], or
 /// [`Daemon::serve_vm_socket_for_version`]. Dropping stops accepting new connections, unlinks the
-/// socket path, and joins the listener thread.
+/// socket path, and joins the listener thread (drop off Tokio worker threads, e.g. via
+/// `spawn_blocking`).
 #[cfg(not(madsim))]
 pub struct VmSocketGuard {
     daemon: Arc<Daemon>,
@@ -82,18 +83,21 @@ impl VmSocketGuard {
     /// Stops accepting new connections, unlinks the socket, joins the listener thread (dropping
     /// its [`server::Tenant`] and any pinned [`cladefs_core::read_only::VersionReader`]), and
     /// signals and drains every connection previously accepted on this socket (board 17360).
-    pub(crate) async fn close_and_drain(mut self) {
-        let daemon = Arc::clone(&self.daemon);
-        let stop = Arc::clone(&self.stop);
-        let socket = self.socket.take();
-        let handle = self.listener_thread.take();
+    pub(crate) async fn close_and_drain(self) {
+        server::stop_listener(&self.daemon, &self.stop);
         let connections = Arc::clone(&self.connections);
-        // Teardown cannot propagate a blocking-pool error; `stop_and_unlink` is infallible.
-        let _ = cells::blocking(move || {
-            Self::stop_and_unlink(&daemon, &stop, socket, handle);
+        // Move `self` into the blocking task so `VmSocketGuard::drop` unlinks the socket and joins
+        // the listener thread off Tokio workers; even if the blocking pool rejects the closure
+        // during runtime shutdown, dropping the closure still runs `Drop` so the listener is never
+        // detached or left accepting.
+        if let Err(err) = cells::blocking(move || {
+            drop(self);
             Ok(())
         })
-        .await;
+        .await
+        {
+            log::warn!("cladefsd: closing VM socket off-runtime failed ({err}); dropped inline");
+        }
         // Once the listener thread has exited, no new connections can be accepted or tracked.
         connections.close_and_drain().await;
     }

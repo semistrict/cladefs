@@ -1512,6 +1512,11 @@ async fn run_connection(
                     went.await
                 }
                 () = scoped_closing => {
+                    // `VmSocketGuard::close_and_drain` runs only after `Export::stop` and
+                    // `drop(export)` have already cleanly unmounted, flushed, and stopped the
+                    // export helper (or on failed startup). Shut down immediately without the
+                    // daemon-drain unmap handshake; `Peer::gone(connection.reaches_pages())`
+                    // below still waits for any mapped peer to exit before freeing memory.
                     connection.closing.store(true, Ordering::Release);
                     peer.sender.shutdown();
                     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
