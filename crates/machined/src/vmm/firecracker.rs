@@ -40,6 +40,7 @@ use crate::vmm::cgroup::VmCgroup;
 use crate::vmm::cpu_template::{self, CpuTemplate, FirecrackerCpuConfig, HostCpu};
 use crate::vmm::fc_http;
 use crate::vmm::jail::{self, CallerSocketGrant, JailSpawnPlan, VmJail};
+use crate::vmm::kvm_mmu;
 use crate::vmm::net_linux::LinuxNetwork;
 use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, SnapshotReply, StartContext};
 
@@ -924,6 +925,12 @@ impl Vm {
         let pmem_size_mib = dax_bytes >> 20;
         let mem_mib = u64::from(plan.mem_size_mib);
         let memory_bytes = mem_mib.saturating_mul(1 << 20);
+        // checks::plan counted the windows it left to the cells' capacity as their least.
+        checks::guest_ram_holds_windows(
+            memory_bytes,
+            std::iter::once(dax_bytes).chain(resolved_extras.iter().map(|&(_, _, win)| win)),
+        )?;
+        kvm_mmu::check_windows(total_dax_bytes)?;
 
         jail::require_isolation_privileges()?;
 
@@ -1748,6 +1755,17 @@ impl Vm {
                 jail::JAIL_CLADEFS_SOCK,
                 has_network,
                 tap_name.as_deref(),
+            )?;
+            // The host the snapshot came from let its windows in; this one's KVM may not have
+            // (board 17371). Firecracker registered their memslots as it loaded them: refusing
+            // now frees what that allocated as the VM is killed.
+            kvm_mmu::check_windows(
+                restored_cfg
+                    .extra_disks
+                    .iter()
+                    .map(|d| d.dax_window_bytes)
+                    .sum::<u64>()
+                    .saturating_add(restored_cfg.root_dax_window_bytes),
             )?;
 
             if restore.resume {
