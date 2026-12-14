@@ -1325,10 +1325,14 @@ matching `insecure_disable_mtls` on all hosts):
      uploader finishes uploading local commits to object storage, checkpoints if due, clears
      `Record::wal = None`, and stops.
    - under `[daemon].drain_mode = "wal"` (hosts with durable, reattachable EBS/PVC WAL volumes),
-     accepted commits are synced to the POSIX WAL / local storage, uploaders stop cleanly without
-     waiting for object storage, `Record::wal` stays attached, remaining un-uploaded cells/bytes
-     are logged, and each WAL closes cleanly releasing `wal.lock`. On restart, foreground opens
-     adopt recovered cells cleanly without waiting for background cold uploads to finish.
+     `FSYNC_LEVEL_WAL` cells' accepted commits are synced to the POSIX WAL / local storage, their
+     uploaders stop cleanly without waiting for object storage, `Record::wal` stays attached
+     (fencing another host's take), remaining un-uploaded cells/bytes are logged, and each WAL
+     closes cleanly releasing `wal.lock`. On restart, foreground opens adopt recovered cells
+     cleanly without waiting for background cold uploads to finish. `FSYNC_LEVEL_ORDERED` cells
+     have no `Record::wal` to fence another host's take, so they drain as under `"bucket"`:
+     their uploaders finish uploading before the drain completes, and a bucket outage that
+     outlasts `drain_secs` fails the drain (exit `1`) rather than abandon them.
    - Clean completion logs `"drained in ...: every store closed"` and exits `0`. Timeout logs what
      remained and exits `1` (local commits remain on disk and are uploaded on next open).
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`,

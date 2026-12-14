@@ -627,12 +627,15 @@ impl OpenCell {
             evidence.close().await;
         }
         fail::fail_point!("open_cell::closing");
+        // Asked before its uploader goes: an `Fsync::Wal` cell's close, in a `DrainMode::Wal`
+        // drain, is the last of what keeps its commits not uploaded (board 17370).
+        let wal_drains = self.wal_drains();
         if let Some(uploader) = self.uploader.take() {
             uploader.close().await;
         }
         if let Err(err) = self.local.close().await {
             log::error!("cladefs: closing an extent store: {err:#}");
-            if self.host.local().wal_draining() {
+            if wal_drains {
                 self.host.local().record_wal_drain_failure(format!(
                     "closing extent store for cell {} failed: {err:#}",
                     self.cell()
@@ -1847,6 +1850,14 @@ impl OpenCell {
     /// completing asynchronously as `Ordered`.
     pub fn waits_for_wal(&self) -> bool {
         self.uploader.as_ref().is_some_and(|uploader| uploader.waits_for_wal())
+    }
+
+    /// Whether its host's `DrainMode::Wal` shutdown leaves what it hasn't uploaded on its durable
+    /// volume rather than upload it (`local_cell::upload::Uploader::wal_drains`, boards 17273,
+    /// 17370): an `Fsync::Wal` cell's, whose head's `Record::wal` fences another host's taking;
+    /// never an `Fsync::Ordered` cell's, which uploads before the drain is done.
+    pub fn wal_drains(&self) -> bool {
+        self.uploader.as_ref().is_some_and(|uploader| uploader.wal_drains())
     }
 
     /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.

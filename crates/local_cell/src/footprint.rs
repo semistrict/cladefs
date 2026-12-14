@@ -182,6 +182,21 @@ impl Footprint {
         self.counted(&charging, |_| {});
     }
 
+    /// Whether its cell is past its fair share of its disk, as it is under pressure (board 17374):
+    /// its tenant's share by weight, which the governor gives its allotment as the pressure begins
+    /// and past which its writes are refused ([`DiskFull::Share`]); or, in no allotment with a
+    /// share, an equal part of what the disk allows its cells, per cell open on it. A cell past it
+    /// has its commits wait for its uploads (`upload::Shared::pressed`), a tenant within it
+    /// committing on beside it.
+    pub fn over_share(&self) -> bool {
+        if let Some(allotment) = self.allotment()
+            && let Some(share) = allotment.share()
+        {
+            return allotment.charged() > share;
+        }
+        self.disk.as_ref().is_some_and(|disk| self.charged() > cell_part(disk))
+    }
+
     /// The allotment it is in, if any is.
     pub fn allotment(&self) -> Option<Arc<Allotment>> {
         self.charging.lock().unwrap().allotment.clone()
@@ -1183,6 +1198,15 @@ pub enum DiskFull {
     /// Its tenant's share by weight of its disk, under pressure.
     #[error("its tenant's share of its disk under pressure")]
     Share,
+}
+
+/// An equal part, per cell open on `disk`, of what it allows its cells: its allowance but what its
+/// non-evictable CAS packs and its POSIX WAL segments hold ([`Footprint::over_share`]).
+fn cell_part(disk: &HostDisk) -> u64 {
+    let allowed = (disk.effective_allowance())
+        .saturating_sub(disk.cas_pinned.get())
+        .saturating_sub(disk.wal.get());
+    allowed / disk.cells.cells().max(1)
 }
 
 /// Whether `disk` has no room for what is pledged on it: its cells' bytes, reserves and pledges,

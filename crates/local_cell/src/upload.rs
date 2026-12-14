@@ -603,8 +603,9 @@ impl Default for Options {
             upload_closed: true,
             // Board 17329: do not stall `Fsync::Ordered` guest `fsync`s behind an arbitrary
             // commit-count or 1 GiB S3 backlog cap while the local disk has headroom; `within_lag`
-            // governs backpressure by `HostDisk::under_pressure()` (and still honors any explicit
-            // finite `max_lag` / `max_lag_bytes` override set by callers/tests).
+            // governs backpressure by the cell's share of a disk under pressure (board 17374,
+            // `Shared::pressed`), and still honors any explicit finite `max_lag` /
+            // `max_lag_bytes` override set by callers/tests.
             max_lag: u64::MAX,
             max_lag_bytes: u64::MAX,
             cache: None,
@@ -1905,14 +1906,23 @@ impl VersionSource {
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
 /// uploaded, and of them those past the lag bound, which a stall over the bound waits on alone,
 /// the commits not uploaded and the oldest's age, which a slow upload shows (TASK-92.52).
-fn stalled(pending: u64, max: u64, commits: u64, oldest: Option<Duration>) -> String {
+fn stalled(
+    pending: u64,
+    max: u64,
+    pressed: bool,
+    commits: u64,
+    oldest: Option<Duration>,
+) -> String {
     let oldest = oldest.map_or("none seen yet".to_owned(), |age| {
         format!("the oldest seen {} ms ago", age.as_millis())
     });
+    let bound = match pressed {
+        true => "past its share of a disk under pressure".to_owned(),
+        false => format!("{} past the lag bound of {max}", pending.saturating_sub(max)),
+    };
     format!(
-        "cladefs: commits wait for object storage: {pending} bytes not uploaded, {} past the lag \
-         bound of {max}; {commits} commits not uploaded, {oldest}",
-        pending.saturating_sub(max)
+        "cladefs: commits wait for object storage: {pending} bytes not uploaded, {bound}; \
+         {commits} commits not uploaded, {oldest}"
     )
 }
 
@@ -2801,6 +2811,13 @@ impl<D: Dir> Uploader<D> {
         self.shared.waits_for_wal()
     }
 
+    /// Whether its host's `DrainMode::Wal` shutdown stops it without uploading
+    /// ([`Shared::wal_drains`], boards 17273, 17370): an `Fsync::Wal` cell's, never an
+    /// `Fsync::Ordered` cell's.
+    pub fn wal_drains(&self) -> bool {
+        self.shared.wal_drains()
+    }
+
     /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.
     pub fn wal_id(&self) -> Option<[u8; 16]> {
         self.shared
@@ -3137,6 +3154,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.wal_active.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether its host's `DrainMode::Wal` shutdown stops this uploader at once, leaving what it
+    /// hasn't uploaded in its cell directory on the durable volume (board 17273): only a cell
+    /// whose commits wait for that volume ([`Shared::waits_for_wal`]), whose head's `Record::wal`
+    /// fences another host's taking and whose restart here uploads them. An `Fsync::Ordered`
+    /// cell's commits nothing fences: it uploads them first, as every cell does in a
+    /// `DrainMode::Bucket` drain, or the drain fails (board 17370).
+    pub(crate) fn wal_drains(&self) -> bool {
+        self.waits_for_wal() && self.host.as_ref().is_some_and(|host| host.wal_draining())
+    }
+
     /// Durable volume UUIDv7 advertised to bucket `head::take` / `check_takeable_for` when a
     /// [`crate::wal_volume::WalVolume`] is bound to this cell.
     fn explicit_wal_id(&self) -> Option<[u8; 16]> {
@@ -3202,7 +3229,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // A clock gone back: no age to say.
             let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
             let max = self.options.max_lag_bytes;
-            log::warn!("{}", stalled(pending, max, commits, oldest));
+            log::warn!("{}", stalled(pending, max, self.pressed(), commits, oldest));
         }
         drop(progress);
         self.wake.notify_one();
@@ -3242,13 +3269,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ///
     /// Both `Fsync::Wal` (board 17272) and default `Fsync::Ordered` (board 17329, where
     /// `Options::default()` leaves `max_lag` and `max_lag_bytes` unbounded) govern upload-backlog
-    /// backpressure by actual local disk headroom (`HostDisk::under_pressure()`), stalling only
-    /// when the local disk is under pressure while un-uploaded local segments remain (or when a
-    /// non-WAL caller explicitly configures finite `max_lag` / `max_lag_bytes`).
+    /// backpressure by actual local disk headroom, stalling only while un-uploaded local segments
+    /// remain and the cell is past its fair share of a disk under pressure ([`Shared::pressed`]),
+    /// or when a non-WAL caller explicitly configures finite `max_lag` / `max_lag_bytes`.
     fn within_lag(&self, acknowledged: u64, epoch: u64) -> Result<bool, Failure> {
-        let pressured =
-            crate::dir::Dir::disk(self.cell().dir()).is_some_and(|disk| disk.under_pressure());
-        if pressured {
+        if self.pressed() {
             let local_last = self
                 .cell()
                 .last_commit()
@@ -3262,6 +3287,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let max_bytes = self.options.max_lag_bytes;
         Ok(acknowledged >= epoch && self.cell().wal_bytes()? <= max_bytes)
+    }
+
+    /// Whether its cell's disk is under pressure and the cell past its fair share of it
+    /// ([`crate::footprint::Footprint::over_share`], board 17374): what has its commits wait for
+    /// its uploads. One disk's pressure is every cell's on it, the noisy tenant's backlog that
+    /// caused it and its neighbours' alike; its share is its own, so that the tenant filling the
+    /// disk waits, and a tenant within its share commits on. A directory no footprint counts has
+    /// no share: its cell waits on its disk's pressure alone.
+    fn pressed(&self) -> bool {
+        let dir = self.cell().dir();
+        let Some(disk) = crate::dir::Dir::disk(dir) else { return false };
+        disk.under_pressure()
+            && crate::dir::Dir::footprint(dir).is_none_or(|footprint| footprint.over_share())
     }
 
     /// cladefs: what `waiting` finds in `progress`: done, or failed, or, if nothing yet, `None`
@@ -3653,7 +3691,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if failed {
                 return;
             }
-            let wal_drain = self.host.as_ref().is_some_and(|h| h.wal_draining());
+            let wal_drain = self.wal_drains();
             // cladefs: stopping relocates nothing more, which keeps a drain short (doc-27): what a
             // round under way committed, the write-ahead log keeps. Also stop unbounded local
             // framing retries so graceful shutdown cannot stall behind a full disk.
@@ -3661,9 +3699,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 self.abort_round();
                 self.cell().stop_framing_retries();
             }
-            // Cut short (TASK-216) or `DrainMode::Wal` shutdown (board 17273): stop immediately
-            // without waiting on object storage or detaching `Record::wal`, leaving un-uploaded
-            // commits durable directly in `cell_dir` on EBS/PVC for the next opening.
+            // Cut short (TASK-216) or an `Fsync::Wal` cell's `DrainMode::Wal` shutdown (board
+            // 17273, board 17370): stop immediately without waiting on object storage or
+            // detaching `Record::wal`, leaving un-uploaded commits durable directly in `cell_dir`
+            // on EBS/PVC for the next opening.
             if stop && (cut || wal_drain) {
                 drop(wal_detach_work);
                 if wal_drain && !cut && self.cell().flush_pending() {
@@ -5439,16 +5478,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// Writes `writer`'s clean-shutdown checkpoint, unless the uploader is cut short
-    /// ([`Uploader::cut_short`]) or enters `DrainMode::Wal` shutdown first (`Err(())` then), so a
-    /// slow checkpoint PUT never stalls a foreground VM waiting to reopen the cell or a fast WAL
-    /// shutdown.
+    /// ([`Uploader::cut_short`]) or its cell enters `DrainMode::Wal` shutdown first
+    /// ([`Shared::wal_drains`]; `Err(())` then), so a slow checkpoint PUT never stalls a
+    /// foreground VM waiting to reopen the cell or a fast WAL shutdown.
     async fn checkpoint_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
         let mut checkpointing = std::pin::pin!(writer.checkpoint());
         let mut wal_drain_rx = self.host.as_ref().map(|h| h.wal_drain_rx());
         loop {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
-            if self.progress().cut || self.host.as_ref().is_some_and(|h| h.wal_draining()) {
+            if self.progress().cut || self.wal_drains() {
                 return Err(());
             }
             let drain_changed = async {
