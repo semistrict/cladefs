@@ -2577,22 +2577,27 @@ mod tests {
             async move { noisy.commit_ordered(Some(b"noisy-34")).await }
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        while noisy.uploader().unwrap().stalls() == 0 {
-            assert!(tokio::time::Instant::now() < deadline, "the noisy tenant never waited");
+        while noisy.uploader().unwrap().stalls() == 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let noisy_stalls = noisy.uploader().unwrap().stalls();
 
         // The quiet tenant writes and commits on, never waiting for its uploads.
         write(&quiet, 3, &pattern(3, BLOCK)).await;
         let committed =
             tokio::time::timeout(Duration::from_secs(30), quiet.commit_ordered(Some(b"quiet-3")))
                 .await;
-        assert!(matches!(committed, Ok(Ok(_))), "the quiet tenant's commit: {committed:?}");
-        assert_eq!(quiet.uploader().unwrap().stalls(), 0, "the quiet tenant waited");
-        assert!(!waiting.is_finished(), "the noisy tenant's commit went past its share");
-
-        // The bucket back, the noisy tenant's uploads land and its commit is done.
+        let (quiet_stalls, noisy_done) =
+            (quiet.uploader().unwrap().stalls(), waiting.is_finished());
+        // The bucket back before anything is asserted: a cell dropped with commits not uploaded
+        // waits for their upload, which would hang a failing test rather than fail it.
         gated.shut.store(false, Relaxed);
+        assert!(matches!(committed, Ok(Ok(_))), "the quiet tenant's commit: {committed:?}");
+        assert!(noisy_stalls > 0, "the noisy tenant never waited");
+        assert_eq!(quiet_stalls, 0, "the quiet tenant waited");
+        assert!(!noisy_done, "the noisy tenant's commit went past its share");
+
+        // The noisy tenant's uploads land and its commit is done.
         waiting.await.unwrap().unwrap();
         disk.govern(u64::MAX, 0, false);
         // Every commit of each acknowledged by the bucket (the host's keys its own, which
