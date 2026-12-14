@@ -2778,7 +2778,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     restarts.settled().await;
     for node in &nodes {
         if handle.is_exit(node.id()) {
-            node_local::restart(node.id()).await;
+            restart_host(node.id()).await;
         }
     }
     let healing = manager.spawn(async move {
