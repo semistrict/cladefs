@@ -106,6 +106,9 @@ struct Objects {
     bytes: BTreeMap<&'static str, u64>,
     /// What it answers every request, if it is told to answer them all so (board 5861).
     answer: Option<StatusCode>,
+    /// Optional one-shot `(status, S3 XML error code)` injected on the next `UploadPart` request
+    /// (board 17253).
+    next_part_error: Option<(StatusCode, String)>,
     /// The bytes of objects its GETs served, each GET's object and range, whole or bounded (a
     /// suffix, an object's tail, left out), in order, if it is told to keep them (board 16968).
     reads: Option<Vec<(String, std::ops::Range<u64>)>>,
@@ -265,6 +268,14 @@ impl S3Server {
         let answer = answer.map(|answer| StatusCode::from_u16(answer).unwrap());
         let objects = self.objects.as_ref().expect("a server of its own");
         objects.lock().unwrap().answer = answer;
+    }
+
+    /// Injects a one-shot S3 XML error response `(status, <Error><Code>code</Code></Error>)` on
+    /// the next `UploadPart` request (board 17253).
+    pub fn fail_next_upload_part(&self, status: u16, code: &str) {
+        let status = StatusCode::from_u16(status).unwrap();
+        let objects = self.objects.as_ref().expect("a server of its own");
+        objects.lock().unwrap().next_part_error = Some((status, code.to_owned()));
     }
 
     /// Its bucket's objects, through cladefs's client, as a host reaches S3: for other crates'
@@ -630,10 +641,24 @@ async fn serve(
                 objects.count("put-part");
                 objects.count_bytes("put", body.len());
                 objects.count_bytes("put-part", body.len());
+                if let Some((code_status, xml_code)) = objects.next_part_error.take() {
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{xml_code}</Code></Error>"
+                    );
+                    return Response::builder()
+                        .status(code_status)
+                        .body(Full::new(Bytes::from(xml)))
+                        .unwrap();
+                }
                 objects.versions += 1;
                 let e_tag = format!("\"p{}\"", objects.versions);
                 let Some(upload) = objects.uploads.get_mut(upload_id.as_ref()) else {
-                    return status(StatusCode::NOT_FOUND);
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Full::new(Bytes::from_static(
+                            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchUpload</Code></Error>",
+                        )))
+                        .unwrap();
                 };
                 if upload.key != key {
                     return status(StatusCode::NOT_FOUND);

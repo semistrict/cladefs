@@ -1586,6 +1586,23 @@ impl Drop for RunningUploader {
     }
 }
 
+/// Upgrades `stop_token` to a strong `Arc<RunningUploader>` for the duration of an offloaded
+/// `Body::read` closure so `Stopped` / `Uploader::close` / `DirHold` release cannot complete while
+/// a detached `spawn_blocking` thread is still reading local cell files or seeding `part-cache`
+/// (board 17253). Stored as `Weak` inside `Body` so unread queued bodies never form a reference
+/// cycle with `Writer::pending`.
+fn hold_running_for_body(
+    stop_token: &Option<std::sync::Weak<RunningUploader>>,
+) -> std::io::Result<Option<Arc<RunningUploader>>> {
+    match stop_token {
+        Some(weak) => match weak.upgrade() {
+            Some(running) => Ok(Some(running)),
+            None => Err(std::io::Error::other("the uploader stopped")),
+        },
+        None => Ok(None),
+    }
+}
+
 /// Wraps the main uploader task so `future` drops before abnormal-exit notification (`aborted`) and
 /// before `_running` drops its `Arc<RunningUploader>` (board 14867, reviews 261/264/266).
 struct Guarded<D: Dir> {
@@ -5885,6 +5902,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             own_keys.len(),
                         )));
                     }
+                    let stop_token = self.stop_token.get().cloned();
                     let (own, size) = blocking(|| -> Result<_, Failure> {
                         let own = closed
                             .own
@@ -5892,7 +5910,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             .zip(own_keys)
                             .map(|(own, key)| {
                                 let reader = own.clone();
-                                let body = Body::new(own.size, move || blocking(|| reader.bytes()));
+                                let stop_token = stop_token.clone();
+                                let body = Body::new(own.size, move || {
+                                    let _running = hold_running_for_body(&stop_token)?;
+                                    blocking(|| reader.bytes())
+                                });
                                 Ok((key, body))
                             })
                             .collect::<Result<_, Failure>>()?;
@@ -5906,6 +5928,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     let seed_cache = if need_seed { cache.clone() } else { None };
                     let closed = Arc::new(closed);
                     let body = Body::new(size, move || {
+                        let _running = hold_running_for_body(&stop_token)?;
                         blocking(|| {
                             let bytes = closed.bytes()?;
                             if let Some(cache) = &seed_cache
@@ -5995,6 +6018,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     let secret = Arc::clone(&enc_secret);
                     let seed_cache = cache.clone();
                     let format = framing.format;
+                    let stop_token = self.stop_token.get().cloned();
                     // Reserve full peak RAM without pre-budget allocation (H5):
                     // - allocation-free upper bound on `Footer::encode` (256B fixed headers/lens +
                     //   exact per-entry bincode bounds) × 4 for concurrent footer clone, serialized
@@ -6025,6 +6049,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         .saturating_add(part_working)
                         .saturating_add(64 << 10);
                     Body::new(budget_len, move || {
+                        let _running = hold_running_for_body(&stop_token)?;
                         blocking(|| {
                             let ring_view = ring.of(cell_id.id);
                             let mut seg_parts: Vec<Option<extent_frame::Parts>> =
@@ -6207,12 +6232,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 let own_locs: Vec<(extent_device::ExtentId, extent_frame::segment::Location)> =
                     footer.own(paths).collect();
+                let own_stop_token = self.stop_token.get().cloned();
                 let own_bodies: Vec<(String, Body)> = own_locs
                     .iter()
                     .zip(surviving_own_readers)
                     .map(|((_, loc), reader)| {
                         let size = reader.size;
-                        let body = Body::new(size, move || blocking(|| reader.bytes()));
+                        let stop_token = own_stop_token.clone();
+                        let body = Body::new(size, move || {
+                            let _running = hold_running_for_body(&stop_token)?;
+                            blocking(|| reader.bytes())
+                        });
                         (loc.key.to_string(), body)
                     })
                     .collect();

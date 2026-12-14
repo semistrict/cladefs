@@ -112,9 +112,12 @@ pub(super) async fn boot_embedded_with_vars(
         cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
             .map_err(anyhow::Error::msg)?;
     } else {
+        // Clamp physical host RAM to cgroup v2 `memory.max` when governed so non-evictable upload
+        // buffers stay proportional to the container/slice limit (board 17253).
+        let effective_memory = if governed { crate::governor::limit(memory) } else { memory };
         cladefs_core::bucket::set_default_upload_memory_on(
             &daemon.host,
-            local_cell::upload::default_upload_memory_for(memory),
+            local_cell::upload::default_upload_memory_for(effective_memory),
         );
     }
 

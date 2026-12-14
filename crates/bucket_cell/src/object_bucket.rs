@@ -139,6 +139,7 @@ pub(crate) enum FileCreate {
         s3_express: bool,
         skip_signature: bool,
         multipart: S3MultipartConfig,
+        faults: Option<Arc<crate::faults::Faults>>,
     },
     /// Local file bucket, staged and atomically hard-linked under the directory flock.
     Local(crate::local::Local),
@@ -1603,6 +1604,23 @@ pub(crate) fn reach<V: AsRef<str>>(
                 FileCreate::Gcs { gcs, faults: _ } => {
                     FileCreate::Gcs { gcs, faults: Some(faults.clone()) }
                 }
+                FileCreate::HttpS3 {
+                    s3,
+                    client,
+                    region,
+                    s3_express,
+                    skip_signature,
+                    multipart,
+                    faults: _,
+                } => FileCreate::HttpS3 {
+                    s3,
+                    client,
+                    region,
+                    s3_express,
+                    skip_signature,
+                    multipart,
+                    faults: Some(faults.clone()),
+                },
                 other => other,
             };
             (Arc::new(crate::faults::Faulty::new(backend, faults)), no_retry, pages, file_create)
@@ -1902,6 +1920,7 @@ fn cloud<V: AsRef<str>>(
                             S3_MULTIPART_MAX_PARTS_IN_FLIGHT,
                         )),
                     },
+                    faults: None,
                 };
                 (
                     backend,
@@ -2251,9 +2270,18 @@ fn failure_of(source: &(dyn std::error::Error + 'static)) -> Error {
 fn refusal_of(source: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
     let mut cause = Some(source);
     while let Some(error) = cause {
-        if let Some(status) =
-            error.downcast_ref::<S3HttpError>().map(|err| err.status).or_else(|| http_status(error))
-        {
+        if let Some(err) = error.downcast_ref::<S3HttpError>() {
+            if err.retryable {
+                return None;
+            }
+            let passes = [408, 409, 416, 429].contains(&err.status);
+            return match err.status {
+                401 | 403 => Some(Refusal::Denied),
+                400..=499 if !passes => Some(Refusal::Request),
+                _ => None,
+            };
+        }
+        if let Some(status) = http_status(error) {
             let passes = [408, 409, 416, 429].contains(&status);
             return match status {
                 401 | 403 => Some(Refusal::Denied),
@@ -2729,20 +2757,39 @@ impl ObjectBucket {
                     Err(err) => Err(err),
                 }
             }
-            FileCreate::HttpS3 { s3, client, region, s3_express, skip_signature, multipart } => {
-                s3_multipart_create(
-                    s3,
-                    client,
-                    region,
-                    *s3_express,
-                    *skip_signature,
-                    multipart,
-                    &path,
-                    file,
-                    size,
-                    expected_sha256,
-                )
-                .await
+            FileCreate::HttpS3 {
+                s3,
+                client,
+                region,
+                s3_express,
+                skip_signature,
+                multipart,
+                faults,
+            } => {
+                let admit = match faults {
+                    Some(faults) => crate::faults::admit(faults, crate::faults::Op::Write, size)
+                        .await
+                        .map(|_| ()),
+                    None => Ok(()),
+                };
+                match admit {
+                    Ok(()) => {
+                        s3_multipart_create(
+                            s3,
+                            client,
+                            region,
+                            *s3_express,
+                            *skip_signature,
+                            multipart,
+                            &path,
+                            file,
+                            size,
+                            expected_sha256,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
             }
             FileCreate::InProcess => {
                 in_process_put_file_create(
@@ -2845,22 +2892,34 @@ impl ObjectBucket {
                     s3_express,
                     skip_signature,
                     multipart,
+                    faults,
                 } if allow_multipart
                     && matches!(options.mode, object_store::PutMode::Create)
                     && bytes.len() >= S3_MULTIPART_THRESHOLD
                     && !multipart.ssec_configured =>
                 {
-                    s3_multipart_bytes_create(
-                        s3,
-                        client,
-                        region,
-                        *s3_express,
-                        *skip_signature,
-                        multipart,
-                        &path,
-                        bytes,
-                    )
-                    .await
+                    let admit = match faults {
+                        Some(faults) => crate::faults::admit(faults, crate::faults::Op::Write, len)
+                            .await
+                            .map(|_| ()),
+                        None => Ok(()),
+                    };
+                    match admit {
+                        Ok(()) => {
+                            s3_multipart_bytes_create(
+                                s3,
+                                client,
+                                region,
+                                *s3_express,
+                                *skip_signature,
+                                multipart,
+                                &path,
+                                bytes,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 _ => backend.put_opts(&path, PutPayload::from(bytes), options).await,
             };
@@ -3515,11 +3574,14 @@ fn s3_object_url(bucket_endpoint: &str, path: &Path) -> object_store::Result<req
 }
 
 /// Typed non-2xx HTTP response from direct S3 multipart calls so [`refusal_of`] classifies
-/// 401/403/4xx/5xx identically to `object_store`'s retry client while [`failure_of`] still catches
-/// `ExpiredToken`/`TokenRefreshRequired`/`RequestExpired` for credential refresh (board 17253).
+/// 401/403/4xx/5xx identically to `object_store`'s retry client while keeping recoverable S3
+/// multipart errors (`404 NoSuchUpload`, `400 RequestTimeout`, `SlowDown`, `5xx`, `429`, `408`)
+/// retryable and letting [`failure_of`] catch `ExpiredToken`/`TokenRefreshRequired`/
+/// `RequestExpired` for credential refresh (board 17253).
 #[derive(Debug)]
 struct S3HttpError {
     status: u16,
+    retryable: bool,
     message: String,
 }
 
@@ -3531,25 +3593,52 @@ impl std::fmt::Display for S3HttpError {
 
 impl std::error::Error for S3HttpError {}
 
+fn s3_error_code(body: &str) -> Option<String> {
+    match parse_s3_xml_doc(body) {
+        Ok((root, children)) if root == "Error" => {
+            s3_xml_child(&children, "Code").map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+/// Whether an S3 `UploadPart` response error can succeed if retried on the SAME `upload_id`.
+/// AWS S3 returns HTTP 400 `RequestTimeout` (not 408) when a congested upload socket stalls.
+fn s3_is_retryable_part_error(status: reqwest::StatusCode, code: Option<&str>) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || matches!(
+            code,
+            Some("RequestTimeout" | "SlowDown" | "InternalError" | "ServiceUnavailable")
+        )
+}
+
+/// Whether an S3 multipart HTTP error should classify as retryable (`Error::Unavailable`, letting
+/// the outer `bucket::create` retry loop initiate a fresh multipart upload) rather than latching
+/// `Error::Refused`. Includes `404 NoSuchUpload` (incomplete multipart upload expired or store
+/// restarted mid-upload) in addition to per-part transient errors.
+fn s3_is_retryable_upload_error(status: reqwest::StatusCode, code: Option<&str>) -> bool {
+    s3_is_retryable_part_error(status, code)
+        || (status == reqwest::StatusCode::NOT_FOUND && code == Some("NoSuchUpload"))
+}
+
 fn s3_http_error(
     path: &Path,
     op: &str,
     status: reqwest::StatusCode,
     body: &str,
 ) -> object_store::Error {
+    let code = s3_error_code(body);
+    let retryable = s3_is_retryable_upload_error(status, code.as_deref());
     object_store::Error::Generic {
         store: "cladefs",
         source: Box::new(S3HttpError {
             status: status.as_u16(),
+            retryable,
             message: format!("{path}: {op} failed with {status}: {body}"),
         }),
     }
-}
-
-fn s3_is_transient_status(status: reqwest::StatusCode) -> bool {
-    status.is_server_error()
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status == reqwest::StatusCode::REQUEST_TIMEOUT
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3789,12 +3878,15 @@ async fn s3_upload_part_once(
     })?;
     if !part_resp.status().is_success() {
         let status = part_resp.status();
-        let text = match crate::client::response_text_watched(part_resp, multipart.stall).await {
-            Ok(text) => text,
-            Err(err) => format!("<unreadable error body: {err}>"),
-        };
+        // Propagate transport resets/stalls while reading error bodies as retryable transport
+        // errors instead of swallowing them into a 4xx S3HttpError (which could mask
+        // ExpiredToken/RequestTimeout and latch Refusal::Request; board 17253).
+        let text = crate::client::response_text_watched(part_resp, multipart.stall).await.map_err(
+            |err| (object_store::Error::Generic { store: "cladefs", source: Box::new(err) }, true),
+        )?;
+        let code = s3_error_code(&text);
         let err = s3_http_error(path, &format!("UploadPart {part_number}"), status, &text);
-        return Err((err, s3_is_transient_status(status)));
+        return Err((err, s3_is_retryable_part_error(status, code.as_deref())));
     }
     let etag = match part_resp.headers().get(reqwest::header::ETAG).map(|v| v.to_str()) {
         Some(Ok(etag)) => etag.to_owned(),
@@ -4951,6 +5043,95 @@ pub(crate) mod tests {
             let err = bucket.put("segments/denied", payload, PutMode::Create).await;
             assert_eq!(err, Err(Error::Refused(Refusal::Denied)));
             assert_eq!(server.active_multipart_uploads(), 0);
+        });
+    }
+
+    /// Board 17253: recoverable S3 multipart 4xx errors (`400 RequestTimeout` on `UploadPart`,
+    /// `404 NoSuchUpload` when an upload expires mid-flight) retry as transient / `Unavailable`
+    /// instead of latching `Error::Refused(Refusal::Request)`, while permanent `400 InvalidArgument`
+    /// still refuses cleanly.
+    #[cfg(not(madsim))]
+    #[test]
+    fn s3_multipart_transient_400_request_timeout_and_404_no_such_upload_retry() {
+        runtime().block_on(async {
+            let server = S3Server::start(None);
+            let bucket = s3(&server, "mp-retry", &Client::DEFAULT);
+            let payload = vec![0x7Cu8; S3_MULTIPART_THRESHOLD];
+
+            // 400 RequestTimeout on UploadPart retries the part within the same multipart upload.
+            server.fail_next_upload_part(400, "RequestTimeout");
+            let created = crate::bucket::create(&*bucket, "segments/req-timeout", payload.clone())
+                .await
+                .unwrap();
+            assert!(matches!(created, crate::bucket::Created::Created(_)));
+            assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 1);
+            assert_eq!(server.requests().get("put-part").copied().unwrap_or(0), 3);
+            assert_eq!(server.active_multipart_uploads(), 0);
+
+            // 404 NoSuchUpload classifies as retryable Error::Unavailable (not Refusal::Request),
+            // so outer `bucket::create` initiates a fresh multipart upload and succeeds.
+            server.fail_next_upload_part(404, "NoSuchUpload");
+            let single = bucket
+                .put(
+                    "segments/no-such-single",
+                    bytes::Bytes::from(payload.clone()),
+                    PutMode::Create,
+                )
+                .await;
+            assert_eq!(single, Err(Error::Unavailable));
+            assert_eq!(server.active_multipart_uploads(), 0);
+
+            server.fail_next_upload_part(404, "NoSuchUpload");
+            let retried =
+                crate::bucket::create(&*bucket, "segments/no-such-retry", payload.clone())
+                    .await
+                    .unwrap();
+            assert!(matches!(retried, crate::bucket::Created::Created(_)));
+            assert_eq!(server.active_multipart_uploads(), 0);
+
+            // Permanent 400 InvalidArgument still refuses without retrying forever.
+            server.fail_next_upload_part(400, "InvalidArgument");
+            let refused = bucket
+                .put("segments/invalid-arg", bytes::Bytes::from(payload), PutMode::Create)
+                .await;
+            assert_eq!(refused, Err(Error::Refused(Refusal::Request)));
+            assert_eq!(server.active_multipart_uploads(), 0);
+        });
+    }
+
+    /// Board 17253: `FileCreate::HttpS3` honors `Faults` injection on >= 16 MiB S3 multipart
+    /// creates rather than bypassing `Faulty` when routing directly over `reqwest::Client`.
+    #[cfg(not(madsim))]
+    #[test]
+    fn s3_multipart_create_honors_fault_injection() {
+        runtime().block_on(async {
+            let server = S3Server::start(None);
+            let url = "s3://cladefs/mp-faults";
+            let mut reached = reach(url, server.options(), &Client::DEFAULT).unwrap();
+            let faults = crate::faults::Faults::new(std::time::Duration::ZERO, None);
+            if let FileCreate::HttpS3 { faults: slot, .. } = &mut reached.file_create {
+                *slot = Some(faults.clone());
+            } else {
+                panic!("expected FileCreate::HttpS3");
+            }
+            let bucket = ObjectBucket::reached(reached);
+            let payload = bytes::Bytes::from(vec![0x33u8; S3_MULTIPART_THRESHOLD]);
+
+            faults.set(crate::faults::Fault {
+                failing: crate::faults::Failing::Unavailable,
+                ..Default::default()
+            });
+            let err = bucket.put("segments/unavail", payload.clone(), PutMode::Create).await;
+            assert_eq!(err, Err(Error::Unavailable));
+            assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 0);
+
+            faults.set(crate::faults::Fault {
+                failing: crate::faults::Failing::Forbidden,
+                ..Default::default()
+            });
+            let err = bucket.put("segments/forbid", payload, PutMode::Create).await;
+            assert_eq!(err, Err(Error::Refused(Refusal::Denied)));
+            assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 0);
         });
     }
 }
