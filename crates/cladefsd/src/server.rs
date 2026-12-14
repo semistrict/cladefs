@@ -1510,6 +1510,8 @@ async fn run_connection(
     // `Fsync::Ordered` cell's are fenced by nothing and upload now (board 17370).
     if crate::drain::draining(&daemon)
         && let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell())
+        // An ephemeral cell keeps nothing in the bucket: no uploader, nothing to upload.
+        && open_cell.uploader().is_some()
         && !open_cell.wal_drains()
         && let Err(errno) = cells::uploaded(open_cell).await
     {
