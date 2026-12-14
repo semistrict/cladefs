@@ -1657,10 +1657,10 @@ impl Window {
         let dropped = self.unmap_ptes(state, offset, end, private, false);
         let forgotten = state.forget(offset, end);
         state.insert(offset, Mapping { end, source: source.clone(), source_offset });
-        state.fence.bump();
         if first {
             source.mapped(self);
         }
+        state.fence.bump();
         (dropped, forgotten)
     }
 
