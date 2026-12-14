@@ -3156,12 +3156,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     /// Whether its host's `DrainMode::Wal` shutdown stops this uploader at once, leaving what it
     /// hasn't uploaded in its cell directory on the durable volume (board 17273): only a cell
-    /// whose commits wait for that volume ([`Shared::waits_for_wal`]), whose head's `Record::wal`
-    /// fences another host's taking and whose restart here uploads them. An `Fsync::Ordered`
-    /// cell's commits nothing fences: it uploads them first, as every cell does in a
-    /// `DrainMode::Bucket` drain, or the drain fails (board 17370).
+    /// whose commits wait for that volume ([`Shared::waits_for_wal`]) and are fenced
+    /// ([`Shared::wal_fenced`]), its head's `Record::wal` fencing another host's taking and its
+    /// restart here uploading them. An `Fsync::Ordered` cell's commits nothing fences, nor those
+    /// an `Fsync::Wal` cell committed with its head detached (a version's, a capacity's): it
+    /// uploads them first, as every cell does in a `DrainMode::Bucket` drain, or the drain fails
+    /// (board 17370). Never asked holding its progress, which it locks.
     pub(crate) fn wal_drains(&self) -> bool {
-        self.waits_for_wal() && self.host.as_ref().is_some_and(|host| host.wal_draining())
+        self.waits_for_wal()
+            && self.host.as_ref().is_some_and(|host| host.wal_draining())
+            && self.wal_fenced()
+    }
+
+    /// Whether what its cell committed and didn't upload is fenced: its head names its durable
+    /// volume (`Record::wal`, as last attached, not attaching, detaching or unknown), or there is
+    /// nothing of it. Never asked holding its progress, which it locks.
+    fn wal_fenced(&self) -> bool {
+        let attached = self.volume_head.get().is_some_and(|head| head.attached_wal().is_some());
+        attached
+            || self.cell.get().is_some_and(|cell| {
+                let acknowledged = self.progress().head_acknowledged;
+                cell.last_commit().is_ok_and(|last| last <= acknowledged)
+            })
     }
 
     /// Durable volume UUIDv7 advertised to bucket `head::take` / `check_takeable_for` when a
@@ -4002,6 +4018,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 || (!stop && self.cell().local_punch_enabled())
                 || ((waiting_for_framing || (self.options.upload_closed && !more))
                     && gather_retry_wait.is_none());
+            // The drain begun since this turn asked (as it gathered, say): its waking, which no
+            // `wal_drain_wait` armed now would see, is taken up by turning again at once.
+            if stop && !wal_drain && self.wal_drains() {
+                continue;
+            }
             let mut wal_drain_wait = wal_drain_rx.as_mut().filter(|rx| !*rx.borrow()).map(|rx| {
                 Box::pin(async move {
                     // Sender lives as long as `local_cell::Host`; closed means host is gone.
@@ -5505,7 +5526,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         loop {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
-            if self.progress().cut || self.wal_drains() {
+            // Its progress let go before `wal_drains`, which locks it.
+            let cut = self.progress().cut;
+            if cut || self.wal_drains() {
                 return Err(());
             }
             let drain_changed = async {
