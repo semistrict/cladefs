@@ -102,7 +102,7 @@ PATTERNS = {
         rf"^(guest/|scripts/cocci|scripts/tests/test_cocci_guest\.py$|{CI_SELF})"
     ),
     "scripts": re.compile(
-        rf"^(scripts/|crates/.*/mutants|vendor/firecracker\.lock$|{CI_SELF})"
+        rf"^(scripts/|gpl/|crates/.*/mutants|vendor/firecracker\.lock$|{CI_SELF})"
     ),
 }
 
