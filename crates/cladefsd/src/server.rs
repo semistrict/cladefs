@@ -85,9 +85,16 @@ pub(super) fn serve_default_guarded(
 ) {
     let _serving = crate::Serving::begin(daemon);
     let serving = Arc::clone(daemon);
-    serve_as_guarded_with_lock(daemon, listener, None::<()>, stop, accepting, None, move || {
-        default_tenant_on(&serving)
-    });
+    serve_as_guarded_with_lock(
+        daemon,
+        listener,
+        None::<()>,
+        stop,
+        accepting,
+        None,
+        None,
+        move || default_tenant_on(&serving),
+    );
 }
 
 /// Like [`serve_default_guarded`], retaining `bound._lock` until after `bound.listener` closes
@@ -108,6 +115,7 @@ pub(super) fn serve_default_owned(
         Some(bound._lock),
         stop,
         accepting,
+        None,
         None,
         move || default_tenant_on(&serving),
     );
@@ -131,6 +139,7 @@ pub(super) fn serve_tenant_guarded(
     stop: Arc<StopAccepting>,
     accepting: crate::drain::Doing,
     peer_pid: Option<u32>,
+    done: Option<tokio::sync::mpsc::Sender<()>>,
 ) {
     serve_as_guarded_with_lock::<()>(
         daemon,
@@ -139,6 +148,7 @@ pub(super) fn serve_tenant_guarded(
         stop,
         accepting,
         peer_pid,
+        done,
         move || Ok(tenant.clone()),
     );
 }
@@ -153,9 +163,16 @@ pub(super) fn serve_tenant_owned<L>(
     stop: Arc<StopAccepting>,
     accepting: crate::drain::Doing,
 ) {
-    serve_as_guarded_with_lock(daemon, listener, Some(lock), stop, accepting, None, move || {
-        Ok(tenant.clone())
-    });
+    serve_as_guarded_with_lock(
+        daemon,
+        listener,
+        Some(lock),
+        stop,
+        accepting,
+        None,
+        None,
+        move || Ok(tenant.clone()),
+    );
 }
 
 /// Serves the VM processes of `tenant` that connect to `listener` on the process's default daemon
@@ -169,7 +186,9 @@ pub fn serve_tenant(listener: UnixListener, tenant: Arc<Tenant>) {
     // Close `listener` before dropping `accepting` on every early return (review 363 #2137, #2144).
     let listener = listener;
     match StopAccepting::once_made_on(&daemon) {
-        Ok(Some(stop)) => serve_tenant_guarded(&daemon, listener, tenant, stop, accepting, None),
+        Ok(Some(stop)) => {
+            serve_tenant_guarded(&daemon, listener, tenant, stop, accepting, None, None)
+        }
         Ok(None) => {}
         Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),
     }
@@ -252,8 +271,14 @@ fn serve_as_guarded_with_lock<L>(
     stop: Arc<StopAccepting>,
     accepting_work: crate::drain::Doing,
     peer_pid: Option<u32>,
+    done: Option<tokio::sync::mpsc::Sender<()>>,
     tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
 ) {
+    // Keep `_done` dropped last (after `tenant`) so `VmSocketGuard::close` only completes once
+    // this listener thread has released its `Arc<Tenant>` and every accepted connection has
+    // finished tearing down.
+    let _done = done;
+    let tenant = tenant;
     // Keep drop order `_accepting` -> `listener` -> `_lock` -> `_accepting_work`: `_accepting`
     // removes the raw fd from `daemon.accepting` while `listener` is still open, `listener` then
     // closes the listening socket, `_lock` releases the daemon socket's `.lock` flock, and
@@ -302,7 +327,7 @@ fn serve_as_guarded_with_lock<L>(
                     }
                 }
                 if let Ok(tenant) = tenant() {
-                    drop(start_connection(stream.into(), tenant, Connector::Socket));
+                    drop(start_connection(stream.into(), tenant, Connector::Socket, _done.clone()));
                 }
             }
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return,
@@ -1162,7 +1187,7 @@ impl Tenant {
 /// connections one by one.
 #[cfg(test)]
 pub(crate) fn serve_connection(stream: std::os::unix::net::UnixStream, tenant: Arc<Tenant>) {
-    let _ = start_connection(stream.into(), tenant, Connector::Socket).recv();
+    let _ = start_connection(stream.into(), tenant, Connector::Socket, None).recv();
 }
 
 /// cladefs: a connection of this process's own to the daemon, served as a VM process's is, of
@@ -1176,7 +1201,7 @@ pub(crate) fn connect_in_memory(tenant: Arc<Tenant>) -> std::io::Result<crate::w
     let (daemons, ours) = crate::wire::Stream::pair();
     #[cfg(not(madsim))]
     let (daemons, ours) = std::os::unix::net::UnixStream::pair()?;
-    drop(start_connection(daemons, tenant, Connector::Socket));
+    drop(start_connection(daemons, tenant, Connector::Socket, None));
     Ok(ours)
 }
 
@@ -1191,7 +1216,7 @@ pub(crate) fn serve_stream_on(
     stream: std::os::unix::net::UnixStream,
     child: libc::pid_t,
 ) -> Result<(), Errno> {
-    drop(start_connection(stream, default_tenant_on(daemon)?, Connector::Child(child)));
+    drop(start_connection(stream, default_tenant_on(daemon)?, Connector::Child(child), None));
     Ok(())
 }
 
@@ -1215,7 +1240,11 @@ fn start_connection(
     stream: crate::wire::Stream,
     tenant: Arc<Tenant>,
     connector: Connector,
+    listener_done: Option<tokio::sync::mpsc::Sender<()>>,
 ) -> mpsc::Receiver<()> {
+    // Keep `_listener_done` dropped after `tenant` on early refusal returns too.
+    let _listener_done = listener_done;
+    let tenant = tenant;
     let daemon = Arc::clone(&tenant.daemon);
     let (done, finished) = mpsc::channel();
     #[cfg_attr(madsim, allow(unused_mut))]
@@ -1241,6 +1270,7 @@ fn start_connection(
     #[cfg(not(madsim))]
     let wire_opening = counted.wire_opening.take();
     daemon.spawn(async move {
+        let _listener_done = _listener_done;
         #[cfg(not(madsim))]
         run_connection(stream, tenant, connector, wire_opening).await;
         #[cfg(madsim)]

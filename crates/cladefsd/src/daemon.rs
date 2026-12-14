@@ -55,14 +55,33 @@ pub struct VmSocketGuard {
     daemon: Arc<Daemon>,
     stop: Arc<server::StopAccepting>,
     socket: PathBuf,
+    done: Option<tokio::sync::mpsc::Receiver<()>>,
+}
+
+#[cfg(not(madsim))]
+impl VmSocketGuard {
+    /// Stops accepting new connections, unlinks the socket, and waits until the listener thread
+    /// and every connection it accepted have exited and released their tenant state.
+    pub(crate) async fn close(mut self) {
+        if let Some(mut done) = self.done.take() {
+            server::stop_listener(&self.daemon, &self.stop);
+            // Real host Unix socket file cleanup, outside the simulation.
+            let _ = std::fs::remove_file(&self.socket);
+            // Channel closes once the listener thread and every accepted connection drop their
+            // sender tokens.
+            while done.recv().await.is_some() {}
+        }
+    }
 }
 
 #[cfg(not(madsim))]
 impl Drop for VmSocketGuard {
     fn drop(&mut self) {
-        server::stop_listener(&self.daemon, &self.stop);
-        // Real host Unix socket file cleanup, outside the simulation.
-        let _ = std::fs::remove_file(&self.socket);
+        if self.done.take().is_some() {
+            server::stop_listener(&self.daemon, &self.stop);
+            // Real host Unix socket file cleanup, outside the simulation.
+            let _ = std::fs::remove_file(&self.socket);
+        }
     }
 }
 
@@ -1060,8 +1079,17 @@ impl Daemon {
         })?;
         let serving = Arc::clone(self);
         let stopping = Arc::clone(&stop);
+        let (done_tx, done_rx) = tokio::sync::mpsc::channel(1);
         if let Err(err) = crate::run::thread("cladefsd vm cell", move || {
-            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting, peer_pid);
+            server::serve_tenant_guarded(
+                &serving,
+                listener,
+                scoped,
+                stopping,
+                accepting,
+                peer_pid,
+                Some(done_tx),
+            );
         }) {
             // Real host Unix socket file cleanup on spawn failure, outside the simulation.
             let _ = std::fs::remove_file(&socket);
@@ -1069,7 +1097,7 @@ impl Daemon {
                 .raw_os_error()
                 .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
         }
-        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket })
+        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket, done: Some(done_rx) })
     }
 
     /// Serves a per-export Unix socket at `socket` backed strictly read-only by a pinned immutable
@@ -1095,8 +1123,17 @@ impl Daemon {
         })?;
         let serving = Arc::clone(self);
         let stopping = Arc::clone(&stop);
+        let (done_tx, done_rx) = tokio::sync::mpsc::channel(1);
         if let Err(err) = crate::run::thread("cladefsd vm ver", move || {
-            server::serve_tenant_guarded(&serving, listener, scoped, stopping, accepting, None);
+            server::serve_tenant_guarded(
+                &serving,
+                listener,
+                scoped,
+                stopping,
+                accepting,
+                None,
+                Some(done_tx),
+            );
         }) {
             // Real host Unix socket file cleanup on spawn failure, outside the simulation.
             let _ = std::fs::remove_file(&socket);
@@ -1104,7 +1141,7 @@ impl Daemon {
                 .raw_os_error()
                 .map_or(cladefs_core::Errno::EIO, cladefs_core::Errno::from_raw));
         }
-        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket })
+        Ok(VmSocketGuard { daemon: Arc::clone(self), stop, socket, done: Some(done_rx) })
     }
 
     /// cladefs: the daemon's control API, its services (Cladefsd, health, its FUSE mount's
@@ -1146,7 +1183,7 @@ impl Daemon {
         let listener = listener;
         match server::StopAccepting::once_made_on(self) {
             Ok(Some(stop)) => {
-                server::serve_tenant_guarded(self, listener, tenant, stop, accepting, None)
+                server::serve_tenant_guarded(self, listener, tenant, stop, accepting, None, None)
             }
             Ok(None) => {}
             Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),

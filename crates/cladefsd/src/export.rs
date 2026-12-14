@@ -158,7 +158,7 @@ type Held = tokio::sync::OwnedMutexGuard<Option<ActiveExport>>;
 struct ActiveExport {
     export: Box<dyn Export>,
     #[cfg(not(madsim))]
-    _vm_socket: Option<crate::VmSocketGuard>,
+    vm_socket: Option<crate::VmSocketGuard>,
     temp_dir: Option<PathBuf>,
     _version: Option<Arc<cladefs_core::read_only::VersionReader>>,
 }
@@ -466,14 +466,16 @@ async fn cleanup_resources(_daemon: &Arc<Daemon>, active: ActiveExport) {
     let ActiveExport {
         export,
         #[cfg(not(madsim))]
-        _vm_socket,
+        vm_socket,
         temp_dir,
         _version,
     } = active;
     // Keep the reference through guest shutdown and DAX teardown.
     drop(export);
     #[cfg(not(madsim))]
-    drop(_vm_socket);
+    if let Some(vm_socket) = vm_socket {
+        vm_socket.close().await;
+    }
     drop(_version);
     if let Some(dir) = temp_dir {
         // Real host temp directory for optional test sockets, outside the simulation.
@@ -555,13 +557,15 @@ async fn start_now(
         Ok(export) => Ok(ActiveExport {
             export,
             #[cfg(not(madsim))]
-            _vm_socket: vm_guard,
+            vm_socket: vm_guard,
             temp_dir: runtime_dir,
             _version: version,
         }),
         Err(errno) => {
             #[cfg(not(madsim))]
-            drop(vm_guard);
+            if let Some(vm_guard) = vm_guard {
+                vm_guard.close().await;
+            }
             remove_opt_dir(&runtime_dir);
             Err(errno.into())
         }
