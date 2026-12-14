@@ -12,7 +12,7 @@
 //! required.
 //!
 //! Flags:
-//!   --vm-socket-fd FD --cell TENANT/ID | --disk-fd FD
+//!   --vm-socket PATH --cell TENANT/ID | --disk-fd FD
 //!   [--read-only]
 //!   [--mem MIB]
 //!   [--dax-private-mib MIB]
@@ -22,12 +22,12 @@
 //!   [--dax-read-fd FD]
 //!   [--no-sandbox]
 //!
-//! The helper opens no path: everything it reads or serves comes as a descriptor from its parent
-//! (`W2cProcessVm::boot_dax`), which also scrubs its environment, drops it to an unprivileged user
-//! when the parent is root, and has it killed when the parent dies (board 17372). Once those are
-//! taken and its signal handling is set, and before the guest boots, it confines every thread of
-//! itself with `unkernel_host::sandbox` (seccomp; `PR_SET_NO_NEW_PRIVS`), failing hard if it
-//! can't; `--no-sandbox` is for debugging only.
+//! Its parent (`W2cProcessVm::boot_dax`) scrubs its environment and has it killed when the parent
+//! dies (board 17372). It connects to its VM socket itself, so that the daemon's peer is this
+//! process, whose slab mappings it waits out. Once its socket and descriptors are open and its
+//! signal handling is set, and before the guest boots, it confines every thread of itself with
+//! `unkernel_host::sandbox` (seccomp; `PR_SET_NO_NEW_PRIVS`), failing hard if it can't;
+//! `--no-sandbox` is for debugging only.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -44,7 +44,7 @@ fn main() {
     };
     use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
-    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI32, Ordering};
     use unkernel_host::{DaxDevice, ExitKind, MemoryDaxDisk, W2cLibConfig, W2cLibVm};
@@ -62,6 +62,28 @@ fn main() {
         }
     }
 
+    /// Warnings and errors (a demand fault waiting out storage, or failing for good) to stderr,
+    /// which the parent's console sink keeps: without it they would be dropped, and a guest that
+    /// traps on a failed fault would say nothing of why.
+    struct Stderr;
+
+    impl log::Log for Stderr {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                eprintln!("cladefs-unkernel-dax: {}: {}", record.level(), record.args());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    // The process's one logger, outside the simulation.
+    static STDERR: Stderr = Stderr;
+
     fn take_inherited_fd(raw: RawFd, flag: &str) -> Result<OwnedFd> {
         ensure!(raw >= 3, "{flag} must be >= 3 (got {raw})");
         // SAFETY: `fcntl(F_GETFD)` safely validates that `raw` is an open descriptor.
@@ -73,6 +95,8 @@ fn main() {
     }
 
     fn run() -> Result<i32> {
+        log::set_logger(&STDERR).context("installing the stderr logger")?;
+        log::set_max_level(log::LevelFilter::Warn);
         // Ignore SIGPIPE so closed vsock/console/dax-read pipes return EPIPE cleanly instead of
         // aborting before dirty DAX pages commit.
         // SAFETY: Installing `SIG_IGN` for `SIGPIPE`.
@@ -80,7 +104,7 @@ fn main() {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
 
-        let mut vm_socket_fd: Option<RawFd> = None;
+        let mut vm_socket: Option<PathBuf> = None;
         let mut cell_str: Option<String> = None;
         let mut disk_fd: Option<RawFd> = None;
         let mut sandbox = true;
@@ -96,10 +120,9 @@ fn main() {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--vm-socket-fd" => {
-                    let v = args.next().context("missing value for --vm-socket-fd")?;
-                    vm_socket_fd =
-                        Some(v.parse().with_context(|| format!("invalid --vm-socket-fd {v:?}"))?);
+                "--vm-socket" => {
+                    vm_socket =
+                        Some(PathBuf::from(args.next().context("missing value for --vm-socket")?));
                 }
                 "--cell" => {
                     cell_str = Some(args.next().context("missing value for --cell")?);
@@ -149,8 +172,8 @@ fn main() {
         }
 
         ensure!(
-            vm_socket_fd.is_some() != disk_fd.is_some(),
-            "must specify exactly one of --vm-socket-fd or --disk-fd"
+            vm_socket.is_some() != disk_fd.is_some(),
+            "must specify exactly one of --vm-socket or --disk-fd"
         );
 
         // Install self-pipe SIGTERM/SIGINT handler so parent `W2cProcessVm::stop()` triggers clean
@@ -194,14 +217,13 @@ fn main() {
 
         let mut dax_read_thread = None;
         let mut stop_faults = None;
-        let dax_dev: Box<dyn DaxDevice> = if let Some(fd_num) = vm_socket_fd {
-            let socket = UnixStream::from(take_inherited_fd(fd_num, "--vm-socket-fd")?);
-            let cell_text = cell_str.context("--cell TENANT/ID is required with --vm-socket-fd")?;
+        let dax_dev: Box<dyn DaxDevice> = if let Some(sock_path) = vm_socket {
+            let cell_text = cell_str.context("--cell TENANT/ID is required with --vm-socket")?;
             let cell: CellId = cell_text
                 .parse()
                 .map_err(|e| anyhow::anyhow!("invalid --cell {cell_text:?}: {e}"))?;
-            let mut disk = ExternalDaxDisk::over(socket, cell, read_only)
-                .with_context(|| format!("opening cell {cell} on the VM socket"))?;
+            let mut disk = ExternalDaxDisk::open(&sock_path, cell, read_only)
+                .with_context(|| format!("opening cell {cell} on {}", sock_path.display()))?;
             disk.set_read_only_cell(read_only_cell);
             disk.set_max_private_bytes(dax_private_mib.saturating_mul(1024 * 1024));
             stop_faults = Some(disk.fault_stopper());

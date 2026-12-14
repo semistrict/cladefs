@@ -23,6 +23,7 @@ use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -48,6 +49,10 @@ const FAULT_CHUNK_BYTES: u64 = 64 * 1024;
 /// [`FAULT_RETRY_MAX_DELAY`] until [`FAULT_RETRY_BUDGET`] runs out.
 const FAULT_RETRY_FIRST_DELAY: Duration = Duration::from_millis(10);
 const FAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+
+/// How soon a demand fault waiting out storage trouble notices it was told to stop: well inside
+/// the 2 s its parent waits after `SIGTERM` before `SIGKILL`.
+const FAULT_STOP_POLL: Duration = Duration::from_millis(10);
 
 /// Why a demand fault could not populate its page (board 17375).
 #[derive(Debug)]
@@ -612,8 +617,9 @@ impl ExternalDaxState {
 
     /// The guest's demand fault at `dax_offset`, waiting out transient storage trouble with
     /// backoff for up to `budget` (board 17375): each attempt takes the fault lock afresh and
-    /// rechecks that the window is live (a revoked window or detached disk fails at once), and
-    /// none starts once told to stop waiting. Never returns [`FaultError::Transient`].
+    /// rechecks that the window is live (a revoked window or detached disk fails at once). Told
+    /// to stop waiting, it starts no further attempt and leaves a wait within
+    /// [`FAULT_STOP_POLL`]. Never returns [`FaultError::Transient`].
     fn fault_retrying(
         &self,
         dax_offset: u64,
@@ -630,10 +636,13 @@ impl ExternalDaxState {
             };
             attempts += 1;
             let waited = start.elapsed();
-            if self.stop_waiting.load(Ordering::Acquire) || waited >= budget {
-                return Err(FaultError::Fatal(err.context(format!(
+            let give_up = |err: anyhow::Error, waited: Duration| {
+                FaultError::Fatal(err.context(format!(
                     "gave up on transient storage errors after {attempts} attempts in {waited:?}"
-                ))));
+                )))
+            };
+            if self.stop_waiting.load(Ordering::Acquire) || waited >= budget {
+                return Err(give_up(err, waited));
             }
             if attempts == 1 {
                 log::warn!(
@@ -641,8 +650,25 @@ impl ExternalDaxState {
                      trouble (up to {budget:?}): {err:#}"
                 );
             }
-            std::thread::sleep(delay.min(budget - waited));
+            if !self.wait_unless_stopped(delay.min(budget - waited)) {
+                return Err(give_up(err, start.elapsed()));
+            }
             delay = (delay * 2).min(FAULT_RETRY_MAX_DELAY);
+        }
+    }
+
+    /// Sleeps for `wait`, in slices of [`FAULT_STOP_POLL`]; false once told to stop waiting.
+    fn wait_unless_stopped(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            if self.stop_waiting.load(Ordering::Acquire) {
+                return false;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(FAULT_STOP_POLL));
         }
     }
 
@@ -1054,12 +1080,11 @@ pub struct ExternalDaxDisk {
 }
 
 impl ExternalDaxDisk {
-    /// Opens `cell` as a `BlockDevice` over `socket`, already connected to `cladefsd`'s tenant VM
-    /// socket (by the helper's parent: the helper opens no path).
-    pub fn over(socket: UnixStream, cell: CellId, read_only: bool) -> Result<Self> {
+    /// Connects to `cladefsd`'s tenant VM socket at `vm_socket` and opens `cell` as a `BlockDevice`.
+    pub fn open(vm_socket: &Path, cell: CellId, read_only: bool) -> Result<Self> {
         let host_ps = slabs::page_size().max(DAX_PAGE_SIZE);
-        let conn =
-            DaemonConnection::over(socket).context("starting the cladefsd VM socket client")?;
+        let conn = DaemonConnection::connect(vm_socket)
+            .with_context(|| format!("connecting to cladefsd VM socket {}", vm_socket.display()))?;
         let client = Arc::new(
             conn.open_cell(cell).with_context(|| format!("opening cell {cell} on cladefsd"))?,
         );
@@ -2056,10 +2081,29 @@ fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
             }
 
             let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
-            let short = Duration::from_millis(50);
+            let short = Duration::from_secs(1);
             let err = state.fault_retrying(dax(outlasting), &flaky, short).unwrap_err();
             assert!(matches!(err, FaultError::Fatal(_)), "{err}");
             assert!(flaky.calls() > 1);
+
+            // Told to stop in the middle of a 1 s wait (its waits double from 10 ms, reaching
+            // 1 s after about 1.3 s): it leaves the wait at once, and asks storage no more.
+            let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
+            let started = Instant::now();
+            let (err, calls_when_stopped) = std::thread::scope(|s| {
+                let stopper = s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    state.stop_waiting.store(true, Ordering::Release);
+                    flaky.calls()
+                });
+                let err = state.fault_retrying(dax(outlasting), &flaky, budget).unwrap_err();
+                (err, stopper.join().unwrap())
+            });
+            let took = started.elapsed();
+            state.stop_waiting.store(false, Ordering::Release);
+            assert!(matches!(err, FaultError::Fatal(_)), "{err}");
+            assert!(took < Duration::from_millis(1900), "left its wait late: {took:?}");
+            assert_eq!(flaky.calls(), calls_when_stopped, "asked storage again after the stop");
 
             let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
             state.stop_waiting.store(true, Ordering::Release);

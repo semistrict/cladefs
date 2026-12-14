@@ -1068,25 +1068,36 @@ fn a_failed_export_releases_its_slot_socket_and_version() {
         let key = (cell, version, Protocol::NineP);
         let listen = || Some("127.0.0.1:0".to_owned());
         let listed = || export::list(daemon, Protocol::NineP).iter().any(|e| e.key == key);
-        export::serve(daemon, key, true, listen()).await.unwrap();
-        assert!(listed() && daemon.exports.holds(key));
-
-        backend.fail.store(true, Ordering::Release);
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while daemon.exports.holds(key) {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the failed export's slot is reaped");
-        assert!(!listed());
-        let socket = backend.sockets.lock().unwrap()[0].clone();
         let gone = |path: std::path::PathBuf| async move {
             !host_fs::blocking_async(move || host_fs::exists(&path)).await.unwrap()
         };
-        assert!(gone(socket.clone()).await, "{} left behind", socket.display());
-        assert!(gone(socket.parent().unwrap().into()).await, "its runtime directory left behind");
-        assert!(backend.versions.lock().unwrap()[0].upgrade().is_none(), "version still pinned");
+        // Once found by the accept loop's health check alone, then by `List*Exports` first, which
+        // stops that loop before its next check: each must reap the slot itself.
+        for (round, list_first) in [false, true].into_iter().enumerate() {
+            backend.fail.store(false, Ordering::Release);
+            export::serve(daemon, key, true, listen()).await.unwrap();
+            assert!(listed() && daemon.exports.holds(key));
+            backend.fail.store(true, Ordering::Release);
+            if list_first {
+                assert!(!listed());
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while daemon.exports.holds(key) {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the failed export's slot is not reaped"));
+            assert!(!listed());
+            let socket = backend.sockets.lock().unwrap()[round].clone();
+            assert!(gone(socket.clone()).await, "{} left behind", socket.display());
+            assert!(
+                gone(socket.parent().unwrap().into()).await,
+                "its runtime directory left behind"
+            );
+            let version = backend.versions.lock().unwrap()[round].clone();
+            assert!(version.upgrade().is_none(), "round {round}: version still pinned");
+        }
 
         backend.fail.store(false, Ordering::Release);
         export::serve(daemon, key, true, listen()).await.unwrap();

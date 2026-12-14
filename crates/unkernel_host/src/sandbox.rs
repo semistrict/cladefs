@@ -97,6 +97,9 @@ fn rules(pid: libc::pid_t) -> Vec<Rule> {
         allow(SYS_mprotect),
         allow(SYS_madvise),
         allow(SYS_brk),
+        // The wire client's transfer buffer, made on its first read or write (a sealed memfd).
+        allow(SYS_memfd_create),
+        allow(SYS_ftruncate),
         // Its own threads and their names, never a process.
         allow_if(SYS_clone, Test::Has(0, CLONE_THREAD as u32)),
         Rule { nr: SYS_clone3, test: None, action: NOT_HERE },

@@ -13,11 +13,12 @@
 //! - `--sandbox`: macOS Seatbelt default-deny / Linux `seccomp-bpf` strict syscall allowlist
 //!
 //! Every helper, `cladefs-unkernel-dax` too (board 17372), starts with an empty environment but
-//! for [`HELPER_ENV`] (none of the daemon's bucket or KMS credentials), as [`HelperUser`] when this
-//! process is root, and on Linux with `PR_SET_PDEATHSIG(SIGKILL)` set from a thread that lives as
-//! long as this process, so that no helper outlives it, a livelocked guest included. A
-//! `cladefs-unkernel-dax` helper opens no path: its VM socket comes connected and its disk file
-//! open, as descriptors, and it confines itself with [`crate::sandbox`] before its guest boots.
+//! for [`HELPER_ENV`] (none of the daemon's bucket or KMS credentials), and on Linux with
+//! `PR_SET_PDEATHSIG(SIGKILL)` set from a thread that lives as long as this process, so that no
+//! helper outlives it, a livelocked guest included. A `cladefs-unkernel-dax` helper connects to
+//! its VM socket itself (the daemon knows its peer by who connected: the helper's pid is what it
+//! kills and waits on before slabs leave quarantine), and confines itself with [`crate::sandbox`]
+//! before its guest boots.
 //!
 //! Keeping the `wasm2c`-transpiled Linux kernel in a standalone executable provides two-layer
 //! defense-in-depth (Wasm64 memory-bounds + hardened kernel inside an OS-sandboxed process) while
@@ -102,28 +103,6 @@ impl SandboxMode {
     }
 }
 
-/// The user and group a helper runs as, which it is switched to (supplementary groups dropped)
-/// between `fork` and `exec` (`CommandExt::uid`, `gid`); the spawn fails if switching does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HelperUser {
-    pub uid: libc::uid_t,
-    pub gid: libc::gid_t,
-}
-
-impl HelperUser {
-    /// `nobody` and `nogroup` (65534), which own nothing on the host.
-    pub const NOBODY: Self = Self { uid: 65534, gid: 65534 };
-
-    /// The user a helper of this process runs as by default: [`Self::NOBODY`] when this process
-    /// is root, so that a guest that escapes Wasm and the helper's seccomp filter holds none of
-    /// root's power over every tenant's cells and the daemon's own files; none when it isn't
-    /// root, which has nothing to drop.
-    pub fn for_this_process() -> Option<Self> {
-        // SAFETY: `geteuid` has no preconditions.
-        (unsafe { libc::geteuid() } == 0).then_some(Self::NOBODY)
-    }
-}
-
 /// Pre-opened block image descriptor attached to the `wasm2c` helper as `/dev/wda..wdp`.
 pub struct W2cDiskSpec {
     pub fd: OwnedFd,
@@ -138,14 +117,15 @@ impl W2cDiskSpec {
     }
 }
 
-/// What a `cladefs-unkernel-dax` helper's DAX disk is, which [`W2cProcessVm::boot_dax`] opens and
-/// hands the helper as a descriptor (`--vm-socket-fd`, `--disk-fd`), so that the helper opens no
-/// path.
+/// What a `cladefs-unkernel-dax` helper's DAX disk is.
 pub enum W2cDaxBacking {
     /// Cell `cell` (`TENANT/ID`, `--cell`) of `cladefsd`'s per-export / tenant VM Unix socket at
-    /// `socket`: this process connects to it, and the daemon's `SO_PEERCRED` sees this process.
+    /// `socket` (`--vm-socket`), which the helper connects to itself before it confines itself:
+    /// the daemon's `SO_PEERCRED` / `SO_PEERPIDFD` must name the helper, whose mappings of the
+    /// daemon's slabs it waits out.
     VmSocket { socket: PathBuf, cell: String },
-    /// A local disk image (tests without `cladefsd`), opened read-only by this process.
+    /// A local disk image (tests without `cladefsd`), opened read-only by this process and
+    /// handed over as a descriptor (`--disk-fd`).
     DiskFile(PathBuf),
 }
 
@@ -180,8 +160,6 @@ pub struct W2cDaxProcessConfig {
     /// Whether the helper confines itself with [`crate::sandbox`] before its guest boots
     /// (`--no-sandbox` when not): required unless a test's host forbids seccomp.
     pub sandbox: SandboxMode,
-    /// The user the helper runs as ([`HelperUser::for_this_process`] by default).
-    pub user: Option<HelperUser>,
 }
 
 impl W2cDaxProcessConfig {
@@ -207,7 +185,6 @@ impl W2cDaxProcessConfig {
             dax_read_fd: None,
             console_sink: None,
             sandbox: SandboxMode::Required,
-            user: HelperUser::for_this_process(),
         }
     }
 }
@@ -230,8 +207,6 @@ pub struct W2cProcessConfig {
     pub sandbox: SandboxMode,
     /// Optional callback receiving guest console output (stdout + stderr).
     pub console_sink: Option<ConsoleSink>,
-    /// The user the helper runs as ([`HelperUser::for_this_process`] by default).
-    pub user: Option<HelperUser>,
 }
 
 impl W2cProcessConfig {
@@ -245,7 +220,6 @@ impl W2cProcessConfig {
             vsock: true,
             sandbox: SandboxMode::Auto,
             console_sink: None,
-            user: HelperUser::for_this_process(),
         }
     }
 }
@@ -1089,7 +1063,6 @@ impl W2cProcessVm {
             &config.binary_path,
             inherit_fds,
             enable_sandbox,
-            config.user,
             console_rd,
             console_wr,
             console_wr_err,
@@ -1128,19 +1101,15 @@ impl W2cProcessVm {
         let (console_rd, console_wr) = create_cloexec_pipe().context("creating console pipe")?;
         let console_wr_err = dup_cloexec(console_wr.as_raw_fd()).context("duping console pipe")?;
 
-        // The helper opens no path: this process connects its VM socket and opens its disk file,
-        // and hands it the descriptors.
-        let backing_fd: OwnedFd = match &config.backing {
-            W2cDaxBacking::VmSocket { socket, .. } => {
-                std::os::unix::net::UnixStream::connect(socket)
-                    .with_context(|| format!("connecting to VM socket {}", socket.display()))?
-                    .into()
-            }
-            W2cDaxBacking::DiskFile(disk_file) => OpenOptions::new()
-                .read(true)
-                .open(disk_file)
-                .with_context(|| format!("opening disk file {}", disk_file.display()))?
-                .into(),
+        let disk_fd: Option<OwnedFd> = match &config.backing {
+            W2cDaxBacking::VmSocket { .. } => None,
+            W2cDaxBacking::DiskFile(disk_file) => Some(
+                OpenOptions::new()
+                    .read(true)
+                    .open(disk_file)
+                    .with_context(|| format!("opening disk file {}", disk_file.display()))?
+                    .into(),
+            ),
         };
 
         let mut cmd = Command::new(&config.binary_path);
@@ -1150,15 +1119,13 @@ impl W2cProcessVm {
         if let Some(cmdline) = &config.cmdline {
             cmd.arg("--cmdline").arg(cmdline);
         }
-        let mut inherit_fds: Vec<RawFd> = vec![backing_fd.as_raw_fd()];
-        match &config.backing {
-            W2cDaxBacking::VmSocket { cell, .. } => {
-                cmd.arg("--vm-socket-fd").arg(backing_fd.as_raw_fd().to_string());
-                cmd.arg("--cell").arg(cell);
-            }
-            W2cDaxBacking::DiskFile(_) => {
-                cmd.arg("--disk-fd").arg(backing_fd.as_raw_fd().to_string());
-            }
+        let mut inherit_fds: Vec<RawFd> = Vec::new();
+        if let W2cDaxBacking::VmSocket { socket, cell } = &config.backing {
+            cmd.arg("--vm-socket").arg(socket).arg("--cell").arg(cell);
+        }
+        if let Some(fd) = &disk_fd {
+            inherit_fds.push(fd.as_raw_fd());
+            cmd.arg("--disk-fd").arg(fd.as_raw_fd().to_string());
         }
         if config.read_only {
             cmd.arg("--read-only");
@@ -1192,14 +1159,13 @@ impl W2cProcessVm {
             &config.binary_path,
             inherit_fds,
             sandboxed,
-            config.user,
             console_rd,
             console_wr,
             console_wr_err,
             vsock_host_fd,
             config.console_sink,
         );
-        drop(backing_fd);
+        drop(disk_fd);
         drop(initrd_fd);
         drop(vsock_guest_fd);
         drop(config.dax_read_fd);
@@ -1212,7 +1178,6 @@ impl W2cProcessVm {
         binary_path: &Path,
         inherit_fds: Vec<RawFd>,
         sandboxed: bool,
-        user: Option<HelperUser>,
         console_rd: OwnedFd,
         console_wr: OwnedFd,
         console_wr_err: OwnedFd,
@@ -1229,19 +1194,12 @@ impl W2cProcessVm {
             }
         }
 
-        // The child drops its supplementary groups (as root, it has some to drop), then switches
-        // group and user, before the closure below runs: a failure fails the spawn.
-        if let Some(user) = user {
-            cmd.gid(user.gid).uid(user.uid);
-        }
-
         // SAFETY: `getpid` has no preconditions.
         let parent = unsafe { libc::getpid() };
         // SAFETY: Between `fork` and `exec` the closure makes only async-signal-safe calls
         // (`prctl`, `getppid`, `fcntl`) on values captured before the fork.
         unsafe {
             cmd.pre_exec(move || {
-                // After the switch of user, which clears it.
                 #[cfg(target_os = "linux")]
                 die_with(parent)?;
                 #[cfg(not(target_os = "linux"))]

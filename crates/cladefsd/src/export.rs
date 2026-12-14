@@ -15,11 +15,10 @@
 //! `cladefs-nfsd --init-xfs`) — zero V8, zero Node.js, zero BusyBox, and zero GPL-2.0 linkage
 //! into `cladefsd`.
 //!
-//! The helper runs sandboxed (board 17372; `unkernel_host::w2c`): no inherited environment, an
-//! unprivileged user when this daemon is root, its VM socket handed over connected, seccomp before
-//! its guest boots, and killed with this daemon. An export whose helper exits or whose guest stops
-//! answering fails, and is torn down at once, releasing its VM socket and version pin (board
-//! 17375), for the next `Serve*` to start afresh.
+//! The helper runs sandboxed (board 17372; `unkernel_host::w2c`): no inherited environment,
+//! seccomp before its guest boots, and killed with this daemon. An export whose helper exits or
+//! whose guest stops answering fails, and is torn down at once, releasing its VM socket and
+//! version pin (board 17375), for the next `Serve*` to start afresh.
 
 use crate::{Daemon, cells};
 use cladefs_config::{Serve9pConfig, ServeNfsConfig};
@@ -936,11 +935,7 @@ mod real {
                     return Some(Errno::EIO);
                 }
                 let mut liveness = liveness.lock().unwrap_or_else(PoisonError::into_inner);
-                let hung = liveness.hung(Instant::now(), || {
-                    // Opening and closing a connection is all a probe does: what failed it is
-                    // the answer.
-                    health_vm.connect_vsock(guest_port, LIVENESS_PROBE_TIMEOUT).is_ok()
-                });
+                let hung = liveness.hung(Instant::now(), || probe(&health_vm, guest_port));
                 hung.then(|| {
                     log::error!(
                         "cladefsd: unkernel {protocol:?} guest answered no probe for \
@@ -977,31 +972,66 @@ mod real {
     const LIVENESS_GRACE: Duration =
         unkernel_host::dax::FAULT_RETRY_BUDGET.saturating_add(Duration::from_secs(30));
 
+    /// Opens a vsock connection to the guest's server port and closes it, on a thread of its own
+    /// so that a guest slow to answer stalls neither the accept loop nor a stop: whether it
+    /// connected is the answer. It holds the helper only while it connects.
+    fn probe(vm: &Arc<W2cProcessVm>, port: u32) -> std::sync::mpsc::Receiver<bool> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let vm = Arc::downgrade(vm);
+        // Real host probe thread of the real unkernel backend, outside the simulation. A probe
+        // that can't start answers nothing this round, as a hung guest wouldn't.
+        let _ = std::thread::Builder::new().name("export-liveness".into()).spawn(move || {
+            let connected = vm
+                .upgrade()
+                .is_some_and(|vm| vm.connect_vsock(port, LIVENESS_PROBE_TIMEOUT).is_ok());
+            // The export may have gone, and its liveness with it.
+            let _ = answer.send(connected);
+        });
+        answered
+    }
+
     /// Whether an export's guest still answers (board 17372). Its helper alive is not enough: a
     /// guest kernel looping in a crafted image's code burns a CPU and serves nothing, and only
-    /// this daemon's death would otherwise end it. The probe opens a vsock connection to the
-    /// guest's server port and closes it: the guest kernel answers the handshake itself, without
-    /// the server's help, as long as it runs.
+    /// this daemon's death would otherwise end it. A probe ([`probe`]) connects to the guest's
+    /// server port: the guest kernel answers the handshake itself, without the server's help, as
+    /// long as it runs.
     struct Liveness {
         probed: Instant,
         answered: Instant,
+        /// The probe out, if one is: never two at once.
+        pending: Option<std::sync::mpsc::Receiver<bool>>,
     }
 
     impl Liveness {
         fn new(now: Instant) -> Self {
-            Self { probed: now, answered: now }
+            Self { probed: now, answered: now, pending: None }
         }
 
-        /// Probes with `probe` once [`LIVENESS_INTERVAL`] has passed since the last probe, and
-        /// says whether the guest has answered none for [`LIVENESS_GRACE`].
-        fn hung(&mut self, now: Instant, probe: impl FnOnce() -> bool) -> bool {
-            if now.saturating_duration_since(self.probed) < LIVENESS_INTERVAL {
-                return false;
+        /// Takes in the answer of the probe out, if it came, starts one with `probe` once
+        /// [`LIVENESS_INTERVAL`] has passed since the last and none is out, and says whether the
+        /// guest has answered none for [`LIVENESS_GRACE`].
+        fn hung(
+            &mut self,
+            now: Instant,
+            probe: impl FnOnce() -> std::sync::mpsc::Receiver<bool>,
+        ) -> bool {
+            if let Some(pending) = &self.pending {
+                match pending.try_recv() {
+                    Ok(connected) => {
+                        if connected {
+                            self.answered = now;
+                        }
+                        self.pending = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
             }
-            self.probed = now;
-            if probe() {
-                self.answered = now;
-                return false;
+            if self.pending.is_none()
+                && now.saturating_duration_since(self.probed) >= LIVENESS_INTERVAL
+            {
+                self.probed = now;
+                self.pending = Some(probe());
             }
             now.saturating_duration_since(self.answered) >= LIVENESS_GRACE
         }
@@ -1011,9 +1041,15 @@ mod real {
     mod tests {
         use super::*;
 
-        /// The probe runs once an interval, a guest answering never counts as hung, and one
-        /// answering nothing is hung exactly once the grace has passed since its last answer,
-        /// whenever in an interval that falls (a probe that answers late resets it).
+        fn answer(connected: bool) -> std::sync::mpsc::Receiver<bool> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(connected).unwrap();
+            rx
+        }
+
+        /// A probe starts once an interval and never while one is out; its answer counts once it
+        /// is in; a guest is hung exactly once the grace has passed since its last answer, a
+        /// probe still out included.
         #[test]
         fn a_guest_is_hung_only_after_the_grace_without_an_answer() {
             let start = Instant::now();
@@ -1024,14 +1060,18 @@ mod real {
             let grace = LIVENESS_GRACE.as_secs();
             let mut t = interval;
             while t < grace {
-                assert!(!liveness.hung(at(t), || false), "hung at {t}s");
+                assert!(!liveness.hung(at(t), || answer(false)), "hung at {t}s");
                 t += interval;
             }
-            assert!(liveness.hung(at(t), || false), "not hung at {t}s");
-            assert!(!liveness.hung(at(t + interval), || true));
-            assert!(!liveness.hung(at(t + 2 * interval), || false));
-            assert!(liveness.hung(at(t + interval + grace), || false));
-            assert!(!liveness.hung(at(t + interval + grace + 1), || panic!("probed twice")));
+            assert!(liveness.hung(at(t), || answer(false)), "not hung at {t}s");
+            // An answer counts once it is in, at the next check.
+            assert!(liveness.hung(at(t + interval), || answer(true)));
+            assert!(!liveness.hung(at(t + 2 * interval), || answer(false)));
+            // A probe that never answers is the only one out until it does.
+            let (_silent, out) = std::sync::mpsc::channel();
+            assert!(!liveness.hung(at(t + 3 * interval), || out));
+            assert!(!liveness.hung(at(t + 4 * interval), || panic!("probed while one is out")));
+            assert!(liveness.hung(at(t + 2 * interval + grace), || panic!("probed twice")));
         }
     }
 
@@ -1205,6 +1245,7 @@ mod real {
             let admission = Arc::clone(&admission);
             let stop_flag = Arc::clone(&stop_flag);
             let failed_flag = Arc::clone(&failed);
+            let loop_reaper = reaper.clone();
             // Real host accept-loop thread for in-process unkernel TCP proxy, outside the simulation.
             match std::thread::Builder::new().name(format!("export-{proto_name}")).spawn(
                 move || {
@@ -1219,7 +1260,7 @@ mod real {
                         admission,
                         stop_flag,
                         failed_flag,
-                        reaper,
+                        loop_reaper,
                     );
                 },
             ) {
@@ -1243,6 +1284,7 @@ mod real {
             failed,
             accept_thread: Some(accept_thread),
             runtime: Mutex::new(Some(runtime)),
+            reaper,
         }))
     }
 
@@ -1256,6 +1298,9 @@ mod real {
         failed: Arc<AtomicI32>,
         accept_thread: Option<std::thread::JoinHandle<()>>,
         runtime: Mutex<Option<Box<dyn ExportRuntime>>>,
+        /// Called by whichever of the accept loop and [`Export::failed`] finds the failure
+        /// first: the accept loop stops once `failed()` has.
+        reaper: Reaper,
     }
 
     impl Export for LiveExport {
@@ -1286,6 +1331,9 @@ mod real {
             {
                 self.failed.store(errno.raw(), Ordering::Release);
                 self.stop_flag.store(true, Ordering::Release);
+                // The accept loop, stopping now, won't: a reap of a slot already torn down finds
+                // nothing to do.
+                self.reaper.reap();
                 return Some(errno);
             }
             None

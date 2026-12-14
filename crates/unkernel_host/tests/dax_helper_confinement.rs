@@ -4,8 +4,8 @@
 
 //! Board 17372: `cladefs-unkernel-dax`, spawned as the daemon spawns it (`W2cProcessVm::boot_dax`),
 //! runs confined: seccomp on and `PR_SET_NO_NEW_PRIVS` set before its guest boots, with none of
-//! its parent's environment but diagnostics, unprivileged when its parent is root, and killed when
-//! its parent dies, but not when the thread that spawned it does.
+//! its parent's environment but diagnostics, and killed when its parent dies, but not when the
+//! thread that spawned it does.
 //!
 //! Needs the helper, which `//crates/unkernel_host:dax_helper_confinement_test` builds and names
 //! in `CLADEFS_UNKERNEL_DAX`; Linux only.
@@ -28,23 +28,9 @@ const SECRET: (&str, &str) = ("AWS_SECRET_ACCESS_KEY", "AUDIT_SENTINEL_KMS_SECRE
 /// helper and waits to be killed.
 const PARENT_ROLE: &str = "CLADEFS_CONFINEMENT_TEST_PARENT";
 
-/// The helper's binary: under root, a copy `nobody` can execute (Bazel's output tree is
-/// private to its user), as an installed helper is.
 fn helper() -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
     let built = std::env::var_os("CLADEFS_UNKERNEL_DAX").expect("CLADEFS_UNKERNEL_DAX");
-    let built = std::fs::canonicalize(built).unwrap();
-    // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return built;
-    }
-    let dir = std::env::temp_dir().join(format!("dax-confinement-bin-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let copy = dir.join("cladefs-unkernel-dax");
-    std::fs::copy(&built, &copy).unwrap();
-    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
-    copy
+    std::fs::canonicalize(built).unwrap()
 }
 
 /// The helper's `/proc` status, or none once it is gone or a zombie.
@@ -84,8 +70,7 @@ fn spawn_waiting(socket: PathBuf) -> W2cProcessVm {
 }
 
 /// The helper's seccomp filter and no-new-privileges flag are on before its guest runs; its
-/// environment holds none of the daemon's credentials, only what diagnostics need; it runs as
-/// `nobody` when its parent is root.
+/// environment holds none of the daemon's credentials, only what diagnostics need.
 #[test]
 fn the_helper_runs_confined_with_none_of_the_daemons_environment() {
     if std::env::var_os(PARENT_ROLE).is_some() {
@@ -116,11 +101,6 @@ fn the_helper_runs_confined_with_none_of_the_daemons_environment() {
         std::thread::sleep(Duration::from_millis(1));
     };
     assert_eq!(field(&status, "NoNewPrivs:"), "1");
-    // SAFETY: `geteuid` has no preconditions.
-    let uid = if unsafe { libc::geteuid() } == 0 { 65534 } else { unsafe { libc::geteuid() } };
-    let uids: Vec<&str> = field(&status, "Uid:").split_whitespace().collect();
-    let uid = uid.to_string();
-    assert_eq!(uids, [uid.as_str(); 4], "Uid: {uids:?}");
 
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
     let names: Vec<String> = environ
