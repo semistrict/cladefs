@@ -183,14 +183,16 @@ impl Footprint {
     }
 
     /// Whether its cell is past its fair share of its disk, as it is under pressure (board 17374):
-    /// its tenant's share by weight, which the governor gives its allotment as the pressure begins
-    /// and past which its writes are refused ([`DiskFull::Share`]); or, in no allotment with a
-    /// share, an equal part of what the disk allows its cells, per cell open on it. A cell past it
-    /// has its commits wait for its uploads (`upload::Shared::pressed`), a tenant within it
-    /// committing on beside it.
+    /// of what the disk keeps its cells below pressure, its allowance less its headroom, its
+    /// tenant's share by weight, which the governor gives its allotment as the pressure begins
+    /// ([`Allotment::lag_share`]); or, in no allotment with one, an equal part per cell open on
+    /// the disk. A cell past it has its commits wait for its uploads (`upload::Shared::pressed`),
+    /// a tenant within it committing on beside it. Their parts summed are the line the disk's
+    /// pressure begins at: when every cell holds a backlog alike, a disk under pressure has every
+    /// one of them past its part, a single cell's included.
     pub fn over_share(&self) -> bool {
         if let Some(allotment) = self.allotment()
-            && let Some(share) = allotment.share()
+            && let Some(share) = allotment.lag_share()
         {
             return allotment.charged() > share;
         }
@@ -943,6 +945,10 @@ pub struct Allotment {
     /// What it keeps while its disk is under pressure, its share by weight, or [`NONE`]
     /// otherwise: past it, its writes are refused (doc-22, TASK-539.10).
     share: AtomicU64,
+    /// Its share by weight of what its disk keeps its cells below pressure (its allowance less its
+    /// headroom), while it is under pressure, or [`NONE`] otherwise: past it, its cells' commits
+    /// wait for their uploads (board 17374).
+    lag_share: AtomicU64,
     /// Every allotment on its host together.
     total: Arc<Total>,
 }
@@ -1006,6 +1012,7 @@ pub fn allotment_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<Arc<Allot
             disk,
             weight: AtomicU64::new(DEFAULT_WEIGHT),
             share: AtomicU64::new(NONE),
+            lag_share: AtomicU64::new(NONE),
             total: Arc::clone(&host.footprints.total),
         });
         allotments.push(Arc::downgrade(&made));
@@ -1156,6 +1163,18 @@ impl Allotment {
         self.share.store(bytes.unwrap_or(NONE), Ordering::Relaxed);
     }
 
+    /// What its cells may hold, while its disk is under pressure, before their commits wait for
+    /// their uploads, if it is ([`Footprint::over_share`]).
+    pub fn lag_share(&self) -> Option<u64> {
+        Some(self.lag_share.load(Ordering::Relaxed)).filter(|share| *share != NONE)
+    }
+
+    /// Has its cells' commits wait for their uploads past `bytes` while its disk is under
+    /// pressure, its share by weight of what the disk keeps below pressure; or, without, never.
+    pub fn set_lag_share(&self, bytes: Option<u64>) {
+        self.lag_share.store(bytes.unwrap_or(NONE), Ordering::Relaxed);
+    }
+
     /// What its cells are charged, what they take, reserve and hold admitted: what its limit and
     /// share weigh.
     pub fn charged(&self) -> u64 {
@@ -1200,10 +1219,12 @@ pub enum DiskFull {
     Share,
 }
 
-/// An equal part, per cell open on `disk`, of what it allows its cells: its allowance but what its
-/// non-evictable CAS packs and its POSIX WAL segments hold ([`Footprint::over_share`]).
+/// An equal part, per cell open on `disk`, of what it keeps its cells below pressure: its
+/// allowance less its headroom and what its non-evictable CAS packs and its POSIX WAL segments
+/// hold ([`Footprint::over_share`]).
 fn cell_part(disk: &HostDisk) -> u64 {
     let allowed = (disk.effective_allowance())
+        .saturating_sub(disk.headroom())
         .saturating_sub(disk.cas_pinned.get())
         .saturating_sub(disk.wal.get());
     allowed / disk.cells.cells().max(1)

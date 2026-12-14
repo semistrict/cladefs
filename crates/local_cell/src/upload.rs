@@ -2909,7 +2909,7 @@ impl<D: Dir, B: bucket_cell::Bucket> bucket_cell::host_disk::Urge for Shared<D, 
         self.wake.notify_one();
     }
 
-    fn relieved(&self) {
+    fn reweighed(&self) {
         self.changed.notify(usize::MAX);
     }
 }
@@ -4417,9 +4417,27 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         } else {
             bucket_cell::buggify::probe("upload_fail_other");
         }
-        progress.failed = Some(err);
+        let stopping = progress.stop;
+        let acknowledged = progress.head_acknowledged;
+        progress.failed = Some(err.clone());
         drop(progress);
         self.clear_pending_drops();
+        // An uploader stopping in a `DrainMode::Wal` drain that its cell's level has upload what
+        // it committed (an `Fsync::Ordered` cell's, [`Shared::wal_drains`]) and leaving some of
+        // it not uploaded fails the drain, which would otherwise find its uploaders gone and say
+        // it is clean, nothing fencing those commits (board 17370).
+        if stopping
+            && !self.wal_drains()
+            && let Some(host) = &self.host
+            && host.wal_draining()
+            && let Some(cell) = self.cell.get()
+            && !cell.last_commit().is_ok_and(|last| last <= acknowledged)
+        {
+            host.record_wal_drain_failure(format!(
+                "cell {}'s uploader stopped with commits not uploaded: {err}",
+                writer.cell()
+            ));
+        }
     }
 
     /// Opens the cell `recovering` recovered, as the bucket holds its cell (see the module's

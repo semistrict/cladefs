@@ -627,15 +627,15 @@ impl OpenCell {
             evidence.close().await;
         }
         fail::fail_point!("open_cell::closing");
-        // Asked before its uploader goes: an `Fsync::Wal` cell's close, in a `DrainMode::Wal`
-        // drain, is the last of what keeps its commits not uploaded (board 17370).
-        let wal_drains = self.wal_drains();
         if let Some(uploader) = self.uploader.take() {
             uploader.close().await;
         }
         if let Err(err) = self.local.close().await {
             log::error!("cladefs: closing an extent store: {err:#}");
-            if wal_drains {
+            // Any cell's, at whatever level, as the drain stands now: an `Fsync::Wal` cell's close
+            // is the last of what keeps its commits not uploaded, and an `Fsync::Ordered` cell's
+            // failing is a drain's failing too (board 17370).
+            if self.host.local().wal_draining() {
                 self.host.local().record_wal_drain_failure(format!(
                     "closing extent store for cell {} failed: {err:#}",
                     self.cell()

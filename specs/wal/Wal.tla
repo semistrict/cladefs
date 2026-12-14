@@ -214,19 +214,22 @@ MountWal(h, w) ==
 Take(h, w, as_drainer) ==
     /\ head_owner = 0
     /\ w \in host_wals[h]
-    /\ as_drainer => (vol_dir[w] /\ (head_wal = w \/ vol_commits[w] > cold))
+    \* The startup drainer takes only cells whose head names a volume: Fsync::Wal cells'.
+    /\ as_drainer => (level = "wal" /\ vol_dir[w] /\ (head_wal = w \/ vol_commits[w] > cold))
     /\ LET can_take ==
                IF On("refuseForeignWal")
                THEN (head_wal = 0 \/ head_wal = w)
                ELSE TRUE
+           \* An Fsync::Ordered cell's local commits, which no CAS precedes, replay as they are;
+           \* only an Fsync::Wal cell's are discarded with no head.wal naming them.
            should_replay ==
-               IF On("replayOnlyIfHeadMatches")
+               IF level = "wal" /\ On("replayOnlyIfHeadMatches")
                THEN (head_wal = w /\ vol_dir[w])
                ELSE (vol_dir[w] /\ vol_commits[w] > cold)
            replayed_max == IF should_replay THEN vol_commits[w] ELSE 0
            new_local == IF replayed_max > cold THEN replayed_max ELSE cold
            new_head_wal == IF On("preserveWalOnTake") THEN head_wal ELSE 0
-           stale_replayed == should_replay /\ head_wal = 0 /\ replayed_max > cold
+           stale_replayed == level = "wal" /\ should_replay /\ head_wal = 0 /\ replayed_max > cold
            new_vol_commits ==
                IF head_wal = 0 /\ ~should_replay THEN cold ELSE vol_commits[w]
            new_vol_punched ==
@@ -601,7 +604,7 @@ NoPunchedCorruption == ~corrupted
 \* ---- Reachability Negations (used only by Reaches*.cfg, which expect violation) ----
 
 NoFullAttachDetachReclaim ==
-    ~(acked = MaxCommits /\ cold = MaxCommits /\ head_wal = 0 /\ ~vol_dir[1])
+    ~(level = "wal" /\ acked = MaxCommits /\ cold = MaxCommits /\ head_wal = 0 /\ ~vol_dir[1])
 
 NoReattachDrain == ~reattached
 
