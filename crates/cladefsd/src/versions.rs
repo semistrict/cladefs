@@ -113,12 +113,22 @@ impl Versions {
                 let weak = Arc::downgrade(&readers);
                 let work = self.publications.clone();
                 drop(daemon.spawn(async move {
-                    let mut delay = 60;
+                    let mut delay = SCAN_EVERY;
                     loop {
-                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        let rested = tokio::time::sleep(Duration::from_secs(delay));
+                        // A release past the bound wakes it at once (board 17528), but while it
+                        // backs off a failure: its references left standing are this scan's.
+                        if delay == SCAN_EVERY {
+                            tokio::select! {
+                                () = rested => {}
+                                () = work.overflowed.notified() => {}
+                            }
+                        } else {
+                            rested.await;
+                        }
                         let Some(held) = weak.upgrade() else { break };
                         delay = match held.clean(&work, &bucket).await {
-                            Ok(()) => 60,
+                            Ok(()) => SCAN_EVERY,
                             Err(err) => {
                                 log::warn!("cladefsd: scanning released versions: {err}");
                                 (2 * delay).min(900)
@@ -393,16 +403,23 @@ impl Reference {
         owner.bucket.create_reader_reference(&index).await.map_err(failed)?;
         let key = layout::ephemeral_reference(origin.parent, origin.at, incarnation, id);
         // BUGGIFY (board 17528): the reference landing long after the reader's first trusted read,
-        // its version dropped and a pass over its cell between; then its answer lost, as a PUT's
-        // that landed may be: a reader never admitted, its reference standing over what the pass
-        // deleted.
+        // its version dropped and a pass over its cell between.
         if bucket_cell::buggify!(0.1) {
             bucket_cell::buggify::hold(Duration::from_secs(5)).await;
         }
         owner.published = Published::Sent;
-        owner.bucket.create_reader_reference(&key).await.map_err(failed)?;
-        if bucket_cell::buggify!(0.1) {
-            return Err(failed("BUGGIFY: the reader reference's PUT landed, its answer lost"));
+        let answered = owner.bucket.create_reader_reference(&key).await.map_err(|e| e.to_string());
+        // BUGGIFY (board 17528): its answer lost, as a PUT's that landed may be.
+        let answered = match answered {
+            Ok(()) if bucket_cell::buggify!(0.1) => Err("BUGGIFY: its answer lost".to_owned()),
+            answered => answered,
+        };
+        // An error may come after the PUT landed: found there, it is as good as answered; not
+        // found, it may land yet, and is withdrawn as it is let go of ([`Published::Sent`]).
+        if let Err(err) = answered
+            && bucket::head(&*owner.bucket, &key).await.map_err(failed)?.is_none()
+        {
+            return Err(failed(format!("publishing reader reference {key}: {err}")));
         }
         owner.published = Published::Referred;
         if lifecycle::decommissioned(&*owner.bucket, incarnation, origin.parent)
@@ -424,7 +441,14 @@ struct Publications {
     members: Mutex<std::collections::BTreeSet<u16>>,
     debt: std::sync::atomic::AtomicU64,
     releasing: std::sync::atomic::AtomicUsize,
+    /// Told when a reference is let go of past the bound on releases at once: the scan, woken,
+    /// releases it, as it releases every reference of an index whose reader is gone.
+    overflowed: tokio::sync::Notify,
 }
+
+/// How often, in seconds, the reader index is scanned for references whose readers are gone, but
+/// as a release past the bound wakes it.
+const SCAN_EVERY: u64 = 60;
 
 impl Publications {
     async fn scan(&self, bucket: &RoutedBucket, inc: u64) -> Result<(), CellError> {
@@ -479,8 +503,8 @@ impl Drop for Reference {
     fn drop(&mut self) {
         self.publications.active.lock().unwrap().remove(&self.id);
         // The scanner owns unanswered index PUTs, late reference PUTs and
-        // excess release work. Bound outstanding deletes even if a whole rack
-        // closes during an outage.
+        // excess release work, which wakes it. Bound outstanding deletes even
+        // if a whole rack closes during an outage.
         let withdraw = match self.published {
             Published::Unreferred => return,
             Published::Sent => true,
@@ -493,6 +517,9 @@ impl Drop for Reference {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 64).then_some(n + 1))
             .is_err()
         {
+            // Left standing, it may stand over an origin a pass collected: every pass of the cell
+            // would refuse it until the scan (board 17528).
+            work.overflowed.notify_one();
             return;
         }
         let (bucket, readers, origin, id) =
