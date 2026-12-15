@@ -208,6 +208,12 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
+      - name: Test wasm2c file barriers
+        if: matrix.parts == 'scripts'
+        run: |
+          git submodule update --init --depth 1 gpl/rekernel
+          git -C gpl/rekernel submodule update --init --depth 1 unkernel
+          bazel test //gpl:fd_disk_test
       # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
       # fetch. Cache Go modules explicitly via actions/cache (works on both GHA and Hotbed CI).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -273,6 +279,12 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
+      - name: Test wasm2c file barriers on macOS
+        if: matrix.parts == 'workspace'
+        run: |
+          git submodule update --init --depth 1 gpl/rekernel
+          git -C gpl/rekernel submodule update --init --depth 1 unkernel
+          bazel test //gpl:fd_disk_test
       # cladefs: the files a daemon may keep open, as a host's (board 13850): macOS lets a process
       # keep 10,240 (kern.maxfilesperproc), which serves 38 VM processes' connections, fewer than
       # the control API's tests open at once; each daemon raises its own limit to it.
@@ -290,10 +302,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel host links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -323,10 +331,6 @@ jobs:
       CLADEFS_SOAK_SECS: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel host links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -475,12 +479,12 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             bazel_config: musl-x86_64
-            packages: lld
+            packages: ""
             elf_machine: Advanced Micro Devices X86-64
             smoke_runner: ""
           - target: aarch64-unknown-linux-musl
             bazel_config: musl-aarch64
-            packages: lld qemu-user-static
+            packages: qemu-user-static
             elf_machine: AArch64
             smoke_runner: qemu-aarch64-static
     steps:
@@ -488,6 +492,7 @@ jobs:
         with:
           submodules: true
       - name: Install build and verification tools
+        if: matrix.packages != ''
         uses: ./.github/actions/apt-install
         with:
           packages: ${{ matrix.packages }}
