@@ -4282,13 +4282,14 @@ async fn s3_multipart_create(
     .await
 }
 
-/// cladefs: the longest a write is held by [`zombie_hold`].
+/// cladefs: the longest a write is held by [`zombie_hold`]: what a simulation's bound on work
+/// that writes to the bucket counts, a hold per write (board 17463).
 /// Under RewindVM (`--config=rewind-sancov` outside tests), capped at 50 ms so `FlipBuggify`
 /// still creates write races without triggering 45-second wall-clock timeouts.
 #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
-const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
+pub const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
 #[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
-const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+pub const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// cladefs: BUGGIFY's (board 14565, doc-24): waits up to [`ZOMBIE_HOLD`] of the clock's time, as
 /// the run's seed says, before a write goes out, so that a writer taken over lands its create or
@@ -4753,6 +4754,53 @@ pub(crate) mod tests {
                 );
             }
         });
+    }
+
+    /// cladefs: a bucket outlives the runtime of its first call (board 17608). What a backend opens
+    /// for its calls, a channel and its tasks or a pool of connections, its first call may open on
+    /// a runtime of that call's own, as `cladefs_core::host_cell`'s load of a bucket's format gates
+    /// makes it, on a thread of its own: once that runtime has ended, the bucket still answers
+    /// calls, on whichever runtime makes them. Each backend: S3 over HTTP, and GCS over gRPC,
+    /// regional and zonal.
+    #[cfg(not(madsim))]
+    #[test]
+    fn buckets_outlive_their_first_calls_runtime() {
+        use crate::gcs_server::{BUCKET, GcsServer, Layout};
+        let serving = runtime();
+        let (s3, gcs) = serving.block_on(async {
+            let gcs = GcsServer::start(&[(BUCKET, Layout::Regional), ("zonal", Layout::Zonal)]);
+            (S3Server::start(None), gcs)
+        });
+        let buckets = [
+            ("s3", s3.bucket("outlived")),
+            ("gcs regional", gcs.bucket(BUCKET, "outlived")),
+            ("gcs zonal", gcs.bucket("zonal", "outlived")),
+        ];
+        for (backend, bucket) in buckets {
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    let once =
+                        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    once.block_on(crate::bucket::create(&*bucket, "first", b"first".to_vec()))
+                });
+                assert!(
+                    matches!(first.join().unwrap(), Ok(crate::bucket::Created::Created(_))),
+                    "{backend}"
+                );
+            });
+            // A bucket's helpers retry a failure until it answers: one that never can, of a
+            // channel whose tasks ended, fails the test by its bound, rather than hanging it.
+            let bound = std::time::Duration::from_secs(60);
+            let later = serving.block_on(async {
+                let calls = async {
+                    crate::bucket::create(&*bucket, "later", b"later".to_vec()).await.unwrap();
+                    crate::bucket::get(&*bucket, "first").await.unwrap().map(|object| object.bytes)
+                };
+                tokio::time::timeout(bound, calls).await
+            });
+            let read = later.unwrap_or_else(|_| panic!("{backend}: no answer once it ended"));
+            assert_eq!(read.as_deref(), Some(&b"first"[..]), "{backend}");
+        }
     }
 
     /// Probes the bucket at `url`'s conditional writes, and runs cells' lifecycle there.
