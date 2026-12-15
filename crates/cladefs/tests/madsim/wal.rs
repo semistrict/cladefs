@@ -68,14 +68,14 @@ async fn wait_for_wal_id(host: u8) -> String {
 
 /// How long a host's background drainer may take, from its start, to clear a recovered cell's
 /// `head.wal` in a world whose bucket spaces writes of a key `spacing` apart ([`world_spaced`]),
-/// BUGGIFY on: its take and its detach write the cell's head, each after the spacing, and those
-/// two, its first state and its segment may each be held up to
-/// [`bucket_cell::object_bucket::ZOMBIE_HOLD`]; a second's slack for retries' backoffs and the
-/// seeded bucket's moments out of reach (board 17463: a bound of 20 s with 5 s spacing failed
-/// on two holds of 6.8 s and 7.1 s, the drainer never stuck).
+/// BUGGIFY on: its take and its detach write the cell's head, each after the spacing; those two
+/// and its first state may each be held once, up to [`bucket_cell::object_bucket::ZOMBIE_HOLD`],
+/// and its segment's create twice (a site for any write, one for segments'); a second's slack for
+/// retries' backoffs and the seeded bucket's moments out of reach (board 17463: a bound of 20 s
+/// with 5 s spacing failed on two holds of 6.8 s and 7.1 s, the drainer never stuck).
 fn drained_within(spacing: Duration) -> Duration {
-    const WRITES: u32 = 4;
-    2 * spacing + WRITES * bucket_cell::object_bucket::ZOMBIE_HOLD + Duration::from_secs(1)
+    const HOLDS: u32 = 5;
+    2 * spacing + HOLDS * bucket_cell::object_bucket::ZOMBIE_HOLD + Duration::from_secs(1)
 }
 
 async fn wait_head_wal_cleared(

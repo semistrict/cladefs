@@ -169,6 +169,15 @@ impl HeldLock {
     fn last(&self) -> Arc<Held> {
         Arc::clone(&self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
+
+    /// [`HeldLock::last`], unless a change is under way this instant: what a simulation's
+    /// snapshot of a daemon takes, which compares the head with the bucket's copy, which such a
+    /// change may already have written (review 1172 #1).
+    #[cfg(madsim)]
+    fn settled(&self) -> Option<Arc<Held>> {
+        let _unchanging = self.held.try_lock()?;
+        Some(self.last())
+    }
 }
 
 /// [`HeldLock::lock`]'s: the head, held, which, if changed, is what [`HeldLock::last`] says once
@@ -2209,14 +2218,16 @@ impl<B: Bucket> Writer<B> {
         versions
     }
 
-    /// cladefs: [`Writer::versions`], with whether they are settled: what a test reads of it
-    /// without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take step 5).
-    /// `settled` is `false` while lazy open's first state is still settling (`uncounted`) and
-    /// `versions` holds the already-counted subset (review 1031 #5659).
+    /// cladefs: [`Writer::versions`], unless a change of its head is under way this instant: what a
+    /// test reads of it without awaiting, its daemon's state taken at one instant (board 15001,
+    /// doc-33 Take step 5), which the change may already have written to the bucket. Returns
+    /// `(versions, settled)` where `settled` is `false` while lazy open's first state is still
+    /// settling (`uncounted`) and `versions` holds the already-counted subset (review 1031 #5659).
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> (Vec<layout::Version>, bool) {
+    pub fn try_versions(&self) -> Option<(Vec<layout::Version>, bool)> {
+        let versions = self.held.settled()?.head.versions.clone();
         let settled = self.uncounted().is_none();
-        (self.versions(), settled)
+        Some((self.counted_of(versions), settled))
     }
 
     /// cladefs: drops the versions `ids` names, those the cell's head names of them, and those of

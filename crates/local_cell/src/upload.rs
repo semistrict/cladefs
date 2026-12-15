@@ -2492,15 +2492,15 @@ impl<D: Dir> Uploader<D> {
         }
     }
 
-    /// cladefs: [`Uploader::versions`], unless its acknowledgements moved on while read: what a test
-    /// reads without awaiting, its daemon's state taken at one instant (board 15001). Returns
-    /// `(versions, settled)` where `settled` is `false` while lazy open is still settling
-    /// (review 1031 #5659).
+    /// cladefs: [`Uploader::versions`], unless its writer's head is changing this instant or its
+    /// acknowledgements moved on while read: what a test reads without awaiting, its daemon's
+    /// state taken at one instant (board 15001). Returns `(versions, settled)` where `settled` is
+    /// `false` while lazy open is still settling (review 1031 #5659).
     #[cfg(madsim)]
     pub fn try_versions(&self) -> Option<(Versions, bool)> {
         let before = self.shared.head_acknowledged();
         let (uploaded, settled) = match self.shared.writer() {
-            Some(writer) => writer.try_versions(),
+            Some(writer) => writer.try_versions()?,
             None => (Vec::new(), true),
         };
         let local = self.cell().local_versions(before);
