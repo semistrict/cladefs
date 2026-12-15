@@ -94,6 +94,7 @@ pub mod faults;
 #[cfg(feature = "full")]
 pub mod fetch;
 pub mod gates;
+pub mod metadata;
 pub mod gc_metrics;
 #[cfg(feature = "full")]
 pub(crate) mod gcs;

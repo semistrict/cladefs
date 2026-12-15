@@ -257,6 +257,27 @@ pub struct BucketConfig {
     /// finishes before any conditional write). Default `false`.
     #[serde(default)]
     pub defer_warm: bool,
+    /// How this host's boot treats the storage-version ratchet (`formats`, doc-28) of its home
+    /// bucket and the buckets its registry records (board 17383): left to `cladefsctl ratchet`
+    /// (`"manual"`, the default), or advanced to this build's latest (`"latest"`).
+    #[serde(default)]
+    pub ratchet: RatchetPolicy,
+}
+
+/// `[bucket].ratchet`: who advances the buckets' storage-version ratchet (board 17383).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RatchetPolicy {
+    /// The operator, with `cladefsctl ratchet`, once every host and collector runs a build that
+    /// reads the new version: until then a newer build writes the version the bucket is gated at,
+    /// and rolling back to the older build stays safe.
+    #[default]
+    Manual,
+    /// The daemon, at its boot, before it writes anything: its home bucket ratcheted to this
+    /// build's `CURRENT_STORAGE`, then every other bucket of its registry, so that it always writes
+    /// the newest formats it has. A host on an older build then fails hard on those buckets, and
+    /// rolling back means a build that reads the new version.
+    Latest,
 }
 
 /// Upper-case non-secret per-bucket override keys permitted under `[buckets.<N>]` in TOML.

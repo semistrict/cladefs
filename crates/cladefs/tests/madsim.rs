@@ -98,6 +98,9 @@ struct Kept {
     /// When true, places `part-cache` on a separate local NVMe mount (`<root>/nvme-part-cache`)
     /// via `[disk].part_cache_dirs` so cross-device seeding is exercised (board 17308).
     nvme_part_cache: bool,
+    /// `[bucket].ratchet`: whether booting ratchets the buckets to this build's latest (board
+    /// 17383).
+    ratchet: cladefs_core::config::RatchetPolicy,
 }
 
 impl Kept {
@@ -114,6 +117,7 @@ impl Kept {
         wal_detach_idle_secs: None,
         drain_mode: cladefs_core::config::DrainMode::Bucket,
         nvme_part_cache: false,
+        ratchet: cladefs_core::config::RatchetPolicy::Manual,
     };
 
     /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
@@ -148,6 +152,12 @@ impl Kept {
     /// Overrides `[daemon].drain_mode` on booted hosts (board 17273).
     const fn with_drain_mode(mut self, mode: cladefs_core::config::DrainMode) -> Self {
         self.drain_mode = mode;
+        self
+    }
+
+    /// Overrides `[bucket].ratchet` on booted hosts (board 17383).
+    const fn with_ratchet(mut self, ratchet: cladefs_core::config::RatchetPolicy) -> Self {
+        self.ratchet = ratchet;
         self
     }
 
@@ -264,6 +274,7 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
     cfg.daemon.drain_mode = kept.drain_mode;
+    cfg.bucket.ratchet = kept.ratchet;
     cfg.memory.bytes = Some(ByteSize(256 << 20));
     if kept.extra_rw_disks > 0 {
         for idx in 0..=kept.extra_rw_disks {
@@ -376,16 +387,17 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
         std::future::pending::<()>().await;
     }
     // Every world's buckets are this build's, made empty or given their gates first: none is
-    // pre-ratchet, whose gates a daemon pins to the oldest, refusing disk cells. A daemon booting
-    // leaves its bucket's `formats` written, before anything else of its own, and loads what it
-    // says: one that left it unwritten made the bucket pass for pre-ratchet once its first objects
-    // landed, to the hosts booting after it and to the bucket's formatting (board 16149).
+    // pre-ratchet, whose gates a daemon pins to the oldest, refusing disk cells, but one a host
+    // booting under `[bucket] ratchet = "latest"` ratchets (board 17383). A daemon booting leaves
+    // its bucket's `formats` written, before anything else of its own, and loads what it says:
+    // one that left it unwritten made the bucket pass for pre-ratchet once its first objects
+    // landed, to the hosts booting after it and to the bucket's formatting (board 16149). Another
+    // host's ratchet may have advanced it since, never lowered it (board 17383).
     let gates = daemon.host().bucket_host().ratchet().snapshot();
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
     let written = bucket_cell::gates::get(&*home.own()).await;
-    assert_eq!(
-        written,
-        Ok(Some(gates)),
+    assert!(
+        matches!(written, Ok(Some(written)) if written.merge_monotonic(gates) == written),
         "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}"
     );
     // As cladefsd's main parks once it booted: a node whose init returns exits, its tasks with it.

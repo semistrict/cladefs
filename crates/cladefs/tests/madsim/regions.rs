@@ -401,12 +401,27 @@ impl Kms {
     }
 }
 
+/// A region's bucket as a build before `metadata.json` left it, and its hosts (board 17383).
+#[derive(Clone, Copy)]
+struct Older {
+    /// Its `formats` (format gates v1): these gates, or none, a pre-ratchet bucket's.
+    gates: Option<formats::Gates>,
+    /// What its hosts keep.
+    kept: Kept,
+}
+
 impl Regions {
     /// Regions 1 to `kmses`' count, their buckets formatted and added to region 1's, the root's,
     /// as an operator does (`cladefsctl format-bucket`, `add-bucket`), each recording its URL and
     /// its KMS; each KMS holding tenant 0's KEK; their hosts booted, their buckets' requests going
     /// as `odds` says from then on.
     async fn boot(kmses: Vec<Kms>, odds: Odds) -> Self {
+        Self::boot_older(kmses, odds, |_| None).await
+    }
+
+    /// [`Regions::boot`], each region's bucket and hosts as `older` says by its number, if it says:
+    /// its `formats` rewritten once it was formatted and added, before its hosts boot.
+    async fn boot_older(kmses: Vec<Kms>, odds: Odds, older: impl Fn(u16) -> Option<Older>) -> Self {
         // Once a process: a determinism check runs the test twice in it.
         let _ = cladefs::cladefsd::logging::to_stderr();
         bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
@@ -458,6 +473,19 @@ impl Regions {
             let bucket = &opened[usize::from(entry.number) - 1];
             identity::spread_to(&registry, entry, bucket).await.unwrap();
         }
+        for (region, bucket) in (1..=count).zip(&opened) {
+            let Some(Older { gates, .. }) = older(region) else { continue };
+            bucket_cell::Bucket::delete(bucket, layout::METADATA).await.unwrap();
+            bucket_cell::Bucket::delete(bucket, layout::FORMATS).await.unwrap();
+            if let Some(gates) = gates {
+                let v1 = format!(
+                    "cladefs format 1\nstorage {}\nfxfs {}\n",
+                    gates.storage, gates.removed_fxfs
+                );
+                let made = bucket_cell::bucket::create(bucket, layout::FORMATS, v1.into_bytes());
+                assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
+            }
+        }
         for region in &regions {
             region.faults.set(odds);
         }
@@ -468,6 +496,7 @@ impl Regions {
         let nodes = (1..=hosts)
             .map(|host| {
                 let region = region_of(host);
+                let kept = older(region).map_or(Kept::NONE, |older| older.kept);
                 let kms = &kmses[usize::from(region) - 1];
                 let root = Path::new(ROOTS).join(format!("host{host}"));
                 let home = Home::At {
@@ -482,7 +511,7 @@ impl Regions {
                     |b| b.name(format!("host{host}")).ip(control(host).ip()),
                     move || {
                         let (root, home) = (root.clone(), home.clone());
-                        async move { boot(host, &root, home, Kept::NONE).await }
+                        async move { boot(host, &root, home, kept).await }
                     },
                 )
             })
@@ -2061,4 +2090,103 @@ async fn recorded_kms_urls_reach_what_the_host_trusts_alone() {
     );
     let refused = Err(Some(cladefs::Errno::EACCES));
     assert_eq!(fork(4, versions[0]).await.unwrap(), refused, "host 4 allows none");
+}
+
+/// Board 17383: `[bucket] ratchet = "latest"`, and buckets moved to `metadata.json`. Region 1's
+/// bucket pre-ratchet, as a build from before the ratchet left it, with no `formats`; region 2's
+/// gated at the oldest storage version in `formats` v1, as a build before `metadata.json` left it.
+/// Region 1's hosts boot under `ratchet = "latest"` at once, region 2's under the default, an
+/// operator ratchets each bucket meanwhile to a version between (`cladefsctl ratchet`), and every
+/// bucket's requests fail as the seed says. Region 1's hosts ratchet their own bucket to this
+/// build's latest as they boot, each from what the other and the operator wrote (CAS), and spread
+/// it to region 2's, whose own hosts never ratchet it: every bucket ends at the latest, never
+/// lowered on the way, and region 1's hosts write the latest, to their own bucket and region 2's.
+/// Each bucket moved to `metadata.json`, its `formats` left as builds before the move refuse, and
+/// its storage versions every one its gates were seen at.
+#[madsim::test]
+async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
+    use bucket_cell::gates;
+    use cladefs_core::config::RatchetPolicy;
+    use formats::gates::{CURRENT_STORAGE, Gates, OLDEST_STORAGE};
+    use madsim::rand::Rng as _;
+    let older = |region| {
+        Some(match region {
+            1 => Older { gates: None, kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest) },
+            _ => Older { gates: Some(Gates::oldest()), kept: Kept::NONE },
+        })
+    };
+    let world = Regions::boot_older(vec![Kms::trusting(); 2], ODDS, older).await;
+    let operator = world.seen().into_iter().map(|seen| {
+        let mut rng = madsim::rand::thread_rng();
+        let after = Duration::from_millis(rng.gen_range(0..2000));
+        let storage = rng.gen_range(OLDEST_STORAGE + 1..=CURRENT_STORAGE);
+        async move {
+            madsim::time::sleep(after).await;
+            match gates::ratchet(&*seen, Some(storage), None).await {
+                // Region 1's hosts ratcheted it further first.
+                Ok(_)
+                | Err(bucket_cell::Error::Gates(formats::GateError::CannotDowngrade { .. })) => {}
+                Err(err) => panic!("the operator's ratchet to storage {storage}: {err}"),
+            }
+        }
+    });
+    let operator = madsim::task::spawn(futures::future::join_all(operator));
+    let latest = Gates::current();
+    let mut last = [Gates::oldest(); 2];
+    // Each bucket's hosts wrote at the oldest before any ratchet: region 1's pre-ratchet, region
+    // 2's gated there.
+    let mut seen_at = [(); 2].map(|()| std::collections::BTreeSet::from([OLDEST_STORAGE]));
+    madsim::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let mut at_latest = true;
+            for ((seen, last), seen_at) in world.seen().iter().zip(&mut last).zip(&mut seen_at) {
+                let now = gates::get(&**seen).await.unwrap().unwrap_or(Gates::oldest());
+                assert_eq!(now.merge_monotonic(*last), now, "lowered from {last:?} to {now:?}");
+                seen_at.insert(now.storage);
+                *last = now;
+                at_latest &= now == latest;
+            }
+            if at_latest {
+                return;
+            }
+            madsim::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the buckets' gates stopped at {last:?}, not {latest:?}"));
+    operator.await.unwrap();
+    for (seen, seen_at) in world.seen().iter().zip(&seen_at) {
+        let stored = bucket_cell::Bucket::get(&**seen, layout::METADATA).await.unwrap();
+        let metadata = gates::Metadata::decode(&stored.bytes).unwrap();
+        assert_eq!(metadata.gates(), latest);
+        assert!(
+            metadata.storage_versions.is_superset(seen_at),
+            "{:?} lacks a storage version the gates were seen at, of {seen_at:?}",
+            metadata.storage_versions
+        );
+        let refused = bucket_cell::Bucket::get(&**seen, layout::FORMATS).await.unwrap();
+        let (_, version) = Gates::decode_versioned(&refused.bytes).unwrap();
+        assert_eq!(version, formats::gates::MOVED, "builds before the move read its `formats`");
+    }
+    // What region 1's hosts write: gated as their own bucket is, and as region 2's is.
+    madsim::time::timeout(Duration::from_secs(120), async {
+        for host in hosts_of(1) {
+            loop {
+                let daemon = daemon_on(world.node(host).id()).filter(|daemon| daemon.serving());
+                let writes = daemon.map(|daemon| {
+                    let home = daemon.home_bucket().expect("a booted daemon's home bucket");
+                    let member = home.resolved_members().into_iter().find(|(n, _)| *n == 2);
+                    let member =
+                        member.map(|(_, it)| bucket_cell::Bucket::ratchet(&*it).snapshot());
+                    (daemon.host().bucket_host().ratchet().snapshot(), member)
+                });
+                if writes == Some((latest, Some(latest))) {
+                    break;
+                }
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    })
+    .await
+    .expect("region 1's hosts never wrote the latest to both buckets");
 }

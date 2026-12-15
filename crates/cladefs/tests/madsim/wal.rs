@@ -3646,14 +3646,10 @@ async fn wal_full_stack_chaos_attrition() {
                 storage: 9,
                 removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
             };
-            bucket_cell::Bucket::put(
-                &*bucket,
-                bucket_cell::layout::FORMATS,
-                gates_v9.encode().into(),
-                bucket_cell::bucket::PutMode::Overwrite,
-            )
-            .await
-            .unwrap();
+            // As `cladefsctl ratchet` does: the bucket's gates, in its `metadata.json` since its
+            // hosts booted on it (board 17383).
+            let ratcheted = bucket_cell::gates::ratchet(&*bucket, Some(9), None).await.unwrap();
+            assert_eq!(ratcheted.to, gates_v9);
             bucket_cell::Bucket::ratchet(&*bucket).load(gates_v9).unwrap();
         }
 
