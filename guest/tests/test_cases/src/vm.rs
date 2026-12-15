@@ -2155,6 +2155,20 @@ mod tests {
         assert!(kept.len() <= REPORT_BYTES, "{} bytes kept", kept.len());
         assert!(kept.starts_with("[ 1.0] BUG: unable to handle page fault\n"), "{kept}");
         assert!(kept.ends_with("(the rest of the report, past 16 KiB, is in the console)\n"));
+        // Board 17469: a KASAN report ends at its closing ruler, as it began, not at a trace's end,
+        // which it doesn't print.
+        let ruler = "[ 5.1] ==================================================================\n";
+        let kasan = format!(
+            "{ruler}[ 5.1] BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2\n\
+             [ 5.1] Read of size 8 at addr ffff888004a1e2c8 by task kworker/0:1/7\n{ruler}"
+        );
+        assert_eq!(
+            first_report(&format!("{kasan}{lockups}")),
+            Some(Report {
+                title: "BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2".to_owned(),
+                text: kasan,
+            })
+        );
         let dir = tempfile::Builder::new().prefix("console").tempdir().unwrap();
         let path = dir.path().join("gpf.console.txt");
         let gpf = "[ 3.0] Oops: general protection fault, probably for non-canonical address 0xdead000000000122: 0000 [#1] SMP NOPTI";
@@ -2519,18 +2533,28 @@ pub fn first_report(console: &str) -> Option<Report> {
     let cut =
         format!("(the rest of the report, past {} KiB, is in the console)\n", REPORT_BYTES >> 10);
     let mut report = String::new();
-    for line in &lines[first.saturating_sub(REPORT_BEFORE)..] {
+    let start = first.saturating_sub(REPORT_BEFORE);
+    for (at, line) in lines.iter().enumerate().skip(start) {
         if report.len() + line.len() + 1 + cut.len() > REPORT_BYTES {
             report.push_str(&cut);
             break;
         }
         report.push_str(line);
         report.push('\n');
-        if line.contains("---[ end ") {
+        // A trace's end, or the ruler KASAN's, KFENCE's and KCSAN's reports end with, as they
+        // begin (board 17469).
+        if line.contains("---[ end ") || (at > first && ruler(line)) {
             break;
         }
     }
     Some(Report { title, text: report })
+}
+
+/// cladefs: whether a console's `line` is a ruler, a message of '='s alone, which brackets a
+/// KASAN, KFENCE or KCSAN report.
+fn ruler(line: &str) -> bool {
+    let text = message(line);
+    text.len() >= 16 && text.bytes().all(|byte| byte == b'=')
 }
 
 /// The indices of the lines of a console, `lines`, in which its kernel complains, but for KCSAN's

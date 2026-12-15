@@ -118,6 +118,9 @@ class GuestResults(unittest.TestCase):
         self.ended("dax-disk-resize",
                    outcome("dax-disk-resize", 1, "fail", reason="a kernel complained",
                            kernel_reports=[KASAN]))
+        # A runner's before titles names a report by its first line.
+        self.assertEqual(guest_results.title({"console": "console.txt", "report": "[ 1.0] a\nb\n"}),
+                         "[ 1.0] a")
         self.assertEqual(guest_results.kernel_reports(guest_results.load(self.results)), [
             "### Kernel reports: 1",
             "",

@@ -212,7 +212,7 @@ def report(summary):
             lines.append(f"{case}: {failed} in repeat {repeat} of {repeats}"
                          + (f", checks {', '.join(checks)}" if checks else ""))
             lines.append(f"  replay: {each['replay']}")
-            lines.extend(f"  {kernel['console']}: {kernel['title']}"
+            lines.extend(f"  {kernel['console']}: {title(kernel)}"
                          for kernel in each.get("kernel_reports", []))
         elif outcome == "skip":
             lines.append(f"{case}: skipped: {each['reason']}")
@@ -228,6 +228,12 @@ def report(summary):
     return lines
 
 
+def title(kernel):
+    """What names a kernel's report: its title, or, recorded by a runner before titles (board
+    17469), its report's first line."""
+    return kernel.get("title") or kernel["report"].partition("\n")[0]
+
+
 def kernel_reports(summary):
     """The reports of `summary`'s cases' kernels, each the first of a VM's console in a case that
     failed, in Markdown: a line each naming it, then the report, folded. What a KASAN kernel's run
@@ -237,7 +243,7 @@ def kernel_reports(summary):
     lines = [f"### Kernel reports: {len(reports)}", ""]
     if not reports:
         return lines + ["No kernel complained."]
-    lines += [f"- {case}, {kernel['console']}: `{kernel['title']}`" for case, kernel in reports]
+    lines += [f"- {case}, {kernel['console']}: `{title(kernel)}`" for case, kernel in reports]
     for case, kernel in reports:
         lines += ["", f"<details><summary>{case}, {kernel['console']}</summary>", "", "```",
                   kernel["report"].rstrip("\n"), "```", "</details>"]
