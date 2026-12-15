@@ -66,6 +66,8 @@ pub const MAX_BATCH_RECORDS: u32 = 16_384;
 pub const BATCH_HEADER_LEN: usize = 64;
 /// Where a batch header's CRC32C sits: it covers every byte before it.
 const BATCH_HEADER_CRC_AT: usize = 60;
+/// Where a batch header's WAL UUID sits, after its magic, version and flags.
+const BATCH_HEADER_WAL_ID: std::ops::Range<usize> = 16..32;
 
 /// Fixed byte size of [`EntryWire`] header before ciphertext.
 pub const ENTRY_HEADER_LEN: usize = 104;
@@ -448,21 +450,24 @@ impl BatchHeader {
         Ok((bytes / SECTOR_SIZE) as u64)
     }
 
-    /// Whether `bytes` begin with a batch header written whole, whatever its fields say: the
-    /// magic, and a CRC32C over the header that matches. Payload can spell the magic; it does
-    /// not also carry a matching CRC, so a header this build cannot [`decode`](Self::decode)
-    /// (an unknown version or flag) is told from stale bytes and refused by name. Not proof:
-    /// an entry whose tenant ID spells the magic at a sector boundary, and whose random salt
-    /// then lands on the CRC of the bytes before it (2^-32), passes too. Its header then
-    /// fails to decode, and the caller fails closed on it rather than skip a real one.
+    /// Whether `bytes` begin with a batch header the WAL `wal_id` wrote whole, whatever its
+    /// other fields say: the magic, `wal_id`, and a CRC32C over the header that matches. Stale
+    /// payload can spell the magic (a tenant ID), and even match the CRC by chance (a random
+    /// salt, 2^-32), but not also name the WAL's UUIDv7 as well. So a header of the WAL that this
+    /// build cannot [`decode`](Self::decode) (an unknown version or flag) is told from stale
+    /// bytes and refused by name.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    pub fn written_whole(bytes: &[u8]) -> bool {
-        let (Some(covered), Some(stored)) =
-            (bytes.get(..BATCH_HEADER_CRC_AT), bytes.get(BATCH_HEADER_CRC_AT..BATCH_HEADER_LEN))
-        else {
+    pub fn written_by(bytes: &[u8], wal_id: [u8; 16]) -> bool {
+        let (Some(covered), Some(stored), Some(id)) = (
+            bytes.get(..BATCH_HEADER_CRC_AT),
+            bytes.get(BATCH_HEADER_CRC_AT..BATCH_HEADER_LEN),
+            bytes.get(BATCH_HEADER_WAL_ID),
+        ) else {
             return false;
         };
-        bytes.starts_with(&BATCH_MAGIC) && stored == extent_frame::crc(covered).to_le_bytes()
+        bytes.starts_with(&BATCH_MAGIC)
+            && id == wal_id
+            && stored == extent_frame::crc(covered).to_le_bytes()
     }
 
     /// Decodes and validates a 64-byte batch frame header (checking magic, version, flags,

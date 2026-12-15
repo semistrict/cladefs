@@ -236,9 +236,10 @@ enum Tail {
 // what retiring here could lose, is bounded by its interior-damage check: a CRC-valid header of
 // this segment past the end. Refuse every such header, at every sector boundary, inside old
 // frames too, whose lengths prove nothing (stricter than the old check, which also wanted the
-// frame intact). Stale payload can spell the magic (a tenant ID), and a header whose CRC
-// fails the old release takes for a torn tail and never replays, so both are passed over. A
-// header written whole must decode: an unknown version is refused by name (doc-28).
+// frame intact). Stale payload can spell the magic (a tenant ID); a header whose CRC fails
+// the old release takes for a torn tail, and one of another WAL it never replays: all are
+// passed over. A header this WAL wrote whole must decode: an unknown version is refused by
+// name (doc-28).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) -> Result<()> {
     let mut buf = Buffer::new(64 << 10);
@@ -254,11 +255,11 @@ async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) ->
             ),
             Tail::Recycled(id, seq) => {
                 for sector in bytes.chunks_exact(SECTOR_SIZE) {
-                    if BatchHeader::written_whole(sector) {
+                    if BatchHeader::written_by(sector, id) {
                         let header = BatchHeader::decode(sector)
                             .context("batch header in recycled tail of legacy WAL segment")?;
                         ensure!(
-                            header.wal_id == id && header.segment_seq < seq,
+                            header.segment_seq < seq,
                             "unexpected batch in recycled tail of legacy WAL segment {seq}"
                         );
                     }

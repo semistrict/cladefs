@@ -1148,9 +1148,17 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap().shutdown().await;
 
+        // Its salt can even match the CRC of the bytes before it (2^-32 for a random salt):
+        // not naming this WAL, it is still stale payload, not a header to refuse.
+        let crc = extent_frame::crc(&bytes[2 * SECTOR_SIZE..2 * SECTOR_SIZE + 60]);
+        bytes[2 * SECTOR_SIZE + 60..2 * SECTOR_SIZE + 64].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap().shutdown().await;
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
         // Overwrite the second sector *inside* the stale batch. Trusting its length
         // would skip the batch with the current segment sequence.
-        let current = encode_batch_frame(wal_id, 2, 3, &[entry]).unwrap().0;
+        let current = encode_batch_frame(wal_id, 2, 3, &[entry.clone()]).unwrap().0;
         bytes[2 * SECTOR_SIZE..3 * SECTOR_SIZE].copy_from_slice(&current);
         std::fs::write(&path, &bytes).unwrap();
         let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
