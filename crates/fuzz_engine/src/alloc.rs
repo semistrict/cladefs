@@ -85,6 +85,48 @@ fn report_over_limit(err: &mut impl Write, held: usize, limit: usize) -> std::io
     writeln!(err)
 }
 
+// SAFETY: delegates every allocation operation directly to `std::alloc::System` with identical
+// `Layout` and pointer arguments, adding only lock-free atomic accounting.
+unsafe impl GlobalAlloc for BoundedAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::reserve(layout.size());
+        // SAFETY: forwarded directly to `System::alloc` with caller's valid `layout`.
+        let ptr = unsafe { System.alloc(layout) };
+        if ptr.is_null() {
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        Self::reserve(layout.size());
+        // SAFETY: forwarded directly to `System::alloc_zeroed` with caller's valid `layout`.
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if ptr.is_null() {
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: forwarded directly to `System::dealloc` with caller's pointer and `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        Self::reserve(new_size);
+        // SAFETY: forwarded directly to `System::realloc` with caller's pointer, `layout`, size.
+        let grown = unsafe { System.realloc(ptr, layout, new_size) };
+        if grown.is_null() {
+            LIVE.fetch_sub(new_size, Ordering::Relaxed);
+        } else {
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
+        grown
+    }
+}
+
 /// RAII guard that activates a relative heap budget (`current_live + budget_bytes`) for the
 /// duration of a single fuzz target invocation and restores the previous limit on drop.
 pub struct HeapGuard {
