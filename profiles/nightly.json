@@ -1,0 +1,19 @@
+{
+  "repo": "semistrict/cladefs",
+  "bucket": "cladefs-perf-nightly",
+  "ram_disk_gib": 12,
+  "groups": [
+    {
+      "cases": ["dax-disk-profile-16g", "dax-disk-profile-64g", "dax-disk-profile-256g"],
+      "repeats": 5,
+      "env": {}
+    },
+    {
+      "cases": ["pgbench-xfs-dax-disk"],
+      "repeats": 1,
+      "env": {"CLADEFS_PGBENCH_RUNS": "5", "CLADEFS_PGBENCH_RUN_SECS": "60"}
+    }
+  ],
+  "noise_runs": [],
+  "gates": {}
+}
