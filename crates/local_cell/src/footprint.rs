@@ -322,10 +322,13 @@ impl Footprint {
     }
 
     /// Preview the same limits as admission without making a pledge. A concurrent writer
-    /// can still win the space, so the flush worker must handle a real refusal too.
+    /// can still win the space, so the flush worker must handle a real refusal too. Pressure on
+    /// the disk counts only for a cell past its share of it, as it does for the lag bound
+    /// ([`Footprint::over_share`], board 17374): a tenant within its share keeps its margin, which
+    /// `full` checks, and isn't slowed for its neighbour's backlog.
     pub fn headroom_tight(&self, incoming_bytes: u64, margin: u64) -> bool {
         let need = self.admitted(incoming_bytes, incoming_bytes).saturating_add(margin);
-        self.disk.as_ref().is_some_and(|disk| disk.under_pressure())
+        self.disk.as_ref().is_some_and(|disk| disk.under_pressure() && self.over_share())
             || self.full(self.allotment().as_deref(), need).is_some()
     }
 
