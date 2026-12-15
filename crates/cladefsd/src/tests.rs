@@ -1268,5 +1268,81 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
     }
 }
 
+/// A local fork deleted while its protocol waits out its parent's take mid-way (board 17464) is
+/// ended in the bucket all the same: its deleter waits for its making, which must end once nothing
+/// is left to make. The parent is claimed after the version's ForkCell read it and never opened
+/// again, its taker's first state never written, so it stays mid-take for good.
+#[test]
+fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
+    use crate::cells;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    let extent = ExtentId { cell: cell.id, sequence: 1 };
+    write(&client, extent, 0, &pattern(85, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
+    control(cells::sync(daemon, path.clone())).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let (reached, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    fail::cfg_callback("version::record", move || {
+        let _ = reached.send(());
+        tokio::task::block_in_place(|| {
+            released.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap()
+        });
+    })
+    .unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let (child, child_path) =
+        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The parent claimed by a taker that dies before its first state: mid-take for good.
+    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
+    let token = found.head().unwrap().unwrap().token;
+    let taking = bucket_cell::head::Taking {
+        holder: 0x1746_4dead,
+        token,
+        kind: None,
+        keys: None,
+        for_promotion: false,
+        without_states: false,
+        wal: None,
+        force_drop_wal: false,
+        require_wal: None,
+        level: None,
+        ordered_recovery_epochs: Vec::new(),
+        require_ordered_lineage: false,
+    };
+    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
+    let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
+    assert!(parent.mid_take(), "the parent is left mid-take");
+    fail::remove("version::record");
+    release.send(()).unwrap();
+    // Deleted by its caller while its protocol waits the parent's take out.
+    control(cells::delete(daemon, child_path)).unwrap();
+    let ended = || {
+        control(bucket_cell::head::get(&*bucket, child)).unwrap().is_none_or(|head| head.deleted())
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    while !ended() {
+        assert!(
+            std::time::Instant::now() < until,
+            "a local fork deleted as its parent stays mid-take is never ended in the bucket"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod guest_exports;
