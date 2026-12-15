@@ -6264,12 +6264,13 @@ impl Vm {
                 }
             }
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
-            // Nothing here reads the window's pages to judge them: a detach is the VM process
-            // letting go of its cell (its connection closed: `release_cell`, or its VMM tearing
-            // down), after which its window is its own, to unmap or reuse as it likes, unordered
-            // with this detach, and its unsynced stores its own to lose. Only a VM held still by
-            // whoever asks is verified (`Change::VerifyDiskDax`, its harness pausing the VM; board
-            // 17613, where a verify here read a window its exiting VMM was unmapping).
+            // Nothing here reads the window's pages to judge them. A detach is the VM process
+            // hanging up its cell, which this can't tell apart: a paused VM's `release_cell` for a
+            // migration, whose window stays mapped, or its VMM tearing down, which unmaps or
+            // reuses the window as it likes, unordered with this detach (board 17613, where a
+            // verify here read a window its exiting VMM was unmapping). Only a VM held still by
+            // whoever asks is verified (`Change::VerifyDiskDax`, its harness pausing the VM: a
+            // migration's at its hand-over, before the release).
             if let (Some(disk_id), Some(worker)) = (disk_id, self.committer.as_ref()) {
                 worker.forget_disk(disk_id);
             }

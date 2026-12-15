@@ -291,13 +291,13 @@ impl Disk {
     }
 }
 
-/// Board 17613: a VM process that hangs up its disk's cell lets go of its window, which is then
-/// its own: its VMM unmaps or reuses it, unordered with the daemon's detach, and what it stored
-/// there but never committed is its own to lose. The detach judges none of it: nothing it logs
-/// calls the window's pages untracked mutations or a failed verification, as the KASAN nightly's
-/// "reading live DAX window: Bad address" did when a verify on detach raced an exiting VMM. Its
-/// stores uncommitted make any verify of them at the detach say so, every time, with no race to
-/// win.
+/// Board 17613: a VM process that hangs up its disk's cell as it exits lets go of its window, which
+/// is then its own: its VMM unmaps or reuses it, unordered with the daemon's detach, and what it
+/// stored there but never committed is its own to lose. The detach judges none of it: nothing it
+/// logs calls the window's pages untracked mutations or a failed verification, as the KASAN
+/// nightly's "reading live DAX window: Bad address" did when a verify on detach raced an exiting
+/// VMM. Its stores uncommitted make any verify of them at the detach say so, every time, with no
+/// race to win.
 #[test]
 fn a_window_let_go_is_not_judged() {
     let log = crate::logging::capture();
