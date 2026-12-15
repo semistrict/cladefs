@@ -23,6 +23,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from pylib.repo import ROOT
+
 FN = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(\w+)")
 
 
@@ -44,9 +46,6 @@ def tests_start(lines: list[str]) -> int:
             if re.match(r"(pub(\([^)]*\))? )?mod \w+ \{", following):
                 return at + 1
     return len(lines) + 1
-
-
-ROOT = Path(__file__).resolve().parent.parent
 
 
 def source(filename: str) -> tuple[str, Path]:
