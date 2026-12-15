@@ -622,6 +622,34 @@ pub(super) fn finish_removed_cell_bookkeeping(daemon: &Daemon, path: &Path, cell
         .remove(&cell_dir_key(path));
 }
 
+/// Remove only the locked directory identified when deletion started.
+fn remove_verified(
+    host: &cladefs_core::Host,
+    tombstoned: local_cell::TombstonedDir,
+    p: &Path,
+    orig_inode: (u64, u64),
+    cell: CellId,
+) -> CleanupStep {
+    if tombstoned.dir_id() != orig_inode {
+        return CleanupStep::GoneOrReplaced;
+    }
+    let removed =
+        tombstoned.remove(host.local(), local_cell::ExpectedTombstone::BucketCell(cell));
+    let local_removed =
+        removed.is_ok() || removed.as_ref().is_err_and(local_cell::local_removed_despite_error);
+    if local_removed {
+        cladefs_core::host_cell::forget_removed_cell_on(host, p, cell);
+        return CleanupStep::Removed;
+    }
+    if let Err(err) = removed {
+        log::warn!(
+            "cladefsd: removing tombstoned dir {} for cell {cell}: {err:#}",
+            p.display()
+        );
+    }
+    CleanupStep::Retry
+}
+
 /// Removes an already-locked `TombstonedDir` and, if that first attempt encounters a retryable
 /// local error, retries via [`remove_tombstoned_dir_with_retry`]. Clears pool and upload-interval
 /// bookkeeping ONLY when our original `(orig_inode)` directory was actually removed, NEVER on
@@ -636,24 +664,7 @@ pub(super) async fn remove_locked_or_retry(
     let host = daemon.host.clone();
     let p = path.to_owned();
     let first = blocking(move || {
-        if tombstoned.dir_id() != orig_inode {
-            return Ok(CleanupStep::GoneOrReplaced);
-        }
-        let removed =
-            tombstoned.remove(host.local(), local_cell::ExpectedTombstone::BucketCell(cell));
-        let local_removed =
-            removed.is_ok() || removed.as_ref().is_err_and(local_cell::local_removed_despite_error);
-        if local_removed {
-            cladefs_core::host_cell::forget_removed_cell_on(&host, &p, cell);
-            return Ok(CleanupStep::Removed);
-        }
-        if let Err(err) = removed {
-            log::warn!(
-                "cladefsd: removing tombstoned dir {} for cell {cell}: {err:#}",
-                p.display()
-            );
-        }
-        Ok(CleanupStep::Retry)
+        Ok(remove_verified(&host, tombstoned, &p, orig_inode, cell))
     })
     .await;
     match first {
@@ -677,7 +688,7 @@ pub(super) async fn remove_tombstoned_dir_with_retry(
     orig_inode: (u64, u64),
     cell: CellId,
 ) {
-    let mut pause = UNUPLOADED_RETRY_FIRST;
+    let mut pause = Backoff::unuploaded();
     loop {
         let host = daemon.host.clone();
         let p = path.to_owned();
@@ -702,24 +713,7 @@ pub(super) async fn remove_tombstoned_dir_with_retry(
                     return Ok(CleanupStep::Retry);
                 }
             };
-            if tombstoned.dir_id() != orig_inode {
-                return Ok(CleanupStep::GoneOrReplaced);
-            }
-            let removed =
-                tombstoned.remove(host.local(), local_cell::ExpectedTombstone::BucketCell(cell));
-            let local_removed = removed.is_ok()
-                || removed.as_ref().is_err_and(local_cell::local_removed_despite_error);
-            if local_removed {
-                cladefs_core::host_cell::forget_removed_cell_on(&host, &p, cell);
-                return Ok(CleanupStep::Removed);
-            }
-            if let Err(err) = removed {
-                log::warn!(
-                    "cladefsd: removing tombstoned dir {} for cell {cell}: {err:#}",
-                    p.display()
-                );
-            }
-            Ok(CleanupStep::Retry)
+            Ok(remove_verified(&host, tombstoned, &p, orig_inode, cell))
         })
         .await;
         match step {
@@ -731,8 +725,7 @@ pub(super) async fn remove_tombstoned_dir_with_retry(
             // An inconclusive check keeps the work pending for retry.
             Ok(CleanupStep::Retry) | Err(_) => {}
         }
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+        pause.wait().await;
     }
 }
 
@@ -1069,7 +1062,7 @@ pub(super) async fn unborn_ended_behind<G: Send + 'static>(
 
         let _pending_guard = pending_guard;
         if need_sync_retry {
-            let mut sync_pause = UNUPLOADED_RETRY_FIRST;
+            let mut sync_pause = Backoff::unuploaded();
             loop {
                 match lock_and_verify_tombstoned_intent(
                     &daemon_bg.host,
@@ -1098,14 +1091,13 @@ pub(super) async fn unborn_ended_behind<G: Send + 'static>(
                     }
                     LockedTombstoneCheck::RetryableError => {}
                 }
-                tokio::time::sleep(sync_pause).await;
-                sync_pause = (sync_pause * 2).min(UNUPLOADED_RETRY_MOST);
+                sync_pause.wait().await;
             }
         }
 
         let making = given_up.into_making();
         let (_maker_token, _planned) = making.await;
-        let mut pause = UNUPLOADED_RETRY_FIRST;
+        let mut pause = Backoff::unuploaded();
         loop {
             let tomb = match lock_and_verify_tombstoned_intent(
                 &daemon_bg.host,
@@ -1122,8 +1114,7 @@ pub(super) async fn unborn_ended_behind<G: Send + 'static>(
                 }
                 LockedTombstoneCheck::GoneOrReplaced | LockedTombstoneCheck::Mismatched => return,
                 LockedTombstoneCheck::RetryableError => {
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                    pause.wait().await;
                     continue;
                 }
             };
@@ -1146,10 +1137,9 @@ pub(super) async fn unborn_ended_behind<G: Send + 'static>(
                     drop(tomb);
                     log::warn!(
                         "cladefsd: ending the head of cell {cell}, deleted as it was made: {err}; \
-                         retrying in {pause:?}"
+                         retrying in {:?}", pause.next
                     );
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                    pause.wait().await;
                 }
             }
         }
@@ -1428,7 +1418,7 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                     let _cleanup = cleanup;
                     let _guard = guard;
                     let cell = intent.cell;
-                    let mut pause = UNUPLOADED_RETRY_FIRST;
+                    let mut pause = Backoff::unuploaded();
                     loop {
                         let tomb = match lock_and_verify_tombstoned_intent(
                             &daemon_bg.host,
@@ -1447,8 +1437,7 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                             LockedTombstoneCheck::GoneOrReplaced
                             | LockedTombstoneCheck::Mismatched => return,
                             LockedTombstoneCheck::RetryableError => {
-                                tokio::time::sleep(pause).await;
-                                pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                                pause.wait().await;
                                 continue;
                             }
                         };
@@ -1466,11 +1455,10 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                                 drop(tomb);
                                 log::warn!(
                                     "cladefsd: resolving bucket to resume tombstoned deletion of \
-                                     cell {cell} at {}: {err:#}; retrying in {pause:?}",
-                                    path.display()
+                                     cell {cell} at {}: {err:#}; retrying in {:?}",
+                                    path.display(), pause.next
                                 );
-                                tokio::time::sleep(pause).await;
-                                pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                                pause.wait().await;
                                 continue;
                             }
                         };
@@ -1498,11 +1486,10 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                                 drop(tomb);
                                 log::warn!(
                                     "cladefsd: resuming tombstoned deletion of cell {cell} at {}: \
-                                     {err}; retrying in {pause:?}",
-                                    path.display()
+                                     {err}; retrying in {:?}",
+                                    path.display(), pause.next
                                 );
-                                tokio::time::sleep(pause).await;
-                                pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+                                pause.wait().await;
                             }
                         }
                     }

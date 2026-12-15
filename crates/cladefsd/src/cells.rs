@@ -142,6 +142,23 @@ pub(super) fn cell_dir_key(path: &Path) -> PathBuf {
 const UNUPLOADED_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
 const UNUPLOADED_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Delay between retries of pending uploads and tombstone removal.
+struct Backoff {
+    next: std::time::Duration,
+    most: std::time::Duration,
+}
+
+impl Backoff {
+    fn unuploaded() -> Self {
+        Self { next: UNUPLOADED_RETRY_FIRST, most: UNUPLOADED_RETRY_MOST }
+    }
+
+    async fn wait(&mut self) {
+        tokio::time::sleep(self.next).await;
+        self.next = (self.next * 2).min(self.most);
+    }
+}
+
 /// Convenience wrappers for non-madsim unit tests operating on `Daemon::process()`.
 #[cfg(all(test, not(madsim)))]
 pub(super) fn table() -> &'static Table {

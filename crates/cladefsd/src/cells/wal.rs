@@ -95,7 +95,7 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
     let cleanup = daemon.cleanup_work.track();
     drop(daemon.spawn(async move {
         let _cleanup = cleanup;
-        let mut pause = UNUPLOADED_RETRY_FIRST;
+        let mut pause = Backoff::unuploaded();
         loop {
             let errno = match managed_cell_dir(&pool, cell).await {
                 Ok(path) => match sync(&syncing, path).await {
@@ -112,10 +112,9 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
             };
             log::warn!(
                 "cladefsd: uploading cell {cell}'s commits, its head made: {errno}; again in \
-                 {pause:?}"
+                 {:?}", pause.next
             );
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(UNUPLOADED_RETRY_MOST);
+            pause.wait().await;
         }
     }));
 }

@@ -71,8 +71,16 @@ pub(crate) async fn managed_cell_dir(
     pool: &Arc<crate::disks::DiskPool>,
     cell: CellId,
 ) -> Result<PathBuf, Errno> {
+    find_managed_cell(pool, cell).await?.ok_or(Errno::ENOENT)
+}
+
+/// Keep absence distinct from a failed lookup for callers with another source of cell state.
+pub(crate) async fn find_managed_cell(
+    pool: &Arc<crate::disks::DiskPool>,
+    cell: CellId,
+) -> Result<Option<PathBuf>, Errno> {
     let pool = Arc::clone(pool);
-    blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await
+    blocking(move || pool.find_cell(cell)).await
 }
 
 #[cfg(madsim)]

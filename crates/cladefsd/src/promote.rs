@@ -22,6 +22,7 @@
 //!    and local directory flip, reopens the promoted bucket-backed cell in the same tenant arena,
 //!    rebinds placed cached extents, and resumes the handler without killing Firecracker.
 
+use crate::control::status as control_errno;
 use crate::Daemon;
 use crate::control::saying;
 use bucket_cell::Bucket as _;
@@ -222,10 +223,6 @@ fn bucket_backed_refusal(rpc: &str) -> Status {
         Errno::ENOTSUP,
         format!("{rpc} serves ephemeral cells only; cell is already bucket-backed"),
     )
-}
-
-fn control_errno(errno: Errno) -> Status {
-    crate::control::status(errno)
 }
 
 fn failure_status(what: &str, err: Failure) -> Status {

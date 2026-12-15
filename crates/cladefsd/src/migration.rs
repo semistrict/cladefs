@@ -55,6 +55,7 @@
 //! (board 8577): a target whose handler is wedged (a stalled disk, a lock) answers the HTTP/2
 //! layer's pings, its connection alive, and a request with no deadline waited on it for ever.
 
+use crate::control::status as control_errno;
 use crate::Daemon;
 use crate::peers::proto::{
     FileDigest, MigrateAbortRequest, MigrateFileRequest, MigrateHandOverRequest,
@@ -742,11 +743,6 @@ fn bucket_backed_refusal(rpc: &str) -> Status {
              DropCell on source"
         ),
     )
-}
-
-/// Converts a plain `Errno` into a control API `Status`.
-fn control_errno(errno: Errno) -> Status {
-    crate::control::saying(errno, format!("{errno:?}"))
 }
 
 /// Begins the live migration of an ephemeral cell at `path` to the daemon whose peer address is

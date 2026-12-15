@@ -24,7 +24,7 @@
 //! torn record, cut there, and closed: every blob whose put answered was synced, and is in it.
 
 use super::format::{self, MAX_ENTRIES, Record, Sha, Stored, Table};
-use super::{Cas, Settings};
+use super::{Cas, Settings, bytes_to_kib};
 use bucket_cell::direct;
 use bucket_cell::host_disk::HostDisk;
 use host_fs::aio;
@@ -1732,12 +1732,6 @@ async fn read_table(file: &aio::File, size: u64) -> io::Result<Table> {
     let mut suffix = vec![0; usize::try_from(len).map_err(io::Error::other)?];
     direct::aio::read_at(file, &mut suffix, size.saturating_sub(len)).await?;
     Table::decode(&suffix, size).map_err(corrupt)
-}
-
-/// Converts a byte count into 1 KiB semaphore permits (minimum 1) so `u32` semaphore permits
-/// represent multi-gigabyte memory budgets cleanly without overflow.
-fn bytes_to_kib(bytes: u64) -> u32 {
-    u32::try_from(bytes.saturating_add(1023) / 1024).unwrap_or(u32::MAX).max(1)
 }
 
 /// What the writer task is asked.
