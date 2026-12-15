@@ -273,9 +273,12 @@ impl Pack {
         let _fs = self.fs_lock.lock().await;
         let current = *self.named.lock().unwrap();
         if !current.removed && current.state != to {
-            aio::rename(self.dir.join(self.name(current.state)), self.dir.join(self.name(to)))
-                .await?;
-            self.named.lock().unwrap().state = to;
+            aio::rename_with(
+                self.dir.join(self.name(current.state)),
+                self.dir.join(self.name(to)),
+                || self.named.lock().unwrap().state = to,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1224,6 +1227,7 @@ impl Store {
         let (pack, file) = self.make(Kind::Own).await?;
         let mut pending = Uncommitted { store: self, pack, reservation: Some(reservation) };
         let pack = &pending.pack;
+        pack.admitted.store(admitted, Ordering::Relaxed);
         let written: io::Result<()> = async {
             let mut bytes = Vec::new();
             let mut entries = Vec::with_capacity(records.len());
@@ -1234,7 +1238,6 @@ impl Store {
             let mut tail = direct::Tail::default();
             direct::aio::write_at(&file, &mut tail, &bytes, 0).await?;
             *pack.entries.lock().unwrap() = entries;
-            pack.admitted.store(admitted, Ordering::Relaxed);
             self.resized(pack, bytes.len() as u64);
             self.seal(pack, &file, &mut tail, bytes.len() as u64).await
         }
@@ -1267,14 +1270,14 @@ impl Store {
     ) -> io::Result<StreamingPack> {
         let admitted = reservation.total();
         let (pack, file) = self.make(Kind::Own).await?;
+        pack.admitted.store(admitted, Ordering::Relaxed);
         let mut tail = direct::Tail::default();
         let placeholder = [0u8; format::HEADER as usize];
         if let Err(err) = direct::aio::write_at(&file, &mut tail, &placeholder, 0).await {
             drop(file);
-            self.drop_pack(&pack).await;
+            self.drop_uncommitted_pack(&pack).await;
             return Err(err);
         }
-        pack.admitted.store(admitted, Ordering::Relaxed);
         self.resized(&pack, format::HEADER);
         Ok(StreamingPack {
             store: self.clone(),
@@ -1305,6 +1308,7 @@ impl Store {
         use sha2::Digest as _;
         let src = old.open(false).await?;
         let (pack, file) = self.make(Kind::Own).await?;
+        pack.admitted.store(admitted, Ordering::Relaxed);
         let written: io::Result<()> = async {
             let mut tail = direct::Tail::default();
             let mut out_entries = Vec::with_capacity(entries.len());
@@ -1390,7 +1394,6 @@ impl Store {
                 out_at = data_start.saturating_add(stored.len);
             }
             *pack.entries.lock().unwrap() = out_entries;
-            pack.admitted.store(admitted, Ordering::Relaxed);
             self.resized(&pack, out_at);
             self.seal(&pack, &file, &mut tail, out_at).await
         }
@@ -1416,6 +1419,13 @@ impl Store {
                 return;
             }
             pack.durable.store(false, Ordering::Release);
+            // A padded write may have landed before truncation failed.
+            // Until unlink succeeds, retain the admitted upper bound rounded
+            // up to a direct I/O block even if no write completed (review 1209).
+            let upper =
+                pack.admitted().checked_next_multiple_of(direct::DIRECT_BLOCK).unwrap_or(u64::MAX);
+            let was = pack.size.fetch_max(upper, Ordering::Relaxed);
+            packs.bytes = packs.bytes.saturating_add(upper.saturating_sub(was));
             if pack.kind == Kind::Cache {
                 let pinned = pack.admitted.swap(0, Ordering::Relaxed);
                 packs.cache_pinned = packs.cache_pinned.saturating_sub(pinned);
@@ -2689,6 +2699,29 @@ mod cancellation_tests {
         .await
         .unwrap();
         assert!(!store.holds(pack.id));
+        assert_eq!(store.bytes(), 0);
+        assert!(!pack.path().exists());
+    }
+
+    #[tokio::test]
+    async fn failed_unlink_keeps_a_partial_write_counted_and_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let reservation = store.admit(123).unwrap();
+        let (pack, file) = store.make(Kind::Own).await.unwrap();
+        pack.admitted.store(reservation.total(), Ordering::Relaxed);
+        file.set_len(direct::DIRECT_BLOCK).await.unwrap();
+        drop(file);
+        // Force unlink to fail even as root. Restore the partial file for retry.
+        let saved = dir.path().join("saved");
+        aio::rename(pack.path(), &saved).await.unwrap();
+        aio::create_dir(pack.path()).await.unwrap();
+        store.drop_uncommitted_pack(&pack).await;
+        drop(reservation);
+        assert_eq!(store.bytes(), direct::DIRECT_BLOCK);
+        aio::remove_dir(pack.path()).await.unwrap();
+        aio::rename(&saved, pack.path()).await.unwrap();
+        assert_eq!(store.remove(store.select_for_committed(0)).await, 0);
         assert_eq!(store.bytes(), 0);
         assert!(!pack.path().exists());
     }
