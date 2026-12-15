@@ -528,12 +528,29 @@ fn remap_refuses_partial_overlap_across_queue_flush_and_staged_prefix() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn remap_checks_every_run_after_disordered_batches_are_staged() {
+fn remap_checks_every_run_in_queued_and_staged_batches() {
     // A discard can precede lower-address writes. Concurrent producers
     // can also enqueue overlapping batches in either offset order.
     let shared = make_test_flush_shared();
-    let mut s = shared.state.lock().unwrap();
     let runs = [12..15, 1..3, 3..4, 6..8, 14..16, 0..2, 7..10, 5..6];
+    // Disk 6 still has both commits queued. Disk 7 has staged the same
+    // changes in chunks with different boundaries.
+    for (discards, writes) in [(&runs[..1], &runs[1..5]), (&runs[5..7], &runs[7..])] {
+        let commit = QueuedCommit {
+            disk_id: 6,
+            blocks: (),
+            discards: discards.to_vec(),
+            slices: writes.iter().map(|r| (r.start, (r.end - r.start) as usize)).collect(),
+            bytes: vec![1; writes.iter().map(|r| (r.end - r.start) as usize).sum()],
+            flush: true,
+            abort_staged: false,
+        };
+        assert!(matches!(
+            shared.try_enqueue_bounded(commit, false).unwrap(),
+            TryEnqueue::Enqueued(_)
+        ));
+    }
+    let mut s = shared.state.lock().unwrap();
     let mut staged = PendingRanges::default();
     for chunk in runs.chunks(3) {
         let mut batch = PendingRanges::default();
@@ -548,14 +565,16 @@ fn remap_checks_every_run_after_disordered_batches_are_staged() {
     );
     for start in 0..17 {
         for end in start + 1..=18 {
-            let observed: Vec<_> = s.pending_ranges(7, start..end).collect();
-            assert!(observed.iter().all(|r| r.start < end && start < r.end));
-            for offset in start..end {
-                assert_eq!(
-                    observed.iter().any(|r| r.contains(&offset)),
-                    runs.iter().any(|r| r.contains(&offset)),
-                    "window {start}..{end} at {offset}"
-                );
+            for disk in [6, 7] {
+                let observed: Vec<_> = s.pending_ranges(disk, start..end).collect();
+                assert!(observed.iter().all(|r| r.start < end && start < r.end));
+                for offset in start..end {
+                    assert_eq!(
+                        observed.iter().any(|r| r.contains(&offset)),
+                        runs.iter().any(|r| r.contains(&offset)),
+                        "disk {disk} window {start}..{end} at {offset}"
+                    );
+                }
             }
         }
     }

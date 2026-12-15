@@ -13576,6 +13576,13 @@ impl<B> FlushState<B> {
         discards: &[Range<u64>],
         slices: &[(u64, usize)],
     ) {
+        // Both enqueue paths come through here. pending_ranges binary searches
+        // these two lists independently, even when there are no discards.
+        debug_assert!(discards.windows(2).all(|pair| pair[0].end <= pair[1].start));
+        debug_assert!(slices.windows(2).all(|pair| {
+            let (start, len) = pair[0];
+            start.checked_add(len as u64).is_some_and(|end| end <= pair[1].0)
+        }));
         if discards.is_empty() && !self.cached_pending_discards.contains_key(&disk_id) {
             return;
         }
