@@ -29,11 +29,7 @@ else
 fi
 export CLADEFSD_GRPC="/run/cladefsd/control.sock"
 export CLADEFS_CONFIG="/tmp/cladefsd.toml"
-export CLADEFSD_ROOTS="${CLADEFSD_ROOTS:-/data/cells}"
-export CLADEFSD_PART_CACHE="${CLADEFSD_PART_CACHE:-/data/part-cache}"
-export CLADEFSD_PART_CACHE_BYTES="${CLADEFSD_PART_CACHE_BYTES:-8388608}"
-export CLADEFSD_EPHEMERAL="${CLADEFSD_EPHEMERAL:-/data/ephemeral}"
-export CLADEFSD_EPHEMERAL_CELLS="${CLADEFSD_EPHEMERAL_CELLS:-/data/cells}"
+CLADEFSD_PART_CACHE_BYTES="${CLADEFSD_PART_CACHE_BYTES:-8388608}"
 export CLADEFS_LOG_LEVEL="${CLADEFS_LOG_LEVEL:-info}"
 export CLADEFS_DISK_PRIVATE_BYTES="${CLADEFS_DISK_PRIVATE_BYTES:-16384}"
 export CLADEFS_RSS_SCAN_MS="${CLADEFS_RSS_SCAN_MS:-50}"
@@ -46,13 +42,7 @@ export AWS_ENDPOINT="${AWS_ENDPOINT:-http://10.0.0.1:9000}"
 export AWS_ALLOW_HTTP="true"
 export SSL_CERT_FILE="/tmp/ca.pem"
 
-mkdir -p /run/cladefsd /data/cells /data/part-cache /data/ephemeral /tmp/logs
-OLD_IFS="$IFS"
-IFS=':'
-for RDIR in $CLADEFSD_ROOTS; do
-    [ -n "$RDIR" ] && mkdir -p "$RDIR"
-done
-IFS="$OLD_IFS"
+mkdir -p /run/cladefsd /data/cells /data/ephemeral /tmp/logs
 
 # Start chaos-agent immediately so driver can probe HEALTH and panic watchdog runs from t=0.
 # Keep SanCov edge coverage focused strictly on the SUT (`cladefsd`, `cladefs-gc`) while keeping
@@ -125,7 +115,7 @@ TOML
 bytes = "${DAEMON_MEM_BYTES}"
 
 [disk]
-cache_cap = "${CLADEFSD_PART_CACHE_BYTES:-8388608}"
+cache_cap = "${CLADEFSD_PART_CACHE_BYTES}"
 ephemeral_journal = "/data/ephemeral"
 part_cache = true
 TOML

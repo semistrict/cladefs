@@ -276,8 +276,6 @@ async def run_explore(args: argparse.Namespace) -> int:
                 env_map["CLADEFS_MASTER_KEY_INIT"] = (
                     "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
                 )
-            if args.jbod:
-                env_map["CLADEFSD_ROOTS"] = "/data/d1:/data/d2"
             c.add_node(
                 name,
                 ["/bin/sh", "/tmp/host_explore.sh"],
@@ -405,7 +403,9 @@ async def run_explore(args: argparse.Namespace) -> int:
         "first_failure": report.get("first_failure"),
     }
     print(json.dumps(summary, indent=2))
-    if real_failures or (args.fail_on_timeout and timeout_failures):
+    # A suite none of whose branches passed explored nothing: the cluster never came up, or every
+    # branch hung. Either is a failure, though no branch reported one.
+    if real_failures or not report.get("passed") or (args.fail_on_timeout and timeout_failures):
         return 1
     return 0
 
@@ -500,7 +500,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-buggify", action="store_true")
     p.add_argument("--no-disk-faults", dest="disk_faults", action="store_false", default=True)
     p.add_argument("--no-protect-bucket", dest="protect_bucket", action="store_false", default=True)
-    p.add_argument("--jbod", action="store_true")
     p.add_argument("--multi-bucket", action="store_true")
     p.add_argument("--kms-file", action="store_true")
     p.add_argument("--no-minimize", dest="minimize", action="store_false", default=True)

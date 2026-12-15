@@ -7,7 +7,7 @@
 # schedule `rewind-explore-nightly` runs it, and so can `hotbed run --arch amd64`. Builds (or
 # reuses) RewindVM and its guest kernel and initrd, builds the cladefs rootfs
 # (tools/rewind/build_rootfs.sh), runs tools/rewind/explore.py once a suite, prints a summary, and
-# exits non-zero when any suite failed or found a failure.
+# exits non-zero when any suite failed, found a failure, or passed no branch.
 #
 # Usage:
 #   tools/rewind/run_kvm_explore.sh
@@ -238,7 +238,8 @@ for item in sys.argv[1:]:
     real_failures = sum(
         1 for o in outcomes if not o.get("passed", True) and o.get("stop") != "max_virtual_time"
     )
-    if real_failures or rc != 0:
+    # No branch passed: the suite explored nothing, whatever its branches reported.
+    if real_failures or rc != 0 or not report.get("passed"):
         any_failure = True
     rows.append((
         suite,
