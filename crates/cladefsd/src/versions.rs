@@ -452,6 +452,8 @@ impl Reference {
             return Err(Unpublished { error: lost, passing: true });
         }
         fail::fail_point!("versions::answer_lost", answered.is_ok(), |_| {
+            // Seen, so that a test knows the try it lost the answer of was made.
+            fail::fail_point!("versions::answer_lost_seen");
             let lost = failed(format!("reader reference {key}'s answer lost (failpoint)"));
             Err(Unpublished { error: lost, passing: true })
         });
@@ -502,7 +504,17 @@ impl Unpublished {
             err @ (bucket::Error::Unavailable | bucket::Error::Expired) => {
                 Self { error: failed(format!("publishing {key}: {err}")), passing: true }
             }
-            err => Self { error: failed(format!("publishing {key}: {err}")), passing: false },
+            // The store's backend does none of what is asked: an answer, said as one.
+            err @ bucket::Error::Unsupported => {
+                let reason = Some(format!("publishing {key}: {err}"));
+                Self { error: CellError { errno: Errno::ENOTSUP, reason }, passing: false }
+            }
+            // None a create of a fresh key gets: said as the I/O error it is, not tried again.
+            err @ (bucket::Error::NotFound
+            | bucket::Error::AlreadyExists
+            | bucket::Error::Precondition) => {
+                Self { error: failed(format!("publishing {key}: {err}")), passing: false }
+            }
         }
     }
 
@@ -688,6 +700,11 @@ mod tests {
         crate::tests::host();
         let daemon = Daemon::process();
         fail::cfg("versions::answer_lost", "1*return").unwrap();
+        // That a try lost its answer, so that the test cannot pass on two tries that never failed.
+        let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = lost.clone();
+        let count = move || drop(counted.fetch_add(1, Ordering::SeqCst));
+        fail::cfg_callback("versions::answer_lost_seen", count).unwrap();
         daemon.block_on(async {
             let bucket = daemon_bucket_on(daemon).unwrap();
             let generation = daemon.versions.initialize(daemon).await.unwrap();
@@ -709,6 +726,7 @@ mod tests {
             };
             let left = tokio::time::timeout(Duration::from_secs(5), withdrawn).await;
             assert_eq!(left.ok(), Some(1), "the lost answer's reference stood, or none was kept");
+            assert_eq!(lost.load(Ordering::SeqCst), 1, "no try lost its answer");
             drop(reference);
         });
         scenario.teardown();
