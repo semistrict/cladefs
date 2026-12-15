@@ -1089,7 +1089,14 @@ mod real {
     struct ConsoleReadyState {
         ready: bool,
         tail: String,
+        /// The console's line so far, for [`HELPER_PREFIX`]'s lines.
+        line: String,
     }
+
+    /// What `cladefs-unkernel-dax`'s own messages start with (a demand fault waiting out
+    /// storage, or failing for good; its guest's trap), which this daemon logs: the guest's
+    /// console beside them is kept only as a tail for a failed startup.
+    const HELPER_PREFIX: &str = "cladefs-unkernel-dax: ";
 
     struct ConsoleReadySignal {
         needle: String,
@@ -1101,7 +1108,11 @@ mod real {
         fn new(needle: String) -> Self {
             Self {
                 needle,
-                state: Mutex::new(ConsoleReadyState { ready: false, tail: String::new() }),
+                state: Mutex::new(ConsoleReadyState {
+                    ready: false,
+                    tail: String::new(),
+                    line: String::new(),
+                }),
                 cv: Condvar::new(),
             }
         }
@@ -1109,6 +1120,16 @@ mod real {
         fn push(&self, chunk: &[u8]) {
             let text = String::from_utf8_lossy(chunk);
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for c in text.chars() {
+                if c == '\n' {
+                    if let Some(message) = st.line.trim_end().strip_prefix(HELPER_PREFIX) {
+                        log::warn!("cladefsd: export helper: {message}");
+                    }
+                    st.line.clear();
+                } else if st.line.len() < MAX_CONSOLE_TAIL {
+                    st.line.push(c);
+                }
+            }
             st.tail.push_str(&text);
             if st.tail.len() > MAX_CONSOLE_TAIL {
                 let mut cut = st.tail.len() - MAX_CONSOLE_TAIL;

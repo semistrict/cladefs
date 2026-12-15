@@ -2086,23 +2086,30 @@ fn transient_storage_errors_during_a_demand_fault_are_waited_out() {
             assert!(matches!(err, FaultError::Fatal(_)), "{err}");
             assert!(flaky.calls() > 1);
 
-            // Told to stop in the middle of a 1 s wait (its waits double from 10 ms, reaching
-            // 1 s after about 1.3 s): it leaves the wait at once, and asks storage no more.
+            // Told to stop in the middle of a 1 s wait (its waits double from 10 ms: the eighth
+            // attempt's is the first of 1 s): it leaves the wait at once, and asks storage no more.
             let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
-            let started = Instant::now();
-            let (err, calls_when_stopped) = std::thread::scope(|s| {
+            let (err, stopped_at, calls_when_stopped) = std::thread::scope(|s| {
                 let stopper = s.spawn(|| {
-                    std::thread::sleep(Duration::from_millis(1500));
+                    while flaky.calls() < 8 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // Well inside that 1 s wait.
+                    std::thread::sleep(Duration::from_millis(200));
+                    let calls = flaky.calls();
+                    let stopped_at = Instant::now();
                     state.stop_waiting.store(true, Ordering::Release);
-                    flaky.calls()
+                    (stopped_at, calls)
                 });
                 let err = state.fault_retrying(dax(outlasting), &flaky, budget).unwrap_err();
-                (err, stopper.join().unwrap())
+                let (stopped_at, calls) = stopper.join().unwrap();
+                (err, stopped_at, calls)
             });
-            let took = started.elapsed();
+            let left = stopped_at.elapsed();
             state.stop_waiting.store(false, Ordering::Release);
             assert!(matches!(err, FaultError::Fatal(_)), "{err}");
-            assert!(took < Duration::from_millis(1900), "left its wait late: {took:?}");
+            assert_eq!(calls_when_stopped, 8, "the stop came outside the eighth attempt's wait");
+            assert!(left < Duration::from_millis(500), "left its wait {left:?} after the stop");
             assert_eq!(flaky.calls(), calls_when_stopped, "asked storage again after the stop");
 
             let flaky = Flaky::new(state, Call::Runs, std::iter::repeat_n(Errno::EIO, 10_000));
