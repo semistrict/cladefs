@@ -10,6 +10,8 @@ import copy
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from script import load
@@ -174,6 +176,36 @@ class Regressions(unittest.TestCase):
 
     def found(self, before, after):
         return {r["metric"] for r in perf_nightly.regressions(*self.pair(before, after), self.GATES)}
+
+    def test_interrupted_reporting_preserves_the_previous_baseline(self):
+        before, after = self.pair((100, 1000, 0, 1, 1), (200, 1000, 0, 1, 1))
+        after["source"]["commit"] = "b" * 40
+        args = SimpleNamespace(dry_run=False, noise=False)
+        for failure in ("compare/", "regressions/", "filing"):
+            with self.subTest(failure=failure), patch.object(perf_nightly, "file_task") as file_task:
+                objects = {}
+                def put(key, body):
+                    if key.startswith(failure):
+                        raise OSError("interrupted upload")
+                    objects[key] = body
+
+                bucket = Mock(put=put)
+                def run():
+                    return perf_nightly.report_night(args, {"gates": self.GATES}, bucket, before, [after])
+
+                file_task.return_value = False
+                if failure == "filing":
+                    self.assertEqual(run(), perf_nightly.UNFILED)
+                else:
+                    with self.assertRaises(OSError):
+                        run()
+                self.assertNotIn("runs/after.json", objects)
+                bucket.put = objects.__setitem__
+                file_task.return_value = True
+                self.assertEqual(run(), 0)
+                self.assertEqual(json.loads(objects["runs/after.json"]), after)
+                self.assertIn("regressions/after.md", objects)
+                file_task.assert_called_with(objects["regressions/after.md"], "after")
 
     def test_worse_past_the_gate_in_either_direction(self):
         self.assertEqual(self.found((100, 1000, 0, 1, 1), (110, 950, 0, 1, 1)), set())  # at the gates

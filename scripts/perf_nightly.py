@@ -835,7 +835,15 @@ def report_night(args, cfg, bucket, previous, records):
             print(f"perf-nightly: noise/{record['id']}.json")
         return 0
     record = records[0]
-    bucket.put(f"runs/{record['id']}.json", json.dumps(record, indent=2) + "\n")
+    # runs/ is the completion record used both for retries and as the next
+    # baseline. Publish it last so an interrupted report remains retryable.
+    status = compare_night(cfg, bucket, previous, record)
+    if status == 0:
+        bucket.put(f"runs/{record['id']}.json", json.dumps(record, indent=2) + "\n")
+    return status
+
+
+def compare_night(cfg, bucket, previous, record):
     progress("comparing with the night before", 97)
     if previous is None:
         print(f"perf-nightly: {record['id']} is the first night: nothing to compare with")
