@@ -502,7 +502,10 @@ fn remap_refuses_partial_overlap_across_queue_flush_and_staged_prefix() {
         let mut s = shared.state.lock().unwrap();
         s.pop_target_batch(&mut Vec::new()).unwrap();
         s.in_flight = Some(1);
-        s.in_flight_ranges = Vec::from([4096..8192]);
+        // The next commit goes backwards in the batch. Neither sorted
+        // run may hide a pending write in the other.
+        s.in_flight_ranges.push(32768..36864);
+        s.in_flight_ranges.push(4096..8192);
     }
     let lazy = [Entry::Lazy { offset: 4096, len: 8192 }];
     assert!(shared.check_map(&m, 1, &lazy).is_err());
@@ -517,8 +520,45 @@ fn remap_refuses_partial_overlap_across_queue_flush_and_staged_prefix() {
     }
     assert!(shared.check_map(&m, 1, &overlap).is_err());
     assert!(shared.check_map(&m, 1, &lazy).is_err());
-    assert_eq!(bucket_cell::buggify::violations().len(), 4);
-    assert_eq!(metrics.counters.mapping_conflicts.load(Ordering::Relaxed), 4);
+    shared.check_map(&m, 1, &[Entry::Lazy { offset: 8192, len: 24576 }]).unwrap();
+    assert!(shared.check_map(&m, 1, &[Entry::Lazy { offset: 28672, len: 8192 }]).is_err());
+    assert_eq!(bucket_cell::buggify::violations().len(), 5);
+    assert_eq!(metrics.counters.mapping_conflicts.load(Ordering::Relaxed), 5);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn remap_checks_every_run_after_disordered_batches_are_staged() {
+    // A discard can precede lower-address writes. Concurrent producers
+    // can also enqueue overlapping batches in either offset order.
+    let shared = make_test_flush_shared();
+    let mut s = shared.state.lock().unwrap();
+    let runs = [12..15, 1..3, 3..4, 6..8, 14..16, 0..2, 7..10, 5..6];
+    let mut staged = PendingRanges::default();
+    for chunk in runs.chunks(3) {
+        let mut batch = PendingRanges::default();
+        for range in chunk {
+            batch.push(range.clone());
+        }
+        staged.append(batch);
+    }
+    s.unflushed_group.insert(
+        7,
+        UnflushedGroup { since: Instant::now(), blocks: (), ranges: staged, discards: vec![] },
+    );
+    for start in 0..17 {
+        for end in start + 1..=18 {
+            let observed: Vec<_> = s.pending_ranges(7, start..end).collect();
+            assert!(observed.iter().all(|r| r.start < end && start < r.end));
+            for offset in start..end {
+                assert_eq!(
+                    observed.iter().any(|r| r.contains(&offset)),
+                    runs.iter().any(|r| r.contains(&offset)),
+                    "window {start}..{end} at {offset}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

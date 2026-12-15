@@ -33,7 +33,7 @@ use cladefs_core::pages::page_size;
 use cladefs_core::slabs::{ArenaId, PhysLocation};
 use cladefs_core::{CellVersion, Errno, ExtentId};
 #[cfg(target_os = "linux")]
-use invariants::{LookaheadRead, ReclaimGuard};
+use invariants::{LookaheadRead, PendingRanges, ReclaimGuard};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::net::Shutdown;
@@ -4528,8 +4528,7 @@ impl Vm {
         let verified = match verify_result.and_then(|v| disk.verified_reclaim(&wp, scan_gen, v)) {
             Ok(verified) => verified,
             Err(err) => {
-                self.release_reclaim_wp_and_vq(index, base, wp)?;
-                return Err(err);
+                return Err(self.abort_reclaim(index, base, wp, err));
             }
         };
         let ReclaimWpState { deferred_wp, .. } = wp;
@@ -4769,6 +4768,20 @@ impl Vm {
                     !d.failed && d.private_budget_pages > 0 && d.reclaim_state.is_some()
                 })
             })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn abort_reclaim(
+        &mut self,
+        index: usize,
+        base: u64,
+        wp: ReclaimWpState,
+        cause: String,
+    ) -> String {
+        match self.release_reclaim_wp_and_vq(index, base, wp) {
+            Ok(()) => cause,
+            Err(cleanup) => format!("{cause}; {cleanup}"),
+        }
     }
 
     /// Releases UFFD-WP on `wp.protect_ranges`, clears `fp.reclaim_protected`, and
@@ -5140,8 +5153,7 @@ impl Vm {
             let verify_result = match waited {
                 Ok(res) => res,
                 Err(err) => {
-                    self.release_reclaim_wp_and_vq(active.index, active.base, wp)?;
-                    return Err(err);
+                    return Err(self.abort_reclaim(active.index, active.base, wp, err));
                 }
             };
             self.finish_active_reclaim(active, wp, verify_result)?;
@@ -5186,7 +5198,7 @@ impl Vm {
         let verified = match disk.verified_reclaim(&wp, pass.scan_lru_gen, verify_result) {
             Ok(verified) => verified,
             Err(err) => {
-                self.release_reclaim_wp_and_vq(index, base, wp)?;
+                let err = self.abort_reclaim(index, base, wp, err);
                 pass.work_ns = pass.work_ns.saturating_add(started.elapsed().as_nanos() as u64);
                 pass.batches_done += 1;
                 if let Some(disk) = self.regions[index].disk_mut() {
@@ -8151,6 +8163,11 @@ impl Vm {
         }
         let (from, to) = (start - image_start, end - image_start);
         let is_disk = self.regions[index].disk().is_some();
+        // Refuse an invalid replacement before listing or changing the layout.
+        #[cfg(target_os = "linux")]
+        if let Some(disk) = self.regions[index].disk() {
+            disk.check_listing(from..to)?;
+        }
         loop {
             let mut listing = Listing::default();
             let (mut tree_epoch, mut lease) =
@@ -8220,7 +8237,6 @@ impl Vm {
             // pages.
             #[cfg(target_os = "linux")]
             if is_disk {
-                self.regions[index].disk().expect("checked disk").check_listing(from..to)?;
                 self.clear_vq_lazy_range(index, from..to);
             }
             if let Err(err) = self.send_map(index, entries, &fds) {
@@ -12875,7 +12891,7 @@ struct UnflushedGroup<B = CellBlocks> {
     /// Preserve age while the producer copies the next chunk.
     since: Instant,
     blocks: B,
-    ranges: Vec<Range<u64>>,
+    ranges: PendingRanges,
     discards: Vec<Range<u64>>,
 }
 
@@ -12956,7 +12972,7 @@ struct FlushState<B = CellBlocks> {
     /// Byte ranges written or discarded by the currently in-flight `FlushDriver` batch for
     /// `in_flight` disk, allowing range-scoped reclaim conflict checks without draining the entire
     /// flush queue (review 851 #4990, board 16673).
-    in_flight_ranges: Vec<Range<u64>>,
+    in_flight_ranges: PendingRanges,
     /// Per-commit `(discards, slice_ranges)` for the currently in-flight batch (populated only
     /// when `unflushed_group` or the batch carries discards) so concurrent cold reads overlay
     /// unflushed committed discards accurately (board 16673).
@@ -13003,7 +13019,7 @@ impl<B> Default for FlushState<B> {
             in_flight: None,
             in_flight_flushes: false,
             in_flight_bytes: 0,
-            in_flight_ranges: Vec::new(),
+            in_flight_ranges: PendingRanges::default(),
             in_flight_discard_ops: Vec::new(),
             unflushed_group: HashMap::new(),
             cached_pending_discards: HashMap::new(),
@@ -13454,29 +13470,6 @@ where
 
 #[cfg(target_os = "linux")]
 impl<B> FlushState<B> {
-    /// The same set must fence reclaim selection and final VMA publication.
-    fn pending_ranges(&self, disk: u64) -> impl Iterator<Item = Range<u64>> + '_ {
-        self.unflushed_group
-            .get(&disk)
-            .into_iter()
-            .flat_map(|g| g.ranges.iter().cloned())
-            .chain(
-                (self.in_flight == Some(disk))
-                    .then_some(&self.in_flight_ranges)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            )
-            .chain(self.queue.iter().filter(move |(item, ..)| item.disk_id == disk).flat_map(
-                |(item, ..)| {
-                    item.discards.iter().cloned().chain(
-                        item.slices.iter().map(|&(at, len)| at..at.saturating_add(len as u64)),
-                    )
-                },
-            ))
-            .filter(|r| !r.is_empty())
-    }
-
     /// Returns how long `flush_thread` should wait in `wait_timeout` at `now` before flushing the
     /// front disk's batch, or `None` when a flush should proceed immediately.
     fn linger_remaining(&self, now: Instant, coalesce_window: Duration) -> Option<Duration> {
@@ -14675,28 +14668,12 @@ where
                                             blocks: staged_blocks
                                                 .take()
                                                 .expect("non-empty batch carried blocks"),
-                                            ranges: Vec::new(),
+                                            ranges: PendingRanges::default(),
                                             discards: Vec::new(),
                                         })
                                     }
                                 };
-                                // Streamed chunks arrive in monotonically increasing offset order,
-                                // so coalesce against the tail in O(batch) instead of re-sorting
-                                // and reallocating all prior chunks under the flush mutex
-                                // (`pending_ranges` normalizes on read; review 858 #5018).
-                                for r in completed_ranges {
-                                    if r.is_empty() {
-                                        continue;
-                                    }
-                                    match group.ranges.last_mut() {
-                                        Some(last)
-                                            if r.start >= last.start && r.start <= last.end =>
-                                        {
-                                            last.end = last.end.max(r.end);
-                                        }
-                                        _ => group.ranges.push(r),
-                                    }
-                                }
+                                group.ranges.append(completed_ranges);
                                 for (discards, slices) in completed_discard_ops {
                                     if !discards.is_empty() {
                                         union_ranges_bulk(&mut group.discards, &discards);
@@ -15141,7 +15118,7 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .pending_ranges(disk_id)
+            .pending_ranges(disk_id, 0..u64::MAX)
             .collect();
         merge_ranges_in_place(&mut ranges);
         ranges

@@ -87,6 +87,87 @@ impl ReclaimGuard<'_> {
     }
 }
 
+/// Each commit has sorted, disjoint slices and sorted discards. A batch can
+/// go backwards between the two or across commits. Remember those boundaries
+/// so faults can binary search each sorted run without sorting on enqueue.
+#[derive(Default)]
+pub(super) struct PendingRanges {
+    ranges: Vec<Range<u64>>,
+    splits: Vec<usize>,
+}
+
+impl PendingRanges {
+    pub(super) fn clear(&mut self) {
+        self.ranges.clear();
+        self.splits.clear();
+    }
+
+    pub(super) fn push(&mut self, range: Range<u64>) {
+        if let Some(last) = self.ranges.last_mut() {
+            if range.start < last.start {
+                self.splits.push(self.ranges.len());
+            } else if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                return;
+            }
+        }
+        self.ranges.push(range);
+    }
+
+    pub(super) fn append(&mut self, other: Self) {
+        if self.ranges.is_empty() {
+            *self = other;
+        } else {
+            for range in other.ranges {
+                self.push(range);
+            }
+        }
+    }
+
+    fn overlapping(&self, window: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+        let mut start = 0;
+        self.splits.iter().copied().chain(std::iter::once(self.ranges.len())).flat_map(move |end| {
+            let run = &self.ranges[start..end];
+            start = end;
+            intersecting(run, window.clone(), Clone::clone).iter().cloned()
+        })
+    }
+}
+
+/// Limit a sorted, disjoint run to the potentially overlapping entries.
+fn intersecting<T>(run: &[T], window: Range<u64>, range: fn(&T) -> Range<u64>) -> &[T] {
+    let start = run.partition_point(|item| range(item).end <= window.start);
+    let rest = &run[start..];
+    &rest[..rest.partition_point(|item| range(item).start < window.end)]
+}
+
+impl<B> FlushState<B> {
+    /// Reclaim and VMA publication use the same set of writes and discards.
+    pub(super) fn pending_ranges(
+        &self,
+        disk: u64,
+        window: Range<u64>,
+    ) -> impl Iterator<Item = Range<u64>> + '_ {
+        let staged = self.unflushed_group.get(&disk).map(|group| &group.ranges);
+        let active = (self.in_flight == Some(disk)).then_some(&self.in_flight_ranges);
+        let queued_window = window.clone();
+        let queued = self.queue.iter().filter(move |(item, ..)| item.disk_id == disk).flat_map(
+            move |(item, ..)| {
+                let slice = |&(at, len): &(u64, usize)| at..at.saturating_add(len as u64);
+                let discards = intersecting(&item.discards, queued_window.clone(), Clone::clone);
+                let writes = intersecting(&item.slices, queued_window.clone(), slice);
+                discards.iter().cloned().chain(writes.iter().map(slice))
+            },
+        );
+        staged
+            .into_iter()
+            .chain(active)
+            .flat_map(move |ranges| ranges.overlapping(window.clone()))
+            .chain(queued)
+            .filter(|r| !r.is_empty())
+    }
+}
+
 impl<B> FlushShared<B> {
     /// All disk maps are ordered by offset. Search them from the pending side
     /// without building/sorting a copy of every outstanding write on each fault.
@@ -106,6 +187,10 @@ impl<B> FlushShared<B> {
         if entries.windows(2).any(|pair| range(&pair[0]).end > range(&pair[1]).start) {
             return Err(monitor.conflict(disk, "overlapping or unsorted map entries".into()));
         }
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return Ok(());
+        };
+        let window = range(first).start..range(last).end;
         let conflict = {
             let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let discards = s.cached_pending_discards.get(&disk);
@@ -132,7 +217,7 @@ impl<B> FlushShared<B> {
                 }
                 None
             };
-            let mut pending = s.pending_ranges(disk);
+            let mut pending = s.pending_ranges(disk, window);
             pending.find_map(check)
         };
         if let Some((entry, pending)) = conflict {
