@@ -9,12 +9,13 @@ object-stores, guide, Cloudflare Worker (`workers/cladefs-gc`), and musl-release
 test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on macOS). Only
 `deny`, `firecracker-lock`, and `firecracker-series` stay outside Bazel.
 
-On `push` (main), `workflow_dispatch` and `schedule` (nightly), every Linux part (full 2-way workspace, unified clippy,
-sim, 200-seed madsim + rule searches, shuttle, scripts with Coccinelle, guest, go, firecracker,
-worker), full macOS suite (workspace + guest), object-stores, soak, and musl-release run in full.
+On full runs, `push` (main), `workflow_dispatch` and `schedule` (nightly), every Linux part (full
+2-way workspace, unified clippy, sim, 200-seed madsim + rule searches, shuttle, scripts with
+Coccinelle, guest, go, firecracker, worker), full macOS suite (workspace + guest), object-stores,
+soak, and musl-release run in full.
 
 On `pull_request`, PR feedback stays fast and avoids runner queue starvation across all PR checks:
-- `macos` is skipped on PRs (full macOS workspace + guest run on `push: main` / `workflow_dispatch`,
+- `macos` is skipped on PRs (full macOS workspace + guest run on full runs,
   and `macos (shuttle)` / `macos (madsim)` run in `nightly.yml`).
 - FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
   runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
@@ -48,7 +49,7 @@ import sys
 TEST_RUNTIME_PACKAGES = "elfutils sqlite3"
 
 # Bazel package groups that disjointly partition `//crates/...` for full 2-way `workspace` runs
-# on `push: main` and `workflow_dispatch`.
+# on full runs (`push: main`, `workflow_dispatch`, `schedule`).
 DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "sqlite_cladefs_ext", "virtio_extent")
 CLADEFS_UNIT_CRATES = ("cladefs",)
 UNIT_CORE_TARGETS = "//crates/... " + " ".join(
@@ -285,7 +286,7 @@ def compute(event, files, *, firecracker_moved=False):
     if want("worker"):
         linux.append(linux_entry("worker", "worker"))
 
-    # macOS runs full workspace + guest on push to main and workflow_dispatch (plus madsim/shuttle
+    # macOS runs full workspace + guest on full runs (plus madsim/shuttle
     # in nightly.yml), and is skipped on pull_request to keep PR wall-clock low.
     macos = []
     if full:
