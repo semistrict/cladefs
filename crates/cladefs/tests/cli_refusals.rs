@@ -28,19 +28,27 @@ fn malformed_arguments_are_rejected_before_startup() {
     refuses(env!("CARGO_BIN_EXE_cladefs-gets"), &["unused", "-1"], 1, "usage:");
     refuses(env!("CARGO_BIN_EXE_cladefs-gc-fill"), &["unused", "1", "0", "1"], 1, "usage:");
     // RewindVM exploration's harness (tools/rewind): its guests start these by hand, so a renamed
-    // subcommand must fail here, not as a night of branches that never start.
-    for harness in [
-        env!("CARGO_BIN_EXE_cladefs-rewind-driver"),
-        env!("CARGO_BIN_EXE_cladefs-chaos-client"),
-        env!("CARGO_BIN_EXE_cladefs-memory-driver"),
-        env!("CARGO_BIN_EXE_cladefs-cluster-audit"),
-    ] {
+    // subcommand or flag must fail here, not as a night of branches that never start. Each
+    // subcommand and flag tools/rewind/guest/*.sh calls is refused for a missing or bad argument
+    // by its own error: a renamed one would answer "unknown subcommand" (or argument) instead.
+    let driver = env!("CARGO_BIN_EXE_cladefs-rewind-driver");
+    let chaos = env!("CARGO_BIN_EXE_cladefs-chaos-client");
+    let memory = env!("CARGO_BIN_EXE_cladefs-memory-driver");
+    let audit = env!("CARGO_BIN_EXE_cladefs-cluster-audit");
+    let s3 = env!("CARGO_BIN_EXE_cladefs-rewind-s3");
+    for harness in [driver, chaos, memory, audit] {
         refuses(harness, &["--invalid"], 1, "unknown subcommand \"--invalid\"");
     }
-    refuses(
-        env!("CARGO_BIN_EXE_cladefs-rewind-s3"),
-        &["--invalid"],
-        1,
-        "unknown argument \"--invalid\"",
-    );
+    for subcommand in ["s3-init", "chaos-agent", "chaos-oracle"] {
+        refuses(driver, &[subcommand], 1, "DRIVER_FATAL: usage:");
+    }
+    refuses(chaos, &["agent", "--listen"], 1, "--listen requires ADDR");
+    refuses(chaos, &["orchestrate", "--invalid"], 1, "unknown orchestrate flag \"--invalid\"");
+    refuses(memory, &["create-ephemeral-memory"], 1, "usage: create-ephemeral-memory");
+    refuses(memory, &["commit-vq-stress", "--invalid"], 1, "usage: commit-vq-stress");
+    refuses(audit, &["cluster", "--invalid"], 1, "unknown cluster flag \"--invalid\"");
+    for flag in ["--listen", "--data-dir", "--bucket"] {
+        refuses(s3, &[flag], 1, &format!("missing value for {flag}"));
+    }
+    refuses(s3, &["--faults", "--invalid"], 1, "unknown argument \"--invalid\"");
 }
