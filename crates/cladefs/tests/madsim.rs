@@ -364,9 +364,15 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     node_local::env::set_vars(env_vars);
     let daemon = cladefs::cladefsd::Daemon::new();
     set_daemon(daemon.clone());
-    if let Some(bucket) = shared {
-        daemon.use_bucket(bucket);
+    if let Some(bucket) = &shared {
+        daemon.use_bucket(bucket.clone());
     }
+    // The live ratchets of its bucket landed before it boots: those after, and one under way, it
+    // may boot on either side of (board 17461). A bucket's ratchets land in the order made, one at
+    // a time ([`ratchet_live`]), so those landed come first.
+    let ratchets_before = shared.as_ref().map_or(0, |bucket| {
+        live_ratchets_of(bucket).iter().take_while(|ratchet| ratchet.landed).count()
+    });
     if let Err(err) = daemon.boot_embedded(cfg).await {
         // As its supervisor starts a daemon whose boot failed again: kill immediately and let
         // `node_local::exit_and_restart` schedule a `node_local::restart` backoff (board 16201,
@@ -383,13 +389,112 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     let gates = daemon.host().bucket_host().ratchet().snapshot();
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
     let written = bucket_cell::gates::get(&*home.own()).await;
-    assert_eq!(
-        written,
-        Ok(Some(gates)),
-        "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}"
-    );
+    let raced = shared
+        .as_ref()
+        .map_or_else(Vec::new, |bucket| live_ratchets_of(bucket).split_off(ratchets_before));
+    check_booted_gates(ip, gates, written, &raced);
     // As cladefsd's main parks once it booted: a node whose init returns exits, its tasks with it.
     std::future::pending::<()>().await;
+}
+
+/// [`boot_at`]'s oracle: the host at `ip` booted on `gates`, its bucket's `formats` being
+/// `written` once it had, the bucket ratcheted live `raced` meanwhile ([`ratchet_live`]).
+///
+/// With no ratchet between its boot and the check, the host booted on what `formats` says, exactly
+/// (board 16149). An operator's ratchet may land at any moment of a host's boot, as `cladefsctl
+/// ratchet` does: the host then boots on `formats` as it read it, before the ratchet or after, and
+/// its events poller advances it after (board 17461). So both what it booted on and what the
+/// check reads are what `formats` held at some moment of the window, and the host is never ahead
+/// of its bucket: never older gates than its bucket held when it began to boot, as a host booting
+/// stale or pinned to the oldest would have.
+fn check_booted_gates(
+    ip: IpAddr,
+    gates: formats::Gates,
+    written: Result<Option<formats::Gates>, bucket_cell::Error>,
+    raced: &[Ratcheted],
+) {
+    let Some(first) = raced.first() else {
+        assert_eq!(
+            written,
+            Ok(Some(gates)),
+            "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}"
+        );
+        return;
+    };
+    let held: Vec<formats::Gates> =
+        std::iter::once(first.from).chain(raced.iter().map(|ratchet| ratchet.to)).collect();
+    let held_as_it_booted = match &written {
+        Ok(Some(written)) => {
+            held.contains(&gates)
+                && held.contains(written)
+                && gates.storage <= written.storage
+                && gates.removed_fxfs <= written.removed_fxfs
+        }
+        _ => false,
+    };
+    assert!(
+        held_as_it_booted,
+        "host at {ip} booted on gates {gates:?}, its bucket's `formats` being {written:?}, \
+         ratcheted live {raced:?} meanwhile: not what `formats` held as it booted"
+    );
+}
+
+/// A live ratchet of a world's bucket ([`ratchet_live`]): its `formats` from and to, and whether
+/// `formats` says `to` yet.
+#[derive(Clone, Copy, Debug)]
+struct Ratcheted {
+    from: formats::Gates,
+    to: formats::Gates,
+    landed: bool,
+}
+
+/// The live ratchets of every world's shared bucket ([`ratchet_live`]), in the order made, each by
+/// its bucket, held weakly: a bucket's address is its own while an entry names it.
+fn live_ratchets() -> &'static std::sync::Mutex<Vec<(std::sync::Weak<RoutedBucket>, Ratcheted)>> {
+    static RATCHETS: std::sync::OnceLock<
+        std::sync::Mutex<Vec<(std::sync::Weak<RoutedBucket>, Ratcheted)>>,
+    > = std::sync::OnceLock::new();
+    RATCHETS.get_or_init(Default::default)
+}
+
+/// The live ratchets made of `bucket` so far, in order.
+fn live_ratchets_of(bucket: &Arc<RoutedBucket>) -> Vec<Ratcheted> {
+    live_ratchets()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)))
+        .map(|&(_, ratchet)| ratchet)
+        .collect()
+}
+
+/// Ratchets `bucket`'s `formats` to `storage` while its hosts run, as an operator's `cladefsctl
+/// ratchet` does (`bucket_cell::gates::ratchet`, then the process's own handle advanced): hosts
+/// learn it as they poll `formats`, and one booting meanwhile boots on either side of it, as
+/// [`check_booted_gates`] allows (board 17461). Recorded before `formats` changes, so that no
+/// check sees the change without it, and marked landed once it has, so that a host beginning to
+/// boot meanwhile takes it for racing its boot.
+async fn ratchet_live(bucket: &Arc<RoutedBucket>, storage: u32) -> formats::Gates {
+    let from = bucket_cell::gates::get(&**bucket)
+        .await
+        .unwrap()
+        .expect("a live ratchet's bucket has its `formats`");
+    let (to, changed) = from.ratchet(Some(storage), None).unwrap();
+    assert!(changed, "ratcheting {from:?} to storage {storage} changes nothing");
+    {
+        let mut ratchets = live_ratchets().lock().unwrap();
+        ratchets.retain(|(of, _)| of.strong_count() > 0);
+        ratchets.push((Arc::downgrade(bucket), Ratcheted { from, to, landed: false }));
+    }
+    let (gates, _) = bucket_cell::gates::ratchet(&**bucket, Some(storage), None).await.unwrap();
+    assert_eq!(gates, to, "a live ratchet raced another of {from:?}");
+    for (of, ratchet) in live_ratchets().lock().unwrap().iter_mut() {
+        if std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)) {
+            ratchet.landed = true;
+        }
+    }
+    bucket_cell::Bucket::ratchet(&**bucket).advance(gates).unwrap();
+    gates
 }
 
 /// Per-simulated-node `Arc<Daemon>` registry for the test harness (replaces `cladefsd`'s old
@@ -510,7 +615,9 @@ const DISK_FAULTS: host_fs::faults::Odds = host_fs::faults::Odds { fail: 0.002, 
 /// How long a host's control API may not answer, its daemon started again: madsim starts a node
 /// whose boot failed ([`BOOT_FAILED`]) again 1 to 10 s after (`restart_on_panic_matching`), and
 /// a boot of the next may fail too, as a disk's fault may fail any (board 5721: a caller giving
-/// up within 5 s took a host whose boot failed once for one never started again).
+/// up within 5 s took a host whose boot failed once for one never started again). A boot may also
+/// wait up to 5 s before it starts (cladefsd's late-boot BUGGIFY, `boot::LATE_BOOT_HOLD`, board
+/// 17462): a try costs up to 15 s, four of them fitting.
 const STARTED_WITHIN: Duration = Duration::from_secs(60);
 
 /// The daemon at `host`'s control API, once it answers.
@@ -3302,13 +3409,24 @@ async fn calling<T, F>(host: u8, call: impl Fn() -> F) -> Result<T, cladefs::Err
 where
     F: std::future::Future<Output = Result<T, tonic::Status>>,
 {
+    answering(host, call).await.map_err(|status| {
+        cladefs::cladefsd::control::errno(&status).expect("`answering` returns an errno's status")
+    })
+}
+
+/// What [`calling`] does, its answer the whole status, message and all: one saying an errno other
+/// than the bucket or a peer being out of reach (`ENOTCONN`, `EIO`).
+async fn answering<T, F>(host: u8, call: impl Fn() -> F) -> Result<T, tonic::Status>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
     for _ in 0..100 {
         match call().await {
             Ok(done) => return Ok(done),
             Err(status) => match cladefs::cladefsd::control::errno(&status) {
                 Some(errno) if !matches!(errno, cladefs::Errno::ENOTCONN | cladefs::Errno::EIO) => {
                     log::info!("host {host}: answered {errno:?}: {}", status.message());
-                    return Err(errno);
+                    return Err(status);
                 }
                 errno => {
                     log::info!("host {host}: {errno:?} {}", status.message());
@@ -3318,6 +3436,22 @@ where
         }
     }
     panic!("host {host} never answered")
+}
+
+/// cladefs: migrates ephemeral cell `cell` of tenant 0 from host `source` to host `target`, as a
+/// manager does: asked again while the source answers `ENOTCONN`, MigrateEphemeralCell's answer
+/// for a target that answered none of its prepares (`migration::refusal`: unanswered, worth asking
+/// again), as a target still booting, or started again, answers none (board 17462). The
+/// migration's ID, or what the source answered else.
+async fn migrating(source: u8, target: u8, cell: u64) -> Result<u64, tonic::Status> {
+    use cladefs::cladefsd::control::proto::MigrateEphemeralCellRequest;
+    let request = MigrateEphemeralCellRequest { tenant: 0, cell, peer: peer(target).to_string() };
+    answering(source, || {
+        let request = request.clone();
+        async move { connect(source).await.migrate_ephemeral_cell(request).await }
+    })
+    .await
+    .map(|migrated| migrated.into_inner().migration)
 }
 
 /// An ephemeral cell forked on host 1, `host`, of a version of a base there whose block it
@@ -3402,7 +3536,7 @@ async fn accepted_promotion_survives_target_restart() {
 
 async fn recover_staged_promotion(restart: bool) {
     use cladefs::cladefsd::control::proto::{
-        AbortEphemeralPromotionRequest, HandOverEphemeralCellRequest, MigrateEphemeralCellRequest,
+        AbortEphemeralPromotionRequest, HandOverEphemeralCellRequest,
         PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest,
     };
     let (bucket, faults) = world();
@@ -3430,14 +3564,8 @@ async fn recover_staged_promotion(restart: bool) {
                 })
                 .await
                 .unwrap();
-            client
-                .migrate_ephemeral_cell(MigrateEphemeralCellRequest {
-                    tenant: 0,
-                    cell: child,
-                    peer: peer(2).to_string(),
-                })
-                .await
-                .unwrap();
+            // Host 2 named before anything said it serves: it may be booting still.
+            migrating(1, 2, child).await.unwrap();
         })
         .await
         .unwrap();
@@ -3526,7 +3654,7 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
     use cladefs::Errno;
     use cladefs::cladefsd::control::errno;
     use cladefs::cladefsd::control::proto::{
-        AbortEphemeralMigrationRequest, HandOverEphemeralCellRequest, MigrateEphemeralCellRequest,
+        AbortEphemeralMigrationRequest, HandOverEphemeralCellRequest,
     };
     const PIECE_BOUND: Duration = Duration::from_secs(30);
     const BLOCKS: u64 = 4;
@@ -3589,11 +3717,7 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
 
     let target = daemon_on(nodes[1].id()).unwrap();
     target_fault(&target, Some(TargetFault::FileUnanswered));
-    let migrate = move || {
-        let request =
-            MigrateEphemeralCellRequest { tenant: 0, cell: child, peer: peer(2).to_string() };
-        async move { connect(1).await.migrate_ephemeral_cell(request).await.map(drop) }
-    };
+    let migrate = move || migrating(1, 2, child);
     manager.spawn(migrate()).await.unwrap().unwrap();
     // The rounds' first request of the kept segment sent, and unanswered.
     madsim::time::sleep(Duration::from_secs(2)).await;
@@ -3666,7 +3790,7 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
 /// anything.
 async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     use cladefs::cladefsd::control::proto::{
-        AbortEphemeralMigrationRequest, HandOverEphemeralCellRequest, MigrateEphemeralCellRequest,
+        AbortEphemeralMigrationRequest, HandOverEphemeralCellRequest,
     };
     use madsim::rand::Rng as _;
     const ROUNDS: u64 = 6;
@@ -3715,19 +3839,8 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         // Migrated live to the next host, that host killed before the hand-over now and then.
         let target = (host + 1) % 3;
         let source = host as u8 + 1;
-        let migrating = manager.spawn(async move {
-            let request = MigrateEphemeralCellRequest {
-                tenant: 0,
-                cell: child,
-                peer: peer(source % 3 + 1).to_string(),
-            };
-            calling(source, || {
-                let request = request.clone();
-                async move { connect(source).await.migrate_ephemeral_cell(request).await }
-            })
-            .await
-        });
-        if migrating.await.unwrap().is_err() {
+        let migrated = manager.spawn(migrating(source, source % 3 + 1, child));
+        if migrated.await.unwrap().is_err() {
             continue;
         }
         tried += 1;
@@ -3825,40 +3938,17 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     // post-heal migration + hand-over to a clean incarnation always completes.
     let source = host as u8 + 1;
     let try_final_migration = |candidate: usize| {
-        let peer_addr = peer(candidate as u8 + 1).to_string();
         manager.spawn(async move {
-            let request = MigrateEphemeralCellRequest { tenant: 0, cell: child, peer: peer_addr };
-            let mut prepared = None;
-            for _ in 0..100 {
-                match connect(source).await.migrate_ephemeral_cell(request.clone()).await {
-                    Ok(_) => {
-                        prepared = Some(Ok(()));
-                        break;
-                    }
-                    Err(status) => match cladefs::cladefsd::control::errno(&status) {
-                        Some(errno)
-                            if !matches!(errno, cladefs::Errno::ENOTCONN | cladefs::Errno::EIO) =>
-                        {
-                            prepared = Some(Err((errno, status.message().to_owned())));
-                            break;
-                        }
-                        errno => {
-                            log::info!("host {source}: {errno:?} {}", status.message());
-                            madsim::time::sleep(Duration::from_millis(200)).await;
-                        }
-                    },
-                }
-            }
-            match prepared.expect("source host never answered migrate_ephemeral_cell") {
-                Ok(()) => {}
-                Err((cladefs::Errno::ENOTSUP, msg))
-                    if msg.contains("ambiguous outcome on this host") =>
+            if let Err(refused) = migrating(source, candidate as u8 + 1, child).await {
+                let errno = cladefs::cladefsd::control::errno(&refused)
+                    .expect("`answering` returns an errno's status");
+                let message = refused.message();
+                if errno == cladefs::Errno::ENOTSUP
+                    && message.contains("ambiguous outcome on this host")
                 {
                     return Ok(false);
                 }
-                Err((errno, msg)) => {
-                    return Err(format!("prepare failed: {errno:?} ({msg})"));
-                }
+                return Err(format!("prepare failed: {errno:?} ({message})"));
             }
             calling(source, || {
                 let request = HandOverEphemeralCellRequest { tenant: 0, cell: child };

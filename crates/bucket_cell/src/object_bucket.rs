@@ -4756,6 +4756,53 @@ pub(crate) mod tests {
         });
     }
 
+    /// cladefs: a bucket outlives the runtime of its first call (board 17608). What a backend opens
+    /// for its calls, a channel and its tasks or a pool of connections, its first call may open on
+    /// a runtime of that call's own, as `cladefs_core::host_cell`'s load of a bucket's format gates
+    /// makes it, on a thread of its own: once that runtime has ended, the bucket still answers
+    /// calls, on whichever runtime makes them. Each backend: S3 over HTTP, and GCS over gRPC,
+    /// regional and zonal.
+    #[cfg(not(madsim))]
+    #[test]
+    fn buckets_outlive_their_first_calls_runtime() {
+        use crate::gcs_server::{BUCKET, GcsServer, Layout};
+        let serving = runtime();
+        let (s3, gcs) = serving.block_on(async {
+            let gcs = GcsServer::start(&[(BUCKET, Layout::Regional), ("zonal", Layout::Zonal)]);
+            (S3Server::start(None), gcs)
+        });
+        let buckets = [
+            ("s3", s3.bucket("outlived")),
+            ("gcs regional", gcs.bucket(BUCKET, "outlived")),
+            ("gcs zonal", gcs.bucket("zonal", "outlived")),
+        ];
+        for (backend, bucket) in buckets {
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    let once =
+                        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    once.block_on(crate::bucket::create(&*bucket, "first", b"first".to_vec()))
+                });
+                assert!(
+                    matches!(first.join().unwrap(), Ok(crate::bucket::Created::Created(_))),
+                    "{backend}"
+                );
+            });
+            // A bucket's helpers retry a failure until it answers: one that never can, of a
+            // channel whose tasks ended, fails the test by its bound, rather than hanging it.
+            let bound = std::time::Duration::from_secs(60);
+            let later = serving.block_on(async {
+                let calls = async {
+                    crate::bucket::create(&*bucket, "later", b"later".to_vec()).await.unwrap();
+                    crate::bucket::get(&*bucket, "first").await.unwrap().map(|object| object.bytes)
+                };
+                tokio::time::timeout(bound, calls).await
+            });
+            let read = later.unwrap_or_else(|_| panic!("{backend}: no answer once it ended"));
+            assert_eq!(read.as_deref(), Some(&b"first"[..]), "{backend}");
+        }
+    }
+
     /// Probes the bucket at `url`'s conditional writes, and runs cells' lifecycle there.
     fn over_a_real_bucket(url: &str) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -4967,16 +5014,16 @@ pub(crate) mod tests {
     }
 
     /// Board 17253: large S3 `PutMode::Create` objects (>= `S3_MULTIPART_THRESHOLD`) upload via
-    /// parallel 8 MiB multipart parts across multiple TCP connections, beating single-connection
-    /// bandwidth while preserving exact bytes and leaving zero leaked multipart uploads.
+    /// 8 MiB multipart parts sent in parallel across several TCP connections, preserving exact
+    /// bytes and leaving zero leaked multipart uploads. Whether the parts went in parallel is what
+    /// the server saw in flight at once, not how long the upload took (board 17546): a clock
+    /// measures the host's load as much as the client, and what the parallelism buys belongs to a
+    /// benchmark.
     #[cfg(not(madsim))]
     #[test]
-    fn s3_large_create_uses_parallel_multipart_and_scales_throughput() {
+    fn s3_large_create_uploads_its_parts_in_parallel() {
         runtime().block_on(async {
             let server = S3Server::start(None);
-            // 16 MiB/s per TCP request: a 32 MiB single PUT takes ~2,005 ms, while 4 parallel
-            // 8 MiB multipart parts finish in ~510 ms.
-            server.set_prefix_network("", std::time::Duration::from_millis(5), Some(16 << 20));
             let bucket = s3(&server, "mp", &Client::DEFAULT);
 
             let small = vec![0x5Au8; 1 << 20];
@@ -4987,26 +5034,30 @@ pub(crate) mod tests {
             assert_eq!(server.requests().get("create-multipart").copied().unwrap_or(0), 0);
 
             let large_len = S3_MULTIPART_THRESHOLD * 2;
+            const PARTS: usize = S3_MULTIPART_THRESHOLD * 2 / S3_MULTIPART_PART_BYTES;
+            const { assert!(PARTS <= S3_MULTIPART_CONCURRENCY, "all the parts may go at once") };
+            // Each part waits for the others, so that all of them are in flight together however
+            // late the host's load has the last come in, and one after another never are.
+            server.gather_puts(PARTS);
             let large: Vec<u8> = (0..large_len).map(|i| ((i * 31) ^ (i >> 9)) as u8).collect();
-            let started = std::time::Instant::now();
             let created =
                 crate::bucket::create(&*bucket, "segments/large", large.clone()).await.unwrap();
-            let elapsed = started.elapsed();
             assert!(matches!(created, crate::bucket::Created::Created(_)));
 
             let reqs = server.requests();
             assert_eq!(reqs.get("create-multipart").copied().unwrap_or(0), 1, "{reqs:?}");
-            assert_eq!(reqs.get("put-part").copied().unwrap_or(0), 4, "{reqs:?}");
+            assert_eq!(reqs.get("put-part").copied().unwrap_or(0), PARTS as u64, "{reqs:?}");
             assert_eq!(reqs.get("complete-multipart").copied().unwrap_or(0), 1, "{reqs:?}");
             assert_eq!(server.active_multipart_uploads(), 0);
+            assert_eq!(
+                server.most_puts_in_flight(),
+                PARTS,
+                "the {PARTS} parts of a multipart upload were not all in flight at once"
+            );
             assert!(
                 server.connections() >= 2,
                 "expected parallel TCP connections for multipart parts, got {}",
                 server.connections()
-            );
-            assert!(
-                elapsed < std::time::Duration::from_millis(1600),
-                "parallel 4-part multipart upload took {elapsed:?}, expected well below 2s single-stream time"
             );
 
             let fetched = bucket.get("segments/large").await.unwrap();
