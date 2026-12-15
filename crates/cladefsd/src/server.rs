@@ -685,6 +685,9 @@ struct Policy {
     /// When set, connections on this tenant view may only open managed cells listed here (`EACCES`
     /// for any other cell ID or cell creation). Maps each allowed cell ID to its `read_only` flag.
     allowed_cells: Option<Arc<HashMap<cladefs_core::CellId, bool>>>,
+    // Disjoint from live grants, so a version can never authorize a live open.
+    #[cfg(not(madsim))]
+    versions: HashMap<cladefs_core::CellId, u64>,
     /// When set, connections on this tenant view open an independent read-only view of this
     /// pinned immutable [`cladefs_core::read_only::VersionReader`] (for out-of-process `Serve9p` /
     /// `ServeNfs` exports of named versions).
@@ -711,6 +714,8 @@ impl Policy {
             allowed_cells: None,
             #[cfg(not(madsim))]
             pinned_version: None,
+            #[cfg(not(madsim))]
+            versions: HashMap::new(),
         }
     }
 
@@ -721,6 +726,8 @@ impl Policy {
             allowed_cells: None,
             #[cfg(not(madsim))]
             pinned_version: None,
+            #[cfg(not(madsim))]
+            versions: HashMap::new(),
         }
     }
 
@@ -736,6 +743,8 @@ impl Policy {
             cell_dirs: CellDirs::Dirs(dirs.into()),
             allowed_cells: Some(Arc::new(allowed)),
             pinned_version: None,
+            #[cfg(not(madsim))]
+            versions: HashMap::new(),
         }
     }
 
@@ -748,6 +757,7 @@ impl Policy {
             cell_dirs: CellDirs::Dirs(Arc::from([])),
             allowed_cells: Some(Arc::new(allowed)),
             pinned_version: Some(version),
+            versions: HashMap::new(),
         }
     }
 }
@@ -1078,11 +1088,12 @@ impl Tenant {
     pub(super) fn scoped_to_cells(
         self: &Arc<Self>,
         cells: Vec<(cladefs_core::CellId, PathBuf, bool)>,
+        versions: HashMap<cladefs_core::CellId, u64>,
     ) -> Arc<Self> {
         Arc::new(Self {
             daemon: Arc::clone(&self.daemon),
             id: self.id,
-            policy: Policy::cells(cells),
+            policy: Policy { versions, ..Policy::cells(cells) },
             memory: Arc::clone(&self.memory),
             disk: self.disk.clone(),
             _owner: Some(Arc::clone(self)),
@@ -1110,6 +1121,11 @@ impl Tenant {
             disk: None,
             _owner: None,
         }))
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(crate) fn pinned_version(&self) -> Option<&Arc<cladefs_core::read_only::VersionReader>> {
+        self.policy.pinned_version.as_ref()
     }
 
     /// Checks whether `cell` is authorized on a cell-scoped tenant view, returning `Some(read_only)`
@@ -1422,6 +1438,8 @@ async fn run_connection(
         wire_opening: Mutex::new(wire_opening),
         open_cell: OnceLock::new(),
         read_only_cell: OnceLock::new(),
+        #[cfg(not(madsim))]
+        disk_version: OnceLock::new(),
         reads: OnceLock::new(),
         phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
         window: SharedLock::new("connection window", Mutex::new(None)),
@@ -2382,6 +2400,8 @@ pub(super) struct Connection {
     /// Pure in-memory read-only bucket snapshot, once open via `Opening::ReadOnlySqlite`
     /// (board 16957): holds no local directory, no write hold, and no head taking.
     read_only_cell: OnceLock<Arc<cladefs_core::ReadOnlyCell>>,
+    #[cfg(not(madsim))]
+    disk_version: OnceLock<Arc<Tenant>>,
     /// Where it is in its life: whether it has its cell, and how (TASK-160.8). Its locks are
     /// its requests', its teardown's and its window's, beyond what halts its cell: a panic
     /// holding one aborts the daemon (`local_cell::shared`, TASK-149.24).
@@ -2585,6 +2605,8 @@ impl Drop for Connection {
         drop(self.dax_disk.get_mut().take());
         let open_cell = self.open_cell.take();
         let read_only_cell = self.read_only_cell.take();
+        #[cfg(not(madsim))]
+        let disk_version = self.disk_version.take();
         let window = self.window.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let phase = self.phase.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner);
         let phase = std::mem::replace(phase, Phase::Unopened);
@@ -2606,6 +2628,8 @@ impl Drop for Connection {
                 cell.close().await;
             }
             drop(window);
+            #[cfg(not(madsim))]
+            drop(disk_version);
             drop(phase);
             drop(tenant);
             drop(alive);
@@ -2660,9 +2684,19 @@ impl Connection {
         }
     }
 
-    /// The arena of physical memory its cell's own pages are of: its tenant's.
+    // A version's arena belongs to the reader. The connection's original
+    // tenant still owns the VM's window registry and admission accounting.
+    fn image_memory(&self) -> &Memory {
+        #[cfg(not(madsim))]
+        if let Some(owner) = self.disk_version.get() {
+            return &owner.memory;
+        }
+        &self.tenant.memory
+    }
+
+    /// The arena of physical memory its cell's own pages are of.
     fn arena(&self) -> &Arc<cladefs_core::pages::Arena> {
-        &self.tenant.memory.arena
+        &self.image_memory().arena
     }
 
     /// cladefs: the arena's ID ([`Connection::arena`]).
@@ -2995,6 +3029,8 @@ impl Connection {
         }
         let request = Request::decode(&message).and_then(|request| {
             match &request {
+                // Disk versions have their own grant set, checked before pinning in open().
+                Request::Open { opening: codec::Opening::DiskVersion(_), .. } => {}
                 Request::Open { path, opening: codec::Opening::ReadOnlySqlite, .. } => {
                     self.named(path).map(drop)?;
                 }
@@ -3703,7 +3739,7 @@ impl Connection {
     /// it says ([`Opened`]): its tenant's arena, and the default one, each read-only (TASK-43,
     /// doc-26); the default tenant's as any other's (TASK-79.17).
     fn memories(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
-        let memory = &self.tenant.memory;
+        let memory = self.image_memory();
         [memory.memory.as_fd(), memory.public.as_fd()]
     }
 
@@ -3857,6 +3893,42 @@ impl Connection {
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }
+        if let codec::Opening::DiskVersion(version) = how {
+            #[cfg(madsim)]
+            {
+                let _ = version;
+                return Err(Errno::ENOTSUP);
+            }
+            #[cfg(not(madsim))]
+            {
+                let cell: cladefs_core::CellId =
+                    path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
+                if self.tenant.policy.allowed_cells.is_some() {
+                    if self.tenant.policy.versions.get(&cell) != Some(&version) {
+                        return Err(Errno::EACCES);
+                    }
+                } else if self.tenant.granted().is_some_and(|tenant| tenant != cell.tenant) {
+                    return Err(Errno::EACCES);
+                }
+                if cell.id == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                let reader = crate::cells::pin_version(self.daemon(), (cell, version))
+                    .await
+                    .map_err(|e| e.errno)?;
+                if reader.kind() != bucket_cell::cell::Kind::Disk {
+                    return Err(Errno::EINVAL);
+                }
+                let capacity = reader.info()?.capacity;
+                let view = reader.open_view()?;
+                let owner = Tenant::for_version(self.daemon(), reader)?;
+                self.disk_version.set(owner).map_err(|_| Errno::EEXIST)?;
+                opening.opened_read_only(Arc::new(view));
+                // Build-ID telemetry is advisory.
+                let _ = self.report.said_build(build);
+                return Ok((cell, false, capacity));
+            }
+        }
         if matches!(how, codec::Opening::ReadOnlySqlite) {
             let cell = self.named(path)?.cell;
             if cell.id == 0 {
@@ -3930,6 +4002,7 @@ impl Connection {
                     codec::Opening::Existing
                     | codec::Opening::ExistingSqlite
                     | codec::Opening::ReadOnlySqlite
+                    | codec::Opening::DiskVersion(_)
                     | codec::Opening::LocalEphemeral { .. }
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
                         return Err(Errno::EINVAL);
@@ -4333,7 +4406,7 @@ impl Connection {
             (None, codec::Opening::Existing) => {
                 Arc::new(open_cell_at(daemon, path, None, arena).await?)
             }
-            (None, codec::Opening::ReadOnlySqlite) => {
+            (None, codec::Opening::ReadOnlySqlite | codec::Opening::DiskVersion(_)) => {
                 return Err(Errno::EINVAL);
             }
             // cladefs: a SQLite VFS's opening, of a SQLite cell alone: a VM's disk or memory would
@@ -6131,6 +6204,8 @@ mod malformed_ack_tests {
             wire_opening: Mutex::new(None),
             open_cell: OnceLock::new(),
             read_only_cell: OnceLock::new(),
+            #[cfg(not(madsim))]
+            disk_version: OnceLock::new(),
             reads: OnceLock::new(),
             phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
             window: SharedLock::new("connection window", Mutex::new(None)),

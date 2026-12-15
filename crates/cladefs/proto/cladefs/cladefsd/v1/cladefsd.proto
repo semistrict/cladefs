@@ -1817,6 +1817,11 @@ message VmCellGrant {
   uint64 cell = 2;
   // When true, cladefsd opens the cell read-only and refuses all guest mutations with EROFS.
   bool read_only = 3;
+  // Nonzero grants only this uploaded disk version. Requires read_only. In Firecracker
+  // set disk=true and path_on_host="TENANT/CELL@VERSION" (decimal version), with a
+  // matching backend pmem device. The VM holds the shared reader until disconnect.
+  // Zero grants the live cell, whose bytes can change even with read_only set.
+  uint64 version = 4;
 }
 
 // Initial request for ServeVmCells. Sent once on the request stream; keeping the request stream

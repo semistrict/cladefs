@@ -742,6 +742,22 @@ pair `PUT /cladefs/{id}` (`"disk": true`, **no `dax_window_size`** — legacy PC
   `Mappings` backend tagged with `pmem_id = "disk"`, and `cladefsd` maps sealed extents into that
   window directly.
 
+#### Attach an uploaded disk version read-only
+
+Use `"path_on_host": "<TENANT>/<CELL>@<VERSION>"` on the extent device. Keep
+the usual base32 tenant and cell IDs and append the decimal ID returned by
+`MakeVersion`. Call `SyncCell` on the writer before attaching from another host.
+Keep `disk` true and supply the matching pmem device as above. The version
+determines the disk size. Firecracker marks the pmem slots read-only and the
+guest registers a read-only disk. Mount a clean filesystem read-only.
+
+On a `ServeVmCells` socket, grant that cell with `read_only: true` and the same
+nonzero `version`. This grant allows only that version. Omitting `version` grants
+the live cell, whose bytes can change. VMs on the host share the version reader.
+Dropping the version prevents new opens while existing readers keep their bytes
+until disconnect. No fork or cleanup RPC is needed. VM snapshot and migration
+are unavailable while a version disk is attached.
+
 > **Firecracker snapshot format versions:** snapshots containing a backend-served pmem device
 > (`size_mib`) or any extent device are written in Firecracker snapshot format `13.0.0`, and
 > restoring one with a backend-served pmem device requires `mem_backend.backend_type` of

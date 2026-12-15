@@ -1086,6 +1086,20 @@ impl Daemon {
         gid: Option<u32>,
         peer_pid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
+        self.serve_vm_socket_with_versions(cells, Default::default(), socket, uid, gid, peer_pid)
+            .await
+    }
+
+    #[cfg(not(madsim))]
+    pub(crate) async fn serve_vm_socket_with_versions(
+        self: &Arc<Self>,
+        cells: Vec<VmCellGrant>,
+        versions: std::collections::HashMap<cladefs_core::CellId, u64>,
+        socket: PathBuf,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        peer_pid: Option<u32>,
+    ) -> Result<VmSocketGuard, cladefs_core::Errno> {
         let Some(first) = cells.first().copied() else {
             return Err(cladefs_core::Errno::EINVAL);
         };
@@ -1097,7 +1111,8 @@ impl Daemon {
             }
         }
         let pool = Arc::clone(self.disk_pool().ok_or(cladefs_core::Errno::ENOTSUP)?);
-        let lookup = cells.clone();
+        let lookup: Vec<_> =
+            cells.into_iter().filter(|g| !versions.contains_key(&g.cell)).collect();
         let resolved: Vec<(cladefs_core::CellId, PathBuf, bool)> = cells::blocking(move || {
             let mut out = Vec::with_capacity(lookup.len());
             for grant in lookup {
@@ -1111,7 +1126,7 @@ impl Daemon {
             cladefs_core::host_cell::DEFAULT_TENANT => server::default_tenant_on(self)?,
             t => crate::memory::tenant_on(self, t).ok_or(cladefs_core::Errno::EPERM)?,
         };
-        let scoped = owner.scoped_to_cells(resolved);
+        let scoped = owner.scoped_to_cells(resolved, versions);
         let Some(accepting) = self.accepting_work.begin(self) else {
             return Err(cladefs_core::Errno::ECONNABORTED);
         };

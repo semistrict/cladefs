@@ -907,7 +907,7 @@ fn release_cell_async(runtime: &tokio::runtime::Handle, cell: Arc<OpenCell>) {
 /// An `Arc<OpenCell>` handle that always releases the final reference asynchronously on `runtime`
 /// via [`release_cell_async`] rather than running `OpenCell::drop` synchronously (board 15747).
 #[derive(Clone)]
-struct AsyncCell {
+pub(super) struct AsyncCell {
     cell: Option<Arc<OpenCell>>,
     runtime: tokio::runtime::Handle,
 }
@@ -938,7 +938,120 @@ impl Drop for AsyncCell {
     }
 }
 
-/// Pairs an `Arc<BlockDevice>` with an [`AsyncCell`] keeping its `OpenCell` alive until AFTER
+/// Each immutable attachment has its own arena descriptor and identity. Even two
+/// connections sharing a reader cannot detach one another's disk.
+#[derive(Clone)]
+pub(super) enum ImageSource {
+    Live(AsyncCell),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Version {
+        owner: Arc<Tenant>,
+        reader: Arc<cladefs_core::read_only::VersionReader>,
+    },
+}
+
+impl ImageSource {
+    pub(super) fn live(cell: Arc<OpenCell>, runtime: tokio::runtime::Handle) -> Self {
+        Self::Live(AsyncCell::new(cell, runtime))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn version(owner: Arc<Tenant>) -> Result<Self, Errno> {
+        let reader = owner.pinned_version().ok_or(Errno::EINVAL)?.clone();
+        Ok(Self::Version { owner, reader })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Live(a), Self::Live(b)) => Arc::ptr_eq(a.as_arc(), b.as_arc()),
+            (Self::Version { owner: a, .. }, Self::Version { owner: b, .. }) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn live_cell(&self) -> Option<&Arc<OpenCell>> {
+        match self {
+            Self::Live(cell) => Some(cell.as_arc()),
+            Self::Version { .. } => None,
+        }
+    }
+
+    fn tenant<'a>(&'a self, live: &'a Tenant) -> &'a Tenant {
+        match self {
+            Self::Live(_) => live,
+            Self::Version { owner, .. } => owner,
+        }
+    }
+
+    fn cell(&self) -> cladefs_core::CellId {
+        match self {
+            Self::Live(c) => c.cell(),
+            Self::Version { reader, .. } => reader.cell(),
+        }
+    }
+
+    fn halted(&self) -> Option<Errno> {
+        match self {
+            Self::Live(c) => c.halted(),
+            Self::Version { reader, .. } => reader.halted(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn waits_for_wal(&self) -> bool {
+        self.live_cell().is_some_and(|c| c.waits_for_wal())
+    }
+
+    fn records_reads(&self) -> bool {
+        self.live_cell().is_some_and(|c| c.records_reads())
+    }
+
+    fn guest_read(&self, extent: ExtentId, at: u64, len: u64, began: std::time::Instant) {
+        if let Self::Live(c) = self {
+            c.guest_read(extent, at, len, began);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_extent_for_list_hot(
+        &self,
+        extent: ExtentId,
+        at: u64,
+        len: u64,
+    ) -> Result<Option<(Arc<CachedExtent>, u64)>, Errno> {
+        match self {
+            Self::Live(c) => c.try_extent_for_list_hot(extent, at, len),
+            Self::Version { reader, .. } => reader.try_extent_for_list_hot(extent, at, len),
+        }
+    }
+
+    async fn extent_for_list(
+        &self,
+        extent: ExtentId,
+        at: u64,
+        len: u64,
+    ) -> Result<(Arc<CachedExtent>, u64), Errno> {
+        match self {
+            Self::Live(c) => c.extent_for_list(extent, at, len).await,
+            Self::Version { reader, .. } => reader.extent_for_list(extent, at, len).await,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn read(
+        &self,
+        extent: ExtentId,
+        at: u64,
+        buffers: &mut [cladefs_core::VolatileSliceMut<'_>],
+    ) -> Result<(), Errno> {
+        match self {
+            Self::Live(c) => c.read(extent, at, buffers).await,
+            Self::Version { reader, .. } => reader.read(extent, at, buffers).await,
+        }
+    }
+}
+
+/// Pairs an `Arc<BlockDevice>` with its source, keeping the cell or version alive until after
 /// `blocks` drops (board 15747).
 ///
 /// Field declaration order is load-bearing: `blocks` (`OpenCellDevice` -> `Arc<OpenCell>`) drops
@@ -947,11 +1060,11 @@ impl Drop for AsyncCell {
 #[derive(Clone)]
 struct CellBlocks {
     blocks: Arc<BlockDevice>,
-    cell: AsyncCell,
+    cell: ImageSource,
 }
 
 impl CellBlocks {
-    fn new(blocks: Arc<BlockDevice>, cell: AsyncCell) -> Self {
+    fn new(blocks: Arc<BlockDevice>, cell: ImageSource) -> Self {
         Self { blocks, cell }
     }
 
@@ -959,12 +1072,7 @@ impl CellBlocks {
         &self.blocks
     }
 
-    fn cell(&self) -> &Arc<OpenCell> {
-        self.cell.as_arc()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn async_cell(&self) -> &AsyncCell {
+    fn cell(&self) -> &ImageSource {
         &self.cell
     }
 }
@@ -978,18 +1086,18 @@ impl std::ops::Deref for CellBlocks {
 }
 
 /// Pairs a [`block_device::PinnedRuns`] lease (which owns an `Arc<BlockDevice>`) with an
-/// [`AsyncCell`] so `_lease` always drops before `_cell`, preventing a lease dropped after `Disk`
+/// [`ImageSource`] so `_lease` always drops before `_cell`, preventing a lease dropped after `Disk`
 /// (e.g. in an aborted cold-fault task, `deferred_cold_faults`, or `cold_done_rx`) from dropping
 /// the final `Arc<OpenCell>` synchronously (board 15747).
 #[cfg(target_os = "linux")]
 struct PinnedLease {
     _lease: block_device::PinnedRuns,
-    _cell: AsyncCell,
+    _cell: ImageSource,
 }
 
 #[cfg(target_os = "linux")]
 impl PinnedLease {
-    fn new(lease: block_device::PinnedRuns, cell: AsyncCell) -> Self {
+    fn new(lease: block_device::PinnedRuns, cell: ImageSource) -> Self {
         Self { _lease: lease, _cell: cell }
     }
 }
@@ -3106,7 +3214,13 @@ impl Vm {
         if !lens.is_empty() {
             let identity = (vm.peer.identity())
                 .map_err(|err| format!("the VM process of its windows: {err}"))?;
-            let window = window::Window::new(lens, requests, vm.prefaults.clone(), vm.bell.clone());
+            let window = window::Window::new(
+                lens,
+                vm.runtime.clone(),
+                requests,
+                vm.prefaults.clone(),
+                vm.bell.clone(),
+            );
             let registered = vm
                 .tenant
                 .memory_windows()
@@ -3347,7 +3461,7 @@ impl Vm {
             RegionKind::GuestRam { .. } | RegionKind::Unattached => (
                 CellBlocks::new(
                     self.blocks().clone(),
-                    AsyncCell::new(self.cell().clone(), self.runtime.clone()),
+                    ImageSource::live(self.cell().clone(), self.runtime.clone()),
                 ),
                 region.image_at,
             ),
@@ -3388,7 +3502,7 @@ impl Vm {
         let index = self.window_of(device).ok_or(Errno::ENOENT)?;
         match &mut self.regions[index].kind {
             RegionKind::Disk(disk) => {
-                if !Arc::ptr_eq(disk.blocks.cell(), cell) {
+                if !disk.blocks.cell().live_cell().is_some_and(|c| Arc::ptr_eq(c, cell)) {
                     return Err(Errno::EBUSY);
                 }
                 Ok((index, disk))
@@ -3414,7 +3528,7 @@ impl Vm {
     fn attach_disk(
         &mut self,
         device: &str,
-        cell: &Arc<OpenCell>,
+        cell: &ImageSource,
         read_only: bool,
     ) -> Result<Result<u64, Errno>, String> {
         bucket_cell::buggify::probe("fdisk_attach");
@@ -3427,13 +3541,11 @@ impl Vm {
         let region = &self.regions[index];
         match &region.kind {
             RegionKind::Disk(disk) => {
-                return Ok(
-                    if Arc::ptr_eq(disk.blocks.cell(), cell) && disk.read_only == read_only {
-                        Ok(disk.size)
-                    } else {
-                        Err(Errno::EBUSY)
-                    },
-                );
+                return Ok(if disk.blocks.cell().same(cell) && disk.read_only == read_only {
+                    Ok(disk.size)
+                } else {
+                    Err(Errno::EBUSY)
+                });
             }
             RegionKind::Unattached => {}
             RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
@@ -3446,8 +3558,16 @@ impl Vm {
             unit: ps,
             max_cached_nodes: Some(DISK_CELL_MAX_CACHED_NODES),
         };
-        let opened = cladefs_fs::OpenCellDevice::new_cached(cell.clone(), None)
-            .and_then(|device| crate::disk_image::open(cell, device, how));
+        let opened = match cell {
+            ImageSource::Live(live) => {
+                cladefs_fs::OpenCellDevice::new_cached(live.as_arc().clone(), None)
+                    .and_then(|device| crate::disk_image::open(live.as_arc(), device, how))
+            }
+            ImageSource::Version { reader, .. } if read_only => {
+                crate::disk_image::open_version(reader.clone(), how.max_cached_nodes)
+            }
+            ImageSource::Version { .. } => return Ok(Err(Errno::EROFS)),
+        };
         let (blocks, size) = match opened {
             Ok((blocks, size)) if how.fits(size) => (blocks, size),
             Ok((_, size)) => {
@@ -3486,7 +3606,7 @@ impl Vm {
         let monitor = Arc::new(disk_metrics::Monitor {
             vm: self._live_guard.as_ref().expect("registered before attach").id,
             cell: cell.cell(),
-            footprint: cell.disk_footprint(),
+            footprint: cell.live_cell().map(|c| c.disk_footprint()).unwrap_or_default(),
             counters: self.tenant.daemon().memory_backends.diagnostics.counters.clone(),
             failures: Default::default(),
         });
@@ -3505,7 +3625,7 @@ impl Vm {
             monitor,
             #[cfg(target_os = "linux")]
             id: disk_id,
-            blocks: CellBlocks::new(blocks, AsyncCell::new(cell.clone(), self.runtime.clone())),
+            blocks: CellBlocks::new(blocks, cell.clone()),
             nodes: HashMap::new(),
             lazy_ranges,
             size,
@@ -4975,7 +5095,7 @@ impl Vm {
         let Some(disk) = self.regions[active.index].disk() else {
             return false;
         };
-        if !Arc::ptr_eq(disk.blocks.cell(), &req.cell) {
+        if !disk.blocks.cell().same(&req.cell) {
             return false;
         }
         match &req.change {
@@ -5137,14 +5257,14 @@ impl Vm {
                     slow.reply(Err(err));
                 }
                 DeferredReclaimOp::Window(req) => {
-                    release_cell_async(&self.runtime, req.cell);
+                    drop(req.cell);
                     // A closed channel means the receiver has gone.
                     let _ = req.answer.send(Err(Errno::EIO));
                 }
             }
         }
         while let Some(req) = self.pending_windows.pop_front() {
-            release_cell_async(&self.runtime, req.cell);
+            drop(req.cell);
             // A closed channel means the receiver has gone.
             let _ = req.answer.send(Err(Errno::EIO));
         }
@@ -6159,14 +6279,18 @@ impl Vm {
     fn detach_disk(
         &mut self,
         device: &str,
-        cell: &Arc<OpenCell>,
+        cell: &ImageSource,
     ) -> Result<Result<(), Errno>, String> {
         bucket_cell::buggify::probe("fdisk_detach");
-        let index = match self.disk_mut(device, cell) {
-            Ok((index, _)) => index,
-            Err(Errno::ENOENT | Errno::EINVAL) => return Ok(Ok(())),
-            Err(errno) => return Ok(Err(errno)),
+        let Some(index) = self.window_of(device) else {
+            return Ok(Ok(()));
         };
+        let Some(disk) = self.regions[index].disk() else {
+            return Ok(Ok(()));
+        };
+        if !disk.blocks.cell().same(cell) {
+            return Ok(Err(Errno::EBUSY));
+        }
         // Fence: revoke any direct commit virtqueue on this region, drain in-flight cold faults,
         // stop and join all lookahead tasks (so no upgraded `Arc<BlockDevice>` or `Arc<OpenCell>`
         // survives past detach; review 380 finding 2299), and drain queued async `Ordered` commits
@@ -7939,7 +8063,7 @@ impl Vm {
                 if !conflicts_reclaim
                     && matches!(next.change, window::Change::Commit { .. })
                     && next.device == request.device
-                    && Arc::ptr_eq(&next.cell, &request.cell)
+                    && next.cell.same(&request.cell)
                 {
                     if let (
                         window::Change::Commit { runs: base_runs, sync: base_sync },
@@ -7953,7 +8077,7 @@ impl Vm {
                             _ => *base_runs = None,
                         }
                     }
-                    release_cell_async(&self.runtime, next.cell);
+                    drop(next.cell);
                     extra_answers.push(next.answer);
                 } else {
                     let same_device = next.device == request.device;
@@ -8740,7 +8864,7 @@ impl Vm {
     fn list_extent(
         &self,
         listing: &mut Listing,
-        cell: &Arc<OpenCell>,
+        cell: &ImageSource,
         extent: ExtentId,
         at: u64,
         len: u64,
@@ -8781,7 +8905,9 @@ impl Vm {
                 let fd = match listing.arenas.get(&placement.at.arena) {
                     Some(fd) => *fd,
                     None => {
-                        let Some(memory) = self.tenant.arena_memory(placement.at.arena) else {
+                        let Some(memory) =
+                            cell.tenant(&self.tenant).arena_memory(placement.at.arena)
+                        else {
                             log::error!("cladefsd: {extent:?} placed in another tenant's arena");
                             return Err(Errno::EIO);
                         };
@@ -8891,24 +9017,24 @@ impl Vm {
         extra_answers: Vec<tokio::sync::oneshot::Sender<Result<u64, Errno>>>,
     ) -> Result<(), String> {
         let window::Request { device, cell, change, answer } = request;
-        let cell = AsyncCell::new(cell, self.runtime.clone());
+
         let unit = |res: Result<Result<(), Errno>, String>| res.map(|inner| inner.map(|()| 0));
-        let changed = match change {
-            window::Change::Disk { read_only } => {
-                self.attach_disk(&device, cell.as_arc(), read_only)
+        let changed = match (change, cell.live_cell()) {
+            (window::Change::Disk { read_only }, _) => self.attach_disk(&device, &cell, read_only),
+            (window::Change::DetachDisk, _) => unit(self.detach_disk(&device, &cell)),
+            (_, None) => Ok(Err(Errno::EROFS)),
+            (window::Change::ResizeDisk { new_size, set_cell_capacity }, Some(live)) => {
+                unit(self.resize_disk(&device, live, new_size, set_cell_capacity))
             }
-            window::Change::ResizeDisk { new_size, set_cell_capacity } => {
-                unit(self.resize_disk(&device, cell.as_arc(), new_size, set_cell_capacity))
+            (window::Change::Commit { runs, sync }, Some(live)) => {
+                unit(self.commit_disk(&device, live, runs, sync))
             }
-            window::Change::Commit { runs, sync } => {
-                unit(self.commit_disk(&device, cell.as_arc(), runs, sync))
+            (window::Change::Discard { at, len }, Some(live)) => {
+                unit(self.discard_disk(&device, live, at, len))
             }
-            window::Change::Discard { at, len } => {
-                unit(self.discard_disk(&device, cell.as_arc(), at, len))
-            }
-            window::Change::DetachDisk => unit(self.detach_disk(&device, cell.as_arc())),
-            window::Change::VerifyDiskDax { allow_mismatch, report } => {
-                match self.verify_disk_dax(&device, cell.as_arc(), allow_mismatch) {
+
+            (window::Change::VerifyDiskDax { allow_mismatch, report }, Some(live)) => {
+                match self.verify_disk_dax(&device, live, allow_mismatch) {
                     Ok(Ok(verified)) => {
                         // A closed channel means the caller stopped waiting for the report.
                         let _ = report.send(Ok(verified));
@@ -9907,7 +10033,7 @@ impl Vm {
         else {
             return Ok(None);
         };
-        let lease = PinnedLease::new(lease, image.async_cell().clone());
+        let lease = PinnedLease::new(lease, image.cell().clone());
         let mut listing = Listing::default();
         for (raw_run, raw_contents) in runs {
             for (run, contents) in overlay_discards(raw_run, raw_contents, &pending_discards) {
@@ -9963,7 +10089,8 @@ impl Vm {
                         let fd = match listing.arenas.get(&placement.at.arena) {
                             Some(fd) => *fd,
                             None => {
-                                let Some(memory) = self.tenant.arena_memory(placement.at.arena)
+                                let Some(memory) =
+                                    cell.tenant(&self.tenant).arena_memory(placement.at.arena)
                                 else {
                                     log::error!(
                                         "cladefsd: {extent:?} placed in another tenant's arena"
@@ -11176,12 +11303,15 @@ impl Vm {
         let Some(disk) = self.regions[index].disk() else {
             return;
         };
+        let Some(live) = disk.blocks.cell().live_cell() else {
+            return;
+        };
         if !disk.lookahead_tracker.enter_aux_task() {
             return;
         }
         let read = LookaheadRead::new(disk, 0..disk.size);
         let blocks = Arc::downgrade(disk.blocks.blocks());
-        let cell = Arc::downgrade(disk.blocks.cell());
+        let cell = Arc::downgrade(live);
         let tracker = Arc::clone(&disk.lookahead_tracker);
         let cancel = Arc::clone(&disk.lookahead_cancel);
         let runtime = self.runtime.clone();
@@ -11294,6 +11424,9 @@ impl Vm {
         let Some(disk) = self.regions[index].disk_mut() else {
             return;
         };
+        let Some(live) = disk.blocks.cell().live_cell() else {
+            return;
+        };
         let max_nodes = disk.size.div_ceil(node_bytes);
         let nodes = disk.lookahead.plan_fault_range(first_node, last_node, max_nodes);
         if nodes.is_empty() {
@@ -11357,7 +11490,7 @@ impl Vm {
                 }
             };
         let blocks = Arc::downgrade(disk.blocks.blocks());
-        let cell = Arc::downgrade(disk.blocks.cell());
+        let cell = Arc::downgrade(live);
         let tracker = Arc::clone(&disk.lookahead_tracker);
         let cancel = Arc::clone(&disk.lookahead_cancel);
         let runtime = self.runtime.clone();
@@ -11912,7 +12045,7 @@ async fn prepare_node_listing(
         .runs_async_pinned(range.start, range.end - range.start)
         .await
         .map_err(|err| format!("{err:#}"))?;
-    let lease = PinnedLease::new(lease, image.async_cell().clone());
+    let lease = PinnedLease::new(lease, image.cell().clone());
     let cell = image.cell();
     let mut listing = Listing::default();
     for (raw_run, raw_contents) in runs {
@@ -11965,7 +12098,9 @@ async fn prepare_node_listing(
                     let fd = match listing.arenas.get(&placement.at.arena) {
                         Some(fd) => *fd,
                         None => {
-                            let Some(memory) = tenant.arena_memory(placement.at.arena) else {
+                            let Some(memory) =
+                                cell.tenant(&tenant).arena_memory(placement.at.arena)
+                            else {
                                 log::error!(
                                     "cladefsd: {extent:?} placed in another tenant's arena"
                                 );
@@ -12053,7 +12188,7 @@ async fn read_image_bytes_async(
         .runs_async_pinned(range.start, range.end - range.start)
         .await
         .map_err(|err| format!("reading image runs at {:#x}: {err:#}", range.start))?;
-    let _lease = PinnedLease::new(lease, image.async_cell().clone());
+    let _lease = PinnedLease::new(lease, image.cell().clone());
     let cell = image.cell();
     for (raw_run, raw_contents) in runs {
         for (run, contents) in overlay_discards(raw_run, raw_contents, &pending_discards) {
@@ -12102,7 +12237,7 @@ impl Drop for Vm {
                 match op {
                     DeferredReclaimOp::VqSlow(slow) => slow.reply(Err(Errno::EIO)),
                     DeferredReclaimOp::Window(req) => {
-                        release_cell_async(&self.runtime, req.cell);
+                        drop(req.cell);
                         // A closed channel means the receiver has gone.
                         let _ = req.answer.send(Err(Errno::EIO));
                     }
@@ -12119,13 +12254,13 @@ impl Drop for Vm {
         // closed concurrently (board 15747).
         drop(self.registered.take());
         while let Some(req) = self.pending_windows.pop_front() {
-            release_cell_async(&self.runtime, req.cell);
+            drop(req.cell);
             // A closed channel means the receiver has gone.
             let _ = req.answer.send(Err(Errno::EIO));
         }
         if let Some(windows) = self.windows.take() {
             while let Ok(req) = windows.try_recv() {
-                release_cell_async(&self.runtime, req.cell);
+                drop(req.cell);
                 // A closed channel means the receiver has gone.
                 let _ = req.answer.send(Err(Errno::EIO));
             }

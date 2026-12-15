@@ -877,17 +877,49 @@ fn named_reader_survives_drop_and_collection() {
         let version = cells::make_version(daemon, path.clone(), None).await.unwrap();
         let key = (cell, version);
         let reader = cells::pin_version(daemon, key).await.unwrap();
+        let scoped = default_tenant().unwrap().scoped_to_cells(vec![], [(cell, version)].into());
+        let open = |tenant, how| {
+            let (stream, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn(move || serve_connection(server, tenant));
+            (CellClient::over(stream, Path::new(&cell.to_string()), how), served)
+        };
+        for how in [
+            Opening::Existing,
+            Opening::Create(0, Kind::Disk),
+            Opening::DiskVersion(version.wrapping_add(1)),
+        ] {
+            let (refused, served) = open(scoped.clone(), how);
+            assert!(refused.is_err());
+            served.join().unwrap();
+        }
+        let (a, served_a) = open(scoped.clone(), Opening::DiskVersion(version));
+        let (b, served_b) = open(default_tenant().unwrap(), Opening::DiskVersion(version));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.commit(None), Err(Errno::EROFS));
+        assert_eq!(write(&b, extent, 0, &data), Err(Errno::EROFS));
         cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();
         assert!(
             matches!(cells::pin_version(daemon, key).await, Err(e) if e.errno == Errno::ENOENT)
         );
         cells::delete(daemon, path).await.unwrap();
         bucket_cell::collector::collect_cell(&*bucket, cell, 77).await.unwrap();
+        let (late, served_late) = open(scoped, Opening::DiskVersion(version));
+        assert!(late.is_err());
+        served_late.join().unwrap();
+        assert_eq!(read(&a, extent, 0, BLOCK).unwrap(), data);
+        drop(a);
+        served_a.join().unwrap();
         let mut got = vec![0; BLOCK];
         reader.read_uncached(extent, 0, &mut got).await.unwrap();
         assert_eq!(got, data);
         assert_eq!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().len(), 1);
+        let weak = std::sync::Arc::downgrade(&reader);
         drop(reader);
+        assert!(weak.upgrade().is_some(), "second VM still owns the shared reader");
+        assert_eq!(read(&b, extent, 0, BLOCK).unwrap(), data);
+        drop(b);
+        served_b.join().unwrap();
+        assert!(weak.upgrade().is_none());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;

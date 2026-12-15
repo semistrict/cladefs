@@ -235,6 +235,7 @@ impl ExternalDaemon {
                 tenant: g.cell.tenant,
                 cell: g.cell.id,
                 read_only: g.read_only,
+                version: 0,
             })
             .collect();
         let (req_tx, req_rx) = mpsc::channel(1);

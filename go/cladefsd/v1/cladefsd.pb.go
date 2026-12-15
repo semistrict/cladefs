@@ -8189,7 +8189,12 @@ type VmCellGrant struct {
 	// The managed cell ID (must be non-zero).
 	Cell uint64 `protobuf:"varint,2,opt,name=cell,proto3" json:"cell,omitempty"`
 	// When true, cladefsd opens the cell read-only and refuses all guest mutations with EROFS.
-	ReadOnly      bool `protobuf:"varint,3,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
+	ReadOnly bool `protobuf:"varint,3,opt,name=read_only,json=readOnly,proto3" json:"read_only,omitempty"`
+	// Nonzero grants only this uploaded disk version. Requires read_only. In Firecracker
+	// set disk=true and path_on_host="TENANT/CELL@VERSION" (decimal version), with a
+	// matching backend pmem device. The VM holds the shared reader until disconnect.
+	// Zero grants the live cell, whose bytes can change even with read_only set.
+	Version       uint64 `protobuf:"varint,4,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8243,6 +8248,13 @@ func (x *VmCellGrant) GetReadOnly() bool {
 		return x.ReadOnly
 	}
 	return false
+}
+
+func (x *VmCellGrant) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
 }
 
 // Initial request for ServeVmCells. Sent once on the request stream; keeping the request stream
@@ -9175,11 +9187,12 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x1eAbortEphemeralPromotionRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\"!\n" +
-	"\x1fAbortEphemeralPromotionResponse\"V\n" +
+	"\x1fAbortEphemeralPromotionResponse\"p\n" +
 	"\vVmCellGrant\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x1b\n" +
-	"\tread_only\x18\x03 \x01(\bR\breadOnly\"\xd0\x01\n" +
+	"\tread_only\x18\x03 \x01(\bR\breadOnly\x12\x18\n" +
+	"\aversion\x18\x04 \x01(\x04R\aversion\"\xd0\x01\n" +
 	"\x13ServeVmCellsRequest\x126\n" +
 	"\x05cells\x18\x01 \x03(\v2 .cladefs.cladefsd.v1.VmCellGrantR\x05cells\x12\x16\n" +
 	"\x06socket\x18\x02 \x01(\tR\x06socket\x12\x15\n" +

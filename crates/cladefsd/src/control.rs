@@ -3169,6 +3169,15 @@ impl Cladefsd for Control {
         {
             return Err(status(Errno::EINVAL));
         }
+        let mut versions = std::collections::HashMap::new();
+        for g in &cells {
+            if g.version != 0 {
+                if !g.read_only {
+                    return Err(status(Errno::EINVAL));
+                }
+                versions.insert(cladefs_core::CellId { tenant: g.tenant, id: g.cell }, g.version);
+            }
+        }
         let grants: Vec<crate::VmCellGrant> = cells
             .into_iter()
             .map(|g| crate::VmCellGrant {
@@ -3178,7 +3187,7 @@ impl Cladefsd for Control {
             .collect();
         let guard = self
             .daemon
-            .serve_vm_socket_for_cells(grants, socket_path, uid, gid, peer_pid)
+            .serve_vm_socket_with_versions(grants, versions, socket_path, uid, gid, peer_pid)
             .await
             .map_err(status)?;
         let (tx, rx) = tokio::sync::mpsc::channel(2);
