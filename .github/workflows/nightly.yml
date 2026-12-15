@@ -195,6 +195,28 @@ jobs:
           SCALE: ${{ inputs.scale }}
         run: scripts/hunt-scale.py --scale "$SCALE"
 
+  # The simulated crates' madsim binaries, built once for the soak's shards
+  # (CLADEFS_MADSIM_BUILD_ONLY): a shard building its own took 22 minutes of a hotbed node, twenty
+  # times a night (board 17468). In a tarball, which keeps their modes.
+  madsim-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Bazel, for madsim (glibc + lld)
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: madsim
+      - name: Build the madsim binaries
+        run: |
+          CLADEFS_MADSIM_BUILD_ONLY="$HOME/madsim" CLADEFS_TEST_PARTS=madsim scripts/test.sh
+          tar -C ~/madsim -cf ~/madsim.tar .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: madsim-binaries
+          path: ~/madsim.tar
+          retention-days: 3
+
   # The full-stack simulation's soak (doc-24, TASK-685.8): the plan's seeds of each madsim
   # profile, new each night; a failing seed's replay command is in the log and the run's summary
   # (MADSIM_TEST_SEED=SEED), kept, once fixed, in crates/cladefs/tests/madsim-seeds. Its shards
@@ -203,7 +225,7 @@ jobs:
   # runner's 4 vCPUs, and 2,000 in one job outran its five hours (ci-0b9f7739).
   madsim-soak:
     name: madsim-soak (${{ matrix.shard }})
-    needs: plan
+    needs: [plan, madsim-build]
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ fromJson(needs.plan.outputs.scale).madsim.timeout }}
     strategy:
@@ -212,16 +234,20 @@ jobs:
         shard: ${{ fromJson(needs.plan.outputs.scale).madsim.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Bazel, for madsim (glibc + lld)
-        uses: ./.github/actions/bazel
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          cache-key: madsim
+          name: madsim-binaries
+      - name: Unpack the madsim binaries
+        run: |
+          mkdir -p ~/madsim
+          tar -C ~/madsim -xf madsim.tar
+          rm madsim.tar
       - name: Soak shard ${{ matrix.shard }} of the night's seeds
         env:
           MADSIM_TEST_SEED: ${{ fromJson(needs.plan.outputs.scale).madsim.first }}
           CLADEFS_MADSIM_SEEDS: ${{ fromJson(needs.plan.outputs.scale).madsim.count }}
           CLADEFS_MADSIM_SHARD: ${{ matrix.shard }}
-        run: CLADEFS_TEST_PARTS=madsim scripts/test.sh
+        run: CLADEFS_MADSIM_PREBUILT="$HOME/madsim" CLADEFS_TEST_PARTS=madsim scripts/test.sh
 
   # macOS deterministic simulators (madsim + shuttle): moved from per-PR/main CI to nightly so
   # scarce macOS runners stay unblocked while macOS compilation/simulation stays verified nightly.
