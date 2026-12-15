@@ -13,14 +13,23 @@ pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
 
+mod crash_harness;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
+mod test_dax_disk_go_link;
+use test_dax_disk_go_link::TestDaxDiskGoLinkRepro;
 mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
+mod test_dax_disk_lmdb_crash;
+use test_dax_disk_lmdb_crash::TestDaxDiskLmdbCrash;
 mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
+mod test_dax_disk_rocksdb_crash;
+use test_dax_disk_rocksdb_crash::TestDaxDiskRocksdbCrash;
 mod test_dax_disk_snapshot;
 use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot};
+mod test_fio_powerloss;
+use test_fio_powerloss::TestFioPowerloss;
 mod test_live_migration_full;
 use test_live_migration_full::{TestLiveMigrationEphemeralMultiHop, TestLiveMigrationOversizedRam};
 mod test_extent_guest;
@@ -174,6 +183,7 @@ pub fn test_cases() -> Vec<TestCase> {
         // Require x86 KVM with at least 44 guest physical address bits and 4 GiB guest RAM.
         TestCase::new("dax-disk-sparse-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeSparse)),
         TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
+        TestCase::new("dax-disk-xfs-go-link-repro", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
         TestCase::new(
             "dax-disk-profile-16g",
             &[Tag::Manual],
@@ -210,6 +220,18 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::E2e, Tag::Nightly],
             Box::new(TestDaxDiskLiveMigration),
         ),
+        TestCase::new(
+            "dax-disk-fio-powerloss-xfs",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestFioPowerloss { fs: crash_harness::FsKind::Xfs }),
+        ),
+        TestCase::new(
+            "dax-disk-fio-powerloss-ext4",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestFioPowerloss { fs: crash_harness::FsKind::Ext4 }),
+        ),
+        TestCase::new("dax-disk-lmdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskLmdbCrash)),
+        TestCase::new("dax-disk-rocksdb-crash", &[Tag::Nightly], Box::new(TestDaxDiskRocksdbCrash)),
         TestCase::new(
             "pgbench-xfs-dax-disk",
             &[Tag::E2e, Tag::Nightly],
