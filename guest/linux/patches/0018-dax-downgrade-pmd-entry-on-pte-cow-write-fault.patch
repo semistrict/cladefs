@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright 2026 The cladefs Authors.
-# Upstream: [PATCH v6 1/3] posted to LKML 2026-12-13
-# (<20261213-dax-shared-read-v2-v6-1-45b2c77811b1@echophase.com>), not yet merged.
+# Upstream: [PATCH v6 1/3], not yet public or merged.
 # Backported from e0526715a026 on v7.4-rc5; drop once the base kernel carries it.
 fs/dax: downgrade PMD entry on PTE CoW write fault
 

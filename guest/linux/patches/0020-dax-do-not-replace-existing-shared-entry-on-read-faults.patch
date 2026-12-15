@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright 2026 The cladefs Authors.
-# Upstream: [PATCH v6 3/3] posted to LKML 2026-12-13
-# (<20261213-dax-shared-read-v2-v6-3-45b2c77811b1@echophase.com>), not yet merged.
+# Upstream: [PATCH v6 3/3], not yet public or merged.
 # Backported from a73c1e18bd2b on v7.4-rc5; drop once the base kernel carries it.
 # cladefs: TASK-152 (reads of shared blocks undid each other's mappings); replaces 0010,
 # which v6 found unsafe without 0018 and 0019.

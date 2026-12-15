@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 # Copyright 2026 The cladefs Authors.
-# Upstream: [PATCH v6 2/3] posted to LKML 2026-12-13
-# (<20261213-dax-shared-read-v2-v6-2-45b2c77811b1@echophase.com>), not yet merged.
+# Upstream: [PATCH v6 2/3], not yet public or merged.
 # Backported from f02e3d585baa on v7.4-rc5; drop once the base kernel carries it.
 # 6.18: iomap_iter_advance() takes a u64 *length, so the PMD fault loop's
 # advance keeps its local length.
