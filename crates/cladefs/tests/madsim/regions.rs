@@ -2201,20 +2201,31 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
     .expect("region 1's hosts never wrote the latest to both buckets");
 }
 
+/// Review 1153, under the default `[bucket] ratchet = "manual"`, whose boot moved its bucket
+/// before its checks as `latest`'s did (review 1160): [`a_boot_refused_leaves_its_gates`].
+#[madsim::test]
+async fn a_boot_refused_leaves_its_buckets_gates_as_they_were() {
+    a_boot_refused_leaves_its_gates(cladefs_core::config::RatchetPolicy::Manual).await;
+}
+
+/// Review 1153, under `[bucket] ratchet = "latest"`: [`a_boot_refused_leaves_its_gates`].
+#[madsim::test]
+async fn a_boot_refused_ratcheting_to_the_latest_leaves_its_buckets_gates_as_they_were() {
+    a_boot_refused_leaves_its_gates(cladefs_core::config::RatchetPolicy::Latest).await;
+}
+
 /// Review 1153: a host's boot writes nothing of its home bucket's gates until it has checked the
 /// bucket is its own. Region 1's bucket keeps its gates in `formats` v1, as a build before
-/// `metadata.json` left it; its hosts boot under `[bucket] ratchet = "latest"`, configured with
+/// `metadata.json` left it; its hosts boot under `[bucket] ratchet` `policy`, configured with
 /// region 2's KMS, not the one region 1's registry entry records, as hosts of another cluster
 /// pointed at it by mistake are: each boot is refused, again and again, and the bucket stays as it
 /// was, its `formats` v1, no `metadata.json`, for the hosts and collectors whose bucket it is.
-#[madsim::test]
-async fn a_boot_refused_leaves_its_buckets_gates_as_they_were() {
-    use cladefs_core::config::RatchetPolicy;
+async fn a_boot_refused_leaves_its_gates(policy: cladefs_core::config::RatchetPolicy) {
     let gated = formats::Gates::oldest();
     let older = |region| {
         (region == 1).then_some(Older {
             gates: Some(gated),
-            kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
+            kept: Kept::NONE.with_ratchet(policy),
             foreign_kms: true,
         })
     };
