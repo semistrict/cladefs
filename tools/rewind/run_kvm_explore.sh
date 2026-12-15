@@ -190,6 +190,17 @@ fi
 # suite gets its budget, one branch's wall timeout beyond it, and a margin, then its whole process
 # group (the SDK, its server, the workers) is killed and the suite counted HUNG.
 SUITE_LIMIT_S=$(( EXPLORE_BUDGET_S + EXPLORE_WALL_TIMEOUT_S + 180 ))
+# setsid takes a suite out of this script's process group, so an interrupt (a terminal's Ctrl-C)
+# would not reach it: whatever ends this script ends the running suite and its watchdog too.
+BOUNDED_GROUPS=""
+kill_bounded() {
+    local g
+    for g in $BOUNDED_GROUPS; do
+        kill -KILL -- "-$g" 2>/dev/null || true
+    done
+}
+trap kill_bounded EXIT
+trap 'kill_bounded; exit 130' INT TERM
 bounded() {
     local limit="$1" pid watchdog rc fired
     shift
@@ -200,13 +211,16 @@ bounded() {
     setsid bash -c 'sleep "$1"; touch "$2"; kill -TERM -- "-$3"; sleep 30; kill -KILL -- "-$3"' \
         watchdog "$limit" "$fired" "$pid" </dev/null >/dev/null 2>&1 &
     watchdog=$!
+    BOUNDED_GROUPS="$pid $watchdog"
     wait "$pid"
     rc=$?
     kill -KILL -- "-$watchdog" 2>/dev/null || true
     wait "$watchdog" 2>/dev/null || true
+    # Whatever the suite left in its group (a server, a worker) goes with it, so nothing outlives it.
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    BOUNDED_GROUPS=""
     if [ -e "$fired" ]; then
         rm -f "$fired"
-        kill -KILL -- "-$pid" 2>/dev/null || true
         echo "=== HUNG: still running after ${limit}s; killed its process group ===" >&2
         rc=124
     fi
