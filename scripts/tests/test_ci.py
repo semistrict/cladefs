@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -138,6 +139,30 @@ class Ci(unittest.TestCase):
         self.assertFalse(pr109["run_proto_compat"])
         self.assertFalse(pr109["run_ops_examples"])
         self.assertFalse(pr109["run_firecracker_series"])
+        self.assertFalse(pr109["run_soak"])
+
+        # A PR changing what the soak checks runs it (board 17466: #89 unbounded the upload lag
+        # with no soak run, red on main for 13 pushes); other crates' code doesn't.
+        for soaked in (
+            "crates/local_cell/src/upload.rs",
+            "crates/local_cell/src/upload/encrypted.rs",
+            "crates/local_cell/src/uploads.rs",
+            "crates/local_cell/src/pages.rs",
+            "crates/bucket_cell/src/faults.rs",
+            "crates/bucket_cell/src/host_disk.rs",
+            "crates/cladefsd/src/cells.rs",
+            "crates/cladefsd/src/tests.rs",
+            "crates/cladefsd/src/tests/soak.rs",
+        ):
+            self.assertTrue(CI_MATRIX.compute("pull_request", [soaked])["run_soak"], soaked)
+        for unsoaked in (
+            "crates/local_cell/src/sim/world.rs",
+            "crates/libmachine/src/agent.rs",
+            "crates/cladefsd/src/tests/transient.rs",
+            # Matched by the group, dropped as no code (NON_CODE_IN_CRATES).
+            "crates/local_cell/src/upload/NOTES.md",
+        ):
+            self.assertFalse(CI_MATRIX.compute("pull_request", [unsoaked])["run_soak"], unsoaked)
 
         self.assertEqual(
             [e["name"] for e in CI_MATRIX.compute("pull_request", ["tools/bazel/wasm.bzl"])["linux"]],
@@ -266,6 +291,27 @@ class Ci(unittest.TestCase):
         self.assertTrue(CI_MATRIX.compute("workflow_dispatch", [])["run_firecracker_series"])
         self.assertFalse(CI_MATRIX.compute("workflow_dispatch", [])["run_proto_compat"])
 
+    def test_every_check_runs_nightly_in_full(self):
+        """The user, 2026-12-15: every check a pull request's or a push's CI runs, nightly too, on
+        main as it is, so that what rots without a push shows within a day."""
+        text = CI.read_text()
+        on = re.search(r"^on:\n((?:  .*\n)+)", text, re.MULTILINE).group(1)
+        self.assertRegex(on, r"  schedule:\n    - cron: '[^']+'\n")
+        nightly = CI_MATRIX.compute("schedule", [])
+        self.assertEqual(nightly, CI_MATRIX.compute("workflow_dispatch", []))
+        push = CI_MATRIX.compute("push", [])
+        self.assertEqual(nightly["linux"], push["linux"])
+        self.assertEqual(nightly["macos"], push["macos"])
+        # Every gated job but proto compat, which checks a push's commits against the build before
+        # them, and a whole-tree run has none.
+        gated = {key: value for key, value in nightly.items() if key.startswith("run_")}
+        self.assertEqual({key for key, value in gated.items() if not value}, {"run_proto_compat"})
+        # The commit-range checks run where there are commits to check.
+        for step in ("Commits that weaken checks say why",
+                     "Commits that break frozen formats name the user's agreement"):
+            self.assertIn(f"- name: {step}\n        if: github.event_name == 'push' || "
+                          "github.event_name == 'pull_request'\n", text)
+
     def test_pr_ci_drops_fuse3_and_optimizes_scripts_and_disk_cleanup(self):
         for pkg_set in packages().values():
             self.assertNotIn("fuse3", pkg_set)
@@ -315,8 +361,11 @@ class Ci(unittest.TestCase):
             tmp = Path(directory)
             target = "//crates/demo:demo_shuttle_test"
             registry = tmp / "registry"
+            # Board 17459: a schedule built on another OS alone (the map's fifth word) is not
+            # required of this one's binary; one built on this OS alone is.
             registry.write_text(f"shuttle {target} demo/src/lib.rs drains\n"
-                                f"shuttle {target} demo/src/lib.rs claims\n")
+                                f"shuttle {target} demo/src/lib.rs claims {sys.platform}\n"
+                                f"shuttle {target} demo/src/lib.rs elsewhere not-{sys.platform}\n")
             binary = tmp / "binary"
             binary.write_text('#!/bin/sh\nif [ "$1" = --list ]; then cat "$LIST"; fi\n')
             binary.chmod(0o755)
@@ -640,7 +689,9 @@ class Ci(unittest.TestCase):
 
 class Concurrency(unittest.TestCase):
     """On main, one run at a time goes to its end (board 16231); on pull requests, superseded
-    pushes cancel immediately so obsolete commits don't hold runners."""
+    pushes cancel immediately so obsolete commits don't hold runners. The nightly run has a group
+    of its own, as a push queued behind it in main's would replace it (a group keeps one pending
+    run)."""
 
     def test_a_run_goes_to_its_end_on_main_and_cancels_superseded_prs(self):
         text = CI.read_text()
@@ -648,7 +699,8 @@ class Concurrency(unittest.TestCase):
         body = re.search(r"^concurrency:\n(.*?)(?=^\S)", text, re.MULTILINE | re.DOTALL).group(1)
         entries = [line for line in body.splitlines()
                    if line.strip() and not line.lstrip().startswith("#")]
-        self.assertEqual(entries, ["  group: ci-${{ github.ref }}",
+        self.assertEqual(entries, ["  group: ci-${{ github.event_name == 'schedule' && 'nightly' "
+                                   "|| github.ref }}",
                                    "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}"])
 
 
@@ -943,6 +995,10 @@ class BazelAction(unittest.TestCase):
                 if not re.search(r"^    runs-on: ubuntu", body, re.MULTILINE):
                     continue
                 if re.search(r"^\s*(?:- )?uses: \./\.github/actions/bazel$", body, re.MULTILINE):
+                    continue
+                # A madsim soak shard runs the binaries its run's madsim-build job built, and
+                # madsim-seeds.py's prebuilt mode builds nothing (board 17468).
+                if re.search(r'^\s*run: CLADEFS_MADSIM_PREBUILT="[^"]+" ', body, re.MULTILINE):
                     continue
                 if any(RUNS_BAZEL.search(text) for text in [body, *named_files(body)]):
                     bypassing.append(f"{workflow.name}:{name}")
