@@ -433,16 +433,27 @@ where
          panic: {msg}\n\
          original_len={} minimized_len={}\n\
          hex: {hex}\n\
-         replay: CLADEFS_FUZZ_REPLAY_HEX={hex} bazel test //...\n",
+         replay: {} bazel test //...\n",
         config.name,
         failing.len(),
         minimized.len(),
+        replay_env(&hex),
     );
     panic!(
         "fuzz target `{}` crashed on {} bytes (hex: {hex}): {msg}",
         config.name,
         minimized.len()
     );
+}
+
+/// The environment that replays the input of `hex`. An empty `CLADEFS_FUZZ_REPLAY_HEX` reads as
+/// unset ([`load_replay_input`]), so an empty input replays from an empty file.
+fn replay_env(hex: &str) -> String {
+    if hex.is_empty() {
+        "CLADEFS_FUZZ_REPLAY_FILE=/dev/null".to_owned()
+    } else {
+        format!("CLADEFS_FUZZ_REPLAY_HEX={hex}")
+    }
 }
 
 fn minimize_crash<F>(config: &FuzzConfig, target: &mut F, failing: &[u8]) -> Vec<u8>

@@ -72,6 +72,10 @@ fn report_over_limit(err: &mut impl Write, held: usize, limit: usize) -> std::io
             return writeln!(err, "fuzz_engine: the input was being copied in; not printed");
         }
     };
+    // An empty `CLADEFS_FUZZ_REPLAY_HEX` reads as unset, so an empty input replays from a file.
+    if input.is_empty() {
+        return writeln!(err, "fuzz_engine: replay with CLADEFS_FUZZ_REPLAY_FILE=/dev/null");
+    }
     write!(err, "fuzz_engine: replay with CLADEFS_FUZZ_REPLAY_HEX=")?;
     // In chunks from the stack: the heap is what just ran out.
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -128,9 +132,11 @@ unsafe impl GlobalAlloc for BoundedAlloc {
 }
 
 /// RAII guard that activates a relative heap budget (`current_live + budget_bytes`) for the
-/// duration of a single fuzz target invocation and restores the previous limit on drop.
+/// duration of a single fuzz target invocation and restores the previous limit, and the previous
+/// input an abort prints, on drop: a guard entered inside another leaves the outer one's as it was.
 pub struct HeapGuard {
     prev_limit: usize,
+    prev_input: Vec<u8>,
 }
 
 impl HeapGuard {
@@ -138,20 +144,21 @@ impl HeapGuard {
     /// target on `input`, which an abort past the budget prints. Passing `0` disables heap
     /// limiting for this scope.
     pub fn enter(budget_bytes: usize, input: &[u8]) -> Self {
-        // Copied before the budget is set, so that growing the copy can't go past it.
-        let mut held = INPUT.lock().unwrap_or_else(PoisonError::into_inner);
-        held.clear();
-        held.extend_from_slice(input);
-        drop(held);
+        // Copied before the budget is set, so that the copy can't go past it.
+        let copy = input.to_vec();
+        let prev_input =
+            std::mem::replace(&mut *INPUT.lock().unwrap_or_else(PoisonError::into_inner), copy);
         let next =
             if budget_bytes == 0 { 0 } else { BoundedAlloc::live().saturating_add(budget_bytes) };
         let prev_limit = LIMIT.swap(next, Ordering::Relaxed);
-        Self { prev_limit }
+        Self { prev_limit, prev_input }
     }
 }
 
 impl Drop for HeapGuard {
     fn drop(&mut self) {
         LIMIT.store(self.prev_limit, Ordering::Relaxed);
+        *INPUT.lock().unwrap_or_else(PoisonError::into_inner) =
+            std::mem::take(&mut self.prev_input);
     }
 }
