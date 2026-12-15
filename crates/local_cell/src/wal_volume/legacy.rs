@@ -8,8 +8,8 @@
 
 use super::{CachingKms, RoutedBucket};
 use crate::posix_wal::format::{
-    BatchHeader, ChunkKind, EntryWire, PredecessorInfo, SECTOR_SIZE, SegmentHeader, Superblock,
-    decode_batch_frame, open_entry_chunk, parse_segment_filename, segment_filename,
+    BATCH_MAGIC, BatchHeader, ChunkKind, EntryWire, PredecessorInfo, SECTOR_SIZE, SegmentHeader,
+    Superblock, decode_batch_frame, open_entry_chunk, parse_segment_filename, segment_filename,
 };
 use anyhow::{Context as _, Result, ensure};
 use bucket_cell::direct::{Buffer, aio::bypass};
@@ -168,14 +168,15 @@ impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
         while offset < sb.segment_bytes {
             file.read_exact_at(sector.bytes_mut(), offset).await?;
             if sector.bytes().iter().all(|b| *b == 0) {
-                verify_zero_tail(&file, offset, sb.segment_bytes).await?;
+                verify_tail(&file, offset, sb.segment_bytes, Tail::Zero).await?;
                 break;
             }
             let bh = BatchHeader::decode(sector.bytes())
                 .context("malformed or unverifiable batch header in legacy WAL segment")?;
             ensure!(bh.wal_id == sb.wal_id && bh.segment_seq <= seq, "unexpected WAL generation");
             if bh.segment_seq < seq {
-                // A recycled segment retains the previous generation beyond the last write.
+                verify_tail(&file, offset, sb.segment_bytes, Tail::Recycled(sb.wal_id, seq))
+                    .await?;
                 break;
             }
             if let Some(previous) = self.batch {
@@ -210,16 +211,36 @@ impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
     }
 }
 
-async fn verify_zero_tail(file: &aio::File, mut offset: u64, end: u64) -> Result<()> {
+enum Tail {
+    Zero,
+    Recycled([u8; 16], u64),
+}
+
+// A stale sector can be an interior hole, just like a zeroed sector. Probe at every
+// sector boundary, including inside an old frame whose length we cannot trust.
+async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) -> Result<()> {
     let mut buf = Buffer::new(64 << 10);
     while offset < end {
         let take = usize::try_from(end.saturating_sub(offset).min(buf.bytes().len() as u64))?;
         let bytes = buf.bytes_mut().get_mut(..take).context("tail bounds")?;
         file.read_exact_at(bytes, offset).await?;
-        ensure!(
-            bytes.iter().all(|&b| b == 0),
-            "legacy WAL segment has non-zero bytes past zeroed header at {offset}"
-        );
+        match tail {
+            Tail::Zero => ensure!(
+                bytes.iter().all(|&b| b == 0),
+                "legacy WAL segment has non-zero bytes past zeroed header at {offset}"
+            ),
+            Tail::Recycled(id, seq) => {
+                for sector in bytes.chunks_exact(SECTOR_SIZE) {
+                    if sector.starts_with(&BATCH_MAGIC) {
+                        let header = BatchHeader::decode(sector)?;
+                        ensure!(
+                            header.wal_id == id && header.segment_seq < seq,
+                            "unexpected batch in recycled tail of legacy WAL segment {seq}"
+                        );
+                    }
+                }
+            }
+        }
         offset = offset.saturating_add(take as u64);
     }
     Ok(())

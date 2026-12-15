@@ -1030,7 +1030,7 @@ mod tests {
             tag: [0x22; TAG_LEN],
             ciphertext: vec![0x33; 64],
         };
-        let (frame, _) = encode_batch_frame(wal_id, 1, 1, &[entry]).unwrap();
+        let (frame, _) = encode_batch_frame(wal_id, 1, 1, std::slice::from_ref(&entry)).unwrap();
         let seg_path = legacy_dir.join(segment_filename(1));
         {
             let mut f = std::fs::File::create(&seg_path).unwrap();
@@ -1131,6 +1131,19 @@ mod tests {
             WalVolume::open(dir.path(), Some(&legacy_dir)).await.is_err(),
             "legacy segment with zeroed batch sector followed by intact commit frame must be refused"
         );
+
+        // A recycled file may still contain old frames. A later frame from the
+        // current generation means the apparent end is an interior hole.
+        std::fs::remove_file(seg_path).unwrap();
+        let path = legacy_dir.join(segment_filename(2));
+        let mut bytes = SegmentHeader { segment_seq: 2, ..seg_hdr }.encode().to_vec();
+        bytes.extend(frame);
+        bytes.extend(encode_batch_frame(wal_id, 2, 3, &[entry]).unwrap().0);
+        bytes.resize(64 << 10, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]
