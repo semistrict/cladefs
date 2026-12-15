@@ -1474,7 +1474,12 @@ async fn verify_ephemeral_segments_under(
                     }
                     return Err(err.into());
                 }
-                if let Err(err) = part.open(&mut part_buf.bytes_mut()[..part_len]) {
+                if let Err(err) = part
+                    .stored
+                    .check_mut(&mut part_buf.bytes_mut()[..part_len])
+                    .map_err(extent_frame::Error::from)
+                    .and_then(|checked| part.open(checked))
+                {
                     return Ok(Some(format!(
                         "{}'s live segment {rel} part {part_idx} failed integrity check: {err}",
                         dir.display()
