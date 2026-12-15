@@ -348,7 +348,23 @@ struct Reference {
     origin: Origin,
     id: CellId,
     publications: Arc<Publications>,
-    confirmed: bool,
+    published: Published,
+}
+
+/// How far a [`Reference`]'s publication got, which says what letting it go deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Published {
+    /// No reference sent: its index's PUT unanswered, or not sent. Nothing of it keeps the origin;
+    /// an index that landed is its incarnation's scan's ([`Publications::scan`]).
+    Unreferred,
+    /// Its reference's PUT sent, its answer lost or an error, which may come after it landed:
+    /// withdrawn at once, its index kept for a late landing, which the scan finds by it (board
+    /// 17528). Left standing until the scan, it kept an origin its reader was never admitted to,
+    /// which a pass that listed before it landed may have deleted already: every pass after found
+    /// that origin lost under a keeper whose incarnation lives, and refused the cell.
+    Sent,
+    /// Both landed: the reference released, then its index.
+    Referred,
 }
 
 impl Reference {
@@ -369,15 +385,26 @@ impl Reference {
             origin,
             id,
             publications: daemon.versions.publications.clone(),
-            confirmed: false,
+            published: Published::Unreferred,
         };
         owner.publications.members.lock().unwrap().insert(layout::ephemeral_bucket(origin.parent));
         owner.publications.active.lock().unwrap().insert(id);
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, id);
         owner.bucket.create_reader_reference(&index).await.map_err(failed)?;
         let key = layout::ephemeral_reference(origin.parent, origin.at, incarnation, id);
+        // BUGGIFY (board 17528): the reference landing long after the reader's first trusted read,
+        // its version dropped and a pass over its cell between; then its answer lost, as a PUT's
+        // that landed may be: a reader never admitted, its reference standing over what the pass
+        // deleted.
+        if bucket_cell::buggify!(0.1) {
+            bucket_cell::buggify::hold(Duration::from_secs(5)).await;
+        }
+        owner.published = Published::Sent;
         owner.bucket.create_reader_reference(&key).await.map_err(failed)?;
-        owner.confirmed = true;
+        if bucket_cell::buggify!(0.1) {
+            return Err(failed("BUGGIFY: the reader reference's PUT landed, its answer lost"));
+        }
+        owner.published = Published::Referred;
         if lifecycle::decommissioned(&*owner.bucket, incarnation, origin.parent)
             .await
             .map_err(failed)?
@@ -451,11 +478,14 @@ impl Publications {
 impl Drop for Reference {
     fn drop(&mut self) {
         self.publications.active.lock().unwrap().remove(&self.id);
-        // The scanner owns unanswered PUTs and excess release work. Bound
-        // outstanding deletes even if a whole rack closes during an outage.
-        if !self.confirmed {
-            return;
-        }
+        // The scanner owns unanswered index PUTs, late reference PUTs and
+        // excess release work. Bound outstanding deletes even if a whole rack
+        // closes during an outage.
+        let withdraw = match self.published {
+            Published::Unreferred => return,
+            Published::Sent => true,
+            Published::Referred => false,
+        };
         let Some(daemon) = self.daemon.upgrade() else { return };
         let work = self.publications.clone();
         if work
@@ -470,9 +500,13 @@ impl Drop for Reference {
         let cleanup = daemon.cleanup_work.track();
         drop(daemon.spawn(async move {
             let _cleanup = cleanup;
-            if let Err(err) =
-                lifecycle::unrefer_ephemeral(&*bucket, origin, readers.incarnation, id).await
-            {
+            let incarnation = readers.incarnation;
+            let released = if withdraw {
+                lifecycle::withdraw_ephemeral_reference(&*bucket, origin, incarnation, id).await
+            } else {
+                lifecycle::unrefer_ephemeral(&*bucket, origin, incarnation, id).await
+            };
+            if let Err(err) = released {
                 log::warn!(
                     "cladefsd: releasing reader reference {id}, retrying from its index: {err}"
                 );
