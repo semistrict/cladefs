@@ -308,7 +308,11 @@ _BIN_TARGETS = {
 
 # Invalid command lines must fail before opening a volume, socket or VM.
 _CLI_PROGRAMS = [
+    ":cladefs-chaos-client",
+    ":cladefs-cluster-audit",
     ":cladefs-gets",
+    ":cladefs-memory-driver",
+    ":cladefs-rewind-s3",
     "//crates/bucket_cell:cladefs-gc-fill",
     "//crates/cladefs_9p_guest:cladefs-9pd",
     "//crates/cladefs_fskit:cladefs-setup",
@@ -317,6 +321,7 @@ _CLI_PROGRAMS = [
     "//crates/cladefs_nfs_guest:cladefs-nfsd",
     "//crates/libmachine-agent:libmachine-agent",
     "//crates/machined:machined",
+    "//crates/sqlite_cladefs:cladefs-rewind-driver",
 ]
 
 cladefs_rust_test(

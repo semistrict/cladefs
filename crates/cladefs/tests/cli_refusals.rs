@@ -27,4 +27,20 @@ fn malformed_arguments_are_rejected_before_startup() {
     refuses(env!("CARGO_BIN_EXE_cladefs-setup"), &["format"], 1, "expected probe|format DIR");
     refuses(env!("CARGO_BIN_EXE_cladefs-gets"), &["unused", "-1"], 1, "usage:");
     refuses(env!("CARGO_BIN_EXE_cladefs-gc-fill"), &["unused", "1", "0", "1"], 1, "usage:");
+    // RewindVM exploration's harness (tools/rewind): its guests start these by hand, so a renamed
+    // subcommand must fail here, not as a night of branches that never start.
+    for harness in [
+        env!("CARGO_BIN_EXE_cladefs-rewind-driver"),
+        env!("CARGO_BIN_EXE_cladefs-chaos-client"),
+        env!("CARGO_BIN_EXE_cladefs-memory-driver"),
+        env!("CARGO_BIN_EXE_cladefs-cluster-audit"),
+    ] {
+        refuses(harness, &["--invalid"], 1, "unknown subcommand \"--invalid\"");
+    }
+    refuses(
+        env!("CARGO_BIN_EXE_cladefs-rewind-s3"),
+        &["--invalid"],
+        1,
+        "unknown argument \"--invalid\"",
+    );
 }
