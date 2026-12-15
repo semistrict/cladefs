@@ -745,24 +745,8 @@ pub(super) fn peer_process(_: &crate::wire::Stream) -> std::io::Result<Option<Vm
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(super) fn peer_process(stream: &crate::wire::Stream) -> std::io::Result<Option<VmProcess>> {
-    use std::os::fd::AsRawFd;
-    let fd = stream.as_raw_fd();
-    let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: Reads the peer's credentials into `credentials`, of `len` bytes.
-    let read = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut credentials).cast(),
-            &mut len,
-        )
-    };
-    if read != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if credentials.pid == std::process::id() as libc::pid_t {
+    let pid = crate::peer_cred::pid(stream, crate::peer_cred::Length::Kernel)?;
+    if pid == std::process::id() as libc::pid_t {
         // cladefs: or, as a test asks, one that never exits (board 8535).
         #[cfg(test)]
         if UNKILLABLE.load(Ordering::Relaxed) {
@@ -779,22 +763,7 @@ pub(super) fn peer_process(stream: &crate::wire::Stream) -> std::io::Result<Opti
 /// surely its.
 #[cfg(all(target_os = "macos", not(madsim)))]
 pub(super) fn peer_process(stream: &crate::wire::Stream) -> std::io::Result<Option<VmProcess>> {
-    use std::os::fd::AsRawFd;
-    let mut pid: libc::pid_t = 0;
-    let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: Reads the peer's pid into `pid`, of `len` bytes.
-    let read = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            (&raw mut pid).cast(),
-            &mut len,
-        )
-    };
-    if read != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    let pid = crate::peer_cred::pid(stream, crate::peer_cred::Length::Kernel)?;
     if pid == std::process::id() as libc::pid_t {
         // cladefs: or, as a test asks, one that never exits (board 8535).
         #[cfg(test)]
@@ -851,22 +820,8 @@ pub(super) fn readable_now(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<b
 /// (`SO_PEERPIDFD`): `ENOPROTOOPT` said as needing Linux 6.5 (board 8533).
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub(super) fn peer_pidfd(socket: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let mut pidfd: libc::c_int = -1;
-    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: Reads the peer's pidfd into `pidfd`, of `len` bytes.
-    let read = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERPIDFD,
-            (&raw mut pidfd).cast(),
-            &mut len,
-        )
-    };
-    if read != 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(match err.raw_os_error() {
+    crate::peer_cred::pidfd(&socket, crate::peer_cred::Length::Kernel).map_err(|err| {
+        match err.raw_os_error() {
             Some(libc::ENOPROTOOPT) => std::io::Error::new(
                 err.kind(),
                 format!(
@@ -875,10 +830,8 @@ pub(super) fn peer_pidfd(socket: std::os::fd::BorrowedFd<'_>) -> std::io::Result
                 ),
             ),
             _ => err,
-        });
-    }
-    // SAFETY: A new descriptor, which the call gave this process.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(pidfd) })
+        }
+    })
 }
 
 /// cladefs: whether the kernel says which process is at the other end of a Unix socket

@@ -1719,13 +1719,8 @@ async fn write_replies(
 
 /// An integer option of the socket `fd`, if it is one.
 fn socket_option(fd: &OwnedFd, name: libc::c_int) -> Option<libc::c_int> {
-    let mut value: libc::c_int = 0;
-    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: Reads an integer socket option of `fd` into `value`, `len` its size.
-    let got = unsafe {
-        libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, name, (&raw mut value).cast(), &mut len)
-    };
-    (got == 0).then_some(value)
+    // An unreadable option fails the listener check.
+    crate::peer_cred::integer(fd, name).ok()
 }
 
 /// `fd`, the VM process's listener ([`crate::wire::GUEST_STREAM`]): `EINVAL` unless it is a
@@ -1830,40 +1825,10 @@ fn own_pidfd() -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(pidfd) })
 }
 
-/// The pid of the process at the other end of `socket` as it connected (`SO_PEERCRED`).
-#[cfg(target_os = "linux")]
+/// The connecting process, if the socket supplies a positive peer PID.
 fn peer_pid(socket: &OwnedFd) -> Option<libc::pid_t> {
-    let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: Reads the peer's credentials into `credentials`, of `len` bytes.
-    let read = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut credentials).cast(),
-            &mut len,
-        )
-    };
-    (read == 0 && credentials.pid > 0).then_some(credentials.pid)
-}
-
-/// The pid of the process at the other end of `socket` as it connected (`LOCAL_PEERPID`).
-#[cfg(target_os = "macos")]
-fn peer_pid(socket: &OwnedFd) -> Option<libc::pid_t> {
-    let mut pid: libc::pid_t = 0;
-    let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: Reads the peer's pid into `pid`, of `len` bytes.
-    let read = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            (&raw mut pid).cast(),
-            &mut len,
-        )
-    };
-    (read == 0 && pid > 0).then_some(pid)
+    // Missing credentials cannot authorize a stream.
+    crate::peer_cred::pid(socket, crate::peer_cred::Length::Kernel).ok().filter(|pid| *pid > 0)
 }
 
 /// A request's bytes, held in its tenant's bytes in flight until dropped.

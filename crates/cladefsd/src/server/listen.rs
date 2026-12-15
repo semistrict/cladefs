@@ -154,46 +154,10 @@ pub(crate) static MAX_MAP_COUNT_GIVEN: std::sync::OnceLock<u64> = std::sync::Onc
 /// cladefs: how long an accept that failed waits to be tried again, as files close (TASK-79.35).
 pub(crate) const ACCEPT_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
-#[cfg(target_os = "macos")]
-pub(super) fn stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
-    use std::os::fd::AsRawFd as _;
-    let mut pid: libc::pid_t = 0;
-    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: `pid` is a valid writable `pid_t` buffer and `len` is its byte length.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            (&raw mut pid).cast::<libc::c_void>(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
+    let pid = crate::peer_cred::pid(stream, crate::peer_cred::Length::Kernel)?;
     u32::try_from(pid).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
-    use std::os::fd::AsRawFd as _;
-    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` is a valid writable `ucred` buffer and `len` is its byte length.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast::<libc::c_void>(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    u32::try_from(cred.pid).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
