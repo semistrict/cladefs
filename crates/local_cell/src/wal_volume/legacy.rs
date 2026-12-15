@@ -8,8 +8,8 @@
 
 use super::{CachingKms, RoutedBucket};
 use crate::posix_wal::format::{
-    BATCH_MAGIC, BatchHeader, ChunkKind, EntryWire, PredecessorInfo, SECTOR_SIZE, SegmentHeader,
-    Superblock, decode_batch_frame, open_entry_chunk, parse_segment_filename, segment_filename,
+    BatchHeader, ChunkKind, EntryWire, PredecessorInfo, SECTOR_SIZE, SegmentHeader, Superblock,
+    decode_batch_frame, open_entry_chunk, parse_segment_filename, segment_filename,
 };
 use anyhow::{Context as _, Result, ensure};
 use bucket_cell::direct::{Buffer, aio::bypass};
@@ -236,8 +236,9 @@ enum Tail {
 // what retiring here could lose, is bounded by its interior-damage check: a CRC-valid header of
 // this segment past the end. Refuse every such header, at every sector boundary, inside old
 // frames too, whose lengths prove nothing (stricter than the old check, which also wanted the
-// frame intact). A header that fails to decode the old release takes for a torn tail, never
-// replays, and stale payload can spell the magic (a tenant ID), so it is passed over.
+// frame intact). Stale payload can spell the magic (a tenant ID), and a header whose CRC
+// fails the old release takes for a torn tail and never replays, so both are passed over. A
+// header written whole must decode: an unknown version is refused by name (doc-28).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) -> Result<()> {
     let mut buf = Buffer::new(64 << 10);
@@ -253,9 +254,9 @@ async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) ->
             ),
             Tail::Recycled(id, seq) => {
                 for sector in bytes.chunks_exact(SECTOR_SIZE) {
-                    if sector.starts_with(&BATCH_MAGIC)
-                        && let Ok(header) = BatchHeader::decode(sector)
-                    {
+                    if BatchHeader::written_whole(sector) {
+                        let header = BatchHeader::decode(sector)
+                            .context("batch header in recycled tail of legacy WAL segment")?;
                         ensure!(
                             header.wal_id == id && header.segment_seq < seq,
                             "unexpected batch in recycled tail of legacy WAL segment {seq}"

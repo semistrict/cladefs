@@ -64,6 +64,8 @@ pub const MAX_BATCH_RECORDS: u32 = 16_384;
 
 /// Fixed byte size of [`BatchHeader`].
 pub const BATCH_HEADER_LEN: usize = 64;
+/// Where a batch header's CRC32C sits: it covers every byte before it.
+const BATCH_HEADER_CRC_AT: usize = 60;
 
 /// Fixed byte size of [`EntryWire`] header before ciphertext.
 pub const ENTRY_HEADER_LEN: usize = 104;
@@ -446,6 +448,20 @@ impl BatchHeader {
         Ok((bytes / SECTOR_SIZE) as u64)
     }
 
+    /// Whether `bytes` begin with a batch header written whole, whatever its fields say: the
+    /// magic, and a CRC32C over the header that matches. Payload can spell the magic; it does
+    /// not also carry a matching CRC, so a header this build cannot [`decode`](Self::decode)
+    /// (an unknown version or flag) is told from stale bytes and refused by name.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn written_whole(bytes: &[u8]) -> bool {
+        let (Some(covered), Some(stored)) =
+            (bytes.get(..BATCH_HEADER_CRC_AT), bytes.get(BATCH_HEADER_CRC_AT..BATCH_HEADER_LEN))
+        else {
+            return false;
+        };
+        bytes.starts_with(&BATCH_MAGIC) && stored == extent_frame::crc(covered).to_le_bytes()
+    }
+
     /// Decodes and validates a 64-byte batch frame header (checking magic, version, flags,
     /// UUIDv7, record count, and header CRC32C).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -495,7 +511,7 @@ impl BatchHeader {
         let header_crc =
             cur.u32().ok_or_else(|| FormatError::Corrupt("truncated header_crc".into()))?;
         let expected_crc = bytes
-            .get(0..60)
+            .get(..BATCH_HEADER_CRC_AT)
             .map(extent_frame::crc)
             .ok_or_else(|| FormatError::Corrupt("truncated batch header crc slice".into()))?;
         if header_crc != expected_crc {

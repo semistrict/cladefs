@@ -995,7 +995,8 @@ mod tests {
     async fn legacy_ring_with_undrained_commit_frame_is_refused_without_creating_volume_sb() {
         use crate::posix_wal::format::{
             BATCH_HEADER_LEN, BATCH_MAGIC, ChunkKind, ENTRY_HEADER_LEN, EntryWire, PredecessorInfo,
-            SEGMENT_MAGIC, SegmentHeader, Superblock, encode_batch_frame, segment_filename,
+            SEGMENT_MAGIC, SegmentHeader, Superblock, decode_batch_frame, encode_batch_frame,
+            segment_filename,
         };
         use extent_keys::{KeyId, Salt, TAG_LEN};
         use std::io::Write as _;
@@ -1174,6 +1175,33 @@ mod tests {
         bytes[at + 60] ^= 1;
         std::fs::write(&path, &bytes).unwrap();
         WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap().shutdown().await;
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // The same batch written whole with a version this build does not know: a matching
+        // CRC tells it from stale bytes, so it is refused by name, not passed over (doc-28).
+        bytes[at + 60] ^= 1;
+        bytes[at + 8..at + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let crc = extent_frame::crc(&bytes[at..at + 60]);
+        bytes[at + 60..at + 64].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("batch header in recycled tail"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // A batch of this generation nested in the ciphertext of an intact stale frame, at a
+        // sector boundary: the stale frame's CRCs hold, yet its length proves nothing.
+        let mut nest = entry.clone();
+        nest.ciphertext = vec![0x33; SECTOR_SIZE - BATCH_HEADER_LEN - ENTRY_HEADER_LEN];
+        nest.ciphertext.extend(&current);
+        let stale = encode_batch_frame(wal_id, 1, 1, &[nest]).unwrap().0;
+        decode_batch_frame(&stale).unwrap();
+        let mut bytes = SegmentHeader { segment_seq: 2, ..seg_hdr }.encode().to_vec();
+        bytes.extend(&stale);
+        assert_eq!(&bytes[2 * SECTOR_SIZE..3 * SECTOR_SIZE], &current[..]);
+        bytes.resize(64 << 10, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
