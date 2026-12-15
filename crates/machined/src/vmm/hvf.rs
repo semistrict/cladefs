@@ -720,7 +720,7 @@ mod tests {
             &mut ended,
             &Event {
                 kind: Some(event::Kind::Ended(wire::Ended {
-                    how: How::Stopped.into(),
+                    how: How::Poweroff.into(),
                     ..Default::default()
                 })),
             },
@@ -775,7 +775,8 @@ time.sleep(10)
         tokio::time::timeout(Duration::from_secs(3), async {
             let (result, how) = tokio::join!(command, vm.wait());
             assert!(result.is_err());
-            assert!(matches!(how, Ended::Stopped));
+            // EOF after stop also produces Stopped. Only the event can report Poweroff.
+            assert!(matches!(how, Ended::Poweroff));
         })
         .await
         .expect("a blocked command prevented helper reap");
