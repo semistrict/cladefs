@@ -62,6 +62,12 @@ MIN_NOISE_RECORDS = 3
 # their median), and never under this: a change no night-to-night comparison can tell from noise.
 NOISE_FACTOR = 2.0
 FLOOR_PCT = 3.0
+# A gate past this catches nothing worth filing: its metric is left ungated (compared and shown
+# each night, its noise said in nightly.json's `ungated`) until its noise is brought down.
+MAX_GATE_PCT = 50.0
+# The least an absolute gate allows, by unit, for metrics that move by more than their probe: a
+# guest-wide MemFree delta moves by pages for reasons of the guest's own (seen up to 4.7 MiB).
+ABS_FLOOR = {"KiB": 1024}
 
 
 # --- Records of results ------------------------------------------------------------------------
@@ -341,35 +347,41 @@ def gates_of(records):
     better direction, NOISE_FACTOR times the spread its values showed, in its unit (`abs`) and as
     a share of their median, FLOOR_PCT at least (`pct`; none for a median of 0). A night is worse
     past a gate when it is past both, or, the night before at 0, past `abs` (0 if the metric never
-    moved: any worsening is one)."""
+    moved: any worsening is one; ABS_FLOOR's at least). A metric whose gate would pass
+    MAX_GATE_PCT goes into the second dict returned, ungated, with its noise."""
     if len(records) < MIN_NOISE_RECORDS:
         raise ValueError(f"gates need {MIN_NOISE_RECORDS} noise records at least, not {len(records)}")
     commits = {record["source"]["commit"] for record in records}
     hosts = {(record["environment"]["host"], record["environment"]["cpu_model"]) for record in records}
     if len(commits) != 1 or len(hosts) != 1:
         raise ValueError(f"noise records are of one commit on one host: {sorted(commits)}, {sorted(hosts)}")
-    values = {}
+    values, units = {}, {}
     for record in records:
         for case in record["cases"]:
             for m in case["metrics"]:
                 if m["direction"] == "informational":
                     continue
-                values.setdefault(gate_key(case["suite"], case["name"], m["name"]), []).append(m["value"])
-    gates = {}
+                key = gate_key(case["suite"], case["name"], m["name"])
+                values.setdefault(key, []).append(m["value"])
+                units[key] = m["unit"]
+    gates, ungated = {}, {}
     for key, vs in sorted(values.items()):
         if len(vs) != len(records):
             raise ValueError(f"{key}: in {len(vs)} of {len(records)} noise records")
         median = statistics.median(vs)
         spread = max(vs) - min(vs)
         # The absolute gate holds where a percentage can't: a night before whose value was 0.
-        tolerance = NOISE_FACTOR * spread
+        tolerance = max(NOISE_FACTOR * spread, ABS_FLOOR.get(units[key], 0))
         if median == 0:
             gates[key] = {"pct": None, "abs": tolerance, "noise_pct": None}
+            continue
+        noise_pct = spread / abs(median) * 100
+        pct = max(FLOOR_PCT, math.ceil(NOISE_FACTOR * noise_pct * 10) / 10)
+        if pct > MAX_GATE_PCT:
+            ungated[key] = {"noise_pct": round(noise_pct, 2)}
         else:
-            noise_pct = spread / abs(median) * 100
-            pct = max(FLOOR_PCT, math.ceil(NOISE_FACTOR * noise_pct * 10) / 10)
             gates[key] = {"pct": pct, "abs": tolerance, "noise_pct": round(noise_pct, 2)}
-    return gates
+    return gates, ungated
 
 
 def comparable(base, cand):
@@ -895,9 +907,11 @@ def cmd_gates(args):
             raise SystemExit("the bucket holds no noise record: run perf_nightly.py run --noise N first")
         newest = max(noise, key=lambda r: r["id"])["source"]["commit"]
         records = [r for r in noise if r["source"]["commit"] == newest]
+    gates, ungated = gates_of(records)
     print(json.dumps({
         "noise_runs": sorted(r["id"] for r in records),
-        "gates": gates_of(records),
+        "gates": gates,
+        "ungated": ungated,
     }, indent=2))
     return 0
 

@@ -66,9 +66,33 @@ fails: a metric gone would pass every comparison unseen.
 The gates come from measured noise: `scripts/perf_nightly.py run --noise 1 --ci-run RUN` (under
 `--bench`, several times, apart) measures one CI build into `noise/`, and `scripts/perf_nightly.py
 gates` sets each gate from the spread of its values across those records (their range): `abs`
-twice the range, `pct` twice the range over the median, 3% at least. Its output's `noise_runs`
-and `gates` go into `nightly.json`, and the records themselves into `profiles/runs` as the gates'
+twice the range (1 MiB at least for `KiB` metrics: a guest-wide MemFree delta), `pct` twice
+the range over the median, 3% at least; a metric whose `pct` would pass 50% is left `ungated`,
+its noise said. Its output's `noise_runs`, `gates` and `ungated` go into `nightly.json`, and the records themselves into `profiles/runs` as the gates'
 evidence (`scripts/perf_nightly.py fetch --unlinked ID...`).
+
+### The noise measured (2026-12-15)
+
+Five noise records of CI's build of `ee49ef5e5` (run 49478022794), each its own bench run on
+ubu1, 09:50–11:12 UTC, while ubu1's memory was full (its cladefsd at its DAX cache's floor). The
+spread is the range of the five records' medians over their median:
+
+| Metric | Spread | Gate |
+|---|---:|---|
+| `guest-bench/pgbench-xfs-dax-disk/pgbench.tps` | 2.2% | 4.4% |
+| `dax-disk-sparse/*-read/elapsed_ns` | 11–19% | 22–37% |
+| `dax-disk-sparse/{64g,256g}-write/flush_ns` | 9–12% | 17–24% |
+| `dax-disk-sparse/{64g-read,64g-write,256g-read,256g-write}/boot_kernel_ns` | 4–22% | 9–44% |
+| `made_before`, `made_after`, `make_ns`, read `flush_ns` | never moved from 0 | any rise |
+| `free_drop_kib` | median 0 (samples −4.7 MiB to +364 KiB) | 1 MiB |
+| `dax-disk-sparse/*-write/elapsed_ns` | 388–3006% | ungated |
+| `dax-disk-sparse/16g-*/boot_kernel_ns`, `16g-write/flush_ns` | 27–73% | ungated |
+
+The write probe's time (64 pages written and synced) swung from 14 ms to 965 ms between runs of
+the same build, and a boot from 0.19 s to 0.81 s: both touch fresh guest memory, which a bench VM
+has from the host's shared cladefsd, under that memory pressure, not isolated as its CPUs are
+(hotbed board 17621). Those metrics stay ungated (`nightly.json`'s `ungated`, a gate past 50%
+catching nothing) until it is; set the gates again then. pgbench, steady-state work, held to 2%.
 
 ## When it finds one
 

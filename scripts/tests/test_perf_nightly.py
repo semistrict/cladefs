@@ -126,19 +126,26 @@ class Gates(unittest.TestCase):
         ]
 
     def test_gates_are_twice_the_spread_with_a_floor(self):
-        gates = perf_nightly.gates_of(self.noise((100, 110, 105)))
+        gates, _ = perf_nightly.gates_of(self.noise((100, 110, 105)))
         self.assertEqual(gates["s/c/elapsed_ns"]["pct"], 19.1)  # 2 x (10 / 105 = 9.52%), rounded up
         self.assertEqual(gates["s/c/elapsed_ns"]["noise_pct"], 9.52)
         self.assertEqual(gates["s/c/elapsed_ns"]["abs"], 20)
         self.assertNotIn("s/c/flushes", gates)
-        quiet = perf_nightly.gates_of(self.noise((100, 100, 101)))
+        quiet, _ = perf_nightly.gates_of(self.noise((100, 100, 101)))
         self.assertEqual(quiet["s/c/elapsed_ns"]["pct"], perf_nightly.FLOOR_PCT)
 
     def test_a_metric_at_zero_gets_an_absolute_gate(self):
-        gates = perf_nightly.gates_of(self.noise((100, 100, 100), made_after=(0, 0, 4096)))
+        gates, _ = perf_nightly.gates_of(self.noise((100, 100, 100), made_after=(0, 0, 4096)))
         self.assertEqual(gates["s/c/made_after"], {"pct": None, "abs": 8192, "noise_pct": None})
-        still = perf_nightly.gates_of(self.noise((100, 100, 100)))
+        still, _ = perf_nightly.gates_of(self.noise((100, 100, 100)))
         self.assertEqual(still["s/c/made_after"]["abs"], 0)
+
+    def test_a_metric_too_noisy_to_gate_is_left_ungated(self):
+        gates, ungated = perf_nightly.gates_of(self.noise((100, 150, 120)))  # 2 x 41.7% > 50%
+        self.assertNotIn("s/c/elapsed_ns", gates)
+        self.assertEqual(ungated["s/c/elapsed_ns"], {"noise_pct": 41.67})
+        _, ungated = perf_nightly.gates_of(self.noise((100, 120, 110)))  # 2 x 18.2%: gated
+        self.assertEqual(ungated, {})
 
     def test_noise_needs_enough_records_of_one_commit(self):
         with self.assertRaisesRegex(ValueError, "noise records at least"):
