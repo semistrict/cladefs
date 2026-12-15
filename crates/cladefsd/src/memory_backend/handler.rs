@@ -2517,7 +2517,7 @@ mod memory_handle {
         pub(super) blocks: Arc<BlockDevice>,
         pub(super) cell: Arc<OpenCell>,
         pub(super) embedded: Arc<EmbeddedCell>,
-        served: (),
+        _served: (),
     }
 
     impl MemoryHandle {
@@ -2532,7 +2532,7 @@ mod memory_handle {
             peer: &Peer,
         ) -> Self {
             embedded.serve_to(Arc::new(peer.clone()));
-            Self { blocks, cell, embedded, served: () }
+            Self { blocks, cell, embedded, _served: () }
         }
     }
 }
