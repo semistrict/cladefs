@@ -100,7 +100,8 @@ class ProfileParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             case = Path(tmp)
             (case / "repeat-1.log").write_text(repeat_log(16 << 30, 100))
-            (case / "repeat-2.log").write_text(profile_line(16 << 30, "write", 100) + "\n")
+            write_only = repeat_log(16 << 30, 100).split("[    0.000000] Linux version", 2)
+            (case / "repeat-2.log").write_text("[    0.000000] Linux version".join(write_only[:2]))
             with self.assertRaisesRegex(ValueError, "lack a read line"):
                 perf_nightly.profile_cases(case)
             (case / "repeat-2.log").write_text(repeat_log(64 << 30, 100))
@@ -128,6 +129,7 @@ class Gates(unittest.TestCase):
         gates = perf_nightly.gates_of(self.noise((100, 110, 105)))
         self.assertEqual(gates["s/c/elapsed_ns"]["pct"], 19.1)  # 2 x (10 / 105 = 9.52%), rounded up
         self.assertEqual(gates["s/c/elapsed_ns"]["noise_pct"], 9.52)
+        self.assertEqual(gates["s/c/elapsed_ns"]["abs"], 20)
         self.assertNotIn("s/c/flushes", gates)
         quiet = perf_nightly.gates_of(self.noise((100, 100, 101)))
         self.assertEqual(quiet["s/c/elapsed_ns"]["pct"], perf_nightly.FLOOR_PCT)
@@ -147,7 +149,7 @@ class Gates(unittest.TestCase):
 
 class Regressions(unittest.TestCase):
     GATES = {
-        "s/c/elapsed_ns": {"pct": 10.0, "abs": 0, "noise_pct": 5.0},
+        "s/c/elapsed_ns": {"pct": 10.0, "abs": 5, "noise_pct": 5.0},
         "s/c/tps": {"pct": 5.0, "abs": 0, "noise_pct": 2.5},
         "s/c/made_after": {"pct": None, "abs": 0, "noise_pct": None},
     }
@@ -177,6 +179,11 @@ class Regressions(unittest.TestCase):
     def test_a_count_that_should_stay_zero(self):
         self.assertEqual(self.found((100, 1000, 0, 1, 1), (100, 1000, 1, 1, 1)), {"made_after"})
 
+    def test_from_zero_only_past_the_noise(self):
+        # A percentage of 0 is nothing: the absolute gate, the noise's, holds.
+        self.assertEqual(self.found((0, 1000, 0, 1, 1), (5, 1000, 0, 1, 1)), set())
+        self.assertEqual(self.found((0, 1000, 0, 1, 1), (6, 1000, 0, 1, 1)), {"elapsed_ns"})
+
     def test_the_report_names_both_commits(self):
         before, after = self.pair((100, 1000, 0, 1, 1), (200, 1000, 0, 1, 1))
         after["source"]["commit"] = "b" * 40
@@ -192,6 +199,38 @@ class Regressions(unittest.TestCase):
         moved = copy.deepcopy(after)
         moved["environment"]["cpu_model"] = "Intel Xeon"
         self.assertIn("cpu_model", perf_nightly.comparable(before, moved))
+
+
+class Completeness(unittest.TestCase):
+    GROUPS = [{"cases": ["dax-disk-profile-16g", "pgbench-xfs-dax-disk"], "repeats": 1, "env": {}}]
+
+    def night(self, drop_case=None, drop_metric=None):
+        cases = []
+        for suite, name in sorted(perf_nightly.expected_cases(self.GROUPS)):
+            if name == drop_case:
+                continue
+            metrics = [{"name": m, "value": 1, "unit": "ns", "direction": "lower_is_better"}
+                       for m in ("elapsed_ns", "pgbench.tps") if m != drop_metric]
+            cases.append({"suite": suite, "name": name, "metrics": metrics})
+        return {"id": "n", "cases": cases}
+
+    def test_every_case_and_gated_metric_is_there(self):
+        gates = {"dax-disk-sparse/16g-read/elapsed_ns": {}, "guest-bench/pgbench-xfs-dax-disk/pgbench.tps": {}}
+        perf_nightly.check_complete(self.night(), self.GROUPS, gates)
+        with self.assertRaisesRegex(ValueError, "guest-bench/pgbench-xfs-dax-disk"):
+            perf_nightly.check_complete(self.night(drop_case="pgbench-xfs-dax-disk"), self.GROUPS, gates)
+        with self.assertRaisesRegex(ValueError, "16g-read/elapsed_ns"):
+            perf_nightly.check_complete(self.night(drop_metric="elapsed_ns"), self.GROUPS, gates)
+        # A gate of a case the night doesn't measure (--only) asks for nothing.
+        perf_nightly.check_complete(self.night(), self.GROUPS, {"dax-disk-sparse/64g-read/elapsed_ns": {}})
+
+    def test_a_vm_without_kernel_lines_fails_its_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp)
+            log = repeat_log(16 << 30, 100).replace("[    0.", "boot 0.")
+            (case / "repeat-1.log").write_text(log)
+            with self.assertRaisesRegex(ValueError, "no kernel console line"):
+                perf_nightly.profile_cases(case)
 
 
 class Configuration(unittest.TestCase):

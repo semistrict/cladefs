@@ -48,6 +48,10 @@ ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / "profiles" / "nightly.json"
 BOARD_TASK = 17470
 
+# What every night measures, as its record's environment.build_config says: one string, as
+# comparable() holds two nights to theirs being one (the CI run that built it is in the notes).
+BUILD_CONFIG = "CI nightly guest-build artifacts and vmlinux"
+
 # Exit statuses of `run` beyond 0 and 1: a regression past its gate that couldn't be filed as a
 # task (no `hotbed` here: board 17503), so that the schedule's run fails, showing it.
 UNFILED = 3
@@ -183,9 +187,10 @@ def profile_cases(case_dir):
         if len(windows) != 1:
             raise ValueError(f"{case_dir}: repeats of {role} disagree on the window: {sorted(windows)}")
         window = windows.pop()
-        units = dict(PROFILE_METRICS, free_drop_kib=("KiB", "lower_is_better"))
-        if all("boot_kernel_ns" in sample for sample in samples):
-            units["boot_kernel_ns"] = ("ns", "lower_is_better")
+        if not all("boot_kernel_ns" in sample for sample in samples):
+            raise ValueError(f"{case_dir}: a repeat's {role} VM has no kernel console line before its profile")
+        units = dict(PROFILE_METRICS, free_drop_kib=("KiB", "lower_is_better"),
+                     boot_kernel_ns=("ns", "lower_is_better"))
         metrics = [
             metric(name, [sample[name] for sample in samples], unit, direction)
             for name, (unit, direction) in sorted(units.items())
@@ -292,6 +297,33 @@ def make_record(run_id, commit, cases, env, command, recorded_at, notes):
     }
 
 
+def expected_cases(groups):
+    """The (suite, case) pairs a night of `groups` measures: a dax-disk-profile case's write and
+    read, a Measured case's own."""
+    expected = set()
+    for group in groups:
+        for case in group["cases"]:
+            if case.startswith("dax-disk-profile-"):
+                size = case.removeprefix("dax-disk-profile-")
+                expected |= {("dax-disk-sparse", f"{size}-write"), ("dax-disk-sparse", f"{size}-read")}
+            else:
+                expected.add(("guest-bench", case))
+    return expected
+
+
+def check_complete(record, groups, gates):
+    """Fails unless `record` has every case `groups` measure and every metric `gates` gate of
+    them: one missing would pass every comparison unseen."""
+    have = {(c["suite"], c["name"]): {m["name"] for m in c["metrics"]} for c in record["cases"]}
+    missing = sorted(f"{suite}/{case}" for suite, case in expected_cases(groups) - set(have))
+    for key in gates:
+        suite, case, name = key.split("/", 2)
+        if (suite, case) in expected_cases(groups) and name not in have.get((suite, case), ()):
+            missing.append(key)
+    if missing:
+        raise ValueError(f"{record['id']} lacks what the night measures: {', '.join(sorted(set(missing)))}")
+
+
 def check_record(record):
     errors = profiles.validate_record(record, expected_id=record["id"], ctx=record["id"])
     if errors:
@@ -305,10 +337,11 @@ def gate_key(suite, case, name):
 
 
 def gates_of(records):
-    """Gates from `records`, noise records of one commit on one host: for each metric that has a better
-    direction, NOISE_FACTOR times the spread its values showed, as a share of their median, and
-    FLOOR_PCT at least; a metric whose median is 0 gets an absolute gate instead, NOISE_FACTOR
-    times its spread (0 if it never moved: any worsening is one)."""
+    """Gates from `records`, noise records of one commit on one host: for each metric that has a
+    better direction, NOISE_FACTOR times the spread its values showed, in its unit (`abs`) and as
+    a share of their median, FLOOR_PCT at least (`pct`; none for a median of 0). A night is worse
+    past a gate when it is past both, or, the night before at 0, past `abs` (0 if the metric never
+    moved: any worsening is one)."""
     if len(records) < MIN_NOISE_RECORDS:
         raise ValueError(f"gates need {MIN_NOISE_RECORDS} noise records at least, not {len(records)}")
     commits = {record["source"]["commit"] for record in records}
@@ -328,12 +361,14 @@ def gates_of(records):
             raise ValueError(f"{key}: in {len(vs)} of {len(records)} noise records")
         median = statistics.median(vs)
         spread = max(vs) - min(vs)
+        # The absolute gate holds where a percentage can't: a night before whose value was 0.
+        tolerance = NOISE_FACTOR * spread
         if median == 0:
-            gates[key] = {"pct": None, "abs": NOISE_FACTOR * spread, "noise_pct": None}
+            gates[key] = {"pct": None, "abs": tolerance, "noise_pct": None}
         else:
             noise_pct = spread / abs(median) * 100
             pct = max(FLOOR_PCT, math.ceil(NOISE_FACTOR * noise_pct * 10) / 10)
-            gates[key] = {"pct": pct, "abs": 0, "noise_pct": round(noise_pct, 2)}
+            gates[key] = {"pct": pct, "abs": tolerance, "noise_pct": round(noise_pct, 2)}
     return gates
 
 
@@ -346,7 +381,8 @@ def comparable(base, cand):
 
 
 def regressions(base, cand, gates):
-    """The metrics of `cand` worse than `base`'s past their gates, each with its numbers."""
+    """The metrics of `cand` worse than `base`'s past their gates (gates_of), each with its
+    numbers."""
     found = []
     for row in profiles.compare_runs(base, cand)["rows"]:
         gate = gates.get(gate_key(row["suite"], row["case"], row["metric"]))
@@ -578,32 +614,28 @@ def sh(*args, check=True, **kwargs):
 class RamDisk:
     """An XFS on a loop device whose file is in a tmpfs of its own: a disk that bypasses the page
     cache (O_DIRECT, as cladefs's cells need) with nothing under it but memory. XFS, as the
-    workspace's disk and the earlier ubu1 records' were."""
+    workspace's disk and the earlier ubu1 records' were. Each step made puts its undoing on
+    `undo` (Scratch's), so that a step that fails leaves nothing behind."""
 
-    def __init__(self, work, gib):
-        self.backing = work / "ram-backing"
+    def __init__(self, work, gib, undo):
+        backing = work / "ram-backing"
         self.mount = work / "ram"
-        self.device = None
-        self.backing.mkdir(parents=True, exist_ok=True)
+        backing.mkdir(parents=True, exist_ok=True)
         self.mount.mkdir(parents=True, exist_ok=True)
-        sh("sudo", "mount", "-t", "tmpfs", "-o", f"size={gib + 1}g", "tmpfs", self.backing)
-        image = self.backing / "xfs.img"
-        sh("truncate", "-s", f"{gib}G", image)
-        sh("mkfs.xfs", "-q", "-K", image)
-        self.device = sh("sudo", "losetup", "--find", "--show", image,
-                         capture_output=True, text=True).stdout.strip()
-        sh("sudo", "mount", self.device, self.mount)
-        sh("sudo", "chown", f"{os.getuid()}:{os.getgid()}", self.mount)
-        os.chmod(self.mount, 0o755)
-
-    def close(self):
-        """Unmounts it and frees its memory: the XFS, its loop device, the tmpfs."""
-        sh("sudo", "umount", self.mount)
-        if self.device:
-            sh("sudo", "losetup", "--detach", self.device)
+        sh("sudo", "mount", "-t", "tmpfs", "-o", f"size={gib + 1}g", "tmpfs", backing)
         # Lazily: the loop device lets go of its file some time after detach returns (its release
         # is deferred), the tmpfs busy until then; its memory is freed once it has.
-        sh("sudo", "umount", "--lazy", self.backing)
+        undo.append(("unmounting the RAM disk's tmpfs", lambda: sh("sudo", "umount", "--lazy", backing)))
+        image = backing / "xfs.img"
+        sh("truncate", "-s", f"{gib}G", image)
+        sh("mkfs.xfs", "-q", "-K", image)
+        device = sh("sudo", "losetup", "--find", "--show", image,
+                    capture_output=True, text=True).stdout.strip()
+        undo.append(("detaching " + device, lambda: sh("sudo", "losetup", "--detach", device)))
+        sh("sudo", "mount", device, self.mount)
+        undo.append(("unmounting the RAM disk", lambda: sh("sudo", "umount", self.mount)))
+        sh("sudo", "chown", f"{os.getuid()}:{os.getgid()}", self.mount)
+        os.chmod(self.mount, 0o755)
 
 
 def run_groups(src, guest, ram, groups, name):
@@ -658,6 +690,44 @@ def file_task(text, record_id):
     return True
 
 
+class Scratch:
+    """What a run makes and must undo whatever happens: its worktree, its RAM disk, its work
+    directory. Each undone in turn, a failure said and passed over to undo the rest; one raised
+    only if the run itself didn't raise (the run's error is the one that matters)."""
+
+    def __init__(self, work):
+        self.work = work
+        self.undo = [("removing " + str(work), lambda: shutil.rmtree(work))]
+
+    def worktree(self, commit):
+        src = self.work / "src"
+        if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{commit}^{{commit}}"]).returncode:
+            sh("git", "-C", ROOT, "fetch", "origin", commit)
+        sh("git", "-C", ROOT, "worktree", "add", "--detach", src, commit)
+        self.undo.append(("removing the worktree",
+                          lambda: sh("git", "-C", ROOT, "worktree", "remove", "--force", src)))
+        return src
+
+    def ram_disk(self, gib):
+        ram = RamDisk(self.work, gib, self.undo)
+        return ram
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, traceback):
+        failed = []
+        for what, step in reversed(self.undo):
+            try:
+                step()
+            except Exception as failure:  # noqa: BLE001 -- said, and the rest still undone
+                print(f"perf-nightly: {what} failed: {failure}", file=sys.stderr)
+                failed.append(what)
+        if failed and error is None:
+            raise RuntimeError(f"cleaning up failed: {', '.join(failed)}")
+        return False
+
+
 def cmd_run(args):
     cfg = config()
     # A workspace VM can't yet tell it runs under --bench (hotbed board 17533): the schedule says
@@ -686,20 +756,17 @@ def cmd_run(args):
         print(f"perf-nightly: main's nightly build is still {commit}, which {previous['id']} measured")
         return 0
     work = Path(tempfile.mkdtemp(prefix="perf-nightly.", dir=args.work))
-    guest = work / "guest"
-    guest.mkdir()
-    progress(f"downloading CI run {ci_run}'s guest artifacts ({commit[:9]})", 3)
-    fetch_guest(github, artifact_id, guest)
-    src = work / "src"
-    if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{commit}^{{commit}}"]).returncode:
-        sh("git", "-C", ROOT, "fetch", "origin", commit)
-    sh("git", "-C", ROOT, "worktree", "add", "--detach", src, commit)
-    ram = RamDisk(work, cfg["ram_disk_gib"])
     records = []
     # What failed in test-e2e.sh beyond the cases, whose measurements stand: the night is
     # recorded and compared, then its run fails, saying so.
     run_failures = []
-    try:
+    with Scratch(work) as scratch:
+        guest = work / "guest"
+        guest.mkdir()
+        progress(f"downloading CI run {ci_run}'s guest artifacts ({commit[:9]})", 3)
+        fetch_guest(github, artifact_id, guest)
+        src = scratch.worktree(commit)
+        ram = scratch.ram_disk(cfg["ram_disk_gib"])
         count = args.noise or 1
         for index in range(count):
             stamp = datetime.now(timezone.utc)
@@ -719,22 +786,20 @@ def cmd_run(args):
                 run_id,
                 commit,
                 cases,
-                environment(host, f"CI nightly guest-build artifacts and vmlinux (GitHub run {ci_run})"),
+                environment(host, BUILD_CONFIG),
                 "hotbed schedule perf-nightly: scripts/perf_nightly.py run"
                 if not args.noise
                 else f"hotbed run --bench: scripts/perf_nightly.py run --noise {args.noise} --ci-run {ci_run}",
                 datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "Each metric is the median of its samples, one a repeat (dax-disk-sparse: a write VM "
-                "and a read VM each; guest-bench: pgbench's runs). Cases as profiles/nightly.json "
-                "has them, run by scripts/test-e2e.sh from a worktree of the commit, on CI's "
-                "artifacts, unjailed, results on a RAM-backed loop XFS, under hotbed --bench.",
+                f"CI's nightly run {ci_run} built it. Each metric is the median of its samples, one a repeat "
+                "(dax-disk-sparse: a write VM and a read VM each; guest-bench: pgbench's runs). Cases "
+                "as profiles/nightly.json has them, run by scripts/test-e2e.sh from a worktree of the "
+                "commit, on CI's artifacts, unjailed, results on a RAM-backed loop XFS, under hotbed "
+                "--bench.",
             )
             check_record(record)
+            check_complete(record, groups, cfg["gates"])
             records.append(record)
-    finally:
-        ram.close()
-        subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(src)], check=False)
-        shutil.rmtree(work, ignore_errors=True)
     status = report_night(args, cfg, bucket, previous, records)
     for failure in run_failures:
         print(f"perf-nightly: the cases passed, but {failure}", file=sys.stderr)

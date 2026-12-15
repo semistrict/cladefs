@@ -38,7 +38,8 @@ what says so.
   test-e2e.sh's own that fails beyond the cases (its daemons' budgets) leaves the night recorded and
   compared, then fails the run, saying what failed.
 - **Comparable nights only.** A night is compared with the newest before it only when both ran on
-  one host, CPU and build configuration; else it starts a new baseline.
+  one host and CPU, with one build configuration (CI's build, every night; which CI run built it
+  is in the record's notes); else it starts a new baseline.
 
 ## Where its records go, and why
 
@@ -56,15 +57,18 @@ series for anyone tracing a trend (`scripts/perf_nightly.py list`, `fetch`).
 
 ## Gates
 
-A metric regresses when it is worse than the night before's by more than its gate
-(`nightly.json`'s `gates`, keyed `suite/case/metric`): `pct` percent of the night before's value,
-or, for a metric whose value is 0 (a count that should stay 0), more than `abs` in its unit.
-Metrics with no gate are compared and shown, never filed.
+A metric regresses when it is worse than the night before's past its gate (`nightly.json`'s
+`gates`, keyed `suite/case/metric`): by more than `abs` in its unit and more than `pct` percent of
+the night before's value, or, that value 0, by more than `abs` alone. Metrics with no gate are
+compared and shown, never filed. A night lacking a configured case, or a gated metric of one,
+fails: a metric gone would pass every comparison unseen.
 
-The gates come from measured noise: `scripts/perf_nightly.py run --noise N` (under `--bench`)
-measures one build N times, and `scripts/perf_nightly.py gates` sets each gate to twice the spread
-of its N values (their range over their median), 3% at least. `noise_runs` names the records
-they were set from.
+The gates come from measured noise: `scripts/perf_nightly.py run --noise 1 --ci-run RUN` (under
+`--bench`, several times, apart) measures one CI build into `noise/`, and `scripts/perf_nightly.py
+gates` sets each gate from the spread of its values across those records (their range): `abs`
+twice the range, `pct` twice the range over the median, 3% at least. Its output's `noise_runs`
+and `gates` go into `nightly.json`, and the records themselves into `profiles/runs` as the gates'
+evidence (`scripts/perf_nightly.py fetch --unlinked ID...`).
 
 ## When it finds one
 
