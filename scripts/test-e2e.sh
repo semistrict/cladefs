@@ -640,7 +640,9 @@ fi
     [[ -z ${CLADEFSD_READ_TRACES:-} ]] || printf 'read_traces_dir = "%s"\n' "$CLADEFSD_READ_TRACES"
 } > "$cladefsd_toml"
 ${cladefsd_run[@]+"${cladefsd_run[@]}"} \
-env FAILPOINTS="${CLADEFS_FAILPOINTS:-}" ${cladefsd_wrap[@]+"${cladefsd_wrap[@]}"} "$cladefsd_bin" --config "$cladefsd_toml" \
+env FAILPOINTS="${CLADEFS_FAILPOINTS:-}" \
+    CLADEFSD_VERIFY_DAX_DIRTY="${CLADEFSD_VERIFY_DAX_DIRTY:-1}" \
+    ${cladefsd_wrap[@]+"${cladefsd_wrap[@]}"} "$cladefsd_bin" --config "$cladefsd_toml" \
     > "$results/$daemon_file.log" 2>&1 &
 daemon=$!
 trap 'cladefsd_peak; kill "$daemon" 2> /dev/null; cladefsd_stop; rm -r "$sockets"; [[ -z $bucket_dir ]] || rm -r "$bucket_dir"; [[ -z $cache_dir ]] || rm -r "$cache_dir"; rm -r "$disk_dir"' EXIT
@@ -727,6 +729,18 @@ if ! "$root/scripts/dax-refusals.py" "$results/$daemon_file.log" \
     > "$results/unexplained-refusals.txt"; then
     echo "the DAX window refused a guest's writes: see $results/unexplained-refusals.txt" >&2
     status=1
+fi
+# cladefs: untracked F_DISK guest DAX mutations detected by cladefsd's differential oracle
+# (VerifyDiskDax or CLADEFSD_VERIFY_DAX_DIRTY=1 on clean detach): any mutation in guest DAX RAM
+# missing from committed BlockDevice state after clean sync/umount fails the run.
+grep -F "UNTRACKED DAX MUTATION" "$results/$daemon_file.log" \
+    > "$results/untracked-dax-mutations.txt" || true
+if [[ -s $results/untracked-dax-mutations.txt ]]; then
+    echo "cladefsd detected untracked guest DAX mutations: see $results/untracked-dax-mutations.txt; the first:" >&2
+    sed -n 1p "$results/untracked-dax-mutations.txt" >&2
+    status=1
+else
+    rm "$results/untracked-dax-mutations.txt"
 fi
 # cladefs: the bucket's requests that kept failing, as the daemon logged them (TASK-314): each is
 # retried until it is answered, holding its guests' commits at the lag bound meanwhile. The run's

@@ -4945,7 +4945,8 @@ impl Vm {
             window::Change::Disk { .. } => false,
             window::Change::ResizeDisk { .. }
             | window::Change::Discard { .. }
-            | window::Change::DetachDisk => true,
+            | window::Change::DetachDisk
+            | window::Change::VerifyDiskDax { .. } => true,
             window::Change::Commit { runs, sync } => {
                 if disk.read_only || disk.failed {
                     return false;
@@ -6226,6 +6227,22 @@ impl Vm {
                 }
             }
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
+            if !peer_exited && verify_dax_dirty_enabled() {
+                match self.verify_disk_dax_scan_only(index, device, false) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(errno)) => {
+                        log::warn!("cladefsd: verify_disk_dax on detach of {device}: {errno:?}");
+                    }
+                    Err(err) => {
+                        if self.peer.has_exited() {
+                            peer_exited = true;
+                            self.gone.store(true, Ordering::Release);
+                        } else {
+                            log::warn!("cladefsd: verify_disk_dax on detach of {device}: {err}");
+                        }
+                    }
+                }
+            }
             if let (Some(disk_id), Some(worker)) = (disk_id, self.committer.as_ref()) {
                 worker.forget_disk(disk_id);
             }
@@ -6280,6 +6297,107 @@ impl Vm {
             }
         }
         Ok(Ok(()))
+    }
+
+    /// Compares every live private page in the attached `F_DISK` DAX window of `device` against
+    /// the committed `BlockDevice` state after quiescing in-flight commits, faults, and reclaim.
+    #[cfg(not(target_os = "linux"))]
+    fn verify_disk_dax(
+        &mut self,
+        _device: &str,
+        _cell: &Arc<OpenCell>,
+        _allow_mismatch: bool,
+    ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+        Ok(Err(Errno::ENOTSUP))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_disk_dax(
+        &mut self,
+        device: &str,
+        cell: &Arc<OpenCell>,
+        allow_mismatch: bool,
+    ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+        let index = match self.disk_mut(device, cell) {
+            Ok((index, _)) => index,
+            Err(errno) => return Ok(Err(errno)),
+        };
+        self.pause_commit_queue(index)?;
+        let res = self.verify_disk_dax_quiesce_and_scan(index, device, allow_mismatch);
+        self.resume_commit_queue(index);
+        res
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_disk_dax_quiesce_and_scan(
+        &mut self,
+        index: usize,
+        device: &str,
+        allow_mismatch: bool,
+    ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+        self.settle_active_reclaim()?;
+        if !self.drain_inflight_faults()? {
+            return Ok(Err(Errno::EIO));
+        }
+        self.harvest_disk_outcomes(index)?;
+        self.drain_disk(index)?;
+        self.verify_disk_dax_scan_only(index, device, allow_mismatch)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_disk_dax_scan_only(
+        &self,
+        index: usize,
+        device: &str,
+        allow_mismatch: bool,
+    ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+        let (blocks, disk_size, pending_discards, cell_id) = {
+            let Some(disk) = self.regions[index].disk() else {
+                return Ok(Err(Errno::EINVAL));
+            };
+            if disk.failed {
+                return Ok(Err(Errno::EIO));
+            }
+            (
+                disk.blocks.clone(),
+                disk.size,
+                disk.pending_discards.clone(),
+                disk.blocks.cell().cell(),
+            )
+        };
+        let base = self.regions[index].described.base_host_virt_addr;
+        let priv_runs = self.scan_materialized_private(index, disk_size)?;
+        let report = verify_disk_dax_runs(
+            &self.peer,
+            &blocks,
+            base,
+            disk_size,
+            &priv_runs,
+            &pending_discards,
+        )?;
+        if report.mismatched_pages > 0 && !allow_mismatch {
+            let detail = report.samples.first().map_or_else(String::new, |s| {
+                format!(
+                    "; first diff at disk offset {:#x} (page {:#x}, {} differing bytes on page, \
+                     live={}, committed={})",
+                    s.disk_offset,
+                    s.page_offset,
+                    s.differing_bytes,
+                    format_hex_bytes(&s.live_sample),
+                    format_hex_bytes(&s.committed_sample),
+                )
+            });
+            log::error!(
+                "cladefsd: UNTRACKED DAX MUTATION on device {device} (cell {cell_id}): {} \
+                 mismatched pages ({} bytes) out of {} scanned private pages (disk_size={:#x})\
+                 {detail}",
+                report.mismatched_pages,
+                report.mismatched_bytes,
+                report.scanned_private_pages,
+                report.disk_size,
+            );
+        }
+        Ok(Ok(report))
     }
 
     /// The region of extent device `device`'s window, if the VM has one.
@@ -8562,6 +8680,25 @@ impl Vm {
                 unit(self.discard_disk(&device, cell.as_arc(), at, len))
             }
             window::Change::DetachDisk => unit(self.detach_disk(&device, cell.as_arc())),
+            window::Change::VerifyDiskDax { allow_mismatch, report } => {
+                match self.verify_disk_dax(&device, cell.as_arc(), allow_mismatch) {
+                    Ok(Ok(verified)) => {
+                        // A closed channel means the caller stopped waiting for the report.
+                        let _ = report.send(Ok(verified));
+                        Ok(Ok(0))
+                    }
+                    Ok(Err(errno)) => {
+                        // A closed channel means the caller stopped waiting for the report.
+                        let _ = report.send(Err(errno));
+                        Ok(Err(errno))
+                    }
+                    Err(err) => {
+                        // A closed channel means the caller stopped waiting for the report.
+                        let _ = report.send(Err(Errno::EIO));
+                        Err(err)
+                    }
+                }
+            }
         };
         let (answered, ended) = match changed {
             Ok(Ok(val)) => (Ok(val), Ok(())),
@@ -15382,6 +15519,127 @@ fn verify_reclaim_candidates(
         i = j;
     }
     Ok(ReclaimVerified { clean, modified })
+}
+
+/// Maximum number of per-page mismatch samples retained by [`diff_disk_chunk`] and returned by
+/// `VerifyDiskDax`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by Linux DAX oracle and tests"))]
+const MAX_DAX_VERIFY_SAMPLES: usize = 16;
+
+/// Maximum bytes included in each sample's live/committed byte preview.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by Linux DAX oracle and tests"))]
+const MAX_DAX_SAMPLE_BYTES: usize = 16;
+
+/// Whether automatic `F_DISK` DAX differential verification on clean detach is opted in via
+/// `CLADEFSD_VERIFY_DAX_DIRTY=1` (set by `scripts/test-e2e.sh`).
+#[cfg(target_os = "linux")]
+fn verify_dax_dirty_enabled() -> bool {
+    std::env::var_os("CLADEFSD_VERIFY_DAX_DIRTY").is_some_and(|v| v == "1")
+}
+
+/// Formats `bytes` as lowercase space-less hex for `UNTRACKED DAX MUTATION` diagnostics.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by Linux DAX oracle and tests"))]
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Compares one page-aligned chunk (`live` from guest DAX RAM vs `committed` from `BlockDevice`)
+/// at `chunk_offset` page-by-page (`ps` bytes per host page) and accumulates mismatches into
+/// `report`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by Linux DAX oracle and tests"))]
+fn diff_disk_chunk(
+    chunk_offset: u64,
+    live: &[u8],
+    committed: &[u8],
+    ps: u64,
+    report: &mut window::DaxVerifyReport,
+) {
+    let page_len = ps as usize;
+    debug_assert_eq!(live.len(), committed.len());
+    debug_assert!(page_len > 0 && live.len().is_multiple_of(page_len));
+    debug_assert!(chunk_offset.is_multiple_of(ps));
+    for (page_idx, (live_page, comm_page)) in
+        live.chunks_exact(page_len).zip(committed.chunks_exact(page_len)).enumerate()
+    {
+        if live_page == comm_page {
+            continue;
+        }
+        report.mismatched_pages = report.mismatched_pages.saturating_add(1);
+        let first_diff = live_page
+            .iter()
+            .zip(comm_page.iter())
+            .position(|(a, b)| a != b)
+            .expect("unequal pages must have a differing byte");
+        let differing_bytes =
+            live_page.iter().zip(comm_page.iter()).filter(|(a, b)| a != b).count() as u32;
+        report.mismatched_bytes = report.mismatched_bytes.saturating_add(u64::from(differing_bytes));
+        if report.samples.len() < MAX_DAX_VERIFY_SAMPLES {
+            let page_offset = chunk_offset.saturating_add((page_idx as u64).saturating_mul(ps));
+            let disk_offset = page_offset.saturating_add(first_diff as u64);
+            let sample_end = first_diff.saturating_add(MAX_DAX_SAMPLE_BYTES).min(page_len);
+            report.samples.push(window::DaxMismatchSample {
+                disk_offset,
+                page_offset,
+                differing_bytes,
+                live_sample: live_page[first_diff..sample_end].to_vec(),
+                committed_sample: comm_page[first_diff..sample_end].to_vec(),
+            });
+        }
+    }
+}
+
+/// Reads every private anonymous run in `priv_runs` from the live VM process via
+/// `process_vm_readv` and compares it byte-for-byte against `blocks` (accounting for
+/// `pending_discards`).
+#[cfg(target_os = "linux")]
+fn verify_disk_dax_runs(
+    peer: &Peer,
+    blocks: &CellBlocks,
+    base: u64,
+    disk_size: u64,
+    priv_runs: &[Range<u64>],
+    pending_discards: &[Range<u64>],
+) -> Result<window::DaxVerifyReport, String> {
+    let ps = page_size();
+    let mut report = window::DaxVerifyReport { disk_size, ..Default::default() };
+    let mut live_buf = Vec::new();
+    let mut committed_buf = Vec::new();
+    for run in priv_runs {
+        let start = run.start.min(disk_size);
+        let end = run.end.min(disk_size);
+        if start >= end {
+            continue;
+        }
+        report.scanned_private_pages =
+            report.scanned_private_pages.saturating_add((end - start) / ps);
+        let mut off = start;
+        while off < end {
+            let len = (end - off).min(RECLAIM_VERIFY_CHUNK) as usize;
+            if live_buf.len() < len {
+                live_buf.resize(len, 0);
+            }
+            if committed_buf.len() < len {
+                committed_buf.resize(len, 0);
+            }
+            peer.read(base + off, &mut live_buf[..len])
+                .map_err(|err| format!("reading live DAX window at {off:#x}: {err}"))?;
+            let read = blocks
+                .read_no_fill(off, &mut committed_buf[..len])
+                .map_err(|err| format!("reading committed disk at {off:#x}: {err:#}"))?;
+            if read < len {
+                committed_buf[read..len].fill(0);
+            }
+            zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
+            diff_disk_chunk(off, &live_buf[..len], &committed_buf[..len], ps, &mut report);
+            off += len as u64;
+        }
+    }
+    Ok(report)
 }
 
 /// Sorts and merges overlapping or adjacent byte ranges in place.
