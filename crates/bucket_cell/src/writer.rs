@@ -68,6 +68,13 @@ const OWN_AT_ONCE: usize = 32;
 /// stays short.
 const STATE_EVERY: u64 = 256;
 
+/// cladefs: the longest a lazy open's first state is held back by BUGGIFY ([`Writer::first_state`],
+/// board 17464): past the ~11 s a trusted read waits out a take mid-way ([`states::read_trusted`]'s
+/// pauses) more often than not, so that a reader of the cell meanwhile, a fork of its version being
+/// made among them, finds it mid-take for good ([`Error::Raced`]), as it finds a cell whose taker
+/// died between its claim and its first state until the next take.
+const FIRST_STATE_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// cladefs: how a writer of a claim of a record of layout 39 with something to carry opens its
 /// taking (doc-33, Take steps 3-5; specs/bucket's `openLazy`). A first claim, which opened the cell
 /// at once, and a head of 38 open as they did.
@@ -137,6 +144,81 @@ struct UncountedPub {
     removed_named: BTreeSet<u64>,
 }
 
+/// cladefs: the head as the writer last swapped it, or took it ([`Held`]): changed one change at a
+/// time, under its lock, which a change holds across its requests to the bucket (a swap, a state's
+/// PUT and GET), retried until they answer; and read, as it was when the last change let go of it,
+/// without waiting for one under way (board 17463).
+///
+/// What reads the head without changing it — the versions it names, for a version made here, a
+/// fork, a relocation — is local work: it must not wait out a bucket outage behind a change
+/// retrying the whole while (board 17463: `MakeVersion` hung for as long as the bucket was down,
+/// behind a state's PUT). A read of [`HeldLock::last`] is as if made just before the change under
+/// way began, which it is concurrent with: what a read under the lock, then the change, would have
+/// found.
+struct HeldLock {
+    held: futures::lock::Mutex<Held>,
+    /// What `held` was when its lock was last let go of, having been changed.
+    last: Mutex<Arc<Held>>,
+}
+
+impl HeldLock {
+    fn new(held: Held) -> Self {
+        let last = Mutex::new(Arc::new(held.clone()));
+        Self { held: futures::lock::Mutex::new(held), last }
+    }
+
+    /// The head, to change it: one change at a time.
+    async fn lock(&self) -> HeldGuard<'_> {
+        HeldGuard { held: self.held.lock().await, last: &self.last, changed: false }
+    }
+
+    /// The head as it was when the last change let go of it, without waiting for one under way.
+    fn last(&self) -> Arc<Held> {
+        Arc::clone(&self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// [`HeldLock::last`], unless a change is under way this instant: what a simulation's
+    /// snapshot of a daemon takes, which compares the head with the bucket's copy, which such a
+    /// change may already have written (review 1172 #1).
+    #[cfg(madsim)]
+    fn settled(&self) -> Option<Arc<Held>> {
+        let _unchanging = self.held.try_lock()?;
+        Some(self.last())
+    }
+}
+
+/// [`HeldLock::lock`]'s: the head, held, which, if changed, is what [`HeldLock::last`] says once
+/// let go of, cancelled or not.
+struct HeldGuard<'a> {
+    held: futures::lock::MutexGuard<'a, Held>,
+    last: &'a Mutex<Arc<Held>>,
+    changed: bool,
+}
+
+impl std::ops::Deref for HeldGuard<'_> {
+    type Target = Held;
+
+    fn deref(&self) -> &Held {
+        &self.held
+    }
+}
+
+impl std::ops::DerefMut for HeldGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Held {
+        self.changed = true;
+        &mut self.held
+    }
+}
+
+impl Drop for HeldGuard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            let held = Arc::new(self.held.clone());
+            *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+        }
+    }
+}
+
 /// RAII guard tracking an active layout-39 state publication under `Writer::held` (board 16672).
 struct InFlightStateGuard<'a, B: Bucket>(&'a Writer<B>);
 
@@ -152,7 +234,9 @@ impl<B: Bucket> Drop for InFlightStateGuard<'_, B> {
 pub struct Body {
     /// About how many bytes it holds once read: what the budget counts.
     len: u64,
-    read: Arc<dyn Fn() -> std::io::Result<Vec<u8>> + Send + Sync>,
+    read: Arc<
+        dyn Fn() -> futures::future::BoxFuture<'static, std::io::Result<Vec<u8>>> + Send + Sync,
+    >,
 }
 
 impl Body {
@@ -161,12 +245,27 @@ impl Body {
         len: u64,
         read: impl Fn() -> std::io::Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
-        Self { len, read: Arc::new(read) }
+        let read = Arc::new(read);
+        Self {
+            len,
+            read: Arc::new(move || {
+                let read = Arc::clone(&read);
+                Box::pin(async move { read() })
+            }),
+        }
+    }
+
+    /// The bytes `read` reads asynchronously, about `len` of them.
+    pub fn new_async<F>(len: u64, read: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
+    {
+        Self { len, read: Arc::new(move || Box::pin(read())) }
     }
 
     /// Its bytes.
-    pub fn read(&self) -> std::io::Result<Vec<u8>> {
-        (self.read)()
+    pub async fn read(&self) -> std::io::Result<Vec<u8>> {
+        (self.read)().await
     }
 
     /// Approximate byte length used for upload budget accounting.
@@ -208,7 +307,7 @@ pub struct Writer<B: Bucket> {
     /// What it found taking the cell over: the head as it took it.
     taken: TakenCell,
     /// The head as it last swapped it, which its next swap is conditional on: one at a time.
-    held: futures::lock::Mutex<Held>,
+    held: HeldLock,
     inner: Mutex<Inner>,
     /// cladefs: the keys it reads and encrypts under (TASK-411.3).
     keys: Arc<Ring>,
@@ -573,7 +672,7 @@ impl<B: Bucket> Writer<B> {
             epoch,
             budget: Budget::new(Limits::UNBOUNDED),
             taken,
-            held: futures::lock::Mutex::new(held),
+            held: HeldLock::new(held),
             inner: Mutex::new(Inner {
                 state,
                 chain,
@@ -627,6 +726,11 @@ impl<B: Bucket> Writer<B> {
         let (bucket, cell) = (self.bucket.clone(), self.cell);
         let put = async move {
             failpoint!("writer::first_state");
+            // cladefs: BUGGIFY (board 17464, doc-24): the first state long after the claim, as a
+            // paused process writes it, the cell mid-take meanwhile, past a trusted read's patience.
+            if crate::buggify!(0.1) {
+                crate::buggify::hold(FIRST_STATE_HOLD).await;
+            }
             states::create(&*bucket, cell, &state).await
         };
         let put =
@@ -1161,15 +1265,16 @@ impl<B: Bucket> Writer<B> {
             } else {
                 None
             };
-            // Offload synchronous disk reads, CRC verification, and coalesced repacking onto
-            // Tokio's blocking pool so async bucket workers stay responsive for HTTP/TLS I/O and
-            // multiple segments / own-extents read in parallel (board 17253). Wrap in
-            // `without_block_in_place` because `Body::read` closures may call `host_fs::blocking`.
-            // Move `grant` and a `BlockingReadGuard` into the blocking closure and return
-            // `(res, grant, guard)` after explicitly dropping `body` inside the closure so if this
-            // future is aborted mid-read (or while queued), `body` drops first, then tuple drop
-            // order frees `res` (Vec), then `grant` (Slot), and finally `guard` (unblocking
-            // `drain_blocking_reads`).
+            // Offload disk reads, CRC verification, and coalesced repacking onto Tokio's blocking
+            // pool so async bucket workers stay responsive for HTTP/TLS I/O and multiple segments /
+            // own-extents read in parallel (board 17253). Wrap in `without_block_in_place` because
+            // `Body::read` futures may run `host_fs::blocking_async`. Move `grant` and a
+            // `BlockingReadGuard` into the blocking closure and return `(res, grant, guard)` after
+            // explicitly dropping `body` inside the closure so if this future is aborted mid-read
+            // (or while queued), `body` drops first, then tuple drop order frees `res` (Vec), then
+            // `grant` (Slot), and finally `guard` (unblocking `drain_blocking_reads`). Under
+            // MadSim (`not(all(feature = "full", not(madsim)))`), poll `body.read().await`
+            // directly so per-syscall `host_fs::aio` yield and crash-cut points fire.
             #[cfg(all(feature = "full", not(madsim)))]
             let (read_res, mut grant) = match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
@@ -1177,8 +1282,9 @@ impl<B: Bucket> Writer<B> {
                     let guard = BlockingReadGuard::enter(&self.blocking_reads);
                     match handle
                         .spawn_blocking(move || {
+                            // sync host_fs: non-madsim blocking-pool offload of `body.read()` (board 17253).
                             let res = host_fs::without_block_in_place(|| {
-                                host_fs::may_block(|| body.read())
+                                host_fs::may_block(|| futures::executor::block_on(body.read()))
                             });
                             drop(body);
                             (res, grant, guard)
@@ -1193,10 +1299,10 @@ impl<B: Bucket> Writer<B> {
                     }
                 }
                 // Outside a Tokio runtime (e.g. Shuttle or synchronous caller): read inline.
-                Err(_) => (body.read(), grant),
+                Err(_) => (body.read().await, grant),
             };
             #[cfg(not(all(feature = "full", not(madsim))))]
-            let (read_res, mut grant) = (body.read(), grant);
+            let (read_res, mut grant) = (body.read().await, grant);
             match read_res {
                 Ok(mut bytes) => {
                     // Release oversized Vec-doubling slack from repacked/encoded payloads before
@@ -1275,9 +1381,10 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// cladefs: the head as it last swapped it, or took it. Of layout 39, as its newest state
-    /// counted names it, with the segments it acknowledged since.
-    pub async fn head(&self) -> layout::Head {
-        let head = self.held.lock().await.head.clone();
+    /// counted names it, with the segments it acknowledged since. Never waits for a change of it
+    /// under way ([`HeldLock::last`]).
+    pub fn head(&self) -> layout::Head {
+        let head = self.held.last().head.clone();
         match (self.states, self.inner().state.through) {
             (true, Some(through)) => head.holding(self.epoch, through.saturating_add(1)),
             _ => head,
@@ -2107,9 +2214,10 @@ impl<B: Bucket> Writer<B> {
     /// cell, but those dropped. cladefs: of a lazy open whose first state no GET counted yet, only
     /// those its claim found named, by the newest state, acknowledged: a version cut by a segment
     /// its take walked past that state's end is uploaded only once its first state counts
-    /// (doc-33 Take step 5, review 738).
-    pub async fn versions(&self) -> Vec<layout::Version> {
-        let versions = self.held.lock().await.head.versions.clone();
+    /// (doc-33 Take step 5, review 738). Never waits for a change of the head under way, which may
+    /// be waiting out the bucket ([`HeldLock::last`], board 17463).
+    pub fn versions(&self) -> Vec<layout::Version> {
+        let versions = self.held.last().head.versions.clone();
         self.counted_of(versions)
     }
 
@@ -2122,14 +2230,18 @@ impl<B: Bucket> Writer<B> {
         versions
     }
 
-    /// cladefs: [`Writer::versions`], unless what it holds is busy this instant: what a test reads
-    /// of it without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take
-    /// step 5). Returns `(versions, settled)` where `settled` is `false` while lazy open's first
-    /// state is still settling (`uncounted`) and `versions` holds the already-counted subset
-    /// (review 1031 #5659).
+    /// cladefs: [`Writer::versions`], unless a change of its head is under way this instant, or one
+    /// cancelled left a state written but uncounted ([`UncountedPub`]): what a test reads of it
+    /// without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take step 5),
+    /// which the change may already have written to the bucket. Returns `(versions, settled)`
+    /// where `settled` is `false` while lazy open's first state is still settling (`uncounted`) and
+    /// `versions` holds the already-counted subset (review 1031 #5659).
     #[cfg(madsim)]
     pub fn try_versions(&self) -> Option<(Vec<layout::Version>, bool)> {
-        let versions = self.held.try_lock()?.head.versions.clone();
+        let versions = self.held.settled()?.head.versions.clone();
+        if self.inner().uncounted_pub.is_some() {
+            return None;
+        }
         let settled = self.uncounted().is_none();
         Some((self.counted_of(versions), settled))
     }

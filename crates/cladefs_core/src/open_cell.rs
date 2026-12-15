@@ -1340,6 +1340,12 @@ impl OpenCell {
         self.local.dir().footprint().charged()
     }
 
+    /// Lets disk metrics sample the current allotment without keeping the cell
+    /// or its footprint alive across detach.
+    pub fn disk_footprint(&self) -> std::sync::Weak<local_cell::footprint::Footprint> {
+        Arc::downgrade(self.local.dir().footprint())
+    }
+
     /// cladefs: grants the cell's guest `ceiling` bytes to hold, as `INFO`'s `used` counts them:
     /// its writes within it are never refused for room after (doc-4's `RESERVE`, board 14982).
     /// `ENOSPC` if the cell's disk, or its tenant's limits, have no room for it, the grant as it
@@ -2790,7 +2796,7 @@ impl OpenCell {
         self.at_rest(&admitted, async {
             self.within_versions(keep_last).await?;
             let id = self.commit_version(&admitted, keep_last, true).await?;
-            let named = self.versions().await.into_iter().map(|version| version.id).collect();
+            let named = self.versions().into_iter().map(|version| version.id).collect();
             #[cfg(test)]
             self.pause_before_made_version().await;
             host_cell::made_version_on(&self.host, self.cell(), id, &self.path, &named);
@@ -2827,7 +2833,7 @@ impl OpenCell {
             }
             return Ok(());
         }
-        let mut versions = self.versions().await.len();
+        let mut versions = self.versions().len();
         if versions >= most
             && let Some(uploader) = self.uploader.as_ref()
         {
@@ -2835,7 +2841,7 @@ impl OpenCell {
             // refusing a new version or fork with `EMLINK` (board 16542, review 853 #4997).
             uploader.flush_pending_drops().await;
             self.uploading()?;
-            versions = self.versions().await.len();
+            versions = self.versions().len();
         }
         if versions >= most {
             let why = format!("the cell has {versions} versions, the most it may: drop some");
@@ -2879,10 +2885,11 @@ impl OpenCell {
     }
 
     /// cladefs: the versions of the cell, oldest first: those its head names, uploaded,
-    /// then those made here that it names not yet. None without an uploader.
-    pub async fn versions(&self) -> Vec<VersionInfo> {
+    /// then those made here that it names not yet. None without an uploader. Local: it never waits
+    /// for the bucket (board 17463).
+    pub fn versions(&self) -> Vec<VersionInfo> {
         let Some(uploader) = self.uploader.as_ref() else { return Vec::new() };
-        let versions = uploader.versions().await;
+        let versions = uploader.versions();
         let uploaded = (versions.uploaded.into_iter()).map(|version| VersionInfo {
             id: version.id,
             uploaded: true,
