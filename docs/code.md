@@ -36,7 +36,7 @@ repository root.
    [OpenCell](../crates/cladefs_core/src/open_cell.rs). For WAL policy, follow
    `commit_ordered` into [local_cell](../crates/local_cell/src), especially `upload.rs` and
    `posix_wal/`. The separate upload barrier is `SyncCell` in
-   [cells.rs](../crates/cladefsd/src/cells.rs) (`sync`, `uploaded_and_detach`).
+   [cells/wal.rs](../crates/cladefsd/src/cells/wal.rs) (`sync`, `uploaded_and_detach`).
 
 The guest runs Linux XFS or ext4. Its journal and filesystem root are part of the disk's
 contents. File metadata operations stay inside that filesystem. For a runnable example see
