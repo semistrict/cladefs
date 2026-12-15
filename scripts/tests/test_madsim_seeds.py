@@ -254,9 +254,11 @@ class RunTest(unittest.TestCase):
 
         (self.dir / "known").write_text(KNOWN)
         (self.dir / "seeds").write_text("# SEED\n71 board 2934\n")
+        self.step_summary = self.dir / "step_summary"
         env = {
             "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
             "GITHUB_ACTIONS": "true",
+            "GITHUB_STEP_SUMMARY": str(self.step_summary),
         }
         for patch in (
             mock.patch.dict(os.environ, env),
@@ -321,6 +323,11 @@ class RunTest(unittest.TestCase):
                       "blocks told uploaded, lost or other: [7] of [7]: "
                       "MADSIM_TEST_SEED=2 replays it\n", said)
         self.assertIn("::error title=madsim: a new failure::seed 2:", said)
+        # In the run's summary too, where a night's run, GitHub's or hotbed's, is read (board 17468).
+        self.assertIn("madsim: 4 seeds, 1 new failures, 0 known\n"
+                      "madsim: new: seed 2: cladefs::madsim uploaded_commits_survive_attrition: "
+                      "blocks told uploaded, lost or other: [7] of [7]: "
+                      "MADSIM_TEST_SEED=2 replays it\n", self.step_summary.read_text())
 
     def test_the_first_fresh_seed_is_checked_to_replay(self):
         """Board 7583: the first fresh seed runs with MADSIM_TEST_CHECK_DETERMINISM, and its

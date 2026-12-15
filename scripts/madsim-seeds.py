@@ -355,6 +355,14 @@ def annotate(level, title, message):
         print(f"::{level} title={title}::{message}")
 
 
+def step_summary(lines):
+    """`lines` in the workflow's run's summary ($GITHUB_STEP_SUMMARY), GitHub's or hotbed's, where
+    what a night's soak found is read: its log alone said it before board 17468."""
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as out:
+            out.write("### madsim\n```\n" + "\n".join(lines) + "\n```\n")
+
+
 def summary(seeds, found):
     """What the run found, a line each, and whether it passes: no failure but known ones."""
     new = [failure for failure in found if not failure.known]
@@ -494,6 +502,7 @@ def main(argv):
         return 128 + interrupted_sig[0]
     lines, passed = summary(ran_seeds, found)
     print("\n".join(lines), file=sys.stderr)
+    step_summary(lines)
     return 0 if passed else 1
 
 
