@@ -111,11 +111,13 @@ pub fn assert_clean_disk_dax(
 }
 
 /// Binds a host-side vsock listener path `<uds>_<port>` for DAX oracle barriers.
-pub fn bind_oracle_listener(tag: &str, role: &str, port: u32) -> anyhow::Result<(PathBuf, UnixListener)> {
-    let uds = std::env::temp_dir().join(format!(
-        "cladefs-dax-oracle-{tag}-{}-{role}.vsock",
-        std::process::id()
-    ));
+pub fn bind_oracle_listener(
+    tag: &str,
+    role: &str,
+    port: u32,
+) -> anyhow::Result<(PathBuf, UnixListener)> {
+    let uds = std::env::temp_dir()
+        .join(format!("cladefs-dax-oracle-{tag}-{}-{role}.vsock", std::process::id()));
     let sock_path = format!("{}_{port}", uds.display());
     let _ = std::fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)

@@ -85,8 +85,7 @@ RUN apk add --no-cache e2fsprogs xfsprogs xfsprogs-extra util-linux
             vm.disk_window(WINDOW);
             vm.env(&CString::new(format!("{ROLE}={role}"))?);
             vm.root_image(&format!("{role}.rootfs.ext4"));
-            let (uds, listener) =
-                bind_oracle_listener(&test_setup.test_case, role, ORACLE_PORT)?;
+            let (uds, listener) = bind_oracle_listener(&test_setup.test_case, role, ORACLE_PORT)?;
             vm.vsock(&uds);
             let firecracker =
                 vm.spawn_api(root, &test_setup.test_case, role, &Vm::api_socket(role))?;
@@ -525,7 +524,12 @@ mod guest {
             let (_path, file) = prepare_clean_written_file("fallocate-zero-range", len);
             mmap_write_no_msync(&file, 0, &pattern_bytes(len, 0x41));
             fallocate(&file, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 8 * KIB + 123, 6000);
-            fallocate(&file, FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE, 2 * MIB - 8 * KIB, 24 * KIB);
+            fallocate(
+                &file,
+                FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE,
+                2 * MIB - 8 * KIB,
+                24 * KIB,
+            );
             fallocate(&file, FALLOC_FL_ZERO_RANGE, 4 * MIB + 8 * KIB, 32 * KIB);
             file.sync_all().unwrap();
             drop(file);
@@ -646,12 +650,7 @@ mod guest {
             assert_eq!(ret, 0, "FICLONE: {}", std::io::Error::last_os_error());
             drop(src);
             mmap_write_no_msync(&dst, MIB, &pattern_bytes(2 * MIB + 8 * KIB, 0xb2));
-            fallocate(
-                &dst,
-                FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                2 * MIB - 4 * KIB,
-                8 * KIB,
-            );
+            fallocate(&dst, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 2 * MIB - 4 * KIB, 8 * KIB);
             dst.sync_all().unwrap();
             drop(dst);
             sync_umount_verify(fs_kind, &mut oracle, "xfs-reflink-cow-fallocate", false);

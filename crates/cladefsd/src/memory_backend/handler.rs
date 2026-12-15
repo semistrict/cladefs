@@ -15717,11 +15717,17 @@ fn verify_reclaim_candidates(
 
 /// Maximum number of per-page mismatch samples retained by [`diff_disk_chunk`] and returned by
 /// `VerifyDiskDax`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by Linux DAX oracle and tests"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by Linux DAX oracle and tests")
+)]
 const MAX_DAX_VERIFY_SAMPLES: usize = 16;
 
 /// Maximum bytes included in each sample's live/committed byte preview.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by Linux DAX oracle and tests"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by Linux DAX oracle and tests")
+)]
 const MAX_DAX_SAMPLE_BYTES: usize = 16;
 
 /// Whether automatic `F_DISK` DAX differential verification on clean detach is opted in via
@@ -15732,7 +15738,10 @@ fn verify_dax_dirty_enabled() -> bool {
 }
 
 /// Formats `bytes` as lowercase space-less hex for `UNTRACKED DAX MUTATION` diagnostics.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by Linux DAX oracle and tests"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by Linux DAX oracle and tests")
+)]
 fn format_hex_bytes(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -15745,7 +15754,10 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
 /// Compares one page-aligned chunk (`live` from guest DAX RAM vs `committed` from `BlockDevice`)
 /// at `chunk_offset` page-by-page (`ps` bytes per host page) and accumulates mismatches into
 /// `report`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "used by Linux DAX oracle and tests"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "used by Linux DAX oracle and tests")
+)]
 fn diff_disk_chunk(
     chunk_offset: u64,
     live: &[u8],
@@ -15771,7 +15783,8 @@ fn diff_disk_chunk(
             .expect("unequal pages must have a differing byte");
         let differing_bytes =
             live_page.iter().zip(comm_page.iter()).filter(|(a, b)| a != b).count() as u32;
-        report.mismatched_bytes = report.mismatched_bytes.saturating_add(u64::from(differing_bytes));
+        report.mismatched_bytes =
+            report.mismatched_bytes.saturating_add(u64::from(differing_bytes));
         if report.samples.len() < MAX_DAX_VERIFY_SAMPLES {
             let page_offset = chunk_offset.saturating_add((page_idx as u64).saturating_mul(ps));
             let disk_offset = page_offset.saturating_add(first_diff as u64);

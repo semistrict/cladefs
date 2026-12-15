@@ -112,8 +112,7 @@ mod host {
                 vm.env(&CString::new(format!("FSX_OPS={ops}"))?);
             }
             vm.root_image(&format!("{role}.rootfs.ext4"));
-            let (uds, listener) =
-                bind_oracle_listener(&test_setup.test_case, role, ORACLE_PORT)?;
+            let (uds, listener) = bind_oracle_listener(&test_setup.test_case, role, ORACLE_PORT)?;
             vm.vsock(&uds);
             let firecracker =
                 vm.spawn_api(root, &test_setup.test_case, role, &Vm::api_socket(role))?;
@@ -277,7 +276,8 @@ OK xfs
             let zero_passed = good.replace("Passed all 3 tests", "Passed all 0 tests");
             assert!(verify_stdout(&zero_passed, "xfs").is_err());
 
-            let all_not_run = good.replace("Not run: generic/470", "Not run: generic/413 generic/470 generic/605");
+            let all_not_run = good
+                .replace("Not run: generic/470", "Not run: generic/413 generic/470 generic/605");
             assert!(verify_stdout(&all_not_run, "xfs").is_err());
         }
     }
@@ -314,19 +314,14 @@ mod guest {
         while !Path::new("/sys/block/vext0/tag").exists()
             || !Path::new("/sys/block/vext1/tag").exists()
         {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "vext0/vext1 did not appear within 30 s"
-            );
+            assert!(std::time::Instant::now() < deadline, "vext0/vext1 did not appear within 30 s");
             std::thread::sleep(Duration::from_millis(10));
         }
         let mut test_dev = None;
         let mut scratch_dev = None;
         for name in ["vext0", "vext1"] {
-            let tag = fs::read_to_string(format!("/sys/block/{name}/tag"))
-                .unwrap()
-                .trim()
-                .to_owned();
+            let tag =
+                fs::read_to_string(format!("/sys/block/{name}/tag")).unwrap().trim().to_owned();
             let dev = format!("/dev/{name}");
             match tag.as_str() {
                 "test" => test_dev = Some(dev),
@@ -372,11 +367,7 @@ mod guest {
         let ret = unsafe { libc::umount(target.as_ptr()) };
         if ret != 0 {
             let err = std::io::Error::last_os_error();
-            assert_eq!(
-                err.raw_os_error(),
-                Some(libc::EINVAL),
-                "umount {mnt}: {err}"
-            );
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "umount {mnt}: {err}");
         }
     }
 
@@ -408,7 +399,8 @@ mod guest {
                 }
                 for log_path in [path.clone(), path.with_extension("").with_extension("full")] {
                     let Ok(data) = fs::read(&log_path) else { continue };
-                    let tail = String::from_utf8_lossy(&data[data.len().saturating_sub(LOG_TAIL)..]);
+                    let tail =
+                        String::from_utf8_lossy(&data[data.len().saturating_sub(LOG_TAIL)..]);
                     eprintln!("==> {}\n{tail}", log_path.display());
                 }
             }
@@ -499,10 +491,7 @@ mod guest {
         try_umount(TEST_MNT);
 
         oracle.verify_clean(&format!("{fstyp}-xfstests-dax"));
-        assert!(
-            check_status.success(),
-            "xfstests ./check on {fstyp} failed with {check_status}"
-        );
+        assert!(check_status.success(), "xfstests ./check on {fstyp} failed with {check_status}");
 
         // Phase 2: upstream `/xfstests/ltp/fsx` exercising >2 MiB PMD extents + all fallocate
         // modes (prealloc, punch_hole, zero_range, collapse_range, insert_range, mmap, truncate).
@@ -517,20 +506,8 @@ mod guest {
         run(
             "/xfstests/ltp/fsx",
             &[
-                "-q",
-                "-N",
-                &ops,
-                "-S",
-                "1",
-                "-l",
-                "8388608",
-                "-o",
-                "3145728",
-                "-r",
-                "4096",
-                "-w",
-                "4096",
-                &pmd_file,
+                "-q", "-N", &ops, "-S", "1", "-l", "8388608", "-o", "3145728", "-r", "4096", "-w",
+                "4096", &pmd_file,
             ],
         );
         // 1-byte unaligned >2 MiB PMD-crossing fsx run.
