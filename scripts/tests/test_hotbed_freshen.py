@@ -25,6 +25,9 @@ class Freshen(unittest.TestCase):
                 # Keep a smaller test runner's memory.max out of the VM fixture.
                 read() { limit=max; }
                 bazel() {
+                    if [[ $OSTYPE == linux* ]]; then
+                        python3 -c 'import os; print("cpus", len(os.sched_getaffinity(0)))'
+                    fi
                     echo "call $*"
                     if [[ $* == *"$FAIL_ON"* ]]; then return 42; fi
                 }
@@ -51,6 +54,10 @@ class Freshen(unittest.TestCase):
                     self.assertEqual(result.returncode, code, result.stderr)
                     calls = [line.split()[1:] for line in result.stdout.splitlines()
                              if line.startswith("call ")]
+                    if hasattr(os, "sched_getaffinity"):
+                        counts = [int(line.split()[1]) for line in result.stdout.splitlines()
+                                  if line.startswith("cpus ")]
+                        self.assertEqual(counts, [min(jobs, len(os.sched_getaffinity(0)))] * len(calls))
                     self.assertEqual(sum("shutdown" in args for args in calls), 1)
                     self.assertEqual(calls[-1][-1], "shutdown")
                     startup = calls[-1][:-1]
