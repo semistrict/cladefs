@@ -52,7 +52,11 @@ async fn open_volume(
     };
     tokio::select! {
         biased;
-        _ = crate::drain::started(daemon) => anyhow::bail!("draining during volume open"),
+        // `EINTR` marks the interruption itself, which cladefsd's exit status forgives; any
+        // other error of the open is a refusal of its own, which it does not.
+        _ = crate::drain::started(daemon) => {
+            Err(anyhow::Error::new(cladefs_core::Errno::EINTR).context("draining during volume open"))
+        }
         opened = local_cell::wal_volume::WalVolume::open_with_bucket(root, Some(legacy), legacy_bucket) => opened,
     }
 }

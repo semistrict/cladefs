@@ -1154,7 +1154,27 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
         assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // A batch of the current generation right after an intact stale one: the end of
+        // the stale frame is a sector boundary like any other.
+        let mut bytes = SegmentHeader { segment_seq: 2, ..seg_hdr }.encode().to_vec();
+        bytes.extend(&frame);
+        let at = bytes.len();
+        bytes.extend(&current);
+        bytes.resize(64 << 10, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // The same batch with its header damaged, magic, WAL and sequences intact. Outside
+        // an intact stale frame a header that fails to decode may be this generation's.
+        bytes[at + 60] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("unverifiable batch header"), "{err:#}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
