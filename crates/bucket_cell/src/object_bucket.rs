@@ -4790,10 +4790,13 @@ pub(crate) mod tests {
             // A bucket's helpers retry a failure until it answers: one that never can, of a
             // channel whose tasks ended, fails the test by its bound, rather than hanging it.
             let bound = std::time::Duration::from_secs(60);
-            let later = serving.block_on(tokio::time::timeout(bound, async {
-                crate::bucket::create(&*bucket, "later", b"later".to_vec()).await.unwrap();
-                crate::bucket::get(&*bucket, "first").await.unwrap().map(|object| object.bytes)
-            }));
+            let later = serving.block_on(async {
+                let calls = async {
+                    crate::bucket::create(&*bucket, "later", b"later".to_vec()).await.unwrap();
+                    crate::bucket::get(&*bucket, "first").await.unwrap().map(|object| object.bytes)
+                };
+                tokio::time::timeout(bound, calls).await
+            });
             let read = later.unwrap_or_else(|_| panic!("{backend}: no answer once it ended"));
             assert_eq!(read.as_deref(), Some(&b"first"[..]), "{backend}");
         }
