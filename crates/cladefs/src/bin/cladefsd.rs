@@ -226,8 +226,7 @@ fn main() -> anyhow::Result<()> {
     let daemon = libcladefs::Daemon::new()?;
     let drain = cladefs::cladefsd::drain::bound_from(cfg.daemon.drain_secs);
     let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (booted, boot_outcome) = std::sync::mpsc::sync_channel(1);
-    drain_on_signals(signals, daemon.clone(), drain, stopping.clone(), boot_outcome)
+    drain_on_signals(signals, daemon.clone(), drain, stopping.clone())
         .context("handling SIGTERM, SIGINT and SIGHUP")?;
     // Start OTLP tracing if configured (TASK-258, TASK-707). Its exporter threads start after the
     // signals that drain it are blocked, as every thread but the drain's.
@@ -239,15 +238,9 @@ fn main() -> anyhow::Result<()> {
     // cladefs: its boot run on the daemon's runtime, which raises the limit of open files first
     // (libcladefs).
     let boot = futures::executor::block_on(daemon.boot(libcladefs::Config::from_config(cfg)));
-    let outcome = match &boot {
-        Ok(()) => Boot::Served,
-        Err(error) if error.errno() == Some(libcladefs::Errno::EINTR) => Boot::Interrupted,
-        Err(_) => Boot::Refused,
-    };
-    // Ignored: the receiver goes only with the signal thread, which exits the process.
-    let _ = booted.send(outcome);
-    // A signal can interrupt boot while it holds volume locks. The signal thread then owns the
-    // exit, after its drain, and fails it for a refusal boot reached on its own.
+    // A signal can interrupt boot while it holds volume locks. Once one came, the signal thread
+    // owns the exit, whose status is its drain's: boot's error, an interruption or a refusal of
+    // its own, is only logged, never returned past a drain still releasing those locks.
     match boot {
         Err(error) if stopping.load(std::sync::atomic::Ordering::Acquire) => {
             log::error!("cladefsd: boot ended while draining: {error:#}");
@@ -419,19 +412,9 @@ fn doctor(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
-/// How boot ended, which the signal thread weighs in its exit status when a signal came first.
-#[cfg(not(madsim))]
-enum Boot {
-    Served,
-    /// The drain interrupted it (`EINTR`): what SIGTERM during boot asks for.
-    Interrupted,
-    /// It failed on its own: the process fails, drained or not.
-    Refused,
-}
-
 /// Drains `daemon` on SIGTERM, as an orchestrator stops it, within `bound`, and exits
-/// (`cladefs::cladefsd::drain`, TASK-141.4): 0 once it drained, 1 past its bound or after a boot
-/// that failed on its own (board 17689); cladefs: its last
+/// (`cladefs::cladefsd::drain`, TASK-141.4): 0 once it drained, 1 past its bound, a boot
+/// it interrupted or that failed meanwhile logged by `main` (board 17689); cladefs: its last
 /// spans exported within the bound too, as much as it leaves (board 8569). cladefs: on
 /// SIGINT and SIGHUP too, whose default action ended it at once, a crash for every cell (board
 /// 8567). They are blocked in every thread but one, made here first, which waits for them
@@ -442,7 +425,6 @@ fn drain_on_signals(
     daemon: libcladefs::Daemon,
     bound: std::time::Duration,
     stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    boot: std::sync::mpsc::Receiver<Boot>,
 ) -> std::io::Result<()> {
     cladefs::signals::spawn_taking_no_signals("cladefsd signal", move || {
         // cladefs: its panic, as its drain's, aborts the daemon, which could drain no more
@@ -470,25 +452,15 @@ fn drain_on_signals(
         log::info!("cladefsd: draining, on {name}, within {}s", bound.as_secs());
         let began = std::time::Instant::now();
         let drained = futures::executor::block_on(daemon.stop(bound));
-        // Boot ends once the drain has begun, if not before: a drain interrupts what it waits on.
-        let boot = boot.recv_timeout(bound.saturating_sub(began.elapsed()));
         // cladefs: the last spans exported within what is left of the bound, never past it,
         // whatever the collector (board 8569).
         cladefs::cladefsd::otel::shutdown(bound.saturating_sub(began.elapsed()));
-        match (drained, boot) {
-            (Ok(()), Ok(Boot::Served | Boot::Interrupted)) => {
+        match drained {
+            Ok(()) => {
                 log::info!("cladefsd: drained in {:.1?}: every cell closed", began.elapsed());
                 std::process::exit(0);
             }
-            (Ok(()), Ok(Boot::Refused)) => {
-                log::error!("cladefsd: drained, but boot had failed (logged above)");
-                std::process::exit(1);
-            }
-            (Ok(()), Err(_)) => {
-                log::error!("cladefsd: drained, but boot had not ended within the bound");
-                std::process::exit(1);
-            }
-            (Err(left), _) => {
+            Err(left) => {
                 log::error!("cladefsd: {left}");
                 std::process::exit(1);
             }

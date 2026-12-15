@@ -180,7 +180,7 @@ impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
             tokio::task::yield_now().await;
             file.read_exact_at(sector.bytes_mut(), offset).await?;
             if sector.bytes().iter().all(|b| *b == 0) {
-                verify_zeroed(&file, offset, sb.segment_bytes).await?;
+                verify_tail(&file, offset, sb.segment_bytes, Tail::Zero).await?;
                 break;
             }
             let bh = BatchHeader::decode(sector.bytes())
@@ -190,7 +190,8 @@ impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
                 "unexpected WAL segment sequence or identity"
             );
             if bh.segment_seq < seq {
-                verify_recycled(&file, offset, sb.segment_bytes, sb.wal_id, seq).await?;
+                verify_tail(&file, offset, sb.segment_bytes, Tail::Recycled(sb.wal_id, seq))
+                    .await?;
                 break;
             }
             if let Some(previous) = self.batch {
@@ -225,114 +226,47 @@ impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
     }
 }
 
-const WINDOW: usize = 64 << 10;
+enum Tail {
+    Zero,
+    Recycled([u8; 16], u64),
+}
 
-// A zeroed sector ends the current generation only if nothing follows it: a zero sector can be
-// an interior hole, a batch of this generation past it.
+// A stale or zeroed sector ends the current generation, as it ends the old release's own
+// replay (`scan_segments` in 885c509). What that release would still replay past it, and so
+// what retiring here could lose, is bounded by its interior-damage check: a CRC-valid header of
+// this segment past the end. Refuse every such header, at every sector boundary, inside old
+// frames too, whose lengths prove nothing (stricter than the old check, which also wanted the
+// frame intact). A header that fails to decode the old release takes for a torn tail, never
+// replays, and stale payload can spell the magic (a tenant ID), so it is passed over.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-async fn verify_zeroed(file: &aio::File, mut offset: u64, end: u64) -> Result<()> {
-    let mut buf = Buffer::new(WINDOW);
+async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) -> Result<()> {
+    let mut buf = Buffer::new(64 << 10);
     while offset < end {
         tokio::task::yield_now().await;
-        let take = usize::try_from(end.saturating_sub(offset).min(WINDOW as u64))?;
+        let take = usize::try_from(end.saturating_sub(offset).min(buf.bytes().len() as u64))?;
         let bytes = buf.bytes_mut().get_mut(..take).context("tail bounds")?;
         file.read_exact_at(bytes, offset).await?;
-        ensure!(
-            bytes.iter().all(|&b| b == 0),
-            "legacy WAL segment has non-zero bytes past zeroed header at {offset}"
-        );
+        match tail {
+            Tail::Zero => ensure!(
+                bytes.iter().all(|&b| b == 0),
+                "legacy WAL segment has non-zero bytes past zeroed header at {offset}"
+            ),
+            Tail::Recycled(id, seq) => {
+                for sector in bytes.chunks_exact(SECTOR_SIZE) {
+                    if sector.starts_with(&BATCH_MAGIC)
+                        && let Ok(header) = BatchHeader::decode(sector)
+                    {
+                        ensure!(
+                            header.wal_id == id && header.segment_seq < seq,
+                            "unexpected batch in recycled tail of legacy WAL segment {seq}"
+                        );
+                    }
+                }
+            }
+        }
         offset = offset.saturating_add(take as u64);
     }
     Ok(())
-}
-
-// Past the current generation's last batch lie older generations' bytes, which can hide a
-// batch of this one past a hole just as a zeroed sector can. Probe every sector boundary but
-// those inside a stale frame whose CRCs prove its bytes its own: stale payload can spell the
-// magic even at a boundary (a tenant ID), yet no sector written later fits a CRC-valid frame.
-// Anywhere else a sector spelling the magic must decode as an older batch of this WAL. A
-// damaged header there may be this generation's, so it is refused, never passed over.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-async fn verify_recycled(
-    file: &aio::File,
-    mut offset: u64,
-    end: u64,
-    wal_id: [u8; 16],
-    seq: u64,
-) -> Result<()> {
-    let mut window = Window { buf: Buffer::new(WINDOW), start: 0, len: 0 };
-    while offset < end {
-        let sector = window.sector(file, offset, end).await?;
-        if !sector.starts_with(&BATCH_MAGIC) {
-            offset = offset.checked_add(SECTOR_SIZE as u64).context("tail offset")?;
-            continue;
-        }
-        let header = BatchHeader::decode(sector).with_context(|| {
-            format!(
-                "unverifiable batch header at {offset} in recycled tail of legacy WAL segment {seq}"
-            )
-        })?;
-        ensure!(
-            header.wal_id == wal_id && header.segment_seq < seq,
-            "unexpected batch at {offset} in recycled tail of legacy WAL segment {seq}"
-        );
-        offset = match intact_frame_end(file, offset, end, &header).await? {
-            Some(frame_end) => frame_end,
-            None => offset.checked_add(SECTOR_SIZE as u64).context("tail offset")?,
-        };
-    }
-    Ok(())
-}
-
-// The end of the stale frame `header` starts at `offset`, if its bytes are all its own.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-async fn intact_frame_end(
-    file: &aio::File,
-    offset: u64,
-    end: u64,
-    header: &BatchHeader,
-) -> Result<Option<u64>> {
-    // An impossible length is a broken stale frame, whose sectors the caller probes one by one.
-    let Ok(size) = header.frame_bytes() else { return Ok(None) };
-    let Some(frame_end) = offset.checked_add(size as u64).filter(|&e| e <= end) else {
-        return Ok(None);
-    };
-    tokio::task::yield_now().await;
-    let mut frame = Buffer::new(size);
-    file.read_exact_at(frame.bytes_mut(), offset).await?;
-    // A CRC mismatch is a stale frame partly overwritten: probe its sectors too.
-    let intact = decode_batch_frame(frame.bytes()).is_ok_and(|(decoded, ..)| decoded == *header);
-    Ok(intact.then_some(frame_end))
-}
-
-// Sector reads of a tail, a window at a time.
-struct Window {
-    buf: Buffer,
-    start: u64,
-    len: usize,
-}
-
-impl Window {
-    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-    async fn sector(&mut self, file: &aio::File, offset: u64, end: u64) -> Result<&[u8]> {
-        let within = offset
-            .checked_sub(self.start)
-            .and_then(|at| usize::try_from(at).ok())
-            .filter(|&at| at.checked_add(SECTOR_SIZE).is_some_and(|e| e <= self.len));
-        let at = match within {
-            Some(at) => at,
-            None => {
-                tokio::task::yield_now().await;
-                let take = usize::try_from(end.saturating_sub(offset).min(WINDOW as u64))?;
-                ensure!(take >= SECTOR_SIZE, "partial sector at {offset} in legacy WAL tail");
-                let bytes = self.buf.bytes_mut().get_mut(..take).context("tail bounds")?;
-                file.read_exact_at(bytes, offset).await?;
-                (self.start, self.len) = (offset, take);
-                0
-            }
-        };
-        self.buf.bytes().get(at..).and_then(|b| b.get(..SECTOR_SIZE)).context("tail sector")
-    }
 }
 
 pub(super) async fn verify_and_retire(

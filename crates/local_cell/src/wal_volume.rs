@@ -1168,12 +1168,12 @@ mod tests {
         assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
-        // The same batch with its header damaged, magic, WAL and sequences intact. Outside
-        // an intact stale frame a header that fails to decode may be this generation's.
+        // The same batch with its header damaged, magic, WAL and sequences intact: the old
+        // release takes it for a torn tail and never replays it, so neither is it refused
+        // here (`verify_tail`). With no batch of this generation the ring stays in place.
         bytes[at + 60] ^= 1;
         std::fs::write(&path, &bytes).unwrap();
-        let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
-        assert!(format!("{err:#}").contains("unverifiable batch header"), "{err:#}");
+        WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap().shutdown().await;
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
