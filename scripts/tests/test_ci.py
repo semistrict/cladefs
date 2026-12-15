@@ -142,7 +142,9 @@ class Ci(unittest.TestCase):
             "crates/local_cell/src/uploads.rs",
             "crates/local_cell/src/pages.rs",
             "crates/bucket_cell/src/faults.rs",
+            "crates/bucket_cell/src/host_disk.rs",
             "crates/cladefsd/src/cells.rs",
+            "crates/cladefsd/src/tests.rs",
             "crates/cladefsd/src/tests/soak.rs",
         ):
             self.assertTrue(CI_MATRIX.compute("pull_request", [soaked])["run_soak"], soaked)
@@ -150,7 +152,8 @@ class Ci(unittest.TestCase):
             "crates/local_cell/src/sim/world.rs",
             "crates/libmachine/src/agent.rs",
             "crates/cladefsd/src/tests/transient.rs",
-            "crates/cladefsd/src/mutants.sh",
+            # Matched by the group, dropped as no code (NON_CODE_IN_CRATES).
+            "crates/local_cell/src/upload/NOTES.md",
         ):
             self.assertFalse(CI_MATRIX.compute("pull_request", [unsoaked])["run_soak"], unsoaked)
 
