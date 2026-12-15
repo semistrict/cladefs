@@ -1298,8 +1298,10 @@ fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
     let released = Mutex::new(released);
     fail::cfg_callback("version::record", move || {
         let _ = reached.send(());
+        // Held until released, or until the test fails and drops its sender: never a deadline of
+        // its own, which a slow host would turn into a panic inside the fork's making.
         tokio::task::block_in_place(|| {
-            released.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap()
+            let _ = released.lock().unwrap().recv();
         });
     })
     .unwrap();
@@ -1329,11 +1331,19 @@ fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
     assert!(parent.mid_take(), "the parent is left mid-take");
     fail::remove("version::record");
     release.send(()).unwrap();
+    let head_of = || control(bucket_cell::head::get(&*bucket, child)).unwrap();
+    // Its head made, being made, so that its ending below is the deletion's, not a head never
+    // written yet (hotbed review 1185).
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()) {
+        assert!(std::time::Instant::now() < until, "the fork's head was never made, being made");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // Deleted by its caller while its protocol waits the parent's take out.
     control(cells::delete(daemon, child_path)).unwrap();
-    let ended = || {
-        control(bucket_cell::head::get(&*bucket, child)).unwrap().is_none_or(|head| head.deleted())
-    };
+    let ended = || head_of().is_none_or(|head| head.deleted());
+    // A bound, wall-clock as this test's host is: with the protocol ending at its next pause (at
+    // most 5 s apart) it ends in seconds; without it, never (Sashiko review of 41f8668d58).
     let until = std::time::Instant::now() + Duration::from_secs(90);
     while !ended() {
         assert!(
