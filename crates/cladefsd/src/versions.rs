@@ -451,6 +451,10 @@ impl Reference {
             let lost = failed(format!("BUGGIFY: reader reference {key}'s answer lost"));
             return Err(Unpublished { error: lost, passing: true });
         }
+        fail::fail_point!("versions::answer_lost", answered.is_ok(), |_| {
+            let lost = failed(format!("reader reference {key}'s answer lost (failpoint)"));
+            Err(Unpublished { error: lost, passing: true })
+        });
         match answered {
             Ok(()) => {}
             // An answer the store didn't give may come after the PUT landed: found there, it is as
@@ -670,6 +674,44 @@ mod tests {
             bucket_cell::collector::collect_cell(&*bucket, parent, 77).await.unwrap();
             assert!(bucket::head(&*bucket, &key).await.unwrap().is_none());
         });
+    }
+
+    /// Board 17528: a publication whose reference's PUT landed, its answer lost and the HEAD that
+    /// would confirm it failing too, withdraws that reference as it is let go of, at once, not at
+    /// the next scan: left standing, it may stand over an origin a pass collected before it
+    /// landed, every pass of the cell refusing it. The open's next try publishes a fresh reference
+    /// and succeeds. The simulation reaches the stale reference's harm only by luck (once in 248
+    /// runs of its fork and collector workloads with the withdrawal taken out).
+    #[test]
+    fn a_lost_answer_is_withdrawn_and_tried_again() {
+        let scenario = fail::FailScenario::setup();
+        crate::tests::host();
+        let daemon = Daemon::process();
+        fail::cfg("versions::answer_lost", "1*return").unwrap();
+        daemon.block_on(async {
+            let bucket = daemon_bucket_on(daemon).unwrap();
+            let generation = daemon.versions.initialize(daemon).await.unwrap();
+            let held = generation.acquire().await.unwrap();
+            let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
+            let origin = Origin { parent, at: 42, epoch: 1 };
+            let publishing = Reference::publish_retrying(daemon, &bucket, &held, origin);
+            let reference = publishing.await.unwrap();
+            let kept = layout::ephemeral_reference(parent, 42, held.incarnation, reference.id);
+            // The first try's reference landed: withdrawn, the second's alone stands.
+            let withdrawn = async {
+                loop {
+                    let listed = bucket::list(&*bucket, &layout::origin(parent, 42)).await.unwrap();
+                    if listed.iter().all(|meta| meta.key == kept) {
+                        return listed.len();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            let left = tokio::time::timeout(Duration::from_secs(5), withdrawn).await;
+            assert_eq!(left.ok(), Some(1), "the lost answer's reference stood, or none was kept");
+            drop(reference);
+        });
+        scenario.teardown();
     }
 
     /// Board 17528: a reference let go of past the bound on releases at once ([`RELEASES_AT_ONCE`],
