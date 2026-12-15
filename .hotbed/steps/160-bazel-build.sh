@@ -21,12 +21,13 @@ trap '"${bazel_cmd[@]}" shutdown' EXIT
 
 # Gazelle runs the Go compiler during repository setup, outside --jobs.
 # Finish that cold bootstrap before the Rust repositories compete for I/O
-# (board 17781). Both builds still share the default configuration and JVM.
-"${bazel_cmd[@]}" build --jobs="$jobs" //go/...
+# (board 17781). Analyze only the client since daemon_test builds cladefsd.
+"${bazel_cmd[@]}" build --jobs="$jobs" --nobuild //go/cladefsd/v1:cladefsdv1
 "${bazel_cmd[@]}" build --jobs="$jobs" \
   //vendor:sashiko_opt \
   //:release_bins \
   //crates/... \
+  //go/... \
   //guest/tests/... \
   //scripts/tests:all
 # Exercise the optimized tlx checker on the smallest model.
