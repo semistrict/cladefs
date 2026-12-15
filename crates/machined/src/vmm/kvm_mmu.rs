@@ -163,21 +163,23 @@ fn sysfs_param(module: &str, name: &str) -> std::io::Result<Option<String>> {
 mod tests {
     use super::*;
 
+    type Param = (&'static str, &'static str, &'static str);
+
     /// A host whose KVM parameters are `params` (`module`, `name`, value).
     fn kvm(
-        params: &'static [(&str, &str, &str)],
+        params: &'static [Param],
     ) -> Kvm<impl Fn(&str, &str) -> std::io::Result<Option<String>>> {
         Kvm(move |module: &str, name: &str| {
             Ok(params.iter().find(|p| p.0 == module && p.1 == name).map(|p| p.2.to_owned()))
         })
     }
 
-    const EAGER: &[(&str, &str, &str)] = &[("kvm", "tdp_mmu", "N\n"), ("kvm_amd", "npt", "1\n")];
-    const LAZY: &[(&str, &str, &str)] = &[("kvm", "tdp_mmu", "Y\n"), ("kvm_amd", "npt", "1\n")];
+    const EAGER: &[Param] = &[("kvm", "tdp_mmu", "N\n"), ("kvm_amd", "npt", "1\n")];
+    const LAZY: &[Param] = &[("kvm", "tdp_mmu", "Y\n"), ("kvm_amd", "npt", "1\n")];
 
     #[test]
     fn eager_rmaps_follow_the_tdp_mmu() {
-        let cases: &[(&'static [(&str, &str, &str)], bool)] = &[
+        let cases: &[(&'static [Param], bool)] = &[
             (LAZY, false),
             (&[("kvm", "tdp_mmu", "Y\n"), ("kvm_intel", "ept", "Y\n")], false),
             (EAGER, true),
