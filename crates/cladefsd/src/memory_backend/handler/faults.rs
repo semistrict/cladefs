@@ -54,9 +54,9 @@ impl Vm {
 
     /// Its userfaultfd, which a VM process filled lazily has.
     #[cfg(target_os = "linux")]
-    pub(super) fn uffd(&self) -> &Uffd {
+    pub(super) fn uffd(&self) -> &dyn Userfaultfd {
         match &self.filling {
-            Filling::Faults(uffd) => uffd,
+            Filling::Faults(uffd) => &**uffd,
             Filling::Eager => unreachable!("a userfaultfd's call for a VM process with none"),
         }
     }
@@ -476,7 +476,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn install_with(
         &self,
-        uffd: &Uffd,
+        uffd: &dyn Userfaultfd,
         index: usize,
         offset: u64,
         len: u64,
@@ -488,7 +488,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn install_with_wp(
         &self,
-        uffd: &Uffd,
+        uffd: &dyn Userfaultfd,
         index: usize,
         offset: u64,
         len: u64,
@@ -504,7 +504,7 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn install_inner(
         &self,
-        uffd: &Uffd,
+        uffd: &dyn Userfaultfd,
         index: usize,
         offset: u64,
         len: u64,

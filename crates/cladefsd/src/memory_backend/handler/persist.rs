@@ -235,7 +235,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn resolve_persist_fault(
         &self,
-        uffd: &Uffd,
+        uffd: &dyn Userfaultfd,
         fault: Fault,
         clean_ram_blocks: &mut Option<Arc<BlockDevice>>,
         materialized_nodes: &mut Vec<(usize, u64, Range<u64>)>,
@@ -439,7 +439,7 @@ impl Vm {
             let mut faulted: Result<(), String> = Ok(());
             let mut fatal: Option<String> = None;
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
-            let abort_scan = |uffd: &mut Option<Uffd>, fault_addr: Option<u64>| {
+            let abort_scan = |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                 abort.store(true, Ordering::Release);
                 // Unregister all UFFD ranges BEFORE closing our duplicate fd so the kernel wakes
                 // any `process_vm_readv` sleeping in `handle_userfault` even when the VM process
