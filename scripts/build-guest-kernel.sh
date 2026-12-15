@@ -87,12 +87,14 @@ commit() {
     series=$(sed -n '/^diff --git /q; /^# /d; p' "$patch" | kgit commit-tree "$tree" -p "$series")
 }
 commit 0003-virtio-extent.patch drivers/virtio_extent include/linux/virtio_extent.h
-commit 0010-dax-read-replaces-no-entry-naming-its-page.patch
 commit 0011-dax-a-folio-put-for-good-keeps-no-share-count.patch
 commit 0014-fs-rotate-inodes-whose-page-cache-could-not-be-dropped.patch
 commit 0015-fs-dont-lose-inodes-another-lru-walker-is-isolating.patch
 commit 0016-dax-ops-flush-hook.patch
 commit 0017-dax-flush-dirty-entries-before-layout-break-delete.patch
+commit 0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch
+commit 0019-dax-revert-cow-entry-on-fault-failure.patch
+commit 0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch
