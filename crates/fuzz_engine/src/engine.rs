@@ -185,7 +185,7 @@ where
             config.name,
             replay.len()
         );
-        let _heap = HeapGuard::enter(config.heap_limit_bytes);
+        let _heap = HeapGuard::enter(config.heap_limit_bytes, &replay);
         target(&replay);
         return FuzzStats {
             executions: 1,
@@ -379,7 +379,7 @@ where
     F: FnMut(&[u8]),
 {
     let result = {
-        let _heap = HeapGuard::enter(config.heap_limit_bytes);
+        let _heap = HeapGuard::enter(config.heap_limit_bytes, input);
         catch_unwind(AssertUnwindSafe(|| target(input)))
     };
     if let Err(payload) = result {
@@ -400,7 +400,7 @@ where
 {
     let cmp_guard = CmpLogGuard::start();
     let result = {
-        let _heap = HeapGuard::enter(config.heap_limit_bytes);
+        let _heap = HeapGuard::enter(config.heap_limit_bytes, input);
         catch_unwind(AssertUnwindSafe(|| target(input)))
     };
     let cmps = cmp_guard.finish();
@@ -498,7 +498,7 @@ fn panics<F>(config: &FuzzConfig, target: &mut F, input: &[u8]) -> bool
 where
     F: FnMut(&[u8]),
 {
-    let _heap = HeapGuard::enter(config.heap_limit_bytes);
+    let _heap = HeapGuard::enter(config.heap_limit_bytes, input);
     catch_unwind(AssertUnwindSafe(|| target(input))).is_err()
 }
 
