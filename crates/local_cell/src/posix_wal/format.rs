@@ -451,7 +451,10 @@ impl BatchHeader {
     /// Whether `bytes` begin with a batch header written whole, whatever its fields say: the
     /// magic, and a CRC32C over the header that matches. Payload can spell the magic; it does
     /// not also carry a matching CRC, so a header this build cannot [`decode`](Self::decode)
-    /// (an unknown version or flag) is told from stale bytes and refused by name.
+    /// (an unknown version or flag) is told from stale bytes and refused by name. Not proof:
+    /// an entry whose tenant ID spells the magic at a sector boundary, and whose random salt
+    /// then lands on the CRC of the bytes before it (2^-32), passes too. Its header then
+    /// fails to decode, and the caller fails closed on it rather than skip a real one.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn written_whole(bytes: &[u8]) -> bool {
         let (Some(covered), Some(stored)) =

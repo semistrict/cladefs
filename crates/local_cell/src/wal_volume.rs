@@ -1185,7 +1185,17 @@ mod tests {
         bytes[at + 60..at + 64].copy_from_slice(&crc.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
         let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
-        assert!(format!("{err:#}").contains("batch header in recycled tail"), "{err:#}");
+        let refused = err.chain().find_map(|cause| match cause.downcast_ref() {
+            Some(crate::posix_wal::format::FormatError::UnsupportedVersion(refused)) => {
+                Some(*refused)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            refused,
+            Some(formats::Refused { format: crate::posix_wal::format::FORMAT, found: u32::MAX }),
+            "{err:#}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
 
         // A batch of this generation nested in the ciphertext of an intact stale frame, at a
