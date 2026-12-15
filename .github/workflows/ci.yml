@@ -21,22 +21,30 @@
 #   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
 #   on PRs.
 # - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
-#   full macos workspace/guest, full 200-seed madsim + rule searches) run on push to main /
-#   workflow_dispatch; macos (madsim/shuttle) and 2,000-seed madsim soak run in nightly.yml; 30m
+#   full macos workspace/guest, full 200-seed madsim + rule searches) run on push to main,
+#   workflow_dispatch and nightly (`schedule`), as does every other job here; macos (madsim/shuttle) and 2,000-seed madsim soak run in nightly.yml; 30m
 #   soak runs in hunt.yml.
 name: CI
 
+# Nightly, every check a pull request's and a push's run, in full, on main as it is (the user,
+# 2026-12-15): a quiet day pushes nothing, and what rots without a push (a runner image's sources,
+# a toolchain's download, a flaky test, fresh seeds) still shows within a day. Before Hunt (03:00)
+# and Nightly (06:00), whose runners it would otherwise queue behind.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '30 0 * * *'
   workflow_dispatch:
 
 # cladefs: on main, one run at a time going to its end so a stream of pushes never cancels slow
 # jobs before they finish (board 16231); on pull requests, cancel superseded pushes immediately so
-# obsolete commits don't burn runners and queue newer pushes behind them.
+# obsolete commits don't burn runners and queue newer pushes behind them. The nightly run has a
+# group of its own: in main's, a push queued behind it would replace it, as a group keeps one
+# pending run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # cladefs: the token reads the repository and nothing more (board 8603), as no job writes to it (firecracker-forward's gh
@@ -97,8 +105,9 @@ jobs:
           echo "BEFORE=$BEFORE" >> "$GITHUB_ENV"
           echo "AFTER=$AFTER" >> "$GITHUB_ENV"
 
+          # A whole-tree run (workflow_dispatch, schedule) brings no commits to compare.
           fc_moved=()
-          if [[ $EVENT_NAME != workflow_dispatch &&
+          if [[ $EVENT_NAME =~ ^(push|pull_request)$ &&
                 $(git rev-parse "$BEFORE:vendor/firecracker") != $(git rev-parse "$AFTER:vendor/firecracker") ]]; then
             fc_moved=(--firecracker-moved)
           fi
@@ -115,12 +124,12 @@ jobs:
       # invariant dropped) says why in a 'Weakens-tests:' line (scripts/test-weakening.py,
       # TASK-444.9).
       - name: Commits that weaken checks say why
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
         run: scripts/test-weakening.py "$BEFORE..$AFTER"
       # Frozen formats (doc-28): a corpus case changed or gone, or a family's oldest raised,
       # names the user's agreement in a 'Breaks-format:' line (scripts/format-freeze.py).
       - name: Commits that break frozen formats name the user's agreement
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
         run: scripts/format-freeze.py "$BEFORE..$AFTER"
       # Refuses a vendor/firecracker that moves back or sideways (TASK-166).
       - name: vendor/firecracker is ahead of the base's

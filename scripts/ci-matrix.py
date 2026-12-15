@@ -9,7 +9,7 @@ object-stores, guide, Cloudflare Worker (`workers/cladefs-gc`), and musl-release
 test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on macOS). Only
 `deny`, `firecracker-lock`, and `firecracker-series` stay outside Bazel.
 
-On `push` (main) and `workflow_dispatch`, every Linux part (full 2-way workspace, unified clippy,
+On `push` (main), `workflow_dispatch` and `schedule` (nightly), every Linux part (full 2-way workspace, unified clippy,
 sim, 200-seed madsim + rule searches, shuttle, scripts with Coccinelle, guest, go, firecracker,
 worker), full macOS suite (workspace + guest), object-stores, soak, and musl-release run in full.
 
@@ -177,6 +177,10 @@ def linux_entry(name, parts, **overrides):
     return entry
 
 
+# Runs of the whole tree as it is, with no commits to compare: by hand and nightly.
+WHOLE_TREE_EVENTS = ("workflow_dispatch", "schedule")
+
+
 def compute(event, files, *, firecracker_moved=False):
     full = event != "pull_request"
 
@@ -301,7 +305,7 @@ def compute(event, files, *, firecracker_moved=False):
         or (event == "pull_request" and matches_any(files, "proto_compat"))
     )
     run_firecracker_series = (
-        event == "workflow_dispatch"
+        event in WHOLE_TREE_EVENTS
         or firecracker_moved
         or (event == "pull_request" and matches_any(files, "firecracker_series"))
     )
