@@ -6264,29 +6264,12 @@ impl Vm {
                 }
             }
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
-            if !peer_exited && verify_dax_dirty_enabled() {
-                match self.verify_disk_dax_scan_serving_faults(index, device, false) {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(errno)) => {
-                        if self.peer.has_exited() {
-                            peer_exited = true;
-                            self.gone.store(true, Ordering::Release);
-                        } else {
-                            log::error!(
-                                "cladefsd: DAX VERIFY ERROR on detach of {device}: {errno:?}"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        if self.peer.has_exited() {
-                            peer_exited = true;
-                            self.gone.store(true, Ordering::Release);
-                        } else {
-                            log::error!("cladefsd: DAX VERIFY ERROR on detach of {device}: {err}");
-                        }
-                    }
-                }
-            }
+            // Nothing here reads the window's pages to judge them: a detach is the VM process
+            // letting go of its cell (its connection closed: `release_cell`, or its VMM tearing
+            // down), after which its window is its own, to unmap or reuse as it likes, unordered
+            // with this detach, and its unsynced stores its own to lose. Only a VM held still by
+            // whoever asks is verified (`Change::VerifyDiskDax`, its harness pausing the VM; board
+            // 17613, where a verify here read a window its exiting VMM was unmapping).
             if let (Some(disk_id), Some(worker)) = (disk_id, self.committer.as_ref()) {
                 worker.forget_disk(disk_id);
             }
@@ -15762,13 +15745,6 @@ const MAX_DAX_VERIFY_SAMPLES: usize = 16;
     allow(dead_code, reason = "used by Linux DAX oracle and tests")
 )]
 const MAX_DAX_SAMPLE_BYTES: usize = 16;
-
-/// Whether automatic `F_DISK` DAX differential verification on clean detach is opted in via
-/// `CLADEFSD_VERIFY_DAX_DIRTY=1` (set by `scripts/test-e2e.sh`).
-#[cfg(target_os = "linux")]
-fn verify_dax_dirty_enabled() -> bool {
-    std::env::var_os("CLADEFSD_VERIFY_DAX_DIRTY").is_some_and(|v| v == "1")
-}
 
 /// Formats `bytes` as lowercase space-less hex for `UNTRACKED DAX MUTATION` diagnostics.
 #[cfg_attr(
