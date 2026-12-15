@@ -29,8 +29,10 @@
 # objects a day old (each run leaves its prefix); and GCS credentials as object_store reads them:
 # GOOGLE_SERVICE_ACCOUNT_KEY (a service account's key, its JSON), or GOOGLE_APPLICATION_CREDENTIALS
 # or GOOGLE_SERVICE_ACCOUNT (a key file's path, outside /tmp: part 1's test runs in Bazel's
-# sandbox, whose /tmp is a fresh one of its own). CLADEFS_GCS_BUDGET_VMS is how many VMs part 2
-# boots (default 8).
+# sandbox, whose /tmp is a fresh one of its own). GOOGLE_ZONAL says whether the bucket is zonal
+# (default false: a regional bucket, as gs://echophase-cladefs-gcs-budgets is), in place of asking
+# Cloud Storage, which needs storage.buckets.get, a right the key's objects-only account lacks
+# (docs/operating.md). CLADEFS_GCS_BUDGET_VMS is how many VMs part 2 boots (default 8).
 #
 # The schedule (hotbed skills get hotbed-schedules), the key passed as the run's environment, which
 # `hotbed schedule show` prints as it is (hotbed has no secret store for schedules): so the key is
@@ -55,6 +57,9 @@ for name in "${credentials[@]}"; do
 done
 (( ${#given[@]} > 0 )) ||
     { echo "no GCS credentials: set one of ${credentials[*]}" >&2; exit 2; }
+export GOOGLE_ZONAL=${GOOGLE_ZONAL:-false}
+[[ $GOOGLE_ZONAL == true || $GOOGLE_ZONAL == false ]] ||
+    { echo "GOOGLE_ZONAL is true or false: $GOOGLE_ZONAL" >&2; exit 2; }
 vms=${CLADEFS_GCS_BUDGET_VMS:-8}
 [[ $vms =~ ^[1-9][0-9]*$ ]] || { echo "CLADEFS_GCS_BUDGET_VMS is a count" >&2; exit 2; }
 results=${1:-$(mktemp -d)}
@@ -67,7 +72,7 @@ echo "gcs-budgets: run $run, in $prefix; results in $results" >&2
 status=0
 
 # 1. The control RPCs' budgets, a daemon of the test's process on the bucket.
-test_env=(--test_env=CLADEFS_BUDGET_BUCKET="$prefix/rpcs")
+test_env=(--test_env=CLADEFS_BUDGET_BUCKET="$prefix/rpcs" --test_env=GOOGLE_ZONAL)
 for name in "${given[@]}"; do test_env+=("--test_env=$name"); done
 (cd "$repo" && CLADEFS_BUDGET_BUCKET="$prefix/rpcs" bazel test //crates/cladefs:latency_budget_test \
     "${test_env[@]}" --test_output=all --cache_test_results=no) || status=1

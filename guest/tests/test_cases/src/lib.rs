@@ -677,6 +677,8 @@ mod tests {
         assert_eq!(
             linux_only,
             [
+                ("cells-per-host-dax", LINUX_ONLY_HOST_MEASURES),
+                ("cells-per-host-dax-zygote", LINUX_ONLY_HOST_MEASURES),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
