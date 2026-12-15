@@ -410,10 +410,10 @@ impl ArenaState {
             self.relief.exhausted = false;
             self.relief.backoff.clear();
         }
+        let room = run.pages == self.pps && self.within_cap(0);
         let slot = &mut self.slots[run.slab as usize];
         if run.pages == self.pps {
             assert!(matches!(slot, Slot::Whole), "slab {} freed, not whole", run.slab);
-            let room = self.within_cap(0);
             if populated && keep && !self.retired && room && self.spares.len() < SPARE_SLABS {
                 *slot = Slot::Spare;
                 self.spares.push(run.slab);
