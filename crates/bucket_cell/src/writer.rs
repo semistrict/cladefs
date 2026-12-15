@@ -137,6 +137,72 @@ struct UncountedPub {
     removed_named: BTreeSet<u64>,
 }
 
+/// cladefs: the head as the writer last swapped it, or took it ([`Held`]): changed one change at a
+/// time, under its lock, which a change holds across its requests to the bucket (a swap, a state's
+/// PUT and GET), retried until they answer; and read, as it was when the last change let go of it,
+/// without waiting for one under way (board 17463).
+///
+/// What reads the head without changing it — the versions it names, for a version made here, a
+/// fork, a relocation — is local work: it must not wait out a bucket outage behind a change
+/// retrying the whole while (board 17463: `MakeVersion` hung for as long as the bucket was down,
+/// behind a state's PUT). A read of [`HeldLock::last`] is as if made just before the change under
+/// way began, which it is concurrent with: what a read under the lock, then the change, would have
+/// found.
+struct HeldLock {
+    held: futures::lock::Mutex<Held>,
+    /// What `held` was when its lock was last let go of, having been changed.
+    last: Mutex<Arc<Held>>,
+}
+
+impl HeldLock {
+    fn new(held: Held) -> Self {
+        let last = Mutex::new(Arc::new(held.clone()));
+        Self { held: futures::lock::Mutex::new(held), last }
+    }
+
+    /// The head, to change it: one change at a time.
+    async fn lock(&self) -> HeldGuard<'_> {
+        HeldGuard { held: self.held.lock().await, last: &self.last, changed: false }
+    }
+
+    /// The head as it was when the last change let go of it, without waiting for one under way.
+    fn last(&self) -> Arc<Held> {
+        Arc::clone(&self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+}
+
+/// [`HeldLock::lock`]'s: the head, held, which, if changed, is what [`HeldLock::last`] says once
+/// let go of, cancelled or not.
+struct HeldGuard<'a> {
+    held: futures::lock::MutexGuard<'a, Held>,
+    last: &'a Mutex<Arc<Held>>,
+    changed: bool,
+}
+
+impl std::ops::Deref for HeldGuard<'_> {
+    type Target = Held;
+
+    fn deref(&self) -> &Held {
+        &self.held
+    }
+}
+
+impl std::ops::DerefMut for HeldGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Held {
+        self.changed = true;
+        &mut self.held
+    }
+}
+
+impl Drop for HeldGuard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            let held = Arc::new(self.held.clone());
+            *self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = held;
+        }
+    }
+}
+
 /// RAII guard tracking an active layout-39 state publication under `Writer::held` (board 16672).
 struct InFlightStateGuard<'a, B: Bucket>(&'a Writer<B>);
 
@@ -225,7 +291,7 @@ pub struct Writer<B: Bucket> {
     /// What it found taking the cell over: the head as it took it.
     taken: TakenCell,
     /// The head as it last swapped it, which its next swap is conditional on: one at a time.
-    held: futures::lock::Mutex<Held>,
+    held: HeldLock,
     inner: Mutex<Inner>,
     /// cladefs: the keys it reads and encrypts under (TASK-411.3).
     keys: Arc<Ring>,
@@ -590,7 +656,7 @@ impl<B: Bucket> Writer<B> {
             epoch,
             budget: Budget::new(Limits::UNBOUNDED),
             taken,
-            held: futures::lock::Mutex::new(held),
+            held: HeldLock::new(held),
             inner: Mutex::new(Inner {
                 state,
                 chain,
@@ -1294,9 +1360,10 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// cladefs: the head as it last swapped it, or took it. Of layout 39, as its newest state
-    /// counted names it, with the segments it acknowledged since.
-    pub async fn head(&self) -> layout::Head {
-        let head = self.held.lock().await.head.clone();
+    /// counted names it, with the segments it acknowledged since. Never waits for a change of it
+    /// under way ([`HeldLock::last`]).
+    pub fn head(&self) -> layout::Head {
+        let head = self.held.last().head.clone();
         match (self.states, self.inner().state.through) {
             (true, Some(through)) => head.holding(self.epoch, through.saturating_add(1)),
             _ => head,
@@ -2126,9 +2193,10 @@ impl<B: Bucket> Writer<B> {
     /// cell, but those dropped. cladefs: of a lazy open whose first state no GET counted yet, only
     /// those its claim found named, by the newest state, acknowledged: a version cut by a segment
     /// its take walked past that state's end is uploaded only once its first state counts
-    /// (doc-33 Take step 5, review 738).
-    pub async fn versions(&self) -> Vec<layout::Version> {
-        let versions = self.held.lock().await.head.versions.clone();
+    /// (doc-33 Take step 5, review 738). Never waits for a change of the head under way, which may
+    /// be waiting out the bucket ([`HeldLock::last`], board 17463).
+    pub fn versions(&self) -> Vec<layout::Version> {
+        let versions = self.held.last().head.versions.clone();
         self.counted_of(versions)
     }
 
@@ -2141,16 +2209,14 @@ impl<B: Bucket> Writer<B> {
         versions
     }
 
-    /// cladefs: [`Writer::versions`], unless what it holds is busy this instant: what a test reads
-    /// of it without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take
-    /// step 5). Returns `(versions, settled)` where `settled` is `false` while lazy open's first
-    /// state is still settling (`uncounted`) and `versions` holds the already-counted subset
-    /// (review 1031 #5659).
+    /// cladefs: [`Writer::versions`], with whether they are settled: what a test reads of it
+    /// without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take step 5).
+    /// `settled` is `false` while lazy open's first state is still settling (`uncounted`) and
+    /// `versions` holds the already-counted subset (review 1031 #5659).
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> Option<(Vec<layout::Version>, bool)> {
-        let versions = self.held.try_lock()?.head.versions.clone();
+    pub fn try_versions(&self) -> (Vec<layout::Version>, bool) {
         let settled = self.uncounted().is_none();
-        Some((self.counted_of(versions), settled))
+        (self.versions(), settled)
     }
 
     /// cladefs: drops the versions `ids` names, those the cell's head names of them, and those of
