@@ -49,3 +49,5 @@
 202612140473 board 17463: the same
 202612140582 board 17463: the same
 202612141267 board 17463: the same
+202612141655 board 17463: wal::multi_disk_degraded_boot_disk0_offline_serves_disk1_wal gave the degraded host's drainer 20 s to clear head.wal, less than its two spaced head writes and two BUGGIFY zombie holds (6.8 s, 7.1 s) took
+202612131238 board 17463: the same
