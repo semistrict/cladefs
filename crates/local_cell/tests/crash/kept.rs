@@ -144,11 +144,12 @@ struct Wake {
     stop: bool,
 }
 
-/// The host's bucket, as its collector reaches it: its first so many requests go, and none after,
+/// The host's bucket, as its collector reaches it: once armed, so many requests go, and none after,
 /// which never complete, as a dead host's do not. A failing request would be no cut: a pass
 /// retries what fails for ever.
 struct Cut {
     bucket: Arc<RoutedBucket>,
+    after_deletion: bool,
     left: AtomicU64,
     progress: tokio::sync::watch::Sender<PassProgress>,
 }
@@ -156,7 +157,8 @@ struct Cut {
 impl Cut {
     /// Whether the next request goes.
     fn goes(&self) -> bool {
-        self.left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok()
+        (self.after_deletion && self.progress.borrow().deleted == 0)
+            || self.left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_ok()
     }
 
     /// `request`, if it goes; one never completing, if not.
@@ -374,12 +376,18 @@ async fn crashed(
     // The commits opening it made, the cell's capacity set, hold nothing.
     let first = cell.last_commit().unwrap() as usize;
     let mut epochs = vec![Model::default(); first + 1];
-    // cladefs: a pass's read of its cell's head, a GET, one more.
-    let most = 401;
+    // Board 17863: under load, periodic passes can spend the entire request budget
+    // before the second checkpoint. Exercise both ends of the crash window. Cut one
+    // third of plain rounds in the opening requests and arm the rest after a pass
+    // deletes something. Torn rounds keep the unrestricted cut from the start.
+    let requests = rng.random_range(0..401u64);
+    let after_deletion = !torn && !round.is_multiple_of(3);
+    let left = if torn || after_deletion { requests } else { requests % 4 };
     let (progress_tx, _) = tokio::sync::watch::channel(PassProgress::default());
     let cut = Arc::new(Cut {
         bucket: host.bucket(),
-        left: rng.random_range(0..most).into(),
+        after_deletion,
+        left: left.into(),
         progress: progress_tx,
     });
     let passes = Passes::start(cut, interval);
