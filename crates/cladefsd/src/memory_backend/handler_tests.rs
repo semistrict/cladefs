@@ -582,6 +582,60 @@ fn remap_checks_every_run_in_queued_and_staged_batches() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
+    use extent_device::fake_device::{FakeDevice, Op};
+
+    let mut device = FakeDevice::new(4096, 4096).with_atomic_commits();
+    let fail = Arc::new(AtomicBool::new(false));
+    let armed = fail.clone();
+    device.set_op_callback(move |op| {
+        if matches!(op, Op::Flush | Op::PostBarrier) && armed.swap(false, Ordering::Relaxed) {
+            return Err(local_cell::footprint::DiskFull::Share.into());
+        }
+        Ok(())
+    });
+    let holder = extent_device::DeviceHolder::new(device);
+    let reopen = holder.take_when_dropped();
+    let blocks = BlockDevice::open(holder, block_device::Options::default()).unwrap();
+    blocks.write(0, &[1; 4096]).unwrap();
+    blocks.flush().unwrap();
+
+    // Before the root commit, a failed persist must discard even a staged prefix.
+    blocks.write(0, &[2; 4096]).unwrap();
+    blocks.stage().unwrap();
+    rollback_persist(&blocks, "interrupted before flush").unwrap();
+    let mut page = [0; 4096];
+    assert_eq!(blocks.read(0, &mut page).unwrap(), page.len());
+    assert_eq!(page, [1; 4096]);
+
+    // The synchronous disk path must preserve the error across the copy worker.
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    let peer = Peer::of(&socket).unwrap();
+    blocks.write(0, &[3; 4096]).unwrap();
+    fail.store(true, Ordering::Relaxed);
+    let error = commit_runs(&peer, &mut vec![], &blocks, 0, &[], &[], 0).err().unwrap();
+    let metrics = disk_metrics::Diagnostics::default();
+    let message = monitor(&metrics).failed(1, error);
+    let mut text = String::new();
+    metrics.render(&mut text);
+    assert!(text.contains("cladefsd_disk_commit_failures_total{error=\"ENOSPC\"} 1"));
+
+    // At the same failure boundary for a memory image, rollback is forbidden.
+    // The persist error must reach the VMM and the next persist must still work.
+    assert!(blocks.is_failed());
+    assert!(blocks.abort_staged().is_err());
+    rollback_persist(&blocks, &message).unwrap();
+    drop(blocks);
+    let holder = futures::FutureExt::now_or_never(reopen).expect("device released");
+    let fresh = BlockDevice::open(holder, block_device::Options::default()).unwrap();
+    assert_eq!(fresh.read(0, &mut page).unwrap(), page.len());
+    assert_eq!(page, [1; 4096]);
+    fresh.write(0, &[4; 4096]).unwrap();
+    fresh.flush().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn commit_scrape_separates_stalled_disks_and_keeps_failures_after_detach() {
     let metrics = disk_metrics::Diagnostics::default();
     let (started, batch) = mpsc::channel();
@@ -691,10 +745,17 @@ fn commit_scrape_separates_stalled_disks_and_keeps_failures_after_detach() {
         assert_eq!(lines.len(), 3);
         assert!(lines.iter().all(|line| line.ends_with(" 0")), "{lines:?}");
     }
-    worker.forget_disk(3);
+    let remaining = scrape();
+    assert!(!remaining.contains("disk=\"1\""));
+    assert!(!remaining.contains("disk=\"2\""));
+    assert!(remaining.contains("disk=\"3\""));
+    // A detached virtqueue can still hold the shared state when the VM exits.
+    let retained = worker.flush_shared();
+    drop(worker);
     drop(pledge);
     let detached = scrape();
     assert!(!detached.contains("vm=\"9\""));
+    drop(retained);
     assert!(detached.contains("cladefsd_disk_commit_failures_total{error=\"ENOSPC\"} 1"));
     assert!(detached.contains("cladefsd_disk_commit_failures_total{error=\"EIO\"} 1"));
 }

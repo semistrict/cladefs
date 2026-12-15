@@ -1948,7 +1948,20 @@ struct PersistAsked {
     private: Option<(PrivatePages, File)>,
 }
 
-/// Outcome of a failed persist step: `Recoverable` rolls back `self.blocks` and reports an error
+/// A failed root commit is indeterminate. The old handle refuses rollback, and only
+/// reopening can tell which root was committed. Before that point, free staged extents
+/// so a later persist cannot publish bytes from the failed attempt (board 15220).
+fn rollback_persist(blocks: &BlockDevice, error: &str) -> Result<(), String> {
+    if blocks.is_failed() {
+        log::error!("cladefsd: reopening memory after uncertain root commit: {error}");
+        return Ok(());
+    }
+    blocks
+        .abort_staged()
+        .map_err(|abort| format!("persist failed: {error}, rolling back staged memory: {abort:#}"))
+}
+
+/// Outcome of a failed persist step: `Recoverable` reopens the memory image and reports an error
 /// JSON while keeping the VM running; `Fatal` tears down the backend so the VM cannot resume with
 /// corrupted memory (board 15170).
 enum PersistError {
@@ -4003,7 +4016,7 @@ impl Vm {
             Some((_, _)) => {
                 unreachable!("sync commit task returned unexpected outcome")
             }
-            None => (Err("it panicked".into()), Vec::new()),
+            None => (Err(anyhow::anyhow!("disk commit task panicked")), Vec::new()),
         };
         self.commit_runs_buf = returned_runs;
         let Some(disk) = self.regions[index].disk_mut() else {
@@ -4022,7 +4035,7 @@ impl Vm {
                 disk.private_budget_pages == 0
             }
             Err(err) => {
-                log::error!("cladefsd: committing a disk, which fails from now on: {err}");
+                disk.monitor.failed(disk.id, err);
                 disk.failed = true;
                 return Ok(Err(Errno::EIO));
             }
@@ -8820,12 +8833,7 @@ impl Vm {
             }
             Err(PersistError::Recoverable(err)) => {
                 log::error!("cladefsd: persisting a VM's memory: {err}");
-                // Discard any uncommitted writes, discards, staged batches, or resize staged on
-                // `self.blocks` so a later persist cannot commit bytes from this failed attempt
-                // and staged extents are freed promptly (review 242 finding 1261, board 15220).
-                self.memory().blocks.abort_staged().map_err(|abort| {
-                    format!("persist failed: {err}, rolling back staged memory: {abort:#}")
-                })?;
+                rollback_persist(self.blocks(), &err)?;
                 let fresh = open_blocks(&self.memory().embedded)?;
                 self.memory.as_mut().expect("memory cell attached").blocks = fresh;
                 serde_json::json!({ "error": err })
@@ -12854,7 +12862,7 @@ struct ReclaimVerified {
 #[cfg(target_os = "linux")]
 enum CopyOutcome {
     Snapshot(Result<(Vec<(u64, usize)>, Vec<u8>, u64), String>),
-    Sync(Result<DiskStats, String>),
+    Sync(anyhow::Result<DiskStats>),
 }
 
 /// One guest `Ordered` commit (or one bounded chunk of a large `Ordered` commit) whose dirty pages
@@ -15208,6 +15216,8 @@ impl<J, O, B> Drop for CommitWorker<J, O, B> {
         {
             s = self.flush.condvar.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
+        // A detached commit queue can keep FlushShared alive past VM teardown.
+        s.monitors.clear();
         s.buf_pool.clear();
         s.buf_pool.shrink_to_fit();
         s.buf_pool_cap = 0;
@@ -15672,7 +15682,7 @@ fn commit_runs(
     runs: &[Range<u64>],
     discards: &[Range<u64>],
     wp_ns: u64,
-) -> Result<DiskStats, String> {
+) -> anyhow::Result<DiskStats> {
     const MAX_IOV: usize = 64;
     let ps = page_size();
     let total_bytes: usize =
@@ -15687,7 +15697,7 @@ fn commit_runs(
         for range in discards {
             blocks
                 .discard(range.start, range.end - range.start)
-                .map_err(|err| format!("discarding {range:#x?} on disk: {err:#}"))?;
+                .with_context(|| format!("discarding {range:#x?} on disk"))?;
         }
         write_ns += t.elapsed().as_nanos() as u64;
     }
@@ -15701,20 +15711,19 @@ fn commit_runs(
                        buf: &mut [u8],
                        read_ns: &mut u64,
                        write_ns: &mut u64|
-     -> Result<(), String> {
+     -> anyhow::Result<()> {
         if *batch_len == 0 {
             return Ok(());
         }
         let bytes = &mut buf[..*batch_len];
         let t = Instant::now();
         peer.read_vectored(remote, bytes)
-            .map_err(|err| format!("reading its memory ({} runs): {err}", remote.len()))?;
+            .with_context(|| format!("reading its memory ({} runs)", remote.len()))?;
         *read_ns += t.elapsed().as_nanos() as u64;
         let t = Instant::now();
         let mut off = 0usize;
         for &(at, len) in slices.iter() {
-            write_disk_pages(blocks, at, &bytes[off..off + len], ps)
-                .map_err(|err| format!("{err:#}"))?;
+            write_disk_pages(blocks, at, &bytes[off..off + len], ps)?;
             off += len;
         }
         *write_ns += t.elapsed().as_nanos() as u64;
@@ -15759,7 +15768,7 @@ fn commit_runs(
     flush_batch(&mut remote, &mut slices, &mut batch_len, buf, &mut read_ns, &mut write_ns)?;
     let flush_before = blocks.flush_stats();
     let t = Instant::now();
-    blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
+    blocks.flush().context("committing its image")?;
     let flush_ns = t.elapsed().as_nanos() as u64;
     let flush_delta = blocks.flush_stats().saturating_sub(flush_before);
     crate::metrics::record_disk_commit(pages * ps, wp_ns, read_ns, write_ns, flush_ns);
