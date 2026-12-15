@@ -134,14 +134,15 @@ async fn read_origin(dir: &Path) -> io::Result<Origin> {
 async fn write_origin(dir: &Path, content: &str) -> io::Result<()> {
     let tmp = dir.join(ORIGIN_TMP);
     let dst = dir.join(ORIGIN_FILE);
-    {
-        let file =
-            aio::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).await?;
-        file.write_all_at(content.as_bytes(), 0).await?;
-        file.sync_data().await?;
-    }
-    aio::rename(&tmp, &dst).await?;
-    Ok(())
+    aio::write_durably(
+        &tmp,
+        &dst,
+        content.as_bytes(),
+        aio::Staging::DataOnly,
+        || Ok(dir),
+        |_, err| err,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -151,10 +152,7 @@ pub(crate) fn write_origin_for_test(
     prefix: &str,
 ) -> io::Result<()> {
     let (_, content) = origin_marker(origin_bucket, prefix);
-    futures::executor::block_on(async {
-        write_origin(dir, &content).await?;
-        aio::sync_dir(dir).await
-    })
+    futures::executor::block_on(write_origin(dir, &content))
 }
 
 /// A pack's ID: random, its key's in the bucket.
@@ -682,8 +680,9 @@ impl Store {
         }
         if needs_marker_write {
             write_origin(dir, &expected_marker).await?;
+        } else {
+            aio::sync_dir(dir).await?;
         }
-        aio::sync_dir(dir).await?;
         Ok((store, kept))
     }
 

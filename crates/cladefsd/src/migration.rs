@@ -2340,20 +2340,25 @@ async fn remove_durably(path: &Path) -> std::io::Result<()> {
 /// refusing the cell's openings). The staged file goes if a step fails.
 async fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let staged = staged(path);
-    let written = async {
-        let file = host_fs::aio::File::create(&staged).await?;
-        file.write_all_at(bytes, 0).await?;
-        file.sync_all().await?;
-        host_fs::aio::rename(&staged, path).await
+    use host_fs::aio::{self, Staging, WriteStep};
+    match aio::write_durably(
+        &staged,
+        path,
+        bytes,
+        Staging::Positioned,
+        || Ok(path.parent().unwrap_or(Path::new("."))),
+        |step, err| (step, err),
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err((WriteStep::SyncDir(_), err)) => Err(err),
+        Err((_, err)) => {
+            // The original error takes precedence over failure to clean up the staged file.
+            let _ = aio::remove_file(&staged).await;
+            Err(err)
+        }
     }
-    .await;
-    if let Err(err) = written {
-        // Failing already: what is left of the staged file, gone if it can go; the error is the
-        // caller's.
-        let _ = host_fs::aio::remove_file(&staged).await;
-        return Err(err);
-    }
-    host_fs::aio::sync_dir(path.parent().unwrap_or(Path::new("."))).await
 }
 
 /// Where [`write_durably`] stages what it writes at `path`: beside it, its name and `.new`.
