@@ -7096,10 +7096,7 @@ mod in_flight_window_tests {
             };
             let runtime = Runtime {
                 handle: tokio::runtime::Handle::current(),
-                uploads: Budget::new(bucket_cell::fetch::Limits {
-                    requests: 32,
-                    bytes: 64 << 20,
-                }),
+                uploads: Budget::new(bucket_cell::fetch::Limits { requests: 32, bytes: 64 << 20 }),
                 keys: keys::testing::host(),
             };
             let options = Options {
