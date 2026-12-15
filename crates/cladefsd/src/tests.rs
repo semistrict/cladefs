@@ -1304,7 +1304,13 @@ fn a_cell_served_to_a_process_gone_is_waited_for() {
         let path = path.clone();
         move || control(crate::cells::delete(daemon, path))
     });
-    std::thread::sleep(Duration::from_millis(500));
+    let key = crate::cells::cell_dir_key(&path);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !daemon.table.is_waited_for(&key) {
+        assert!(!deleting.is_finished(), "{:?}", deleting.join());
+        assert!(std::time::Instant::now() < until, "the delete never waited for the cell");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(!deleting.is_finished(), "{:?}", deleting.join());
     // ... and deleted once its server lets it go.
     drop(embedded);

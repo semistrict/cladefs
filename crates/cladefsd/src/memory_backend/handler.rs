@@ -2539,7 +2539,7 @@ mod memory_handle {
 
 impl crate::embedded::ServedTo for Peer {
     fn gone(&self) -> bool {
-        self.has_exited()
+        Peer::gone(self)
     }
 }
 
