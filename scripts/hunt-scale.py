@@ -18,7 +18,8 @@ more shards queue rather than crowd. The `hotbed` scale fills some 250 CPU-hours
   on GitHub's runners (1,040 seeds in 101 minutes on 4 vCPUs, 2026-12-14): some 130 CPU-hours.
 - fuzz: an hour each harness, its corpus carried from night to night (CLADEFS_FUZZ_CORPUS_DIR,
   kept in the workflow's cache); a target's harnesses run one after another (`--test-threads=1`),
-  four at most today, and the targets side by side.
+  four at most today, and the targets side by side, as many as the node has CPUs (fewer seconds
+  each where it has fewer CPUs than targets, so that the job keeps to its budget).
 - Go's fuzzers half an hour each, the cladefsd soak four hours, cladefsd's compromised VM process
   at 61,440 cases (eight times GitHub's), and the F_DISK shadow fuzzer at 128 seeds.
 
@@ -44,7 +45,9 @@ import sys
 
 # The most harnesses one fuzz target runs, one after another (cladefsd, cladefs_fskit,
 # unkernel_host): its Bazel timeout is this many times a harness's seconds, and some to build and
-# minimize a crash. A target given a fifth outlasts it, said TIMEOUT, not cut short unseen.
+# minimize a crash. A target given a fifth outlasts it, said TIMEOUT, not cut short unseen. The fuzz
+# job fuzzes for at most `budget`, that many harness's seconds: on a node with fewer CPUs than the
+# suite has targets, which Bazel then runs in waves, it gives each harness less (review 1167).
 MOST_HARNESSES = 4
 FUZZ_SLACK_SECS = 1800
 
@@ -130,6 +133,8 @@ def plan(name, night):
         "soak": {"secs": soak["secs"], "timeout": soak["timeout"]},
         "fuzz": {
             "secs": fuzz["secs"],
+            "harnesses": MOST_HARNESSES,
+            "budget": fuzz["secs"] * MOST_HARNESSES,
             "seed": seed,
             "test_timeout": fuzz["secs"] * MOST_HARNESSES + FUZZ_SLACK_SECS,
             "timeout": fuzz["timeout"],

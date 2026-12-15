@@ -200,31 +200,42 @@ jobs:
           key: fuzz-corpus-v1-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-v1-${{ matrix.suite }}-
       # Each harness its corpus's directory (fuzz_engine: CLADEFS_FUZZ_CORPUS_DIR/NAME), written
-      # from Bazel's sandbox, which lets the tests write there alone.
+      # from Bazel's sandbox, which lets the tests write there alone. Each harness the plan's
+      # seconds, or fewer where the node has fewer CPUs than the suite has targets: Bazel runs them
+      # in waves then, and the plan's budget holds all of them (review 1167).
       - name: Fuzz //:${{ matrix.suite }}, each harness the plan's seconds
         env:
           SECS: ${{ fromJson(needs.plan.outputs.scale).fuzz.secs }}
+          BUDGET: ${{ fromJson(needs.plan.outputs.scale).fuzz.budget }}
+          HARNESSES: ${{ fromJson(needs.plan.outputs.scale).fuzz.harnesses }}
           SEED: ${{ fromJson(needs.plan.outputs.scale).fuzz.seed }}
           TEST_TIMEOUT: ${{ fromJson(needs.plan.outputs.scale).fuzz.test_timeout }}
           SUITE: ${{ matrix.suite }}
           CONFIG: ${{ matrix.config }}
         run: |
           mkdir -p hunt/fuzz-artifacts fuzz-corpus
-          echo "fuzz seed: $SEED; corpus: $(find fuzz-corpus -type f | wc -l) inputs"
+          restored=$(find fuzz-corpus -type f | wc -l)
+          targets=$(bazel query "tests(//:$SUITE)" | wc -l)
+          cpus=$(nproc)
+          waves=$(( (targets + cpus - 1) / cpus ))
+          secs=$(( BUDGET / (waves * HARNESSES) ))
+          (( secs <= SECS )) || secs=$SECS
+          (( secs >= 1 )) || secs=1
+          echo "fuzz seed: $SEED; corpus: $restored inputs; $targets targets on $cpus CPUs: ${secs}s a harness"
           status=0
           bazel test --keep_going --config="$CONFIG" --test_output=all --test_arg=--nocapture \
             --nocache_test_results --test_timeout="$TEST_TIMEOUT" \
             --sandbox_writable_path="$PWD/hunt" --sandbox_writable_path="$PWD/fuzz-corpus" \
-            --test_env="CLADEFS_FUZZ_SECS=$SECS" \
+            --test_env="CLADEFS_FUZZ_SECS=$secs" \
             --test_env="CLADEFS_FUZZ_SEED=$SEED" \
             --test_env="CLADEFS_FUZZ_CORPUS_DIR=$PWD/fuzz-corpus" \
             --test_env="CLADEFS_FUZZ_ARTIFACT_DIR=$PWD/hunt/fuzz-artifacts" \
             "//:$SUITE" > hunt/fuzz.log 2>&1 || status=$?
           {
-            echo "### Coverage-guided fuzzing, //:$SUITE (seed=$SEED, ${SECS}s a harness)"
+            echo "### Coverage-guided fuzzing, //:$SUITE (seed=$SEED, ${secs}s a harness, $targets targets on $cpus CPUs)"
             echo '```'
             grep -E '^fuzz\[|FUZZ CRASH|PASSED|FAILED|TIMEOUT' hunt/fuzz.log || true
-            echo "corpus: $(find fuzz-corpus -type f | wc -l) inputs"
+            echo "corpus: $restored inputs restored, $(find fuzz-corpus -type f | wc -l) after"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           tail -n 120 hunt/fuzz.log
