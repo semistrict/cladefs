@@ -2056,6 +2056,9 @@ impl Backend for Connection {
             if root.is_some() {
                 return Err(Errno::EINVAL);
             }
+            if commit == Commit::Ordered && !open_cell.is_within_lag()? {
+                open_cell.within_lag().await?;
+            }
             self.disk_commit(open_cell.clone()).await?;
             if commit == Commit::Uploaded {
                 open_cell.commit(None).await?;

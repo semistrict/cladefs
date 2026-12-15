@@ -423,6 +423,7 @@ pub struct WriteBarriers<'a> {
 /// durability.
 #[derive(Clone, Copy)]
 enum CommitRequest {
+    AdmittedDisk,
     Commit(Commit),
     Barrier,
 }
@@ -431,9 +432,18 @@ impl CommitRequest {
     fn level(self) -> &'static str {
         match self {
             Self::Commit(commit) => commit.level(),
-            Self::Barrier => Commit::Ordered.level(),
+            Self::Barrier | Self::AdmittedDisk => Commit::Ordered.level(),
         }
     }
+}
+
+/// Where upload lag is enforced for an ordered image commit. Both paths wait for a
+/// configured WAL. A guest disk admits work before taking the image lock so a stalled
+/// uploader cannot block faults that need that lock (board 17452).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum UploadLag {
+    OnCommit,
+    OnGuestAdmission,
 }
 
 /// When a commit completes.
@@ -1774,6 +1784,15 @@ impl OpenCell {
         self.commit_with(root, Commit::Ordered).await
     }
 
+    /// Finish an ordered image update whose caller already applied upload backpressure.
+    pub async fn commit_admitted_disk(
+        &self,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+    ) -> Result<()> {
+        self.commit_request(root, capacity, CommitRequest::AdmittedDisk).await
+    }
+
     /// Like [`OpenCell::commit_ordered`], atomically setting the cell's durable capacity to
     /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689).
     pub async fn commit_ordered_with_capacity(
@@ -1838,6 +1857,11 @@ impl OpenCell {
     /// respects local cell-disk pressure via [`Self::within_lag`] (ignoring upload lag bounds
     /// while the local disk has room).
     async fn make_wal_durable(&self) -> Result<()> {
+        self.sync_ordered_wal().await?;
+        self.within_lag().await
+    }
+
+    async fn sync_ordered_wal(&self) -> Result<()> {
         let epoch = self.local.last_commit().map_err(errno)?;
         if let Some(uploader) = self.uploader.as_ref() {
             upload_wait(epoch)
@@ -1845,7 +1869,7 @@ impl OpenCell {
                 .await
                 .map_err(upload_errno)?;
         }
-        self.within_lag().await
+        Ok(())
     }
 
     /// Returns whether guest `fsync` commits on this open cell wait for durable EBS/PVC local
@@ -1961,7 +1985,15 @@ impl OpenCell {
         root: Option<&[u8]>,
         capacity: Option<u64>,
     ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
-        self.write_and_commit_ordered_with_cb(extent, slices, root, capacity, None).await
+        self.write_and_commit_ordered_with_cb(
+            extent,
+            slices,
+            root,
+            capacity,
+            None,
+            UploadLag::OnCommit,
+        )
+        .await
     }
 
     pub async fn write_and_commit_ordered_with_cb(
@@ -1971,6 +2003,7 @@ impl OpenCell {
         root: Option<&[u8]>,
         capacity: Option<u64>,
         on_durable: Option<&mut (dyn FnMut() + Send)>,
+        lag: UploadLag,
     ) -> std::result::Result<(), (local_cell::WriteCommitPhase, Errno)> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
@@ -2014,7 +2047,11 @@ impl OpenCell {
                             .await
                             .map_err(upload_errno)?;
                     }
-                    self.within_lag().await
+                    if lag == UploadLag::OnCommit {
+                        self.within_lag().await
+                    } else {
+                        self.uploading()
+                    }
                 }
                 .await;
                 stats::add_since(Counter::CommitWaitNs, waiting);
@@ -2081,7 +2118,11 @@ impl OpenCell {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
         let level = match request {
-            CommitRequest::Commit(Commit::Ordered) if self.waits_for_wal() => "wal",
+            CommitRequest::Commit(Commit::Ordered) | CommitRequest::AdmittedDisk
+                if self.waits_for_wal() =>
+            {
+                "wal"
+            }
             other => other.level(),
         };
         span.set(trace::LEVEL, level);
@@ -2117,6 +2158,12 @@ impl OpenCell {
         stats::add_since(Counter::CommitStoreNs, committing);
         let waiting = std::time::Instant::now();
         let waited = match request {
+            CommitRequest::AdmittedDisk => {
+                if self.waits_for_wal() {
+                    self.sync_ordered_wal().await?;
+                }
+                self.uploading()
+            }
             CommitRequest::Barrier => self.within_lag().await,
             CommitRequest::Commit(Commit::Uploaded) => self.make_uploaded().await,
             CommitRequest::Commit(Commit::Ordered) if self.waits_for_wal() => {
