@@ -4,7 +4,7 @@
 # Killer: cladefsd::tests::hostile::page_ins_in_flight_are_bounded
 --- a/crates/cladefsd/src/server/connection.rs
 +++ b/crates/cladefsd/src/server/connection.rs
-@@ -232,7 +232,7 @@
+@@ -229,7 +229,7 @@
          requests: SharedLock::new("connection requests", Mutex::new(Requests::default())),
          drained: Arc::new(event_listener::Event::new()),
          report: stats::Report::new(&daemon, &peer.sender),

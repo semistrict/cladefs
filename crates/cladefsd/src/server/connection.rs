@@ -189,12 +189,9 @@ pub(super) async fn run_connection(
         window: SharedLock::new("connection window", Mutex::new(None)),
         behind: SharedLock::new("connection behind", Mutex::new(None)),
         shrinking: Shrinking::new(),
-        privates: SharedLock::new("connection privates", Mutex::new(Some(HashMap::new()))),
-        resized_acks: SharedLock::new("connection resized_acks", Mutex::new(Some(HashMap::new()))),
-        disk_dirty_acks: SharedLock::new(
-            "connection disk_dirty_acks",
-            Mutex::new(Some(HashMap::new())),
-        ),
+        privates: Waiters::new("connection privates"),
+        resized_acks: Waiters::new("connection resized_acks"),
+        disk_dirty_acks: Waiters::new("connection disk_dirty_acks"),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         next_vmm_ack: AtomicU64::new(1),
         frozen: AtomicBool::new(false),
@@ -383,9 +380,9 @@ pub(super) async fn run_connection(
     // A resize waiting for its guest's answer, which none will give, stops waiting, and holds the
     // connection no more (TASK-79.34).
     connection.shrinking.stop();
-    connection.privates.with(Mutex::lock).take();
-    connection.resized_acks.with(Mutex::lock).take();
-    connection.disk_dirty_acks.with(Mutex::lock).take();
+    connection.privates.close();
+    connection.resized_acks.close();
+    connection.disk_dirty_acks.close();
     // Its requests received are served still, as they were before it went.
     loop {
         let drained = connection.drained.listen();
@@ -427,6 +424,52 @@ pub(super) async fn run_connection(
     // lets its path go (TASK-54, TASK-79.34).
     let _ = gone_for_good.await;
     peer.forget();
+}
+
+/// Requests awaiting an acknowledgement from the VM process, closed when receiving ends.
+pub(super) struct Waiters<T> {
+    replies: SharedLock<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<T>>>>>,
+}
+
+impl<T> Waiters<T> {
+    pub(super) fn new(name: &'static str) -> Self {
+        Self { replies: SharedLock::new(name, Mutex::new(Some(HashMap::new()))) }
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(super) fn insert(&self, id: u64, tx: tokio::sync::oneshot::Sender<T>) -> Result<(), Errno> {
+        self.replies.with(Mutex::lock).as_mut().ok_or(Errno::EIO)?.insert(id, tx);
+        Ok(())
+    }
+
+    /// Dropping a sender without a reply cancels the request.
+    fn finish(&self, id: u64, result: Option<T>) {
+        if let Some(reply) = self.replies.with(Mutex::lock).as_mut().and_then(|map| map.remove(&id)) {
+            if let Some(value) = result {
+                // A closed channel means the receiver has gone.
+                let _ = reply.send(value);
+            } else {
+                drop(reply);
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.replies.with(Mutex::lock).take();
+    }
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+struct Pending<'a, T> {
+    waiters: &'a Waiters<T>,
+    id: u64,
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+impl<T> Drop for Pending<'_, T> {
+    fn drop(&mut self) {
+        self.waiters.finish(self.id, None);
+    }
 }
 
 /// How a connection's receiving ended ([`receive`]).
@@ -476,43 +519,14 @@ pub(super) fn receive(
                             connection.report.stage_counted(stage);
                             connection.report.private_counted(private);
                         }
-                        Ok(Made::PrivateAck { id, status }) => {
-                            if let Some(reply) = connection
-                                .privates
-                                .with(Mutex::lock)
-                                .as_mut()
-                                .and_then(|privates| privates.remove(&id))
-                            {
-                                // A closed channel means the receiver has gone.
-                                let _ = reply.send(status);
-                            }
-                        }
-                        Ok(Made::ResizedAck { id }) => {
-                            if let Some(reply) = connection
-                                .resized_acks
-                                .with(Mutex::lock)
-                                .as_mut()
-                                .and_then(|acks| acks.remove(&id))
-                            {
-                                // A closed channel means the receiver has gone.
-                                let _ = reply.send(());
-                            }
-                        }
+                        Ok(Made::PrivateAck { id, status }) => connection.privates.finish(id, Some(status)),
+                        Ok(Made::ResizedAck { id }) => connection.resized_acks.finish(id, Some(())),
                         Ok(Made::DiskDirtyAck { id, status }) => {
                             let file = message.fds.pop();
-                            if let Some(reply) = connection
-                                .disk_dirty_acks
-                                .with(Mutex::lock)
-                                .as_mut()
-                                .and_then(|acks| acks.remove(&id))
-                            {
-                                // A closed channel means the receiver has gone.
-                                let _ = reply.send(
-                                    status
-                                        .map(|units| (units, file))
-                                        .map_err(DiskDirtyError::Retryable),
-                                );
-                            }
+                            connection.disk_dirty_acks.finish(
+                                id,
+                                Some(status.map(|units| (units, file)).map_err(DiskDirtyError::Retryable)),
+                            );
                         }
                         Err(errno) => {
                             if should_log_refusal(&connection.tenant.daemon.malformed_messages) {
@@ -535,39 +549,20 @@ pub(super) fn receive(
                             // immediately and let the broken VM process go (board 16156,
                             // review 620 #3917).
                             if message.header.kind == DISK_DIRTY_ACK {
-                                if let Some(reply) = connection
-                                    .disk_dirty_acks
-                                    .with(Mutex::lock)
-                                    .as_mut()
-                                    .and_then(|acks| acks.remove(&message.header.id))
-                                {
-                                    // A closed channel means the receiver has gone.
-                                    let _ = reply.send(Err(DiskDirtyError::Fatal(errno)));
-                                }
+                                connection.disk_dirty_acks.finish(
+                                    message.header.id, Some(Err(DiskDirtyError::Fatal(errno))),
+                                );
                                 connection.peer.let_go(format_args!(
                                     "sent malformed DISK_DIRTY_ACK (id {}, {errno:?})",
                                     message.header.id,
                                 ));
                                 break;
                             }
-                            if message.header.kind == PRIVATE_ACK
-                                && let Some(reply) = connection
-                                    .privates
-                                    .with(Mutex::lock)
-                                    .as_mut()
-                                    .and_then(|privates| privates.remove(&message.header.id))
-                            {
-                                // A closed channel means the receiver has gone.
-                                let _ = reply.send(Err(errno));
+                            if message.header.kind == PRIVATE_ACK {
+                                connection.privates.finish(message.header.id, Some(Err(errno)));
                             }
-                            if message.header.kind == RESIZED_ACK
-                                && let Some(reply) = connection
-                                    .resized_acks
-                                    .with(Mutex::lock)
-                                    .as_mut()
-                                    .and_then(|acks| acks.remove(&message.header.id))
-                            {
-                                drop(reply);
+                            if message.header.kind == RESIZED_ACK {
+                                connection.resized_acks.finish(message.header.id, None);
                             }
                         }
                     }
@@ -1171,36 +1166,19 @@ impl Connection {
     pub(super) fn end_receiving(&self) {
         self.ended.store(true, Ordering::Release);
         self.ending.notify(usize::MAX);
-        self.privates.with(Mutex::lock).take();
-        self.resized_acks.with(Mutex::lock).take();
-        self.disk_dirty_acks.with(Mutex::lock).take();
+        self.privates.close();
+        self.resized_acks.close();
+        self.disk_dirty_acks.close();
     }
 
     /// cladefs: forwards a guest stream `PRIVATE` request for a cell's own DAX window to the VM
     /// process ([`Told::MakePrivate`]) and awaits its [`Made::PrivateAck`] (board 15014).
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(crate) async fn request_make_private(&self, offset: u64, len: u64) -> Result<(), Errno> {
-        struct Pending<'a> {
-            connection: &'a Connection,
-            id: u64,
-        }
-        impl Drop for Pending<'_> {
-            fn drop(&mut self) {
-                if let Some(privates) = self.connection.privates.with(Mutex::lock).as_mut() {
-                    privates.remove(&self.id);
-                }
-            }
-        }
         let id = self.next_vmm_ack.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut privates = self.privates.with(Mutex::lock);
-            let Some(privates) = privates.as_mut() else {
-                return Err(Errno::EIO);
-            };
-            privates.insert(id, tx);
-        }
-        let _pending = Pending { connection: self, id };
+        self.privates.insert(id, tx)?;
+        let _pending = Pending { waiters: &self.privates, id };
         let (header, payload) = Told::MakePrivate { id, offset, len }.encode();
         if let Err(err) = self.peer.sender.send(header, payload, &[]) {
             log::warn!("cladefsd: asking a VM process to make pages private: {err}");
@@ -1214,27 +1192,10 @@ impl Connection {
     /// `shrinking` settles or the guest stream reply returns (board 15014, hotbed review 247).
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(crate) async fn request_resized(&self, capacity: u64, took: bool) -> Result<(), Errno> {
-        struct Pending<'a> {
-            connection: &'a Connection,
-            id: u64,
-        }
-        impl Drop for Pending<'_> {
-            fn drop(&mut self) {
-                if let Some(acks) = self.connection.resized_acks.with(Mutex::lock).as_mut() {
-                    acks.remove(&self.id);
-                }
-            }
-        }
         let id = self.next_vmm_ack.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut acks = self.resized_acks.with(Mutex::lock);
-            let Some(acks) = acks.as_mut() else {
-                return Err(Errno::EIO);
-            };
-            acks.insert(id, tx);
-        }
-        let _pending = Pending { connection: self, id };
+        self.resized_acks.insert(id, tx)?;
+        let _pending = Pending { waiters: &self.resized_acks, id };
         let (header, payload) = Told::Resized { id, capacity, took }.encode();
         if let Err(err) = self.peer.sender.send(header, payload, &[]) {
             log::warn!("cladefsd: telling a VM process its resize answer: {err}");
@@ -1249,27 +1210,10 @@ impl Connection {
     pub(crate) async fn request_disk_dirty(
         &self,
     ) -> Result<(u64, Option<OwnedFd>), DiskDirtyError> {
-        struct Pending<'a> {
-            connection: &'a Connection,
-            id: u64,
-        }
-        impl Drop for Pending<'_> {
-            fn drop(&mut self) {
-                if let Some(acks) = self.connection.disk_dirty_acks.with(Mutex::lock).as_mut() {
-                    acks.remove(&self.id);
-                }
-            }
-        }
         let id = self.next_vmm_ack.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut acks = self.disk_dirty_acks.with(Mutex::lock);
-            let Some(acks) = acks.as_mut() else {
-                return Err(DiskDirtyError::Fatal(Errno::EIO));
-            };
-            acks.insert(id, tx);
-        }
-        let _pending = Pending { connection: self, id };
+        self.disk_dirty_acks.insert(id, tx).map_err(DiskDirtyError::Fatal)?;
+        let _pending = Pending { waiters: &self.disk_dirty_acks, id };
         let (header, payload) = Told::DiskDirty { id }.encode();
         if let Err(err) = self.peer.sender.send(header, payload, &[]) {
             log::warn!("cladefsd: asking a VM process for dirty disk pages: {err}");

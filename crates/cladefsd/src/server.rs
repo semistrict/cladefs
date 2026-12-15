@@ -288,24 +288,13 @@ pub(super) struct Connection {
     shrinking: Shrinking,
     /// cladefs: guest stream `PRIVATE` requests waiting for the VM process's [`PRIVATE_ACK`]
     /// (board 15014); `None` once the connection stops receiving.
-    privates:
-        SharedLock<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<Result<(), Errno>>>>>>,
+    privates: Waiters<Result<(), Errno>>,
     /// cladefs: guest stream `RESIZED` requests waiting for the VM process's [`RESIZED_ACK`]
     /// (board 15014, hotbed review 247); `None` once the connection stops receiving.
-    resized_acks: SharedLock<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<()>>>>>,
+    resized_acks: Waiters<()>,
     /// cladefs: `F_DAX` + `F_DISK` commits waiting for the VM process's [`DISK_DIRTY_ACK`];
     /// `None` once the connection stops receiving.
-    #[allow(clippy::type_complexity)]
-    disk_dirty_acks: SharedLock<
-        Mutex<
-            Option<
-                HashMap<
-                    u64,
-                    tokio::sync::oneshot::Sender<Result<(u64, Option<OwnedFd>), DiskDirtyError>>,
-                >,
-            >,
-        >,
-    >,
+    disk_dirty_acks: Waiters<Result<(u64, Option<OwnedFd>), DiskDirtyError>>,
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     next_vmm_ack: AtomicU64,
     /// cladefs: whether the guest's filesystem is frozen as reported over its stream
@@ -1067,10 +1056,10 @@ impl Connection {
 /// TASK-43.4: which paths name cells in a directory.
 
 /// board 15746: stopping or shutting down a VM socket's listener must exit `accepting` /
-/// `serve_as_guarded` immediately rather than spinning `poll -> accept4 -> WouldBlock`.
+/// `Listening::serve` immediately rather than spinning `poll -> accept4 -> WouldBlock`.
 #[cfg(all(test, not(madsim)))]
 mod stop_accepting_tests {
-    use super::{Daemon, StopAccepting, serve_default_guarded, stop_accepting};
+    use super::{Daemon, Listening, StopAccepting, stop_accepting};
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixListener;
     use std::sync::{Arc, mpsc};
@@ -1105,7 +1094,7 @@ mod stop_accepting_tests {
         let serving = Arc::clone(&daemon);
         let serving_stop = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
-            serve_default_guarded(&serving, listener, serving_stop, accepting);
+            Listening::new(&serving, listener, serving_stop, accepting).serve_default();
             let _ = done_tx.send(());
         });
         wait_for_accepting(&daemon);
@@ -1113,7 +1102,7 @@ mod stop_accepting_tests {
         assert!(stop.is_stopped());
         assert!(
             done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
-            "serve_default_guarded did not exit after stop_accepting"
+            "Listening::serve_default did not exit after stop_accepting"
         );
         handle.join().unwrap();
         assert!(daemon.accepting.lock().unwrap().is_empty());
@@ -1141,14 +1130,14 @@ mod stop_accepting_tests {
         let (done_tx, done_rx) = mpsc::channel();
         let serving = Arc::clone(&daemon);
         let handle = std::thread::spawn(move || {
-            serve_default_guarded(&serving, listener, stop, accepting);
+            Listening::new(&serving, listener, stop, accepting).serve_default();
             let _ = done_tx.send(());
         });
         wait_for_accepting(&daemon);
         crate::shut_down(dup.as_fd());
         assert!(
             done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
-            "serve_default_guarded spun instead of exiting after shutdown(2)"
+            "Listening::serve_default spun instead of exiting after shutdown(2)"
         );
         handle.join().unwrap();
     }
@@ -1188,15 +1177,9 @@ mod malformed_ack_tests {
             window: SharedLock::new("connection window", Mutex::new(None)),
             behind: SharedLock::new("connection behind", Mutex::new(None)),
             shrinking: Shrinking::new(),
-            privates: SharedLock::new("connection privates", Mutex::new(Some(HashMap::new()))),
-            resized_acks: SharedLock::new(
-                "connection resized_acks",
-                Mutex::new(Some(HashMap::new())),
-            ),
-            disk_dirty_acks: SharedLock::new(
-                "connection disk_dirty_acks",
-                Mutex::new(Some(HashMap::new())),
-            ),
+            privates: Waiters::new("connection privates"),
+            resized_acks: Waiters::new("connection resized_acks"),
+            disk_dirty_acks: Waiters::new("connection disk_dirty_acks"),
             next_vmm_ack: AtomicU64::new(1),
             frozen: AtomicBool::new(false),
             read_only: AtomicBool::new(false),
@@ -1229,11 +1212,11 @@ mod malformed_ack_tests {
         });
 
         let (priv_tx, priv_rx) = tokio::sync::oneshot::channel();
-        connection.privates.with(Mutex::lock).as_mut().unwrap().insert(7, priv_tx);
+        connection.privates.insert(7, priv_tx).unwrap();
         let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
-        connection.disk_dirty_acks.with(Mutex::lock).as_mut().unwrap().insert(41, retry_tx);
+        connection.disk_dirty_acks.insert(41, retry_tx).unwrap();
         let (dirty_tx, dirty_rx) = tokio::sync::oneshot::channel();
-        connection.disk_dirty_acks.with(Mutex::lock).as_mut().unwrap().insert(42, dirty_tx);
+        connection.disk_dirty_acks.insert(42, dirty_tx).unwrap();
 
         let receiver = AsyncReceiver::new(server_stream).unwrap();
         let (gone_tx, gone_rx) = tokio::sync::oneshot::channel();
