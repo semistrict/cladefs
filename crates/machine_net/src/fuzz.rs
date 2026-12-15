@@ -61,13 +61,6 @@ impl FakeHost {
     pub(crate) fn end(&self, id: u64) -> Option<MutexGuard<'_, HostEnd>> {
         self.ends.get(&id).map(|end| lock(end))
     }
-
-    /// The stack was told the host can take more of connection `id`.
-    fn writable(&self, id: u64) {
-        if let Some(end) = self.ends.get(&id) {
-            lock(end).blocked = false;
-        }
-    }
 }
 
 /// A host end, locked: a check that fails while it is held (the fuzzer goes
@@ -87,8 +80,10 @@ pub(crate) struct HostEnd {
     pub(crate) reset: bool,
     /// The stream is closed: with a FIN, unless reset.
     pub(crate) dropped: bool,
-    /// The host has not taken more since its last write would have blocked
-    /// (or since it connected): no word to the stack that it can.
+    /// The host has taken nothing since its last write would have blocked
+    /// (or since it connected). Only a write it takes clears it, not the
+    /// stack being told it can take more: smoltcp's timers run before the
+    /// relay writes, so TIME-WAIT can run out in that poll.
     pub(crate) blocked: bool,
 }
 
@@ -135,6 +130,7 @@ impl Write for FakeStream {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         end.written.extend_from_slice(buf);
+        end.blocked = false;
         Ok(buf.len())
     }
 
@@ -781,9 +777,6 @@ fn run(data: &[u8]) -> Reach {
                         writable: bits & 2 != 0,
                         closed: bits & 4 != 0,
                     };
-                    if ready.writable || ready.closed {
-                        stack.host().writable(id);
-                    }
                     stack.host_event(id, ready);
                 }
             }
@@ -1118,6 +1111,28 @@ mod tests {
         let seeds = seeds();
         let reach = run(&seeds[6]);
         assert_eq!(reach.gave_up, 1, "{reach:?}");
+    }
+
+    /// The host says it can take more at each moment around the one
+    /// TIME-WAIT runs out at: before, it takes the guest's data and gets
+    /// its FIN; at it or after, smoltcp's timer runs before the relay
+    /// writes, and the stack resets a host that took nothing more (review
+    /// 1151).
+    #[test]
+    fn the_host_ready_as_time_wait_runs_out() {
+        let stalled = &seeds()[6];
+        // Its last record lets 10 s pass.
+        let prefix = &stalled[..stalled.len() - 3 - 1000];
+        let mut gave_up = Vec::new();
+        for waits in 0..20 {
+            let mut input = prefix.to_vec();
+            input.extend_from_slice(&[OP_TIME, 0xe7, 0x03]);
+            input.resize(input.len() + 999, 0);
+            input.extend((0..waits).flat_map(|_| [OP_TIME, 0, 0]));
+            input.extend_from_slice(&[OP_HOST, 1, 0, 3]);
+            gave_up.push(run(&input).gave_up);
+        }
+        assert!(gave_up.contains(&0) && gave_up.contains(&1), "{gave_up:?}");
     }
 
     /// Decodes the hex of a fuzz crash report.
