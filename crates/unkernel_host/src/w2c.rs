@@ -155,8 +155,12 @@ pub struct W2cDaxProcessConfig {
     /// Optional pre-opened child end of an `AF_UNIX` socketpair passed as `--dax-read-fd FD` for
     /// out-of-process `FIEMAP` direct-read bypass and DAX stats queries (`cladefs-gofer`).
     pub dax_read_fd: Option<OwnedFd>,
-    /// Optional guest console output sink (stdout + stderr from the helper).
+    /// Optional guest console output sink (the helper's stdout, and its stderr too unless
+    /// `diagnostics_sink` takes it).
     pub console_sink: Option<ConsoleSink>,
+    /// Optional sink of the helper's own messages (its stderr), on a pipe of its own: what no
+    /// guest can write, unlike its console, nor cut into a line of its own.
+    pub diagnostics_sink: Option<ConsoleSink>,
     /// Whether the helper confines itself with [`crate::sandbox`] before its guest boots
     /// (`--no-sandbox` when not): required unless a test's host forbids seccomp.
     pub sandbox: SandboxMode,
@@ -184,6 +188,7 @@ impl W2cDaxProcessConfig {
             vsock: true,
             dax_read_fd: None,
             console_sink: None,
+            diagnostics_sink: None,
             sandbox: SandboxMode::Required,
         }
     }
@@ -994,7 +999,7 @@ pub struct W2cProcessVm {
     vsock_queue: Option<Arc<CmdQueue>>,
     exit_monitor: Arc<ExitMonitor>,
     vsock_thread: Mutex<Option<JoinHandle<()>>>,
-    console_thread: Mutex<Option<JoinHandle<()>>>,
+    output_threads: Mutex<Vec<JoinHandle<()>>>,
     reaper_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1026,9 +1031,6 @@ impl W2cProcessVm {
         } else {
             (None, None)
         };
-
-        let (console_rd, console_wr) = create_cloexec_pipe().context("creating console pipe")?;
-        let console_wr_err = dup_cloexec(console_wr.as_raw_fd()).context("duping console pipe")?;
 
         let mut cmd = Command::new(&config.binary_path);
         let mem_mib = config.memory_mib.max(64);
@@ -1063,11 +1065,9 @@ impl W2cProcessVm {
             &config.binary_path,
             inherit_fds,
             enable_sandbox,
-            console_rd,
-            console_wr,
-            console_wr_err,
             vsock_host_fd,
             config.console_sink,
+            None,
         );
         // Drop parent copies of FDs now owned by the child process.
         drop(initrd_fd);
@@ -1097,9 +1097,6 @@ impl W2cProcessVm {
         } else {
             (None, None)
         };
-
-        let (console_rd, console_wr) = create_cloexec_pipe().context("creating console pipe")?;
-        let console_wr_err = dup_cloexec(console_wr.as_raw_fd()).context("duping console pipe")?;
 
         let disk_fd: Option<OwnedFd> = match &config.backing {
             W2cDaxBacking::VmSocket { .. } => None,
@@ -1159,11 +1156,9 @@ impl W2cProcessVm {
             &config.binary_path,
             inherit_fds,
             sandboxed,
-            console_rd,
-            console_wr,
-            console_wr_err,
             vsock_host_fd,
             config.console_sink,
+            config.diagnostics_sink,
         );
         drop(disk_fd);
         drop(initrd_fd);
@@ -1172,21 +1167,30 @@ impl W2cProcessVm {
         res
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Spawns `cmd`, its stdout drained into `console_sink`, and its stderr into
+    /// `diagnostics_sink` from a pipe of its own, or with its stdout when none.
     fn finish_spawn(
         mut cmd: Command,
         binary_path: &Path,
         inherit_fds: Vec<RawFd>,
         sandboxed: bool,
-        console_rd: OwnedFd,
-        console_wr: OwnedFd,
-        console_wr_err: OwnedFd,
         vsock_host_fd: Option<OwnedFd>,
         console_sink: Option<ConsoleSink>,
+        diagnostics_sink: Option<ConsoleSink>,
     ) -> Result<Self> {
+        let (console_rd, console_wr) = create_cloexec_pipe().context("creating console pipe")?;
+        let mut drains = vec![(console_rd, console_sink, "cladefs-w2c-console")];
+        let stderr_wr = match diagnostics_sink {
+            Some(sink) => {
+                let (rd, wr) = create_cloexec_pipe().context("creating diagnostics pipe")?;
+                drains.push((rd, Some(sink), "cladefs-w2c-stderr"));
+                wr
+            }
+            None => dup_cloexec(console_wr.as_raw_fd()).context("duping console pipe")?,
+        };
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::from(console_wr));
-        cmd.stderr(Stdio::from(console_wr_err));
+        cmd.stderr(Stdio::from(stderr_wr));
         cmd.env_clear();
         for name in HELPER_ENV {
             if let Some(value) = std::env::var_os(name) {
@@ -1219,28 +1223,15 @@ impl W2cProcessVm {
 
         let exit_monitor = ExitMonitor::new();
 
-        // Start console reader thread (outside madsim simulation).
-        let console_thread = thread::Builder::new()
-            .name("cladefs-w2c-console".into())
-            .spawn(move || {
-                // Wraps real OS pipe FD for child console stdout/stderr (outside the simulation).
-                let mut reader = std::fs::File::from(console_rd);
-                let mut buf = [0u8; 4096];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if let (Some(sink), Some(chunk)) = (&console_sink, buf.get(..n)) {
-                                sink(chunk);
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        // Child closed or broke its console pipe on exit; stop draining.
-                        Err(_) => break,
-                    }
-                }
-            })
-            .context("spawning cladefs-w2c-console thread")?;
+        // Output reader threads (outside madsim simulation).
+        let mut output_threads = Vec::with_capacity(drains.len());
+        for (rd, sink, name) in drains {
+            let thread = thread::Builder::new()
+                .name(name.into())
+                .spawn(move || drain_output(rd, sink))
+                .with_context(|| format!("spawning {name} thread"))?;
+            output_threads.push(thread);
+        }
 
         // Start vsock bridge thread if enabled (outside madsim simulation).
         let (vsock_queue, vsock_thread) = if let Some(host_fd) = vsock_host_fd {
@@ -1281,7 +1272,7 @@ impl W2cProcessVm {
             vsock_queue,
             exit_monitor,
             vsock_thread: Mutex::new(vsock_thread),
-            console_thread: Mutex::new(Some(console_thread)),
+            output_threads: Mutex::new(output_threads),
             reaper_thread: Mutex::new(Some(reaper_thread)),
         })
     }
@@ -1337,7 +1328,9 @@ impl W2cProcessVm {
             // Joining for teardown; a panicked worker has already exited.
             let _ = h.join();
         }
-        if let Some(h) = self.console_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let output_threads =
+            std::mem::take(&mut *self.output_threads.lock().unwrap_or_else(|e| e.into_inner()));
+        for h in output_threads {
             // Joining for teardown; a panicked worker has already exited.
             let _ = h.join();
         }
@@ -1411,6 +1404,26 @@ fn spawn_tied_to_process(cmd: Command) -> io::Result<Child> {
 #[cfg(not(target_os = "linux"))]
 fn spawn_tied_to_process(mut cmd: Command) -> io::Result<Child> {
     cmd.spawn()
+}
+
+/// Feeds what a helper writes to `rd` into `sink` until it closes the pipe.
+fn drain_output(rd: OwnedFd, sink: Option<ConsoleSink>) {
+    // Wraps real OS pipe FD for the child's stdout or stderr (outside the simulation).
+    let mut reader = std::fs::File::from(rd);
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let (Some(sink), Some(chunk)) = (&sink, buf.get(..n)) {
+                    sink(chunk);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Child closed or broke its pipe on exit; stop draining.
+            Err(_) => break,
+        }
+    }
 }
 
 fn reap_child(

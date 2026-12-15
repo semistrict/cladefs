@@ -896,6 +896,18 @@ mod real {
             proc_cfg.memory_mib = u64::from(runtime.memory_mib.unwrap_or(256));
             let ready_sink = Arc::clone(&ready);
             proc_cfg.console_sink = Some(Arc::new(move |chunk| ready_sink.push(chunk)));
+            let helper_log = Mutex::new(HelperLog::new(Instant::now()));
+            let protocol = spec.key.2;
+            let cell = spec.key.0;
+            proc_cfg.diagnostics_sink = Some(Arc::new(move |chunk| {
+                let lines = helper_log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(chunk, Instant::now());
+                for line in lines {
+                    log::warn!("cladefsd: {protocol:?} export helper of {cell}: {line}");
+                }
+            }));
 
             let vm = Arc::new(W2cProcessVm::boot_dax(proc_cfg).map_err(|err| {
                 log::error!("cladefsd: spawning cladefs-unkernel-dax for {}: {err:#}", spec.key.0);
@@ -1041,6 +1053,33 @@ mod real {
     mod tests {
         use super::*;
 
+        /// A helper's lines come out whole however its chunks cut them, each cut to the cap, at
+        /// most the burst of them a window whatever floods in, the rest counted once a window
+        /// past; a line left unended logs nothing.
+        #[test]
+        fn a_helpers_log_is_whole_lines_capped_per_window() {
+            let start = Instant::now();
+            let mut log = HelperLog::new(start);
+            assert!(log.push(b"cladefs-unkernel-dax: WA", start).is_empty());
+            assert_eq!(
+                log.push(b"RN: waiting\npartial", start),
+                ["cladefs-unkernel-dax: WARN: waiting"]
+            );
+            let long = vec![b'x'; 3 * MAX_CONSOLE_TAIL];
+            let cut = log.push(&[&long[..], b"\n"].concat(), start);
+            assert_eq!(cut.len(), 1);
+            assert_eq!(cut[0].len(), MAX_CONSOLE_TAIL, "the partial line and the long one, cut");
+            let flood = b"spam\n".repeat(10_000);
+            let logged = log.push(&flood, start);
+            assert_eq!(logged.len() as u32, HELPER_LOG_BURST - 2);
+            let later = start + HELPER_LOG_WINDOW;
+            let dropped = 10_000 - (HELPER_LOG_BURST - 2) as usize;
+            assert_eq!(
+                log.push(b"after\n", later),
+                [format!("dropped {dropped} lines over the rate"), "after".to_owned()]
+            );
+        }
+
         fn answer(connected: bool) -> std::sync::mpsc::Receiver<bool> {
             let (tx, rx) = std::sync::mpsc::channel();
             tx.send(connected).unwrap();
@@ -1089,14 +1128,59 @@ mod real {
     struct ConsoleReadyState {
         ready: bool,
         tail: String,
-        /// The console's line so far, for [`HELPER_PREFIX`]'s lines.
-        line: String,
     }
 
-    /// What `cladefs-unkernel-dax`'s own messages start with (a demand fault waiting out
-    /// storage, or failing for good; its guest's trap), which this daemon logs: the guest's
-    /// console beside them is kept only as a tail for a failed startup.
-    const HELPER_PREFIX: &str = "cladefs-unkernel-dax: ";
+    /// The most lines of a helper's own (its stderr: a demand fault waiting out storage, or
+    /// failing for good; its guest's trap) an export logs each [`HELPER_LOG_WINDOW`], the rest
+    /// counted: a compromised helper can't flood the daemon's log, which every tenant's share.
+    const HELPER_LOG_BURST: u32 = 20;
+    const HELPER_LOG_WINDOW: Duration = Duration::from_secs(60);
+
+    /// The helper's own lines to log, from its stderr, which has a pipe of its own: no guest
+    /// writes it, nor cuts into its lines (`W2cDaxProcessConfig::diagnostics_sink`).
+    struct HelperLog {
+        line: Vec<u8>,
+        window: Instant,
+        logged: u32,
+        dropped: u64,
+    }
+
+    impl HelperLog {
+        fn new(now: Instant) -> Self {
+            Self { line: Vec::new(), window: now, logged: 0, dropped: 0 }
+        }
+
+        /// Takes in `chunk` and returns what to log of the lines it ends: each line, cut to
+        /// [`MAX_CONSOLE_TAIL`] bytes, up to [`HELPER_LOG_BURST`] a window, and once a window
+        /// past one that dropped some, how many it dropped.
+        fn push(&mut self, chunk: &[u8], now: Instant) -> Vec<String> {
+            let mut out = Vec::new();
+            for &b in chunk {
+                if b != b'\n' {
+                    if self.line.len() < MAX_CONSOLE_TAIL {
+                        self.line.push(b);
+                    }
+                    continue;
+                }
+                if now.saturating_duration_since(self.window) >= HELPER_LOG_WINDOW {
+                    if self.dropped > 0 {
+                        out.push(format!("dropped {} lines over the rate", self.dropped));
+                    }
+                    self.window = now;
+                    self.logged = 0;
+                    self.dropped = 0;
+                }
+                if self.logged < HELPER_LOG_BURST {
+                    self.logged += 1;
+                    out.push(String::from_utf8_lossy(&self.line).trim_end().to_owned());
+                } else {
+                    self.dropped += 1;
+                }
+                self.line.clear();
+            }
+            out
+        }
+    }
 
     struct ConsoleReadySignal {
         needle: String,
@@ -1108,11 +1192,7 @@ mod real {
         fn new(needle: String) -> Self {
             Self {
                 needle,
-                state: Mutex::new(ConsoleReadyState {
-                    ready: false,
-                    tail: String::new(),
-                    line: String::new(),
-                }),
+                state: Mutex::new(ConsoleReadyState { ready: false, tail: String::new() }),
                 cv: Condvar::new(),
             }
         }
@@ -1120,16 +1200,6 @@ mod real {
         fn push(&self, chunk: &[u8]) {
             let text = String::from_utf8_lossy(chunk);
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            for c in text.chars() {
-                if c == '\n' {
-                    if let Some(message) = st.line.trim_end().strip_prefix(HELPER_PREFIX) {
-                        log::warn!("cladefsd: export helper: {message}");
-                    }
-                    st.line.clear();
-                } else if st.line.len() < MAX_CONSOLE_TAIL {
-                    st.line.push(c);
-                }
-            }
             st.tail.push_str(&text);
             if st.tail.len() > MAX_CONSOLE_TAIL {
                 let mut cut = st.tail.len() - MAX_CONSOLE_TAIL;
