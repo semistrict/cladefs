@@ -94,7 +94,6 @@ pub mod faults;
 #[cfg(feature = "full")]
 pub mod fetch;
 pub mod gates;
-pub mod metadata;
 pub mod gc_metrics;
 #[cfg(feature = "full")]
 pub(crate) mod gcs;
@@ -109,6 +108,7 @@ mod heap;
 pub mod host;
 #[cfg(feature = "full")]
 pub mod host_disk;
+pub mod metadata;
 pub mod reader_pin;
 pub mod states;
 #[cfg(target_arch = "wasm32")]
