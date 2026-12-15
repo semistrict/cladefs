@@ -484,8 +484,11 @@ struct Uncommitted<'a> {
 
 impl Uncommitted<'_> {
     async fn abort(mut self) {
+        // Removals owns retry once unlink can suspend. Disarm Drop first so
+        // cancellation cannot charge the restored pack a second time.
+        let reservation = self.reservation.take().expect("active reservation");
         self.store.drop_uncommitted_pack(&self.pack).await;
-        self.reservation.take();
+        drop(reservation);
     }
 
     fn commit(mut self) -> Arc<Pack> {
@@ -2705,6 +2708,30 @@ mod cancellation_tests {
         assert!(!store.holds(pack.id));
         assert_eq!(store.bytes(), 0);
         assert!(!pack.path().exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_error_cleanup_leaves_one_charge_until_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let reservation = store.admit(123).unwrap();
+        let (pack, file) = store.make(Kind::Own).await.unwrap();
+        pack.admitted.store(reservation.total(), Ordering::Relaxed);
+        drop(file);
+        let guard = pack.fs_lock.lock().await;
+        let pending =
+            Uncommitted { store: &store, pack: pack.clone(), reservation: Some(reservation) };
+        let mut abort = Box::pin(pending.abort());
+        assert!(futures::poll!(&mut abort).is_pending());
+        drop(abort);
+        assert_eq!(store.dirty(), 0);
+        assert_eq!(store.committed_parts(), (direct::DIRECT_BLOCK, 0));
+        drop(guard);
+        let retry = store.select_for_committed(0);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(store.remove(retry).await, 0);
+        assert!(!pack.path().exists());
+        assert_eq!(store.committed_parts(), (0, 0));
     }
 
     #[tokio::test]
