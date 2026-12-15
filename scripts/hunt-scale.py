@@ -35,6 +35,10 @@ workflows' plumbing.
 Usage: scripts/hunt-scale.py [--scale NAME] [--date YYYYMMDD]
 Writes `scale=JSON` to $GITHUB_OUTPUT (to standard output without it), and the scale, a table, to
 $GITHUB_STEP_SUMMARY.
+
+Usage: scripts/hunt-scale.py fuzz SECS BUDGET TARGETS CPUS
+Says a fuzz suite's seconds a harness and its Bazel test timeout on the node it runs on (see
+`fuzz_run`), as `SECS TEST_TIMEOUT`.
 """
 
 import argparse
@@ -44,12 +48,13 @@ import os
 import sys
 
 # The most harnesses one fuzz target runs, one after another (cladefsd, cladefs_fskit,
-# unkernel_host): its Bazel timeout is this many times a harness's seconds, and some to build and
-# minimize a crash. A target given a fifth outlasts it, said TIMEOUT, not cut short unseen. The fuzz
-# job fuzzes for at most `budget`, that many harness's seconds: on a node with fewer CPUs than the
-# suite has targets, which Bazel then runs in waves, it gives each harness less (review 1167).
+# unkernel_host): its Bazel timeout is this many times a harness's seconds, and some to minimize a
+# crash. A target given a fifth outlasts it, said TIMEOUT, not cut short unseen.
 MOST_HARNESSES = 4
-FUZZ_SLACK_SECS = 1800
+FUZZ_SLACK_SECS = 900
+# What a fuzz job may spend before it fuzzes: Bazel's fuzz build, some 20 minutes on GitHub's
+# runners; a scale's fuzz budget, slack and this fit its job's timeout.
+FUZZ_BUILD_SECS = 2_700
 
 # The F_DISK shadow fuzzer's Bazel timeout, a seed's operation: 1,800 s for 4 seeds of 150 on
 # GitHub's runners, as Hunt gave it before scaling.
@@ -71,7 +76,7 @@ SCALES = {
         "madsim": {"shards": 2, "seeds": 2_000, "timeout": 300},
         "hostile": {"shards": 4, "cases": 1_920, "timeout": 120},
         "soak": {"secs": 1_800, "timeout": 90},
-        "fuzz": {"secs": 30, "timeout": 90},
+        "fuzz": {"secs": 30, "budget": 1_800, "timeout": 90},
         "go_fuzz": {"secs": 15, "timeout": 30},
         "fdisk": {"shards": 4, "seeds": 4, "ops": 150, "timeout": 90},
     },
@@ -81,7 +86,7 @@ SCALES = {
         "madsim": {"shards": 20, "seeds": 20_000, "timeout": 300},
         "hostile": {"shards": 8, "cases": 7_680, "timeout": 240},
         "soak": {"secs": 14_400, "timeout": 300},
-        "fuzz": {"secs": 3_600, "timeout": MOST_MINUTES},
+        "fuzz": {"secs": 3_600, "budget": 14_400, "timeout": MOST_MINUTES},
         "go_fuzz": {"secs": 1_800, "timeout": 180},
         "fdisk": {"shards": 8, "seeds": 16, "ops": 150, "timeout": 180},
     },
@@ -91,7 +96,7 @@ SCALES = {
         "madsim": {"shards": 3, "seeds": 6, "timeout": 90},
         "hostile": {"shards": 2, "cases": 16, "timeout": 60},
         "soak": {"secs": 300, "timeout": 60},
-        "fuzz": {"secs": 20, "timeout": 90},
+        "fuzz": {"secs": 20, "budget": 600, "timeout": 90},
         "go_fuzz": {"secs": 5, "timeout": 30},
         "fdisk": {"shards": 2, "seeds": 1, "ops": 30, "timeout": 60},
     },
@@ -133,10 +138,8 @@ def plan(name, night):
         "soak": {"secs": soak["secs"], "timeout": soak["timeout"]},
         "fuzz": {
             "secs": fuzz["secs"],
-            "harnesses": MOST_HARNESSES,
-            "budget": fuzz["secs"] * MOST_HARNESSES,
+            "budget": fuzz["budget"],
             "seed": seed,
-            "test_timeout": fuzz["secs"] * MOST_HARNESSES + FUZZ_SLACK_SECS,
             "timeout": fuzz["timeout"],
         },
         "go_fuzz": {"secs": go_fuzz["secs"], "timeout": go_fuzz["timeout"]},
@@ -153,7 +156,20 @@ def plan(name, night):
         if isinstance(values, dict) and not 0 < values["timeout"] <= MOST_MINUTES:
             raise ValueError(f"{name}: {hunter}'s timeout {values['timeout']} min is past "
                              f"{MOST_MINUTES}")
+    if FUZZ_BUILD_SECS + fuzz["budget"] + FUZZ_SLACK_SECS > fuzz["timeout"] * 60:
+        raise ValueError(f"{name}: the fuzz budget, its build and slack outlast its job")
     return planned
+
+
+def fuzz_run(secs, budget, targets, cpus):
+    """A fuzz suite's seconds a harness, and its Bazel test timeout, on a node of `cpus` CPUs:
+    Bazel runs its `targets` side by side, a CPU each, in waves where the CPUs are fewer, and a
+    target's harnesses one after another. Each harness the plan's `secs`, or fewer, so that every
+    wave fits the plan's `budget` (review 1167); and no target past the time its harnesses take, and
+    some, so that a hang shows as Bazel's TIMEOUT within the job's time, not its end unsaid."""
+    waves = -(-targets // max(cpus, 1))
+    each = max(1, min(secs, budget // (max(waves, 1) * MOST_HARNESSES)))
+    return each, each * MOST_HARNESSES + FUZZ_SLACK_SECS
 
 
 def table(planned):
@@ -175,6 +191,13 @@ def table(planned):
 
 
 def main(argv, environ=os.environ):
+    if argv[:1] == ["fuzz"]:
+        try:
+            secs, budget, targets, cpus = (int(arg) for arg in argv[1:])
+        except ValueError:
+            sys.exit("hunt-scale: fuzz SECS BUDGET TARGETS CPUS, each a number")
+        print(*fuzz_run(secs, budget, targets, cpus))
+        return 0
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--scale", default="", help=f"one of {', '.join(SCALES)}")
     parser.add_argument("--date", help="the night, YYYYMMDD (default: today, UTC)")

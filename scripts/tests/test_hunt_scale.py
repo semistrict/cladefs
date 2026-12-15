@@ -10,7 +10,7 @@ import json
 import re
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import script
@@ -101,6 +101,42 @@ class Scales(unittest.TestCase):
                     self.assertLessEqual(values["timeout"], 330, f"{name} {hunter}")
                     self.assertLessEqual(values.get("test_timeout", 0), values["timeout"] * 60,
                                          f"{name} {hunter}")
+
+    def test_a_fuzz_job_keeps_its_plans_seconds_where_its_budget_holds_them(self):
+        """GitHub's runners (4 vCPUs, //:fuzz_tests's 18 targets in 5 waves) keep their 30 s a
+        harness, and hotbed's 48-CPU node its hour; smaller nodes give each harness less."""
+        github, hotbed = (SCALE.plan(name, NIGHT)["fuzz"] for name in ("github", "hotbed"))
+        self.assertEqual(SCALE.fuzz_run(github["secs"], github["budget"], 18, 4)[0], 30)
+        self.assertEqual(SCALE.fuzz_run(hotbed["secs"], hotbed["budget"], 18, 48)[0], 3_600)
+        self.assertEqual(SCALE.fuzz_run(hotbed["secs"], hotbed["budget"], 18, 8)[0], 1_200)
+        self.assertEqual(SCALE.fuzz_run(hotbed["secs"], hotbed["budget"], 1, 1)[0], 3_600)
+
+    def test_no_fuzz_job_outlasts_its_timeout_on_any_node(self):
+        """Whatever node it lands on: every wave of harnesses within the budget, a hang in the last
+        wave said by Bazel's TIMEOUT before the job's own (review 1169)."""
+        for name in SCALE.SCALES:
+            fuzz = SCALE.plan(name, NIGHT)["fuzz"]
+            for targets in (1, 4, 18, 19, 40):
+                for cpus in (1, 2, 4, 8, 16, 48, 64):
+                    secs, test_timeout = SCALE.fuzz_run(fuzz["secs"], fuzz["budget"], targets, cpus)
+                    waves = -(-targets // cpus)
+                    self.assertGreaterEqual(secs, 1)
+                    self.assertLessEqual(secs, fuzz["secs"])
+                    last_starts = (waves - 1) * secs * SCALE.MOST_HARNESSES
+                    if secs > 1:
+                        self.assertLessEqual(last_starts + test_timeout,
+                                             fuzz["budget"] + SCALE.FUZZ_SLACK_SECS,
+                                             f"{name}: {targets} targets on {cpus} CPUs")
+                    self.assertLessEqual(SCALE.FUZZ_BUILD_SECS + fuzz["budget"] + SCALE.FUZZ_SLACK_SECS,
+                                         fuzz["timeout"] * 60, name)
+
+    def test_fuzz_sizes_are_said_as_the_step_reads_them(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(SCALE.main(["fuzz", "30", "1800", "18", "4"], {}), 0)
+        self.assertEqual(out.getvalue(), f"30 {30 * 4 + SCALE.FUZZ_SLACK_SECS}\n")
+        with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
+            SCALE.main(["fuzz", "30", "1800", "eighteen", "4"], {})
 
     def test_the_plan_is_an_output_and_the_summary_a_table(self):
         with tempfile.TemporaryDirectory() as directory:
