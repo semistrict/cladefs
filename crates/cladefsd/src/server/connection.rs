@@ -966,6 +966,8 @@ pub(super) fn serve_future(
                 mut self: std::pin::Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
             ) -> std::task::Poll<Self::Output> {
+                // sync host_fs: marks this poll allowed to block, as the pool's threads are below;
+                // not a disk call itself (board 10824).
                 host_fs::may_block(|| self.0.as_mut().poll(cx))
             }
         }
@@ -982,6 +984,7 @@ pub(super) fn serve_future(
             let _io = daemon.runtime().enter();
             // cladefs: runs on `Pool` (dedicated blocking threads, not tokio's workers), entering
             // `daemon.runtime()` only for timers and spawns (board 10824).
+            // sync host_fs: marks the pool's dedicated thread allowed to block; not a disk call.
             host_fs::may_block(|| runnable.run());
         };
         let scheduled = Arc::clone(&daemon);
