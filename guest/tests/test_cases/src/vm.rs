@@ -2141,11 +2141,17 @@ mod tests {
         let console = format!("{boot}{oops}{lockups}");
         // REPORT_BEFORE lines before the oops' own: the corruption's, BUG()'s and boot's.
         let before: String = (15..20).map(|at| format!("[    0.{at:02}] booting\n")).collect();
-        assert_eq!(first_report(&console), Some(format!("{before}{oops}")));
+        assert_eq!(
+            first_report(&console),
+            Some(Report {
+                title: "Oops: invalid opcode: 0000 [#1] SMP NOPTI".to_owned(),
+                text: format!("{before}{oops}"),
+            })
+        );
         assert_eq!(first_report(&boot), None);
         // A report with no end, as a panic cuts one off, kept to REPORT_BYTES.
         let endless = format!("[ 1.0] BUG: unable to handle page fault\n{lockups}");
-        let kept = first_report(&endless).unwrap();
+        let kept = first_report(&endless).unwrap().text;
         assert!(kept.len() <= REPORT_BYTES, "{} bytes kept", kept.len());
         assert!(kept.starts_with("[ 1.0] BUG: unable to handle page fault\n"), "{kept}");
         assert!(kept.ends_with("(the rest of the report, past 16 KiB, is in the console)\n"));
@@ -2218,6 +2224,21 @@ mod tests {
         assert_eq!(
             checked("lockup.console.txt", lockup),
             Err(format!("a kernel complained: {:#?}", vec![lockup.trim_end()]))
+        );
+        // Board 17469: the KASAN kernel's reports, KASAN's own and UBSAN's, which says no "BUG:".
+        let kasan = "[    5.1] BUG: KASAN: slab-use-after-free in cladefs_dax_seal+0x1/0x2\n";
+        assert_eq!(
+            checked("kasan.console.txt", kasan),
+            Err(format!("a kernel complained: {:#?}", vec![kasan.trim_end()]))
+        );
+        let ubsan = "[    5.1] UBSAN: shift-out-of-bounds in fs/cladefs/dax.c:120:9\n";
+        assert_eq!(
+            checked("ubsan.console.txt", ubsan),
+            Err(format!("a kernel complained: {:#?}", vec![ubsan.trim_end()]))
+        );
+        assert_eq!(
+            first_report(ubsan).map(|report| report.title),
+            Some("UBSAN: shift-out-of-bounds in fs/cladefs/dax.c:120:9".to_owned())
         );
         let theirs = kcsan("alloc_pid / copy_process", "0x1 -> 0x2");
         assert_eq!(checked("theirs.console.txt", &theirs), Ok(()));
@@ -2417,10 +2438,13 @@ fn kcsan_accesses<'a>(report: &[&'a str]) -> Vec<KcsanAccess<'a>> {
 /// What a kernel says as it finds itself wrong, anywhere in a line: a BUG's, after a prefix too
 /// (the watchdog's "watchdog: BUG: soft lockup"), an oops' (a BUG()'s, "kernel BUG at FILE:LINE!"
 /// then "Oops: invalid opcode", or a general protection fault's, neither of which says "BUG:"),
-/// lockdep's, KCSAN's, and a sleep in atomic context; and [`WARNING`], at a message's start.
-const COMPLAINTS: [&str; 7] = [
+/// lockdep's, KCSAN's, and a sleep in atomic context; and [`WARNING`], at a message's start. KASAN's
+/// and KFENCE's say "BUG:" too ("BUG: KASAN: slab-use-after-free in ..."); UBSAN's don't ("UBSAN:
+/// shift-out-of-bounds in ...", the KASAN kernel's, board 17469).
+const COMPLAINTS: [&str; 8] = [
     "BUG:",
     "Oops:",
+    "UBSAN:",
     "possible circular locking",
     "possible recursive locking",
     "inconsistent lock state",
@@ -2473,14 +2497,25 @@ const REPORT_BEFORE: usize = 8;
 /// report: an oops' registers, its stack and the modules linked, with room to spare.
 const REPORT_BYTES: usize = 16 << 10;
 
+/// cladefs: a kernel's first report ([`first_report`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    /// The message of the line that complains, which names the report: "BUG: KASAN:
+    /// slab-use-after-free in cladefs_dax_seal+0x1/0x2", what a run's summary lists (board 17469).
+    pub title: String,
+    /// The report, as [`first_report`] keeps it.
+    pub text: String,
+}
+
 /// cladefs: the first report of a console's kernel, of its first complaint (as [`complaints`] finds
 /// them): from REPORT_BEFORE lines before it to the end of its trace ("---[ end trace ...]---"),
 /// REPORT_BYTES at most. A guest whose task died holding a lock prints its oops once, then soft
 /// lockups for minutes, every CPU's, till a console's tail holds them alone: what went wrong
 /// first is the one report to keep (TASK-311). None if its kernel didn't complain.
-pub fn first_report(console: &str) -> Option<String> {
+pub fn first_report(console: &str) -> Option<Report> {
     let lines: Vec<&str> = console.lines().collect();
     let first = complained(&lines).next()?;
+    let title = message(lines[first]).to_owned();
     let cut =
         format!("(the rest of the report, past {} KiB, is in the console)\n", REPORT_BYTES >> 10);
     let mut report = String::new();
@@ -2495,7 +2530,7 @@ pub fn first_report(console: &str) -> Option<String> {
             break;
         }
     }
-    Some(report)
+    Some(Report { title, text: report })
 }
 
 /// The indices of the lines of a console, `lines`, in which its kernel complains, but for KCSAN's
