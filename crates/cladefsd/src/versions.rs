@@ -384,10 +384,11 @@ enum Published {
 
 impl Reference {
     /// Publishes a reference to `origin`, a fresh one each try ([`PUBLISH_TRIES`], the bucket's
-    /// pause between), so that a bucket's passing failure fails no open: a try's reference whose
+    /// pause between), so that the store's passing failure fails no open: a try's reference whose
     /// PUT went unanswered is withdrawn as it is let go of ([`Published::Sent`]), and the next
-    /// try's ID is new, as every publication's is. A refusal (`ESTALE`, its incarnation retired)
-    /// is no failure of the bucket's, and is not tried again.
+    /// try's ID is new, as every publication's is. Only a store that gave no answer is tried again
+    /// ([`Unpublished::passing`]): a refusal, the bucket's or its incarnation's retirement
+    /// (`ESTALE`), is the open's answer (hotbed review 1220).
     async fn publish_retrying(
         daemon: &Arc<Daemon>,
         bucket: &Arc<RoutedBucket>,
@@ -399,12 +400,13 @@ impl Reference {
         loop {
             let publishing = Self::publish(daemon, bucket.clone(), readers.clone(), origin, tried);
             match publishing.await {
-                Err(err) if err.errno == Errno::EIO && tried < PUBLISH_TRIES => {
-                    log::info!("cladefsd: publishing a reader reference, try {tried}: {err}");
+                Ok(published) => return Ok(published),
+                Err(Unpublished { error, passing: true }) if tried < PUBLISH_TRIES => {
+                    log::info!("cladefsd: publishing a reader reference, try {tried}: {error}");
                     bucket.pause(tried).await;
                     tried += 1;
                 }
-                published => return published,
+                Err(Unpublished { error, .. }) => return Err(error),
             }
         }
     }
@@ -415,10 +417,10 @@ impl Reference {
         readers: Arc<Readers>,
         origin: Origin,
         tried: u32,
-    ) -> Result<Arc<Self>, CellError> {
+    ) -> Result<Arc<Self>, Unpublished> {
         let id = cladefs_core::host_cell::new_cell(&bucket, origin.parent.tenant)
             .await
-            .map_err(failed)?;
+            .map_err(|failure| Unpublished::refused(failure, "minting a reader reference's ID"))?;
         let incarnation = readers.incarnation;
         let mut owner = Self {
             daemon: Arc::downgrade(daemon),
@@ -432,7 +434,8 @@ impl Reference {
         owner.publications.members.lock().unwrap().insert(layout::ephemeral_bucket(origin.parent));
         owner.publications.active.lock().unwrap().insert(id);
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, id);
-        owner.bucket.create_reader_reference(&index).await.map_err(failed)?;
+        let indexed = owner.bucket.create_reader_reference(&index).await;
+        indexed.map_err(|err| Unpublished::of_put(&index, err))?;
         let key = layout::ephemeral_reference(origin.parent, origin.at, incarnation, id);
         // BUGGIFY (board 17528): the reference landing long after the reader's first trusted read,
         // its version dropped and a pass over its cell between.
@@ -445,26 +448,67 @@ impl Reference {
         // that would find it failing too: withdrawn as it is let go of, landed, the next try's
         // reference a fresh one ([`Self::publish_retrying`]).
         if answered.is_ok() && tried == 1 && bucket_cell::buggify!(0.1) {
-            return Err(failed(format!("BUGGIFY: reader reference {key}'s answer lost")));
+            let lost = failed(format!("BUGGIFY: reader reference {key}'s answer lost"));
+            return Err(Unpublished { error: lost, passing: true });
         }
-        // An error may come after the PUT landed: found there, it is as good as answered; not
-        // found, or its HEAD failing, it may land yet, and is withdrawn as it is let go of.
-        if let Err(err) = answered {
-            let landed = bucket::head(&*owner.bucket, &key).await.map_err(|head| {
-                failed(format!("publishing reader reference {key}: {err}; its HEAD: {head}"))
-            })?;
-            if landed.is_none() {
-                return Err(failed(format!("publishing reader reference {key}: {err}")));
+        match answered {
+            Ok(()) => {}
+            // An answer the store didn't give may come after the PUT landed: found there, it is as
+            // good as answered; not found, or its HEAD refused, it may land yet, and is withdrawn
+            // as it is let go of.
+            Err(err @ (bucket::Error::Unavailable | bucket::Error::Expired)) => {
+                let landed = bucket::head(&*owner.bucket, &key).await.map_err(|head| {
+                    let why = format!("publishing reader reference {key}: {err}; its HEAD");
+                    Unpublished::refused(head, &why)
+                })?;
+                if landed.is_none() {
+                    return Err(Unpublished::of_put(&key, err));
+                }
             }
+            Err(err) => return Err(Unpublished::of_put(&key, err)),
         }
         owner.published = Published::Referred;
-        if lifecycle::decommissioned(&*owner.bucket, incarnation, origin.parent)
-            .await
-            .map_err(failed)?
-        {
-            return Err(Errno::ESTALE.into());
+        let decommissioned = lifecycle::decommissioned(&*owner.bucket, incarnation, origin.parent);
+        let decommissioned = decommissioned.await.map_err(|refused| {
+            Unpublished::refused(refused, "reading its incarnation's retirement")
+        })?;
+        if decommissioned {
+            return Err(Unpublished { error: Errno::ESTALE.into(), passing: false });
         }
         Ok(Arc::new(owner))
+    }
+}
+
+/// Why a [`Reference`]'s publication failed, and whether a try of a fresh one may yet succeed.
+struct Unpublished {
+    error: CellError,
+    /// The store gave no answer (`Unavailable`, or its credentials expired, which its next
+    /// request refreshes): another try, of a fresh reference, may succeed. Not so of a refusal,
+    /// whatever is tried again.
+    passing: bool,
+}
+
+impl Unpublished {
+    /// A publication's PUT of `key` failing with `err`.
+    fn of_put(key: &str, err: bucket::Error) -> Self {
+        match err {
+            bucket::Error::Refused(refusal) => {
+                Self::refused(bucket::Refused { key: key.to_owned(), refusal }, "its PUT")
+            }
+            err @ (bucket::Error::Unavailable | bucket::Error::Expired) => {
+                Self { error: failed(format!("publishing {key}: {err}")), passing: true }
+            }
+            err => Self { error: failed(format!("publishing {key}: {err}")), passing: false },
+        }
+    }
+
+    /// A refusal (or a failure the bucket's requests retried until it answered, as one) while
+    /// `doing`, with its errno, as every bucket refusal's is said ([`cladefs_core::bucket::errno`]).
+    fn refused(failure: impl Into<local_cell::upload::Failure>, doing: &str) -> Self {
+        let failure = failure.into();
+        let errno = cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO);
+        let error = CellError { errno, reason: Some(format!("{doing}: {failure}")) };
+        Self { error, passing: false }
     }
 }
 
@@ -643,7 +687,7 @@ mod tests {
             let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
             let origin = Origin { parent, at: 42, epoch: 1 };
             let publishing = Reference::publish(daemon, bucket.clone(), held.clone(), origin, 2);
-            let reference = publishing.await.unwrap();
+            let reference = publishing.await.map_err(|unpublished| unpublished.error).unwrap();
             let key = layout::ephemeral_reference(parent, 42, held.incarnation, reference.id);
             assert!(bucket::head(&*bucket, &key).await.unwrap().is_some());
             // The bound full whatever else releases meanwhile: added to, not set.
