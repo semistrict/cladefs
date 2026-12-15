@@ -39,7 +39,7 @@ repository root.
    [uploader](../crates/local_cell/src/upload.rs), including
    [gathering closed segments](../crates/local_cell/src/upload/gather.rs).
    The separate upload barrier is `SyncCell` in
-   [cells.rs](../crates/cladefsd/src/cells.rs) (`sync`, `uploaded_and_detach`).
+   [cells/wal.rs](../crates/cladefsd/src/cells/wal.rs) (`sync`, `uploaded_and_detach`).
 
 The guest runs Linux XFS or ext4. Its journal and filesystem root are part of the disk's
 contents. File metadata operations stay inside that filesystem. For a runnable example see
