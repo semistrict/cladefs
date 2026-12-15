@@ -597,7 +597,11 @@ mod guest {
             OpenOptions::new().read(true).write(true).open(&keep_path).unwrap().sync_all().unwrap();
             // The unlinked file's stores are dead, so its eviction drops them unflushed (0017
             // flushes a linked inode's alone): never committed, they are still in the window
-            // over its freed blocks, until settling discards those (board 17482).
+            // over its freed blocks, until settling discards those (board 17482). A sync first
+            // commits every tracked page, so that only those stores differ and the oracle's first
+            // samples are theirs.
+            // SAFETY: a plain system call.
+            unsafe { libc::sync() };
             oracle.expect_dirty("drop-caches-evict-unflushed", evict_phys, 0x92, 0x0f);
             settle_verify(fs_kind, &mut oracle, "drop-caches-eviction", true);
         }
