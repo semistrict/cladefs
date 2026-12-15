@@ -193,7 +193,9 @@ pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
 #[cfg(feature = "crypto")]
 const LEVEL: i32 = DEFAULT_ZSTD_LEVEL;
 
-// Per node: a NodeAtomicI32 holds a level for each simulated node (review 424).
+// Pooled PartPackers have no host argument and read the process setting before packing.
+// Each simulated node incarnation has its own setting (review 424). Two hosts in one
+// process still share the last configured level (board 17752).
 #[cfg(feature = "crypto")]
 static ZSTD_LEVEL: node_local::NodeAtomicI32 = node_local::NodeAtomicI32::new(LEVEL);
 
