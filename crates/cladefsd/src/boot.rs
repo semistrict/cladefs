@@ -228,6 +228,13 @@ pub(super) async fn boot_embedded_with_vars(
     // OnceLock: boot_embedded initializes drain_mode once for this Daemon instance (board 17273).
     let _ = daemon.drain_mode.set(config.daemon.drain_mode);
 
+    let legacy_bucket = || -> anyhow::Result<_> {
+        let bucket = crate::storage::daemon_bucket_on(daemon)
+            .map_err(|err| anyhow::anyhow!("opening home bucket for legacy WAL: {err}"))?;
+        let kms = cladefs_core::bucket::kms_on(&daemon.host)
+            .map_err(|err| anyhow::anyhow!("opening KMS for legacy WAL: {err}"))?;
+        Ok((bucket, kms))
+    };
     let opened_wals: Vec<(
         Option<String>,
         Option<std::path::PathBuf>,
@@ -281,12 +288,13 @@ pub(super) async fn boot_embedded_with_vars(
             Ok(canonical_dir)
         })
         .await?;
-        let volume =
-            local_cell::wal_volume::WalVolume::open(&canonical_dir, Some(canonical_dir.as_path()))
-                .await
-                .with_context(|| {
-                    format!("opening durable volume at {}", canonical_dir.display())
-                })?;
+        let volume = local_cell::wal_volume::WalVolume::open_with_bucket(
+            &canonical_dir,
+            Some(canonical_dir.as_path()),
+            legacy_bucket,
+        )
+        .await
+        .with_context(|| format!("opening durable volume at {}", canonical_dir.display()))?;
         log::info!(
             "cladefsd: opened shared durable volume {} at {}",
             bucket_cell::layout::format_wal_uuid(volume.id()),
@@ -420,9 +428,10 @@ pub(super) async fn boot_embedded_with_vars(
                     canonical_root.display()
                 );
             }
-            let volume = local_cell::wal_volume::WalVolume::open(
+            let volume = local_cell::wal_volume::WalVolume::open_with_bucket(
                 &canonical_root,
                 Some(legacy_wal_dir.as_path()),
+                legacy_bucket,
             )
             .await
             .with_context(|| {

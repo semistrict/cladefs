@@ -20,7 +20,9 @@ mod legacy;
 use crate::layout::{CellFile, DESCRIPTION, LOGS, OPEN_SEGMENTS, SEGMENTS, format_for_storage};
 use anyhow::{Context as _, Error, ensure};
 use bucket_cell::Bucket;
+use bucket_cell::keys::CachingKms;
 use bucket_cell::layout::{CellId, format_wal_uuid, new_wal_uuid_v7};
+use bucket_cell::routed::RoutedBucket;
 use bucket_cell::writer::Writer;
 use event_listener::Event;
 use host_fs::aio;
@@ -183,6 +185,19 @@ impl WalVolume {
         root: impl AsRef<Path>,
         legacy_wal_dir: Option<&Path>,
     ) -> Result<Arc<Self>, Error> {
+        Self::open_with_bucket(root, legacy_wal_dir, || {
+            Err(anyhow::anyhow!("cannot verify un-drained commit frames without a bucket"))
+        })
+        .await
+    }
+
+    /// As [`Self::open`], with access to the daemon's bucket and KMS to verify commits retained
+    /// by a legacy writer after upload. Resolve them only if the ring has entries.
+    pub async fn open_with_bucket(
+        root: impl AsRef<Path>,
+        legacy_wal_dir: Option<&Path>,
+        bucket: impl FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>), Error>,
+    ) -> Result<Arc<Self>, Error> {
         let root = root.as_ref().to_path_buf();
         host_fs::aio::create_dir_all_durably(&root)
             .await
@@ -232,66 +247,57 @@ impl WalVolume {
             }
         }
 
-        // Whenever a legacy `wal.sb` exists, ALWAYS verify that the legacy ring contains zero
-        // un-drained commit frames (even if `volume.sb` already exists from a prior upgrade, in
-        // case the node rolled back to an older storage-8 binary that wrote ring-only commits and
-        // then upgraded back; C1).
-        let legacy_wal_id = if let Some((legacy_dir, legacy_sb)) = legacy_sb_path {
-            let bytes = read_regular_bounded(&legacy_sb, SECTOR_SIZE)
-                .await
-                .with_context(|| format!("reading legacy {}", legacy_sb.display()))?;
-            let decoded = crate::posix_wal::format::Superblock::decode(&bytes)
-                .with_context(|| format!("decoding legacy {}", legacy_sb.display()))?;
-            legacy::ensure_legacy_ring_drained(&legacy_dir, decoded.wal_id, decoded.segment_bytes)
-                .await?;
-            Some((legacy_dir, decoded.wal_id))
-        } else {
-            None
-        };
-
         let sb_path = root.join(SUPERBLOCK_FILE);
-        let volume_id = match host_fs::aio::symlink_metadata(&sb_path).await {
+        let existing = match aio::symlink_metadata(&sb_path).await {
             Ok(_) => {
                 let bytes = read_regular_bounded(&sb_path, SECTOR_SIZE)
                     .await
                     .with_context(|| format!("reading {}", sb_path.display()))?;
-                let existing_id = VolumeSuperblock::decode(&bytes)
-                    .with_context(|| format!("decoding {}", sb_path.display()))?
-                    .volume_id;
-                if let Some((legacy_dir, legacy_id)) = legacy_wal_id {
-                    ensure!(
-                        existing_id == legacy_id,
-                        "durable volume {} at {} does not match legacy wal.sb {} at {}",
-                        format_wal_uuid(existing_id),
-                        sb_path.display(),
-                        format_wal_uuid(legacy_id),
-                        legacy_dir.display(),
-                    );
-                }
-                existing_id
+                Some(
+                    VolumeSuperblock::decode(&bytes)
+                        .with_context(|| format!("decoding {}", sb_path.display()))?
+                        .volume_id,
+                )
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let volume_id = match legacy_wal_id {
-                    Some((legacy_dir, wal_id)) => {
-                        log::info!(
-                            "cladefs: upgraded drained legacy POSIX WAL volume {} at {} to durable \
-                             volume at {}",
-                            format_wal_uuid(wal_id),
-                            legacy_dir.display(),
-                            root.display(),
-                        );
-                        wal_id
-                    }
-                    None => new_wal_uuid_v7(),
-                };
-                let encoded = VolumeSuperblock { volume_id }.encode();
-                write_superblock_atomic(&root, &tmp_sb, &sb_path, &encoded).await?;
-                volume_id
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => {
                 return Err(Error::new(err).context(format!("stating {}", sb_path.display())));
             }
         };
+
+        // Check again after rollback even if volume.sb exists. An older binary may have
+        // published new ring-only commits since the previous upgrade.
+        let volume_id = if let Some((legacy_dir, legacy_sb)) = legacy_sb_path {
+            let bytes = read_regular_bounded(&legacy_sb, SECTOR_SIZE).await?;
+            let decoded = crate::posix_wal::format::Superblock::decode(&bytes)
+                .with_context(|| format!("decoding legacy {}", legacy_sb.display()))?;
+            if let Some(id) = existing {
+                ensure!(
+                    id == decoded.wal_id,
+                    "durable volume {} at {} does not match legacy wal.sb {} at {}",
+                    format_wal_uuid(id),
+                    sb_path.display(),
+                    format_wal_uuid(decoded.wal_id),
+                    legacy_dir.display()
+                );
+            }
+            legacy::verify_and_retire(&legacy_dir, decoded, bucket).await?;
+            if existing.is_none() {
+                log::info!(
+                    "cladefs: upgraded drained legacy POSIX WAL volume {} at {} to durable volume at {}",
+                    format_wal_uuid(decoded.wal_id),
+                    legacy_dir.display(),
+                    root.display()
+                );
+            }
+            decoded.wal_id
+        } else {
+            existing.unwrap_or_else(new_wal_uuid_v7)
+        };
+        if existing.is_none() {
+            let encoded = VolumeSuperblock { volume_id }.encode();
+            write_superblock_atomic(&root, &tmp_sb, &sb_path, &encoded).await?;
+        }
 
         Ok(Arc::new(Self { root, volume_id, locks: Mutex::new(locks) }))
     }

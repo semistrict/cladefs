@@ -3224,6 +3224,183 @@ async fn wal_v21_local_hole_punch_survives_sibling_read_and_crash_recovery() {
     }
 }
 
+/// Board 17689. A clean old writer could release every commit without rotating its
+/// active segment. Build the corresponding v1 bytes under the guest cells' actual DEKs.
+#[madsim::test]
+async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
+    use bucket_cell::keys::{CellKeys, ring};
+    use host_fs::aio;
+    use local_cell::posix_wal::format::{
+        FORMAT, PredecessorInfo, SECTOR_SIZE, SegmentHeader, Superblock, WalCommitPayload,
+        encode_batch_frame, seal_entry_chunks, seal_reset_entry, segment_filename,
+    };
+    use local_cell::wal_volume::{VolumeSuperblock, WalVolume};
+
+    let _latency = WalLatencyGuard::nvme();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    format_at_storage(&bucket, 8).await;
+    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::wal());
+    let _ended = crate::Ended(vec![nodes[0].id()]);
+    let handle = madsim::runtime::Handle::current();
+    let node = || handle.get_node(nodes[0].id()).unwrap();
+    let mgr = manager();
+    let original = mgr.spawn(async { wait_for_wal_id(1).await }).await.unwrap();
+    let cells = mgr
+        .spawn(async {
+            let mut cells = Vec::new();
+            for level in [FsyncLevel::Wal, FsyncLevel::Ordered] {
+                let id = connect(1)
+                    .await
+                    .create_cell(CreateCellRequest {
+                        capacity: 64 << 20,
+                        kind: CellKind::Disk as i32,
+                        token: Some(1),
+                        fsync: level as i32,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .cell;
+                cells.push(cladefs::CellId { tenant: 0, id });
+            }
+            cells
+        })
+        .await
+        .unwrap();
+
+    let disk = wal_dir(&roots[0]);
+    let writers = cells.clone();
+    node()
+        .spawn(async move {
+            let daemon = crate::daemon_on(madsim::plugin::node()).unwrap();
+            let kms = cladefs_core::bucket::kms_on(daemon.host()).unwrap();
+            for &cell in &writers {
+                let g = guest().await;
+                g.open_cell(cell).await.unwrap();
+                g.write(cladefs::ExtentId::new(cell.id, 1), 0, &wal_block(cell.id, 1, 4096))
+                    .await
+                    .unwrap();
+                g.commit(cladefs::Commit::Uploaded).await.unwrap();
+                g.close();
+            }
+            daemon.drain(Duration::from_secs(30)).await.unwrap();
+            let sb = disk.join("volume.sb");
+            let id = VolumeSuperblock::decode(&aio::read(&sb).await.unwrap()).unwrap().volume_id;
+            let legacy = disk.join("wal");
+            aio::create_dir_all_durably(&legacy).await.unwrap();
+            let size = 64 << 10;
+            let write = async |path: &std::path::Path, bytes: &[u8]| {
+                let mut file = aio::File::create(path).await.unwrap();
+                file.write_all(bytes).await.unwrap();
+                file.sync_all().await.unwrap();
+                aio::sync_dir(&legacy).await.unwrap();
+            };
+            write(&legacy.join("wal.sb"), &Superblock::new(id, size).unwrap().encode()).await;
+            let mut entries = Vec::new();
+            let mut pending = Vec::new();
+            for &cell in &writers {
+                let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
+                assert!(head.wal.is_none());
+                let keys = CellKeys::fresh(cell, &head, kms.clone());
+                let ring = ring(&*bucket, &keys, cell, &head, true).await.unwrap();
+                let (dek, key) = ring.encrypting();
+                let seal = |seq| {
+                    let bytes = WalCommitPayload::Data {
+                        extents: vec![(
+                            cladefs::ExtentId::new(cell.id, seq),
+                            wal_block(cell.id, seq, 4096),
+                        )],
+                        frees: vec![],
+                        root: None,
+                        capacity: None,
+                        next_sequence: seq + 1,
+                    }
+                    .encode()
+                    .unwrap();
+                    seal_entry_chunks(
+                        id,
+                        cell,
+                        head.epoch,
+                        seq,
+                        (&dek, key),
+                        extent_keys::Salt::random(),
+                        &bytes,
+                        2048,
+                    )
+                    .unwrap()
+                };
+                if head.level == Some(bucket_cell::layout::Fsync::Wal) {
+                    entries.push(
+                        seal_reset_entry(
+                            id,
+                            cell,
+                            head.epoch,
+                            1,
+                            (&dek, key),
+                            extent_keys::Salt::random(),
+                        )
+                        .unwrap(),
+                    );
+                }
+                entries.extend(seal(1));
+                pending = seal(2);
+            }
+            let path = legacy.join(segment_filename(1));
+            let image = |records: &[_]| {
+                let mut bytes = SegmentHeader {
+                    version: FORMAT.current,
+                    sector_size: SECTOR_SIZE as u32,
+                    wal_id: id,
+                    segment_seq: 1,
+                    segment_bytes: size,
+                    predecessor: PredecessorInfo::default(),
+                    flags: 0,
+                }
+                .encode()
+                .to_vec();
+                bytes.extend(encode_batch_frame(id, 1, 1, records).unwrap().0);
+                bytes.resize(size as usize, 0);
+                bytes
+            };
+            // A rollback can leave a new, unuploaded Ordered tail despite volume.sb and
+            // head.wal == None. A good first cell must not mask it. Also test CRC-valid forgery.
+            let mut ahead = entries.clone();
+            ahead.extend(pending);
+            let mut forged = entries.clone();
+            forged.last_mut().unwrap().tag[0] ^= 1;
+            for (records, reason) in
+                [(ahead, "exceeds uploaded"), (forged, "authentication failed")]
+            {
+                let bytes = image(&records);
+                write(&path, &bytes).await;
+                let err = WalVolume::open_with_bucket(&disk, Some(&legacy), || {
+                    Ok((bucket.clone(), kms.clone()))
+                })
+                .await
+                .unwrap_err();
+                assert!(format!("{err:#}").contains(reason), "{err:#}");
+                assert_eq!(aio::read(&path).await.unwrap(), bytes);
+            }
+            // Recreate the first upgrade. Only the legacy superblock and its acknowledged
+            // tail are present when the real daemon starts.
+            write(&path, &image(&entries)).await;
+            aio::remove_file(&sb).await.unwrap();
+            aio::sync_dir(&disk).await.unwrap();
+        })
+        .await
+        .unwrap();
+    kill_down(nodes[0].id()).await;
+    node_local::start(nodes[0].id());
+    assert_eq!(mgr.spawn(async { wait_for_wal_id(1).await }).await.unwrap(), original);
+    for cell in cells {
+        verify_blocks(node(), cell.id, BTreeMap::from([(1, wal_block(cell.id, 1, 4096))]))
+            .await
+            .unwrap();
+    }
+}
+
 /// Boards 17308 & 17310: Automatic on-startup disk upgrade — a node booting with a legacy
 /// `<disk>/wal/wal.sb` superblock and a v20 `store` description automatically creates
 /// `<disk>/volume.sb` inheriting the exact legacy 16-byte UUIDv7 and upgrades `store` to v21.
