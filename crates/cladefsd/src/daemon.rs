@@ -45,6 +45,8 @@ pub struct VmCellGrant {
     /// When true, `cladefsd` opens the cell's disk read-only and refuses all guest mutations
     /// (writes, discards, commits, direct commit virtqueue flushes, and resizes) with `EROFS`.
     pub read_only: bool,
+    /// Nonzero selects only this uploaded disk version and requires read_only.
+    pub version: u64,
 }
 
 /// Guard for a per-VM cell-scoped Unix socket listener started by
@@ -1061,7 +1063,7 @@ impl Daemon {
         gid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
         self.serve_vm_socket_for_cells(
-            vec![VmCellGrant { cell, read_only: false }],
+            vec![VmCellGrant { version: 0, cell, read_only: false }],
             socket,
             uid,
             gid,
@@ -1086,26 +1088,19 @@ impl Daemon {
         gid: Option<u32>,
         peer_pid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
-        self.serve_vm_socket_with_versions(cells, Default::default(), socket, uid, gid, peer_pid)
-            .await
-    }
-
-    #[cfg(not(madsim))]
-    pub(crate) async fn serve_vm_socket_with_versions(
-        self: &Arc<Self>,
-        cells: Vec<VmCellGrant>,
-        versions: std::collections::HashMap<cladefs_core::CellId, u64>,
-        socket: PathBuf,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        peer_pid: Option<u32>,
-    ) -> Result<VmSocketGuard, cladefs_core::Errno> {
+        let mut versions = std::collections::HashMap::new();
         let Some(first) = cells.first().copied() else {
             return Err(cladefs_core::Errno::EINVAL);
         };
         let tenant = first.cell.tenant;
         let mut seen = std::collections::HashSet::with_capacity(cells.len());
         for grant in &cells {
+            if grant.version != 0 {
+                if !grant.read_only {
+                    return Err(cladefs_core::Errno::EINVAL);
+                }
+                versions.insert(grant.cell, grant.version);
+            }
             if grant.cell.id == 0 || grant.cell.tenant != tenant || !seen.insert(grant.cell) {
                 return Err(cladefs_core::Errno::EINVAL);
             }

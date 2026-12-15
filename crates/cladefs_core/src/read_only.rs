@@ -608,6 +608,8 @@ impl VersionReader {
     }
 
     pub fn retire(&self) {
+        // Every open view shares the snapshot but has its own DAX halt state.
+        self.snapshot.halt_pin_lost();
         self.halt.halt(|| "version reader incarnation decommissioned".to_owned());
     }
 

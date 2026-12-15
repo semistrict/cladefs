@@ -3336,6 +3336,7 @@ impl Vm {
             region.described.size as u64,
             max_entries,
         )
+        .map_err(|err| format!("its image's populated ranges: {err:#}"))
     }
 
     /// Lays out `entries` over region `index`, as Firecracker will map them: what it did, to undo.
@@ -3587,7 +3588,15 @@ impl Vm {
         #[cfg(target_os = "linux")]
         self.ensure_committer()?;
         let available = self.budget.windows.saturating_sub(self.mappings(true));
-        let entries = initial_entries_for(&blocks, 0, size, available.max(1))?;
+        let entries = match initial_entries_for(&blocks, 0, size, available.max(1)) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Ok(Err(crate::disk_image::errno_of(
+                    &err,
+                    format_args!("cell {}", cell.cell()),
+                )));
+            }
+        };
         let lazy_ranges: Vec<Range<u64>> = entries
             .iter()
             .filter_map(|e| match *e {
@@ -4919,7 +4928,8 @@ impl Vm {
                 !d.failed
                     && d.private_budget_pages > 0
                     && d.reclaim_state.is_none()
-                    && (d.commit_gen > 0
+                    && (d.read_only
+                        || d.commit_gen > 0
                         || d.vq_fast_commit_gen.load(Ordering::Acquire) > d.empty_scan_vq_gen)
                     && d.rss_scan_due()
             }) {
@@ -10640,7 +10650,11 @@ impl Vm {
             cancelled: Arc::clone(&self.cold_cancelled),
             sent: false,
         };
+        // A cancelled cold fault can own the last version pin. Keep drain
+        // waiting through cancellation, including a future never polled.
+        let cleanup = self.tenant.daemon().cleanup_work.track();
         let handle = self.runtime.spawn(async move {
+            let _cleanup = cleanup;
             let result = task_fn().await;
             guard.send(result);
         });
@@ -13056,15 +13070,13 @@ fn initial_entries_for(
     image_at: u64,
     len: u64,
     max_entries: usize,
-) -> Result<Vec<Entry>, String> {
+) -> anyhow::Result<Vec<Entry>> {
     if len == 0 {
         return Ok(Vec::new());
     }
     let region_end = image_at + len;
     let nb = node_bytes(blocks);
-    let ranges = blocks
-        .populated_ranges(image_at, len)
-        .map_err(|err| format!("its image's populated ranges: {err:#}"))?;
+    let ranges = blocks.populated_ranges(image_at, len)?;
     let mut lazy_spans: Vec<Range<u64>> = Vec::new();
     for (range, has_data) in ranges {
         if !has_data || range.is_empty() {

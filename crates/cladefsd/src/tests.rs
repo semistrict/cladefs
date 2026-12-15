@@ -936,6 +936,8 @@ fn named_reader_survives_drop_and_collection() {
         drop(reader);
         assert!(weak.upgrade().is_some(), "second VM still owns the shared reader");
         assert_eq!(read(&b, extent, 0, BLOCK).unwrap(), data);
+        weak.upgrade().unwrap().retire();
+        assert_eq!(read(&b, extent, 0, BLOCK), Err(Errno::ESTALE));
         drop(b);
         served_b.join().unwrap();
         assert!(weak.upgrade().is_none());

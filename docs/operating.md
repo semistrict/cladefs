@@ -751,8 +751,9 @@ Keep `disk` true and supply the matching pmem device as above. The version
 determines the disk size. Firecracker marks the pmem slots read-only and the
 guest registers a read-only disk. Mount a clean filesystem read-only.
 
-On a `ServeVmCells` socket, grant that cell with `read_only: true` and the same
-nonzero `version`. This grant allows only that version. Omitting `version` grants
+On a `ServeVmCells` socket, set `version_cell` to the source cell ID, leave
+`cell` zero and send `read_only: true` with the same nonzero `version`. Older
+daemons reject the zero live cell ID. This grant allows only that version. Omitting `version` grants
 the live cell, whose bytes can change. VMs on the host share the version reader.
 Dropping the version prevents new opens while existing readers keep their bytes
 until disconnect. No fork or cleanup RPC is needed. VM snapshot and migration
@@ -1297,7 +1298,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 | Format | Versions (this build) | Compatibility & refusal behavior |
 |---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `40` (unfrozen, exact) | Must match: `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` upgrade together. Mismatch refuses `OPEN` (`EPROTONOSUPPORT`). |
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `41` (unfrozen, exact) | Must match: `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` upgrade together. Mismatch refuses `OPEN` (`EPROTONOSUPPORT`). |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
 | Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=1` | Bucket `formats` ratchet object; older builds refuse a bucket ratcheted past their `CURRENT_STORAGE`. |

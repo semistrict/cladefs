@@ -3169,25 +3169,24 @@ impl Cladefsd for Control {
         {
             return Err(status(Errno::EINVAL));
         }
-        let mut versions = std::collections::HashMap::new();
-        for g in &cells {
-            if g.version != 0 {
-                if !g.read_only {
-                    return Err(status(Errno::EINVAL));
-                }
-                versions.insert(cladefs_core::CellId { tenant: g.tenant, id: g.cell }, g.version);
-            }
-        }
-        let grants: Vec<crate::VmCellGrant> = cells
-            .into_iter()
-            .map(|g| crate::VmCellGrant {
-                cell: cladefs_core::CellId { tenant: g.tenant, id: g.cell },
+        let mut grants = Vec::with_capacity(cells.len());
+        for g in cells {
+            // A version grant has no live cell ID. A daemon predating version
+            // grants must reject it even when it ignores unknown protobuf fields.
+            let id = match (g.cell, g.version_cell, g.version) {
+                (live, 0, 0) => live,
+                (0, source, version) if version != 0 => source,
+                _ => return Err(status(Errno::EINVAL)),
+            };
+            grants.push(crate::VmCellGrant {
+                cell: cladefs_core::CellId { tenant: g.tenant, id },
                 read_only: g.read_only,
-            })
-            .collect();
+                version: g.version,
+            });
+        }
         let guard = self
             .daemon
-            .serve_vm_socket_with_versions(grants, versions, socket_path, uid, gid, peer_pid)
+            .serve_vm_socket_for_cells(grants, socket_path, uid, gid, peer_pid)
             .await
             .map_err(status)?;
         let (tx, rx) = tokio::sync::mpsc::channel(2);

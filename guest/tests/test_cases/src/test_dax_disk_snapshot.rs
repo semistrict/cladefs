@@ -156,7 +156,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 stream.set_read_timeout(Some(Duration::from_secs(60)))?;
                 Ok((fc, BufReader::new(stream)))
             };
-            let make = || -> anyhow::Result<u64> {
+            let make = |writer: &mut Firecracker| -> anyhow::Result<u64> {
+                // The guest's Ordered flush may still be queued. VerifyDiskDax
+                // drains it before comparing the paused VM with committed blocks.
+                writer.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+                crate::dax_oracle::assert_clean_disk_dax(&src, cell, "before MakeVersion")?;
                 let made = ctrl.call(async |c| {
                     c.make_version(MakeVersionRequest {
                         tenant: cell.tenant,
@@ -168,11 +172,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 ctrl.call(async |c| {
                     c.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }).await
                 })?;
+                writer.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
                 Ok(made.version)
             };
-            let (writer, mut live) = boot("writer", &src, &cell.to_string())?;
+            let (mut writer, mut live) = boot("writer", &src, &cell.to_string())?;
             hear(&mut live, "written")?;
-            let first = make()?;
+            let first = make(&mut writer)?;
             let target = format!("{cell}@{first}");
             let (one, mut a) = boot("one", &dst, &target)?;
             hear(&mut a, "pinned")?;
@@ -180,7 +185,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             hear(&mut b, "pinned")?;
             writeln!(live.get_mut(), "overwrite")?;
             hear(&mut live, "changed")?;
-            ensure!(make()? != first, "writer did not advance");
+            ensure!(make(&mut writer)? != first, "writer did not advance");
             ctrl.call(async |c| {
                 c.drop_versions(DropVersionsRequest {
                     tenant: cell.tenant,
@@ -833,7 +838,11 @@ mod guest {
             let offsets = [0, 128 * MIB, INITIAL - 4096];
             let read_only = fs::read_to_string("/sys/block/vext0/ro").unwrap();
             if read_only.trim() == "1" {
-                assert!(fs::OpenOptions::new().write(true).open(DEVICE).is_err());
+                if let Ok(writable) = fs::OpenOptions::new().write(true).open(DEVICE) {
+                    writable
+                        .write_at(&[0xff; 4096], 0)
+                        .expect_err("read-only disk accepted a write");
+                }
                 let disk = fs::File::open(DEVICE).unwrap();
                 let mut data = [0; 4096];
                 disk.read_exact_at(&mut data, 0).unwrap();

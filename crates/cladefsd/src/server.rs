@@ -686,12 +686,10 @@ struct Policy {
     /// for any other cell ID or cell creation). Maps each allowed cell ID to its `read_only` flag.
     allowed_cells: Option<Arc<HashMap<cladefs_core::CellId, bool>>>,
     // Disjoint from live grants, so a version can never authorize a live open.
-    #[cfg(not(madsim))]
     versions: HashMap<cladefs_core::CellId, u64>,
     /// When set, connections on this tenant view open an independent read-only view of this
     /// pinned immutable [`cladefs_core::read_only::VersionReader`] (for out-of-process `Serve9p` /
     /// `ServeNfs` exports of named versions).
-    #[cfg(not(madsim))]
     pinned_version: Option<Arc<cladefs_core::read_only::VersionReader>>,
 }
 
@@ -712,9 +710,7 @@ impl Policy {
         Self {
             cell_dirs: CellDirs::Dirs(dirs.into()),
             allowed_cells: None,
-            #[cfg(not(madsim))]
             pinned_version: None,
-            #[cfg(not(madsim))]
             versions: HashMap::new(),
         }
     }
@@ -724,9 +720,7 @@ impl Policy {
         Self {
             cell_dirs: CellDirs::Roots(roots(daemon)),
             allowed_cells: None,
-            #[cfg(not(madsim))]
             pinned_version: None,
-            #[cfg(not(madsim))]
             versions: HashMap::new(),
         }
     }
@@ -743,13 +737,11 @@ impl Policy {
             cell_dirs: CellDirs::Dirs(dirs.into()),
             allowed_cells: Some(Arc::new(allowed)),
             pinned_version: None,
-            #[cfg(not(madsim))]
             versions: HashMap::new(),
         }
     }
 
     /// Scoped exclusively to one pinned immutable version reader (read-only).
-    #[cfg(not(madsim))]
     fn version(version: Arc<cladefs_core::read_only::VersionReader>) -> Self {
         let mut allowed = HashMap::with_capacity(1);
         allowed.insert(version.cell(), true);
@@ -1102,15 +1094,14 @@ impl Tenant {
 
     /// Returns a read-only tenant view exposing one pinned immutable [`VersionReader`] and its
     /// private slab arena to an out-of-process export helper (`cladefs-unkernel-dax`).
-    #[cfg(not(madsim))]
     pub(super) fn for_version(
         daemon: &Arc<Daemon>,
         version: Arc<cladefs_core::read_only::VersionReader>,
     ) -> Result<Arc<Self>, Errno> {
         let arena = version.arena().cloned().ok_or(Errno::EIO)?;
         let memory = Arc::new(Memory::for_arena(daemon, arena).map_err(|err| {
-            log::error!("cladefsd: version export memory for {}: {err}", version.cell());
-            Errno::EIO
+            log::error!("cladefsd: version memory for {}: {err}", version.cell());
+            err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
         })?);
         let id = version.cell().tenant;
         Ok(Arc::new(Self {
@@ -1119,6 +1110,7 @@ impl Tenant {
             policy: Policy::version(version),
             memory,
             disk: None,
+            #[cfg(not(madsim))]
             _owner: None,
         }))
     }
@@ -1438,7 +1430,6 @@ async fn run_connection(
         wire_opening: Mutex::new(wire_opening),
         open_cell: OnceLock::new(),
         read_only_cell: OnceLock::new(),
-        #[cfg(not(madsim))]
         disk_version: OnceLock::new(),
         reads: OnceLock::new(),
         phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
@@ -2400,7 +2391,6 @@ pub(super) struct Connection {
     /// Pure in-memory read-only bucket snapshot, once open via `Opening::ReadOnlySqlite`
     /// (board 16957): holds no local directory, no write hold, and no head taking.
     read_only_cell: OnceLock<Arc<cladefs_core::ReadOnlyCell>>,
-    #[cfg(not(madsim))]
     disk_version: OnceLock<Arc<Tenant>>,
     /// Where it is in its life: whether it has its cell, and how (TASK-160.8). Its locks are
     /// its requests', its teardown's and its window's, beyond what halts its cell: a panic
@@ -2605,7 +2595,6 @@ impl Drop for Connection {
         drop(self.dax_disk.get_mut().take());
         let open_cell = self.open_cell.take();
         let read_only_cell = self.read_only_cell.take();
-        #[cfg(not(madsim))]
         let disk_version = self.disk_version.take();
         let window = self.window.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let phase = self.phase.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -2628,8 +2617,12 @@ impl Drop for Connection {
                 cell.close().await;
             }
             drop(window);
-            #[cfg(not(madsim))]
-            drop(disk_version);
+            if let Some(owner) = disk_version {
+                // Last release can evict and punch the reader's entire slab arena.
+                if let Err(err) = crate::run::off_the_runtime(move || drop(owner)).await {
+                    log::error!("cladefsd: releasing disk version: {err}");
+                }
+            }
             drop(phase);
             drop(tenant);
             drop(alive);
@@ -2687,7 +2680,6 @@ impl Connection {
     // A version's arena belongs to the reader. The connection's original
     // tenant still owns the VM's window registry and admission accounting.
     fn image_memory(&self) -> &Memory {
-        #[cfg(not(madsim))]
         if let Some(owner) = self.disk_version.get() {
             return &owner.memory;
         }
@@ -3623,7 +3615,6 @@ impl Connection {
             }
             Request::Window { size, copying, .. } => {
                 // Version disks can only map the VM's registered pmem window.
-                #[cfg(not(madsim))]
                 if self.disk_version.get().is_some() {
                     return Err(Errno::ENOTSUP);
                 }
@@ -3875,7 +3866,6 @@ impl Connection {
             return Err(Errno::ENOTSUP);
         }
         let opening = self.opening()?;
-        #[cfg(not(madsim))]
         if let Some(pinned) = self.tenant.policy.pinned_version.as_ref() {
             if !matches!(how, codec::Opening::Existing) {
                 return Err(Errno::EROFS);
@@ -3899,40 +3889,35 @@ impl Connection {
             return Ok((cell, false, capacity));
         }
         if let codec::Opening::DiskVersion(version) = how {
-            #[cfg(madsim)]
-            {
-                let _ = version;
-                return Err(Errno::ENOTSUP);
-            }
-            #[cfg(not(madsim))]
-            {
-                let cell: cladefs_core::CellId =
-                    path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
-                if self.tenant.policy.allowed_cells.is_some() {
-                    if self.tenant.policy.versions.get(&cell) != Some(&version) {
-                        return Err(Errno::EACCES);
-                    }
-                } else if self.tenant.granted().is_some_and(|tenant| tenant != cell.tenant) {
+            let cell: cladefs_core::CellId =
+                path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
+            if self.tenant.policy.allowed_cells.is_some() {
+                if self.tenant.policy.versions.get(&cell) != Some(&version) {
                     return Err(Errno::EACCES);
                 }
-                if cell.id == 0 {
-                    return Err(Errno::EINVAL);
-                }
-                let reader = crate::cells::pin_version(self.daemon(), (cell, version))
-                    .await
-                    .map_err(|e| e.errno)?;
-                if reader.kind() != bucket_cell::cell::Kind::Disk {
-                    return Err(Errno::EINVAL);
-                }
-                let capacity = reader.info()?.capacity;
-                let owner = Tenant::for_version(self.daemon(), reader.clone())?;
-                let view = reader.open_view()?;
-                self.disk_version.set(owner).map_err(|_| Errno::EEXIST)?;
-                opening.opened_read_only(Arc::new(view));
-                // Build-ID telemetry is advisory.
-                let _ = self.report.said_build(build);
-                return Ok((cell, false, capacity));
+            } else if self.tenant.granted().is_some_and(|tenant| tenant != cell.tenant) {
+                return Err(Errno::EACCES);
             }
+            if cell.id == 0 {
+                return Err(Errno::EINVAL);
+            }
+            let reader = self
+                .daemon()
+                .versions
+                .open_uploaded(self.daemon(), (cell, version))
+                .await
+                .map_err(|e| e.errno)?;
+            if reader.kind() != bucket_cell::cell::Kind::Disk {
+                return Err(Errno::EINVAL);
+            }
+            let capacity = reader.info()?.capacity;
+            let owner = Tenant::for_version(self.daemon(), reader.clone())?;
+            let view = reader.open_view()?;
+            self.disk_version.set(owner).map_err(|_| Errno::EEXIST)?;
+            opening.opened_read_only(Arc::new(view));
+            // Build-ID telemetry is advisory.
+            let _ = self.report.said_build(build);
+            return Ok((cell, false, capacity));
         }
         if matches!(how, codec::Opening::ReadOnlySqlite) {
             let cell = self.named(path)?.cell;
@@ -6209,7 +6194,6 @@ mod malformed_ack_tests {
             wire_opening: Mutex::new(None),
             open_cell: OnceLock::new(),
             read_only_cell: OnceLock::new(),
-            #[cfg(not(madsim))]
             disk_version: OnceLock::new(),
             reads: OnceLock::new(),
             phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
