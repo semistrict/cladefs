@@ -19,12 +19,14 @@ export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"
 bazel_cmd=(bazel --local_startup_timeout_secs=300 "--host_jvm_args=-Xmx${heap_gib}g")
 trap '"${bazel_cmd[@]}" shutdown' EXIT
 
-# Group the default builds before sim configs discard the analysis cache.
+# Gazelle runs the Go compiler during repository setup, outside --jobs.
+# Finish that cold bootstrap before the Rust repositories compete for I/O
+# (board 17781). Both builds still share the default configuration and JVM.
+"${bazel_cmd[@]}" build --jobs="$jobs" //go/...
 "${bazel_cmd[@]}" build --jobs="$jobs" \
   //vendor:sashiko_opt \
   //:release_bins \
   //crates/... \
-  //go/... \
   //guest/tests/... \
   //scripts/tests:all
 # Exercise the optimized tlx checker on the smallest model.

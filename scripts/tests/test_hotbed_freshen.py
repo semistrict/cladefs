@@ -28,7 +28,7 @@ class Freshen(unittest.TestCase):
                 }
                 source .hotbed/steps/160-bazel-build.sh
             """
-            for fail_on, code in [("none", 0), ("--config=madsim", 42), ("shutdown", 42)]:
+            for fail_on, code in [("none", 0), ("//go/...", 42), ("--config=madsim", 42), ("shutdown", 42)]:
                 with self.subTest(fail_on=fail_on):
                     result = subprocess.run(
                         ["bash", "-c", script], cwd=root, capture_output=True, text=True,
@@ -45,14 +45,17 @@ class Freshen(unittest.TestCase):
                         self.assertEqual(args[:len(startup)], startup)
                         self.assertIn("--jobs=1", args)
                     expected = [
+                        ["build", "//go/..."],
                         ["build", "//vendor:sashiko_opt", "//:release_bins", "//crates/...",
-                         "//go/...", "//guest/tests/...", "//scripts/tests:all"],
+                         "//guest/tests/...", "//scripts/tests:all"],
                         ["test", "//specs:placed_parts_tla_test"],
                         ["build", "--config=madsim", "//:madsim_tests"],
                         ["build", "--config=sim", "//crates/local_cell:shuttle_test",
                          "//crates/local_cell:local_cell_sim_test"],
                     ]
-                    if fail_on == "--config=madsim":
+                    if fail_on == "//go/...":
+                        expected = expected[:1]
+                    elif fail_on == "--config=madsim":
                         expected.pop()
                     self.assertEqual([[a for a in args[len(startup):] if not a.startswith("--jobs=")]
                                       for args in calls[:-1]], expected)
