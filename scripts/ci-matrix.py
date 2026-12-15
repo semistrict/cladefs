@@ -137,6 +137,18 @@ PATTERNS = {
     "ops_examples": re.compile(
         rf"^(docs/examples/|scripts/check-alerts\.sh$|{CI_SELF})"
     ),
+    # What cladefsd's soak is the oracle of: the upload lag bound and uploads' memory, the page
+    # cache's flusher, the bucket's faults, the daemon's cells and memory budget, and the soak
+    # itself. A PR changing them runs it, as push does: #89 (board 17329) unbounded the lag,
+    # merged, and left CI's soak red on main for 13 pushes, then Hunt's, until a later PR set the
+    # bound again (board 17466).
+    "soak": re.compile(
+        r"^(crates/local_cell/src/(uploads?(\.rs$|/)|pages\.rs$)|"
+        r"crates/bucket_cell/src/(faults|object_bucket)\.rs$|"
+        r"crates/cladefs_core/src/(bucket|open_cell)\.rs$|"
+        r"crates/cladefsd/src/(cells|daemon|governor|memory|process)\.rs$|"
+        rf"crates/cladefsd/src/tests/(soak|f_disk)\.rs$|{CI_SELF})"
+    ),
     "firecracker_series": re.compile(
         r"^(vendor/firecracker($|\.(base|rewrites)$)|scripts/firecracker-series-check\.sh$)"
     ),
@@ -310,7 +322,7 @@ def compute(event, files, *, firecracker_moved=False):
         "linux": linux,
         "macos": macos,
         "run_object_stores": full,
-        "run_soak": full,
+        "run_soak": want("soak"),
         "run_musl_release": full,
         "run_firecracker_lock": want("firecracker_lock"),
         "run_deny": want("deny"),

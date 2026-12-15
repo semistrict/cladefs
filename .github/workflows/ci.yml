@@ -22,7 +22,8 @@
 #   on PRs.
 # - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
 #   full macos workspace/guest, full 200-seed madsim + rule searches) run on push to main /
-#   workflow_dispatch; macos (madsim/shuttle) and 2,000-seed madsim soak run in nightly.yml; 30m
+#   workflow_dispatch; the soak also on PRs touching what it checks (`soak` in ci-matrix.py,
+#   board 17466); macos (madsim/shuttle) and 2,000-seed madsim soak run in nightly.yml; 30m
 #   soak runs in hunt.yml.
 name: CI
 
@@ -312,8 +313,9 @@ jobs:
         run: scripts/test-openbao.sh
 
   # TASK-330.3: the extent daemon against a degraded bucket, five minutes of it, its VM processes
-  # writing all the while (cladefsd::tests::soak). Runs on push to main and workflow_dispatch
-  # (Hunt runs it for 30 minutes every night; skipped on PRs).
+  # writing all the while (cladefsd::tests::soak). Runs on push to main and workflow_dispatch,
+  # and on PRs touching what it checks (`soak` in scripts/ci-matrix.py, board 17466); Hunt runs
+  # it for 30 minutes every night.
   soak:
     needs: [changes]
     if: needs.changes.outputs.run_soak == 'true'
