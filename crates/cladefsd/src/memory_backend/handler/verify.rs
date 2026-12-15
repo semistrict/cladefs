@@ -403,7 +403,7 @@ impl Vm {
                             }
                         };
                     while !verifying.is_finished() {
-                        let Some(active_uffd) = uffd.as_ref() else { break };
+                        let Some(active_uffd) = uffd.as_deref() else { break };
                         let fault = match active_uffd.next(10, None) {
                             Ok(Next::Fault(fault)) => fault,
                             Ok(Next::Nothing | Next::Also) => continue,
