@@ -115,13 +115,18 @@ impl Versions {
                 drop(daemon.spawn(async move {
                     let mut delay = SCAN_EVERY;
                     loop {
+                        // A release past the bound wakes it early (board 17528), no sooner than
+                        // SCAN_FLOOR after the last scan, and not while it backs off a failure:
+                        // its references left standing are this scan's.
                         let rested = tokio::time::sleep(Duration::from_secs(delay));
-                        // A release past the bound wakes it at once (board 17528), but while it
-                        // backs off a failure: its references left standing are this scan's.
                         if delay == SCAN_EVERY {
+                            tokio::pin!(rested);
                             tokio::select! {
-                                () = rested => {}
-                                () = work.overflowed.notified() => {}
+                                () = &mut rested => {}
+                                () = async {
+                                    tokio::time::sleep(SCAN_FLOOR).await;
+                                    work.overflowed.notified().await;
+                                } => {}
                             }
                         } else {
                             rested.await;
@@ -289,7 +294,7 @@ impl Versions {
             .map_err(failed)?;
         let bucket = daemon_bucket_on(daemon)?;
         let readers = self.initialize(daemon).await?.acquire().await?;
-        let hold = Reference::publish(daemon, bucket.clone(), readers, origin).await?;
+        let hold = Reference::publish_retrying(daemon, &bucket, &readers, origin).await?;
         // Survey reads the head before listing references. If this check
         // still sees the name, every survey missing it must see our PUT.
         let (checked, current) = admitted(daemon, key, tenant, false).await?;
@@ -378,11 +383,38 @@ enum Published {
 }
 
 impl Reference {
+    /// Publishes a reference to `origin`, a fresh one each try ([`PUBLISH_TRIES`], the bucket's
+    /// pause between), so that a bucket's passing failure fails no open: a try's reference whose
+    /// PUT went unanswered is withdrawn as it is let go of ([`Published::Sent`]), and the next
+    /// try's ID is new, as every publication's is. A refusal (`ESTALE`, its incarnation retired)
+    /// is no failure of the bucket's, and is not tried again.
+    async fn publish_retrying(
+        daemon: &Arc<Daemon>,
+        bucket: &Arc<RoutedBucket>,
+        readers: &Arc<Readers>,
+        origin: Origin,
+    ) -> Result<Arc<Self>, CellError> {
+        use bucket_cell::Bucket as _;
+        let mut tried = 1;
+        loop {
+            let publishing = Self::publish(daemon, bucket.clone(), readers.clone(), origin, tried);
+            match publishing.await {
+                Err(err) if err.errno == Errno::EIO && tried < PUBLISH_TRIES => {
+                    log::info!("cladefsd: publishing a reader reference, try {tried}: {err}");
+                    bucket.pause(tried).await;
+                    tried += 1;
+                }
+                published => return published,
+            }
+        }
+    }
+
     async fn publish(
         daemon: &Arc<Daemon>,
         bucket: Arc<RoutedBucket>,
         readers: Arc<Readers>,
         origin: Origin,
+        tried: u32,
     ) -> Result<Arc<Self>, CellError> {
         let id = cladefs_core::host_cell::new_cell(&bucket, origin.parent.tenant)
             .await
@@ -408,18 +440,22 @@ impl Reference {
             bucket_cell::buggify::hold(Duration::from_secs(5)).await;
         }
         owner.published = Published::Sent;
-        let answered = owner.bucket.create_reader_reference(&key).await.map_err(|e| e.to_string());
-        // BUGGIFY (board 17528): its answer lost, as a PUT's that landed may be.
-        let answered = match answered {
-            Ok(()) if bucket_cell::buggify!(0.1) => Err("BUGGIFY: its answer lost".to_owned()),
-            answered => answered,
-        };
+        let answered = owner.bucket.create_reader_reference(&key).await;
+        // BUGGIFY (board 17528): on a first try, its answer lost though it landed, and the HEAD
+        // that would find it failing too: withdrawn as it is let go of, landed, the next try's
+        // reference a fresh one ([`Self::publish_retrying`]).
+        if answered.is_ok() && tried == 1 && bucket_cell::buggify!(0.1) {
+            return Err(failed(format!("BUGGIFY: reader reference {key}'s answer lost")));
+        }
         // An error may come after the PUT landed: found there, it is as good as answered; not
-        // found, it may land yet, and is withdrawn as it is let go of ([`Published::Sent`]).
-        if let Err(err) = answered
-            && bucket::head(&*owner.bucket, &key).await.map_err(failed)?.is_none()
-        {
-            return Err(failed(format!("publishing reader reference {key}: {err}")));
+        // found, or its HEAD failing, it may land yet, and is withdrawn as it is let go of.
+        if let Err(err) = answered {
+            let landed = bucket::head(&*owner.bucket, &key).await.map_err(|head| {
+                failed(format!("publishing reader reference {key}: {err}; its HEAD: {head}"))
+            })?;
+            if landed.is_none() {
+                return Err(failed(format!("publishing reader reference {key}: {err}")));
+            }
         }
         owner.published = Published::Referred;
         if lifecycle::decommissioned(&*owner.bucket, incarnation, origin.parent)
@@ -449,6 +485,16 @@ struct Publications {
 /// How often, in seconds, the reader index is scanned for references whose readers are gone, but
 /// as a release past the bound wakes it.
 const SCAN_EVERY: u64 = 60;
+
+/// The least time between two scans, whatever releases past the bound ask: so that a bucket slow
+/// to delete, its releases piling up past the bound, is not scanned back to back.
+const SCAN_FLOOR: Duration = Duration::from_secs(1);
+
+/// How many times an open publishes its reference before it fails on the bucket's failures.
+const PUBLISH_TRIES: u32 = 3;
+
+/// The most releases of references at once, past which a release is left to the scan, woken.
+const RELEASES_AT_ONCE: usize = 64;
 
 impl Publications {
     async fn scan(&self, bucket: &RoutedBucket, inc: u64) -> Result<(), CellError> {
@@ -514,7 +560,9 @@ impl Drop for Reference {
         let work = self.publications.clone();
         if work
             .releasing
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 64).then_some(n + 1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < RELEASES_AT_ONCE).then_some(n + 1)
+            })
             .is_err()
         {
             // Left standing, it may stand over an origin a pass collected: every pass of the cell
@@ -577,6 +625,39 @@ mod tests {
             bucket.create_reader_reference(&key).await.unwrap();
             bucket_cell::collector::collect_cell(&*bucket, parent, 77).await.unwrap();
             assert!(bucket::head(&*bucket, &key).await.unwrap().is_none());
+        });
+    }
+
+    /// Board 17528: a reference let go of past the bound on releases at once ([`RELEASES_AT_ONCE`],
+    /// its MAX+1) wakes the scan, which releases it long before the next periodic scan: left
+    /// standing until then, it may stand over an origin a pass collected, every pass of the cell
+    /// refusing it. The simulation never fills the bound.
+    #[test]
+    fn a_release_past_the_bound_wakes_the_scan() {
+        crate::tests::host();
+        let daemon = Daemon::process();
+        daemon.block_on(async {
+            let bucket = daemon_bucket_on(daemon).unwrap();
+            let generation = daemon.versions.initialize(daemon).await.unwrap();
+            let held = generation.acquire().await.unwrap();
+            let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
+            let origin = Origin { parent, at: 42, epoch: 1 };
+            let publishing = Reference::publish(daemon, bucket.clone(), held.clone(), origin, 2);
+            let reference = publishing.await.unwrap();
+            let key = layout::ephemeral_reference(parent, 42, held.incarnation, reference.id);
+            assert!(bucket::head(&*bucket, &key).await.unwrap().is_some());
+            // The bound full whatever else releases meanwhile: added to, not set.
+            let work = &daemon.versions.publications;
+            work.releasing.fetch_add(RELEASES_AT_ONCE, Ordering::Relaxed);
+            drop(reference);
+            let released = async {
+                while bucket::head(&*bucket, &key).await.unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let woken = tokio::time::timeout(Duration::from_secs(SCAN_EVERY / 2), released).await;
+            work.releasing.fetch_sub(RELEASES_AT_ONCE, Ordering::Relaxed);
+            assert!(woken.is_ok(), "a release past the bound waited for the periodic scan");
         });
     }
 }
