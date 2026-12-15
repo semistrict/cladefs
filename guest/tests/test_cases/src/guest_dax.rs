@@ -50,6 +50,22 @@ pub(crate) fn trim(mount: &str) -> std::io::Result<u64> {
     if ret == 0 { Ok(range[1]) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// `FIFREEZE` and `FITHAW`: `_IOWR('X', 119, int)` and `_IOWR('X', 120, int)`.
+const FIFREEZE: libc::Ioctl = 0xc004_5877_u32 as libc::Ioctl;
+const FITHAW: libc::Ioctl = 0xc004_5878_u32 as libc::Ioctl;
+
+/// Freezes and thaws the filesystem mounted on `mount`, so that it has freed what it was freeing:
+/// `sync` alone leaves XFS's background inactivation of unlinked inodes (inodegc) queued and ext4's
+/// freed blocks waiting on its journal's commit callback, and a trim skips blocks not yet free.
+fn quiesce(mount: &str) {
+    let mnt = fs::File::open(mount).unwrap();
+    for (request, name) in [(FIFREEZE, "FIFREEZE"), (FITHAW, "FITHAW")] {
+        // SAFETY: FIFREEZE and FITHAW take an int they ignore.
+        let ret = unsafe { libc::ioctl(mnt.as_raw_fd(), request, 0) };
+        assert_eq!(ret, 0, "{name} {mount}: {}", std::io::Error::last_os_error());
+    }
+}
+
 /// Whether a filesystem is mounted on `path`: it is on another device than its parent.
 pub(crate) fn is_mount_point(path: &str) -> bool {
     use std::os::unix::fs::MetadataExt as _;
@@ -183,7 +199,8 @@ impl DaxOracleClient {
     /// host-side differential verification barrier (`VerifyDiskDax`), panicking if the host
     /// reports an untracked DAX mutation.
     ///
-    /// Settling a filesystem is `sync`, discarding its free space (`FITRIM`), then `umount`. The
+    /// Settling a filesystem is `sync`, a freeze and thaw (so that what it was freeing is free),
+    /// discarding its free space (`FITRIM`), then `umount`. The
     /// oracle compares every private page of the window with the committed disk. A block the
     /// filesystem freed may hold stores it never had to flush, and the host can't tell that block
     /// from one in use: an unlinked file's `MAP_SHARED` stores are dead when its last reference
@@ -194,6 +211,7 @@ impl DaxOracleClient {
         // SAFETY: a plain system call.
         unsafe { libc::sync() };
         for mount in mounts {
+            quiesce(mount);
             trim(mount).unwrap_or_else(|err| panic!("FITRIM {mount}: {err}"));
             let target = CString::new(*mount).unwrap();
             // SAFETY: a NUL-terminated C string alive for the call.
