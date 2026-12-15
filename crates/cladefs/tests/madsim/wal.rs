@@ -66,6 +66,34 @@ async fn wait_for_wal_id(host: u8) -> String {
     panic!("host {host} never reported a non-empty wal_id in GetStats");
 }
 
+/// How long a host's background drainer may take, from its start, to clear a recovered cell's
+/// `head.wal` in a world whose bucket spaces writes of a key `spacing` apart ([`world_spaced`]),
+/// BUGGIFY on: its take and its detach write the cell's head, each after the spacing; those two
+/// and its first state may each be held once, up to [`bucket_cell::object_bucket::ZOMBIE_HOLD`],
+/// and its segment's create twice (a site for any write, one for segments'); a second's slack for
+/// retries' backoffs and the seeded bucket's moments out of reach (board 17463: a bound of 20 s
+/// with 5 s spacing failed on two holds of 6.8 s and 7.1 s, the drainer never stuck).
+fn drained_within(spacing: Duration) -> Duration {
+    const HOLDS: u32 = 5;
+    2 * spacing + HOLDS * bucket_cell::object_bucket::ZOMBIE_HOLD + Duration::from_secs(1)
+}
+
+/// Gives `bucket`, a world's empty one, its `formats` at storage `storage` before any host boots
+/// on it, as a formatting by an older build left it: its hosts boot gated there.
+async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
+    let gates =
+        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::Bucket::put(
+        &**bucket,
+        bucket_cell::layout::FORMATS,
+        crate::formats_v1(gates).into(),
+        bucket_cell::bucket::PutMode::Create,
+    )
+    .await
+    .unwrap();
+    bucket_cell::Bucket::ratchet(&**bucket).load(gates).unwrap();
+}
+
 async fn wait_head_wal_cleared(
     bucket: &Arc<RoutedBucket>,
     cell: u64,
@@ -81,6 +109,31 @@ async fn wait_head_wal_cleared(
         }
         if madsim::time::Instant::now() >= deadline {
             return Err(format!("cell {cell} head.wal did not clear within {within:?}"));
+        }
+        madsim::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until `cell`'s take is done, its taker's first state landed (doc-33): a fork of one of
+/// its versions refuses a parent mid-take, its trusted read telling neither that the version is
+/// named nor that it is gone (`Raced`), and BUGGIFY holds a lazy open's first state up to 30 s
+/// (board 17464), past the fork's patience. The refusal reaches the caller as EIO, which says
+/// nothing of trying again (board 17584): until it does, a caller can't tell it to wait.
+async fn wait_take_done(
+    bucket: &Arc<RoutedBucket>,
+    cell: u64,
+    within: Duration,
+) -> Result<(), String> {
+    let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let deadline = madsim::time::Instant::now() + within;
+    loop {
+        if let Ok(Some(head)) = bucket_cell::head::get(&**bucket, cell_id).await
+            && !head.mid_take()
+        {
+            return Ok(());
+        }
+        if madsim::time::Instant::now() >= deadline {
+            return Err(format!("cell {cell}'s take was still mid-way after {within:?}"));
         }
         madsim::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2091,7 +2144,8 @@ async fn multi_disk_per_disk_wals_isolation_and_parallel_speedup() {
 #[madsim::test]
 async fn multi_disk_degraded_boot_disk0_offline_serves_disk1_wal() {
     let _latency = WalLatencyGuard::nvme();
-    let (bucket, faults, _) = world_spaced(Duration::from_secs(5));
+    let spacing = Duration::from_secs(5);
+    let (bucket, faults, _) = world_spaced(spacing);
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, roots) = hosts_keeping(1, &bucket, Kept::multi_disk(1));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
@@ -2234,7 +2288,7 @@ async fn multi_disk_degraded_boot_disk0_offline_serves_disk1_wal() {
 
     // Verify the degraded host's background WAL drainer finishes draining `wal_cell` from
     // `<disk1>/wal`, and that BOTH `ordered_cell` and `wal_cell` recovered every committed byte.
-    wait_head_wal_cleared(&bucket, wal_cell, Duration::from_secs(20)).await.unwrap();
+    wait_head_wal_cleared(&bucket, wal_cell, drained_within(spacing)).await.unwrap();
     for attempt in 0..40 {
         match verify_blocks(node(), ordered_cell, BTreeMap::from([(2, b_ord.clone())])).await {
             Ok(()) => break,
@@ -2937,17 +2991,7 @@ async fn wal_storage_v8_rollback_keeps_v20_store_without_local_punch() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket_v8, faults_v8) = world();
     faults_v8.set(bucket_cell::faults::Odds::NONE);
-    let gates_v8 =
-        formats::gates::Gates { storage: 8, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::Bucket::put(
-        &*bucket_v8,
-        bucket_cell::layout::FORMATS,
-        gates_v8.encode().into(),
-        bucket_cell::bucket::PutMode::Create,
-    )
-    .await
-    .unwrap();
-    bucket_cell::Bucket::ratchet(&*bucket_v8).load(gates_v8).unwrap();
+    format_at_storage(&bucket_v8, 8).await;
     let (nodes, roots) = hosts_keeping(1, &bucket_v8, Kept::wal());
     let _ended = crate::Ended(vec![nodes[0].id()]);
     let handle = madsim::runtime::Handle::current();
@@ -3566,17 +3610,7 @@ async fn wal_full_stack_chaos_attrition() {
     faults.set(bucket_cell::faults::Odds::NONE);
 
     // Start at storage = 8 (v20) to exercise live 8 -> 9 ratchet + on-startup auto-upgrade.
-    let gates_v8 =
-        formats::gates::Gates { storage: 8, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
-    bucket_cell::Bucket::put(
-        &*bucket,
-        bucket_cell::layout::FORMATS,
-        gates_v8.encode().into(),
-        bucket_cell::bucket::PutMode::Create,
-    )
-    .await
-    .unwrap();
-    bucket_cell::Bucket::ratchet(&*bucket).load(gates_v8).unwrap();
+    format_at_storage(&bucket, 8).await;
 
     let kept =
         Kept::wal().with_drain_mode(cladefs_core::config::DrainMode::Wal).with_nvme_part_cache();
@@ -3638,19 +3672,12 @@ async fn wal_full_stack_chaos_attrition() {
     }
 
     for round in 0..4u64 {
-        // Live-ratchet the bucket 8 -> 9 before round 2!
+        // Live-ratchet the bucket 8 -> 9 before round 2, as an operator does while hosts run: the
+        // host round 1 started may still be booting (board 17461).
         faults.set(bucket_cell::faults::Odds::NONE);
         host_fs::faults::set(host_fs::faults::Odds::NONE);
         if round == 2 {
-            let gates_v9 = formats::gates::Gates {
-                storage: 9,
-                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
-            };
-            // As `cladefsctl ratchet` does: the bucket's gates, in its `metadata.json` since its
-            // hosts booted on it (board 17383).
-            let ratcheted = bucket_cell::gates::ratchet(&*bucket, Some(9), None).await.unwrap();
-            assert_eq!(ratcheted.to, gates_v9);
-            bucket_cell::Bucket::ratchet(&*bucket).load(gates_v9).unwrap();
+            crate::ratchet_live(&bucket, 9).await;
         }
 
         // Open guest and ensure `head.wal` is attached BEFORE black-holing the bucket so the
@@ -4827,7 +4854,9 @@ async fn wal_v21_punched_ranges_across_version_cut_never_deadlock() {
         .await
         .unwrap();
 
-    // Verify the intermediate `MakeVersion` snapshot `ver` preserved inherited `keep1` cleanly.
+    // Verify the intermediate `MakeVersion` snapshot `ver` preserved inherited `keep1` cleanly,
+    // once the reboot's take of the cell is done: a fork refuses a parent mid-take.
+    wait_take_done(&bucket, cell, Duration::from_secs(60)).await.unwrap();
     let fork_got = node(1)
         .spawn(async move {
             let g = guest().await;

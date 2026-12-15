@@ -1269,5 +1269,141 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
     }
 }
 
+/// A local fork deleted while its protocol waits out its parent's take mid-way (board 17464) is
+/// ended in the bucket all the same: its deleter waits for its making, which must end once nothing
+/// is left to make. The parent is claimed after the version's ForkCell read it and never opened
+/// again, its taker's first state never written, so it stays mid-take for good.
+#[test]
+fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
+    use crate::cells;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    let extent = ExtentId { cell: cell.id, sequence: 1 };
+    write(&client, extent, 0, &pattern(85, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
+    control(cells::sync(daemon, path.clone())).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let (reached, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    fail::cfg_callback("version::record", move || {
+        let _ = reached.send(());
+        // Held until released, or until the test fails and drops its sender: never a deadline of
+        // its own, which a slow host would turn into a panic inside the fork's making.
+        tokio::task::block_in_place(|| {
+            let _ = released.lock().unwrap().recv();
+        });
+    })
+    .unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let (child, child_path) =
+        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The parent claimed by a taker that dies before its first state: mid-take for good.
+    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
+    let token = found.head().unwrap().unwrap().token;
+    let taking = bucket_cell::head::Taking {
+        holder: 0x1746_4dead,
+        token,
+        kind: None,
+        keys: None,
+        for_promotion: false,
+        without_states: false,
+        wal: None,
+        force_drop_wal: false,
+        require_wal: None,
+        level: None,
+        ordered_recovery_epochs: Vec::new(),
+        require_ordered_lineage: false,
+    };
+    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
+    let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
+    assert!(parent.mid_take(), "the parent is left mid-take");
+    fail::remove("version::record");
+    release.send(()).unwrap();
+    let head_of = || control(bucket_cell::head::get(&*bucket, child)).unwrap();
+    // Its head made, being made, so that its ending below is the deletion's, not a head never
+    // written yet (hotbed review 1185).
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()) {
+        assert!(std::time::Instant::now() < until, "the fork's head was never made, being made");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Deleted by its caller while its protocol waits the parent's take out.
+    control(cells::delete(daemon, child_path)).unwrap();
+    let ended = || head_of().is_none_or(|head| head.deleted());
+    // A bound, wall-clock as this test's host is: with the protocol ending at its next pause (at
+    // most 5 s apart) it ends in seconds; without it, never (Sashiko review of 41f8668d58).
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    while !ended() {
+        assert!(
+            std::time::Instant::now() < until,
+            "a local fork deleted as its parent stays mid-take is never ended in the bucket"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Board 17483: what the control API asks of a cell held for a process it is served to, the
+/// memory cell a VM's memory backend serves, waits for its server to let it go once that process
+/// is gone, as for a connection whose VM process hung up, rather than being refused `EBUSY` for a
+/// writer whose VM process the daemon has yet to see gone: the nightly's live migrations deleted
+/// the source's memory cell right after killing its VM process, and were refused, on three nights.
+#[test]
+fn a_cell_served_to_a_process_gone_is_waited_for() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    struct Process(Arc<AtomicBool>);
+    impl crate::embedded::ServedTo for Process {
+        fn gone(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("memory");
+    let (client, served) = connect(&path, 1 << 24);
+    drop(client);
+    served.join().unwrap();
+    let arena = default_tenant().unwrap().memory_arena().clone();
+    let embedded = control(crate::embedded::embed_at(daemon, &path, arena)).unwrap();
+    let gone = Arc::new(AtomicBool::new(false));
+    embedded.serve_to(Arc::new(Process(gone.clone())));
+    // Its process there: refused at once, as a VM process's live connection's cell is.
+    assert_eq!(control(crate::cells::delete(daemon, path.clone())), Err(Errno::EBUSY));
+    // Its process gone, its server yet to see so: waited for, ...
+    gone.store(true, Ordering::SeqCst);
+    let deleting = std::thread::spawn({
+        let path = path.clone();
+        move || control(crate::cells::delete(daemon, path))
+    });
+    let key = crate::cells::cell_dir_key(&path);
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !daemon.table.is_waited_for(&key) {
+        assert!(!deleting.is_finished(), "{:?}", deleting.join());
+        assert!(std::time::Instant::now() < until, "the delete never waited for the cell");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!deleting.is_finished(), "{:?}", deleting.join());
+    // ... and deleted once its server lets it go.
+    drop(embedded);
+    deleting.join().unwrap().unwrap();
+    assert!(!host_fs::exists(&path).unwrap());
+}
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod guest_exports;

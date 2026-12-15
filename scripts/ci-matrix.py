@@ -9,18 +9,20 @@ object-stores, guide, Cloudflare Worker (`workers/cladefs-gc`), and musl-release
 test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on macOS). Only
 `deny`, `firecracker-lock`, and `firecracker-series` stay outside Bazel.
 
-On `push` (main) and `workflow_dispatch`, every Linux part (full 2-way workspace, unified clippy,
-sim, 200-seed madsim + rule searches, shuttle, scripts with Coccinelle, guest, go, firecracker,
-worker), full macOS suite (workspace + guest), object-stores, soak, and musl-release run in full.
+On full runs, `push` (main), `workflow_dispatch` and `schedule` (nightly), every Linux part (full
+2-way workspace, unified clippy, sim, 200-seed madsim + rule searches, shuttle, scripts with
+Coccinelle, guest, go, firecracker, worker), full macOS suite (workspace + guest), object-stores,
+soak, and musl-release run in full.
 
 On `pull_request`, PR feedback stays fast and avoids runner queue starvation across all PR checks:
-- `macos` is skipped on PRs (full macOS workspace + guest run on `push: main` / `workflow_dispatch`,
+- `macos` is skipped on PRs (full macOS workspace + guest run on full runs,
   and `macos (shuttle)` / `macos (madsim)` run in `nightly.yml`).
 - FUSE is dropped from PR CI (`fuse3` is not installed and FUSE tests are excluded from PR `unit`
   runs; `cladefsd` pure-Rust FUSE unit tests still run in `workspace` on `push: main`, and root
   FUSE disk tests run via `scripts/test-fuse-disks.sh`).
-- `soak`, `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped
-  on PRs and run on `push: main` / nightly (`hunt.yml` already runs soak 30m/night).
+- `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped on PRs
+  and run on `push: main` / nightly. `soak` runs on PRs only when they touch what it checks (the
+  `soak` path group, board 17466), and always on `push: main` (`hunt.yml` runs it 30m/night).
 - Rust PRs run one warm Bazel `unit` job (`//crates/...`, FUSE excluded), one unified Bazel
   `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
   Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
@@ -48,7 +50,7 @@ import sys
 TEST_RUNTIME_PACKAGES = "elfutils sqlite3"
 
 # Bazel package groups that disjointly partition `//crates/...` for full 2-way `workspace` runs
-# on `push: main` and `workflow_dispatch`.
+# on full runs (`push: main`, `workflow_dispatch`, `schedule`).
 DAEMON_UNIT_CRATES = ("cladefsd", "libcladefs", "sqlite_cladefs", "sqlite_cladefs_ext", "virtio_extent")
 CLADEFS_UNIT_CRATES = ("cladefs",)
 UNIT_CORE_TARGETS = "//crates/... " + " ".join(
@@ -137,6 +139,18 @@ PATTERNS = {
     "ops_examples": re.compile(
         rf"^(docs/examples/|scripts/check-alerts\.sh$|{CI_SELF})"
     ),
+    # What cladefsd's soak is the oracle of: the upload lag bound and uploads' memory, the host
+    # disk's pressure the lag also goes by, the page cache's flusher, the bucket's faults, the
+    # daemon's cells and memory budget, and the soak with its helpers. A PR changing them runs it, as push does: #89 (board 17329) unbounded the lag,
+    # merged, and left CI's soak red on main for 13 pushes, then Hunt's, until a later PR set the
+    # bound again (board 17466).
+    "soak": re.compile(
+        r"^(crates/local_cell/src/(uploads?(\.rs$|/)|pages\.rs$)|"
+        r"crates/bucket_cell/src/(faults|host_disk|object_bucket)\.rs$|"
+        r"crates/cladefs_core/src/(bucket|open_cell)\.rs$|"
+        r"crates/cladefsd/src/(cells|daemon|governor|memory|process)\.rs$|"
+        rf"crates/cladefsd/src/tests(\.rs$|/(soak|f_disk)\.rs$)|{CI_SELF})"
+    ),
     "firecracker_series": re.compile(
         r"^(vendor/firecracker($|\.(base|rewrites)$)|scripts/firecracker-series-check\.sh$)"
     ),
@@ -175,6 +189,10 @@ def linux_entry(name, parts, **overrides):
     }
     entry.update(overrides)
     return entry
+
+
+# Runs of the whole tree as it is, with no commits to compare: by hand and nightly.
+WHOLE_TREE_EVENTS = ("workflow_dispatch", "schedule")
 
 
 def compute(event, files, *, firecracker_moved=False):
@@ -281,7 +299,7 @@ def compute(event, files, *, firecracker_moved=False):
     if want("worker"):
         linux.append(linux_entry("worker", "worker"))
 
-    # macOS runs full workspace + guest on push to main and workflow_dispatch (plus madsim/shuttle
+    # macOS runs full workspace + guest on full runs (plus madsim/shuttle
     # in nightly.yml), and is skipped on pull_request to keep PR wall-clock low.
     macos = []
     if full:
@@ -301,7 +319,7 @@ def compute(event, files, *, firecracker_moved=False):
         or (event == "pull_request" and matches_any(files, "proto_compat"))
     )
     run_firecracker_series = (
-        event == "workflow_dispatch"
+        event in WHOLE_TREE_EVENTS
         or firecracker_moved
         or (event == "pull_request" and matches_any(files, "firecracker_series"))
     )
@@ -310,7 +328,7 @@ def compute(event, files, *, firecracker_moved=False):
         "linux": linux,
         "macos": macos,
         "run_object_stores": full,
-        "run_soak": full,
+        "run_soak": want("soak"),
         "run_musl_release": full,
         "run_firecracker_lock": want("firecracker_lock"),
         "run_deny": want("deny"),

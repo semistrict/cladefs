@@ -481,11 +481,8 @@ impl Regions {
             bucket_cell::Bucket::delete(bucket, layout::METADATA).await.unwrap();
             bucket_cell::Bucket::delete(bucket, layout::FORMATS).await.unwrap();
             if let Some(gates) = gates {
-                let v1 = format!(
-                    "cladefs format 1\nstorage {}\nfxfs {}\n",
-                    gates.storage, gates.removed_fxfs
-                );
-                let made = bucket_cell::bucket::create(bucket, layout::FORMATS, v1.into_bytes());
+                let made =
+                    bucket_cell::bucket::create(bucket, layout::FORMATS, crate::formats_v1(gates));
                 assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
             }
         }
