@@ -210,7 +210,7 @@ e2e //crates/libmachine:hvf_linux_test libmachine/tests/hvf_linux.rs the_agent_r
   devices/virtio/test_driver.rs devices/virtio/vsock/host.rs devices/virtio/vsock/hostile_tests.rs
   devices/virtio/vsock/mod.rs devices/virtio/vsock/packet.rs devices/virtio/vsock/state.rs
   devices/virtio/worker.rs error.rs exits.rs extent.rs lib.rs machine.rs memory.rs
-  memory_backend.rs net/host.rs net/mod.rs snapshot/codec.rs snapshot/mod.rs stop.rs sys.rs
+  memory_backend.rs net/host.rs net/mod.rs served.rs snapshot/codec.rs snapshot/mod.rs stop.rs sys.rs
   vcpus.rs vsock_unix.rs
 
 crate libmachine-agent production
@@ -241,7 +241,8 @@ crate machined production
 e2e //crates/machined:machined_unit_test machined/src/listen.rs external_start_fails_before_creating_socket_when_unreachable
   checks.rs cladefs.rs client.rs config.rs console.rs errors.rs helper/mod.rs
   helper/wire.rs lib.rs listen.rs machines.rs service.rs vmm/cgroup.rs vmm/cpu_template.rs
-  vmm/fc_http.rs vmm/firecracker.rs vmm/hvf.rs vmm/jail.rs vmm/kvm_mmu.rs vmm/mod.rs
+  vmm/fc_http.rs vmm/firecracker.rs vmm/firecracker/fc_process.rs vmm/firecracker/fc_resources.rs
+  vmm/firecracker/fc_restore.rs vmm/firecracker/fc_snapshot.rs vmm/hvf.rs vmm/jail.rs vmm/kvm_mmu.rs vmm/mod.rs
   vmm/net_linux.rs vsock.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   main.rs
