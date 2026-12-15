@@ -510,7 +510,9 @@ const DISK_FAULTS: host_fs::faults::Odds = host_fs::faults::Odds { fail: 0.002, 
 /// How long a host's control API may not answer, its daemon started again: madsim starts a node
 /// whose boot failed ([`BOOT_FAILED`]) again 1 to 10 s after (`restart_on_panic_matching`), and
 /// a boot of the next may fail too, as a disk's fault may fail any (board 5721: a caller giving
-/// up within 5 s took a host whose boot failed once for one never started again).
+/// up within 5 s took a host whose boot failed once for one never started again). A boot may also
+/// wait up to 5 s before it starts (cladefsd's late-boot BUGGIFY, `boot::LATE_BOOT_HOLD`, board
+/// 17462): a try costs up to 15 s, four of them fitting.
 const STARTED_WITHIN: Duration = Duration::from_secs(60);
 
 /// The daemon at `host`'s control API, once it answers.
