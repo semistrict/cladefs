@@ -77,10 +77,6 @@ jobs:
       CLADEFS_HOSTILE_CASES: ${{ fromJson(needs.plan.outputs.scale).hostile.cases }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel host links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -135,10 +131,6 @@ jobs:
       CLADEFS_SOAK_SECS: ${{ fromJson(needs.plan.outputs.scale).soak.secs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel host links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -185,10 +177,6 @@ jobs:
             config: madsim-fuzz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel fuzz links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
@@ -199,6 +187,8 @@ jobs:
           path: fuzz-corpus
           key: fuzz-corpus-v1-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: fuzz-corpus-v1-${{ matrix.suite }}-
+      # The log is in the artifact, and the step ends with what scripts/fuzz-digest.py finds in it,
+      # in its log and its summary: the log runs to thousands of lines (board 17465).
       # Each harness its corpus's directory (fuzz_engine: CLADEFS_FUZZ_CORPUS_DIR/NAME), written
       # from Bazel's sandbox, which lets the tests write there alone. Each harness the plan's
       # seconds, or fewer where the node has fewer CPUs than the suite has targets: Bazel runs them
@@ -231,14 +221,16 @@ jobs:
             --test_env="CLADEFS_FUZZ_CORPUS_DIR=$PWD/fuzz-corpus" \
             --test_env="CLADEFS_FUZZ_ARTIFACT_DIR=$PWD/hunt/fuzz-artifacts" \
             "//:$SUITE" > hunt/fuzz.log 2>&1 || status=$?
+          scripts/fuzz-digest.py hunt/fuzz.log > hunt/fuzz-digest.txt
           {
             echo "### Coverage-guided fuzzing, //:$SUITE (seed=$SEED, ${secs}s a harness, $targets targets on $cpus CPUs)"
             echo '```'
-            grep -E '^fuzz\[|FUZZ CRASH|PASSED|FAILED|TIMEOUT' hunt/fuzz.log || true
+            grep -E '^fuzz\[' hunt/fuzz.log || true
+            cat hunt/fuzz-digest.txt
             echo "corpus: $restored inputs restored, $(find fuzz-corpus -type f | wc -l) after"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          tail -n 120 hunt/fuzz.log
+          cat hunt/fuzz-digest.txt
           exit "$status"
       - name: The corpus, for the next night
         if: always()
@@ -335,10 +327,6 @@ jobs:
         shard: ${{ fromJson(needs.plan.outputs.scale).fdisk.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install lld for Bazel host links
-        uses: ./.github/actions/apt-install
-        with:
-          packages: lld
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
