@@ -7144,16 +7144,16 @@ mod in_flight_window_tests {
             uploader.uploaded(target).await.unwrap();
             drop(uploader);
 
-            assert!(
-                server.connections() >= 6,
-                "expected >= 6 concurrent HTTP connections for 12-segment wave, got {}",
-                server.connections()
-            );
             // At least: a head's PUT may come in while the last of the wave are answered.
             assert!(
                 server.most_puts_in_flight() >= SEGMENTS,
                 "the wave's {SEGMENTS} segment PUTs were not all in flight at once: at most {}",
                 server.most_puts_in_flight()
+            );
+            assert!(
+                server.connections() >= 6,
+                "expected >= 6 concurrent HTTP connections for 12-segment wave, got {}",
+                server.connections()
             );
         });
     }
