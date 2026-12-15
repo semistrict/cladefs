@@ -2003,10 +2003,10 @@ async fn named_reader_survives_remote_drop_and_collection() {
         verify_part_header(2, 1, &data);
         drop(b);
         assert_eq!(vm.read(extent, PART, 4096).await.unwrap(), data);
-        assert_eq!(
-            guest().await.open_disk_version(cell, version).await,
-            Err(cladefs::Errno::ENOENT)
-        );
+        let late = guest().await;
+        assert_eq!(late.open_disk_version(cell, version).await, Err(cladefs::Errno::ENOENT));
+        late.close();
+        vm.close();
         assert!(matches!(open().await, Err(cladefs::Errno::ENOENT)));
     });
     opened.await.unwrap();

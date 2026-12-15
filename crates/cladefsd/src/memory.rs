@@ -18,7 +18,7 @@ use crate::Daemon;
 use crate::quota::QuotaRegistry;
 use crate::server::{Parking, Tenant};
 use cladefs_core::Errno;
-use cladefs_core::slabs::SLAB;
+use cladefs_core::slabs::{ArenaBudget, SLAB};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +51,7 @@ impl State {
             registry: Mutex::new(Registry {
                 quotas: QuotaRegistry::new(DEFAULT_WEIGHT),
                 versions: Vec::new(),
+                budgets: HashMap::new(),
                 in_flight: None,
                 total: None,
             }),
@@ -73,7 +74,8 @@ struct Registry {
     quotas: QuotaRegistry<Tenant>,
     // One per recovered reader, never per attachment. These are memory
     // accounts only and must never participate in tenant grant lookup.
-    versions: Vec<(u64, std::sync::Weak<cladefs_core::pages::Arena>)>,
+    versions: Vec<(u64, cladefs_core::pages::ArenaId, std::sync::Weak<cladefs_core::pages::Arena>)>,
+    budgets: HashMap<u64, Arc<ArenaBudget>>,
     /// cladefs: the tenants' bytes in flight ([`InFlight`]), by ID, as their limits are.
     in_flight: Option<HashMap<u64, u64>>,
     /// cladefs: the limit on every tenant's memory together the control API set, if it did, which
@@ -88,7 +90,9 @@ impl Registry {
 
     fn arenas(&self) -> impl Iterator<Item = (u64, cladefs_core::pages::ArenaId)> + '_ {
         self.alive().map(|tenant| (tenant.id(), tenant.arena())).chain(
-            self.versions.iter().filter_map(|(id, arena)| Some((*id, arena.upgrade()?.id()))),
+            self.versions
+                .iter()
+                .filter_map(|(id, key, arena)| (arena.strong_count() != 0).then_some((*id, *key))),
         )
     }
 
@@ -135,18 +139,18 @@ pub(super) fn tenant_on(daemon: &Daemon, id: u64) -> Option<Arc<Tenant>> {
 
 pub(super) fn register_version(daemon: &Daemon, id: u64, arena: &Arc<cladefs_core::pages::Arena>) {
     let mut registry = daemon.memory.registry.lock().unwrap();
-    if let Some(bytes) = registry.limit(id) {
-        daemon.host.slabs().set_arena_cap(arena.id(), Some(bytes));
+    if let Some(budget) = registry.budgets.get(&id) {
+        daemon.host.slabs().set_arena_budget(arena.id(), Some(budget.clone()));
     }
-    registry.versions.retain(|(_, arena)| arena.strong_count() != 0);
-    registry.versions.push((id, Arc::downgrade(arena)));
+    registry.versions.retain(|(_, _, arena)| arena.strong_count() != 0);
+    registry.versions.push((id, arena.id(), Arc::downgrade(arena)));
 }
 
 /// Counts `tenant`, new, among those alive on `daemon`, limited as its ID is.
 pub(super) fn register_on(daemon: &Daemon, tenant: &Arc<Tenant>) {
     let mut registry = daemon.memory.registry.lock().unwrap();
-    if let Some(bytes) = registry.limit(tenant.id()) {
-        daemon.host.slabs().set_arena_cap(tenant.arena(), Some(bytes));
+    if let Some(budget) = registry.budgets.get(&tenant.id()) {
+        daemon.host.slabs().set_arena_budget(tenant.arena(), Some(budget.clone()));
     }
     let budget = registry.in_flight.as_ref().and_then(|set| set.get(&tenant.id()).copied());
     tenant.in_flight().set_budget(budget);
@@ -172,8 +176,14 @@ pub(super) fn set_limit_on(
     crate::grants::check_tenant(id)?;
     let mut registry = daemon.memory.registry.lock().unwrap();
     registry.quotas.set_limit(id, bytes);
+    let budget = bytes.map(ArenaBudget::new);
+    if let Some(budget) = &budget {
+        registry.budgets.insert(id, budget.clone());
+    } else {
+        registry.budgets.remove(&id);
+    }
     for (_, arena) in registry.arenas().filter(|(owner, _)| *owner == id) {
-        daemon.host.slabs().set_arena_cap(arena, bytes);
+        daemon.host.slabs().set_arena_budget(arena, budget.clone());
     }
     Ok(())
 }

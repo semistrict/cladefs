@@ -910,6 +910,14 @@ fn named_reader_survives_drop_and_collection() {
                 listener.as_fd(),
             )
             .unwrap();
+            let base = memory(1);
+            // SAFETY: the anonymous mapping belongs to the test. The refused request
+            // must not register a window or retain the mapping.
+            let error = unsafe { a.create_dax_window_in_host_memory(base, page_size(), None, 0) }
+                .unwrap_err();
+            assert_eq!(error.errno(), Some(Errno::ENOTSUP));
+            // SAFETY: this releases the entire unused mapping above.
+            assert_eq!(unsafe { libc::munmap(base.as_ptr().cast(), page_size() as usize) }, 0);
             window
         };
         assert_eq!(a.commit(None), Err(Errno::EROFS));

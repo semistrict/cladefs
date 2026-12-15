@@ -961,7 +961,7 @@ impl ImageSource {
         Ok(Self::Version { owner, reader })
     }
 
-    fn same(&self, other: &Self) -> bool {
+    pub(super) fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Live(a), Self::Live(b)) => Arc::ptr_eq(a.as_arc(), b.as_arc()),
             (Self::Version { owner: a, .. }, Self::Version { owner: b, .. }) => Arc::ptr_eq(a, b),
@@ -5573,12 +5573,26 @@ impl Vm {
                     }
                 }
             };
-            let (priv_runs, next_offset) = self.scan_materialized_private_step(
+            let (priv_runs, next_offset) = match self.scan_materialized_private_step(
                 index,
                 scan.cursor_offset,
                 scan.disk_size,
                 MAX_RECLAIM_SCAN_BYTES_PER_TURN,
-            )?;
+            ) {
+                Ok(step) => step,
+                Err(err) => {
+                    // Only measured residency so far. Retry on the next periodic scan.
+                    log::warn!("cladefsd: deferring disk private page scan: {err}");
+                    if let Some(disk) = self.regions[index].disk_mut() {
+                        disk.last_rss_scan = Some(Instant::now());
+                        disk.reclaim_backlog = false;
+                        disk.committed_bytes_since_rss_scan = 0;
+                        disk.vq_fast_bytes_since_rss_scan.swap(0, Ordering::AcqRel);
+                    }
+                    self.next_reclaim_region = (index + 1) % self.regions.len().max(1);
+                    return Ok(false);
+                }
+            };
             {
                 let Some(disk) = self.regions[index].disk() else {
                     return Ok(false);

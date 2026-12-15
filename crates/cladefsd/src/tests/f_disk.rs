@@ -147,18 +147,27 @@ struct Attachment {
 impl Attachment {
     fn open(path: &Path) -> Self {
         let (client, served) = super::connect(path, SIZE as u64);
-        Self::stream(path, client, served)
+        Self::stream(path, client, served).unwrap()
     }
 
-    fn stream(path: &Path, client: CellClient, served: JoinHandle<()>) -> Self {
+    fn stream(
+        path: &Path,
+        client: CellClient,
+        served: JoinHandle<()>,
+    ) -> Result<Self, cladefs_core::Error> {
         let port = path.with_extension("vsock");
         let listener = UnixListener::bind(&port).unwrap();
-        client
-            .guest_stream(false, false, TOKEN, Some(DEVICE), true, false, listener.as_fd())
-            .unwrap();
+        if let Err(err) =
+            client.guest_stream(false, false, TOKEN, Some(DEVICE), true, false, listener.as_fd())
+        {
+            std::fs::remove_file(port).unwrap();
+            drop(client);
+            served.join().unwrap();
+            return Err(err.into());
+        }
         let guest = guest_at_within(&port, Duration::from_secs(65)).unwrap();
         std::fs::remove_file(port).unwrap();
-        Self { guest, client, served }
+        Ok(Self { guest, client, served })
     }
 
     fn close(self) {
@@ -304,7 +313,7 @@ impl Disk {
                 crate::client::Opening::DiskVersion(version),
             );
             match opened {
-                Ok(client) => Ok(Attachment::stream(&self.path, client, served)),
+                Ok(client) => Attachment::stream(&self.path, client, served),
                 Err(err) => {
                     served.join().unwrap();
                     Err(err)

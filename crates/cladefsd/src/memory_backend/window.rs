@@ -673,12 +673,19 @@ impl Windows {
         let registered = self.register(identity, window).unwrap().unwrap();
         std::thread::spawn(move || {
             let attach = requests.recv().unwrap();
-            assert!(matches!(attach.change, Change::Disk { .. }));
+            let Change::Disk { read_only } = attach.change else {
+                panic!("expected disk attachment")
+            };
+            if matches!(&attach.cell, ImageSource::Version { .. }) {
+                assert!(read_only);
+            }
             attach.answer.send(Ok(size)).unwrap();
             while let Ok(req) = requests.recv() {
                 match req.change {
                     Change::Commit { .. } => req.answer.send(Ok(0)).unwrap(),
                     Change::DetachDisk => {
+                        assert_eq!(req.device, attach.device);
+                        assert!(attach.cell.same(&req.cell));
                         req.answer.send(Ok(0)).unwrap();
                         break;
                     }

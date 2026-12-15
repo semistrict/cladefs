@@ -838,11 +838,19 @@ mod guest {
             let offsets = [0, 128 * MIB, INITIAL - 4096];
             let read_only = fs::read_to_string("/sys/block/vext0/ro").unwrap();
             if read_only.trim() == "1" {
-                if let Ok(writable) = fs::OpenOptions::new().write(true).open(DEVICE) {
-                    writable
-                        .write_at(&[0xff; 4096], 0)
-                        .expect_err("read-only disk accepted a write");
-                }
+                let refusal = fs::OpenOptions::new()
+                    .write(true)
+                    .open(DEVICE)
+                    .and_then(|disk| disk.write_at(&[0xff; 4096], 0))
+                    .expect_err("read-only disk accepted a write");
+                use std::io::ErrorKind;
+                assert!(
+                    matches!(
+                        refusal.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                    ),
+                    "{refusal}"
+                );
                 let disk = fs::File::open(DEVICE).unwrap();
                 let mut data = [0; 4096];
                 disk.read_exact_at(&mut data, 0).unwrap();
