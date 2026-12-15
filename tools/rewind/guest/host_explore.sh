@@ -157,11 +157,6 @@ TOML
 address = "${CLADEFSD_PEER_ADDRESS}"
 peers = ["10.0.0.2:7000", "10.0.0.3:7000"]
 tls_dir = "/tmp/peer-tls"
-
-[wal]
-# The guest's disk is 128 MiB: small segments fit it, and rotate within a branch.
-segment_bytes = "1MiB"
-preallocate_segments = 1
 TOML
     export CLADEFS_CONFIG="/tmp/cladefsd.toml"
     if [ -n "${CLADEFSD_NOFILE:-}" ]; then
@@ -180,6 +175,14 @@ TOML
         LINE=$(grep -m1 -E "panicked at|BUGGIFY VIOLATION|SIGSEGV|SIGABRT|fatal runtime error|assertion failed" /tmp/logs/cladefsd.log || true)
         printf 'rewind-sdk 1 always fail cladefsd_panic %s: %s\n' "$NODE_NAME" "$LINE" > /dev/rewind 2>/dev/null || true
         echo "CLADEFSD_PANIC node=${NODE_NAME} rc=${RC} line=${LINE}"
+        exit 1
+    fi
+    # A config cladefsd refuses fails every start alike: say so, rather than retry it to the
+    # branch's time limit, where it would pass for a hang.
+    if grep -q "^Error: in config" /tmp/logs/cladefsd.log 2>/dev/null; then
+        LINE=$(grep -m1 "^Error: in config" /tmp/logs/cladefsd.log)
+        printf 'rewind-sdk 1 always fail cladefsd_config %s: %s\n' "$NODE_NAME" "$LINE" > /dev/rewind 2>/dev/null || true
+        echo "CLADEFSD_CONFIG node=${NODE_NAME} line=${LINE}"
         exit 1
     fi
     if [ -f /tmp/intentional-kill ]; then
