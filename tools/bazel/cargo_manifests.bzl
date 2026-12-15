@@ -62,8 +62,8 @@ rand08 = { package = "rand", version = "0.8.8" }
 rand_xoshiro = "0.6"
 real-tonic = { package = "tonic", version = "0.14.6", default-features = false, features = ["tls-aws-lc"] }
 rustversion = "1"
-serde = { version = "1.0.229", features = ["rc"] }
-serde_core = "=1.0.229"
+serde = { version = "1.0.230", features = ["rc"] }
+serde_core = "=1.0.230"
 spin = "0.9.8"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 toml = "0.9"

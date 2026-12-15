@@ -384,7 +384,7 @@ firecracker_crate.from_cargo(
     ],
 )
 
-# Unify serde and serde_core between @firecracker_crates and @crates (both pinned to 1.0.229)
+# Unify serde and serde_core between @firecracker_crates and @crates (both pinned to 1.0.230)
 # so Firecracker's ExtentState can embed virtio_extent::persist::State with a single serde crate.
 firecracker_crate.annotation(
     crate = "serde",
