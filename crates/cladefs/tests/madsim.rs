@@ -367,9 +367,12 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
     if let Some(bucket) = &shared {
         daemon.use_bucket(bucket.clone());
     }
-    // The live ratchets of its bucket made before it boots: those after, it may boot on either
-    // side of (board 17461).
-    let ratchets_before = shared.as_ref().map_or(0, |bucket| live_ratchets_of(bucket).len());
+    // The live ratchets of its bucket landed before it boots: those after, and one under way, it
+    // may boot on either side of (board 17461). A bucket's ratchets land in the order made, one at
+    // a time ([`ratchet_live`]), so those landed come first.
+    let ratchets_before = shared.as_ref().map_or(0, |bucket| {
+        live_ratchets_of(bucket).iter().take_while(|ratchet| ratchet.landed).count()
+    });
     if let Err(err) = daemon.boot_embedded(cfg).await {
         // As its supervisor starts a daemon whose boot failed again: kill immediately and let
         // `node_local::exit_and_restart` schedule a `node_local::restart` backoff (board 16201,
@@ -436,11 +439,13 @@ fn check_booted_gates(
     );
 }
 
-/// A live ratchet of a world's bucket ([`ratchet_live`]): its `formats` from and to.
+/// A live ratchet of a world's bucket ([`ratchet_live`]): its `formats` from and to, and whether
+/// `formats` says `to` yet.
 #[derive(Clone, Copy, Debug)]
 struct Ratcheted {
     from: formats::Gates,
     to: formats::Gates,
+    landed: bool,
 }
 
 /// The live ratchets of every world's shared bucket ([`ratchet_live`]), in the order made, each by
@@ -467,7 +472,8 @@ fn live_ratchets_of(bucket: &Arc<RoutedBucket>) -> Vec<Ratcheted> {
 /// ratchet` does (`bucket_cell::gates::ratchet`, then the process's own handle advanced): hosts
 /// learn it as they poll `formats`, and one booting meanwhile boots on either side of it, as
 /// [`check_booted_gates`] allows (board 17461). Recorded before `formats` changes, so that no
-/// check sees the change without it.
+/// check sees the change without it, and marked landed once it has, so that a host beginning to
+/// boot meanwhile takes it for racing its boot.
 async fn ratchet_live(bucket: &Arc<RoutedBucket>, storage: u32) -> formats::Gates {
     let from = bucket_cell::gates::get(&**bucket)
         .await
@@ -478,10 +484,15 @@ async fn ratchet_live(bucket: &Arc<RoutedBucket>, storage: u32) -> formats::Gate
     {
         let mut ratchets = live_ratchets().lock().unwrap();
         ratchets.retain(|(of, _)| of.strong_count() > 0);
-        ratchets.push((Arc::downgrade(bucket), Ratcheted { from, to }));
+        ratchets.push((Arc::downgrade(bucket), Ratcheted { from, to, landed: false }));
     }
     let (gates, _) = bucket_cell::gates::ratchet(&**bucket, Some(storage), None).await.unwrap();
     assert_eq!(gates, to, "a live ratchet raced another of {from:?}");
+    for (of, ratchet) in live_ratchets().lock().unwrap().iter_mut() {
+        if std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)) {
+            ratchet.landed = true;
+        }
+    }
     bucket_cell::Bucket::ratchet(&**bucket).advance(gates).unwrap();
     gates
 }
