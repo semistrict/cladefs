@@ -28,7 +28,8 @@
 # echophase-connectome-test the credentials may write and list, with a lifecycle rule deleting
 # objects a day old (each run leaves its prefix); and GCS credentials as object_store reads them:
 # GOOGLE_SERVICE_ACCOUNT_KEY (a service account's key, its JSON), or GOOGLE_APPLICATION_CREDENTIALS
-# or GOOGLE_SERVICE_ACCOUNT (a key file's path). CLADEFS_GCS_BUDGET_VMS is how many VMs part 2
+# or GOOGLE_SERVICE_ACCOUNT (a key file's path, outside /tmp: part 1's test runs in Bazel's
+# sandbox, whose /tmp is a fresh one of its own). CLADEFS_GCS_BUDGET_VMS is how many VMs part 2
 # boots (default 8).
 #
 # The schedule (hotbed skills get hotbed-schedules), the key passed as the run's environment, which
@@ -68,8 +69,8 @@ status=0
 # 1. The control RPCs' budgets, a daemon of the test's process on the bucket.
 test_env=(--test_env=CLADEFS_BUDGET_BUCKET="$prefix/rpcs")
 for name in "${given[@]}"; do test_env+=("--test_env=$name"); done
-CLADEFS_BUDGET_BUCKET="$prefix/rpcs" bazel test //crates/cladefs:latency_budget_test \
-    "${test_env[@]}" --test_output=all --cache_test_results=no || status=1
+(cd "$repo" && CLADEFS_BUDGET_BUCKET="$prefix/rpcs" bazel test //crates/cladefs:latency_budget_test \
+    "${test_env[@]}" --test_output=all --cache_test_results=no) || status=1
 
 # 2. VMs booted on forks of one base, each boot's cell work within its budget. Spacing is GCS's
 # own: no file bucket's to add.
