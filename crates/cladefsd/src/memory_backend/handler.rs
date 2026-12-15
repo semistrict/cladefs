@@ -7,6 +7,8 @@
 //! ([`super`]).
 
 #[cfg(target_os = "linux")]
+use super::guest_memory::{GuestMemory, ProcessMemory};
+#[cfg(target_os = "linux")]
 use super::pagemap;
 use super::peer::Peer;
 #[cfg(target_os = "linux")]
@@ -750,7 +752,7 @@ impl Deadline {
         deadline: Duration,
     ) -> std::io::Result<Self> {
         #[cfg(target_os = "linux")]
-        let peer = peer.try_clone()?;
+        let peer = peer.clone();
         let socket = writer.lock().unwrap().try_clone()?;
         let (armed, watch) = mpsc::channel::<()>();
         // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
@@ -936,8 +938,8 @@ struct Vm {
     /// Persistent worker threads for disk commits (board 14870, board 15487), spawned lazily on
     /// first disk attach. Dropped after `Vm::drop` shuts down the socket, after `filling` closes
     /// the userfaultfd, and after `commit_queues` stop, so joining the copy worker cannot block on
-    /// a stuck `peer.read`, while the flush worker still drains every already-snapshotted async
-    /// `Ordered` commit before `regions` drops `Disk`s.
+    /// a stuck guest memory read, while the flush worker still drains every already-snapshotted
+    /// async `Ordered` commit before `regions` drops `Disk`s.
     #[cfg(target_os = "linux")]
     committer: Option<CommitWorker>,
     /// Per-VM handle for background `F_DISK` private-page reclaim verification on
@@ -1004,8 +1006,11 @@ struct Vm {
     next_id: u64,
     /// Whether the VM process went, which the reader says.
     gone: Arc<AtomicBool>,
-    /// The VM process, whose memory a persist reads.
+    /// The VM process.
     peer: Peer,
+    /// Its guest memory, which a persist and a disk's commits read.
+    #[cfg(target_os = "linux")]
+    guest: Arc<dyn GuestMemory>,
     /// How long a persist may take.
     persist_deadline: Duration,
     /// Active handshake deadline while `Vm::connect` runs (`list_resolved`, `restore_windows`,
@@ -1087,6 +1092,10 @@ impl Vm {
         drop(listener);
         remove_socket(&socket);
         let peer = Peer::of(&stream).map_err(|err| format!("the VM process connected: {err}"))?;
+        #[cfg(target_os = "linux")]
+        let guest: Arc<dyn GuestMemory> = Arc::new(
+            ProcessMemory::of(&peer).map_err(|err| format!("the VM process connected: {err}"))?,
+        );
         let (handshake, fds) =
             recv_within::<FromVmm>(&stream, connect_deadline, limits.connect, tenant.daemon())?;
         let FromVmm::Handshake { regions } = handshake else {
@@ -1255,6 +1264,8 @@ impl Vm {
             next_id: 0,
             gone: Arc::default(),
             peer,
+            #[cfg(target_os = "linux")]
+            guest,
             persist_deadline: limits.persist,
             handshake_deadline: Some((connect_deadline, limits.connect)),
             budget: limits.mappings,
