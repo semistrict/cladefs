@@ -2770,7 +2770,7 @@ async fn wal_drain_of_mixed_cells(heals: bool) {
     let handle = madsim::runtime::Handle::current();
     let node = |at: usize| handle.get_node(nodes[at].id()).unwrap();
     let mgr = manager();
-    mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
+    let volume = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
     let (wal_cell, ordered_cell) = mgr
         .spawn(async move {
             (create_cell_at(1, FsyncLevel::Wal).await, create_cell_at(1, FsyncLevel::Ordered).await)
@@ -2861,8 +2861,23 @@ async fn wal_drain_of_mixed_cells(heals: bool) {
         head_of(wal_cell).await.wal.is_some(),
         "the Fsync::Wal cell's head keeps Record::wal over what its drain left not uploaded"
     );
+    let expected = BTreeMap::from([(1, ordered_first), (2, ordered_last)]);
     if !heals {
-        return;
+        // The first drain timed out. Restart with the same directories before another host
+        // takes the cell. Check replay locally, then prove the retry reached the bucket by
+        // taking the cell on a host with no local copy.
+        node_local::start(nodes[0].id());
+        assert_eq!(mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap(), volume);
+        verify_blocks(node(0), ordered_cell, expected.clone()).await.unwrap();
+        node(0)
+            .spawn(async move {
+                let daemon = crate::daemon_on(madsim::plugin::node()).expect("restarted daemon");
+                daemon.drain(Duration::from_secs(30)).await
+            })
+            .await
+            .unwrap()
+            .expect("drain after recovery must finish uploading");
+        kill_down(nodes[0].id()).await;
     }
     assert!(head_of(ordered_cell).await.wal.is_none(), "nothing fences an Fsync::Ordered cell");
     mgr.spawn(async move {
@@ -2872,7 +2887,6 @@ async fn wal_drain_of_mixed_cells(heals: bool) {
     .await
     .unwrap()
     .expect("host 2 takes the Fsync::Ordered cell");
-    let expected = BTreeMap::from([(1, ordered_first), (2, ordered_last)]);
     verify_blocks(node(1), ordered_cell, expected).await.unwrap();
 }
 
