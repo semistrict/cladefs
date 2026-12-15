@@ -160,7 +160,11 @@ impl Cas {
         self.needs_evict_for_write_with(true, true)
     }
 
-    pub(super) fn needs_evict_for_write_with(&self, enforce_zero: bool, enforce_cas_cap: bool) -> bool {
+    pub(super) fn needs_evict_for_write_with(
+        &self,
+        enforce_zero: bool,
+        enforce_cas_cap: bool,
+    ) -> bool {
         let (evictable, non_evictable) = self.store.committed_parts();
         if evictable == 0 {
             return false;
@@ -214,7 +218,10 @@ impl Cas {
         self.evict_for_write_with(true).await
     }
 
-    pub(super) async fn evict_for_write_with(self: &Arc<Self>, enforce_zero: bool) -> Result<(), Status> {
+    pub(super) async fn evict_for_write_with(
+        self: &Arc<Self>,
+        enforce_zero: bool,
+    ) -> Result<(), Status> {
         self.evict_for_write_locked(enforce_zero, true).await
     }
 

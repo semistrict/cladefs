@@ -24,7 +24,8 @@ pub(crate) const FLUSH_BACKOFF_MAX: std::time::Duration = std::time::Duration::f
 /// Grace window before periodic `flush_turn` flushes an open raw segment for a WAL-backed cell:
 /// long enough that transient checkpoints or upload-lag waits never trigger redundant open-segment
 /// `fdatasync`s while still catching genuinely un-WAL-synced `Ordered` commits.
-pub(super) const WAL_BACKGROUND_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+pub(super) const WAL_BACKGROUND_FLUSH_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(500);
 
 /// One turn of [`flush_behind`]: distinguishes transient flush errors on a still-healthy cell from
 /// fatal/halted states or panics (board 15249).

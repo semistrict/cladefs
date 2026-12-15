@@ -136,7 +136,10 @@ impl Memory {
         Self::for_arena(daemon, arena)
     }
 
-    pub(super) fn for_arena(daemon: &Daemon, arena: Arc<cladefs_core::pages::Arena>) -> std::io::Result<Self> {
+    pub(super) fn for_arena(
+        daemon: &Daemon,
+        arena: Arc<cladefs_core::pages::Arena>,
+    ) -> std::io::Result<Self> {
         let public = cladefs_core::pages::physical_memory_read_only_on(&daemon.host)?;
         let memory = cladefs_core::pages::arena_memory_read_only_on(&daemon.host, arena.id())
             .expect("arena exists")?;
@@ -423,7 +426,10 @@ impl Tenant {
     /// Checks whether `cell` is authorized on a cell-scoped tenant view, returning `Some(read_only)`
     /// if this view is cell-scoped and authorizes `cell`, `Err(EACCES)` if cell-scoped and `cell`
     /// is not listed, or `Ok(None)` if this view is not cell-scoped.
-    pub(super) fn check_allowed_cell(&self, cell: cladefs_core::CellId) -> Result<Option<bool>, Errno> {
+    pub(super) fn check_allowed_cell(
+        &self,
+        cell: cladefs_core::CellId,
+    ) -> Result<Option<bool>, Errno> {
         match self.policy.allowed_cells.as_deref() {
             Some(allowed) => allowed.get(&cell).copied().map(Some).ok_or(Errno::EACCES),
             None => Ok(None),

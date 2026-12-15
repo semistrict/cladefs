@@ -22,9 +22,9 @@
 //!    and local directory flip, reopens the promoted bucket-backed cell in the same tenant arena,
 //!    rebinds placed cached extents, and resumes the handler without killing Firecracker.
 
-use crate::control::status as control_errno;
 use crate::Daemon;
 use crate::control::saying;
+use crate::control::status as control_errno;
 use bucket_cell::Bucket as _;
 use bucket_cell::Writer;
 use bucket_cell::batch::{Commit, SegmentBuilder};

@@ -93,11 +93,8 @@ fn what_peers_stage_is_counted_and_admitted() {
     assert_eq!(std::fs::metadata(staged.join("small")).unwrap().len(), 1 << 20);
     disk.govern(u64::MAX, 0, false);
     drop(staging);
-    futures::executor::block_on(drop_staged(
-        cladefs_core::Host::process().local(),
-        &staged,
-    ))
-    .unwrap();
+    futures::executor::block_on(drop_staged(cladefs_core::Host::process().local(), &staged))
+        .unwrap();
     assert!(!staged.exists());
     assert_eq!(disk.cells.bytes(), before);
 }
@@ -114,10 +111,8 @@ fn target_host(daemon: &Daemon, dir: &Path) -> (Arc<ephemeral_host::Host>, PathB
         std::env::set_var("CLADEFSD_TOKEN", "1");
     }
     daemon.configure_disks(std::slice::from_ref(&root)).unwrap();
-    let _ = cladefs_core::bucket::set_kms_on(
-        &daemon.host,
-        Arc::new(extent_keys::testing::KnownKms),
-    );
+    let _ =
+        cladefs_core::bucket::set_kms_on(&daemon.host, Arc::new(extent_keys::testing::KnownKms));
     let cells_root = daemon.disk_pool().unwrap().cell_roots().into_iter().next().unwrap();
     (
         futures::executor::block_on(ephemeral_host::open_on(
@@ -221,17 +216,13 @@ fn prepares_naming_what_this_host_is_not_are_refused_first() {
         refused(other(None)),
         Err((
             Code::FailedPrecondition,
-            "migration 11: the source named no format versions (older build): refused"
-                .to_owned()
+            "migration 11: the source named no format versions (older build): refused".to_owned()
         ))
     );
     // Review 868 #5097: an older source that does not advertise streaming `MigrateFile`
     // is refused at `MigratePrepare` before any file transfer begins.
     assert_eq!(
-        refused(MigratePrepareRequest {
-            streaming_migrate_file: false,
-            ..prepare_of(0x11, &cell)
-        }),
+        refused(MigratePrepareRequest { streaming_migrate_file: false, ..prepare_of(0x11, &cell) }),
         Err((
             Code::FailedPrecondition,
             "migration 11: source does not support streaming MigrateFile (older build): refused"
@@ -239,22 +230,10 @@ fn prepares_naming_what_this_host_is_not_are_refused_first() {
         ))
     );
     for (versions, family) in [
-        (
-            crate::peers::proto::Formats { cell_directory: 15, ..ours },
-            "cell directory version 15",
-        ),
-        (
-            crate::peers::proto::Formats { cell_records: 99, ..ours },
-            "cell records version 99",
-        ),
-        (
-            crate::peers::proto::Formats { extent_frame: 2, ..ours },
-            "extent frame version 2",
-        ),
-        (
-            crate::peers::proto::Formats { bucket_layout: 1, ..ours },
-            "bucket layout version 1",
-        ),
+        (crate::peers::proto::Formats { cell_directory: 15, ..ours }, "cell directory version 15"),
+        (crate::peers::proto::Formats { cell_records: 99, ..ours }, "cell records version 99"),
+        (crate::peers::proto::Formats { extent_frame: 2, ..ours }, "extent frame version 2"),
+        (crate::peers::proto::Formats { bucket_layout: 1, ..ours }, "bucket layout version 1"),
     ] {
         let (code, message) = refused(other(Some(versions))).unwrap_err();
         assert_eq!(code, Code::FailedPrecondition, "{family}: {message}");
@@ -274,11 +253,7 @@ fn prepares_naming_what_this_host_is_not_are_refused_first() {
         );
     }
     assert!(!made.exists(), "the file bucket's directory made");
-    assert_eq!(
-        cladefs_core::host_cell::buckets_opened_on(&daemon.host),
-        opened,
-        "buckets opened"
-    );
+    assert_eq!(cladefs_core::host_cell::buckets_opened_on(&daemon.host), opened, "buckets opened");
     let out = outside.path().join("x");
     for to in [
         out.clone(),
@@ -309,11 +284,7 @@ fn prepares_naming_what_this_host_is_not_are_refused_first() {
             "{name}"
         );
     }
-    assert_eq!(
-        futures::executor::block_on(host.entries()).unwrap(),
-        vec![],
-        "nothing noted"
-    );
+    assert_eq!(futures::executor::block_on(host.entries()).unwrap(), vec![], "nothing noted");
     assert_eq!(listed(&root), before, "nothing made");
     assert_eq!(listed(outside.path()), vec!["alias".to_owned()], "nothing made");
 }
@@ -370,11 +341,7 @@ fn hand_overs_of_cells_that_do_not_open_are_refused() {
         assert_eq!(answered, Ok(false), "{migration:x}");
         assert!(!cell.exists(), "taken into place");
         assert!(!staged.exists(), "what it took kept");
-        assert_eq!(
-            futures::executor::block_on(host.entries()).unwrap(),
-            vec![],
-            "its entry kept"
-        );
+        assert_eq!(futures::executor::block_on(host.entries()).unwrap(), vec![], "its entry kept");
         assert!(!futures::executor::block_on(host.accepted(migration)).unwrap());
     }
 }
@@ -390,8 +357,7 @@ fn hand_over_must_validate_after_pruning_unlisted_files() {
     let daemon = Daemon::new();
     let dir = tempfile::tempdir().unwrap();
     let (host, root) = target_host(&daemon, dir.path());
-    let runtime =
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let migration = 0x25;
     let cell = root.join("vm-gutted");
     let child = CellId { tenant: 1, id: 7 };
@@ -413,14 +379,8 @@ fn hand_over_must_validate_after_pruning_unlisted_files() {
         (local_cell::LOCAL_CHECKPOINT.to_owned(), ckpt_bytes),
     ] {
         let len = bytes.len() as u64;
-        let piece = MigrateFileRequest {
-            migration,
-            path,
-            offset: 0,
-            bytes,
-            len,
-            holes: Vec::new(),
-        };
+        let piece =
+            MigrateFileRequest { migration, path, offset: 0, bytes, len, holes: Vec::new() };
         runtime.block_on(file(&daemon, piece)).unwrap();
     }
 
@@ -462,8 +422,7 @@ fn invalid_holes_are_refused_before_staged_files_change() {
     let daemon = Daemon::new();
     let dir = tempfile::tempdir().unwrap();
     let (_host, root) = target_host(&daemon, dir.path());
-    let runtime =
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (migration, cell) = (0x29, root.join("vm"));
     runtime.block_on(prepare(&daemon, prepare_of(migration, &cell))).unwrap();
     let staged = staging(&cell, migration);
@@ -497,8 +456,7 @@ fn invalid_holes_are_refused_before_staged_files_change() {
         written.read_at(&mut bytes, 0).unwrap();
         assert_eq!(bytes, vec![7; len as usize]);
     }
-    let refused =
-        runtime.block_on(file(&daemon, piece("new/two", 9, vec![short]))).unwrap_err();
+    let refused = runtime.block_on(file(&daemon, piece("new/two", 9, vec![short]))).unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
     assert!(!staged.join("new").exists());
 
@@ -537,16 +495,12 @@ fn make_ephemeral_keys(
 ) -> (Vec<u8>, Arc<bucket_cell::keys::Ring>) {
     let kms = extent_keys::testing::KnownKms;
     let kek_secret = extent_frame::Secret::from_bytes(&[0x22u8; 32]);
-    let wrapped = futures::executor::block_on(extent_keys::kms::Kms::wrap(
-        &kms,
-        child.tenant,
-        &kek_secret,
-    ))
-    .unwrap();
+    let wrapped =
+        futures::executor::block_on(extent_keys::kms::Kms::wrap(&kms, child.tenant, &kek_secret))
+            .unwrap();
     let kek = bucket_cell::keys::Kek { generation: 1, wrapped };
     let dek_secret = extent_frame::Secret::from_bytes(&[0x33u8; 32]);
-    let dek =
-        bucket_cell::keys::wrap_dek((&kek_secret, kek.generation), child, 1, &dek_secret);
+    let dek = bucket_cell::keys::wrap_dek((&kek_secret, kek.generation), child, 1, &dek_secret);
     let inherited = origin
         .map(|o| {
             let parent_dek = extent_frame::Secret::from_bytes(&[0x44u8; 32]);
@@ -577,12 +531,8 @@ fn make_checkpoint_bytes(child: CellId, origin: Origin) -> Vec<u8> {
     let dir = local_cell::MemDir::new();
     let (encoded_keys, keys) = make_ephemeral_keys(child, Some(origin));
     let state = bucket_cell::State::of(child, bucket_cell::recovery::Extents::new());
-    let parent = local_cell::Parent {
-        cell: origin.parent,
-        version: 1,
-        at: origin.at,
-        epoch: origin.epoch,
-    };
+    let parent =
+        local_cell::Parent { cell: origin.parent, version: 1, at: origin.at, epoch: origin.epoch };
     let checkpoint = local_cell::LocalCheckpoint::fork(parent, &state, encoded_keys);
     let desc = local_cell::Description { block_size: 4096, capacity: 4096, cell: child };
     local_cell::LocalCell::make_ephemeral(
@@ -631,8 +581,7 @@ fn migrations_accepted_are_never_given_up() {
     let handing = runtime.spawn(async move { hand_over(&d, req).await });
     entered.wait();
     let d = Arc::clone(&daemon);
-    let aborting =
-        runtime.spawn(async move { abort(&d, MigrateAbortRequest { migration }).await });
+    let aborting = runtime.spawn(async move { abort(&d, MigrateAbortRequest { migration }).await });
     until("the abort never waited behind the hand-over", || holders(&daemon) == 3);
     fail::remove("migration::accepting");
     release.wait();
@@ -645,8 +594,7 @@ fn migrations_accepted_are_never_given_up() {
     assert!(cell.exists(), "the cell accepted, given up");
     let noted = futures::executor::block_on(host.entry(child)).unwrap();
     assert!(matches!(noted, Some(Entry { migrating: None, .. })), "{noted:?}");
-    let again =
-        runtime.block_on(hand_over(&daemon, request)).map_err(|status| status.code());
+    let again = runtime.block_on(hand_over(&daemon, request)).map_err(|status| status.code());
     assert_eq!(again, Ok(true));
     assert!(cell.exists());
 }
@@ -691,11 +639,7 @@ fn stage_handover(
         .unwrap();
     let files = vec![
         FileDigest { path: local_cell::DESCRIPTION.to_owned(), len, crc },
-        FileDigest {
-            path: local_cell::LOCAL_CHECKPOINT.to_owned(),
-            len: ckpt_len,
-            crc: ckpt_crc,
-        },
+        FileDigest { path: local_cell::LOCAL_CHECKPOINT.to_owned(), len: ckpt_len, crc: ckpt_crc },
     ];
     MigrateHandOverRequest {
         migration,
@@ -760,10 +704,7 @@ fn hand_overs_naming_files_outside_lack_them() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("kept"), b"x").unwrap();
     let digest = |path: &str, len| FileDigest { path: path.to_owned(), len, crc: None };
-    assert_eq!(
-        futures::executor::block_on(lacking(dir.path(), &[digest("kept", 1)])),
-        None
-    );
+    assert_eq!(futures::executor::block_on(lacking(dir.path(), &[digest("kept", 1)])), None);
     assert_eq!(
         futures::executor::block_on(lacking(
             dir.path(),
@@ -781,8 +722,7 @@ fn streaming_crc_and_direct_target_write() {
     let dir = tempfile::tempdir().unwrap();
     let staging = local_cell::HostDir::new(dir.path()).unwrap();
     for len in [0usize, 13, 4096, 4097, CRC_CHUNK, CRC_CHUNK * 2 + 123] {
-        let data: Vec<u8> =
-            (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8).collect();
+        let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8).collect();
         let name = format!("f-{len}");
         let request = MigrateFileRequest {
             migration: 1,
@@ -999,9 +939,8 @@ fn stage_forked_ephemeral(
         .await
         .unwrap()
     });
-    let entry = futures::executor::block_on(host.entry(child))
-        .unwrap()
-        .expect("forked ephemeral entry");
+    let entry =
+        futures::executor::block_on(host.entry(child)).unwrap().expect("forked ephemeral entry");
     let origin = entry.origin;
     let bucket = entry.bucket;
     // Remove the source's journal entry on `host` since this test uses one `host`
@@ -1080,13 +1019,9 @@ fn unaccepted_receiving_cell_cannot_be_opened_and_wiped_on_abort() {
     let handed = runtime.block_on(hand_over(&daemon, hand_over_m1));
     fail::remove("migration::accepting");
     assert!(handed.is_err(), "hand-over must fail before acceptance");
-    assert!(
-        !futures::executor::block_on(host.accepted(m1)).unwrap(),
-        "M1 must NOT be accepted"
-    );
-    let entry = futures::executor::block_on(host.entry(child))
-        .unwrap()
-        .expect("journal entry present");
+    assert!(!futures::executor::block_on(host.accepted(m1)).unwrap(), "M1 must NOT be accepted");
+    let entry =
+        futures::executor::block_on(host.entry(child)).unwrap().expect("journal entry present");
     assert!(entry.receiving().is_some(), "entry must still be Migrating::Receiving");
     assert!(cell.exists(), "cell directory was already moved into place before accept");
 
@@ -1096,12 +1031,9 @@ fn unaccepted_receiving_cell_cannot_be_opened_and_wiped_on_abort() {
     // journal, review 318 #1838 / review 319 #1846-#1849).
     let without_journal = cladefs_core::Host::new();
     let opened_no_journal = runtime.block_on(
-        cladefs_core::Opening::here_on(
-            without_journal,
-            cladefs_core::ArenaChoice::BypassCache,
-        )
-        .unwrap()
-        .open(&cell),
+        cladefs_core::Opening::here_on(without_journal, cladefs_core::ArenaChoice::BypassCache)
+            .unwrap()
+            .open(&cell),
     );
     assert_eq!(
         opened_no_journal.err().and_then(|err| err.errno()),
@@ -1117,9 +1049,7 @@ fn unaccepted_receiving_cell_cannot_be_opened_and_wiped_on_abort() {
         "DropCell must refuse an unaccepted Receiving cell with EBUSY"
     );
     assert_eq!(
-        runtime
-            .block_on(crate::cells::place(&daemon, cell.clone(), 99))
-            .map_err(|e| e.errno),
+        runtime.block_on(crate::cells::place(&daemon, cell.clone(), 99)).map_err(|e| e.errno),
         Err(Errno::EBUSY),
         "PlaceCell must refuse an unaccepted Receiving cell with EBUSY"
     );
@@ -1134,17 +1064,14 @@ fn unaccepted_receiving_cell_cannot_be_opened_and_wiped_on_abort() {
         &fresh_journal_dir,
     ))
     .unwrap();
-    let prep_fresh =
-        runtime.block_on(crate::promote::prepare_on(&fresh_daemon, cell.clone(), 0));
+    let prep_fresh = runtime.block_on(crate::promote::prepare_on(&fresh_daemon, cell.clone(), 0));
     assert_eq!(
         prep_fresh.err().and_then(|s| crate::control::errno(&s)),
         Some(Errno::EBUSY),
         "PrepareEphemeralPromotion must refuse a fork with no journal entry with EBUSY"
     );
     assert_eq!(
-        runtime
-            .block_on(crate::cells::place(&fresh_daemon, cell.clone(), 99))
-            .map_err(|e| e.errno),
+        runtime.block_on(crate::cells::place(&fresh_daemon, cell.clone(), 99)).map_err(|e| e.errno),
         Err(Errno::EBUSY),
         "PlaceCell must refuse a fork with no journal entry"
     );
@@ -1163,12 +1090,9 @@ fn unaccepted_receiving_cell_cannot_be_opened_and_wiped_on_abort() {
         "renew must return NOT_FOUND once retirement begins"
     );
     let opened = runtime.block_on(
-        cladefs_core::Opening::here_on(
-            daemon.host.clone(),
-            cladefs_core::ArenaChoice::BypassCache,
-        )
-        .unwrap()
-        .open(&cell),
+        cladefs_core::Opening::here_on(daemon.host.clone(), cladefs_core::ArenaChoice::BypassCache)
+            .unwrap()
+            .open(&cell),
     );
     match opened {
         Ok(open_cell) => {
@@ -1176,9 +1100,7 @@ fn unaccepted_receiving_cell_cannot_be_opened_and_wiped_on_abort() {
                 open_cell.commit(Some(b"committed-on-target")).await.unwrap();
                 open_cell.close().await;
             });
-            runtime
-                .block_on(abort(&daemon, MigrateAbortRequest { migration: m1 }))
-                .unwrap();
+            runtime.block_on(abort(&daemon, MigrateAbortRequest { migration: m1 })).unwrap();
             panic!(
                 "Opening::open succeeded on unaccepted Receiving cell {child}, committed \
                  writes, and subsequent abort deleted cell (exists={})",
@@ -1252,10 +1174,10 @@ fn hand_over_must_refuse_missing_or_mismatched_local_checkpoint_origin() {
         bucket_backed: false,
     };
     let ans_missing = runtime.block_on(hand_over(&daemon, req_missing)).unwrap();
-    let missing_holds =
-        futures::executor::block_on(host.entry(child_missing)).unwrap().as_ref().map(|e| {
-            futures::executor::block_on(host.holds(e)).map_err(|err| format!("{err:#}"))
-        });
+    let missing_holds = futures::executor::block_on(host.entry(child_missing))
+        .unwrap()
+        .as_ref()
+        .map(|e| futures::executor::block_on(host.holds(e)).map_err(|err| format!("{err:#}")));
 
     // Sub-case B: real ephemeral cell whose `local-checkpoint` has `parent() == None`
     // (different from `prepare_of`'s declared origin `parent_cell = 9`).
@@ -1300,12 +1222,8 @@ fn start_rounds_exits_promptly_on_drain() {
             (client, channel),
         ));
         super::super::start_rounds(&daemon, &outgoing, cell_path).unwrap();
-        let handle = outgoing
-            .rounds
-            .lock()
-            .unwrap()
-            .take()
-            .expect("start_rounds should store task handle");
+        let handle =
+            outgoing.rounds.lock().unwrap().take().expect("start_rounds should store task handle");
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!handle.is_finished(), "rounds task should stay running before drain");
 

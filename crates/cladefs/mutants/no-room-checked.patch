@@ -4,7 +4,7 @@
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
 --- a/crates/cladefsd/src/server/connection.rs
 +++ b/crates/cladefsd/src/server/connection.rs
-@@ -1088,7 +1088,7 @@
+@@ -1099,7 +1099,7 @@
              let requests = self.requests.with(Mutex::lock);
              let in_flight = requests.in_flight().saturating_sub(self.stream_requests());
              let held = requests.stream_bytes + bytes + self.peer.sender.queued();

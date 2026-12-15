@@ -69,7 +69,14 @@ impl Cas {
     /// under `index -> store.packs -> pack.corrupt` lock order (review 501 finding 3176, review 563
     /// #3618, review 564 #3631). Returns `true` if the placement was still live and recorded. A
     /// cache's place never takes a blob given's.
-    pub(super) fn place(&self, sha: Sha, size: u64, pack: store::PackId, stored: Stored, own: bool) -> bool {
+    pub(super) fn place(
+        &self,
+        sha: Sha,
+        size: u64,
+        pack: store::PackId,
+        stored: Stored,
+        own: bool,
+    ) -> bool {
         let mut index = self.index.lock().unwrap();
         if !self.store.holds_live_entry(pack, &sha, stored) {
             return false;
@@ -429,7 +436,11 @@ impl Cas {
         self.pending_alternate_lookup.lock().unwrap().digests.remove(digest);
     }
 
-    pub(super) fn clear_pending_alternate_lookup_if_before(&self, digest: &Digest, before_gen: u64) {
+    pub(super) fn clear_pending_alternate_lookup_if_before(
+        &self,
+        digest: &Digest,
+        before_gen: u64,
+    ) {
         let mut pending = self.pending_alternate_lookup.lock().unwrap();
         if pending.digests.peek(digest).is_some_and(|&mark_gen| mark_gen <= before_gen) {
             pending.digests.remove(digest);
@@ -651,7 +662,11 @@ impl Cas {
     /// Manifest-driven variant of `replace_pack_entries_inner`: atomically checks that
     /// `pack_key` is neither actively conflict-quarantined nor already whole-pack retired before
     /// clearing `pending_reconcile_packs` and installing `replacement` (review 652 #4080).
-    pub(super) fn replace_pack_entries_from_manifest(&self, pack_key: &Arc<str>, replacement: &format::Table) {
+    pub(super) fn replace_pack_entries_from_manifest(
+        &self,
+        pack_key: &Arc<str>,
+        replacement: &format::Table,
+    ) {
         // Unconditional update. No generation comparison result is needed.
         let _ = self.replace_pack_entries_inner(pack_key, replacement, u64::MAX, false);
     }

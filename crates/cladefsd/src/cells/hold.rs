@@ -241,7 +241,10 @@ pub(super) async fn release_held(held: Arc<HeldCell>) {
 /// can't await its close, as a drop, or a call that may be cancelled. Marks the cell closing
 /// synchronously when unwrapping the last `Arc<OpenCell>` so concurrent openers wait instead of
 /// failing with `EBUSY` before the close task starts (board 11340).
-pub(super) fn release_held_behind(daemon: &Daemon, held: Arc<HeldCell>) -> tokio::task::JoinHandle<()> {
+pub(super) fn release_held_behind(
+    daemon: &Daemon,
+    held: Arc<HeldCell>,
+) -> tokio::task::JoinHandle<()> {
     if let Some(HeldCell { open_cell, _then }) = Arc::into_inner(held) {
         let closing = Arc::into_inner(open_cell).inspect(|cell| cell.mark_closing());
         let cleanup = daemon.cleanup_work.track();
@@ -364,7 +367,11 @@ pub(super) fn kept(daemon: &Daemon, key: &Path) -> Option<Arc<HeldCell>> {
 }
 
 /// Last use of this particular open cell at the path.
-pub(super) fn forked(daemon: &Daemon, key: &Path, open: &Weak<HeldCell>) -> Option<std::time::Instant> {
+pub(super) fn forked(
+    daemon: &Daemon,
+    key: &Path,
+    open: &Weak<HeldCell>,
+) -> Option<std::time::Instant> {
     let is_open = |kept: &mut Kept| std::ptr::eq(Arc::as_ptr(&kept.held), open.as_ptr());
     daemon.table.kept(key, |kept| is_open(kept).then_some(kept.forked)).flatten()
 }
@@ -536,7 +543,10 @@ pub(super) async fn close_kept_for_caller(daemon: &Arc<Daemon>, hold: Hold) -> R
 /// graceful close (including uploading durable local commits) while the RPC caller is connected,
 /// or detaches the background close task if the caller disconnected (board 14867, hotbed review
 /// 261).
-pub(super) async fn release_or_behind(daemon: &Daemon, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+pub(super) async fn release_or_behind(
+    daemon: &Daemon,
+    open_cell: Arc<OpenCell>,
+) -> Result<(), Errno> {
     let Some(cell) = Arc::into_inner(open_cell) else { return Ok(()) };
     cell.mark_closing();
     let cleanup = daemon.cleanup_work.track();
@@ -559,7 +569,10 @@ pub(super) async fn release_or_behind(daemon: &Daemon, open_cell: Arc<OpenCell>)
 /// Finishes `here` after an operation: awaits close while the caller is connected, or hands
 /// graceful close (and its path `Hold`, preserving remote durability per `cladefsd.proto`) to
 /// `Here::drop`'s background task if the caller disconnected (board 14867, hotbed review 261).
-pub(super) async fn finish_here_detailed<T>(here: Here, done: Result<T, CellError>) -> Result<T, CellError> {
+pub(super) async fn finish_here_detailed<T>(
+    here: Here,
+    done: Result<T, CellError>,
+) -> Result<T, CellError> {
     if done.as_ref().is_err_and(|err| err.errno == Errno::ECONNABORTED) {
         drop(here);
         return done;

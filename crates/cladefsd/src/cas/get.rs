@@ -5,6 +5,7 @@
 //! Reading and streaming blobs.
 
 use super::*;
+use futures::StreamExt as _;
 
 impl Cas {
     /// Streams a blob (or byte range `[offset .. offset + limit]`) in `<= STREAM_CHUNK` (1 MiB)
@@ -1201,7 +1202,11 @@ impl Cas {
 
     /// Fetches `wanted` from `address`, checking digests without caching (callers deduplicate and
     /// cache the winning reply once; review 517 finding 3319).
-    pub(super) async fn fetch_from(&self, address: &str, wanted: &[Digest]) -> Vec<Option<Arc<[u8]>>> {
+    pub(super) async fn fetch_from(
+        &self,
+        address: &str,
+        wanted: &[Digest],
+    ) -> Vec<Option<Arc<[u8]>>> {
         let mut got = vec![None; wanted.len()];
         let Some(mut guard) = self.admit_peer(address) else {
             return got;

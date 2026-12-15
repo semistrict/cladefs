@@ -5,6 +5,7 @@
 //! Locating blobs and checking hints.
 
 use super::*;
+use futures::StreamExt as _;
 
 impl Cas {
     /// What is known of where each of `shas` is: this host's index's, and, unless that says where

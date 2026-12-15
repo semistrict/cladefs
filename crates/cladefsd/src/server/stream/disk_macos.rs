@@ -160,7 +160,11 @@ impl Connection {
         apply_disk_dirty_outcome(&disk.blocks, &mut disk.failed, disk.size, unit, reply)
     }
 
-    pub(super) async fn flush_dax_disk(&self, disk: &mut DaxDisk, open_cell: &OpenCell) -> Result<(), Errno> {
+    pub(super) async fn flush_dax_disk(
+        &self,
+        disk: &mut DaxDisk,
+        open_cell: &OpenCell,
+    ) -> Result<(), Errno> {
         self.flush_dax_disk_with_capacity(disk, open_cell, None, None).await
     }
 
@@ -357,7 +361,10 @@ impl Connection {
         Ok(())
     }
 
-    pub(in crate::server) async fn disk_commit(&self, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+    pub(in crate::server) async fn disk_commit(
+        &self,
+        open_cell: Arc<OpenCell>,
+    ) -> Result<(), Errno> {
         if self.is_read_only() {
             return Err(Errno::EROFS);
         }

@@ -34,14 +34,14 @@ mod tenant;
 mod transfer;
 mod vm_process;
 
+pub(crate) use connection::*;
+pub(crate) use flush::*;
+pub(crate) use listen::*;
 #[cfg(not(madsim))]
 pub use listen::{serve, serve_tenant};
-pub(crate) use listen::*;
-pub use tenant::*;
-pub(crate) use connection::*;
 use open::*;
+pub use tenant::*;
 use transfer::*;
-pub(crate) use flush::*;
 pub(crate) use vm_process::*;
 
 /// How many of a connection's requests the daemon serves at once: a VM's device queues', and
@@ -121,7 +121,6 @@ impl Tenant {
         crate::memory::register_on(daemon, &tenant);
         Ok(tenant)
     }
-
 }
 
 /// cladefs: what of what a VM process sends past what it was answered the daemon holds, besides its

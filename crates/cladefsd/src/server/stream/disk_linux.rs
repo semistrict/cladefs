@@ -73,7 +73,10 @@ impl Connection {
     }
 
     /// Commits its guest's disk, `open_cell`'s ([`crate::memory_backend::Window::commit`]).
-    pub(in crate::server) async fn disk_commit(&self, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+    pub(in crate::server) async fn disk_commit(
+        &self,
+        open_cell: Arc<OpenCell>,
+    ) -> Result<(), Errno> {
         let (window, _) = self.window()?;
         let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
         window.commit(device, open_cell).await

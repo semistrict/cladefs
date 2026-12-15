@@ -46,9 +46,8 @@ fn staging_dir(
 
 /// The host's ephemeral cells' directory, for a peer: `FAILED_PRECONDITION` if it keeps none.
 fn host(daemon: &Daemon) -> Result<Arc<ephemeral_host::Host>, Status> {
-    ephemeral_host::host_on(&daemon.host).map_err(|_| {
-        Status::failed_precondition("no ephemeral cells here (CLADEFSD_EPHEMERAL)")
-    })
+    ephemeral_host::host_on(&daemon.host)
+        .map_err(|_| Status::failed_precondition("no ephemeral cells here (CLADEFSD_EPHEMERAL)"))
 }
 
 /// The journal's failure, for a peer.
@@ -92,10 +91,7 @@ pub(crate) async fn taking_cancelable(
 
 /// Holds `child` ([`Taking`]) unless `daemon` is draining or begins draining while waiting
 /// (board 15769): cleans up the per-cell lock entry on early exit or cancellation.
-pub(super) async fn taking_unless_draining(
-    daemon: &Arc<Daemon>,
-    child: CellId,
-) -> Option<Taking> {
+pub(super) async fn taking_unless_draining(daemon: &Arc<Daemon>, child: CellId) -> Option<Taking> {
     if crate::drain::draining(daemon) {
         return None;
     }
@@ -511,13 +507,11 @@ impl Prepare {
                             "migration {migration:x}: no writable disk with spare space"
                         ))
                     })?;
-                    crate::disks::DiskPool::ensure_tenant_dir(&disk, tenant).map_err(
-                        |errno| {
-                            Status::internal(format!(
-                                "migration {migration:x}: creating tenant dir: {errno}"
-                            ))
-                        },
-                    )?;
+                    crate::disks::DiskPool::ensure_tenant_dir(&disk, tenant).map_err(|errno| {
+                        Status::internal(format!(
+                            "migration {migration:x}: creating tenant dir: {errno}"
+                        ))
+                    })?;
                     Ok(crate::disks::DiskPool::cell_path(&disk, child))
                 })
                 .await?
@@ -609,9 +603,7 @@ async fn take(daemon: Arc<Daemon>, prepare: Prepare) -> Result<(u64, u64), Statu
                 found.path.display()
             )));
         }
-        Some((_, Some(Migrating::Receiving { id, token })))
-            if *id == migration && prepared(id) =>
-        {
+        Some((_, Some(Migrating::Receiving { id, token }))) if *id == migration && prepared(id) => {
             Some(*token)
         }
         // Prepared by a daemon before this one, whose staging it trusts not: taken afresh.
@@ -749,8 +741,7 @@ async fn take(daemon: Arc<Daemon>, prepare: Prepare) -> Result<(u64, u64), Statu
     // (review 354 #2087).
     daemon.migrations.note_incoming_preparing(migration, child);
     let incarnation = host.incarnation();
-    let referring =
-        bucket_cell::lifecycle::refer_ephemeral(&*opened, origin, incarnation, child);
+    let referring = bucket_cell::lifecycle::refer_ephemeral(&*opened, origin, incarnation, child);
     let failed = match tokio::time::timeout(BUCKET_BOUND, referring).await {
         Ok(Ok(())) => None,
         Ok(Err(err)) => Some(status("its reference", err)),
@@ -981,10 +972,7 @@ pub(crate) async fn file_stream(
 /// giving up on it at its bound (board 8577) dropped the request, and the cell's hold, while
 /// its write went on off the runtime, the next request, a hand-over's last copy of the file
 /// among them, overtaking it (hotbed review 83).
-pub(crate) async fn file(
-    daemon: &Arc<Daemon>,
-    request: MigrateFileRequest,
-) -> Result<(), Status> {
+pub(crate) async fn file(daemon: &Arc<Daemon>, request: MigrateFileRequest) -> Result<(), Status> {
     if wedged(daemon) {
         std::future::pending::<()>().await;
     }
@@ -1035,8 +1023,7 @@ async fn write_held_path(
         return Err(Status::not_found(format!("migration {migration:x} given up")));
     }
     let written = crate::run::off_the_runtime(move || {
-        let dir =
-            staging_dir(&daemon, migration, &staged).map_err(|err| status("staging", err))?;
+        let dir = staging_dir(&daemon, migration, &staged).map_err(|err| status("staging", err))?;
         write(&dir, request)
     });
     written.await.map_err(|err| status("writing", err))?
@@ -1242,10 +1229,7 @@ pub(crate) async fn hand_over(
     to_the_end(daemon, take_over(Arc::clone(daemon), request)).await
 }
 
-async fn take_over(
-    daemon: Arc<Daemon>,
-    request: MigrateHandOverRequest,
-) -> Result<bool, Status> {
+async fn take_over(daemon: Arc<Daemon>, request: MigrateHandOverRequest) -> Result<bool, Status> {
     #[allow(deprecated)]
     let MigrateHandOverRequest {
         migration,
@@ -1286,11 +1270,7 @@ async fn take_over(
         // An overlapping hand-over may have durably accepted the cell and cleared `Receiving`
         // while we waited for the per-cell lock: recheck durable acceptance so we never reply
         // `false` (refused) after acceptance (review 273 #1512).
-        if host
-            .accepted(migration)
-            .await
-            .map_err(|err| status("reading its acceptance", err))?
-        {
+        if host.accepted(migration).await.map_err(|err| status("reading its acceptance", err))? {
             finish_accepted(&daemon, &host, migration).await?;
             return Ok(true);
         }
@@ -1396,8 +1376,7 @@ async fn take_over(
         }
     }
     fail::fail_point!("migration::accepting");
-    finalize_accepted_held(&daemon, &host, migration, child, Acceptance::Verified(entry))
-        .await?;
+    finalize_accepted_held(&daemon, &host, migration, child, Acceptance::Verified(entry)).await?;
     Ok(true)
 }
 
@@ -1418,9 +1397,7 @@ async fn finalize_accepted_held(
     acceptance: Acceptance,
 ) -> Result<(), Status> {
     // Redo the directory sync on retry before changing the journal.
-    host.accept(migration, child)
-        .await
-        .map_err(|err| status("remembering it accepted", err))?;
+    host.accept(migration, child).await.map_err(|err| status("remembering it accepted", err))?;
     // Never permit renew after acceptance, even when the next step fails.
     forget(daemon, migration);
     let entry = match acceptance {
@@ -1491,10 +1468,7 @@ async fn extra_files(dir: &Path, files: &[FileDigest]) -> std::io::Result<Option
     find_extra_in_dir(dir, &keep).await
 }
 
-async fn find_extra_in_dir(
-    root: &Path,
-    keep: &HashSet<&str>,
-) -> std::io::Result<Option<String>> {
+async fn find_extra_in_dir(root: &Path, keep: &HashSet<&str>) -> std::io::Result<Option<String>> {
     let mut stack = vec![(root.to_owned(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let mut entries = host_fs::aio::read_dir(&dir).await?;
@@ -1635,11 +1609,7 @@ async fn refuse(
         // acknowledge a migration once refusal starts (from `prepare`, `held`, `take_over`,
         // `abort`, or `reap_idle`, review 330 #1955, review 331 #1963).
         mark_retiring(daemon, migration);
-        if host
-            .accepted(migration)
-            .await
-            .map_err(|err| status("reading its acceptance", err))?
-        {
+        if host.accepted(migration).await.map_err(|err| status("reading its acceptance", err))? {
             log::warn!("cladefsd: migration {migration:x} accepted: noted taken, not given up");
             return finalize_accepted_held(
                 daemon,
@@ -1668,12 +1638,7 @@ async fn refuse(
         // Always clear `active` and publish the failure even if `drop_moved` or `retire`
         // failed partway (e.g., `Host::forget` unlinked the entry before `sync_dir` failed),
         // so `WaitEphemeralHandOver` cannot strand waiting forever (review 355 #2094).
-        daemon.migrations.note_incoming_failed(
-            entry.child,
-            migration,
-            errno,
-            reason.to_owned(),
-        );
+        daemon.migrations.note_incoming_failed(entry.child, migration, errno, reason.to_owned());
     }
     retired
 }
@@ -1863,9 +1828,7 @@ where
         // Another sweep will retry a busy cell. Never keep taking(child)
         // waiting for its writer at the expense of every other migration.
         let _cell_hold =
-            match crate::cells::hold_cell_alone_within(daemon, &entry.path, Duration::ZERO)
-                .await
-            {
+            match crate::cells::hold_cell_alone_within(daemon, &entry.path, Duration::ZERO).await {
                 Ok(hold) => hold,
                 Err(Errno::EBUSY) => continue,
                 Err(errno) => return Err(status("holding the cell directory", errno)),
@@ -1884,10 +1847,7 @@ where
             }
             heard.insert(migration, super::Heard::Retiring);
         }
-        log::warn!(
-            "cladefsd: migration {migration:x} of {} idle {idle:?}: given up",
-            entry.child
-        );
+        log::warn!("cladefsd: migration {migration:x} of {} idle {idle:?}: given up", entry.child);
         match refuse(
             daemon,
             &host,

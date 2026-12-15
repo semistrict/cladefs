@@ -819,7 +819,9 @@ pub(super) fn readable_now(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<b
 /// cladefs: the pidfd of the process at the other end of the Unix socket `socket`
 /// (`SO_PEERPIDFD`): `ENOPROTOOPT` said as needing Linux 6.5 (board 8533).
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub(super) fn peer_pidfd(socket: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::os::fd::OwnedFd> {
+pub(super) fn peer_pidfd(
+    socket: std::os::fd::BorrowedFd<'_>,
+) -> std::io::Result<std::os::fd::OwnedFd> {
     crate::peer_cred::pidfd(&socket, crate::peer_cred::Length::Kernel).map_err(|err| {
         match err.raw_os_error() {
             Some(libc::ENOPROTOOPT) => std::io::Error::new(

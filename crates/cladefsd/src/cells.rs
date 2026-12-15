@@ -19,7 +19,6 @@
 
 use crate::Daemon;
 use crate::storage::{daemon_bucket_on, part_cache, upload_closed, upload_interval_on};
-use bucket_cell::Bucket as _;
 use bucket_cell::cell::Kind;
 use cladefs_core::cell_table::{self, CellTable};
 use cladefs_core::open_cell::{Opening, release};
@@ -39,11 +38,11 @@ mod open;
 mod stat;
 mod wal;
 
-pub(crate) use hold::*;
 pub(crate) use capacity::*;
 pub(crate) use delete::*;
-pub(crate) use open::*;
 pub(crate) use fork::*;
+pub(crate) use hold::*;
+pub(crate) use open::*;
 pub(crate) use stat::*;
 pub(crate) use wal::*;
 

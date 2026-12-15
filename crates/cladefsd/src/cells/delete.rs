@@ -5,6 +5,7 @@
 //! Cell deletion, tombstones and recovery.
 
 use super::*;
+use bucket_cell::Bucket as _;
 
 /// Holder-bound bucket + local deletion for a freshly forked cell whose post-fork setup (such as
 /// `OPEN_FORK` capacity growth) failed while the caller already holds `path` (review 421 #2620,
@@ -633,8 +634,7 @@ fn remove_verified(
     if tombstoned.dir_id() != orig_inode {
         return CleanupStep::GoneOrReplaced;
     }
-    let removed =
-        tombstoned.remove(host.local(), local_cell::ExpectedTombstone::BucketCell(cell));
+    let removed = tombstoned.remove(host.local(), local_cell::ExpectedTombstone::BucketCell(cell));
     let local_removed =
         removed.is_ok() || removed.as_ref().is_err_and(local_cell::local_removed_despite_error);
     if local_removed {
@@ -642,10 +642,7 @@ fn remove_verified(
         return CleanupStep::Removed;
     }
     if let Err(err) = removed {
-        log::warn!(
-            "cladefsd: removing tombstoned dir {} for cell {cell}: {err:#}",
-            p.display()
-        );
+        log::warn!("cladefsd: removing tombstoned dir {} for cell {cell}: {err:#}", p.display());
     }
     CleanupStep::Retry
 }
@@ -663,10 +660,8 @@ pub(super) async fn remove_locked_or_retry(
 ) {
     let host = daemon.host.clone();
     let p = path.to_owned();
-    let first = blocking(move || {
-        Ok(remove_verified(&host, tombstoned, &p, orig_inode, cell))
-    })
-    .await;
+    let first =
+        blocking(move || Ok(remove_verified(&host, tombstoned, &p, orig_inode, cell))).await;
     match first {
         Ok(CleanupStep::Removed) => finish_removed_cell_bookkeeping(daemon, path, cell),
         Ok(CleanupStep::GoneOrReplaced) => {}
@@ -1137,7 +1132,8 @@ pub(super) async fn unborn_ended_behind<G: Send + 'static>(
                     drop(tomb);
                     log::warn!(
                         "cladefsd: ending the head of cell {cell}, deleted as it was made: {err}; \
-                         retrying in {:?}", pause.next
+                         retrying in {:?}",
+                        pause.next
                     );
                     pause.wait().await;
                 }
@@ -1456,7 +1452,8 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                                 log::warn!(
                                     "cladefsd: resolving bucket to resume tombstoned deletion of \
                                      cell {cell} at {}: {err:#}; retrying in {:?}",
-                                    path.display(), pause.next
+                                    path.display(),
+                                    pause.next
                                 );
                                 pause.wait().await;
                                 continue;
@@ -1487,7 +1484,8 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                                 log::warn!(
                                     "cladefsd: resuming tombstoned deletion of cell {cell} at {}: \
                                      {err}; retrying in {:?}",
-                                    path.display(), pause.next
+                                    path.display(),
+                                    pause.next
                                 );
                                 pause.wait().await;
                             }
@@ -1513,7 +1511,11 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
 
 /// Deletes the cell at `path` on `daemon`, and its branch in its bucket when `delete_bucket` is
 /// `true`.
-pub(super) async fn delete_alone(daemon: &Arc<Daemon>, path: PathBuf, delete_bucket: bool) -> DeleteResult {
+pub(super) async fn delete_alone(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+    delete_bucket: bool,
+) -> DeleteResult {
     // Acquire `taking(child)` BEFORE `hold_alone(path)` (matching `target::take_over`,
     // `target::give_up`, and `target::reap_idle`) so ephemeral deletion and retirement are
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331

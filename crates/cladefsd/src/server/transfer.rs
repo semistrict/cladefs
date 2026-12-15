@@ -32,7 +32,11 @@ impl TransferArea {
     /// (`mm/shmem.c`) and retains swap entries as non-holes in shmem's xarray, a single post-seal
     /// `SEEK_HOLE >= len` guarantees every page in `0..len` is already charged to the VM process
     /// (whether resident or swapped out) and can never become a hole again.
-    pub(super) fn map(fd: std::os::fd::BorrowedFd<'_>, len: u64, refusals: &AtomicU64) -> Result<Self, Errno> {
+    pub(super) fn map(
+        fd: std::os::fd::BorrowedFd<'_>,
+        len: u64,
+        refusals: &AtomicU64,
+    ) -> Result<Self, Errno> {
         use std::os::fd::AsRawFd;
         let page = cladefs_core::pages::page_size();
         if len == 0 || len > MAX_TRANSFER_AREA || !len.is_multiple_of(page) {

@@ -5,7 +5,7 @@
 # Killer: cladefsd::tests::hostile::a_tenants_in_flight_data_is_bounded
 --- a/crates/cladefsd/src/server/connection.rs
 +++ b/crates/cladefsd/src/server/connection.rs
-@@ -1095,7 +1095,7 @@ impl Connection {
+@@ -1106,7 +1106,7 @@ impl Connection {
          }
          // Admitted one at a time, as its messages are received, so nothing came in meanwhile.
          if bytes > 0 {

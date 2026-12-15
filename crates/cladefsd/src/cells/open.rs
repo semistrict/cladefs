@@ -314,7 +314,10 @@ pub(super) fn resolve_wal_for_cell(
 }
 
 /// How `daemon`'s cell at `path` keeps itself in its bucket for a brand-new import/staging path.
-pub(super) fn keeping_for(daemon: &Daemon, path: &Path) -> Result<local_cell::upload::Options, Errno> {
+pub(super) fn keeping_for(
+    daemon: &Daemon,
+    path: &Path,
+) -> Result<local_cell::upload::Options, Errno> {
     let token = daemon_token_on(daemon)?;
     let (cache, interval) = (part_cache(daemon)?, upload_interval_on(daemon));
     let held = Some(crate::memory::held_parts_on(daemon).clone());
@@ -352,7 +355,10 @@ pub(super) async fn keeping_for_cell(
 
 /// Like [`open_here`], preserving detailed [`CellError`] reasons for control API status messages
 /// (board 14314, review 487 #3072).
-pub(super) async fn open_here_detailed(daemon: &Arc<Daemon>, path: &Path) -> Result<OpenCell, CellError> {
+pub(super) async fn open_here_detailed(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+) -> Result<OpenCell, CellError> {
     attached_detailed(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(
             daemon.host.clone(),

@@ -75,7 +75,6 @@ use crate::Daemon;
 use bucket_cell::host_disk::HostDisk;
 use bucket_cell::object_bucket::ObjectBucket;
 use format::{ActionResult, MAX_BLOB, Output, SHA_LEN, Sha, Stored};
-use futures::StreamExt as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

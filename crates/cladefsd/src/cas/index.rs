@@ -109,7 +109,10 @@ impl Entry {
 
     /// Live-verified authoritative remote coordinate (confirmed against a live bucket pack object
     /// or uploaded in this process, never manifest-only; board 16446, review 787 #4690).
-    pub(super) fn live_verified_remote<'a>(&'a self, retired_packs: &RetiredPacks) -> Option<&'a Remote> {
+    pub(super) fn live_verified_remote<'a>(
+        &'a self,
+        retired_packs: &RetiredPacks,
+    ) -> Option<&'a Remote> {
         self.remote_verified.then(|| self.live_remote(retired_packs)).flatten()
     }
 
@@ -128,7 +131,10 @@ impl Entry {
     }
 
     /// Takes `self.remote` if `pred` matches, resetting `remote_verified` when taken.
-    pub(super) fn take_remote_if(&mut self, pred: impl FnOnce(&mut Remote) -> bool) -> Option<Remote> {
+    pub(super) fn take_remote_if(
+        &mut self,
+        pred: impl FnOnce(&mut Remote) -> bool,
+    ) -> Option<Remote> {
         let taken = self.remote.take_if(pred);
         if taken.is_some() {
             self.remote_verified = false;
@@ -269,7 +275,12 @@ impl<K: Ord + Clone, V> Bounded<K, V> {
         self.insert_with_evicted(key, value, |_, _| {});
     }
 
-    pub(super) fn insert_with_evicted(&mut self, key: K, value: V, mut on_evict: impl FnMut(&K, V)) {
+    pub(super) fn insert_with_evicted(
+        &mut self,
+        key: K,
+        value: V,
+        mut on_evict: impl FnMut(&K, V),
+    ) {
         self.weight = self.weight.saturating_add((self.weigh)(&value));
         if let Some(old) = self.map.insert(key, value) {
             self.weight = self.weight.saturating_sub((self.weigh)(&old));
@@ -465,7 +476,11 @@ impl DigestIndex {
         }
     }
 
-    pub(super) fn unlink_entry(pack_shas: &mut HashMap<Arc<str>, PackIndex>, sha: &Sha, entry: &Entry) {
+    pub(super) fn unlink_entry(
+        pack_shas: &mut HashMap<Arc<str>, PackIndex>,
+        sha: &Sha,
+        entry: &Entry,
+    ) {
         if let Some(remote) = &entry.remote {
             Self::unlink_key(pack_shas, sha, &remote.key);
         }

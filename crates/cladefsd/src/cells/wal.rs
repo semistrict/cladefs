@@ -112,7 +112,8 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
             };
             log::warn!(
                 "cladefsd: uploading cell {cell}'s commits, its head made: {errno}; again in \
-                 {:?}", pause.next
+                 {:?}",
+                pause.next
             );
             pause.wait().await;
         }

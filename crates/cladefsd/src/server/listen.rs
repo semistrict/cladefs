@@ -100,7 +100,11 @@ impl<'a> Listening<'a> {
 
     /// Restrict the connecting process and track accepted connections for scoped teardown.
     #[cfg(not(madsim))]
-    pub(crate) fn scoped(mut self, peer_pid: Option<u32>, connections: Arc<ListenerConnections>) -> Self {
+    pub(crate) fn scoped(
+        mut self,
+        peer_pid: Option<u32>,
+        connections: Arc<ListenerConnections>,
+    ) -> Self {
         self.peer_pid = peer_pid;
         self.connections = Some(connections);
         self
@@ -187,6 +191,8 @@ impl<L> Listening<'_, L> {
             #[cfg(not(madsim))]
             connections,
         } = self;
+        // As in the original argument order, drop the tenant before its connection tracker.
+        let get_tenant = tenant;
         // Keep drop order `_accepting` -> `listener` -> `_lock` -> `_accepting_work`: `_accepting`
         // removes the raw fd from `daemon.accepting` while `listener` is still open, `listener` then
         // closes the listening socket, `_lock` releases the daemon socket's `.lock` flock, and
@@ -205,7 +211,9 @@ impl<L> Listening<'_, L> {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(err) => {
-                    log::error!("cladefsd: waiting for a VM process's connection: {err}: serving none");
+                    log::error!(
+                        "cladefsd: waiting for a VM process's connection: {err}: serving none"
+                    );
                     return;
                 }
             }
@@ -234,7 +242,7 @@ impl<L> Listening<'_, L> {
                             }
                         }
                     }
-                    if let Ok(tenant) = tenant() {
+                    if let Ok(tenant) = get_tenant() {
                         #[cfg(not(madsim))]
                         {
                             let scoped_conn = connections.as_ref().map(|c| c.track());

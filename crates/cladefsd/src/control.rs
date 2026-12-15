@@ -1271,7 +1271,8 @@ impl Control {
         response: R,
     ) -> Result<Response<R>, Status> {
         let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let done = self.daemon.remove_resolved_cell(id, cell_dir, drop_only).await.map(|()| response);
+        let done =
+            self.daemon.remove_resolved_cell(id, cell_dir, drop_only).await.map(|()| response);
         reply(done)
     }
 

@@ -55,8 +55,8 @@
 //! (board 8577): a target whose handler is wedged (a stalled disk, a lock) answers the HTTP/2
 //! layer's pings, its connection alive, and a request with no deadline waited on it for ever.
 
-use crate::control::status as control_errno;
 use crate::Daemon;
+use crate::control::status as control_errno;
 use crate::peers::proto::{
     FileDigest, MigrateAbortRequest, MigrateFileRequest, MigrateHandOverRequest,
     MigratePrepareRequest, MigratePrepareResponse, MigrateReleaseRequest, MigrateRenewRequest,

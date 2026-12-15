@@ -443,9 +443,10 @@ impl<T> Waiters<T> {
     }
 
     /// Dropping a sender without a reply cancels the request.
-    fn finish(&self, id: u64, result: Option<T>) {
-        if let Some(reply) = self.replies.with(Mutex::lock).as_mut().and_then(|map| map.remove(&id)) {
-            if let Some(value) = result {
+    fn finish(&self, id: u64, result: impl FnOnce() -> Option<T>) {
+        if let Some(reply) = self.replies.with(Mutex::lock).as_mut().and_then(|map| map.remove(&id))
+        {
+            if let Some(value) = result() {
                 // A closed channel means the receiver has gone.
                 let _ = reply.send(value);
             } else {
@@ -468,7 +469,7 @@ struct Pending<'a, T> {
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
 impl<T> Drop for Pending<'_, T> {
     fn drop(&mut self) {
-        self.waiters.finish(self.id, None);
+        self.waiters.finish(self.id, || None);
     }
 }
 
@@ -519,14 +520,21 @@ pub(super) fn receive(
                             connection.report.stage_counted(stage);
                             connection.report.private_counted(private);
                         }
-                        Ok(Made::PrivateAck { id, status }) => connection.privates.finish(id, Some(status)),
-                        Ok(Made::ResizedAck { id }) => connection.resized_acks.finish(id, Some(())),
+                        Ok(Made::PrivateAck { id, status }) => {
+                            connection.privates.finish(id, || Some(status))
+                        }
+                        Ok(Made::ResizedAck { id }) => {
+                            connection.resized_acks.finish(id, || Some(()))
+                        }
                         Ok(Made::DiskDirtyAck { id, status }) => {
                             let file = message.fds.pop();
-                            connection.disk_dirty_acks.finish(
-                                id,
-                                Some(status.map(|units| (units, file)).map_err(DiskDirtyError::Retryable)),
-                            );
+                            connection.disk_dirty_acks.finish(id, || {
+                                Some(
+                                    status
+                                        .map(|units| (units, file))
+                                        .map_err(DiskDirtyError::Retryable),
+                                )
+                            });
                         }
                         Err(errno) => {
                             if should_log_refusal(&connection.tenant.daemon.malformed_messages) {
@@ -549,9 +557,9 @@ pub(super) fn receive(
                             // immediately and let the broken VM process go (board 16156,
                             // review 620 #3917).
                             if message.header.kind == DISK_DIRTY_ACK {
-                                connection.disk_dirty_acks.finish(
-                                    message.header.id, Some(Err(DiskDirtyError::Fatal(errno))),
-                                );
+                                connection.disk_dirty_acks.finish(message.header.id, || {
+                                    Some(Err(DiskDirtyError::Fatal(errno)))
+                                });
                                 connection.peer.let_go(format_args!(
                                     "sent malformed DISK_DIRTY_ACK (id {}, {errno:?})",
                                     message.header.id,
@@ -559,10 +567,10 @@ pub(super) fn receive(
                                 break;
                             }
                             if message.header.kind == PRIVATE_ACK {
-                                connection.privates.finish(message.header.id, Some(Err(errno)));
+                                connection.privates.finish(message.header.id, || Some(Err(errno)));
                             }
                             if message.header.kind == RESIZED_ACK {
-                                connection.resized_acks.finish(message.header.id, None);
+                                connection.resized_acks.finish(message.header.id, || None);
                             }
                         }
                     }
@@ -933,7 +941,10 @@ pub(super) fn traced(span: &trace::Span, request: &Request<'_>) {
 /// of the connection's [`WORKERS`], which its next requests are served by. It is polled where
 /// blocking is allowed, a pool's thread or one out of the runtime's (`receive`), the runtime's
 /// timers and tasks at hand.
-pub(super) fn serve_future(turn: Turn, serving: impl std::future::Future<Output = ()> + Send + 'static) {
+pub(super) fn serve_future(
+    turn: Turn,
+    serving: impl std::future::Future<Output = ()> + Send + 'static,
+) {
     #[cfg(not(madsim))]
     let daemon = Arc::clone(turn.connection().daemon());
     let turn = Arc::new(Mutex::new(Some(turn)));

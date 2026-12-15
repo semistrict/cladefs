@@ -5,7 +5,7 @@
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
 --- a/crates/cladefsd/src/server/tenant.rs
 +++ b/crates/cladefsd/src/server/tenant.rs
-@@ -541,7 +541,7 @@
+@@ -547,7 +547,7 @@
      /// `EACCES` unless it is where they name cells ([`CellDirs`]).
      pub(super) fn holds(&self, path: &Path) -> Result<(), Errno> {
          let held = match &self.policy.cell_dirs {

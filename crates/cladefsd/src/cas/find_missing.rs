@@ -5,6 +5,7 @@
 //! Finding missing blobs.
 
 use super::*;
+use futures::StreamExt as _;
 
 impl Cas {
     /// Those of `wanted` no host has, nor the bucket, as far as this host and their owners know;

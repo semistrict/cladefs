@@ -3634,7 +3634,6 @@ async fn lookup_evicted_inner(
         }
     };
 
-
     // Re-check the in-memory index (ONLY live-verified coordinates so an unverified manifest
     // cannot bypass Phase 1 live verification; board 16446) and any live-verified
     // `capture_discovered` coordinates in `evicted_progress` after acquiring the gate.
@@ -3831,7 +3830,9 @@ async fn lookup_evicted_inner(
             let prev_p = prev.map_or(PhaseProgress::NotStarted, |p| p.packs.clone());
             let reg_gen = prev.map_or(new_reg_gen, |p| p.registered_gen);
             let next_m = match &p1_start {
-                Some(start) if prev_m == *start && manifests.used_gen.is_some_and(|g| reg_gen <= g) => {
+                Some(start)
+                    if prev_m == *start && manifests.used_gen.is_some_and(|g| reg_gen <= g) =>
+                {
                     manifests.end.clone()
                 }
                 _ => prev_m,
@@ -4295,7 +4296,8 @@ impl EvictedScan<'_> {
                                 let mut manifest_completed = true;
                                 match res {
                                     Ok(Some(bytes)) => {
-                                        match format::decode_manifest(&bytes, &cas.settings.packs()) {
+                                        match format::decode_manifest(&bytes, &cas.settings.packs())
+                                        {
                                             Ok(entries) => {
                                                 for Listed { key: pack_key, table } in entries {
                                                     // Verify manifest table against live `DigestIndex`
@@ -4316,10 +4318,13 @@ impl EvictedScan<'_> {
                                                         manifest_fps.get(&pack_key)
                                                     {
                                                         *prev != Some(fp)
-                                                    } else if manifest_fps.len() < budget.max_seen_packs
+                                                    } else if manifest_fps.len()
+                                                        < budget.max_seen_packs
                                                     {
-                                                        manifest_fps
-                                                            .insert(Arc::clone(&pack_key), Some(fp));
+                                                        manifest_fps.insert(
+                                                            Arc::clone(&pack_key),
+                                                            Some(fp),
+                                                        );
                                                         false
                                                     } else {
                                                         // Fingerprint cache full: cannot prove no
@@ -4330,11 +4335,14 @@ impl EvictedScan<'_> {
                                                         true
                                                     };
                                                     if manifest_mismatch {
-                                                        if manifest_fps.len() < budget.max_seen_packs
+                                                        if manifest_fps.len()
+                                                            < budget.max_seen_packs
                                                             || manifest_fps.contains_key(&pack_key)
                                                         {
-                                                            manifest_fps
-                                                                .insert(Arc::clone(&pack_key), None);
+                                                            manifest_fps.insert(
+                                                                Arc::clone(&pack_key),
+                                                                None,
+                                                            );
                                                         }
                                                         self.seen_packs.remove(&pack_key);
                                                         self.manifest_skipped.remove(&pack_key);
@@ -4356,7 +4364,9 @@ impl EvictedScan<'_> {
                                                                 key: Arc::clone(&pack_key),
                                                                 stored,
                                                             };
-                                                            if acceptable(cas, exclude, &sha, &remote) {
+                                                            if acceptable(
+                                                                cas, exclude, &sha, &remote,
+                                                            ) {
                                                                 matches_wanted = true;
                                                             }
                                                         }
@@ -4370,7 +4380,8 @@ impl EvictedScan<'_> {
                                                         // replacement packs (review 623 #3929).
                                                         if self.manifest_skipped.len()
                                                             < budget.max_seen_packs
-                                                            && !cas.is_replaced_reject_all(&pack_key)
+                                                            && !cas
+                                                                .is_replaced_reject_all(&pack_key)
                                                         {
                                                             self.manifest_skipped
                                                                 .insert(Arc::clone(&pack_key), fp);
@@ -4393,7 +4404,8 @@ impl EvictedScan<'_> {
                                                         manifest_completed = false;
                                                         break;
                                                     }
-                                                    let verify_left = remaining_until(phase1_deadline);
+                                                    let verify_left =
+                                                        remaining_until(phase1_deadline);
                                                     if verify_left.is_zero() {
                                                         batch_timed_out = true;
                                                         phase1_exhausted = true;
@@ -4404,71 +4416,90 @@ impl EvictedScan<'_> {
                                                     if budget.max_packs > 0 {
                                                         self.packs_read += 1;
                                                     }
-                                                    let needs_reconcile = match tokio::time::timeout(
-                                                        verify_left,
-                                                        read_table_stable(cas, &pack_key),
-                                                    )
-                                                    .await
-                                                    {
-                                                        Ok(Ok(StableTable::Present {
-                                                            table: live_table,
-                                                            ..
-                                                        })) if table_fingerprint(&live_table) == fp => {
-                                                            if self.seen_packs.len() < budget.max_seen_packs
-                                                                && !cas
-                                                                    .is_replaced_reject_all(&pack_key)
+                                                    let needs_reconcile =
+                                                        match tokio::time::timeout(
+                                                            verify_left,
+                                                            read_table_stable(cas, &pack_key),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(Ok(StableTable::Present {
+                                                                table: live_table,
+                                                                ..
+                                                            })) if table_fingerprint(
+                                                                &live_table,
+                                                            ) == fp =>
                                                             {
-                                                                self.seen_packs
-                                                                    .insert(Arc::clone(&pack_key));
-                                                            }
-                                                            for (sha, stored) in live_table.entries {
-                                                                let digest = Digest {
-                                                                    sha,
-                                                                    size: stored.raw_len,
-                                                                };
-                                                                if wanted.contains(&digest)
-                                                                    && !self.found.contains_key(&digest)
+                                                                if self.seen_packs.len()
+                                                                    < budget.max_seen_packs
+                                                                    && !cas.is_replaced_reject_all(
+                                                                        &pack_key,
+                                                                    )
                                                                 {
-                                                                    let remote = Remote {
-                                                                        key: Arc::clone(&pack_key),
-                                                                        stored,
+                                                                    self.seen_packs.insert(
+                                                                        Arc::clone(&pack_key),
+                                                                    );
+                                                                }
+                                                                for (sha, stored) in
+                                                                    live_table.entries
+                                                                {
+                                                                    let digest = Digest {
+                                                                        sha,
+                                                                        size: stored.raw_len,
                                                                     };
-                                                                    if acceptable(cas, exclude, &sha, &remote) {
-                                                                        self.found.insert(
-                                                                            digest,
-                                                                            (remote, None),
-                                                                        );
+                                                                    if wanted.contains(&digest)
+                                                                        && !self
+                                                                            .found
+                                                                            .contains_key(&digest)
+                                                                    {
+                                                                        let remote = Remote {
+                                                                            key: Arc::clone(
+                                                                                &pack_key,
+                                                                            ),
+                                                                            stored,
+                                                                        };
+                                                                        if acceptable(
+                                                                            cas, exclude, &sha,
+                                                                            &remote,
+                                                                        ) {
+                                                                            self.found.insert(
+                                                                                digest,
+                                                                                (remote, None),
+                                                                            );
+                                                                        }
                                                                     }
                                                                 }
+                                                                false
                                                             }
-                                                            false
-                                                        }
-                                                        Ok(Ok(
-                                                            StableTable::Present { .. }
-                                                            | StableTable::NotFound
-                                                            | StableTable::Corrupt { .. },
-                                                        )) => true,
-                                                        Ok(Err(err)) => {
-                                                            batch_io_err = true;
-                                                            p1_io_err = true;
-                                                            manifest_completed = false;
-                                                            self.first_err.get_or_insert(err);
-                                                            break;
-                                                        }
-                                                        // Mark the search incomplete on timeout so absence is not authoritative.
-                                                        Err(_) => {
-                                                            batch_timed_out = true;
-                                                            phase1_exhausted = true;
-                                                            manifest_completed = false;
-                                                            break;
-                                                        }
-                                                    };
+                                                            Ok(Ok(
+                                                                StableTable::Present { .. }
+                                                                | StableTable::NotFound
+                                                                | StableTable::Corrupt { .. },
+                                                            )) => true,
+                                                            Ok(Err(err)) => {
+                                                                batch_io_err = true;
+                                                                p1_io_err = true;
+                                                                manifest_completed = false;
+                                                                self.first_err.get_or_insert(err);
+                                                                break;
+                                                            }
+                                                            // Mark the search incomplete on timeout so absence is not authoritative.
+                                                            Err(_) => {
+                                                                batch_timed_out = true;
+                                                                phase1_exhausted = true;
+                                                                manifest_completed = false;
+                                                                break;
+                                                            }
+                                                        };
                                                     if needs_reconcile {
-                                                        if manifest_fps.len() < budget.max_seen_packs
+                                                        if manifest_fps.len()
+                                                            < budget.max_seen_packs
                                                             || manifest_fps.contains_key(&pack_key)
                                                         {
-                                                            manifest_fps
-                                                                .insert(Arc::clone(&pack_key), None);
+                                                            manifest_fps.insert(
+                                                                Arc::clone(&pack_key),
+                                                                None,
+                                                            );
                                                         }
                                                         self.seen_packs.remove(&pack_key);
                                                         self.manifest_skipped.remove(&pack_key);
@@ -4646,11 +4677,7 @@ impl EvictedScan<'_> {
                 }
             }
         }
-        ScanPhase {
-            end: p1_end,
-            used_gen: p1_used_gen,
-            pages: phase1_pages,
-        }
+        ScanPhase { end: p1_end, used_gen: p1_used_gen, pages: phase1_pages }
     }
 
     /// Phase 2: stream pack suffix tables not seen in Phase 1, forward from `p2_start` with an
@@ -4756,7 +4783,9 @@ impl EvictedScan<'_> {
                             .into_iter()
                             .filter(|meta| {
                                 format::is_pack_key(&meta.key, &packs_root)
-                                    && after_key.as_deref().is_none_or(|skip| meta.key.as_str() > skip)
+                                    && after_key
+                                        .as_deref()
+                                        .is_none_or(|skip| meta.key.as_str() > skip)
                             })
                             .filter(|meta| {
                                 if self.seen_packs.contains(meta.key.as_str()) {
@@ -4819,13 +4848,16 @@ impl EvictedScan<'_> {
                                         for (sha, stored) in table.entries {
                                             let digest = Digest { sha, size: stored.raw_len };
                                             cas.refresher.note_bucket_digest(digest);
-                                            if wanted.contains(&digest) && !self.found.contains_key(&digest)
+                                            if wanted.contains(&digest)
+                                                && !self.found.contains_key(&digest)
                                             {
-                                                let remote = Remote { key: Arc::clone(&key), stored };
+                                                let remote =
+                                                    Remote { key: Arc::clone(&key), stored };
                                                 if !exclude.contains(&(sha, remote.clone()))
                                                     && !cas.is_retired_pack_direct(&sha, &remote)
                                                 {
-                                                    self.found.insert(digest, (remote, Some(suffix_gen)));
+                                                    self.found
+                                                        .insert(digest, (remote, Some(suffix_gen)));
                                                 }
                                             }
                                         }
@@ -4886,11 +4918,7 @@ impl EvictedScan<'_> {
                 }
             }
         }
-        ScanPhase {
-            end: p2_end,
-            used_gen: p2_used_gen,
-            pages: phase2_pages,
-        }
+        ScanPhase { end: p2_end, used_gen: p2_used_gen, pages: phase2_pages }
     }
 }
 
