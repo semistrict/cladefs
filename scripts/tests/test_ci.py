@@ -270,6 +270,13 @@ class Ci(unittest.TestCase):
         self.assertIn("workspace (2/2)", main_by_name)
         self.assertTrue(main_by_name["workspace (1/2)"]["use_bazel"])
         self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
+        # Check before grouping by name, which would hide duplicate jobs.
+        for matrix, part in [(rust_pr, "unit"), (main_push, "workspace")]:
+            self.assertEqual(
+                [e["name"] for e in matrix["linux"] if e[f"{part}_targets"] == latency],
+                ["RPC latency"],
+            )
+        self.assertIn("-//crates/cladefs/...", main_by_name["workspace (1/2)"]["workspace_targets"].split())
         self.assertEqual(main_by_name["RPC latency"]["parts"], "workspace")
         self.assertEqual(main_by_name["RPC latency"]["workspace_targets"], latency)
         self.assertIn(f"-{latency}", main_by_name["workspace (2/2)"]["workspace_targets"].split())
