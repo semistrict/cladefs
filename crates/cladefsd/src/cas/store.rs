@@ -483,6 +483,11 @@ struct Uncommitted<'a> {
 }
 
 impl Uncommitted<'_> {
+    async fn abort(mut self) {
+        self.store.drop_uncommitted_pack(&self.pack).await;
+        self.reservation.take();
+    }
+
     fn commit(mut self) -> Arc<Pack> {
         self.reservation.take().expect("active reservation").commit();
         self.pack.durable.store(true, Ordering::Release);
@@ -1225,7 +1230,7 @@ impl Store {
     ) -> io::Result<Arc<Pack>> {
         let admitted = reservation.total();
         let (pack, file) = self.make(Kind::Own).await?;
-        let mut pending = Uncommitted { store: self, pack, reservation: Some(reservation) };
+        let pending = Uncommitted { store: self, pack, reservation: Some(reservation) };
         let pack = &pending.pack;
         pack.admitted.store(admitted, Ordering::Relaxed);
         let written: io::Result<()> = async {
@@ -1244,8 +1249,7 @@ impl Store {
         .await;
         if let Err(err) = written {
             drop(file);
-            self.drop_uncommitted_pack(pack).await;
-            pending.reservation.take();
+            pending.abort().await;
             return Err(err);
         }
         bucket_cell::buggify::probe("cas_pack_large_blob");
