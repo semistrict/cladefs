@@ -3325,7 +3325,7 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
                         head.epoch,
                         seq,
                         (&dek, key),
-                        extent_keys::Salt::random(),
+                        extent_keys::Salt(madsim::rand::random()),
                         &bytes,
                         2048,
                     )
@@ -3339,7 +3339,7 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
                             head.epoch,
                             1,
                             (&dek, key),
-                            extent_keys::Salt::random(),
+                            extent_keys::Salt(madsim::rand::random()),
                         )
                         .unwrap(),
                     );
@@ -3348,21 +3348,27 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
                 pending = seal(2);
             }
             let path = legacy.join(segment_filename(1));
-            let image = |records: &[_]| {
+            let image = |seq, predecessor, records: &[_]| {
                 let mut bytes = SegmentHeader {
                     version: FORMAT.current,
                     sector_size: SECTOR_SIZE as u32,
                     wal_id: id,
-                    segment_seq: 1,
+                    segment_seq: seq,
                     segment_bytes: size,
-                    predecessor: PredecessorInfo::default(),
+                    predecessor,
                     flags: 0,
                 }
                 .encode()
                 .to_vec();
-                bytes.extend(encode_batch_frame(id, 1, 1, records).unwrap().0);
+                let (frame, last_crc) = encode_batch_frame(id, seq, seq, records).unwrap();
+                bytes.extend(frame);
+                let seal = PredecessorInfo {
+                    seq,
+                    end_sector: (bytes.len() / SECTOR_SIZE) as u64,
+                    last_crc,
+                };
                 bytes.resize(size as usize, 0);
-                bytes
+                (bytes, seal)
             };
             // A rollback can leave a new, unuploaded Ordered tail despite volume.sb and
             // head.wal == None. A good first cell must not mask it. Also test CRC-valid forgery.
@@ -3373,7 +3379,7 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
             for (records, reason) in
                 [(ahead, "exceeds uploaded"), (forged, "authentication failed")]
             {
-                let bytes = image(&records);
+                let (bytes, _) = image(1, PredecessorInfo::default(), &records);
                 write(&path, &bytes).await;
                 let err = WalVolume::open_with_bucket(&disk, Some(&legacy), || {
                     Ok((bucket.clone(), kms.clone()))
@@ -3383,9 +3389,73 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
                 assert!(format!("{err:#}").contains(reason), "{err:#}");
                 assert_eq!(aio::read(&path).await.unwrap(), bytes);
             }
-            // Recreate the first upgrade. Only the legacy superblock and its acknowledged
-            // tail are present when the real daemon starts.
-            write(&path, &image(&entries)).await;
+            let open = || {
+                WalVolume::open_with_bucket(&disk, Some(&legacy), || {
+                    Ok((bucket.clone(), kms.clone()))
+                })
+            };
+            // Split the attachment boundary and data across two segments, like a roll.
+            let (first, seal) = image(1, PredecessorInfo::default(), &entries[..1]);
+            let (second, _) = image(2, seal, &entries[1..]);
+            let next = legacy.join(segment_filename(2));
+            write(&path, &first).await;
+            write(&next, &second).await;
+            faults.set(bucket_cell::faults::Odds {
+                fail_before: 1.0,
+                ..bucket_cell::faults::Odds::NONE
+            });
+            let err = tokio::time::timeout(Duration::from_secs(45), open())
+                .await
+                .expect("bucket outage left the volume locked")
+                .unwrap_err();
+            faults.set(bucket_cell::faults::Odds::NONE);
+            assert!(format!("{err:#}").contains("verification timed out"), "{err:#}");
+            assert_eq!(aio::read(&path).await.unwrap(), first);
+            assert_eq!(aio::read(&next).await.unwrap(), second);
+
+            drain_during_legacy_open(&disk, &bucket, &faults).await;
+            assert_eq!(aio::read(&path).await.unwrap(), first);
+            assert_eq!(aio::read(&next).await.unwrap(), second);
+
+            // NVMe latency yields between disk operations. Cancel at the first rename,
+            // before the second one, and reopen the surviving suffix with both locks.
+            {
+                let mut opening = Box::pin(open());
+                std::future::poll_fn(|cx| {
+                    assert!(opening.as_mut().poll(cx).is_pending(), "missed retirement cut");
+                    if host_fs::may_block(|| host_fs::exists(&path).unwrap()) {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(())
+                    }
+                })
+                .await;
+            }
+            assert_eq!(aio::read(&next).await.unwrap(), second);
+            open().await.unwrap().shutdown().await;
+            assert!(!aio::exists(&path).await.unwrap());
+            assert!(!aio::exists(&next).await.unwrap());
+            let mut dirs = aio::read_dir(&legacy).await.unwrap();
+            let mut archived = BTreeMap::new();
+            while let Some(dir) = dirs.next_entry().await.unwrap() {
+                if dir.file_name().to_string_lossy().starts_with("retired-") {
+                    let mut files = aio::read_dir(dir.path()).await.unwrap();
+                    let file = files.next_entry().await.unwrap().unwrap();
+                    assert!(files.next_entry().await.unwrap().is_none());
+                    assert!(
+                        archived
+                            .insert(file.file_name(), aio::read(file.path()).await.unwrap())
+                            .is_none()
+                    );
+                }
+            }
+            assert_eq!(archived.len(), 2);
+            assert_eq!(archived[path.file_name().unwrap()], first);
+            assert_eq!(archived[next.file_name().unwrap()], second);
+
+            // Recreate first upgrade with both segments for the real daemon.
+            write(&path, &first).await;
+            write(&next, &second).await;
             aio::remove_file(&sb).await.unwrap();
             aio::sync_dir(&disk).await.unwrap();
         })
@@ -3394,11 +3464,73 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
     kill_down(nodes[0].id()).await;
     node_local::start(nodes[0].id());
     assert_eq!(mgr.spawn(async { wait_for_wal_id(1).await }).await.unwrap(), original);
+    let legacy = wal_dir(&roots[0]).join("wal");
+    node()
+        .spawn(async move {
+            for seq in [1, 2] {
+                assert!(!aio::exists(legacy.join(segment_filename(seq))).await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
     for cell in cells {
         verify_blocks(node(), cell.id, BTreeMap::from([(1, wal_block(cell.id, 1, 4096))]))
             .await
             .unwrap();
     }
+}
+
+// Stop an embedded boot after it has taken both locks but before it can read the
+// bucket. A successful drain must let a replacement take the disk immediately.
+async fn drain_during_legacy_open(
+    disk: &std::path::Path,
+    bucket: &Arc<RoutedBucket>,
+    faults: &bucket_cell::faults::Gate,
+) {
+    use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
+    let daemon = cladefs::cladefsd::Daemon::new();
+    daemon.use_bucket(bucket.clone());
+    let mut cfg = Config::default();
+    cfg.daemon.token = Some(1);
+    cfg.memory.bytes = Some(ByteSize(256 << 20));
+    cfg.bucket.url = Some("memory:///cells".to_owned());
+    cfg.disks.push(DiskEntryConfig {
+        id: None,
+        path: disk.to_path_buf(),
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: PlacementSpec::ReadWrite,
+        wal_dir: None,
+    });
+    let try_lock = |name: &str| {
+        host_fs::may_block(|| {
+            host_fs::Flock::try_lock(host_fs::File::open(disk.join(name)).unwrap())
+        })
+    };
+    let mut boot = Box::pin(daemon.boot_embedded(cfg));
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(result) = boot.as_mut().poll(cx) {
+            panic!("boot completed before the WAL lock was observed: {result:?}");
+        }
+        match try_lock("wal/wal.lock") {
+            Ok(_) => std::task::Poll::Pending,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => std::task::Poll::Ready(()),
+            Err(err) => panic!("checking legacy lock: {err}"),
+        }
+    })
+    .await;
+    faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let stop = async {
+        daemon.drain(Duration::from_secs(5)).await.unwrap();
+        drop(try_lock("wal/wal.lock").unwrap());
+        drop(try_lock("volume.lock").unwrap());
+    };
+    let ((), result) = tokio::join!(stop, boot);
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let err = result.unwrap_err();
+    assert!(format!("{err:#}").contains("draining during volume open"), "{err:#}");
 }
 
 /// Boards 17308 & 17310: Automatic on-startup disk upgrade — a node booting with a legacy

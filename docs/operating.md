@@ -512,7 +512,10 @@ part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off
   the active segment. On startup, including after rollback, `cladefsd` checks the entire ring
   under both locks. It authenticates each entry with the cell's keys and checks the commit
   against the recovered bucket state. The bucket and KMS must be available for this check.
-  If all commits are covered and the cells have no WAL attachment, the daemon moves the
+  A cell lookup that takes over 30 seconds stops startup with the ring intact. A later
+  writer may have superseded an earlier Ordered branch, so retirement does not prove
+  every historical write was uploaded. If the bucket covers the commit sequences and
+  the cells have no WAL attachment, the daemon moves the
   segments into a new `retired-<uuid>/` directory beside `wal.sb`, oldest first. This keeps
   the original files on the same disk without copying them. They still occupy disk space.
   An interrupted move leaves a suffix that the next startup checks again.

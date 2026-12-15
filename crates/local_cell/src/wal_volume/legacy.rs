@@ -62,6 +62,8 @@ impl Coverage {
         let keys = self.ring.of(entry.cell.id);
         let dek = keys.dek(entry.key_id).context("missing legacy WAL key")?;
         let plain = open_entry_chunk(wal_id, entry, dek)?;
+        // A newer taking can have superseded an Ordered branch at the same
+        // sequence. The old drainer skipped foreign epochs as well as covered commits.
         ensure!(entry.head_epoch <= self.epoch, "WAL epoch ahead of the bucket");
         if entry.kind == ChunkKind::Reset {
             // A reset starts an attachment. It never excuses an earlier uncovered commit.
@@ -129,7 +131,13 @@ impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
         let coverage = match self.cells.entry(entry.cell) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(Coverage::read(bucket, kms, entry.cell).await?)
+                // A bucket GET can otherwise retry forever. Bound the whole lookup
+                // (including KMS and recovery), not the scan of a large healthy ring.
+                let lookup = Coverage::read(bucket, kms, entry.cell);
+                let coverage = tokio::time::timeout(std::time::Duration::from_secs(30), lookup)
+                    .await
+                    .context("legacy WAL bucket verification timed out")??;
+                e.insert(coverage)
             }
         };
         coverage.verify(wal_id, entry)
@@ -281,6 +289,6 @@ pub(super) async fn verify_and_retire(
         aio::sync_dir(&archive).await?;
         aio::sync_dir(dir).await?;
     }
-    log::info!("cladefs: retained uploaded legacy WAL segments in {}", archive.display());
+    log::info!("cladefs: retired legacy WAL segments to {}", archive.display());
     Ok(())
 }
