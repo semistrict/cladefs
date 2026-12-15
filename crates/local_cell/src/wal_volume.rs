@@ -994,8 +994,8 @@ mod tests {
     #[tokio::test]
     async fn legacy_ring_with_undrained_commit_frame_is_refused_without_creating_volume_sb() {
         use crate::posix_wal::format::{
-            ChunkKind, EntryWire, PredecessorInfo, SEGMENT_MAGIC, SegmentHeader, Superblock,
-            encode_batch_frame, segment_filename,
+            BATCH_HEADER_LEN, BATCH_MAGIC, ChunkKind, ENTRY_HEADER_LEN, EntryWire, PredecessorInfo,
+            SEGMENT_MAGIC, SegmentHeader, Superblock, encode_batch_frame, segment_filename,
         };
         use extent_keys::{KeyId, Salt, TAG_LEN};
         use std::io::Write as _;
@@ -1132,14 +1132,25 @@ mod tests {
             "legacy segment with zeroed batch sector followed by intact commit frame must be refused"
         );
 
-        // A recycled file may still contain old frames. A later frame from the
-        // current generation means the apparent end is an interior hole.
+        // In an intact stale batch, even an entry starting at a sector boundary
+        // with a tenant ID that spells the batch magic is ordinary payload.
         std::fs::remove_file(seg_path).unwrap();
         let path = legacy_dir.join(segment_filename(2));
         let mut bytes = SegmentHeader { segment_seq: 2, ..seg_hdr }.encode().to_vec();
-        bytes.extend(frame);
-        bytes.extend(encode_batch_frame(wal_id, 2, 3, &[entry]).unwrap().0);
+        let mut large = entry.clone();
+        large.ciphertext.resize(SECTOR_SIZE - BATCH_HEADER_LEN - ENTRY_HEADER_LEN, 0x33);
+        let mut aligned = entry.clone();
+        aligned.cell.tenant = u64::from_le_bytes(BATCH_MAGIC);
+        bytes.extend(encode_batch_frame(wal_id, 1, 1, &[large, aligned]).unwrap().0);
+        assert_eq!(&bytes[2 * SECTOR_SIZE..2 * SECTOR_SIZE + 8], &BATCH_MAGIC);
         bytes.resize(64 << 10, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap().shutdown().await;
+
+        // Overwrite the second sector *inside* the stale batch. Trusting its length
+        // would skip the batch with the current segment sequence.
+        let current = encode_batch_frame(wal_id, 2, 3, &[entry]).unwrap().0;
+        bytes[2 * SECTOR_SIZE..3 * SECTOR_SIZE].copy_from_slice(&current);
         std::fs::write(&path, &bytes).unwrap();
         let err = WalVolume::open(dir.path(), Some(&legacy_dir)).await.unwrap_err();
         assert!(format!("{err:#}").contains("recycled tail"), "{err:#}");

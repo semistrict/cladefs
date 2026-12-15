@@ -225,7 +225,8 @@ fn main() -> anyhow::Result<()> {
     // before the signals that drain it are blocked.
     let daemon = libcladefs::Daemon::new()?;
     let drain = cladefs::cladefsd::drain::bound_from(cfg.daemon.drain_secs);
-    drain_on_signals(signals, daemon.clone(), drain)
+    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    drain_on_signals(signals, daemon.clone(), drain, stopping.clone())
         .context("handling SIGTERM, SIGINT and SIGHUP")?;
     // Start OTLP tracing if configured (TASK-258, TASK-707). Its exporter threads start after the
     // signals that drain it are blocked, as every thread but the drain's.
@@ -236,7 +237,12 @@ fn main() -> anyhow::Result<()> {
     }
     // cladefs: its boot run on the daemon's runtime, which raises the limit of open files first
     // (libcladefs).
-    futures::executor::block_on(daemon.boot(libcladefs::Config::from_config(cfg)))?;
+    let boot = futures::executor::block_on(daemon.boot(libcladefs::Config::from_config(cfg)));
+    // A signal can cancel boot while it holds volume locks. In that case the
+    // signal thread owns the exit status and must finish the drain first.
+    if !stopping.load(std::sync::atomic::Ordering::Acquire) {
+        boot?;
+    }
     // Serving stops only as the daemon drains, whose thread exits the process once it has
     // (`drain_on_signals`): not here, its cells still closing.
     loop {
@@ -413,6 +419,7 @@ fn drain_on_signals(
     signals: cladefs::signals::Signals,
     daemon: libcladefs::Daemon,
     bound: std::time::Duration,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     cladefs::signals::spawn_taking_no_signals("cladefsd signal", move || {
         // cladefs: its panic, as its drain's, aborts the daemon, which could drain no more
@@ -431,6 +438,7 @@ fn drain_on_signals(
                 std::process::abort();
             }
         };
+        stopping.store(true, std::sync::atomic::Ordering::Release);
         let name = match signal {
             libc::SIGINT => "SIGINT",
             libc::SIGHUP => "SIGHUP",

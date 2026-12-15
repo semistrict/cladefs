@@ -86,6 +86,7 @@ async fn segments(dir: &Path) -> Result<Option<RangeInclusive<u64>>> {
     let mut entries = aio::read_dir(dir).await?;
     let (mut first, mut last, mut count) = (u64::MAX, 0, 0u64);
     while let Some(entry) = entries.next_entry().await? {
+        tokio::task::yield_now().await;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some(seq) = parse_segment_filename(name) else {
@@ -174,6 +175,9 @@ impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
         let mut offset = SECTOR_SIZE as u64;
         let mut last_crc = 0;
         while offset < sb.segment_bytes {
+            // Real disk operations can all complete inline. Return to the daemon's
+            // shutdown select between bounded reads even on a warm key cache.
+            tokio::task::yield_now().await;
             file.read_exact_at(sector.bytes_mut(), offset).await?;
             if sector.bytes().iter().all(|b| *b == 0) {
                 verify_tail(&file, offset, sb.segment_bytes, Tail::Zero).await?;
@@ -181,7 +185,10 @@ impl<F: FnOnce() -> Result<(Arc<RoutedBucket>, Arc<CachingKms>)>> Scan<F> {
             }
             let bh = BatchHeader::decode(sector.bytes())
                 .context("malformed or unverifiable batch header in legacy WAL segment")?;
-            ensure!(bh.wal_id == sb.wal_id && bh.segment_seq <= seq, "unexpected WAL generation");
+            ensure!(
+                bh.wal_id == sb.wal_id && bh.segment_seq <= seq,
+                "unexpected WAL segment sequence or identity"
+            );
             if bh.segment_seq < seq {
                 verify_tail(&file, offset, sb.segment_bytes, Tail::Recycled(sb.wal_id, seq))
                     .await?;
@@ -226,9 +233,11 @@ enum Tail {
 
 // A stale sector can be an interior hole, just like a zeroed sector. Probe at every
 // sector boundary, including inside an old frame whose length we cannot trust.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) -> Result<()> {
     let mut buf = Buffer::new(64 << 10);
     while offset < end {
+        tokio::task::yield_now().await;
         let take = usize::try_from(end.saturating_sub(offset).min(buf.bytes().len() as u64))?;
         let bytes = buf.bytes_mut().get_mut(..take).context("tail bounds")?;
         file.read_exact_at(bytes, offset).await?;
@@ -239,8 +248,11 @@ async fn verify_tail(file: &aio::File, mut offset: u64, end: u64, tail: Tail) ->
             ),
             Tail::Recycled(id, seq) => {
                 for sector in bytes.chunks_exact(SECTOR_SIZE) {
-                    if sector.starts_with(&BATCH_MAGIC) {
-                        let header = BatchHeader::decode(sector)?;
+                    // Inside stale payload even a tenant ID can spell the magic.
+                    // Only a complete CRC-valid header identifies another batch.
+                    if sector.starts_with(&BATCH_MAGIC)
+                        && let Ok(header) = BatchHeader::decode(sector)
+                    {
                         ensure!(
                             header.wal_id == id && header.segment_seq < seq,
                             "unexpected batch in recycled tail of legacy WAL segment {seq}"
@@ -288,6 +300,7 @@ pub(super) async fn verify_and_retire(
         aio::rename(dir.join(&name), archive.join(&name)).await?;
         aio::sync_dir(&archive).await?;
         aio::sync_dir(dir).await?;
+        tokio::task::yield_now().await;
     }
     log::info!("cladefs: retired legacy WAL segments to {}", archive.display());
     Ok(())

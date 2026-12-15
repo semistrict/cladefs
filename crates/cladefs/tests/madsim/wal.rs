@@ -3413,9 +3413,17 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
             assert_eq!(aio::read(&path).await.unwrap(), first);
             assert_eq!(aio::read(&next).await.unwrap(), second);
 
-            drain_during_legacy_open(&disk, &bucket, &faults).await;
-            assert_eq!(aio::read(&path).await.unwrap(), first);
-            assert_eq!(aio::read(&next).await.unwrap(), second);
+            // The original daemon keeps its managed-disk root lock even after drain.
+            let other = disk.with_extension("shutdown");
+            let other_wal = other.join("wal");
+            aio::create_dir_all_durably(&other_wal).await.unwrap();
+            for name in ["wal.sb".to_owned(), segment_filename(1), segment_filename(2)] {
+                aio::copy(legacy.join(&name), other_wal.join(name)).await.unwrap();
+            }
+            aio::File::create(other_wal.join("wal.lock")).await.unwrap().sync_all().await.unwrap();
+            drain_during_legacy_open(&other, &bucket, &faults).await;
+            assert_eq!(aio::read(other_wal.join(segment_filename(1))).await.unwrap(), first);
+            assert_eq!(aio::read(other_wal.join(segment_filename(2))).await.unwrap(), second);
 
             // NVMe latency yields between disk operations. Cancel at the first rename,
             // before the second one, and reopen the surviving suffix with both locks.
