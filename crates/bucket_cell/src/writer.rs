@@ -2218,14 +2218,18 @@ impl<B: Bucket> Writer<B> {
         versions
     }
 
-    /// cladefs: [`Writer::versions`], unless a change of its head is under way this instant: what a
-    /// test reads of it without awaiting, its daemon's state taken at one instant (board 15001,
-    /// doc-33 Take step 5), which the change may already have written to the bucket. Returns
-    /// `(versions, settled)` where `settled` is `false` while lazy open's first state is still
-    /// settling (`uncounted`) and `versions` holds the already-counted subset (review 1031 #5659).
+    /// cladefs: [`Writer::versions`], unless a change of its head is under way this instant, or one
+    /// cancelled left a state written but uncounted ([`UncountedPub`]): what a test reads of it
+    /// without awaiting, its daemon's state taken at one instant (board 15001, doc-33 Take step 5),
+    /// which the change may already have written to the bucket. Returns `(versions, settled)`
+    /// where `settled` is `false` while lazy open's first state is still settling (`uncounted`) and
+    /// `versions` holds the already-counted subset (review 1031 #5659).
     #[cfg(madsim)]
     pub fn try_versions(&self) -> Option<(Vec<layout::Version>, bool)> {
         let versions = self.held.settled()?.head.versions.clone();
+        if self.inner().uncounted_pub.is_some() {
+            return None;
+        }
         let settled = self.uncounted().is_none();
         Some((self.counted_of(versions), settled))
     }
