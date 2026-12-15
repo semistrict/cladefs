@@ -426,7 +426,9 @@ def regressions_md(base, cand, found):
     ]
     for r in found:
         worse = f"{r['worse_pct']:+.1f}%" if r["worse_pct"] is not None else f"+{r['right'] - r['left']:g} {r['unit']}"
-        gate = f"{r['gate']['pct']}%" if r["gate"]["pct"] is not None else f"{r['gate']['abs']:g} {r['unit']}"
+        gate = f"{r['gate']['abs']:g} {r['unit']}"
+        if r["gate"]["pct"] is not None:
+            gate = f"{r['gate']['pct']}% and {gate}"
         lines.append(
             f"| {r['suite']} | {r['case']} | {r['metric']} | {r['left']:g} {r['unit']} "
             f"| {r['right']:g} {r['unit']} | {worse} | {gate} |"
