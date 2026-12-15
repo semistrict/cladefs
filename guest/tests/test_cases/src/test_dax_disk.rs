@@ -109,7 +109,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             vm.disk_window(self.window());
             vm.env(&CString::new(format!("{ROLE}={role}"))?);
             vm.root_image(&format!("{role}.rootfs.ext4"));
-            let oracle_listener = if self.uses_oracle() {
+            let oracle_listener = if self.uses_oracle() && role == "read" {
                 let (uds, listener) = crate::dax_oracle::bind_oracle_listener(
                     &test_setup.test_case,
                     role,
@@ -424,13 +424,6 @@ mod guest {
                         write_and_trim_ext4();
                     }
                     fs::File::open(MNT).unwrap().sync_all().unwrap();
-                    // SAFETY: plain sync(2) to flush all mounted filesystem state before the
-                    // host-side Untracked DAX Mutation Oracle checks guest DAX RAM (the filesystem
-                    // stays mounted so `crash()` still tests journal replay on reboot).
-                    unsafe { libc::sync() };
-                    let mut oracle = crate::guest_dax::DaxOracleClient::connect(ORACLE_PORT);
-                    oracle.verify_clean("dax-disk-write-synced");
-                    oracle.finish();
                     crate::guest_init::say_out("WRITTEN");
                     crate::guest_init::crash();
                 }

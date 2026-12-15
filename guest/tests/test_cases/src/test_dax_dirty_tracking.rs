@@ -479,6 +479,12 @@ mod guest {
             let grow = 2 * MIB + 4 * KIB;
             let (path, file) = prepare_clean_written_file("fallocate-grow", len1);
             assert!(is_dax(&path));
+            let phys = first_extent_physical(&file);
+            assert_ne!(
+                phys % (2 * MIB as u64),
+                0,
+                "spacer failed to place {path} off a 2 MiB physical boundary (phys={phys:#x})"
+            );
             mmap_write_no_msync(&file, 0, &pattern_bytes(len1, 0x11));
             fallocate(&file, 0, len1, grow);
             mmap_write_no_msync(&file, len1, &pattern_bytes(grow, 0x12));
@@ -575,13 +581,15 @@ mod guest {
         // 9. drop_caches + unlinked-inode eviction (`dax_break_layout_final`).
         {
             let keep_len = 4 * MIB + 12 * KIB;
+            let evict_len = 2 * MIB + 8 * KIB;
+            // Prepare both files (draining `vd->dirty_pages` via sync) BEFORE either mapped
+            // overwrite so `drop-caches-keep` remains dirty when `drop_caches` runs.
             let (keep_path, keep_file) = prepare_clean_written_file("drop-caches-keep", keep_len);
+            let (evict_path, evict_file) =
+                prepare_clean_written_file("drop-caches-evict", evict_len);
             mmap_write_no_msync(&keep_file, 0, &pattern_bytes(keep_len, 0x91));
             drop(keep_file);
 
-            let evict_len = 2 * MIB + 8 * KIB;
-            let (evict_path, evict_file) =
-                prepare_clean_written_file("drop-caches-evict", evict_len);
             mmap_write_no_msync(&evict_file, 0, &pattern_bytes(evict_len, 0x92));
             fs::remove_file(&evict_path).unwrap();
             drop(evict_file); // triggers evict() -> dax_break_layout_final()

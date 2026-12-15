@@ -165,15 +165,24 @@ mod host {
     }
 
     fn verify_stdout(stdout: &str, fs_tag: &str) -> Result<(), String> {
-        let mut xfstests_passed = false;
+        let mut xfstests_exit: Option<i32> = None;
+        let mut passed_count: Option<usize> = None;
+        let mut ran_count: usize = 0;
+        let mut not_run_count: usize = 0;
         let mut failures: Option<Vec<&str>> = None;
         let mut written_hashes: BTreeMap<String, (u64, String)> = BTreeMap::new();
         let mut read_hashes: BTreeMap<String, (u64, String)> = BTreeMap::new();
         let mut saw_read_ok = false;
 
         for line in stdout.lines() {
-            if line.starts_with("Passed all ") {
-                xfstests_passed = true;
+            if let Some(rest) = line.strip_prefix("XFSTESTS_EXIT ") {
+                xfstests_exit = rest.trim().parse::<i32>().ok();
+            } else if let Some(rest) = line.strip_prefix("Passed all ") {
+                passed_count = rest.split_whitespace().next().and_then(|n| n.parse::<usize>().ok());
+            } else if let Some(rest) = line.strip_prefix("Ran: ") {
+                ran_count = rest.split_whitespace().count();
+            } else if let Some(rest) = line.strip_prefix("Not run: ") {
+                not_run_count = rest.split_whitespace().count();
             } else if let Some(rest) = line.strip_prefix("Failures: ") {
                 failures = Some(rest.split_whitespace().collect());
             } else if let Some(rest) = line.strip_prefix("FSX_SHA256 ") {
@@ -198,8 +207,24 @@ mod host {
         if let Some(failed) = failures {
             return Err(format!("xfstests -g dax failed on {fs_tag}: {failed:?}"));
         }
-        if !xfstests_passed {
-            return Err(format!("xfstests -g dax on {fs_tag} did not report `Passed all`"));
+        if xfstests_exit != Some(0) {
+            return Err(format!(
+                "xfstests -g dax on {fs_tag} did not exit 0 (got {xfstests_exit:?})"
+            ));
+        }
+        match passed_count {
+            Some(n) if n > 0 => {}
+            other => {
+                return Err(format!(
+                    "xfstests -g dax on {fs_tag} did not pass at least 1 test (got {other:?})"
+                ));
+            }
+        }
+        if ran_count <= not_run_count {
+            return Err(format!(
+                "xfstests -g dax on {fs_tag} executed 0 applicable tests \
+                 (ran={ran_count}, not_run={not_run_count})"
+            ));
         }
         if written_hashes.len() < 2 {
             return Err(format!(
@@ -225,8 +250,10 @@ mod host {
         #[test]
         fn verify_stdout_checks_xfstests_and_cold_reboot_fsx_digests() {
             let good = "\
-Ran: generic/413 generic/605
-Passed all 2 tests
+Ran: generic/413 generic/470 generic/605
+Not run: generic/470
+Passed all 3 tests
+XFSTESTS_EXIT 0
 FSX_SHA256 fsx-pmd 8388608 aabbcc
 FSX_SHA256 fsx-unaligned 6291456 ddeeff
 FSX_READ_SHA256 fsx-pmd 8388608 aabbcc
@@ -235,11 +262,23 @@ OK xfs
 ";
             assert_eq!(verify_stdout(good, "xfs"), Ok(()));
 
-            let bad_hash = good.replace("FSX_READ_SHA256 fsx-pmd 8388608 aabbcc", "FSX_READ_SHA256 fsx-pmd 8388608 000000");
+            let bad_hash = good.replace(
+                "FSX_READ_SHA256 fsx-pmd 8388608 aabbcc",
+                "FSX_READ_SHA256 fsx-pmd 8388608 000000",
+            );
             assert!(verify_stdout(&bad_hash, "xfs").is_err());
 
-            let xfs_fail = "Ran: generic/413\nFailures: generic/413\nFailed 1 of 1 tests\nOK xfs\n";
+            let xfs_fail = "Ran: generic/413\nFailures: generic/413\nFailed 1 of 1 tests\nXFSTESTS_EXIT 1\nOK xfs\n";
             assert!(verify_stdout(xfs_fail, "xfs").is_err());
+
+            let bad_exit = good.replace("XFSTESTS_EXIT 0", "XFSTESTS_EXIT 1");
+            assert!(verify_stdout(&bad_exit, "xfs").is_err());
+
+            let zero_passed = good.replace("Passed all 3 tests", "Passed all 0 tests");
+            assert!(verify_stdout(&zero_passed, "xfs").is_err());
+
+            let all_not_run = good.replace("Not run: generic/470", "Not run: generic/413 generic/470 generic/605");
+            assert!(verify_stdout(&all_not_run, "xfs").is_err());
         }
     }
 }
@@ -447,6 +486,8 @@ mod guest {
             ])
             .status()
             .expect("running xfstests ./check");
+        let check_exit = check_status.code().unwrap_or(-1);
+        println!("XFSTESTS_EXIT {check_exit}");
         if !check_status.success() {
             print_failed_logs(fstyp);
         }
@@ -458,6 +499,10 @@ mod guest {
         try_umount(TEST_MNT);
 
         oracle.verify_clean(&format!("{fstyp}-xfstests-dax"));
+        assert!(
+            check_status.success(),
+            "xfstests ./check on {fstyp} failed with {check_status}"
+        );
 
         // Phase 2: upstream `/xfstests/ltp/fsx` exercising >2 MiB PMD extents + all fallocate
         // modes (prealloc, punch_hole, zero_range, collapse_range, insert_range, mmap, truncate).

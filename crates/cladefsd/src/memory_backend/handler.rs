@@ -2169,6 +2169,10 @@ enum VqWorkerCtrl {
     /// completions; `false` is used by background reclaim so a slow Fast WAL flush on a disjoint
     /// range cannot stall or time out the VM backend (review 852 #4992).
     Barrier { wait_durable: bool, reply: mpsc::SyncSender<Result<(), String>> },
+    /// Drain any in-flight `pending_slow` request, the full available ring, and all pending Fast
+    /// WAL durability completions without clearing `dirty_resp_pages`/`dirty_all` (used by
+    /// `VerifyDiskDax` so live-migration dirty tracking stays intact).
+    Drain { reply: mpsc::SyncSender<Result<(), String>> },
     /// Drain all currently available ring entries and report
     /// `(next_avail, next_used, dirty_pages, dirty_all)` without exiting.
     Sync { reply: mpsc::SyncSender<Result<(u16, u16, Vec<u64>, bool), String>> },
@@ -6228,17 +6232,24 @@ impl Vm {
             }
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
             if !peer_exited && verify_dax_dirty_enabled() {
-                match self.verify_disk_dax_scan_only(index, device, false) {
+                match self.verify_disk_dax_scan_serving_faults(index, device, false) {
                     Ok(Ok(_)) => {}
                     Ok(Err(errno)) => {
-                        log::warn!("cladefsd: verify_disk_dax on detach of {device}: {errno:?}");
+                        if self.peer.has_exited() {
+                            peer_exited = true;
+                            self.gone.store(true, Ordering::Release);
+                        } else {
+                            log::error!(
+                                "cladefsd: DAX VERIFY ERROR on detach of {device}: {errno:?}"
+                            );
+                        }
                     }
                     Err(err) => {
                         if self.peer.has_exited() {
                             peer_exited = true;
                             self.gone.store(true, Ordering::Release);
                         } else {
-                            log::warn!("cladefsd: verify_disk_dax on detach of {device}: {err}");
+                            log::error!("cladefsd: DAX VERIFY ERROR on detach of {device}: {err}");
                         }
                     }
                 }
@@ -6322,10 +6333,58 @@ impl Vm {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
-        self.pause_commit_queue(index)?;
+        // Settle active reclaim only when it targets this disk (matching `discard_disk`) so
+        // replaying a parked verification never drains unrelated later deferred operations.
+        if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+            self.settle_active_reclaim()?;
+        }
+        // Complete commit-VQ fence: pause the fast path, then drain any in-flight `pending_slow`
+        // request, the full avail ring, and pending Fast WAL durability completions in one step
+        // so no racing fast-path or slow-path commit can remain outstanding during the scan.
+        let paused = self.commit_queues.iter().any(|q| q.region_index == index);
+        if let Err(err) = self.pause_and_drain_commit_queue(index) {
+            log::error!(
+                "cladefsd: DAX VERIFY ERROR draining commit queue on device {device}: {err}"
+            );
+            if paused {
+                self.resume_commit_queue(index)?;
+            }
+            return Ok(Err(Errno::EIO));
+        }
         let res = self.verify_disk_dax_quiesce_and_scan(index, device, allow_mismatch);
-        self.resume_commit_queue(index);
+        self.resume_commit_queue(index)?;
         res
+    }
+
+    /// Pauses the fast path on `region_index`'s commit queue and drains any in-flight slow commit,
+    /// the full avail ring, and pending durable completions without clearing
+    /// `dirty_resp_pages`/`dirty_all`.
+    #[cfg(target_os = "linux")]
+    fn pause_and_drain_commit_queue(&mut self, region_index: usize) -> Result<(), String> {
+        let Some(q_idx) = self.commit_queues.iter().position(|q| q.region_index == region_index)
+        else {
+            return Ok(());
+        };
+        {
+            let mut fp =
+                self.commit_queues[q_idx].fast_path.lock().unwrap_or_else(PoisonError::into_inner);
+            fp.pause();
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let reply_bell = self.commit_queues[q_idx].reply_bell.clone();
+        if self.commit_queues[q_idx].ctrl_tx.send(VqWorkerCtrl::Drain { reply: reply_tx }).is_err()
+        {
+            return Err("commit virtqueue worker is no longer running".to_owned());
+        }
+        self.commit_queues[q_idx].ctrl_bell.ring();
+        let deadline = Instant::now() + ANSWER;
+        match self.wait_for_vq_reply(&reply_rx, &reply_bell, deadline, true) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) | Err(err) => {
+                self.vq_broken.store(true, Ordering::Release);
+                Err(err)
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -6335,23 +6394,27 @@ impl Vm {
         device: &str,
         allow_mismatch: bool,
     ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
-        self.settle_active_reclaim()?;
         if !self.drain_inflight_faults()? {
             return Ok(Err(Errno::EIO));
         }
         self.harvest_disk_outcomes(index)?;
         self.drain_disk(index)?;
-        self.verify_disk_dax_scan_only(index, device, allow_mismatch)
+        self.verify_disk_dax_scan_serving_faults(index, device, allow_mismatch)
     }
 
+    /// Scans `index`'s materialized private DAX pages incrementally on a scoped worker thread
+    /// while this thread continues serving `userfaultfd` faults (preventing self-deadlock if a
+    /// page is discarded between `PAGEMAP_SCAN` and `process_vm_readv`). Recoverable scan,
+    /// pagemap, peer-read, and short-read errors return `Ok(Err(Errno::EIO))` so a failed
+    /// diagnostic RPC never tears down a healthy VM.
     #[cfg(target_os = "linux")]
-    fn verify_disk_dax_scan_only(
-        &self,
+    fn verify_disk_dax_scan_serving_faults(
+        &mut self,
         index: usize,
         device: &str,
         allow_mismatch: bool,
     ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
-        let (blocks, disk_size, pending_discards, cell_id) = {
+        let (blocks, disk_size, lazy_ranges, pending_discards, cell_id) = {
             let Some(disk) = self.regions[index].disk() else {
                 return Ok(Err(Errno::EINVAL));
             };
@@ -6361,20 +6424,151 @@ impl Vm {
             (
                 disk.blocks.clone(),
                 disk.size,
+                disk.lazy_ranges.clone(),
                 disk.pending_discards.clone(),
                 disk.blocks.cell().cell(),
             )
         };
         let base = self.regions[index].described.base_host_virt_addr;
-        let priv_runs = self.scan_materialized_private(index, disk_size)?;
-        let report = verify_disk_dax_runs(
-            &self.peer,
-            &blocks,
-            base,
-            disk_size,
-            &priv_runs,
-            &pending_discards,
-        )?;
+        let ps = page_size();
+        let abort = AtomicBool::new(false);
+        let worker_result: Result<window::DaxVerifyReport, String> =
+            if matches!(self.filling, Filling::Faults(_)) {
+                let mut uffd = match std::mem::replace(&mut self.filling, Filling::Eager) {
+                    Filling::Faults(uffd) => Some(uffd),
+                    Filling::Eager => unreachable!("checked Filling::Faults above"),
+                };
+                let mut materialized_nodes: Vec<(usize, u64, Range<u64>)> = Vec::new();
+                let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();
+                let mut fatal: Option<String> = None;
+                let scanned = std::thread::scope(|scope| {
+                    let peer = &self.peer;
+                    let blocks_ref = &blocks;
+                    let lazy_ref = &lazy_ranges[..];
+                    let discards_ref = &pending_discards[..];
+                    let abort_ref = &abort;
+                    let verifying = scope.spawn(move || {
+                        verify_disk_dax_incremental(
+                            peer,
+                            blocks_ref,
+                            base,
+                            disk_size,
+                            lazy_ref,
+                            discards_ref,
+                            abort_ref,
+                        )
+                    });
+                    let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
+                    let abort_scan = |uffd: &mut Option<Uffd>, fault_addr: Option<u64>| {
+                        abort.store(true, Ordering::Release);
+                        if let Some(active) = uffd.take() {
+                            for region in &self.regions {
+                                let rbase = region.described.base_host_virt_addr;
+                                let rsize = region.described.size as u64;
+                                if active.unregister(rbase, rsize).is_err() {
+                                    for (&start, &(len, _)) in &region.layout.0 {
+                                        if len > 0 {
+                                            // Best-effort undo while preserving the original error.
+                                            let _ = active.unregister(rbase + start, len);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(addr) = fault_addr {
+                                // Best-effort undo while preserving the original error.
+                                let _ = active.unregister(addr, ps);
+                            }
+                            drop(active);
+                        }
+                        if !self.peer.is_self() {
+                            // The peer may already have exited.
+                            let _ = self.peer.kill();
+                        }
+                    };
+                    while !verifying.is_finished() {
+                        let Some(active_uffd) = uffd.as_ref() else { break };
+                        let fault = match active_uffd.next(10, None) {
+                            Ok(Next::Fault(fault)) => fault,
+                            Ok(Next::Nothing | Next::Also) => continue,
+                            Err(err) => {
+                                fatal.get_or_insert_with(|| format!("its faults: {err}"));
+                                abort_scan(&mut uffd, None);
+                                break;
+                            }
+                        };
+                        let address = fault.address & !(ps - 1);
+                        if let Err(err) = self.resolve_persist_fault(
+                            active_uffd,
+                            fault,
+                            &mut clean_ram_blocks,
+                            &mut materialized_nodes,
+                            &mut disk_dirty,
+                        ) {
+                            fatal.get_or_insert_with(|| {
+                                format!("unresolvable fault at {address:#x} during verify: {err}")
+                            });
+                            abort_scan(&mut uffd, Some(address));
+                            break;
+                        }
+                    }
+                    verifying.join().unwrap_or_else(|_| {
+                        Err("verify_disk_dax worker thread panicked".to_owned())
+                    })
+                });
+                if let Some(active_uffd) = uffd {
+                    self.filling = Filling::Faults(active_uffd);
+                }
+                for (ridx, node, range) in materialized_nodes {
+                    let region = &mut self.regions[ridx];
+                    cut(&mut region.pieces, range.start, range.end);
+                    if let Some(nodes) = region.nodes_mut() {
+                        drop(nodes.insert(node, Placed::default()));
+                    }
+                    if let Some(disk) = region.disk_mut() {
+                        disk.remove_lazy(range);
+                    }
+                }
+                for (ridx, offset, node) in disk_dirty {
+                    if let Some(disk) = self.regions[ridx].disk_mut() {
+                        disk.dirty.insert(offset);
+                        let next_gen = disk.next_lru_gen();
+                        disk.note_touched_node(node, next_gen);
+                        disk.stats.wp_faults += 1;
+                        crate::metrics::record_disk_wp_fault();
+                    }
+                }
+                if let Some(err) = fatal {
+                    return Err(err);
+                }
+                scanned
+            } else {
+                verify_disk_dax_incremental(
+                    &self.peer,
+                    &blocks,
+                    base,
+                    disk_size,
+                    &lazy_ranges,
+                    &pending_discards,
+                    &abort,
+                )
+            };
+
+        let report = match worker_result {
+            Ok(report) => report,
+            Err(err) => {
+                if self.peer.has_exited() {
+                    log::debug!(
+                        "cladefsd: DAX verify aborted on device {device} (cell {cell_id}): peer \
+                         exited ({err})"
+                    );
+                    return Ok(Err(Errno::EIO));
+                }
+                log::error!(
+                    "cladefsd: DAX VERIFY ERROR on device {device} (cell {cell_id}): {err}"
+                );
+                return Ok(Err(Errno::EIO));
+            }
+        };
         if report.mismatched_pages > 0 && !allow_mismatch {
             let detail = report.samples.first().map_or_else(String::new, |s| {
                 format!(
@@ -15593,50 +15787,136 @@ fn diff_disk_chunk(
     }
 }
 
-/// Reads every private anonymous run in `priv_runs` from the live VM process via
-/// `process_vm_readv` and compares it byte-for-byte against `blocks` (accounting for
-/// `pending_discards`).
+/// Maximum materialized DAX address space scanned per `PAGEMAP_SCAN` step during
+/// `VerifyDiskDax` so temporary private-run allocations remain bounded on large disks.
 #[cfg(target_os = "linux")]
-fn verify_disk_dax_runs(
+const VERIFY_DAX_SCAN_BUDGET: u64 = 64 << 20;
+
+/// Computes the next bounded slice of non-lazy materialized spans starting at `from` up to
+/// `disk_size`, scanning at most `budget_bytes` of materialized address space.
+#[cfg(target_os = "linux")]
+fn materialized_spans_step(
+    lazy_ranges: &[Range<u64>],
+    from: u64,
+    disk_size: u64,
+    budget_bytes: u64,
+) -> (Vec<Range<u64>>, u64) {
+    if from >= disk_size {
+        return (Vec::new(), disk_size);
+    }
+    let budget = budget_bytes.max(page_size());
+    let mut spans: Vec<Range<u64>> = Vec::new();
+    let mut scanned = 0u64;
+    let mut cursor = from;
+    let start_idx = lazy_ranges.partition_point(|r| r.end <= cursor);
+    for lazy in &lazy_ranges[start_idx..] {
+        let l_start = lazy.start.min(disk_size);
+        let l_end = lazy.end.min(disk_size);
+        if cursor < l_start {
+            let take = (l_start - cursor).min(budget - scanned);
+            spans.push(cursor..cursor + take);
+            cursor += take;
+            scanned += take;
+            if scanned >= budget {
+                break;
+            }
+        }
+        if cursor < l_end {
+            cursor = l_end;
+        }
+        if cursor >= disk_size {
+            break;
+        }
+    }
+    if scanned < budget && cursor < disk_size {
+        let take = (disk_size - cursor).min(budget - scanned);
+        spans.push(cursor..cursor + take);
+        cursor += take;
+    }
+    let tail_idx = lazy_ranges.partition_point(|r| r.end <= cursor);
+    for lazy in &lazy_ranges[tail_idx..] {
+        let l_start = lazy.start.min(disk_size);
+        let l_end = lazy.end.min(disk_size);
+        if l_start > cursor {
+            break;
+        }
+        cursor = cursor.max(l_end);
+        if cursor >= disk_size {
+            break;
+        }
+    }
+    (spans, cursor.min(disk_size))
+}
+
+/// Incrementally scans every non-lazy private anonymous page in `0..disk_size` from the live VM
+/// process via `PAGEMAP_SCAN` + `process_vm_readv` and compares it byte-for-byte against `blocks`
+/// (accounting for `pending_discards`). Fails hard on short committed reads rather than
+/// zero-filling.
+#[cfg(target_os = "linux")]
+fn verify_disk_dax_incremental(
     peer: &Peer,
     blocks: &CellBlocks,
     base: u64,
     disk_size: u64,
-    priv_runs: &[Range<u64>],
+    lazy_ranges: &[Range<u64>],
     pending_discards: &[Range<u64>],
+    abort: &AtomicBool,
 ) -> Result<window::DaxVerifyReport, String> {
     let ps = page_size();
+    let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
     let mut report = window::DaxVerifyReport { disk_size, ..Default::default() };
     let mut live_buf = Vec::new();
     let mut committed_buf = Vec::new();
-    for run in priv_runs {
-        let start = run.start.min(disk_size);
-        let end = run.end.min(disk_size);
-        if start >= end {
-            continue;
+    let mut cursor = 0u64;
+    while cursor < disk_size {
+        if abort.load(Ordering::Acquire) {
+            return Err("DAX verification aborted".to_owned());
         }
-        report.scanned_private_pages =
-            report.scanned_private_pages.saturating_add((end - start) / ps);
-        let mut off = start;
-        while off < end {
-            let len = (end - off).min(RECLAIM_VERIFY_CHUNK) as usize;
-            if live_buf.len() < len {
-                live_buf.resize(len, 0);
+        let (spans, next_cursor) =
+            materialized_spans_step(lazy_ranges, cursor, disk_size, VERIFY_DAX_SCAN_BUDGET);
+        cursor = next_cursor;
+        for span in spans {
+            if abort.load(Ordering::Acquire) {
+                return Err("DAX verification aborted".to_owned());
             }
-            if committed_buf.len() < len {
-                committed_buf.resize(len, 0);
+            let found = pagemap::private_runs(&pagemap, base + span.start, base + span.end)
+                .map_err(|err| format!("scanning disk private pages: {err}"))?;
+            for r in found {
+                let start = (r.start - base).min(disk_size);
+                let end = (r.end - base).min(disk_size);
+                if start >= end {
+                    continue;
+                }
+                report.scanned_private_pages =
+                    report.scanned_private_pages.saturating_add((end - start) / ps);
+                let mut off = start;
+                while off < end {
+                    if abort.load(Ordering::Acquire) {
+                        return Err("DAX verification aborted".to_owned());
+                    }
+                    let len = (end - off).min(RECLAIM_VERIFY_CHUNK) as usize;
+                    if live_buf.len() < len {
+                        live_buf.resize(len, 0);
+                    }
+                    if committed_buf.len() < len {
+                        committed_buf.resize(len, 0);
+                    }
+                    peer.read(base + off, &mut live_buf[..len])
+                        .map_err(|err| format!("reading live DAX window at {off:#x}: {err}"))?;
+                    let read = blocks
+                        .read_no_fill(off, &mut committed_buf[..len])
+                        .map_err(|err| format!("reading committed disk at {off:#x}: {err:#}"))?;
+                    if read != len {
+                        return Err(format!(
+                            "short committed disk read ({read} of {len} bytes) at {off:#x} \
+                             (disk_size={disk_size:#x})"
+                        ));
+                    }
+                    zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
+                    diff_disk_chunk(off, &live_buf[..len], &committed_buf[..len], ps, &mut report);
+                    off += len as u64;
+                }
             }
-            peer.read(base + off, &mut live_buf[..len])
-                .map_err(|err| format!("reading live DAX window at {off:#x}: {err}"))?;
-            let read = blocks
-                .read_no_fill(off, &mut committed_buf[..len])
-                .map_err(|err| format!("reading committed disk at {off:#x}: {err:#}"))?;
-            if read < len {
-                committed_buf[read..len].fill(0);
-            }
-            zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
-            diff_disk_chunk(off, &live_buf[..len], &committed_buf[..len], ps, &mut report);
-            off += len as u64;
         }
     }
     Ok(report)
@@ -17332,6 +17612,47 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             &mut pending_durable,
                         )
                     }
+                    .map_err(vq_err_string);
+                    // A closed channel means the receiver has gone.
+                    let _ = reply.send(res);
+                    cfg.reply_bell.ring();
+                }
+                VqWorkerCtrl::Drain { reply } => {
+                    need_drain_ring = false;
+                    let res = (|| -> Result<(), VqDetachError> {
+                        loop {
+                            wait_pending_slow(
+                                &mut cfg,
+                                &mut broken_err,
+                                &mut dirty_resp_pages,
+                                &mut dirty_all,
+                                &mut last_resp_page,
+                                &mut pending_durable,
+                                &mut pending_slow,
+                            )?;
+                            drain_ring(
+                                &mut cfg,
+                                &mut broken_err,
+                                &mut dirty_resp_pages,
+                                &mut dirty_all,
+                                &mut last_resp_page,
+                                &mut pending_durable,
+                                &mut pending_slow,
+                            )?;
+                            if pending_slow.is_none() {
+                                break;
+                            }
+                        }
+                        wait_all_durable(
+                            &mut cfg,
+                            &mut broken_err,
+                            &mut dirty_resp_pages,
+                            &mut dirty_all,
+                            &mut last_resp_page,
+                            &mut pending_durable,
+                            &mut cached_vq_bell,
+                        )
+                    })()
                     .map_err(vq_err_string);
                     // A closed channel means the receiver has gone.
                     let _ = reply.send(res);

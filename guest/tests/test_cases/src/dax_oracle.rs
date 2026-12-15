@@ -18,10 +18,14 @@ use anyhow::{Context, bail, ensure};
 use cladefs::cladefsd::control::proto::{
     DaxMismatchSample, VerifyDiskDaxRequest, VerifyDiskDaxResponse,
 };
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const MAX_ORACLE_LINE_BYTES: usize = 4096;
+const ORACLE_BARRIER_READ_TIMEOUT: Duration = Duration::from_secs(600);
+const ORACLE_BARRIER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default AF_VSOCK port used for host-guest DAX oracle barriers.
 pub const ORACLE_PORT: u32 = 5081;
@@ -63,36 +67,29 @@ pub fn format_mismatch_error(
     msg
 }
 
-/// Calls `Cladefsd.VerifyDiskDax` for `cell`. Returns `Ok(None)` on non-Linux hosts or when
-/// `CLADEFS_E2E_HARNESS` is driving a pre-oracle prebuilt daemon that returns `ENOTSUP`/unimplemented.
+/// Calls `Cladefsd.VerifyDiskDax` for `cell`, failing hard if the daemon does not support it or
+/// returns an error (never silently passing an unverified barrier).
 pub fn query_disk_dax(
     cladefsd: &Path,
     cell: cladefs::CellId,
     allow_mismatch: bool,
-) -> anyhow::Result<Option<VerifyDiskDaxResponse>> {
-    if !cfg!(target_os = "linux") {
-        return Ok(None);
-    }
+) -> anyhow::Result<VerifyDiskDaxResponse> {
+    ensure!(
+        cfg!(target_os = "linux"),
+        "VerifyDiskDax oracle requires a Linux host (PAGEMAP_SCAN + process_vm_readv)"
+    );
     let daemon = control(cladefsd)?;
-    match daemon.call(async |client| {
-        client
-            .verify_disk_dax(VerifyDiskDaxRequest {
-                tenant: cell.tenant,
-                cell: cell.id,
-                allow_mismatch,
-            })
-            .await
-    }) {
-        Ok(resp) => Ok(Some(resp)),
-        Err(err)
-            if std::env::var_os("CLADEFS_E2E_HARNESS").is_some()
-                && format!("{err:#}").contains("Unimplemented") =>
-        {
-            eprintln!("dax-oracle: skipping VerifyDiskDax on pre-oracle prebuilt cladefsd: {err:#}");
-            Ok(None)
-        }
-        Err(err) => Err(err.into()),
-    }
+    daemon
+        .call(async |client| {
+            client
+                .verify_disk_dax(VerifyDiskDaxRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    allow_mismatch,
+                })
+                .await
+        })
+        .map_err(Into::into)
 }
 
 /// Verifies that every live private page in `cell`'s `F_DISK` DAX window matches committed
@@ -102,9 +99,7 @@ pub fn assert_clean_disk_dax(
     cell: cladefs::CellId,
     label: &str,
 ) -> anyhow::Result<()> {
-    let Some(resp) = query_disk_dax(cladefsd, cell, false)? else {
-        return Ok(());
-    };
+    let resp = query_disk_dax(cladefsd, cell, false)?;
     if resp.mismatched_pages > 0 {
         bail!("{}", format_mismatch_error(label, cell, &resp));
     }
@@ -151,20 +146,31 @@ pub fn drive_vm_with_oracle(
     accept_timeout: Duration,
 ) -> anyhow::Result<usize> {
     let mut stream = firecracker.accept_within(listener, Some(accept_timeout))?;
+    stream.set_read_timeout(Some(ORACLE_BARRIER_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(ORACLE_BARRIER_WRITE_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut verified_barriers = 0usize;
+    let mut saw_done = false;
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = (&mut reader)
+            .take((MAX_ORACLE_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)
+            .context("reading DAX oracle barrier line from guest")?;
         if n == 0 {
             break;
         }
+        ensure!(
+            n <= MAX_ORACLE_LINE_BYTES && line.ends_with('\n'),
+            "DAX oracle barrier line exceeded {MAX_ORACLE_LINE_BYTES} bytes or missed newline"
+        );
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if trimmed == "done" {
+            saw_done = true;
             let _ = writeln!(stream, "ok");
             let _ = stream.flush();
             break;
@@ -204,9 +210,7 @@ pub fn drive_vm_with_oracle(
                 .with_context(|| format!("parsing committed byte {:?}", parts[3]))?;
             let cell = *cells.first().context("expect-dirty requires at least one disk cell")?;
             let res = with_vm_paused(firecracker, || {
-                let Some(resp) = query_disk_dax(cladefsd, cell, true)? else {
-                    return Ok(());
-                };
+                let resp = query_disk_dax(cladefsd, cell, true)?;
                 ensure!(
                     resp.mismatched_pages > 0,
                     "dax-oracle self-test [{label}] FAILED: oracle missed deliberate untracked \
@@ -248,6 +252,10 @@ pub fn drive_vm_with_oracle(
             bail!("unexpected DAX oracle barrier command from guest: {trimmed:?}");
         }
     }
+    ensure!(
+        saw_done,
+        "guest closed DAX oracle connection without sending `done` (verified_barriers={verified_barriers})"
+    );
     Ok(verified_barriers)
 }
 
