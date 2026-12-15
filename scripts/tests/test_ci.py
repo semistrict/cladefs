@@ -934,6 +934,51 @@ class BazelAction(unittest.TestCase):
             self.assertIn('CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"', text, step.name)
             self.assertIn('CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"', text, step.name)
 
+    def test_freshen_reuses_one_server_and_stops_on_failure(self):
+        # Exercise the actual step without a nested Bazel server. A failed
+        # configuration must survive cleanup and prevent subsequent builds.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "MODULE.bazel").touch()
+            (root / ".hotbed").symlink_to(ROOT / ".hotbed")
+            script = """
+                git() { return 0; }
+                nproc() { echo 16; }
+                bazel() {
+                    echo "call $*"
+                    if [[ $* == *"$FAIL_ON"* ]]; then return 42; fi
+                }
+                source .hotbed/steps/160-bazel-build.sh
+            """
+            for fail_on, code in [("none", 0), ("--config=madsim", 42), ("shutdown", 42)]:
+                with self.subTest(fail_on=fail_on):
+                    result = subprocess.run(
+                        ["bash", "-c", script], cwd=root, capture_output=True, text=True,
+                        env=dict(os.environ, HOTBED_MEMORY_BYTES=str(4 << 30), FAIL_ON=fail_on),
+                    )
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    calls = [line.split()[1:] for line in result.stdout.splitlines()
+                             if line.startswith("call ")]
+                    self.assertEqual(sum("shutdown" in args for args in calls), 1)
+                    self.assertEqual(calls[-1][-1], "shutdown")
+                    startup = calls[-1][:-1]
+                    self.assertTrue(startup)
+                    for args in calls[:-1]:
+                        self.assertEqual(args[:len(startup)], startup)
+                        self.assertIn("--jobs=1", args)
+                    expected = [
+                        ["build", "//vendor:sashiko_opt", "//:release_bins", "//crates/...",
+                         "//go/...", "//guest/tests/...", "//scripts/tests:all"],
+                        ["test", "//specs:placed_parts_tla_test"],
+                        ["build", "--config=madsim", "//:madsim_tests"],
+                        ["build", "--config=sim", "//crates/local_cell:shuttle_test",
+                         "//crates/local_cell:local_cell_sim_test"],
+                    ]
+                    if fail_on == "--config=madsim":
+                        expected.pop()
+                    self.assertEqual([[a for a in args[len(startup):] if not a.startswith("--jobs=")]
+                                      for args in calls[:-1]], expected)
+
     def test_every_linux_bazel_job_links_with_the_actions_lld_alone(self):
         """.bazelrc's Linux exec links (rules_rust's process_wrapper, proc-macros, build scripts)
         take the system's lld, `--host_linkopt=-fuse-ld=lld`: the action every Bazel job runs
