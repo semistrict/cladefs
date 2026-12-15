@@ -1252,10 +1252,33 @@ mod full_ops {
             )));
         }
         let claim = (head.epoch, head.holder);
-        let forking = (child, version, origin, head);
-        let left =
-            fork_version_from(bucket, forking, None, keys, checkpoint, Start::Create, live_token)
-                .await?;
+        // Told made, its child is given up only for its version refused (dropped, its cell deleted
+        // or shredded, another tenant's not shared): never for a check its parent's take, mid-way,
+        // leaves undecided ([`Error::Raced`]), which ends once a take completes it (board 17464).
+        // Waited out as long as it lasts, as a bucket request is tried again until it answers, each
+        // try resuming the fork from what the last one made (the child's head, found its own and
+        // being made, is made from there; its reference created once).
+        let mut raced = 0u32;
+        let left = loop {
+            let forking = (child, version, origin, head.clone());
+            let start = Start::Create;
+            let trying =
+                fork_version_from(bucket, forking, None, keys, checkpoint, start, live_token);
+            match trying.await {
+                Err(Error::Raced) => {
+                    raced = raced.saturating_add(1);
+                    if raced.is_power_of_two() {
+                        log::warn!(
+                            "cladefs: forking version {version:x} to cell {child}: its parent \
+                             {}'s take is mid-way, waited out ({raced} tries)",
+                            origin.parent
+                        );
+                    }
+                    bucket.pause(raced).await;
+                }
+                left => break left?,
+            }
+        };
         let held = left.into_held()?.ok_or(Error::NoCell)?;
         match (held.head.epoch, held.head.holder) == claim {
             true => Ok(held),
