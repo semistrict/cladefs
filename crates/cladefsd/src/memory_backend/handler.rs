@@ -8,8 +8,6 @@
 
 #[cfg(target_os = "linux")]
 use super::guest_memory::{GuestMemory, ProcessMemory};
-#[cfg(target_os = "linux")]
-use super::pagemap;
 use super::peer::Peer;
 #[cfg(target_os = "linux")]
 #[path = "disk_metrics.rs"]
