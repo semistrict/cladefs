@@ -180,6 +180,7 @@ impl Wrote {
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn disk_process(
     dir: &std::path::Path,
+    outage: Duration,
     rate: u64,
     stop: Arc<AtomicBool>,
     wrote: Arc<Wrote>,
@@ -187,6 +188,7 @@ fn disk_process(
     use super::f_disk::{SLOT, SLOTS};
     // Small enough a budget for its private pages that the daemon reclaims them as it writes.
     let mut disk = super::f_disk::Disk::new(dir, 16 << 20);
+    disk.allow_outage(outage);
     wrote.cell.set(disk.cell()).unwrap();
     std::thread::spawn(move || {
         let started = Instant::now();
@@ -341,7 +343,13 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         .collect();
 
     #[cfg(all(target_os = "linux", not(madsim)))]
-    vms.push(disk_process(dir.path(), rate, stop.clone(), wrote[EXTENT_VMS].clone()));
+    vms.push(disk_process(
+        dir.path(),
+        run.mul_f64(failing),
+        rate,
+        stop.clone(),
+        wrote[EXTENT_VMS].clone(),
+    ));
 
     while connections() < VMS {
         std::thread::sleep(Duration::from_millis(10));

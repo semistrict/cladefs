@@ -23,6 +23,7 @@ use std::time::Duration;
 use zerocopy::IntoBytes;
 
 const DEVICE: &str = "disk";
+const REPLY_TIMEOUT: Duration = Duration::from_secs(65);
 /// Two copy chunks per commit, the first eligible for BlockDevice::stage.
 pub(super) const SLOT: usize = 8 << 20;
 pub(super) const SLOTS: usize = 8;
@@ -152,7 +153,7 @@ impl Attachment {
         client
             .guest_stream(false, false, TOKEN, Some(DEVICE), true, false, listener.as_fd())
             .unwrap();
-        let guest = guest_at_within(&port, Duration::from_secs(65)).unwrap();
+        let guest = guest_at_within(&port, REPLY_TIMEOUT).unwrap();
         std::fs::remove_file(port).unwrap();
         Self { guest, client, served }
     }
@@ -216,6 +217,12 @@ impl Disk {
         let path = dir.join("image");
         let attached = Attachment::open(&path);
         Self { path, window, socket, maps, backend, attached }
+    }
+
+    /// An Ordered reply can legitimately wait through the entire scripted outage.
+    /// The cold attachment and all transient tests retain the usual deadline.
+    pub fn allow_outage(&self, outage: Duration) {
+        self.attached.guest.set_read_timeout(Some(REPLY_TIMEOUT + outage)).unwrap();
     }
 
     pub fn cell(&self) -> u64 {
