@@ -181,8 +181,11 @@ TOML
         continue
     fi
     if [ "$RC" -ge 128 ]; then
-        printf 'rewind-sdk 1 always fail cladefsd_signal %s exited with signal rc=%s\n' "$NODE_NAME" "$RC" > /dev/rewind 2>/dev/null || true
-        echo "CLADEFSD_SIGNAL node=${NODE_NAME} rc=${RC}"
+        # Who sent it: the kernel's own word (an OOM kill names its victim and the memory it held).
+        KERN=$(busybox dmesg 2>/dev/null | grep -iE "oom|killed process|out of memory" | tail -n 3 | tr '\n' ' ')
+        printf 'rewind-sdk 1 always fail cladefsd_signal %s exited with signal rc=%s kernel: %s\n' "$NODE_NAME" "$RC" "${KERN:-none}" > /dev/rewind 2>/dev/null || true
+        echo "CLADEFSD_SIGNAL node=${NODE_NAME} rc=${RC} kernel: ${KERN:-none}"
+        busybox dmesg 2>/dev/null | tail -n 40 || true
         exit 1
     fi
 

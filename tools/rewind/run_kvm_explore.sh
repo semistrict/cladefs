@@ -24,10 +24,12 @@
 #   SKIP_ROOTFS_BUILD  1 to reuse an existing rootfs image (default 0)
 #   SANCOV             1 for the SanCov rootfs (--config=rewind-sancov-x86_64; default 0)
 #   EXPLORE_SUITES     suites to run, space or comma separated (default: the chaos client's six)
-#   EXPLORE_BUDGET_S   each suite's --time-budget-s (default 180)
+#   EXPLORE_BUDGET_S   each suite's --time-budget-s: when it stops starting branches (default 600)
 #   EXPLORE_BRANCHES   each suite's --branches (default 2000)
-#   EXPLORE_JOBS       each suite's --jobs (default nproc/2, 1..4)
-#   EXPLORE_WALL_TIMEOUT_S  each branch's --wall-timeout-s (default 90)
+#   EXPLORE_JOBS       each suite's --jobs, a cluster of 4 VMs (~1.4 GiB) each
+#                      (default nproc/4, 1..12)
+#   EXPLORE_WALL_TIMEOUT_S  each branch's --wall-timeout-s (default 300: a branch of today's
+#                      cladefs takes 30-100 s of wall time, more with many beside it)
 #   EXPLORE_EXTRA_ARGS more arguments for explore.py
 set -euo pipefail
 
@@ -56,14 +58,14 @@ SKIP_ROOTFS_BUILD="${SKIP_ROOTFS_BUILD:-0}"
 SANCOV="${SANCOV:-0}"
 
 EXPLORE_SUITES="${EXPLORE_SUITES:-full_chaos multi_vm_density concurrent_control same_path_crash discard_resize uffd_commit_vq}"
-EXPLORE_BUDGET_S="${EXPLORE_BUDGET_S:-180}"
+EXPLORE_BUDGET_S="${EXPLORE_BUDGET_S:-600}"
 EXPLORE_BRANCHES="${EXPLORE_BRANCHES:-2000}"
-EXPLORE_WALL_TIMEOUT_S="${EXPLORE_WALL_TIMEOUT_S:-90}"
+EXPLORE_WALL_TIMEOUT_S="${EXPLORE_WALL_TIMEOUT_S:-300}"
 EXPLORE_EXTRA_ARGS="${EXPLORE_EXTRA_ARGS:-}"
 if [ -z "${EXPLORE_JOBS:-}" ]; then
-    EXPLORE_JOBS=$(( $(nproc) / 2 ))
+    EXPLORE_JOBS=$(( $(nproc) / 4 ))
     [ "$EXPLORE_JOBS" -lt 1 ] && EXPLORE_JOBS=1
-    [ "$EXPLORE_JOBS" -gt 4 ] && EXPLORE_JOBS=4
+    [ "$EXPLORE_JOBS" -gt 12 ] && EXPLORE_JOBS=12
 fi
 
 # 1. RewindVM at REWIND_REV: checkout and release binary, cached by commit.
@@ -184,7 +186,32 @@ else
     echo "=== Reusing $ROOTFS (SKIP_ROOTFS_BUILD=1) ==="
 fi
 
-# 5. Each suite, its report kept.
+# 5. Each suite, its report kept. RewindVM's explore sometimes never returns (board 17626): a
+# suite gets its budget, one branch's wall timeout beyond it, and a margin, then its whole process
+# group (the SDK, its server, the workers) is killed and the suite counted HUNG.
+SUITE_LIMIT_S=$(( EXPLORE_BUDGET_S + EXPLORE_WALL_TIMEOUT_S + 180 ))
+bounded() {
+    local limit="$1" pid watchdog rc fired
+    shift
+    fired="$(mktemp -u)"
+    setsid "$@" &
+    pid=$!
+    # The watchdog has a process group of its own, so that it goes whole when the suite ends first.
+    setsid bash -c 'sleep "$1"; touch "$2"; kill -TERM -- "-$3"; sleep 30; kill -KILL -- "-$3"' \
+        watchdog "$limit" "$fired" "$pid" </dev/null >/dev/null 2>&1 &
+    watchdog=$!
+    wait "$pid"
+    rc=$?
+    kill -KILL -- "-$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    if [ -e "$fired" ]; then
+        rm -f "$fired"
+        kill -KILL -- "-$pid" 2>/dev/null || true
+        echo "=== HUNG: still running after ${limit}s; killed its process group ===" >&2
+        rc=124
+    fi
+    return "$rc"
+}
 read -r -a SUITES <<< "${EXPLORE_SUITES//,/ }"
 EXTRA_ARGS=()
 [ -n "$EXPLORE_EXTRA_ARGS" ] && read -r -a EXTRA_ARGS <<< "$EXPLORE_EXTRA_ARGS"
@@ -194,9 +221,9 @@ for suite in "${SUITES[@]}"; do
     REPORT_PATH="$ARTIFACTS_DIR/kvm-${suite}-report.json"
     rm -f "$REPORT_PATH"
     echo ""
-    echo "=== Suite ${suite} (budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${EXPLORE_JOBS}) ==="
+    echo "=== Suite ${suite} (budget=${EXPLORE_BUDGET_S}s, branches=${EXPLORE_BRANCHES}, jobs=${EXPLORE_JOBS}, limit=${SUITE_LIMIT_S}s) ==="
     set +e
-    "${PYTHON[@]}" -u "$REPO_ROOT/tools/rewind/explore.py" \
+    bounded "$SUITE_LIMIT_S" "${PYTHON[@]}" -u "$REPO_ROOT/tools/rewind/explore.py" \
         --suite "$suite" \
         --rewind-bin "$REWIND_BIN" \
         --kernel "$REWIND_KERNEL" \
@@ -230,7 +257,7 @@ for item in sys.argv[1:]:
     rc = int(rc_str)
     if not os.path.exists(report_path):
         any_failure = True
-        rows.append((suite, "-", "-", f"ERR(rc={rc})") + ("-",) * 6)
+        rows.append((suite, "-", "-", "HUNG" if rc == 124 else f"ERR(rc={rc})") + ("-",) * 6)
         continue
     with open(report_path, encoding="utf-8") as f:
         report = json.load(f)
