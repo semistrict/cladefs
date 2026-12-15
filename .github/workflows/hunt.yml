@@ -204,7 +204,9 @@ jobs:
         run: |
           mkdir -p hunt/fuzz-artifacts fuzz-corpus
           restored=$(find fuzz-corpus -type f | wc -l)
-          targets=$(bazel query "tests(//:$SUITE)" | wc -l)
+          # Its own line, so that a query that fails ends the step (bash -e has no pipefail here).
+          tests=$(bazel query "tests(//:$SUITE)")
+          targets=$(grep -c . <<< "$tests" || true)
           cpus=$(nproc)
           sizes=$(scripts/hunt-scale.py fuzz "$SECS" "$BUDGET" "$targets" "$cpus")
           read -r secs test_timeout <<< "$sizes"

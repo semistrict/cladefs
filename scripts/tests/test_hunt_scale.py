@@ -135,8 +135,11 @@ class Scales(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(SCALE.main(["fuzz", "30", "1800", "18", "4"], {}), 0)
         self.assertEqual(out.getvalue(), f"30 {30 * 4 + SCALE.FUZZ_SLACK_SECS}\n")
-        with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
-            SCALE.main(["fuzz", "30", "1800", "eighteen", "4"], {})
+        # A count that isn't one, or a suite or node of none (a Bazel query that failed): no sizes,
+        # rather than a plan's full seconds for a suite of unknown waves (review 1170).
+        for bad in (["eighteen", "4"], ["0", "4"], ["18", "0"]):
+            with self.assertRaises(SystemExit), redirect_stdout(io.StringIO()):
+                SCALE.main(["fuzz", "30", "1800", *bad], {})
 
     def test_the_plan_is_an_output_and_the_summary_a_table(self):
         with tempfile.TemporaryDirectory() as directory:

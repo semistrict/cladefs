@@ -167,8 +167,10 @@ def fuzz_run(secs, budget, targets, cpus):
     target's harnesses one after another. Each harness the plan's `secs`, or fewer, so that every
     wave fits the plan's `budget` (review 1167); and no target past the time its harnesses take, and
     some, so that a hang shows as Bazel's TIMEOUT within the job's time, not its end unsaid."""
-    waves = -(-targets // max(cpus, 1))
-    each = max(1, min(secs, budget // (max(waves, 1) * MOST_HARNESSES)))
+    if targets < 1 or cpus < 1:
+        raise ValueError(f"{targets} targets on {cpus} CPUs: a suite of none, or a node of none")
+    waves = -(-targets // cpus)
+    each = max(1, min(secs, budget // (waves * MOST_HARNESSES)))
     return each, each * MOST_HARNESSES + FUZZ_SLACK_SECS
 
 
@@ -194,9 +196,10 @@ def main(argv, environ=os.environ):
     if argv[:1] == ["fuzz"]:
         try:
             secs, budget, targets, cpus = (int(arg) for arg in argv[1:])
-        except ValueError:
-            sys.exit("hunt-scale: fuzz SECS BUDGET TARGETS CPUS, each a number")
-        print(*fuzz_run(secs, budget, targets, cpus))
+            sizes = fuzz_run(secs, budget, targets, cpus)
+        except ValueError as err:
+            sys.exit(f"hunt-scale: fuzz SECS BUDGET TARGETS CPUS: {err}")
+        print(*sizes)
         return 0
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--scale", default="", help=f"one of {', '.join(SCALES)}")
