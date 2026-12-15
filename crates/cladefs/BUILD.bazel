@@ -144,7 +144,8 @@ cladefs_rust_binary(
 
 cladefs_rust_binary(
     name = "cladefsctl",
-    srcs = ["src/bin/cladefsctl.rs"],
+    srcs = glob(["src/bin/cladefsctl/*.rs"]),
+    crate_root = "src/bin/cladefsctl/main.rs",
     aliases = _CLADEFS_ALIASES,
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _PROD_BIN_DEPS,
@@ -171,7 +172,8 @@ cladefs_rust_binary(
 
 cladefs_rust_binary(
     name = "cladefsctl_for_test",
-    srcs = ["src/bin/cladefsctl.rs"],
+    srcs = glob(["src/bin/cladefsctl/*.rs"]),
+    crate_root = "src/bin/cladefsctl/main.rs",
     aliases = _CLADEFS_ALIASES,
     crate_features = ["failpoints", "testing", "tests-kms"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
