@@ -35,8 +35,8 @@ pub use dax::{
 pub use shm::{ShmBacking, ShmSlotLease, ShmSlotPool};
 pub use vsock::VsockStream;
 pub use w2c::{
-    SandboxMode, W2cDaxBacking, W2cDaxProcessConfig, W2cDiskSpec, W2cProcessConfig,
-    W2cProcessVm, is_native_executable_magic, is_native_w2c_binary, is_process_already_sandboxed,
+    SandboxMode, W2cDaxBacking, W2cDaxProcessConfig, W2cDiskSpec, W2cProcessConfig, W2cProcessVm,
+    is_native_executable_magic, is_native_w2c_binary, is_process_already_sandboxed,
 };
 pub use w2c_lib::{W2cLibConfig, W2cLibVm};
 pub use wasi::ConsoleSink;
