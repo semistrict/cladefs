@@ -92,7 +92,11 @@ use lookahead::*;
 use persist::*;
 use ranges::*;
 use reclaim::*;
+// On macOS only the tests name verify's checks, and only the Linux commit path names what
+// vq_decode doesn't re-export below.
+#[cfg(any(target_os = "linux", test))]
 use verify::*;
+#[cfg(target_os = "linux")]
 use vq_decode::*;
 #[cfg(target_os = "linux")]
 use vq_worker::*;
