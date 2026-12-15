@@ -341,6 +341,28 @@ pub async fn format_for_host(bucket: &impl Bucket, ratchet: &Ratchet) -> Result<
     Ok(gates)
 }
 
+/// What a daemon's boot reads of its home `bucket`'s gates before it has checked the bucket is
+/// its own (board 17383, review 1153): installed into `ratchet`, writing nothing but an empty
+/// bucket's, formatted before anything else lands in it (board 16149). Returns whether they are
+/// in its metadata already; if not, [`format_for_host`] moves them there once the boot has checked
+/// the bucket.
+pub async fn load_or_format_empty(bucket: &impl Bucket, ratchet: &Ratchet) -> Result<bool, Error> {
+    match found(bucket).await? {
+        Found::Stored(stored) => {
+            ratchet.load(stored.gates())?;
+            Ok(matches!(stored, Stored::Metadata(..)))
+        }
+        Found::PreRatchet => {
+            ratchet.load(pre_ratchet_gates())?;
+            Ok(false)
+        }
+        Found::Empty => {
+            format_for_host(bucket, ratchet).await?;
+            Ok(true)
+        }
+    }
+}
+
 /// Single-shot version of [`load_for_host`] for reaching another bucket in a multi-bucket
 /// registry (`Registered::reach`, board 15151): asks once (never retrying an unreachable bucket
 /// forever, board 5528), rejects future-ratcheted buckets with `Error::Gates`, and pins

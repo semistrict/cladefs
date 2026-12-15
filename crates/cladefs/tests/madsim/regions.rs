@@ -408,6 +408,9 @@ struct Older {
     gates: Option<formats::Gates>,
     /// What its hosts keep.
     kept: Kept,
+    /// Whether its hosts are configured with the next region's KMS, not the one its registry entry
+    /// records: hosts of another cluster pointed at its bucket by mistake, which refuse to boot.
+    foreign_kms: bool,
 }
 
 impl Regions {
@@ -496,12 +499,14 @@ impl Regions {
         let nodes = (1..=hosts)
             .map(|host| {
                 let region = region_of(host);
-                let kept = older(region).map_or(Kept::NONE, |older| older.kept);
+                let (kept, foreign) = older(region)
+                    .map_or((Kept::NONE, false), |older| (older.kept, older.foreign_kms));
                 let kms = &kmses[usize::from(region) - 1];
+                let kms_of = if foreign { region % count + 1 } else { region };
                 let root = Path::new(ROOTS).join(format!("host{host}"));
                 let home = Home::At {
                     url: url_of(region),
-                    kms_url: Some(own_kms[usize::from(region) - 1].clone()),
+                    kms_url: Some(own_kms[usize::from(kms_of) - 1].clone()),
                     allow_local: kms.local[usize::from((host - 1) % HOSTS_EACH)],
                     peer_address: Some(peer(host).to_string()),
                     peers: peers.clone(),
@@ -2111,15 +2116,20 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
     use madsim::rand::Rng as _;
     let older = |region| {
         Some(match region {
-            1 => Older { gates: None, kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest) },
-            _ => Older { gates: Some(Gates::oldest()), kept: Kept::NONE },
+            1 => Older {
+                gates: None,
+                kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
+                foreign_kms: false,
+            },
+            _ => Older { gates: Some(Gates::oldest()), kept: Kept::NONE, foreign_kms: false },
         })
     };
     let world = Regions::boot_older(vec![Kms::trusting(); 2], ODDS, older).await;
     let operator = world.seen().into_iter().map(|seen| {
         let mut rng = madsim::rand::thread_rng();
         let after = Duration::from_millis(rng.gen_range(0..2000));
-        let storage = rng.gen_range(OLDEST_STORAGE + 1..=CURRENT_STORAGE);
+        // Below the latest, so that only region 1's hosts bring a bucket to it (review 1153).
+        let storage = rng.gen_range(OLDEST_STORAGE + 1..CURRENT_STORAGE);
         async move {
             madsim::time::sleep(after).await;
             match gates::ratchet(&*seen, Some(storage), None).await {
@@ -2189,4 +2199,41 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
     })
     .await
     .expect("region 1's hosts never wrote the latest to both buckets");
+}
+
+/// Review 1153: a host's boot writes nothing of its home bucket's gates until it has checked the
+/// bucket is its own. Region 1's bucket keeps its gates in `formats` v1, as a build before
+/// `metadata.json` left it; its hosts boot under `[bucket] ratchet = "latest"`, configured with
+/// region 2's KMS, not the one region 1's registry entry records, as hosts of another cluster
+/// pointed at it by mistake are: each boot is refused, again and again, and the bucket stays as it
+/// was, its `formats` v1, no `metadata.json`, for the hosts and collectors whose bucket it is.
+#[madsim::test]
+async fn a_boot_refused_leaves_its_buckets_gates_as_they_were() {
+    use cladefs_core::config::RatchetPolicy;
+    let gated = formats::Gates::oldest();
+    let older = |region| {
+        (region == 1).then_some(Older {
+            gates: Some(gated),
+            kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
+            foreign_kms: true,
+        })
+    };
+    let world = Regions::boot_older(vec![Kms::trusting(); 2], Odds::NONE, older).await;
+    // Long enough for each of region 1's hosts to boot, be refused and start again several times
+    // (`node_local::exit_and_restart`, 1 to 10 s apart).
+    madsim::time::sleep(Duration::from_secs(60)).await;
+    let seen = &world.region(1).seen;
+    let formats = bucket_cell::Bucket::get(&**seen, layout::FORMATS).await.unwrap();
+    let as_left =
+        format!("cladefs format 1\nstorage {}\nfxfs {}\n", gated.storage, gated.removed_fxfs);
+    assert_eq!(String::from_utf8_lossy(&formats.bytes), as_left, "its `formats` was written");
+    let metadata = bucket_cell::Bucket::get(&**seen, layout::METADATA).await;
+    assert!(
+        matches!(metadata, Err(bucket_cell::bucket::Error::NotFound)),
+        "its `metadata.json` was written: {metadata:?}"
+    );
+    for host in hosts_of(1) {
+        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
+        assert!(!serving, "host {host} booted under a KMS its bucket doesn't record");
+    }
 }

@@ -702,10 +702,11 @@ impl CasConfig {
             ));
         }
         // What cladefs keeps at the bucket's root (`bucket_cell::layout`): its tenants' cells, its
-        // buckets' record, its events, its gates, its identity, its object IDs' blocks, and its
+        // buckets' record, its events, its gates (`formats`, `metadata.json`), its identity, its object IDs' blocks, and its
         // ephemeral cells' references.
         let first = prefix.split('/').next().unwrap_or_default();
-        let ours = ["tenants", "buckets", "events", "formats", "identity", "objectid"];
+        let ours =
+            ["tenants", "buckets", "events", "formats", "metadata.json", "identity", "objectid"];
         if ours.contains(&first) || first.starts_with("ephemeral") {
             return Err(format!("cas.prefix {prefix:?}: cladefs's own objects are under {first}/"));
         }
