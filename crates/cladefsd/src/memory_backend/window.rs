@@ -665,6 +665,7 @@ impl Windows {
         let (send, requests) = mpsc::channel();
         let window = Window::new(
             HashMap::from([(device.to_owned(), size)]),
+            crate::daemon::Daemon::process().runtime().handle().clone(),
             send,
             Default::default(),
             Arc::new(Bell::new().unwrap()),

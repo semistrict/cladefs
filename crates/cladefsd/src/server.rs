@@ -3622,6 +3622,11 @@ impl Connection {
                 })
             }
             Request::Window { size, copying, .. } => {
+                // Version disks can only map the VM's registered pmem window.
+                #[cfg(not(madsim))]
+                if self.disk_version.get().is_some() {
+                    return Err(Errno::ENOTSUP);
+                }
                 if *copying {
                     return Err(Errno::EROFS);
                 }
@@ -3920,8 +3925,8 @@ impl Connection {
                     return Err(Errno::EINVAL);
                 }
                 let capacity = reader.info()?.capacity;
+                let owner = Tenant::for_version(self.daemon(), reader.clone())?;
                 let view = reader.open_view()?;
-                let owner = Tenant::for_version(self.daemon(), reader)?;
                 self.disk_version.set(owner).map_err(|_| Errno::EEXIST)?;
                 opening.opened_read_only(Arc::new(view));
                 // Build-ID telemetry is advisory.

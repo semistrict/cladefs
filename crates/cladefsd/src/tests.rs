@@ -852,7 +852,7 @@ mod surfaces;
 
 mod vsock;
 
-/// The mount's source is still the last reader when the writer disappears.
+/// A VM still holds the shared reader after the writer and mount disappear.
 /// A local cell hold alone cannot keep the collector from deleting its data.
 #[test]
 fn named_reader_survives_drop_and_collection() {
@@ -895,6 +895,23 @@ fn named_reader_survives_drop_and_collection() {
         let (a, served_a) = open(scoped.clone(), Opening::DiskVersion(version));
         let (b, served_b) = open(default_tenant().unwrap(), Opening::DiskVersion(version));
         let (a, b) = (a.unwrap(), b.unwrap());
+        #[cfg(target_os = "linux")]
+        let window = {
+            use std::os::fd::AsFd;
+            let window = scoped.memory_windows().test_disk("disk", 1 << 24);
+            let listener = UnixListener::bind(root.join("guest")).unwrap();
+            a.guest_stream(
+                false,
+                false,
+                stream::TOKEN,
+                Some("disk"),
+                true,
+                false,
+                listener.as_fd(),
+            )
+            .unwrap();
+            window
+        };
         assert_eq!(a.commit(None), Err(Errno::EROFS));
         assert_eq!(write(&b, extent, 0, &data), Err(Errno::EROFS));
         cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();
@@ -909,6 +926,8 @@ fn named_reader_survives_drop_and_collection() {
         assert_eq!(read(&a, extent, 0, BLOCK).unwrap(), data);
         drop(a);
         served_a.join().unwrap();
+        #[cfg(target_os = "linux")]
+        window.join().unwrap();
         let mut got = vec![0; BLOCK];
         reader.read_uncached(extent, 0, &mut got).await.unwrap();
         assert_eq!(got, data);

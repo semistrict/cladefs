@@ -128,6 +128,10 @@ fn is_writeback(cache: &CacheType) -> bool {
 impl Config {
     /// A named disk version never creates a cell or follows its writer.
     pub fn disk_version(&self) -> Result<Option<(&str, u64)>, ConfigError> {
+        // Absolute host paths are ordinary directories, including any '@' in their names.
+        if std::path::Path::new(&self.path_on_host).is_absolute() {
+            return Ok(None);
+        }
         let Some((cell, raw)) = self.path_on_host.rsplit_once('@') else {
             return Ok(None);
         };
