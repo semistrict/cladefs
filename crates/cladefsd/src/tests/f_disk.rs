@@ -218,6 +218,10 @@ impl Disk {
         Self { path, window, socket, maps, backend, attached }
     }
 
+    pub fn cell(&self) -> u64 {
+        self.attached.client.cell()
+    }
+
     pub fn reclaimed(&self) -> usize {
         self.window.lazy.load(Ordering::Relaxed)
     }

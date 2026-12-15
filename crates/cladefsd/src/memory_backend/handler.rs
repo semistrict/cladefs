@@ -377,6 +377,18 @@ const MAX_QUEUED_DISK_COMMIT_BYTES: usize = 32 << 20;
 #[cfg(target_os = "linux")]
 const MAX_QUEUED_DISK_COMMITS: usize = 256;
 
+/// Local disk / allotment headroom safety margin required before acknowledging an `F_DISK`
+/// `Ordered` commit asynchronously (board 17396, board 17452). Below this margin (or under host
+/// disk pressure), `Ordered` commits flush synchronously so any `ENOSPC` is returned directly to
+/// the guest rather than silently rolling back previously acknowledged commits.
+#[cfg(target_os = "linux")]
+const DISK_COMMIT_HEADROOM_MARGIN: u64 = (2 * MAX_QUEUED_DISK_COMMIT_BYTES) as u64;
+
+/// Backoff before retrying an already-acknowledged async `F_DISK` flush batch after a transient
+/// `ENOSPC` while un-uploaded local WAL segments are draining to object storage.
+#[cfg(target_os = "linux")]
+const DISK_ENOSPC_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// Maximum time the async flush worker lingers from the oldest queued `Ordered` commit to coalesce
 /// consecutive guest fsyncs into one `BlockDevice::flush()` before flushing anyway (board 15519;
 /// stays well inside `doc-12`'s 50 ms `local_lag` budget and is bypassed immediately on any
@@ -3850,7 +3862,26 @@ impl Vm {
             }
         };
         let total_bytes: u64 = runs.iter().map(|r| r.end - r.start).fold(0u64, u64::saturating_add);
-        let can_async = disk_commit_can_async(is_guest_runs, sync, waits_for_durable, budget);
+        let within_lag = match blocks.cell().is_within_lag() {
+            Ok(within) => within,
+            Err(errno) => {
+                self.commit_runs_buf = runs;
+                if let Some(disk) = self.regions[index].disk_mut() {
+                    disk.dirty.extend(dirty);
+                }
+                return Ok(Err(errno));
+            }
+        };
+        let headroom_tight =
+            blocks.cell().disk_headroom_tight(total_bytes, DISK_COMMIT_HEADROOM_MARGIN);
+        let can_async = disk_commit_can_async(
+            is_guest_runs,
+            sync,
+            waits_for_durable,
+            budget,
+            headroom_tight,
+            within_lag,
+        );
         if can_async {
             if runs.is_empty() && pending_discards.is_empty() {
                 self.commit_runs_buf = runs;
@@ -4044,7 +4075,7 @@ impl Vm {
             return Ok(Err(Errno::EIO));
         }
         let done = self.run_copy_task(CopyTask::SyncCommit {
-            blocks,
+            blocks: blocks.clone(),
             base,
             runs,
             discards: pending_discards,
@@ -4055,7 +4086,7 @@ impl Vm {
             Some((_, _)) => {
                 unreachable!("sync commit task returned unexpected outcome")
             }
-            None => (Err(anyhow::anyhow!("disk commit task panicked")), Vec::new()),
+            None => (Err((anyhow::anyhow!("disk commit task panicked"), false)), Vec::new()),
         };
         self.commit_runs_buf = returned_runs;
         let Some(disk) = self.regions[index].disk_mut() else {
@@ -4073,10 +4104,21 @@ impl Vm {
                 // reply path on `Vm::run` (board 16619).
                 disk.private_budget_pages == 0
             }
-            Err(err) => {
+            Err((err, rollback_ok)) => {
+                let errno = disk_commit_errno(&err);
+                let recoverable =
+                    rollback_ok && !blocks.is_failed() && blocks.cell().halted().is_none();
                 disk.monitor.failed(disk.id, err);
-                disk.failed = true;
-                return Ok(Err(Errno::EIO));
+                if recoverable {
+                    // Board 17396: this synchronous commit was never acknowledged and
+                    // `BlockDevice::abort_staged` cleanly restored the last committed root.
+                    // Restore WP-tracked dirty pages (and keep `pending_discards`) and return the
+                    // exact errno (`ENOSPC` stays `ENOSPC`) without permanently killing the disk.
+                    disk.dirty.extend(dirty);
+                } else {
+                    disk.failed = true;
+                }
+                return Ok(Err(errno));
             }
         };
         if eager_reclaim {
@@ -4327,9 +4369,10 @@ impl Vm {
         let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
             return Ok(());
         };
-        if self.committer.is_none() {
+        let Some(shared) = self.committer.as_ref().map(|w| w.flush.clone()) else {
             return Ok(());
-        }
+        };
+        let _bypass = shared.enter_drain_lag_bypass();
         self.wait_for_flush_condition(|s| {
             s.in_flight != Some(disk_id)
                 && !s.unflushed_group.contains_key(&disk_id)
@@ -4347,9 +4390,10 @@ impl Vm {
         let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
             return Ok(());
         };
-        if self.committer.is_none() {
+        let Some(shared) = self.committer.as_ref().map(|w| w.flush.clone()) else {
             return Ok(());
-        }
+        };
+        let _bypass = shared.enter_drain_lag_bypass();
         self.wait_for_flush_condition(|s| {
             s.in_flight != Some(disk_id) && !s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id)
         })?;
@@ -4368,6 +4412,7 @@ impl Vm {
             return Ok(());
         };
         let shared = worker.flush.clone();
+        let _bypass = shared.enter_drain_lag_bypass();
         wait_for_flush_with(
             &shared,
             |s| {
@@ -4384,9 +4429,10 @@ impl Vm {
     /// `userfaultfd` faults) and harvests their outcomes.
     #[cfg(target_os = "linux")]
     fn drain_all_disks(&mut self) -> Result<(), String> {
-        if self.committer.is_none() {
+        let Some(shared) = self.committer.as_ref().map(|w| w.flush.clone()) else {
             return Ok(());
-        }
+        };
+        let _bypass = shared.enter_drain_lag_bypass();
         self.wait_for_flush_condition(|s| {
             s.in_flight.is_none() && s.unflushed_group.is_empty() && s.queue.is_empty()
         })?;
@@ -7477,6 +7523,7 @@ impl Vm {
         let reply_bell = Arc::new(Bell::new().map_err(|err| format!("VQ reply bell: {err}"))?);
         let slow_reply_bell =
             Arc::new(Bell::new().map_err(|err| format!("VQ slow reply bell: {err}"))?);
+        let lag_bell = Arc::new(Bell::new().map_err(|err| format!("VQ lag bell: {err}"))?);
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
         let bound_disk_id = initial_state.as_ref().map(|s| s.disk_id);
         let mut initial_reclaim_protected = self
@@ -7524,6 +7571,7 @@ impl Vm {
             ctrl_bell: ctrl_bell.clone(),
             reply_bell: reply_bell.clone(),
             slow_reply_bell,
+            lag_bell,
             vm_bell: self.bell.clone(),
             vq_slow_tx: self.vq_slow_tx.clone(),
             fast_path: fast_path.clone(),
@@ -13234,7 +13282,96 @@ struct ReclaimVerified {
 #[cfg(target_os = "linux")]
 enum CopyOutcome {
     Snapshot(Result<(Vec<(u64, usize)>, Vec<u8>, u64), String>),
-    Sync(anyhow::Result<DiskStats>),
+    /// Synchronous `commit_runs` result; on error, the boolean reports whether
+    /// `BlockDevice::abort_staged()` cleanly restored the last committed root.
+    Sync(Result<DiskStats, (anyhow::Error, bool)>),
+}
+
+/// Extracts the most specific POSIX errno from an `F_DISK` commit error chain so `ENOSPC` stays
+/// `ENOSPC` rather than collapsing to `EIO` (board 17396).
+#[cfg(target_os = "linux")]
+fn disk_commit_errno(err: &anyhow::Error) -> Errno {
+    for cause in err.chain() {
+        if let Some(&errno) = cause.downcast_ref::<Errno>() {
+            return errno;
+        }
+        if cause.downcast_ref::<local_cell::footprint::DiskFull>().is_some() {
+            return Errno::ENOSPC;
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && let Some(raw) = io_err.raw_os_error()
+        {
+            if raw == libc::ENOSPC {
+                return Errno::ENOSPC;
+            }
+            if raw == libc::EIO {
+                return Errno::EIO;
+            }
+        }
+    }
+    Errno::EIO
+}
+
+/// Hooks used by [`FlushDriverImpl`] to enforce upload-lag backpressure off the shared
+/// [`DiskFlushPool`] threads and recover transient `ENOSPC` while un-uploaded segments drain.
+#[cfg(target_os = "linux")]
+trait FlushTarget: Send + Sync + 'static {
+    fn is_within_lag(&self) -> bool {
+        true
+    }
+    fn spawn_lag_wait(
+        &self,
+        _wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<tokio::task::AbortHandle> {
+        None
+    }
+    fn can_retry_enospc(&self) -> bool {
+        false
+    }
+    fn urge_upload(&self) {}
+}
+
+#[cfg(target_os = "linux")]
+impl FlushTarget for () {}
+
+#[cfg(target_os = "linux")]
+impl FlushTarget for CellBlocks {
+    fn is_within_lag(&self) -> bool {
+        // Terminal uploader errors return `true` so `flush_queued_batch` runs and surfaces them.
+        self.cell().is_within_lag().unwrap_or(true)
+    }
+
+    fn spawn_lag_wait(
+        &self,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<tokio::task::AbortHandle> {
+        let cell = self.cell().clone();
+        let handle = self.async_cell().runtime.spawn(async move {
+            // Wake the driver whether lag cleared or the uploader failed terminally.
+            let _ = cell.within_lag().await;
+            wake();
+        });
+        Some(handle.abort_handle())
+    }
+
+    fn can_retry_enospc(&self) -> bool {
+        // Retry only when the block device and cell are healthy and un-uploaded local segments
+        // exist whose upload can free local disk space.
+        !self.is_failed()
+            && self.cell().halted().is_none()
+            && matches!(
+                (self.cell().committed(), self.cell().upload_status()),
+                (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.uploaded < last
+            )
+            && self.cell().is_within_lag().is_ok()
+    }
+
+    fn urge_upload(&self) {
+        if let Some(disk) = self.cell().disk_footprint().upgrade().and_then(|fp| fp.disk().cloned())
+        {
+            disk.urge();
+        }
+    }
 }
 
 /// One guest `Ordered` commit (or one bounded chunk of a large `Ordered` commit) whose dirty pages
@@ -13378,6 +13515,14 @@ struct FlushState<B = CellBlocks> {
     scheduled_ready: bool,
     delayed_deadline: Option<Instant>,
     idle_shrink_at: Option<Instant>,
+    /// Active explicit drains (`drain_disk` / `detach_disk`) that bypass non-blocking lag deferral
+    /// so teardown and `COMMIT_UPLOADED` barriers never stall behind a parked `FlushDriver`.
+    bypass_lag_wait: usize,
+    /// True while an async upload-lag waiter task is armed to reschedule this driver.
+    lag_waiting: bool,
+    /// Handle to abort any armed async upload-lag waiter on drain, forget, close, or drop so no
+    /// `Arc<OpenCell>` reference outlives detach.
+    lag_wait_abort: Option<tokio::task::AbortHandle>,
     closed: bool,
     panicked: bool,
 }
@@ -13412,9 +13557,34 @@ impl<B> Default for FlushState<B> {
             scheduled_ready: false,
             delayed_deadline: None,
             idle_shrink_at: None,
+            bypass_lag_wait: 0,
+            lag_waiting: false,
+            lag_wait_abort: None,
             closed: false,
             panicked: false,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<B> Drop for FlushState<B> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.lag_wait_abort.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct DrainLagBypassGuard<'a, B = CellBlocks> {
+    shared: &'a FlushShared<B>,
+}
+
+#[cfg(target_os = "linux")]
+impl<B> Drop for DrainLagBypassGuard<'_, B> {
+    fn drop(&mut self) {
+        let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.bypass_lag_wait = s.bypass_lag_wait.saturating_sub(1);
     }
 }
 
@@ -13510,6 +13680,20 @@ impl<B> FlushShared<B> {
         }
         self.notify_pool();
         UrgentFlushGuard { shared: self }
+    }
+
+    fn enter_drain_lag_bypass(&self) -> DrainLagBypassGuard<'_, B> {
+        {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.bypass_lag_wait += 1;
+            s.lag_waiting = false;
+            if let Some(handle) = s.lag_wait_abort.take() {
+                handle.abort();
+            }
+            self.condvar.notify_all();
+        }
+        self.notify_pool();
+        DrainLagBypassGuard { shared: self }
     }
 
     fn take_buf(&self, min_cap: usize) -> Vec<u8> {
@@ -13890,19 +14074,22 @@ impl<B> FlushState<B> {
     fn pop_target_batch(
         &mut self,
         batch: &mut Vec<QueuedCommit<B>>,
+        batch_meta: &mut Vec<(Instant, u64, bool)>,
     ) -> Option<(u64, usize, u64, bool)> {
         let (front, since, _, _) = self.queue.front()?;
         self.in_flight_since = *since;
         let target = front.disk_id;
         if front.abort_staged {
-            let (item, _, seq, urgent) = self.queue.pop_front().expect("checked front");
+            let (item, enqueued_at, seq, urgent) = self.queue.pop_front().expect("checked front");
             let len = item.bytes.len();
             self.queued_bytes = self.queued_bytes.saturating_sub(len);
             if urgent {
                 self.urgent_queued = self.urgent_queued.saturating_sub(1);
             }
             batch.clear();
+            batch_meta.clear();
             batch.push(item);
+            batch_meta.push((enqueued_at, seq, urgent));
             return Some((target, len, seq, urgent));
         }
         let abort_pos = self
@@ -13921,6 +14108,7 @@ impl<B> FlushState<B> {
             .map(|(i, _)| i);
         let take_limit = last_flush_pos.map_or(scan_end, |p| p + 1);
         batch.clear();
+        batch_meta.clear();
         let mut batch_bytes = 0usize;
         let mut max_seq = 0u64;
         let mut had_urgent = false;
@@ -13939,6 +14127,7 @@ impl<B> FlushState<B> {
                 batch_bytes = batch_bytes.saturating_add(len);
                 max_seq = max_seq.max(seq);
                 batch.push(item);
+                batch_meta.push((enqueued_at, seq, urgent));
             } else {
                 kept.push_back((item, enqueued_at, seq, urgent));
             }
@@ -14760,13 +14949,16 @@ struct FlushDriverImpl<B, FF> {
 #[cfg(target_os = "linux")]
 impl<B, FF> FlushDriverImpl<B, FF>
 where
-    B: Send + 'static,
+    B: FlushTarget,
     FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
 {
     fn schedule(self: &Arc<Self>) {
         let action = {
             let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             if s.panicked || s.worker_active {
+                return;
+            }
+            if s.lag_waiting && !s.closed && s.bypass_lag_wait == 0 {
                 return;
             }
             let now = Instant::now();
@@ -14826,7 +15018,7 @@ where
 #[cfg(target_os = "linux")]
 impl<B, FF> FlushDriver for FlushDriverImpl<B, FF>
 where
-    B: Send + 'static,
+    B: FlushTarget,
     FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
 {
     fn drive(self: Arc<Self>, coalesce_buf: &mut Vec<u8>) {
@@ -14842,6 +15034,7 @@ where
             s.worker_active = true;
         }
         let mut batch: Vec<QueuedCommit<B>> = Vec::new();
+        let mut batch_meta: Vec<(Instant, u64, bool)> = Vec::new();
         let mut next_delay: Option<Instant> = None;
         loop {
             let (disk_id, max_seq, had_urgent, batch_flushes, batch_aborts) = {
@@ -14856,6 +15049,7 @@ where
                         // rollback using the saved `blocks` handle (review 858 #5014).
                         let group = s.unflushed_group.remove(&target).expect("key existed");
                         batch.clear();
+                        batch_meta.clear();
                         batch.push(QueuedCommit {
                             disk_id: target,
                             blocks: group.blocks,
@@ -14897,8 +15091,43 @@ where
                         self.shared.condvar.notify_all();
                         break;
                     }
+                    // Board 17452 / 17396: enforce upload-lag / local-disk-pressure backpressure
+                    // before staging or flushing a batch without pinning a shared `DiskFlushPool`
+                    // thread. Skip when closing or explicitly draining (`detach_disk` / `sync`).
+                    if !s.closed
+                        && s.bypass_lag_wait == 0
+                        && let Some((front, _, _, _)) = s.queue.front()
+                        && !front.abort_staged
+                        && !s.failed_disks.contains(&front.disk_id)
+                        && !front.blocks.is_within_lag()
+                    {
+                        let weak = Arc::downgrade(&self);
+                        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                            if let Some(driver) = weak.upgrade() {
+                                {
+                                    let mut st = driver
+                                        .shared
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    st.lag_waiting = false;
+                                    st.lag_wait_abort = None;
+                                }
+                                driver.schedule();
+                            }
+                        });
+                        if let Some(abort) = front.blocks.spawn_lag_wait(wake) {
+                            if let Some(old) = s.lag_wait_abort.replace(abort) {
+                                old.abort();
+                            }
+                            s.lag_waiting = true;
+                            s.worker_active = false;
+                            self.shared.condvar.notify_all();
+                            break;
+                        }
+                    }
                     let Some((target, mut batch_bytes, max_seq, had_urgent)) =
-                        s.pop_target_batch(&mut batch)
+                        s.pop_target_batch(&mut batch, &mut batch_meta)
                     else {
                         s.worker_active = false;
                         self.shared.condvar.notify_all();
@@ -14995,7 +15224,108 @@ where
             let flush_elapsed = flush_started.elapsed();
             match res {
                 Ok(res) => {
-                    let res = res.map_err(|err| self.shared.record_failure(disk_id, err));
+                    // Board 17396: if an already-acknowledged self-contained async batch hits a
+                    // transient `ENOSPC` while un-uploaded local segments exist (whose upload will
+                    // free local disk space), urge uploads and re-queue the batch instead of
+                    // dropping acknowledged commits and permanently killing the disk.
+                    if let Err(err) = res {
+                        let retry = {
+                            let mut s =
+                                self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            let can_retry = !batch_aborts
+                                && !s.closed
+                                && !s.failed_disks.contains(&disk_id)
+                                && !s.unflushed_group.contains_key(&disk_id)
+                                && batch.len() == batch_meta.len()
+                                && disk_commit_errno(&err) == Errno::ENOSPC
+                                && batch.first().is_some_and(|item| item.blocks.can_retry_enospc());
+                            if can_retry {
+                                batch[0].blocks.urge_upload();
+                                s.in_flight = None;
+                                s.in_flight_flushes = false;
+                                s.in_flight_bytes = 0;
+                                s.in_flight_ranges.clear();
+                                s.in_flight_discard_ops.clear();
+                                let mut re_queued = std::collections::VecDeque::with_capacity(
+                                    batch.len() + s.queue.len(),
+                                );
+                                for (item, (enqueued_at, seq, urgent)) in
+                                    batch.drain(..).zip(batch_meta.drain(..))
+                                {
+                                    s.queued_bytes =
+                                        s.queued_bytes.saturating_add(item.bytes.len());
+                                    if urgent {
+                                        s.urgent_queued = s.urgent_queued.saturating_add(1);
+                                    }
+                                    re_queued.push_back((item, enqueued_at, seq, urgent));
+                                }
+                                re_queued.append(&mut s.queue);
+                                s.queue = re_queued;
+                                s.recompute_cached_pending_discards(disk_id);
+                                let at = Instant::now() + DISK_ENOSPC_RETRY_DELAY;
+                                s.delayed_deadline = Some(at);
+                                next_delay = Some(at);
+                                s.worker_active = false;
+                                self.shared.condvar.notify_all();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if retry {
+                            log::warn!(
+                                "cladefsd: disk {disk_id} hit transient ENOSPC with un-uploaded \
+                                 segments; urging uploads and retrying batch: {err:#}"
+                            );
+                            self.shared.ring_all();
+                            break;
+                        }
+                        let recorded = self.shared.record_failure(disk_id, err);
+                        let mut s =
+                            self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        s.in_flight = None;
+                        s.in_flight_flushes = false;
+                        s.in_flight_bytes = 0;
+                        s.in_flight_ranges.clear();
+                        s.in_flight_discard_ops.clear();
+                        let mut pool_cap = s.buf_pool_cap;
+                        for item in batch.drain(..) {
+                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                        }
+                        batch_meta.clear();
+                        s.buf_pool_cap = pool_cap;
+                        if s.buf_pool_cap > 0 {
+                            s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
+                        }
+                        s.failed_disks.insert(disk_id);
+                        s.reject_new_enqueues.insert(disk_id);
+                        s.unflushed_group.remove(&disk_id);
+                        s.cached_pending_discards.remove(&disk_id);
+                        let entry = s.outcomes.entry(disk_id).or_default();
+                        if entry.error.is_none() {
+                            entry.error = Some(recorded);
+                        }
+                        let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
+                        let mut pool_cap = s.buf_pool_cap;
+                        while let Some((item, enqueued_at, seq, urgent)) = s.queue.pop_front() {
+                            if item.disk_id == disk_id {
+                                s.queued_bytes = s.queued_bytes.saturating_sub(item.bytes.len());
+                                if urgent {
+                                    s.urgent_queued = s.urgent_queued.saturating_sub(1);
+                                }
+                                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                            } else {
+                                kept.push_back((item, enqueued_at, seq, urgent));
+                            }
+                        }
+                        s.buf_pool_cap = pool_cap;
+                        s.queue = kept;
+                        self.shared.condvar.notify_all();
+                        drop(s);
+                        self.shared.ring_all();
+                        continue;
+                    }
+                    let stats = res.expect("Err handled above");
                     let mut s = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                     s.in_flight = None;
                     s.in_flight_flushes = false;
@@ -15009,7 +15339,6 @@ where
                     // (review 864 #5070).
                     let need_staged_blocks = !batch_aborts
                         && !batch_flushes
-                        && res.is_ok()
                         && !s.failed_disks.contains(&disk_id)
                         && !s.unflushed_group.contains_key(&disk_id);
                     let mut staged_blocks: Option<B> = None;
@@ -15020,82 +15349,52 @@ where
                             staged_blocks = Some(item.blocks);
                         }
                     }
+                    batch_meta.clear();
                     s.buf_pool_cap = pool_cap;
                     if s.buf_pool_cap > 0 {
                         s.idle_shrink_at = Some(Instant::now() + self.idle_shrink_delay);
                     }
-                    match res {
-                        Ok(stats) => {
-                            if batch_aborts {
-                                s.unflushed_group.remove(&disk_id);
-                                s.recompute_cached_pending_discards(disk_id);
-                            } else if batch_flushes {
-                                s.outcomes.entry(disk_id).or_default().stats.add(&stats);
-                                s.unflushed_group.remove(&disk_id);
-                                let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
-                                s.flushed_seq.insert(disk_id, prev.max(max_seq));
-                                if had_urgent {
-                                    let has_more =
-                                        s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
-                                    s.urgent_batchers.entry(disk_id).or_default().observe(
-                                        batch_len,
-                                        has_more,
-                                        flush_elapsed,
-                                    );
-                                }
-                                s.recompute_cached_pending_discards(disk_id);
-                            } else if !s.failed_disks.contains(&disk_id) {
-                                s.outcomes.entry(disk_id).or_default().stats.add(&stats);
-                                let since = s.in_flight_since;
-                                let group = match s.unflushed_group.entry(disk_id) {
-                                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                                    std::collections::hash_map::Entry::Vacant(e) => {
-                                        e.insert(UnflushedGroup {
-                                            since,
-                                            blocks: staged_blocks
-                                                .take()
-                                                .expect("non-empty batch carried blocks"),
-                                            ranges: PendingRanges::default(),
-                                            discards: Vec::new(),
-                                        })
-                                    }
-                                };
-                                group.ranges.append(completed_ranges);
-                                for (discards, slices) in completed_discard_ops {
-                                    if !discards.is_empty() {
-                                        union_ranges_bulk(&mut group.discards, &discards);
-                                    }
-                                    if !group.discards.is_empty() && !slices.is_empty() {
-                                        subtract_ranges_bulk(&mut group.discards, &slices);
-                                    }
-                                }
-                            }
+                    if batch_aborts {
+                        s.unflushed_group.remove(&disk_id);
+                        s.recompute_cached_pending_discards(disk_id);
+                    } else if batch_flushes {
+                        s.outcomes.entry(disk_id).or_default().stats.add(&stats);
+                        s.unflushed_group.remove(&disk_id);
+                        let prev = s.flushed_seq.get(&disk_id).copied().unwrap_or(0);
+                        s.flushed_seq.insert(disk_id, prev.max(max_seq));
+                        if had_urgent {
+                            let has_more = s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id);
+                            s.urgent_batchers.entry(disk_id).or_default().observe(
+                                batch_len,
+                                has_more,
+                                flush_elapsed,
+                            );
                         }
-                        Err(err) => {
-                            s.failed_disks.insert(disk_id);
-                            s.reject_new_enqueues.insert(disk_id);
-                            s.unflushed_group.remove(&disk_id);
-                            s.cached_pending_discards.remove(&disk_id);
-                            let entry = s.outcomes.entry(disk_id).or_default();
-                            if entry.error.is_none() {
-                                entry.error = Some(err);
+                        s.recompute_cached_pending_discards(disk_id);
+                    } else if !s.failed_disks.contains(&disk_id) {
+                        s.outcomes.entry(disk_id).or_default().stats.add(&stats);
+                        let since = s.in_flight_since;
+                        let group = match s.unflushed_group.entry(disk_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                e.insert(UnflushedGroup {
+                                    since,
+                                    blocks: staged_blocks
+                                        .take()
+                                        .expect("non-empty batch carried blocks"),
+                                    ranges: PendingRanges::default(),
+                                    discards: Vec::new(),
+                                })
                             }
-                            let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
-                            let mut pool_cap = s.buf_pool_cap;
-                            while let Some((item, enqueued_at, seq, urgent)) = s.queue.pop_front() {
-                                if item.disk_id == disk_id {
-                                    s.queued_bytes =
-                                        s.queued_bytes.saturating_sub(item.bytes.len());
-                                    if urgent {
-                                        s.urgent_queued = s.urgent_queued.saturating_sub(1);
-                                    }
-                                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
-                                } else {
-                                    kept.push_back((item, enqueued_at, seq, urgent));
-                                }
+                        };
+                        group.ranges.append(completed_ranges);
+                        for (discards, slices) in completed_discard_ops {
+                            if !discards.is_empty() {
+                                union_ranges_bulk(&mut group.discards, &discards);
                             }
-                            s.buf_pool_cap = pool_cap;
-                            s.queue = kept;
+                            if !group.discards.is_empty() && !slices.is_empty() {
+                                subtract_ranges_bulk(&mut group.discards, &slices);
+                            }
                         }
                     }
                     drop(staged_blocks);
@@ -15179,7 +15478,7 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
 }
 
 #[cfg(target_os = "linux")]
-impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O, B> {
+impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B> {
     fn spawn_with_handlers<FC, FF>(run_copy: FC, run_flush: FF) -> Result<Self, String>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
@@ -15470,16 +15769,26 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
     /// Releases per-disk failure/outcome tracking for a detached disk ID so repeated attach/fail/
     /// detach cycles do not accumulate stale IDs (board 15531, review 343).
     fn forget_disk(&self, disk_id: u64) {
-        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
-        s.monitors.remove(&disk_id);
-        s.failed_disks.remove(&disk_id);
-        s.reject_new_enqueues.remove(&disk_id);
-        s.unflushed_group.remove(&disk_id);
-        s.cached_pending_discards.remove(&disk_id);
-        s.outcomes.remove(&disk_id);
-        s.enqueued_seq.remove(&disk_id);
-        s.flushed_seq.remove(&disk_id);
-        s.urgent_batchers.remove(&disk_id);
+        let wake = {
+            let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.monitors.remove(&disk_id);
+            s.failed_disks.remove(&disk_id);
+            s.reject_new_enqueues.remove(&disk_id);
+            s.unflushed_group.remove(&disk_id);
+            s.cached_pending_discards.remove(&disk_id);
+            s.outcomes.remove(&disk_id);
+            s.enqueued_seq.remove(&disk_id);
+            s.flushed_seq.remove(&disk_id);
+            s.urgent_batchers.remove(&disk_id);
+            let was_lag_waiting = std::mem::replace(&mut s.lag_waiting, false);
+            if let Some(handle) = s.lag_wait_abort.take() {
+                handle.abort();
+            }
+            was_lag_waiting && !s.queue.is_empty()
+        };
+        if wake {
+            self.flush.notify_pool();
+        }
     }
 
     fn has_pending(&self, disk_id: u64) -> bool {
@@ -15542,6 +15851,10 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
             let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
             s.closed = true;
             s.urgent_flush += 1;
+            s.lag_waiting = false;
+            if let Some(handle) = s.lag_wait_abort.take() {
+                handle.abort();
+            }
             self.flush.condvar.notify_all();
         }
         self.flush.notify_pool();
@@ -16251,10 +16564,10 @@ fn flush_queued_batch_with(
     let t_flush = Instant::now();
     match on_durable {
         Some(cb) => {
-            blocks.flush_with_post_commit(cb).context("committing its image")?;
+            blocks.flush_with_post_commit(cb).context("committing its image").map_err(rollback)?;
         }
         None => {
-            blocks.flush().context("committing its image")?;
+            blocks.flush().context("committing its image").map_err(rollback)?;
         }
     }
     let flush_ns = t_flush.elapsed().as_nanos() as u64;
@@ -16264,9 +16577,30 @@ fn flush_queued_batch_with(
 }
 
 /// Reads `runs` from `peer` at `base`, writes them into `blocks` (all-zero pages as holes), and
-/// commits `blocks`, reusing `buf` across commits.
+/// commits `blocks`, reusing `buf` across commits. On error, calls `BlockDevice::abort_staged()`
+/// and returns `(err, rollback_ok)` so callers know whether the last committed root was cleanly
+/// restored.
 #[cfg(target_os = "linux")]
 fn commit_runs(
+    peer: &Peer,
+    buf: &mut Vec<u8>,
+    blocks: &BlockDevice,
+    base: u64,
+    runs: &[Range<u64>],
+    discards: &[Range<u64>],
+    wp_ns: u64,
+) -> Result<DiskStats, (anyhow::Error, bool)> {
+    match commit_runs_inner(peer, buf, blocks, base, runs, discards, wp_ns) {
+        Ok(stats) => Ok(stats),
+        Err(err) => {
+            let rollback_ok = blocks.abort_staged().is_ok();
+            Err((err, rollback_ok))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn commit_runs_inner(
     peer: &Peer,
     buf: &mut Vec<u8>,
     blocks: &BlockDevice,
@@ -16599,6 +16933,7 @@ struct CommitVqWorkerConfig {
     ctrl_bell: Arc<Bell>,
     reply_bell: Arc<Bell>,
     slow_reply_bell: Arc<Bell>,
+    lag_bell: Arc<Bell>,
     vm_bell: Arc<Bell>,
     vq_slow_tx: mpsc::Sender<VqSlowCommit>,
     fast_path: Arc<Mutex<VqDiskFastPath>>,
@@ -16611,17 +16946,21 @@ struct CommitVqWorkerConfig {
 /// via [`CommitWorker`] before `FlushWorker` runs `blocks.flush()` (including commits carrying
 /// `pending_discards` or larger than `MAX_ASYNC_DISK_COMMIT_BYTES`, which stream in bounded 4 MiB
 /// chunks with atomic single-flush grouping; board 16673). Must be `false` whenever
-/// `waits_for_durable` is true so the guest never receives an ack before durability, and `false`
-/// for `sync` (`COMMIT_UPLOADED`), quiesce/snapshot (`!is_guest_runs`), or eager reclaim
-/// (`budget == 0`).
+/// `waits_for_durable` is true so the guest never receives an ack before durability, `false` when
+/// local disk/allotment headroom is tight or the cell is past its upload lag bound (board 17396,
+/// board 17452) so `ENOSPC` is returned synchronously rather than silently rolling back
+/// acknowledged commits, and `false` for `sync` (`COMMIT_UPLOADED`), quiesce/snapshot
+/// (`!is_guest_runs`), or eager reclaim (`budget == 0`).
 #[cfg(target_os = "linux")]
 fn disk_commit_can_async(
     is_guest_runs: bool,
     sync: bool,
     waits_for_durable: bool,
     budget: u64,
+    headroom_tight: bool,
+    within_lag: bool,
 ) -> bool {
-    is_guest_runs && !sync && !waits_for_durable && budget > 0
+    is_guest_runs && !sync && !waits_for_durable && budget > 0 && !headroom_tight && within_lag
 }
 
 /// Evaluates whether a deferred `CommitVqWorker` completion for `(disk_id, target_seq)` is ready
@@ -16686,6 +17025,20 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         std::collections::VecDeque::new();
     let mut pending_slow: Option<PendingVqSlowCompletion> = None;
     let mut cached_vq_bell: Option<(usize, Arc<Bell>)> = None;
+    struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+    impl AbortOnDrop {
+        fn clear(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.clear();
+        }
+    }
+    let mut lag_wait_abort = AbortOnDrop(None);
 
     let peer_io_err = |peer: &Peer, context: &str, err: std::io::Error| -> VqDetachError {
         if err.raw_os_error() == Some(libc::ESRCH) || peer.has_exited() {
@@ -17209,9 +17562,19 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                                 .iter()
                                                 .map(|r| r.end - r.start)
                                                 .fold(0u64, u64::saturating_add);
+                                            let tight_headroom = blocks.cell().disk_headroom_tight(
+                                                total_bytes,
+                                                DISK_COMMIT_HEADROOM_MARGIN,
+                                            );
+                                            let within_lag = match blocks.cell().is_within_lag() {
+                                                Ok(within) => within,
+                                                Err(errno) => return VqStep::Immediate(Err(errno)),
+                                            };
                                             if total_bytes == 0 {
                                                 Plan::Done { disk_id, flush, sync_flush }
                                             } else if !overlaps_reclaim
+                                                && !tight_headroom
+                                                && within_lag
                                                 && total_bytes <= MAX_ASYNC_DISK_COMMIT_BYTES as u64
                                                 && total_bytes <= LARGE_DIRTY_CLAIM_BYTES
                                             {
@@ -17664,6 +18027,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Drain { reply } => {
+                    lag_wait_abort.clear();
                     need_drain_ring = false;
                     let res = (|| -> Result<(), VqDetachError> {
                         loop {
@@ -17705,6 +18069,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Sync { reply } => {
+                    lag_wait_abort.clear();
                     need_drain_ring = false;
                     let res = (|| -> Result<(), VqDetachError> {
                         loop {
@@ -17754,6 +18119,7 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.reply_bell.ring();
                 }
                 VqWorkerCtrl::Detach { reply } => {
+                    lag_wait_abort.clear();
                     need_drain_ring = false;
                     let res = if matches!(broken_err, Some(VqDetachError::PeerExited))
                         || cfg.peer.has_exited()
@@ -17820,6 +18186,37 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         }
         if need_drain_ring && broken_err.is_none() && pending_slow.is_none() {
             need_drain_ring = false;
+            // Board 17452 / 17396: apply upload-lag / disk-pressure backpressure BEFORE popping
+            // avail descriptors so `Pause`/`Drain`/`Sync`/`Detach` never time out or lose
+            // descriptors while stalled on a slow/failing bucket.
+            let lag_cell = {
+                let fp = cfg.fast_path.lock().unwrap_or_else(PoisonError::into_inner);
+                if !fp.fence.is_revoked()
+                    && !fp.paused
+                    && !fp.barrier_parked
+                    && let Some(active) = fp.active.as_ref()
+                    && matches!(active.blocks.cell().is_within_lag(), Ok(false))
+                {
+                    Some((active.blocks.cell().clone(), active.blocks.async_cell().runtime.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((cell, runtime)) = lag_cell {
+                if lag_wait_abort.0.is_none() {
+                    let bell = cfg.lag_bell.clone();
+                    bell.answer();
+                    let handle = runtime.spawn(async move {
+                        // Ring `lag_bell` whether lag cleared or the uploader failed so the
+                        // worker wakes and surfaces any terminal error promptly.
+                        let _ = cell.within_lag().await;
+                        bell.ring();
+                    });
+                    lag_wait_abort.0 = Some(handle.abort_handle());
+                }
+                continue;
+            }
+            lag_wait_abort.clear();
             if let Err(VqDetachError::Broken(err)) = drain_ring(
                 &mut cfg,
                 &mut broken_err,
@@ -17867,7 +18264,8 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         };
         let mut polls = [
             libc::pollfd {
-                fd: if broken_err.is_none() && pending_slow.is_none() {
+                fd: if broken_err.is_none() && pending_slow.is_none() && lag_wait_abort.0.is_none()
+                {
                     cfg.kick_fd.as_raw_fd()
                 } else {
                     -1
@@ -17894,9 +18292,18 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: if broken_err.is_none() && lag_wait_abort.0.is_some() {
+                    cfg.lag_bell.fd().as_raw_fd()
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         // SAFETY: Polls owned live descriptors (`kick_fd`, `ctrl_bell`, optional `flush.bell`,
-        // optional `slow_reply_bell`; negative fds are ignored by POSIX `poll`).
+        // `slow_reply_bell`, `lag_bell`; negative fds are ignored by POSIX `poll`).
         let rc = unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 100) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -17919,6 +18326,11 @@ fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         }
         if polls[3].fd >= 0 && (polls[3].revents & libc::POLLIN) != 0 {
             cfg.slow_reply_bell.answer();
+        }
+        if polls[4].fd >= 0 && (polls[4].revents & libc::POLLIN) != 0 {
+            cfg.lag_bell.answer();
+            lag_wait_abort.clear();
+            need_drain_ring = true;
         }
         if broken_err.is_none()
             && pending_slow.is_none()
