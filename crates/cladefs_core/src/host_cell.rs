@@ -656,8 +656,7 @@ pub fn use_bucket(url: &str, bucket: Arc<RoutedBucket>) {
 }
 
 /// cladefs: the URL of `host`'s home bucket: what [`crate::Host::configure`] set (from TOML
-/// `[bucket].url`), else what a unit test set ([`use_host_bucket`]), else `CLADEFSD_BUCKET`
-/// (legacy/tests).
+/// `[bucket].url`), else [`host_bucket_url`] (including the process host outside madsim, board 17751).
 pub fn host_bucket_url_on(host: &crate::Host) -> Option<String> {
     if let Some(url) = host.home_bucket_url() {
         return Some(url);
@@ -666,7 +665,8 @@ pub fn host_bucket_url_on(host: &crate::Host) -> Option<String> {
 }
 
 /// cladefs: the URL of this host's bucket, if it is a host of cladefs's system: what a test made
-/// it ([`use_host_bucket`]), or `CLADEFSD_BUCKET`.
+/// it ([`use_host_bucket`]), then the process host's home bucket outside madsim, then
+/// `CLADEFSD_BUCKET`.
 pub fn host_bucket_url() -> Option<String> {
     #[cfg(test)]
     if let Some(url) = HOST_BUCKET.lock().unwrap().clone() {
@@ -676,6 +676,10 @@ pub fn host_bucket_url() -> Option<String> {
     if let Some(url) = crate::Host::process().home_bucket_url() {
         return Some(url);
     }
+    env_bucket_url()
+}
+
+fn env_bucket_url() -> Option<String> {
     // Unset, or not UTF-8, which no URL is: none.
     node_local::env::var("CLADEFSD_BUCKET").ok().filter(|url| !url.is_empty())
 }
@@ -743,6 +747,7 @@ pub fn keeps_own_bucket(local: &LocalCell<HostDir>) -> bool {
     url.starts_with("file:") && url.trim_end_matches('/').ends_with(OWN_BUCKET)
 }
 
+/// The fencing token configured on `host`, else [`token`] (board 17751).
 pub fn token_on(host: &crate::Host) -> Result<u64, Failure> {
     if let Some(token) = host.configured_token() {
         return Ok(token);
@@ -756,7 +761,7 @@ pub fn token_on(host: &crate::Host) -> Result<u64, Failure> {
 /// first placement's. So the daemon and the cladefs CLI on one host take each other's cells.
 pub fn token() -> Result<u64, Failure> {
     #[cfg(not(madsim))]
-    if let Some(token) = crate::Host::process().configured_token() {
+    if let Some(token) = crate::bucket::process_token() {
         return Ok(token);
     }
     match node_local::env::var_os("CLADEFSD_TOKEN").filter(|token| !token.is_empty()) {
