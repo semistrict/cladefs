@@ -219,7 +219,7 @@ fn usage() -> anyhow::Error {
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
      cladefsctl format-bucket URL [DETAILS] | cladefsctl add-bucket ROOT URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
-     cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
+     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
     )
@@ -526,6 +526,11 @@ pub(super) enum Command {
     /// cladefs: the storage-version ratchet gates in a bucket's root (doc-28).
     Formats {
         url: String,
+    },
+    DeclareWalLost {
+        url: String,
+        id: [u8; 16],
+        reason: String,
     },
     /// cladefs: monotonically advance a bucket's storage-version ratchet (doc-28).
     Ratchet {
@@ -882,6 +887,15 @@ impl Command {
                 Self::AddBucket { root: root.to_owned(), url: url.to_owned(), details }
             }
             ["buckets", url] => Self::Buckets { url: url.to_owned() },
+            ["declare-wal-lost", url, uuid, ref rest @ ..] if rest.len() <= 1 => {
+                let id = bucket_cell::layout::parse_wal_uuid(uuid)
+                    .context("expected a volume UUIDv7")?;
+                Self::DeclareWalLost {
+                    url: url.to_owned(),
+                    id,
+                    reason: rest.first().copied().unwrap_or_default().to_owned(),
+                }
+            }
             ["formats", url] => Self::Formats { url: url.to_owned() },
             ["ratchet", url, ref rest @ ..] => {
                 let (storage, removed_fxfs) = parse_ratchet(rest)?;

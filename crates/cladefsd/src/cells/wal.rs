@@ -399,9 +399,14 @@ pub(super) async fn drain_recovered_wal_cells(
             });
             let opened = cladefs_core::caller::with_cancel(
                 cancel_rx,
-                attached_detailed_for(daemon, &path, Some(cell_id), require_wal, async |keeping| {
+                attached_detailed(daemon, &path, async |keeping| {
+                    // A recovery hint cannot supply a different directory's backing volume.
+                    if keeping.volume.as_ref().map(|v| v.id()) != Some(volume.id()) {
+                        return Err(cladefs_core::Error::new(anyhow::anyhow!(
+                            "WAL volume does not own the recovery directory"
+                        )));
+                    }
                     let keeping = local_cell::upload::Options {
-                        volume: Some(Arc::clone(volume)),
                         require_wal,
                         wal_detach_idle: Some(std::time::Duration::ZERO),
                         ..keeping

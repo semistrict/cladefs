@@ -10,14 +10,14 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use tonic::Status;
 
-use super::fc_process::wait_for_socket;
+use super::fc_process::{initial_put, wait_for_socket};
 use super::fc_resources::VmCleanup;
 use super::fc_snapshot::{
     SnapshotExtraDisk, SnapshotMeta, copy_and_sha256_bounded, read_snapshot_meta,
 };
 use super::{
     API_TIMEOUT, AttachedExtraDisk, CLADEFS_VSOCK_PORT, DAX_ALIGN, MAX_SNAPSHOT_STATE_BYTES,
-    SNAPSHOT_TIMEOUT, Vm, extra_fc_id, or_cancelled, valid_fc_id,
+    SNAPSHOT_TIMEOUT, SOCKET_WAIT, Vm, extra_fc_id, or_cancelled, valid_fc_id,
 };
 use crate::vmm::cpu_template::{self, HostCpu};
 use crate::vmm::{RestoreSpec, StartContext, fc_http, jail, kvm_mmu};
@@ -193,7 +193,7 @@ impl Vm {
         let pid = child.as_ref().id();
         let tap_name = cleanup.network.as_ref().map(|net| net.tap_name().to_owned());
         let load = async {
-            wait_for_socket(&api_sock, child.as_mut()).await?;
+            let api = wait_for_socket(&api_sock, child.as_mut(), SOCKET_WAIT).await?;
 
             let stream_listener = format!("{}_{}", jail::JAIL_VSOCK_PATH, CLADEFS_VSOCK_PORT);
             let mut cladefs_overrides = Vec::with_capacity(1 + resolved_extras.len());
@@ -253,9 +253,7 @@ impl Vm {
                 // (board 16081).
                 body["clock_realtime"] = json!(true);
             }
-            let load_call =
-                fc_http::request(&api_sock, "PUT", "/snapshot/load", Some(&body), SNAPSHOT_TIMEOUT)
-                    .await;
+            let load_call = initial_put(api, "/snapshot/load", &body, SNAPSHOT_TIMEOUT).await;
             // Cleanup only. The path may already be gone.
             let _ = std::fs::remove_file(&verified_snap);
             load_call?;
