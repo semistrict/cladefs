@@ -5281,7 +5281,7 @@ pub(super) async fn snapshot_kind(
     path: &Path,
     cell: CellId,
 ) -> Result<Option<Kind>, Errno> {
-    read_metadata(
+    let kind = read_metadata(
         daemon,
         path,
         |open, _| {
@@ -5295,7 +5295,7 @@ pub(super) async fn snapshot_kind(
                     && s.taking.is_some()
                     && s.uploaded >= committed
             });
-            Ok(open.kind().filter(|_| current && !open.is_ephemeral()))
+            Ok((current && !open.is_ephemeral()).then(|| open.kind().unwrap_or(Kind::Disk)))
         },
         |meta| {
             if meta.cell != cell {
@@ -5307,10 +5307,21 @@ pub(super) async fn snapshot_kind(
                     && s.wal.is_none()
                     && s.uploaded >= meta.committed
             });
-            Ok(meta.kind.filter(|_| current && !meta.ephemeral))
+            Ok((current && !meta.ephemeral).then(|| meta.kind.unwrap_or(Kind::Disk)))
         },
     )
-    .await
+    .await?;
+    if kind.is_none() {
+        return Ok(None);
+    }
+    let bucket = daemon_bucket_on(daemon)?;
+    if !cladefs_core::ReadOnlyCell::supported(&bucket, cell)
+        .await
+        .map_err(|err| errno_of(format_args!("checking reader pins for {cell}"), err))?
+    {
+        return Ok(None);
+    }
+    Ok(kind)
 }
 
 /// What the cell at `path` on `daemon` is, and holds.

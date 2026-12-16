@@ -687,6 +687,12 @@ pub struct ReadOnlyCell {
 }
 
 impl ReadOnlyCell {
+    /// A local opener can serve older buckets only through the directory.
+    pub async fn supported(bucket: &RoutedBucket, cell: CellId) -> Result<bool, Error> {
+        Ok(bucket.storage_for(cell).await.map_err(bucket_err)?
+            >= bucket_cell::layout::STORAGE_READER_PINS)
+    }
+
     /// Opens `cell` in `bucket` strictly read-only at its latest uploaded state without placing it,
     /// creating a local directory, or modifying its head.
     ///
@@ -706,8 +712,7 @@ impl ReadOnlyCell {
         if crate::bucket::is_forgotten_on(&host, cell) {
             return Err(Errno::EACCES.into());
         }
-        let storage = bucket.storage_for(cell).await.map_err(bucket_err)?;
-        if storage < bucket_cell::layout::STORAGE_READER_PINS {
+        if !Self::supported(&bucket, cell).await? {
             return Err(Errno::ENOTSUP.into());
         }
         let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
@@ -732,7 +737,10 @@ impl ReadOnlyCell {
             if found.shredded {
                 return Err(Errno::EACCES.into());
             }
-            if found.kind != Some(expected_kind) {
+            // Legacy disk images predate the kind field. SQLite still requires a typed cell.
+            if found.kind != Some(expected_kind)
+                && !(found.kind.is_none() && expected_kind == Kind::Disk)
+            {
                 return Err(Errno::EINVAL.into());
             }
             if found.mid_take() {

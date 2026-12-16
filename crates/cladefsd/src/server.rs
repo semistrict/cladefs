@@ -4427,7 +4427,7 @@ impl Connection {
             (None, codec::Opening::Existing | codec::Opening::ReadOnlyDisk) => {
                 let opened = Arc::new(open_cell_at(daemon, path, None, arena).await?);
                 if matches!(how, codec::Opening::ReadOnlyDisk)
-                    && opened.kind() != Some(bucket_cell::cell::Kind::Disk)
+                    && opened.kind().is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk)
                 {
                     cladefs_core::open_cell::release(opened).await;
                     return Err(Errno::EINVAL);
