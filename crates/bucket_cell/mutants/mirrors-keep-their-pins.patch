@@ -3,8 +3,7 @@
 # Killer: sim::versions_mirrored_across_regions
 --- a/crates/bucket_cell/src/mirror.rs
 +++ b/crates/bucket_cell/src/mirror.rs
-@@ -538,6 +538,6 @@
-     // collector resumes it when stale, just as after a crash (board 17986).
+@@ -539,5 +539,5 @@
      let (referred, retired) = refer_here(bucket, own, number, parent, at).await?;
      failpoint!("mirror::referred");
 -    pin.release(own).await?;
