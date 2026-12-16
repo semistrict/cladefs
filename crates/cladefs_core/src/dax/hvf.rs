@@ -39,6 +39,7 @@ use crate::error::{Errno, Error, Result};
 use crate::pages::{ArenaId, PhysLocation, page_size};
 use crate::slabs::SLAB;
 use std::collections::BTreeMap;
+// HVF runs outside the simulation. The VMM reads the same arena descriptor it maps into the guest.
 use std::fs::File;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
