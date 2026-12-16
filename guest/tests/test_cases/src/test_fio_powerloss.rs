@@ -421,15 +421,22 @@ iodepth=4
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        if child.try_wait().expect("poll fio").is_none() {
-            // fio handles SIGTERM by finishing its jobs and saving verification
-            // state. It must still report success, including end_fsync.
+        let stopped = child.try_wait().expect("poll fio").is_none();
+        if stopped {
+            // fio handles SIGTERM by finishing its jobs, end_fsync included, and saving their
+            // verification state.
             // SAFETY: the child is ours and has not been reaped.
             let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
             assert_eq!(rc, 0, "stopping fio: {}", std::io::Error::last_os_error());
         }
+        // fio exits 128 once a signal stopped it (backend.c's `sig_int`), 0 if it was done
+        // first, and one more for each job that failed: either, exactly, is a clean run.
         let status = child.wait().expect("wait fio");
-        assert!(status.success(), "fio write failed: {status}");
+        let clean: &[i32] = if stopped { &[0, 128] } else { &[0] };
+        assert!(
+            status.code().is_some_and(|code| clean.contains(&code)),
+            "fio write failed: {status}"
+        );
 
         // Ensure directory entries for newly created fio files are durable before SIGKILL.
         sync_dir_and_files(FIO_DIR);
