@@ -1541,11 +1541,30 @@ mod tests {
 
     #[test]
     fn send_nosigpipe_returns_epipe_without_killing_host() {
+        // A concurrent fork (e.g. the sandbox test) can hold the peer past drop, even
+        // with CLOEXEC. Run alone so the close is final and only this child risks SIGPIPE.
+        const CHILD: &str = "CLADEFS_TEST_NOSIGPIPE_CHILD";
+        const SURVIVED: i32 = 42;
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            // A filter matching zero tests would also exit successfully.
+            assert_eq!(status.code(), Some(SURVIVED), "SIGPIPE probe exited with {status}");
+            return;
+        }
+
+        // Rust normally ignores SIGPIPE, which would mask a missing MSG_NOSIGNAL or
+        // SO_NOSIGPIPE. SAFETY: restore the default action only in the isolated probe.
+        assert_ne!(unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) }, libc::SIG_ERR);
         let (host, peer) = create_vsock_socketpair().unwrap();
         drop(peer);
         let rc = send_nosigpipe(host.as_raw_fd(), b"ping");
         assert_eq!(rc, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPIPE));
+        std::process::exit(SURVIVED);
     }
 
     #[test]
