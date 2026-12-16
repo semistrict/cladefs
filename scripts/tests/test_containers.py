@@ -22,6 +22,10 @@ FAKE = Path(__file__).resolve().parent / "fake_container_engine.py"
 # healthy_container's HEALTHY_WITHIN when unset: a test that waits half of it waited for the default
 # or past a healthy event, whatever the host's load.
 DEFAULT_WITHIN = 120
+# Both cases' engines say healthy this long after unhealthy: within the default HEALTHY_WITHIN and
+# past 1 s, so a helper must honour HEALTHY_WITHIN to pass both, no fixed timeout either side of it.
+HEALTHY_LATE = ["health_status: starting", "health_status: unhealthy", "sleep 4",
+                "health_status: healthy"]
 
 
 class HealthyContainer(unittest.TestCase):
@@ -63,10 +67,9 @@ class HealthyContainer(unittest.TestCase):
         return float((self.state / "wrote").read_text().splitlines()[-1])
 
     def test_a_container_is_ready_once_its_engine_says_it_is_healthy(self):
-        # Healthy 2 s after unhealthy, well within HEALTHY_WITHIN (the default): a helper giving up
-        # sooner than it was told fails.
-        status = self.start(["health_status: starting", "health_status: unhealthy", "sleep 2",
-                             "health_status: healthy"])
+        # Healthy late, well within HEALTHY_WITHIN (the default): a helper giving up sooner than it
+        # was told fails.
+        status = self.start(HEALTHY_LATE)
         self.assertEqual(status, (0, "container-1\n", ""))
         # It returned at the healthy event: from that event's writing to the helper's end is bash
         # reading a line, killing a process and printing, with no engine call or start-up in it.
@@ -79,10 +82,9 @@ class HealthyContainer(unittest.TestCase):
                                  r"--filter event=health_status --format \{\{\.Action\}\}$")
 
     def test_a_container_never_healthy_fails_in_time_stopped(self):
-        # Healthy only 5 s after unhealthy, well past HEALTHY_WITHIN: a helper waiting longer than it
-        # was told says healthy. No bound of time here measures the host.
-        status = self.start(["health_status: starting", "health_status: unhealthy", "sleep 5",
-                             "health_status: healthy"], within=1)
+        # Healthy late, well past HEALTHY_WITHIN: a helper waiting longer than it was told says
+        # healthy. No bound of time here measures the host.
+        status = self.start(HEALTHY_LATE, within=1)
         self.assertEqual(status, (1, "", "container container-1 didn't say it was healthy within "
                                          "1 s:\nthe server's log\n"))
         self.assertEqual(self.calls()[-2:], ["logs container-1", "stop container-1"])

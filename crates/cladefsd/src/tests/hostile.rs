@@ -3348,11 +3348,13 @@ impl Flood {
     }
 }
 
-/// Whether a flooding tenant holds all it may now: one of its requests waits for room, so its own
-/// budget or every tenant's together has none left for it (board 17875). A flood keeps more
-/// requests than its room holds, so one waits throughout, whichever of them expire.
-fn flooding(tenant: &Tenant) -> bool {
-    tenant.in_flight().waiting() > 0
+/// Whether flooding tenants hold all they may now: together at least `held`, what their room
+/// holds with isolation kept, and each with a request waiting for more (board 17875). A waiter
+/// alone is not enough: one woken by an expiry counts until it takes again. A flood keeps more
+/// requests than its room holds, so this comes true again whichever of them expire.
+fn flooding(tenants: &[&Arc<Tenant>], held: u64) -> bool {
+    let holding: u64 = tenants.iter().map(|tenant| tenant.in_flight().held()).sum();
+    holding >= held && tenants.iter().all(|tenant| tenant.in_flight().waiting() > 0)
 }
 
 impl Drop for Flood {
@@ -3395,9 +3397,10 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
         .collect();
     assert!(comes_true(WAIT, || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
     // Mallory floods on, past the paced wave's deadline, for as long as Alice's I/O takes; Alice
-    // starts once all of Mallory's requests are held or wait.
+    // starts once Mallory holds her half of the governed total and wants more.
     let flood = Flood::start(&socket, 12);
-    assert!(comes_true(WAIT, || flooding(&mallory)), "Mallory's flood never took her room");
+    let room = 4 * MAX_PAYLOAD;
+    assert!(comes_true(WAIT, || flooding(&[&mallory], room)), "Mallory's flood never took her room");
     let pacing = std::thread::spawn(move || {
         let mut open = streams;
         let until = std::time::Instant::now() + WAIT;
@@ -3453,10 +3456,11 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
 
     // Both flood for as long as Alice's I/O takes (board 17875).
     let floods = [Flood::start(&msocket, 6), Flood::start(&esocket, 6)];
-    // Each has a request waiting, so they hold all they may: together they must leave at least
-    // Alice's reserved share free in `total`.
+    // They hold all they may, the governed total but Alice's reserved share, which together they
+    // must leave free in `total`, and want more.
+    let room = 8 * MAX_PAYLOAD - crate::memory::RESERVED_IN_FLIGHT;
     assert!(
-        comes_true(WAIT, || flooding(&mallory) && flooding(&eve)),
+        comes_true(WAIT, || flooding(&[&mallory, &eve], room)),
         "the two floods never took their room"
     );
     assert!(
