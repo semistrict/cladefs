@@ -6,7 +6,9 @@
 //! writer's disk can answer for a put before Flush. Only the bucket can answer
 //! for a completed Flush once both peers and their disks are gone.
 
-use crate::{Kept, connect, control, hosts_keeping, kill_down, manager, peer, world_of_objects};
+use crate::{
+    Kept, STARTED_WITHIN, channel_with, hosts_keeping, kill_down, manager, peer, world_of_objects,
+};
 use bucket_cell::Bucket as _;
 use bucket_cell::faults::Odds;
 use bucket_cell::object_bucket::ObjectBucket;
@@ -16,14 +18,34 @@ use cladefs::cladefsd::cas::proto::{
 };
 use cladefs::cladefsd::cas::{fuzz_hooks::ActionResult, sha256};
 use madsim::rand::Rng as _;
+use object_store::memory::InMemory;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type Client = CasClient<tonic::transport::Channel>;
 
 async fn client(host: u8) -> Client {
     // Use the same bounded boot/restart wait as the cell workloads.
-    drop(connect(host).await);
-    CasClient::new(cladefs::cladefsd::control::channel(control(host)).await.unwrap())
+    CasClient::new(channel_with(host, STARTED_WITHIN, Duration::from_millis(100), "").await)
+}
+
+/// Each fork freezes the store before a later successful upload could
+/// repair a dangling reference. Never wait on simulated I/O inside put.
+#[derive(Debug)]
+struct Publications {
+    objects: Arc<InMemory>,
+    rejected_pack: tokio::sync::Notify,
+    snapshots: Mutex<Vec<InMemory>>,
+}
+
+impl bucket_cell::faults::PutObserver for Publications {
+    fn put(&self, key: &str, landed: bool) {
+        if landed && key.starts_with("_cas/ac/") {
+            self.snapshots.lock().unwrap().push(self.objects.fork());
+        } else if !landed && key.starts_with("_cas/packs/") {
+            self.rejected_pack.notify_one();
+        }
+    }
 }
 
 struct Build {
@@ -84,11 +106,17 @@ impl Build {
         let result = ActionResult::decode(&object.bytes, "_cas/packs/").unwrap();
         assert_eq!(result.result, self.action.result);
         assert_eq!(result.outputs.len(), self.blobs.len());
-        for (output, digest) in result.outputs.iter().zip(&self.action.outputs) {
+        for (output, blob) in result.outputs.iter().zip(&self.blobs) {
+            let digest = blob.digest.as_ref().unwrap();
             assert_eq!(output.sha.as_slice(), digest.sha256);
             assert_eq!(output.size, digest.size);
-            let (pack, _) = output.at.as_ref().expect("published output has no location");
-            raw.head(pack).await.expect("published output has no pack");
+            let (pack, stored) = output.at.as_ref().expect("published output has no location");
+            let bytes = raw.get(pack).await.expect("published output has no pack").bytes;
+            let end = stored.offset.checked_add(stored.len).unwrap();
+            let range = usize::try_from(stored.offset).unwrap()..usize::try_from(end).unwrap();
+            let unpacked =
+                stored.unpack(&output.sha, bytes.get(range).expect("output outside pack")).unwrap();
+            assert!(unpacked == blob.data, "wrong bytes at published location");
         }
     }
 }
@@ -97,7 +125,7 @@ impl Build {
 async fn acknowledged_blobs_survive_restart_and_flushed_actions_survive_disk_loss() {
     let (bucket, gate, objects) = world_of_objects();
     gate.set(Odds::NONE);
-    let raw = ObjectBucket::new(objects, "");
+    let raw = ObjectBucket::new(objects.clone(), "");
     let (nodes, _) = hosts_keeping(2, &bucket, Kept { cas: true, ..Kept::peers(2) });
     let [one, two] = [nodes[0].id(), nodes[1].id()];
     manager()
@@ -122,12 +150,25 @@ async fn acknowledged_blobs_survive_restart_and_flushed_actions_survive_disk_los
 
             // Recovery may already be uploading the first pack. Give this action
             // fresh outputs whose pack cannot possibly have landed yet.
+            writer.flush(FlushRequest {}).await.unwrap();
+            let publications = Arc::new(Publications {
+                objects,
+                rejected_pack: tokio::sync::Notify::new(),
+                snapshots: Mutex::new(Vec::new()),
+            });
+            gate.observe_puts(publications.clone());
             let next = Build::new();
             next.put(&mut writer).await;
             writer.put_action_result(next.action.clone()).await.unwrap();
             gate.set(Odds { fail_before: 1.0, ..Odds::NONE });
             let flush = writer.flush(FlushRequest {});
             tokio::pin!(flush);
+            tokio::select! {
+                biased;
+                result = &mut flush => panic!("Flush answered before pack refusal: {result:?}"),
+                result = madsim::time::timeout(Duration::from_secs(30), publications.rejected_pack.notified()) =>
+                    result.expect("no pack upload reached the failed bucket"),
+            }
             let outage = Duration::from_millis(madsim::rand::thread_rng().gen_range(250..1500));
             assert!(
                 madsim::time::timeout(outage, &mut flush).await.is_err(),
@@ -139,6 +180,11 @@ async fn acknowledged_blobs_survive_restart_and_flushed_actions_survive_disk_los
                 .await
                 .expect("Flush stuck after healing")
                 .unwrap();
+            let snapshots = std::mem::take(&mut *publications.snapshots.lock().unwrap());
+            assert!(!snapshots.is_empty(), "no action publication observed");
+            for snapshot in snapshots {
+                next.published(&ObjectBucket::new(Arc::new(snapshot), "")).await;
+            }
             next.published(&raw).await;
 
             // No live peer or disk can answer the next reads.

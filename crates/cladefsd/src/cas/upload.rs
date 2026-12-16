@@ -1286,6 +1286,8 @@ async fn put_pack(cas: &Cas, key: &str, bytes: &bucket_cell::Bytes) -> Put {
     if bucket_cell::buggify!(0.05) {
         return Put::Taken;
     }
+    #[cfg(test)]
+    cas.counts.pack_puts.fetch_add(1, Ordering::Relaxed);
     match cas.bucket.put(key, bytes.clone(), PutMode::Create).await {
         Ok(_) => Put::Uploaded,
         Err(Error::AlreadyExists) => match same_object(cas, key, bytes).await {

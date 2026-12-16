@@ -664,6 +664,15 @@ pub struct Gate {
     waiting: Mutex<Vec<futures::channel::oneshot::Sender<()>>>,
     /// cladefs: told as a request comes to wait, which wakes a scheduler asleep for want of one.
     arrived: tokio::sync::Notify,
+    #[cfg(madsim)]
+    puts: std::sync::OnceLock<Arc<dyn PutObserver>>,
+}
+
+/// A synchronous observation at a single PUT's linearization point. The
+/// store may have accepted it even when its caller will get an error.
+#[cfg(madsim)]
+pub trait PutObserver: std::fmt::Debug + Send + Sync {
+    fn put(&self, key: &str, landed: bool);
 }
 
 /// What a [`Gate`] does to a request it lets through.
@@ -732,7 +741,21 @@ impl Gate {
         use rand::SeedableRng as _;
         let rng = Mutex::new(rand::rngs::StdRng::seed_from_u64(seed));
         let (waiting, arrived) = (Mutex::new(Vec::new()), tokio::sync::Notify::new());
-        Self { odds: Mutex::new(odds), rng, out_until: Mutex::new(None), waiting, arrived }
+        Self {
+            odds: Mutex::new(odds),
+            rng,
+            out_until: Mutex::new(None),
+            waiting,
+            arrived,
+            #[cfg(madsim)]
+            puts: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Observe single-part PUTs without inserting another scheduling point.
+    #[cfg(madsim)]
+    pub fn observe_puts(&self, observer: Arc<dyn PutObserver>) {
+        self.puts.set(observer).expect("already observing puts");
     }
 
     /// cladefs: lets one request go each `every`, the one the seed picks of those waiting, for as
@@ -849,8 +872,15 @@ impl ObjectStore for SeededBackend {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let fate = self.0.request().await?;
-        Seeded::fated(fate, self.0.objects.put_opts(location, payload, opts).await)
+        let (fate, result) = match self.0.request().await {
+            Ok(fate) => (fate, self.0.objects.put_opts(location, payload, opts).await),
+            Err(error) => (Fate::Answered, Err(error)),
+        };
+        #[cfg(madsim)]
+        if let Some(observer) = self.0.gate.puts.get() {
+            observer.put(location.as_ref(), result.is_ok());
+        }
+        Seeded::fated(fate, result)
     }
 
     async fn put_multipart_opts(

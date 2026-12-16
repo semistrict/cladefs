@@ -885,9 +885,16 @@ impl Deadline {
         let at = tokio::time::Instant::now().checked_add(deadline).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "persist deadline out of range")
         })?;
-        let (armed, disarmed) = tokio::sync::oneshot::channel();
+        let (armed, mut disarmed) = tokio::sync::oneshot::channel();
         runtime.spawn(async move {
-            if tokio::time::timeout_at(at, disarmed).await.is_err() {
+            // Persist runs on another thread. It can drop the guard between
+            // timeout_at polling the receiver and polling its elapsed timer.
+            if tokio::time::timeout_at(at, &mut disarmed).await.is_err()
+                && matches!(
+                    disarmed.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                )
+            {
                 expire();
             }
         });
