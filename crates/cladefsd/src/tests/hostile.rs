@@ -3110,12 +3110,12 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
     };
     let read_only = PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: sqlite }.to_string());
     let opened = [
-        ("a writer's", super::raw_connection(&socket, &cells.join("disk"), CELL_BYTES), true),
         (
             "a read-only cell's",
             super::raw_opening(&socket, &read_only, OPEN_SQLITE | OPEN_READ_ONLY, 0),
             false,
         ),
+        ("a writer's", super::raw_connection(&socket, &cells.join("disk"), CELL_BYTES), true),
     ];
     for (whose, (sender, mut receiver, _stream, cell), copying) in opened {
         let mut id = 1;
