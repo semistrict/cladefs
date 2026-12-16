@@ -158,6 +158,7 @@ pub mod guest;
 #[cfg(madsim)]
 pub mod held;
 mod http;
+mod in_flight;
 pub mod logging;
 pub mod memory;
 pub mod metrics;
@@ -178,7 +179,7 @@ mod storage;
 mod telemetry;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod ublk;
-pub use cladefs_wire::wire;
+pub mod wire;
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub mod testing_control;
 pub mod zpages;
