@@ -3,11 +3,12 @@
 # found in the LICENSE file.
 
 """A container engine, docker's commands as scripts/lib/containers.sh calls them, for its tests
-(test_containers.py): each call's words appended to $FAKE_ENGINE/calls, a line each, and its
-command with the time it began, on the system's monotonic clock, to $FAKE_ENGINE/times, and `run -d`
+(test_containers.py): each call's words appended to $FAKE_ENGINE/calls, a line each, and `run -d`
 printing the container's ID, `container-1`. `events` prints the lines of $FAKE_ENGINE/events, the
-container's health events as docker formats their Action, then stays, as docker's stream does,
-until it is killed. `logs` prints "the server's log"; `stop` and `info` print nothing. A command
+container's health events as docker formats their Action, but for a line `sleep SECONDS`, which it
+waits for, then stays, as docker's stream does, until it is killed. It notes in $FAKE_ENGINE/times
+when it wrote each event and when it was killed (`wrote T`, `killed T`, on the system's monotonic
+clock), so that a test measures its caller's wait from within the one process. `logs` prints "the server's log"; `stop` and `info` print nothing. A command
 this doesn't know fails, so that its test does too.
 
 Usage: python3 fake_container_engine.py ARG...
@@ -22,19 +23,31 @@ from pathlib import Path
 STATE = Path(os.environ["FAKE_ENGINE"])
 
 
+def note(what):
+    with open(STATE / "times", "a") as times:
+        print(what, time.monotonic(), file=times)
+
+
+def killed(_signal, _frame):
+    note("killed")
+    os._exit(0)
+
+
 def main(args):
     with open(STATE / "calls", "a") as calls:
         print(" ".join(args), file=calls)
-    with open(STATE / "times", "a") as times:
-        print(args[0], time.monotonic(), file=times)
     command = args[0]
     if command == "run":
         print("container-1")
     elif command == "events":
+        signal.signal(signal.SIGTERM, killed)
         events = STATE / "events"
-        if events.exists():
-            sys.stdout.write(events.read_text())
-            sys.stdout.flush()
+        for line in events.read_text().splitlines() if events.exists() else []:
+            if line.startswith("sleep "):
+                time.sleep(float(line.removeprefix("sleep ")))
+            else:
+                print(line, flush=True)
+                note("wrote")
         signal.pause()
     elif command == "logs":
         print("the server's log")
