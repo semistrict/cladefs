@@ -488,9 +488,9 @@ pub fn try_send_frame(stream: &Stream, mut header: Header, payload: &[u8]) {
     // Final nonblocking notification. Disconnect also signals loss.
     #[cfg(not(madsim))]
     let _ = scm::send(stream, parts, &[], true);
+    #[cfg(madsim)]
     // The simulated stream's, as best effort as the socket's above: its peer gone is said by the
     // disconnect, not by this notice's error.
-    #[cfg(madsim)]
     let _ = stream.send_parts(parts, &[]);
 }
 

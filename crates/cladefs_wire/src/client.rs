@@ -32,7 +32,6 @@ pub use daemon_connection::DaemonConnection;
 pub use stage::{CustomStage, Unmapped};
 use stage::{DaemonFaults, FaultHandle};
 use transfer::{LazyTransfer, TransferShape};
-#[cfg(any(test, feature = "testing"))]
 
 /// An extent store that an extent daemon serves this process. See the module docs.
 pub struct CellClient {
