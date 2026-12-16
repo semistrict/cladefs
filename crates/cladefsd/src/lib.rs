@@ -177,11 +177,11 @@ mod run;
 mod stats;
 mod storage;
 mod telemetry;
+#[cfg(all(any(test, feature = "testing"), not(madsim)))]
+pub mod testing_control;
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod ublk;
 pub mod wire;
-#[cfg(all(any(test, feature = "testing"), not(madsim)))]
-pub mod testing_control;
 pub mod zpages;
 
 use std::os::unix::net::UnixListener;

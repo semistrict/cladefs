@@ -6,9 +6,9 @@
 
 use super::connection::WindowWork;
 use super::*;
-use crate::codec::{Fault, Made};
 #[cfg(any(test, feature = "testing"))]
 use crate::codec::StageCounts;
+use crate::codec::{Fault, Made};
 #[cfg(target_os = "linux")]
 use cladefs_core::Prefault;
 use cladefs_core::SecondStage;

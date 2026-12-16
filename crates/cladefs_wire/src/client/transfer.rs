@@ -100,7 +100,6 @@ impl CellClient {
     pub fn transfers(&self) -> u64 {
         self.transfer.get().map_or(0, |transfer| transfer.used.load(Ordering::Relaxed))
     }
-
 }
 
 /// Lazily creates and registers a connection's transfer area on the first non-DAX read or write
