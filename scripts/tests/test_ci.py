@@ -1190,7 +1190,9 @@ class BazelAction(unittest.TestCase):
             warm.mkdir(parents=True)
             rc = home / ".bazelrc"
             env = dict(base_env, HOTBED_CI="true", HOME=str(home), XDG_CACHE_HOME=str(warm.parent))
-            probe = b'#!/bin/bash\nnproc\nprintf "%s\\n" "$@"\n'
+            probe = (b"#!/usr/bin/env python3\nimport os, sys\n"
+                     b"print(len(os.sched_getaffinity(0)))\n"
+                     b"print(*sys.argv[1:], sep='\\n')\n")
             cached = cache_dir / "bin" / "bazelisk-v1.30.0-linux-amd64"
             cached.write_bytes(probe)
             env["CLADEFS_BAZELISK_SHA256"] = hashlib.sha256(probe).hexdigest()
