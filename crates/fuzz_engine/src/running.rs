@@ -178,8 +178,12 @@ fn hung(name: &str, bound: Duration, input: &[u8], artifacts: Option<&Path>) -> 
     )
     .and_then(|()| write_replay(&mut *err, input));
     // After the report, which a stalled disk can't then hold up.
-    if let Some(dir) = artifacts {
-        crate::engine::save_artifact(dir, "hang", crate::engine::fnv64(input), input);
+    if let Some(dir) = artifacts
+        && let Err(unsaved) =
+            crate::engine::save_artifact(dir, "hang", crate::engine::fnv64(input), input)
+    {
+        // Said as the report was, the exit following either way.
+        let _ = writeln!(err, "{unsaved}");
     }
     // As a test's panic ends it, libtest's own failure code.
     std::process::exit(101);

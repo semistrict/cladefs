@@ -13,12 +13,16 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Process-wide live bytes currently allocated through [`BoundedAlloc`].
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 /// Process-wide maximum live bytes allowed, or `0` when unbounded.
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
+/// Process-wide: whether a report ending the process lifted the budget for good ([`lift_limit`]),
+/// which a [`HeapGuard`] entered or dropped meanwhile, on the thread whose input it is not
+/// reporting, can't set again (hotbed review 1272).
+static LIFTED: AtomicBool = AtomicBool::new(false);
 
 /// Global allocator that enforces a per-input live heap budget while [`HeapGuard`] is active.
 pub struct BoundedAlloc;
@@ -34,7 +38,7 @@ impl BoundedAlloc {
     fn reserve(size: usize) {
         let held = LIVE.fetch_add(size, Ordering::Relaxed).saturating_add(size);
         let limit = LIMIT.load(Ordering::Relaxed);
-        if limit != 0 && held > limit {
+        if limit != 0 && held > limit && !LIFTED.load(Ordering::Relaxed) {
             over_limit(held, limit);
         }
     }
@@ -42,6 +46,7 @@ impl BoundedAlloc {
 
 /// Lifts the heap budget for good, for a report ending the process, which mustn't end it first.
 pub(crate) fn lift_limit() {
+    LIFTED.store(true, Ordering::Relaxed);
     LIMIT.store(0, Ordering::Relaxed);
 }
 

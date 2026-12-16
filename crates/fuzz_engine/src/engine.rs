@@ -331,7 +331,7 @@ where
                 i2s_queue.extend(cands);
 
                 if let Some(corpus_dir) = &config.corpus_dir {
-                    save_artifact(corpus_dir, "corpus", hash, &saved);
+                    report_unsaved(save_artifact(corpus_dir, "corpus", hash, &saved));
                 }
                 corpus.push(saved);
             }
@@ -451,7 +451,7 @@ where
     let hash = fnv64(&minimized);
     let hex = encode_hex(&minimized);
     if let Some(dir) = &config.artifact_dir {
-        save_artifact(dir, "crash", hash, &minimized);
+        report_unsaved(save_artifact(dir, "crash", hash, &minimized));
     }
     let msg = panic_message(original_panic);
     eprintln!(
@@ -598,14 +598,24 @@ pub fn corpus_name(name: &str) -> String {
         .collect()
 }
 
-pub(crate) fn save_artifact(dir: &Path, prefix: &str, hash: u64, bytes: &[u8]) {
-    // Best-effort artifact persistence; directory creation errors must not mask a fuzz crash.
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
+/// Saves `bytes` in `dir` as `<prefix>-<hash>.bin`, or says why it couldn't, for its caller to say
+/// as it may: a report ending the process can't take stderr's lock, which `eprintln!` does.
+pub(crate) fn save_artifact(
+    dir: &Path,
+    prefix: &str,
+    hash: u64,
+    bytes: &[u8],
+) -> Result<(), String> {
     let path = dir.join(format!("{prefix}-{hash:016x}.bin"));
-    if let Err(err) = std::fs::write(&path, bytes) {
-        eprintln!("fuzz_engine: failed to write {}: {err}", path.display());
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&path, bytes))
+        .map_err(|err| format!("fuzz_engine: failed to write {}: {err}", path.display()))
+}
+
+/// Says that an artifact went unsaved: saving one is best-effort, and mustn't mask what it records.
+fn report_unsaved(saved: Result<(), String>) {
+    if let Err(unsaved) = saved {
+        eprintln!("{unsaved}");
     }
 }
 
