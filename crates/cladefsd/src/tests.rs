@@ -173,6 +173,10 @@ fn disconnected_failed_local_fork_retires_child() {
     })
     .unwrap();
     fail::cfg("cladefsd::sizing_fork_err", "return").unwrap();
+    // Its child unborn as it is deleted, as on a loaded host: that deletion answers once its
+    // tombstone is durable, its directory going after the making, so that the checks below wait
+    // for the daemon's cleanup (board 17917).
+    fail::cfg("upload::making_fork", "sleep(2000)").unwrap();
     let (done, finished) = std::sync::mpsc::channel();
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -206,6 +210,10 @@ fn disconnected_failed_local_fork_retires_child() {
     assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
     fail::remove("cladefsd::retiring_fork");
     fail::remove("cladefsd::sizing_fork_err");
+    fail::remove("upload::making_fork");
+    let cleaned = runtime
+        .block_on(async { tokio::time::timeout(wait, daemon.cleanup_work.done()).await.is_ok() });
+    assert!(cleaned, "the failed fork's cleanup stalled");
     assert_eq!(host_fs::read_dir(children).unwrap().count(), 0);
     let bucket = crate::cells::daemon_bucket().unwrap();
     runtime.block_on(async {
