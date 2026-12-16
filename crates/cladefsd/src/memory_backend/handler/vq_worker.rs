@@ -622,12 +622,10 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             && !fp.paused
                             && !fp.barrier_parked
                             && let Some(active) = fp.active.as_ref()
-                            && matches!(active.blocks.cell().is_within_lag(), Ok(false))
+                            && let Some(live) = active.blocks.cell().live_handle()
+                            && matches!(live.is_within_lag(), Ok(false))
                         {
-                            Some((
-                                active.blocks.cell().clone(),
-                                active.blocks.async_cell().runtime.clone(),
-                            ))
+                            Some((live.clone(), live.runtime.clone()))
                         } else {
                             None
                         }

@@ -145,19 +145,26 @@ impl FlushTarget for () {}
 #[cfg(target_os = "linux")]
 impl FlushTarget for CellBlocks {
     fn can_retry_enospc(&self) -> bool {
-        // Retry only when the block device and cell are healthy and un-uploaded local segments
-        // exist whose upload can free local disk space.
+        // Retry only when the block device and live cell are healthy and un-uploaded local
+        // segments exist whose upload can free local disk space. A version has no uploads.
         !self.is_failed()
-            && self.cell().halted().is_none()
-            && matches!(
-                (self.cell().committed(), self.cell().upload_status()),
-                (Ok(last), Ok(Some(status))) if status.pending_bytes > 0 && status.uploaded < last
-            )
-            && self.cell().is_within_lag().is_ok()
+            && self.cell().live_cell().is_some_and(|cell| {
+                cell.halted().is_none()
+                    && matches!(
+                        (cell.committed(), cell.upload_status()),
+                        (Ok(last), Ok(Some(status)))
+                            if status.pending_bytes > 0 && status.uploaded < last
+                    )
+                    && cell.is_within_lag().is_ok()
+            })
     }
 
     fn urge_upload(&self) {
-        if let Some(disk) = self.cell().disk_footprint().upgrade().and_then(|fp| fp.disk().cloned())
+        if let Some(disk) = self
+            .cell()
+            .live_cell()
+            .and_then(|cell| cell.disk_footprint().upgrade())
+            .and_then(|fp| fp.disk().cloned())
         {
             disk.urge();
         }

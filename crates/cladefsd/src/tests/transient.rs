@@ -418,7 +418,19 @@ fn a_disk_failing_for_a_while_fails_eio_and_works_again() {
 
 impl Rig {
     fn disk(&self) -> (tempfile::TempDir, Disk) {
+        Self::disk_in(super::isolated_test_dir())
+    }
+
+    /// A disk whose directory's allotment is registered before its cell opens, so that the
+    /// cell's `HostDir` charges it (board 17452). Bind all three: the allotment outlives the cell.
+    fn allotted_disk(&self) -> (tempfile::TempDir, Arc<local_cell::footprint::Allotment>, Disk) {
         let dir = super::isolated_test_dir();
+        let allotment = local_cell::footprint::allotment(dir.path()).unwrap();
+        let (dir, disk) = Self::disk_in(dir);
+        (dir, allotment, disk)
+    }
+
+    fn disk_in(dir: tempfile::TempDir) -> (tempfile::TempDir, Disk) {
         let mut disk = Disk::new(dir.path(), 64 << 20);
         disk.write(0, 1);
         disk.uploaded().unwrap();
@@ -604,9 +616,8 @@ fn f_disk_ordered_waits_under_disk_pressure_while_bucket_fails() {
     let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
     injector.exempt();
     let rig = Rig::start(injector);
-    let allotment = local_cell::footprint::allotment(rig.dir.path()).unwrap();
+    let (_dir, allotment, mut disk) = rig.allotted_disk();
     let host_disk = allotment.disk().clone();
-    let mut disk = rig.disk();
     let cell = disk.cell();
 
     bucket.proxy.set_mode(Mode::BlackHole);
@@ -665,7 +676,7 @@ fn f_disk_ordered_waits_at_max_lag_bytes() {
     let injector = Injector::install([&Rule::no_space()], fault_injection::seed());
     injector.exempt();
     let rig = Rig::start(injector);
-    let mut disk = rig.disk();
+    let (_dir, mut disk) = rig.disk();
     let cell = disk.cell();
 
     bucket.proxy.set_mode(Mode::BlackHole);
@@ -709,10 +720,7 @@ fn f_disk_ordered_waits_at_max_lag_bytes() {
 fn f_disk_enospc_fails_synchronously_without_silent_rollback() {
     let rule = Rule::no_space();
     let rig = Rig::new(&[&rule], fault_injection::seed());
-    // Register the tenant directory allotment before opening the disk cell so the cell's HostDir
-    // attaches to it (the allotment must outlive the cell).
-    let allotment = local_cell::footprint::allotment(rig.dir.path()).unwrap();
-    let mut disk = rig.disk();
+    let (_dir, allotment, mut disk) = rig.allotted_disk();
     disk.write(1, 2);
     disk.ordered(1).unwrap();
     disk.uploaded().unwrap();
