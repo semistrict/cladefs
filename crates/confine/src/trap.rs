@@ -4,8 +4,9 @@
 
 //! What a refused call does. The filter traps it (`SECCOMP_RET_TRAP`): the call does not run, and
 //! the thread takes a `SIGSYS` whose handler, here, writes [`crate::REFUSAL_MARKER`], the
-//! call's number and its first two arguments to standard error (once for each number), then makes the call return `EPERM`,
-//! or, strict ([`crate::STRICT_ENV`]), kills the process with the signal. The handler makes only
+//! call's number and its first two arguments to standard error (once for each number), then
+//! makes the call return `EPERM`, or, strict ([`crate::STRICT_ENV`]), kills the process with
+//! the signal. The handler makes only
 //! calls every role allows (`write`, and strict: `rt_sigaction`, `rt_sigprocmask`, `getpid`,
 //! `gettid`, `tgkill` of itself). A process that ignores or blocks `SIGSYS` is killed by a
 //! refused call, as the kernel then delivers it with its default action: refusing stays closed.

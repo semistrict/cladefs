@@ -36,7 +36,7 @@ use std::collections::VecDeque;
 // Real OS subprocess/helper binary file I/O (outside the simulation).
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 // Real OS temporary initrd permissions (outside the simulation).
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -908,16 +908,15 @@ impl ExitMonitor {
         guard.reaping = true;
     }
 
-    /// Sends `sig` to `pid` only while the child is guaranteed un-reaped (holding the same mutex
-    /// that [`Self::begin_reap`] acquires before `child.wait()` releases the PID).
-    fn signal_if_alive(&self, pid: libc::pid_t, sig: libc::c_int) -> bool {
+    /// Sends `sig` to `child` only while it is guaranteed un-reaped (holding the same mutex that
+    /// [`Self::begin_reap`] acquires before `child.wait()` releases the PID).
+    fn signal_if_alive(&self, child: &HelperProcess, sig: libc::c_int) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if pid <= 0 || guard.reaping || guard.exit.is_some() {
+        if guard.reaping || guard.exit.is_some() {
             return false;
         }
-        // SAFETY: `pid` is our un-reaped child process (`pid > 0`); `reap_child` cannot call
-        // `waitpid` until it acquires `self.state` and sets `reaping = true`.
-        let _ = unsafe { libc::kill(pid, sig) };
+        // `reap_child` cannot call `waitpid` until it acquires `self.state` and sets `reaping`.
+        child.signal(sig);
         true
     }
 
@@ -981,9 +980,56 @@ fn exit_result_from_status(status: ExitStatus) -> ExitResult {
     }
 }
 
+/// A helper process, as this process signals it: on Linux through a pidfd opened before anything
+/// could reap it, which names that process alone, never one that has its pid later; elsewhere
+/// by its pid.
+struct HelperProcess {
+    pid: libc::pid_t,
+    #[cfg(target_os = "linux")]
+    pidfd: OwnedFd,
+}
+
+impl HelperProcess {
+    /// The process `pid`, a child of this process no one has waited for yet.
+    fn open(pid: libc::pid_t) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: A plain system call; the descriptor it returns is this function's.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            let fd = RawFd::try_from(fd).ok().filter(|&fd| fd >= 0);
+            let fd = fd.ok_or_else(io::Error::last_os_error)?;
+            // SAFETY: `fd` was just opened, and is owned here alone.
+            Ok(Self { pid, pidfd: unsafe { OwnedFd::from_raw_fd(fd) } })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(Self { pid })
+    }
+
+    /// Sends `sig`; a process already gone is no error to its caller, which learns of the exit
+    /// from its reaper.
+    fn signal(&self, sig: libc::c_int) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: A plain system call on a descriptor this handle owns.
+        // A helper gone already (`ESRCH`) is the reaper's to report.
+        let _ = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: `pid` is this process's un-reaped child. A helper gone already is the
+        // reaper's to report.
+        let _ = unsafe { libc::kill(self.pid, sig) };
+    }
+}
+
 /// Handle to a running hardened `wasm2c` AOT `unkernel` subprocess (`unkernel-fs-hardened`).
 pub struct W2cProcessVm {
-    pid: libc::pid_t,
+    helper: HelperProcess,
     sandboxed: bool,
     vsock_queue: Option<Arc<CmdQueue>>,
     exit_monitor: Arc<ExitMonitor>,
@@ -1170,6 +1216,8 @@ impl W2cProcessVm {
             .with_context(|| format!("spawning wasm2c helper {}", binary_path.display()))?;
         let child = StartingChild(Some(child));
         let pid = i32::try_from(child.id()).context("helper PID overflows pid_t")?;
+        // Before the reaper starts, which alone waits for it: the pidfd names this process.
+        let helper = HelperProcess::open(pid).context("opening the helper's pidfd")?;
 
         let exit_monitor = ExitMonitor::new();
 
@@ -1217,7 +1265,7 @@ impl W2cProcessVm {
             .context("spawning cladefs-w2c-reaper thread")?;
 
         Ok(Self {
-            pid,
+            helper,
             sandboxed,
             vsock_queue,
             exit_monitor,
@@ -1234,7 +1282,14 @@ impl W2cProcessVm {
 
     /// The helper's process ID (valid until [`Self::exit_result`] reports its exit).
     pub fn pid(&self) -> libc::pid_t {
-        self.pid
+        self.helper.pid
+    }
+
+    /// A pidfd of the helper, open as long as this handle: what a confined process signals it
+    /// through (`confine::Role::Gofer`).
+    #[cfg(target_os = "linux")]
+    pub fn pidfd(&self) -> BorrowedFd<'_> {
+        self.helper.pidfd.as_fd()
     }
 
     /// Returns `Some(ExitResult)` once the `wasm2c` helper process has exited.
@@ -1263,10 +1318,10 @@ impl W2cProcessVm {
         if let Some(q) = &self.vsock_queue {
             q.push(BridgeCmd::Stop);
         }
-        if self.exit_monitor.signal_if_alive(self.pid, libc::SIGTERM) {
+        if self.exit_monitor.signal_if_alive(&self.helper, libc::SIGTERM) {
             if self.exit_monitor.wait_timeout(SIGTERM_EXIT_WAIT).is_none() {
                 // Child may have already exited between wait_timeout and SIGKILL; reaper joins below.
-                let _ = self.exit_monitor.signal_if_alive(self.pid, libc::SIGKILL);
+                let _ = self.exit_monitor.signal_if_alive(&self.helper, libc::SIGKILL);
             }
         }
 
@@ -1485,10 +1540,10 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn sleep");
-        let pid = i32::try_from(child.id()).unwrap();
+        let helper = HelperProcess::open(i32::try_from(child.id()).unwrap()).unwrap();
         let mon = ExitMonitor::new();
         mon.begin_reap();
-        assert!(!mon.signal_if_alive(pid, libc::SIGKILL));
+        assert!(!mon.signal_if_alive(&helper, libc::SIGKILL));
         // Child must still be alive because `signal_if_alive` refused to signal after `begin_reap`.
         assert!(child.try_wait().unwrap().is_none());
         let _ = child.kill();

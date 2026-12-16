@@ -16,9 +16,10 @@
 //!   as long as the parent's process, or the one that waits for it.
 //! - **A process confines itself** ([`confine`], Linux) once its files are open and before it
 //!   reads a tenant's input: every thread of it is held, for good, to its [`Role`]'s seccomp
-//!   allowlist. A role names no call that takes a path, makes a socket but an `AF_UNIX` pair,
-//!   connects, starts a process or runs a program, or reaches another process but the ones it
-//!   manages; a call of another architecture kills the process. A refused call fails with
+//!   allowlist. A role names no call that takes a path, makes a socket but an `AF_UNIX` stream
+//!   or sequenced-packet pair (a datagram one sends wherever an address names), connects, starts
+//!   a process or runs a program, or reaches another process but through a pidfd it holds; a
+//!   call of another architecture kills the process. A refused call fails with
 //!   `EPERM`, and the process says so on its standard error, once for each call
 //!   ([`REFUSAL_MARKER`]): an allowlist too tight for a rare path is then an error there, not an
 //!   outage, and is seen. With [`STRICT_ENV`] set (every test's environment), a refused call

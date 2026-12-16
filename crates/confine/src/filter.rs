@@ -7,7 +7,10 @@
 
 #![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
-use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W, sock_filter};
+use libc::{
+    BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W,
+    sock_filter,
+};
 use std::io;
 
 /// The architecture every call must be of (`AUDIT_ARCH_*`).
@@ -29,6 +32,8 @@ pub(crate) enum Test {
     Has(u8, u32),
     /// Argument `.0` has none of the bits `.1`.
     Lacks(u8, u32),
+    /// Argument `.0`'s bits `.1` are `.2`: a field of flags beside it (a socket's type).
+    Masked(u8, u32, u32),
 }
 
 /// What the filter does with call `nr` when every test holds.
@@ -80,21 +85,15 @@ pub(crate) fn program(rules: &[Rule]) -> io::Result<Vec<sock_filter>> {
     let too_long =
         || io::Error::new(io::ErrorKind::InvalidInput, "a rule tests too many arguments");
     for rule in rules {
-        // A rule is its number's load and test, a load and test for each argument test, then its
-        // action: each failing test skips what is left of the rule, for the next rule's load.
-        let tests = u8::try_from(rule.tests.len()).map_err(|_| too_long())?;
-        let rest = tests.checked_mul(2).and_then(|n| n.checked_add(1)).ok_or_else(too_long)?;
-        program.push(stmt(BPF_LD | BPF_W | BPF_ABS, nr));
-        program.push(jump(BPF_JMP | BPF_JEQ | BPF_K, rule.nr as u32, 0, rest));
-        for (done, test) in (0u8..).zip(&rule.tests) {
-            // Instructions after this test's jump: the tests left, then the action.
-            let skip =
-                tests.checked_sub(done).and_then(|n| n.checked_mul(2)).ok_or_else(too_long)?;
-            let skip = skip.checked_sub(1).ok_or_else(too_long)?;
-            let (arg, insn) = match *test {
-                Test::Is(arg, value) => (arg, jump(BPF_JMP | BPF_JEQ | BPF_K, value, 0, skip)),
-                Test::Has(arg, bits) => (arg, jump(BPF_JMP | BPF_JSET | BPF_K, bits, 0, skip)),
-                Test::Lacks(arg, bits) => (arg, jump(BPF_JMP | BPF_JSET | BPF_K, bits, skip, 0)),
+        // A rule is its number's load and test, each argument test (a load, a mask perhaps, and
+        // a jump), then its action: each failing test skips what is left of the rule, for the
+        // next rule's load. Each test is assembled with a placeholder skip, set once the rule's
+        // length is known.
+        let mut body: Vec<(sock_filter, bool)> = Vec::new();
+        for test in &rule.tests {
+            let arg = match *test {
+                Test::Is(arg, _) | Test::Has(arg, _) | Test::Lacks(arg, _) => arg,
+                Test::Masked(arg, _, _) => arg,
             };
             if arg >= 6 {
                 return Err(io::Error::new(
@@ -104,7 +103,47 @@ pub(crate) fn program(rules: &[Rule]) -> io::Result<Vec<sock_filter>> {
             }
             // The low word of `args[arg]`, little-endian on both architectures.
             let offset = u32::from(arg).checked_mul(8).and_then(|o| o.checked_add(args));
-            program.push(stmt(BPF_LD | BPF_W | BPF_ABS, offset.ok_or_else(too_long)?));
+            body.push((stmt(BPF_LD | BPF_W | BPF_ABS, offset.ok_or_else(too_long)?), false));
+            // The jump: `true` marks it, its skip taken on failure (`jf`, or `jt` for `Lacks`).
+            match *test {
+                Test::Is(_, value) => {
+                    body.push((jump(BPF_JMP | BPF_JEQ | BPF_K, value, 0, 0), true))
+                }
+                Test::Has(_, bits) => {
+                    body.push((jump(BPF_JMP | BPF_JSET | BPF_K, bits, 0, 0), true))
+                }
+                Test::Lacks(_, bits) => {
+                    body.push((jump(BPF_JMP | BPF_JSET | BPF_K, bits, 0, 0), true));
+                }
+                Test::Masked(_, mask, value) => {
+                    body.push((stmt(BPF_ALU | BPF_AND | BPF_K, mask), false));
+                    body.push((jump(BPF_JMP | BPF_JEQ | BPF_K, value, 0, 0), true));
+                }
+            }
+        }
+        // After the number's jump: the body, then the action.
+        let rest = u8::try_from(body.len()).ok().and_then(|n| n.checked_add(1));
+        program.push(stmt(BPF_LD | BPF_W | BPF_ABS, nr));
+        program.push(jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            rule.nr as u32,
+            0,
+            rest.ok_or_else(too_long)?,
+        ));
+        let mut tests = rule.tests.iter();
+        let mut current = tests.next();
+        for (at, (mut insn, is_jump)) in body.iter().copied().enumerate() {
+            if is_jump {
+                // Instructions after this jump: the rest of the body, then the action.
+                let skip = body.len().checked_sub(at).and_then(|n| u8::try_from(n).ok());
+                let skip = skip.ok_or_else(too_long)?;
+                if matches!(current, Some(Test::Lacks(..))) {
+                    insn.jt = skip;
+                } else {
+                    insn.jf = skip;
+                }
+                current = tests.next();
+            }
             program.push(insn);
         }
         program.push(stmt(BPF_RET | BPF_K, rule.action));
@@ -162,6 +201,8 @@ mod tests {
                 acc = u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
             } else if code == BPF_RET | BPF_K {
                 return insn.k;
+            } else if code == BPF_ALU | BPF_AND | BPF_K {
+                acc &= insn.k;
             } else {
                 let taken = match code {
                     c if c == BPF_JMP | BPF_JEQ | BPF_K => acc == insn.k,
@@ -185,6 +226,8 @@ mod tests {
             Rule { nr: 12, tests: Vec::new(), action: fail(libc::ENOSYS) },
             allow_if(13, &[Test::Is(0, 1), Test::Is(1, 2), Test::Is(2, 3)]),
             allow_if(13, &[Test::Is(5, 9)]),
+            allow_if(14, &[Test::Is(0, 1), Test::Masked(1, 0xf, 1)]),
+            allow_if(14, &[Test::Is(0, 1), Test::Masked(1, 0xf, 5)]),
         ];
         let program = program(&rules).unwrap();
         let ok = |nr, args| run(&program, ARCH, nr, args);
@@ -207,6 +250,16 @@ mod tests {
         assert_eq!(ok(13, a(0, 2, 3, 0)), REFUSE);
         assert_eq!(ok(13, a(0, 0, 0, 9)), ALLOW, "the second rule of a number applies");
         assert_eq!(ok(14, a(0, 0, 0, 0)), REFUSE);
+        // A field beside flags: its value with any flags passes, any other value fails, and the
+        // second rule of a number still applies after the first's mask.
+        for (kind, want) in
+            [(1, ALLOW), (5, ALLOW), (2, REFUSE), (3, REFUSE), (0, REFUSE), (0xf, REFUSE)]
+        {
+            for flags in [0u64, 0x80000, 0x800, 0x80800] {
+                assert_eq!(ok(14, a(1, kind | flags, 0, 0)), want, "{kind:#x} | {flags:#x}");
+            }
+        }
+        assert_eq!(ok(14, a(2, 1, 0, 0)), REFUSE);
         assert_eq!(ok(0x3fff_ffff, a(0, 0, 0, 0)), REFUSE);
         assert_eq!(run(&program, ARCH ^ 1, 10, a(0, 7, 0, 0)), libc::SECCOMP_RET_KILL_PROCESS);
         #[cfg(target_arch = "x86_64")]
@@ -219,7 +272,13 @@ mod tests {
     fn jumps_and_loads_stay_inside() {
         let mut rules = Vec::new();
         for n in 0..8 {
-            let tests: Vec<Test> = (0..n).map(|i| Test::Is(i % 6, i.into())).collect();
+            let tests: Vec<Test> = (0..n)
+                .map(|i| match i % 3 {
+                    0 => Test::Is(i % 6, i.into()),
+                    1 => Test::Lacks(i % 6, i.into()),
+                    _ => Test::Masked(i % 6, 0xff, i.into()),
+                })
+                .collect();
             rules.push(allow_if(n.into(), &tests));
         }
         let assembled = program(&rules).unwrap();

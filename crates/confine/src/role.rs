@@ -7,7 +7,8 @@
 //! Every role starts from what a threaded Rust process does with what it already holds (I/O on
 //! open descriptors, memory, its own threads, signals to itself, clocks), and adds what its own
 //! work needs. No role names a call that takes a path (`openat`, `stat`, `execve`, `bind`, ...),
-//! makes a socket but an `AF_UNIX` pair, connects one, starts a process (`clone` without
+//! makes a socket but an `AF_UNIX` stream or sequenced-packet pair, connects one, starts a
+//! process (`clone` without
 //! `CLONE_THREAD`, or with a namespace's flag; `clone3`, whose flags a filter can't read, fails
 //! with `ENOSYS`, for the C library to fall back to `clone`), traces or reads another process,
 //! mounts, or changes its credentials; `fcntl`, `ioctl` and `prctl` are held to the commands that
@@ -29,12 +30,14 @@ pub enum Role {
     /// the wire client's sealed transfer buffer, and on x86-64 `wasm2c`'s segment base for linear
     /// memory (`ARCH_SET_GS`, `ARCH_GET_GS`).
     DaxHelper,
-    /// `cladefs-gofer`, once its endpoint is open and its helper running: LISAFS and `flipcall`
-    /// on what it holds (sealed shared-memory channels, `SCM_RIGHTS`), `accept` on `listener`
-    /// alone, and signals to and reaping of its `helper` alone.
+    /// `cladefs-gofer`, once its endpoint is open and its helper spawned (before the guest's
+    /// first word): LISAFS and `flipcall` on what it holds (sealed shared-memory channels,
+    /// `SCM_RIGHTS`), `accept` on `listener` alone, signals to its `helper` through its pidfd
+    /// alone (no `kill` by pid, which a pid reused once the helper is gone would aim at another
+    /// process), and reaping its own children.
     Gofer {
-        /// The gofer's `cladefs-unkernel-dax`.
-        helper: libc::pid_t,
+        /// A pidfd of the gofer's `cladefs-unkernel-dax`, open for as long as the gofer runs.
+        helper: RawFd,
         /// Its listening socket (`--listen`), if it has one.
         listener: Option<RawFd>,
     },
@@ -54,7 +57,7 @@ impl Role {
             }
             Self::Gofer { helper, listener } => {
                 rules.extend([
-                    allow_if(libc::SYS_kill, &[Test::Is(0, helper as u32)]),
+                    allow_if(libc::SYS_pidfd_send_signal, &[Test::Is(0, helper as u32)]),
                     allow(libc::SYS_wait4),
                     allow(libc::SYS_waitid),
                 ]);
@@ -74,6 +77,10 @@ impl Role {
 const ARCH_SET_GS: u32 = 0x1001;
 #[cfg(target_arch = "x86_64")]
 const ARCH_GET_GS: u32 = 0x1004;
+
+/// A socket's type among the flags beside it (`SOCK_CLOEXEC`, `SOCK_NONBLOCK`) in `socket` and
+/// `socketpair`'s second argument (`SOCK_TYPE_MASK`, `include/linux/net.h`).
+const SOCK_TYPE_MASK: u32 = 0xf;
 
 /// The `clone` flags of a namespace, or of tracing: a thread is started with none of them.
 const CLONE_NAMESPACES: u32 = (libc::CLONE_NEWNS
@@ -125,7 +132,9 @@ fn base(pid: libc::pid_t) -> Vec<Rule> {
         allow_if(SYS_ioctl, &[Test::Is(1, TIOCGWINSZ as u32)]),
         allow_if(SYS_ioctl, &[Test::Is(1, FIONBIO as u32)]),
         // Messages and `SCM_RIGHTS` on sockets already connected, and the `AF_UNIX` pairs of
-        // wakes and channels.
+        // wakes and channels: stream or sequenced-packet pairs alone, which send to their peer
+        // whatever address a message names. A datagram socket, a pair's end included, sends to
+        // any socket an address names: a host's `/dev/log`, an abstract name.
         allow(SYS_sendmsg),
         allow(SYS_recvmsg),
         allow(SYS_sendto),
@@ -133,7 +142,14 @@ fn base(pid: libc::pid_t) -> Vec<Rule> {
         allow(SYS_shutdown),
         allow(SYS_getsockopt),
         allow(SYS_setsockopt),
-        allow_if(SYS_socketpair, &[Test::Is(0, AF_UNIX as u32)]),
+        allow_if(
+            SYS_socketpair,
+            &[Test::Is(0, AF_UNIX as u32), Test::Masked(1, SOCK_TYPE_MASK, SOCK_STREAM as u32)],
+        ),
+        allow_if(
+            SYS_socketpair,
+            &[Test::Is(0, AF_UNIX as u32), Test::Masked(1, SOCK_TYPE_MASK, SOCK_SEQPACKET as u32)],
+        ),
         // Memory, and sealed memory files of its own (transfer buffers, shared channels).
         allow(SYS_mmap),
         allow(SYS_munmap),

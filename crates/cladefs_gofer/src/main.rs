@@ -13,8 +13,8 @@
 //! It parses what a tenant controls (LISAFS from its client, and from `cladefs-lisafsd` in a guest
 //! a crafted XFS can take over; `FIEMAP` maps that drive its DAX reads), so it confines itself
 //! (board 17799): first it closes every descriptor it was handed but `--io-fd`; once its endpoint
-//! is open and its helper running, it holds every thread of itself to `confine::Role::Gofer`, and
-//! fails hard if it can't. `--unconfined` is for a test or a debugging session alone, and says so;
+//! is open and its helper spawned, before its guest mounts the tenant's disk, it holds every
+//! thread of itself to `confine::Role::Gofer`, and fails hard if it can't. `--unconfined` is for a test or a debugging session alone, and says so;
 //! `--root` needs it, as a process serving a host directory can't confine itself to it.
 
 #[cfg(not(all(target_os = "linux", not(madsim))))]
@@ -183,28 +183,36 @@ fn main() {
         eprintln!("cladefs-gofer: opening its endpoint: {err}");
         std::process::exit(1);
     });
-    let gofer_vm = match GoferVm::start_external(&vm_socket, cell, &cfg) {
-        Ok(vm) => vm,
+    let starting = match GoferVm::spawn_external(&vm_socket, cell, &cfg) {
+        Ok(starting) => starting,
         Err(err) => {
             eprintln!("cladefs-gofer: starting unkernel XFS gofer: {err:#}");
             std::process::exit(1);
         }
     };
 
-    // Its endpoint is open and its helper running: from here it touches only what it holds.
+    // Its endpoint is open and its helper spawned, its guest booting: from here, before the guest
+    // mounts the tenant's disk and speaks, it touches only what it holds.
     if unconfined {
         warn_unconfined();
     } else {
-        let role =
-            confine::Role::Gofer { helper: gofer_vm.helper_pid(), listener: endpoint.listener() };
+        use std::os::fd::AsRawFd as _;
+        let helper = starting.helper_pidfd().as_raw_fd();
+        let role = confine::Role::Gofer { helper, listener: endpoint.listener() };
         if let Err(err) = confine::confine(role) {
             eprintln!("cladefs-gofer: confining itself (seccomp): {err}");
-            if let Err(err) = gofer_vm.stop() {
-                eprintln!("cladefs-gofer: stopping its helper: {err:#}");
-            }
+            // Dropping it stops the helper.
+            drop(starting);
             std::process::exit(1);
         }
     }
+    let gofer_vm = match starting.ready() {
+        Ok(vm) => vm,
+        Err(err) => {
+            eprintln!("cladefs-gofer: starting unkernel XFS gofer: {err:#}");
+            std::process::exit(1);
+        }
+    };
 
     let boot_stats = gofer_vm.boot_stats();
     if std::env::var_os("CLADEFS_GOFER_STATS").is_some() {
@@ -254,7 +262,31 @@ impl Endpoint {
                 }
                 // SAFETY: The caller handed this process the pre-connected Unix socket `fd`, which
                 // `confine::close_inherited` kept open.
-                Ok(Self::Connection(unsafe { OwnedFd::from_raw_fd(fd) }))
+                let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+                // A stream socket alone: a datagram one sends wherever a message's address names,
+                // which a confined gofer must not reach.
+                let mut kind: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `getsockopt` writes an int and its length into the locals given.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_TYPE,
+                        (&raw mut kind).cast(),
+                        &mut len,
+                    )
+                };
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if kind != libc::SOCK_STREAM {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("--io-fd {fd} is not a stream socket (type {kind})"),
+                    ));
+                }
+                Ok(Self::Connection(sock))
             }
             (Some(_), Some(_)) => usage("pass only one of --listen or --io-fd"),
             (None, None) => usage("missing --listen PATH or --io-fd FD"),

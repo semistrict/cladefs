@@ -50,9 +50,9 @@ Set `CLADEFS_GOFER_STATS=1` to log cold-boot stage timings (`vm_init_ms`, `guest
 The gofer parses what a tenant controls: LISAFS from its client (the sandbox's Sentry), LISAFS from `cladefs-lisafsd` in a guest that a crafted XFS can take over, and `FIEMAP` extent maps that drive its DAX reads. So it confines itself, as its helper does, and a compromised gofer reaches neither another tenant's sandbox nor the host:
 
 1. **First, before it opens anything**, it closes every descriptor it was handed except `--io-fd`.
-2. **Once its endpoint is open** (`--listen` bound, or `--io-fd` taken) **and its helper is running**, every thread of it is held for good to a seccomp allowlist (`confine::Role::Gofer`, `crates/confine`), with `PR_SET_NO_NEW_PRIVS` set. The allowlist covers I/O on what it holds, sealed shared memory, its own threads, `accept` on its listener alone, and signalling and reaping its helper alone. Everything else fails with `EPERM`:
+2. **Once its endpoint is open** (`--listen` bound, or `--io-fd` taken) **and its helper is spawned**, before the guest mounts the tenant's disk and speaks, every thread of it is held for good to a seccomp allowlist (`confine::Role::Gofer`, `crates/confine`), with `PR_SET_NO_NEW_PRIVS` set. The allowlist covers I/O on what it holds, sealed shared memory, its own threads, `accept` on its listener alone, signalling its helper through the pidfd it opened when it spawned it (never by pid, which a recycled pid would aim at another process), and reaping its own children. Everything else fails with `EPERM`:
    - opening or `stat`ing a path, `connect`, `bind`
-   - any socket except an `AF_UNIX` pair
+   - any socket except an `AF_UNIX` stream or sequenced-packet pair (a datagram socket sends to whatever socket an address names)
    - `execve`, a process or a namespace
    - `ptrace` and `process_vm_readv`
    - signals to another process, `F_SETOWN`, `io_uring`, and any `ioctl` except asking a descriptor's terminal mode or size and making it non-blocking
@@ -63,6 +63,8 @@ The gofer parses what a tenant controls: LISAFS from its client (the sandbox's S
 If confinement fails, the gofer stops its helper and exits 1. It never serves unconfined. Confinement needs no privilege: no capability, no user namespace. It works as the jailer's unprivileged user, so a host need not hand the gofer pre-made namespaces or descriptors. It only needs a Linux kernel with seccomp filters and `close_range` with `CLOSE_RANGE_CLOEXEC` (5.11 or later).
 
 `--unconfined` skips the seccomp step for a test or a debugging session alone, and says so loudly on every start. `--root DIR` serves a host directory from the gofer itself, which it can't confine to that directory, so it needs `--unconfined`: it is for tests of gVisor interop, never for a tenant.
+
+`--io-fd` must be a connected stream socket: the gofer refuses any other.
 
 What a launcher still owes it: an environment without credentials. The gofer can't scrub what it was started with from its own memory. It hands its helper none of it.
 

@@ -101,6 +101,49 @@ pub struct GoferVm {
     boot_stats: GoferBootStats,
 }
 
+/// A `cladefs-unkernel-dax` spawned for a [`GoferVm`], whose guest is booting: what a gofer
+/// confines itself with ([`Self::helper_pidfd`]) before its guest mounts the cell and speaks
+/// ([`Self::ready`]). Dropped, it stops the helper.
+pub struct StartingGoferVm {
+    vm: Arc<W2cProcessVm>,
+    ready_signal: Arc<ConsoleReadySignal>,
+    host_reader: Arc<dyn DaxHostReader>,
+    vsock_port: u32,
+    boot_t0: Instant,
+    vm_init_ms: f64,
+}
+
+impl StartingGoferVm {
+    /// A pidfd of the helper: the one process a confined gofer signals
+    /// (`confine::Role::Gofer`).
+    pub fn helper_pidfd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.vm.pidfd()
+    }
+
+    /// Waits for `cladefs-lisafsd` in the guest to be ready.
+    pub fn ready(self) -> Result<GoferVm> {
+        let ready_t0 = Instant::now();
+        if let Err(err) = self.ready_signal.wait(&self.vm, READY_TIMEOUT) {
+            // Returning the primary setup error; best-effort VM teardown without commit.
+            let _ = self.vm.stop();
+            return Err(err);
+        }
+        let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = self.boot_t0.elapsed().as_secs_f64() * 1000.0;
+        let vm_init_ms = self.vm_init_ms;
+        let boot_stats = GoferBootStats { total_ms, vm_init_ms, guest_ready_ms, pid1_initrd: true };
+        Ok(GoferVm {
+            vm: self.vm,
+            vsock_port: self.vsock_port,
+            next_generation: Arc::new(AtomicU64::new(1)),
+            dax_reader: Some(self.host_reader),
+            mount_cow: MountCowState::new(),
+            shm_pool: None,
+            boot_stats,
+        })
+    }
+}
+
 impl GoferVm {
     /// Spawns `cladefs-unkernel-dax` connected to `cladefsd`'s VM socket at `vm_socket`, opens
     /// `cell`, mounts XFS, and starts `cladefs-lisafsd --init-xfs --shared-session`.
@@ -109,6 +152,16 @@ impl GoferVm {
         cell: CellId,
         cfg: &GoferVmConfig,
     ) -> Result<Self> {
+        Self::spawn_external(vm_socket, cell, cfg)?.ready()
+    }
+
+    /// Spawns `cladefs-unkernel-dax` as [`Self::start_external`] does, and returns while its guest
+    /// boots, before it mounts the cell.
+    pub fn spawn_external(
+        vm_socket: &std::path::Path,
+        cell: CellId,
+        cfg: &GoferVmConfig,
+    ) -> Result<StartingGoferVm> {
         let boot_t0 = Instant::now();
         let bin_bytes = std::fs::read(&cfg.lisafsd_bin)
             .with_context(|| format!("reading cladefs-lisafsd {}", cfg.lisafsd_bin.display()))?;
@@ -170,37 +223,19 @@ impl GoferVm {
         let vm =
             Arc::new(W2cProcessVm::boot_dax(proc_cfg).context("booting cladefs-unkernel-dax")?);
         let vm_init_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
-        let ready_t0 = Instant::now();
-
-        if let Err(err) = ready_signal.wait(&vm, READY_TIMEOUT) {
-            // Returning the primary setup error; best-effort VM teardown without commit.
-            let _ = vm.stop();
-            return Err(err);
-        }
-
-        let guest_ready_ms = ready_t0.elapsed().as_secs_f64() * 1000.0;
-        let total_ms = boot_t0.elapsed().as_secs_f64() * 1000.0;
-        let boot_stats = GoferBootStats { total_ms, vm_init_ms, guest_ready_ms, pid1_initrd: true };
-        Ok(Self {
+        Ok(StartingGoferVm {
             vm,
+            ready_signal,
+            host_reader,
             vsock_port: cfg.vsock_port,
-            next_generation: Arc::new(AtomicU64::new(1)),
-            dax_reader: Some(host_reader),
-            mount_cow: MountCowState::new(),
-            shm_pool: None,
-            boot_stats,
+            boot_t0,
+            vm_init_ms,
         })
     }
 
     /// Returns cold-boot stage timing telemetry for this VM instance.
     pub fn boot_stats(&self) -> GoferBootStats {
         self.boot_stats
-    }
-
-    /// The process ID of its `cladefs-unkernel-dax`: the one process a confined gofer signals and
-    /// reaps (`confine::Role::Gofer`).
-    pub fn helper_pid(&self) -> libc::pid_t {
-        self.vm.pid()
     }
 
     /// Returns live DAX reclaim and commit counters from `cladefs-unkernel-dax`.

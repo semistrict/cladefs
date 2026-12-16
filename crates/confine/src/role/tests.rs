@@ -186,6 +186,28 @@ fn shared_probes() -> Vec<Probe> {
             if fd >= 0 { unsafe { libc::close(fd) }; }
             outcome(fd.into())
         }, open: Some(0), confined: EPERM },
+        Probe { name: "AF_UNIX stream socketpair, flagged", call: || {
+            let mut fds = [-1; 2];
+            let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+            let rc = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) };
+            unsafe { libc::close(fds[0]); libc::close(fds[1]) };
+            outcome(rc.into())
+        }, open: Some(0), confined: 0 },
+        Probe { name: "AF_UNIX seqpacket socketpair", call: || {
+            let mut fds = [-1; 2];
+            let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+            let rc = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) };
+            unsafe { libc::close(fds[0]); libc::close(fds[1]) };
+            outcome(rc.into())
+        }, open: Some(0), confined: 0 },
+        // A datagram pair's end sends to whatever socket an address names (`/dev/log`, an
+        // abstract name): no pair of it.
+        Probe { name: "AF_UNIX datagram socketpair", call: || {
+            let mut fds = [-1; 2];
+            let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) };
+            if rc == 0 { unsafe { libc::close(fds[0]); libc::close(fds[1]) }; }
+            outcome(rc.into())
+        }, open: Some(0), confined: EPERM },
         Probe { name: "AF_INET socketpair", call: || {
             let mut fds = [-1; 2];
             outcome(unsafe { libc::socketpair(libc::AF_INET, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }.into())
@@ -329,8 +351,12 @@ fn the_dax_helper_is_refused_every_escape() {
 /// parent stands for it), and is refused every other escape.
 #[test]
 fn the_gofer_is_refused_every_escape_but_its_listener_and_helper() {
-    // SAFETY: `getpid` has no preconditions: the probing child's parent is this process.
-    let helper = unsafe { libc::getpid() };
+    // A pidfd of the probing child's parent, this process, stands for the helper's.
+    // SAFETY: `pidfd_open` of this process; the descriptor is this test's until it closes it.
+    let helper = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    assert!(helper >= 0, "pidfd_open: {}", io::Error::last_os_error());
+    let helper = helper as libc::c_int;
+    HELPER_PIDFD.store(helper, std::sync::atomic::Ordering::Relaxed);
     let mut probes = shared_probes();
     #[rustfmt::skip]
     probes.extend([
@@ -340,11 +366,29 @@ fn the_gofer_is_refused_every_escape_but_its_listener_and_helper() {
         Probe { name: "wait4 for a child",
             call: || outcome(unsafe { libc::wait4(-1, std::ptr::null_mut(), libc::WNOHANG, std::ptr::null_mut()) }.into()),
             open: Some(ECHILD), confined: ECHILD },
-        Probe { name: "kill of its helper",
-            call: || outcome(unsafe { libc::kill(parent(), 0) }.into()),
+        Probe { name: "a signal to its helper, through its pidfd",
+            call: || outcome(unsafe { libc::syscall(libc::SYS_pidfd_send_signal, helper_pidfd(), 0, 0usize, 0) }),
             open: Some(0), confined: 0 },
+        // By pid, a signal could reach whatever process has the pid once the helper is gone.
+        Probe { name: "kill of its helper by pid",
+            call: || outcome(unsafe { libc::kill(parent(), 0) }.into()),
+            open: Some(0), confined: EPERM },
+        Probe { name: "pidfd_send_signal through another descriptor",
+            call: || outcome(unsafe { libc::syscall(libc::SYS_pidfd_send_signal, NOT_OPEN, 0, 0usize, 0) }),
+            open: Some(EBADF), confined: EPERM },
     ]);
     check(Role::Gofer { helper, listener: Some(LISTENER) }, &probes);
+    // SAFETY: Closes the pidfd this test opened.
+    unsafe { libc::close(helper) };
+}
+
+/// The pidfd [`the_gofer_is_refused_every_escape_but_its_listener_and_helper`] opened, which its
+/// probes use.
+// A test's descriptor, written before its forks and read only by its forked children.
+static HELPER_PIDFD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn helper_pidfd() -> libc::c_int {
+    HELPER_PIDFD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Strict, a refused call kills the process with `SIGSYS`, after saying which call it was.
