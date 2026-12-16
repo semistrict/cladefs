@@ -208,16 +208,8 @@ fn case_sensitive(_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Builds a podman image from `image`, creates a container, and extracts
-/// its filesystem directly into `dest` (no intermediate tarball).
-///
-/// Returns an error if no container engine runs ([`engine`]) or the build/export fails.
-pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
-    let engine = engine()?;
-    let engine = engine.as_str();
-
-    let tag = image_tag(image)?;
-    let containerfile = image.containerfile;
+/// Build in a fresh context containing only the declared inputs.
+fn build_image(engine: &str, image: &Image, tag: &str) -> anyhow::Result<()> {
     // cladefs: the build's context, its downloads alone, from the host's cache, rather than this
     // process's directory, whatever it held.
     let context = tempfile::Builder::new()
@@ -235,10 +227,24 @@ pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("writing {} into the build's context", file.name))?;
     }
 
-    // Build image (podman layer cache makes this fast when unchanged)
+    let output = build_once(engine, tag, context.path(), image.containerfile)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("{engine} build failed: {stderr}");
+    }
+
+    Ok(())
+}
+
+fn build_once(
+    engine: &str,
+    tag: &str,
+    context: &Path,
+    containerfile: &str,
+) -> anyhow::Result<std::process::Output> {
     let mut build = Command::new(engine)
-        .args(["build", "-t", &tag, "-f", "-"])
-        .arg(context.path())
+        .args(["build", "-t", tag, "-f", "-"])
+        .arg(context)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -252,11 +258,19 @@ pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
         .write_all(containerfile.as_bytes())
         .with_context(|| format!("writing containerfile to {engine} stdin"))?;
 
-    let output = build.wait_with_output().with_context(|| format!("waiting for {engine} build"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("{engine} build failed: {stderr}");
-    }
+    build.wait_with_output().with_context(|| format!("waiting for {engine} build"))
+}
+
+/// Builds a podman image from `image`, creates a container, and extracts
+/// its filesystem directly into `dest` (no intermediate tarball).
+///
+/// Returns an error if no container engine runs ([`engine`]) or the build/export fails.
+pub fn prepare_rootfs(image: &Image, dest: &Path) -> anyhow::Result<()> {
+    let engine = engine()?;
+    let engine = engine.as_str();
+
+    let tag = image_tag(image)?;
+    build_image(engine, image, &tag)?;
 
     // Create a container from the image
     let create_out = Command::new(engine)
