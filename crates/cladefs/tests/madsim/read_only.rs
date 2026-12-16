@@ -583,9 +583,11 @@ async fn read_only_sqlite_buggify_storm() {
     // Concurrent read-only readers on host 2 (node 1) and host 3 (node 2), asserting snapshot
     // consistency (ext1 and ext2 always match the same committed generation, never torn/missing)
     // and EROFS on writes across BUGGIFY holds, early refreshes, GC passes, and fork deletion.
+    let first_open = Arc::new(tokio::sync::Notify::new());
     let mut reader_tasks = Vec::new();
     for host_idx in [1usize, 2usize] {
         let stop_r = stop.clone();
+        let opened_once = first_open.clone();
         let n = node(host_idx);
         reader_tasks.push(n.spawn(async move {
             let mut opens = 0usize;
@@ -597,6 +599,9 @@ async fn read_only_sqlite_buggify_storm() {
                     Ok(opened) => {
                         assert_eq!(opened, target.id);
                         opens += 1;
+                        if opens == 1 {
+                            opened_once.notify_one();
+                        }
                         // Writes through a read-only open must always fail EROFS.
                         assert_eq!(
                             g.write(ext_a(99), 0, &block_of(99, 1)).await,
@@ -670,6 +675,12 @@ async fn read_only_sqlite_buggify_storm() {
     let mut writer_guest = writer_guest;
     for generation in 2u64..=6 {
         if generation == 4 {
+            // Board 18032: keep racing both readers against the first writes, but
+            // require a successful open before injecting faults and deleting the fork.
+            // A late-booting reader can otherwise miss the entire writer loop.
+            madsim::time::timeout(STARTED_WITHIN, first_open.notified())
+                .await
+                .expect("no reader opened a snapshot before the fault window");
             faults.set(bucket_cell::faults::Odds {
                 fail_before: 0.15,
                 fail_after: 0.05,

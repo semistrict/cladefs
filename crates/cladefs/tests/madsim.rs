@@ -1771,7 +1771,7 @@ async fn base_round(
     node: madsim::runtime::NodeHandle,
     manager: &madsim::runtime::NodeHandle,
     source: u8,
-    (target, target_node): (u8, madsim::task::NodeId),
+    (target, target_node, disk_faults): (u8, madsim::task::NodeId, bool),
 ) -> Result<Option<Inherited>, String> {
     use cladefs::cladefsd::control::proto::DeleteCellRequest;
     let block = block_of(1000 + round, 1);
@@ -1815,7 +1815,7 @@ async fn base_round(
         let synced = || async move {
             connect(target).await.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await
         };
-        if let Err(errno) = calling(target, synced).await {
+        if let Err(errno) = sync_fork(target, disk_faults, synced).await {
             return Ok(Err((child, errno)));
         }
         let deleting = || async move {
@@ -2203,7 +2203,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                     node(source),
                     &manager,
                     source as u8 + 1,
-                    (target as u8 + 1, nodes[target].id()),
+                    (target as u8 + 1, nodes[target].id(), disk && cell.is_some()),
                 )
                 .await?,
             );
@@ -2437,6 +2437,97 @@ async fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
     if let Err(lost) = ephemeral_attrition(false, true).await {
         panic!("{lost}");
     }
+}
+
+/// Board 18093: a crash after journal retirement can leave a partial transfer
+/// with no entry to drive another cleanup. Only canonical staging belongs to us.
+#[madsim::test]
+async fn boot_recovers_abandoned_migration_staging() {
+    use host_fs::aio;
+    let (bucket, _) = world();
+    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
+    let node = nodes[0].id();
+    let tenant = roots[0].join("cells").join(base32_id::Padded(0).to_string());
+    let target = tenant.join(base32_id::Padded(42).to_string());
+    let staged = cladefs::ephemeral_host::staging(&target, 17);
+    let unrelated = staged.with_extension("migrating-011");
+    let explicit = cladefs::ephemeral_host::staging(&roots[0].join("cells/custom"), 18);
+    let retained = cladefs::ephemeral_host::staging(&target, 19);
+    let paths = [staged.clone(), unrelated.clone(), explicit.clone(), retained.clone()];
+    nodes[0]
+        .spawn(async move {
+            guest().await.close();
+            // A newer transfer still needs recovery. Acceptance with the target
+            // missing keeps its Receiving note across boot (board 15554).
+            let journal =
+                cladefs::ephemeral_host::host_on(current_daemon().unwrap().host()).unwrap();
+            let entry = cladefs::ephemeral_host::Entry {
+                child: cladefs::CellId { tenant: 0, id: 42 },
+                origin: bucket_cell::layout::Origin {
+                    parent: cladefs::CellId { tenant: 0, id: 1 },
+                    at: 1,
+                    epoch: 1,
+                },
+                path: target,
+                bucket: "memory:///cells".into(),
+                epoch: 1,
+                migrating: Some(cladefs::ephemeral_host::Migrating::Receiving { id: 19, token: 1 }),
+            };
+            journal.note(&entry).await.unwrap();
+            journal.accept(19, entry.child).await.unwrap();
+            for dir in paths {
+                aio::create_dir_all_durably(dir.join("parts")).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    restart_host(node).await;
+    madsim::runtime::Handle::current()
+        .get_node(node)
+        .unwrap()
+        .spawn(async move {
+            guest().await.close();
+            assert!(aio::exists(unrelated.join("parts")).await.unwrap());
+            assert!(aio::exists(retained.join("parts")).await.unwrap());
+            assert!(!aio::exists(&explicit).await.unwrap(), "orphaned {}", explicit.display());
+            assert!(!aio::exists(&staged).await.unwrap(), "orphaned {}", staged.display());
+        })
+        .await
+        .unwrap();
+}
+
+/// Board 18035: a refused migration's rmdir succeeded but its parent sync did not.
+/// The next refusal must finish the barrier before it can forget the receiving entry.
+#[madsim::test]
+async fn refused_migration_retries_the_removal_barrier() {
+    use cladefs::ephemeral_host::{self, Entry, Migrating};
+    use host_fs::{aio, faults};
+
+    let host = cladefs::Host::new();
+    let journal = ephemeral_host::open_on(&host, Path::new("/journal")).await.unwrap();
+    let entry = Entry {
+        child: cladefs::CellId { tenant: 0, id: 2 },
+        origin: bucket_cell::layout::Origin {
+            parent: cladefs::CellId { tenant: 0, id: 1 },
+            at: 1,
+            epoch: 1,
+        },
+        path: PathBuf::from("/cells/child"),
+        bucket: "memory:///migration".into(),
+        epoch: 1,
+        migrating: Some(Migrating::Receiving { id: 1, token: 1 }),
+    };
+    journal.note(&entry).await.unwrap();
+    aio::create_dir_all_durably(&entry.path).await.unwrap();
+    aio::remove_dir(&entry.path).await.unwrap();
+    faults::set(faults::Odds { fail: 1.0, reads: 0.0 });
+    let refused = journal.drop_moved(&entry).await;
+    faults::set(faults::Odds::NONE);
+    assert!(refused.is_err(), "an unsynced removal is not durable");
+    assert_eq!(journal.entry(entry.child).await.unwrap(), Some(entry.clone()));
+    journal.drop_moved(&entry).await.unwrap();
+    journal.forget(entry.child).await.unwrap();
+    assert!(!aio::exists(&entry.path).await.unwrap());
 }
 
 /// Board 5654: the ephemeral profile, the hosts' disks failing calls too, as the seed says, once
@@ -2738,6 +2829,23 @@ where
         }
     }
     panic!("{:?} never finished its check", host().id())
+}
+
+/// A disk fault can refuse the creation of the fork's first open segment with ENOSPC
+/// (board 17985). Like EIO, this fails one operation. Require the very same fork to
+/// sync on retry before deleting its base and checking the inherited block.
+async fn sync_fork<T, F>(
+    host: u8,
+    disk_faults: bool,
+    sync: impl Fn() -> F,
+) -> Result<T, cladefs::Errno>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
+    match calling(host, &sync).await {
+        Err(cladefs::Errno::ENOSPC) if disk_faults => calling(host, sync).await,
+        result => result,
+    }
 }
 
 /// Calls `call` on host `host`'s control API until it answers otherwise than the bucket or a peer
@@ -3160,15 +3268,21 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         let writing = write_round(Some(child), round, WRITES, told.clone());
         let mut written = node(host).spawn(writing);
         let wait = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
-        if madsim::time::timeout(wait, &mut written).await.is_err() {
-            // Killed as it writes: what it was told committed is Local, on the disk kept.
-            if madsim::rand::thread_rng().gen_bool(0.5) {
-                // Replaced immediately by `restart(host)` next.
+        let done = match madsim::time::timeout(wait, &mut written).await {
+            Ok(done) => done,
+            Err(_) if madsim::rand::thread_rng().gen_bool(0.5) => {
+                // Killed as it writes: what it was told committed is Local, on the disk kept.
                 let _ = node_local::kill(nodes[host].id()).await;
                 restart(host).await;
-            } else {
-                written.await.unwrap();
+                written.await
             }
+            Err(_) => written.await,
+        };
+        // A disk fault can also fail a boot under the writer waiting in guest().
+        // In either case keep every acknowledgement in told and surface any panic.
+        if let Err(ended) = done {
+            assert!(ended.is_cancelled(), "round {round}: writer failed: {ended}");
+            log::info!("round {round}: host {} stopped under its writer", host + 1);
         }
         if !madsim::rand::thread_rng().gen_bool(0.6) {
             continue;
@@ -3431,9 +3545,21 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     let mut noted = Vec::new();
     for each in 0..nodes.len() {
         let cells = roots[each].join("ephemeral/cells");
+        let directory = roots[each]
+            .join("cells")
+            .join(base32_id::Padded(0).to_string())
+            .join(base32_id::Padded(child).to_string());
         let listed = async move {
             host_fs::may_block(|| {
-                host_fs::read_dir(cells).is_ok_and(|mut found| found.next().is_some())
+                // A lost journal entry can leave a partial directory that would block
+                // the next migration back, even on a host never picked again (board 18035).
+                assert_eq!(
+                    host_fs::exists(&directory).unwrap(),
+                    each == host,
+                    "unexpected placement of {}",
+                    directory.display()
+                );
+                host_fs::read_dir(cells).unwrap().next().transpose().unwrap().is_some()
             })
         };
         if handle.get_node(nodes[each].id()).unwrap().spawn(listed).await.unwrap() {
