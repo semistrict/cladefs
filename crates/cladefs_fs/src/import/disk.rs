@@ -3043,7 +3043,14 @@ fn run_xfs_db_script(
 ) -> anyhow::Result<()> {
     use std::process::Stdio;
     let mut spawn = confine::spawn::Spawn::new(xfs_db);
-    spawn.command().arg("-x").arg(image_path).env("TERM", "dumb").stdin(Stdio::from(cmds_file));
+    spawn
+        .command()
+        .arg("-x")
+        .arg(image_path)
+        .env("TERM", "dumb")
+        .stdin(Stdio::from(cmds_file))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     for &(k, v) in extra_env {
         spawn.command().env(k, v);
     }

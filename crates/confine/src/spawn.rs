@@ -83,16 +83,17 @@ impl<'fd> Spawn<'fd> {
         self.prepare()?.spawn()
     }
 
-    /// Runs the child from the calling thread ([`Self::spawn_waited_here`]) and waits for it.
+    /// Runs the child from the calling thread (as [`Self::spawn_waited_here`]) and waits for it,
+    /// as [`Command::status`] does.
     pub fn status(self) -> io::Result<ExitStatus> {
-        self.spawn_waited_here()?.wait()
+        self.prepare()?.status()
     }
 
-    /// Runs the child from the calling thread ([`Self::spawn_waited_here`]) and waits for it,
-    /// keeping what it writes to its standard output and error.
-    pub fn output(mut self) -> io::Result<Output> {
-        self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        self.spawn_waited_here()?.wait_with_output()
+    /// Runs the child from the calling thread (as [`Self::spawn_waited_here`]) and waits for it,
+    /// as [`Command::output`] does: what it writes to a standard stream the command left unset is
+    /// kept, and one it set (`Stdio::null()`) is left as set.
+    pub fn output(self) -> io::Result<Output> {
+        self.prepare()?.output()
     }
 
     fn prepare(self) -> io::Result<Command> {

@@ -91,7 +91,10 @@ fn a_child_is_given_only_what_its_parent_hands_it() {
     // What the same command spawned plainly gets: the checks below are of something.
     assert!(field("plain env ").iter().any(|kv| kv.contains(SECRET.1)), "{lines:#?}");
     assert!(field("plain fd ").contains(&leaked), "{lines:#?}");
-    assert!(field("plain NoNewPrivs:").iter().all(|v| v.trim() == "0"), "{lines:#?}");
+    // A plain child has its parent's flag, which a runner may have set already.
+    let parent = std::fs::read_to_string("/proc/self/status").unwrap();
+    let parent = parent.lines().find_map(|l| l.strip_prefix("NoNewPrivs:")).unwrap().trim();
+    assert!(field("plain NoNewPrivs:").iter().all(|v| v.trim() == parent), "{lines:#?}");
 
     assert!(!env.iter().any(|kv| kv.contains(SECRET.1)), "{env:?}");
     assert!(names.contains(&"RUST_BACKTRACE") && names.contains(&"ADDED"), "{env:?}");
