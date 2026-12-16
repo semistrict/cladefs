@@ -69,8 +69,8 @@ pub(crate) mod stream;
 /// part from object storage in 30 to 100 ms, pages in hundreds of MiB a second for it.
 pub(super) const PAGE_INS: usize = 64;
 
-/// cladefs: how long a commit only ordered (`COMMIT` without `COMMIT_UPLOADED`) waits at most to be
-/// made local: the host's lag, which doc-2's requirement 11 bounds.
+/// Target interval between the starts of background flushes. The Local lag
+/// measured for doc-12 includes the time it takes to sync each batch.
 pub(crate) const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl Tenant {
