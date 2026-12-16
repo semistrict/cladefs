@@ -63,7 +63,7 @@ fn peers_cell_paths_are_new_names_in_the_directory_of_migrated_cells() {
 fn what_peers_stage_is_counted_and_admitted() {
     use bucket_cell::host_disk::GRANULE;
     use tonic::Code;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::isolated_test_dir();
     let staged = dir.path().join("cell.migrating-1");
     host_fs::create_dir(&staged).unwrap();
     let staging = local_cell::HostDir::new(&staged).unwrap();

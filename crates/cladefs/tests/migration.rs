@@ -112,6 +112,11 @@ fn daemon_logging(
     std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
     command.args(["--config", config_path.to_str().unwrap()]).stderr(log);
     let process = SpawnedDaemon::start(&mut command, &vms);
+    // The daemon binds the VM socket first. A queued VM connection says nothing
+    // about whether control is listening yet, especially on restart (board 17864).
+    common::process::wait_for_sockets(&[&control], |socket| {
+        format!("the daemon never served control at {}", socket.display())
+    });
     let control = Control::connect(&control).unwrap();
     Daemon { process, vms, control, ephemeral }
 }
