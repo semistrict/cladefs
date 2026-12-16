@@ -651,6 +651,7 @@ impl Command {
             Self::FormatBucket { .. }
             | Self::AddBucket { .. }
             | Self::Buckets { .. }
+            | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
             | Self::Ratchet { .. } => unreachable!("served above"),
         }
@@ -664,6 +665,7 @@ impl Command {
             Self::FormatBucket { .. }
                 | Self::AddBucket { .. }
                 | Self::Buckets { .. }
+                | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
                 | Self::Ratchet { .. }
                 | Self::ShredTenant { bucket: Some(_), .. }
@@ -705,6 +707,18 @@ impl Command {
                 let registry = registry.with_context(|| format!("reading {url}'s buckets"))?;
                 let registry = registry.with_context(|| format!("{url} records no buckets"))?;
                 print!("{}", buckets_lines(&registry));
+            }
+            Self::DeclareWalLost { url, id, reason } => {
+                let path = _cfg
+                    .wal
+                    .loss_key_file
+                    .as_deref()
+                    .context("declare-wal-lost requires [wal].loss_key_file")?;
+                cladefs::bucket::declare_wal_lost(&url, path, id, &reason).map_err(printable)?;
+                eprintln!(
+                    "WARNING: WAL volume {} permanently declared lost. All cells referencing it may lose unuploaded commits.",
+                    bucket_cell::layout::format_wal_uuid(id)
+                );
             }
             Self::Formats { url } => {
                 let metadata = cladefs::bucket::bucket_formats(&url).map_err(printable);
@@ -844,6 +858,7 @@ impl Command {
             Self::FormatBucket { .. }
             | Self::AddBucket { .. }
             | Self::Buckets { .. }
+            | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
             | Self::Ratchet { .. } => unreachable!("handled above"),
         };
