@@ -248,21 +248,37 @@ async fn relay_port(
     }
 }
 
-/// Copies what each of `guest` and `host` sends to the other until either of them ends. A
-/// Firecracker connection ends whole as either side's stream does (a host stream's end shuts the
-/// guest's connection down both ways; the guest's shutdown, or a reset, drops Firecracker's
-/// stream), so waiting on the other direction, as `copy_bidirectional` does, would only keep a
-/// relay, and its descriptors, after its guest closed the connection, while the guest opens
-/// others in its place, past Firecracker's own bound.
+/// Copies what each of `guest` and `host` sends to the other, as long as the guest's connection
+/// lasts. Firecracker's stream ends only as the guest's connection does (the guest's shutdown of
+/// both ways, a reset, or its own teardown), so the relay ends with it, whatever the host's side
+/// holds open: waiting on the host's side, as `copy_bidirectional` does, kept a relay, and its
+/// descriptors, after its guest closed the connection, while the guest opened others in its
+/// place, past Firecracker's own bound. The host's side ending its writes is passed on, as
+/// Firecracker passes it to the guest, and what the guest sends meanwhile still reaches the host:
+/// Firecracker drains it (`LocalClosed`) until it ends the connection.
 async fn relay(mut guest: UnixStream, mut host: UnixStream) {
+    use tokio::io::AsyncWriteExt as _;
     let (mut from_guest, mut to_guest) = guest.split();
     let (mut from_host, mut to_host) = host.split();
-    // Either direction ending, at its end or with an error, ends the connection: nothing of it
-    // remains to tell.
+    let upstream = tokio::io::copy(&mut from_guest, &mut to_host);
+    tokio::pin!(upstream);
     tokio::select! {
-        _ = tokio::io::copy(&mut from_guest, &mut to_host) => {}
-        _ = tokio::io::copy(&mut from_host, &mut to_guest) => {}
+        // The guest's connection is over, at its end or with an error: nothing of it remains to
+        // tell.
+        _ = &mut upstream => return,
+        downstream = tokio::io::copy(&mut from_host, &mut to_guest) => {
+            // An error writing to Firecracker's stream ends the connection.
+            if downstream.is_err() {
+                return;
+            }
+        }
     }
+    if to_guest.shutdown().await.is_err() {
+        return;
+    }
+    // Its end, or an error writing to the host's side, ends the connection: nothing of it remains
+    // to tell.
+    let _ = upstream.await;
 }
 
 impl Drop for VsockBridge {
@@ -286,7 +302,7 @@ mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
     use std::os::fd::AsRawFd as _;
-    use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
+    use std::os::unix::net::UnixStream as StdStream;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -295,11 +311,19 @@ mod tests {
     const PORT: u32 = 1024;
 
     /// A VM's bridge, of one port, its jail and its state in `dir`, and the host's side of its
-    /// guest's connections: each the VM manager accepted, held open.
+    /// guest's connections: each the VM manager accepted, held open, its reads waiting [`WAIT`] at
+    /// most.
     struct Vm {
         _bridge: VsockBridge,
         jail_port: PathBuf,
         accepted: Arc<Mutex<Vec<StdStream>>>,
+        accepting: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Vm {
+        fn drop(&mut self) {
+            self.accepting.abort();
+        }
     }
 
     impl Vm {
@@ -308,18 +332,19 @@ mod tests {
             std::fs::create_dir_all(&state).unwrap();
             std::fs::create_dir_all(&jail).unwrap();
             let public = state.join("v");
-            let host = StdListener::bind(state.join(format!("v_{PORT}"))).unwrap();
+            let host = UnixListener::bind(state.join(format!("v_{PORT}"))).unwrap();
             let accepted = Arc::new(Mutex::new(Vec::new()));
             let holding = Arc::clone(&accepted);
-            std::thread::spawn(move || {
-                for stream in host.incoming() {
-                    holding.lock().unwrap().push(stream.unwrap());
+            let accepting = tokio::spawn(async move {
+                loop {
+                    let stream = host.accept().await.unwrap().0.into_std().unwrap();
+                    holding.lock().unwrap().push(waiting(stream));
                 }
             });
             // SAFETY: plain system calls reading the process's IDs.
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
             let bridge = VsockBridge::create(public, &jail.join("v"), &[PORT], uid, gid).unwrap();
-            Self { _bridge: bridge, jail_port: jail.join(format!("v_{PORT}")), accepted }
+            Self { _bridge: bridge, jail_port: jail.join(format!("v_{PORT}")), accepted, accepting }
         }
 
         /// A connection of its guest's to its port, as Firecracker makes it, the VM's user: read
@@ -372,7 +397,8 @@ mod tests {
     /// Board 17535: a guest's connections to its VM's host ports cost machined two descriptors
     /// each, for as long as its relay lasts. A guest holds no more than [`MOST_RELAYED`] of them,
     /// those past it closed as they come, which leaves another VM's relays working; and a relay
-    /// ends as either side closes its connection, its room then another's. Before, every
+    /// ends as its guest closes its connection, its room then another's, while the host's side
+    /// ending its writes is passed on and what the guest sends after still reaches it. Before, every
     /// connection was relayed, as many as Firecracker lets a guest open, 1,023, and a relay
     /// whose guest closed it held on until the host's side closed too, so that a guest could open
     /// others in their place, without end.
@@ -398,7 +424,7 @@ mod tests {
             assert!(comes_true(|| mallory.relays() == MOST_RELAYED), "{} relays", mallory.relays());
             let mut refused = 0;
             let all_refused = comes_true(|| {
-                refused = opened.iter_mut().filter(|stream| closed(stream)).count();
+                refused = opened.iter_mut().map(closed).filter(|&closed| closed).count();
                 refused == past
             });
             assert!(all_refused, "{refused} connections refused of {past}");
@@ -421,10 +447,27 @@ mod tests {
             assert!(comes_true(|| mallory.relays() == 0), "{} relays", mallory.relays());
             let again: Vec<StdStream> = (0..MOST_RELAYED).map(|_| mallory.connect()).collect();
             assert!(comes_true(|| mallory.relays() == MOST_RELAYED), "{} relays", mallory.relays());
-            // And the host's side closing its connections ends theirs too.
-            mallory.accepted.lock().unwrap().clear();
-            for stream in again {
-                assert!(closed(&mut waiting(stream)), "a relay outlived the host's side");
+            // The host's side ending its writes is passed on, and what the guest sends after
+            // still reaches it, as Firecracker drains a connection the host shut down.
+            let mut again: Vec<StdStream> = again.into_iter().map(waiting).collect();
+            let hosts: Vec<StdStream> = mallory.accepted.lock().unwrap().drain(..).collect();
+            let hosts: Vec<StdStream> =
+                hosts.into_iter().filter(|stream| !hung_up(stream)).collect();
+            assert_eq!(hosts.len(), MOST_RELAYED);
+            for host in &hosts {
+                host.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+            for guest in &mut again {
+                assert!(closed(guest), "the host's end of its writes passed on");
+                guest.write_all(b"late").unwrap();
+            }
+            // And the guest closing its connections then ends their relays.
+            drop(again);
+            for mut host in hosts {
+                let mut late = Vec::new();
+                host.read_to_end(&mut late).unwrap();
+                assert_eq!(late, b"late", "what the guest sent after the host's end");
+                assert!(comes_true(|| hung_up(&host)), "a relay outlived its guest's connection");
             }
         });
         guest.await.unwrap();
