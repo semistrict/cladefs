@@ -326,8 +326,7 @@ pub struct CellClient {
     cell: u64,
     tenant: u64,
     ephemeral: bool,
-    /// Whether this connection opened the cell strictly read-only (`Opening::ReadOnlySqlite`,
-    /// board 16957).
+    /// Whether the daemon serves a pinned snapshot requiring non-copying windows.
     read_only: bool,
     /// The daemon's physical memory, which the window maps pages of, by arena: its
     /// tenant's, the default tenant's if of none, and the default arena, read-only (TASK-43,
@@ -428,7 +427,6 @@ impl CellClient {
     /// first non-DAX read or write (board 11707, hotbed question 575).
     fn open(client: Arc<Client>, cell_dir: &Path, opening: Opening) -> Result<Self, Error> {
         let shape = TransferShape::of(&opening);
-        let read_only = matches!(opening, Opening::ReadOnlySqlite | Opening::DiskVersion(_));
         let open =
             Request::Open { path: cell_dir.to_owned(), opening, build: cladefs_core::BUILD_COMMIT };
         let reply = client.request_blocking(&open).map_err(|errno| match errno {
@@ -446,7 +444,8 @@ impl CellClient {
                 ))),
                 errno => Error::new(anyhow::Error::new(errno).context("the daemon named no arena")),
             })?;
-        let Opened { cell, tenant, arena, max_map_count, ephemeral, capacity } = opened;
+        let Opened { cell, tenant, arena, max_map_count, ephemeral, snapshot: read_only, capacity } =
+            opened;
         // Preserve any non-ask `CAPACITY` notification received after the server published the
         // writer and before `OPEN`'s reply was decoded (board 11697).
         client.capacity_state.lock().unwrap().current.get_or_insert(capacity);
@@ -619,7 +618,7 @@ impl CellClient {
         self.ephemeral
     }
 
-    /// Whether the cell was opened strictly read-only (`Opening::ReadOnlySqlite`, board 16957).
+    /// Whether the daemon serves a pinned snapshot requiring non-copying windows.
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -1801,6 +1800,11 @@ impl DaemonConnection {
     /// one.
     pub fn open_disk(self, cell_dir: impl AsRef<Path>, capacity: u64) -> Result<CellClient, Error> {
         self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Disk))
+    }
+
+    /// Read an existing managed disk without taking it when the bucket holds its commits.
+    pub fn open_disk_read_only(self, cell: cladefs_core::CellId) -> Result<CellClient, Error> {
+        self.opening(Path::new(&cell.to_string()), Opening::ReadOnlyDisk)
     }
 
     /// Attach an immutable uploaded disk version without opening the live cell.

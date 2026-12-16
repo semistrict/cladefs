@@ -4,7 +4,7 @@
 
 //! Opening, creating, taking, placing, and deleting [`OpenCell`]s through [`Opening`].
 
-use super::{Arenas, CellHolding, ExtentInfo, OpenCell, Whose};
+use super::{Arenas, CellHolding, ExtentInfo, OpenCell, VersionInfo, Whose};
 use crate::cell_dir;
 use crate::dax::WindowChanges;
 use crate::error::{Errno, Error, Result};
@@ -73,6 +73,7 @@ pub struct InspectedCell {
     pub info: ExtentInfo,
     pub holding: CellHolding,
     pub root: Vec<u8>,
+    pub versions: Vec<VersionInfo>,
     pub public: bool,
     pub committed: u64,
     pub durable: Option<local_cell::upload::InspectedDurability>,
@@ -182,6 +183,7 @@ impl Opening {
                     },
                 },
                 root: meta.root,
+                versions: VersionInfo::list(meta.versions),
                 public,
                 committed: meta.committed,
                 durable: meta.durability,
@@ -208,12 +210,14 @@ impl Opening {
                 info: open_cell.info()?,
                 holding: open_cell.holding()?,
                 root: open_cell.root()?,
+                versions: open_cell.versions(),
                 public: open_cell.is_public(),
                 committed: open_cell.committed()?,
                 // An unborn cell's commits in its log, uploaded once its head is made: what its
                 // uploader has left (review 737 #4486).
                 durable: open_cell.upload_status()?.map(|upload| {
                     local_cell::upload::InspectedDurability {
+                        published: upload.taking.is_some(),
                         uploaded: upload.uploaded,
                         pending_bytes: upload.pending_bytes,
                         fsync: upload.fsync,

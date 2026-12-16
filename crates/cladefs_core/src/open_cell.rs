@@ -381,6 +381,22 @@ pub struct VersionInfo {
     pub shared: bool,
 }
 
+impl VersionInfo {
+    fn list(versions: local_cell::upload::Versions) -> Vec<Self> {
+        let uploaded = (versions.uploaded.into_iter()).map(|version| VersionInfo {
+            id: version.id,
+            uploaded: true,
+            shared: version.shared,
+        });
+        let local = (versions.local.into_iter()).map(|(_, made)| VersionInfo {
+            id: made.id,
+            uploaded: false,
+            shared: false,
+        });
+        uploaded.chain(local).collect()
+    }
+}
+
 /// cladefs: the `MAP`s of open extents refused (backlog doc-13), which no guest makes: a tripwire,
 /// which the daemon's metrics show.
 // The process's count, every simulated host's together, as a process's metrics are.
@@ -2878,18 +2894,7 @@ impl OpenCell {
     /// for the bucket (board 17463).
     pub fn versions(&self) -> Vec<VersionInfo> {
         let Some(uploader) = self.uploader.as_ref() else { return Vec::new() };
-        let versions = uploader.versions();
-        let uploaded = (versions.uploaded.into_iter()).map(|version| VersionInfo {
-            id: version.id,
-            uploaded: true,
-            shared: version.shared,
-        });
-        let local = (versions.local.into_iter()).map(|(_, made)| VersionInfo {
-            id: made.id,
-            uploaded: false,
-            shared: false,
-        });
-        uploaded.chain(local).collect()
+        VersionInfo::list(uploader.versions())
     }
 
     /// cladefs: the IDs of the versions [`OpenCell::versions`] says, uploaded or not, unless its

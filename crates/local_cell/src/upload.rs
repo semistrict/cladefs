@@ -1070,6 +1070,8 @@ pub async fn open_ephemeral<D: Dir>(
 /// uploader or taking the bucket head (board 16190, review 719 #4430).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectedDurability {
+    /// Whether this state has a published head, as opposed to a local creation plan.
+    pub published: bool,
     /// Last commit epoch acknowledged in the cold bucket (0 if none).
     pub uploaded: u64,
     /// Pending local WAL bytes not yet acknowledged in the cold bucket.
@@ -1114,7 +1116,7 @@ fn inspect_unborn_plan<D: Dir>(
     let chain = bucket_cell::writer::newborn_of(cell, head.epoch, &unborn.state);
     let cold_uploaded = unborn.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
     let taken_cell = TakenCell::of(head, &unborn.state, chain);
-    claimed.inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded)
+    claimed.inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded, false)
 }
 /// Inspects a closed bucket-backed cell directory strictly read-only without taking its bucket
 /// head, mutating local disk, or fencing an active writer (board 16190, review 719 #4428–#4431,
@@ -1298,7 +1300,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
         cancel.check()?;
         let ring = if has_deks { ring } else { ring.for_version(cell) };
         return host_fs::blocking_async(|| {
-            claimed.inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded)
+            claimed.inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded, true)
         })
         .await;
     }
@@ -2025,6 +2027,20 @@ pub struct Versions {
     pub local: Vec<(u64, bucket_cell::layout::NewVersion)>,
 }
 
+impl Versions {
+    /// Combines the versions the head names, `uploaded`, with those its commits cut that it names
+    /// not yet.
+    pub(crate) fn combine(
+        uploaded: Vec<bucket_cell::layout::Version>,
+        local: Vec<(u64, bucket_cell::layout::NewVersion)>,
+    ) -> Versions {
+        let local = (local.into_iter())
+            .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
+            .collect();
+        Versions { uploaded, local }
+    }
+}
+
 /// A writer's taking of its cell's head: with the fencing token it took it with, of the epoch,
 /// and when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2497,7 +2513,7 @@ impl<D: Dir> Uploader<D> {
             let local = self.cell().local_versions(before);
             let after = self.shared.head_acknowledged();
             if before == after {
-                return Self::combine_versions(uploaded, local);
+                return Versions::combine(uploaded, local);
             }
         }
     }
@@ -2518,19 +2534,7 @@ impl<D: Dir> Uploader<D> {
         if before != after {
             return None;
         }
-        Some((Self::combine_versions(uploaded, local), settled))
-    }
-
-    /// Combines the versions the head names, `uploaded`, with those its commits cut that it names
-    /// not yet.
-    fn combine_versions(
-        uploaded: Vec<bucket_cell::layout::Version>,
-        local: Vec<(u64, bucket_cell::layout::NewVersion)>,
-    ) -> Versions {
-        let local = (local.into_iter())
-            .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
-            .collect();
-        Versions { uploaded, local }
+        Some((Versions::combine(uploaded, local), settled))
     }
 
     /// cladefs: drops the versions `ids` names, uploaded or local: the head swapped to name them

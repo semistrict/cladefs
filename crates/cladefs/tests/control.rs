@@ -388,13 +388,44 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     host_a.sync(cell).unwrap();
     host_a.share(cell, v2.version, true).unwrap();
 
+    // A new placement cannot reuse the previous taking. Listing a closed local copy
+    // should still leave the bucket head untouched.
+    host_a.place(cell, 11).unwrap();
+    let home = host_a.inner.home_bucket().unwrap();
+    let epoch = |host: &Daemon| {
+        host.runtime
+            .block_on(bucket_cell::states::read_trusted(&*home, cell))
+            .unwrap()
+            .head()
+            .unwrap()
+            .unwrap()
+            .epoch
+    };
+    let before = epoch(&host_a);
+    let local = host_a.list_versions(cell).unwrap();
+    let read_disk = |host: &Daemon| {
+        let reader = cladefs::DaemonConnection::connect(&host.vms)
+            .unwrap()
+            .open_disk_read_only(cell)
+            .unwrap();
+        assert!(reader.is_read_only());
+        assert_eq!(reader.root().unwrap(), b"v2");
+        assert_eq!(reader.commit_ordered(None), Err(Errno::EROFS));
+        reader
+    };
+    let local_reader = read_disk(&host_a);
+    let after = epoch(&host_a);
+    assert_eq!(after, before);
+
     // Keep an active writer open on host A while host B lists versions to prove host B takes no
     // placement and fences no writer.
     let vm_a_live = host_a.open(cell);
+    let remote_reader = read_disk(&host_b);
 
     // Host B has never held `cell`, yet `ListVersions` answers both uploaded versions oldest-first
     // with accurate `uploaded` and `shared` flags.
     let listed = host_b.list_versions(cell).unwrap();
+    assert_eq!(local, listed);
     assert_eq!(
         listed,
         vec![
@@ -415,6 +446,13 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     drop(vm_a_live);
     host_a.wait_closed(cell);
     host_a.sync(cell).unwrap();
+
+    for reader in [local_reader, remote_reader] {
+        assert_eq!(reader.root().unwrap(), b"v2");
+        let mut bytes = vec![0; payload_v2.len()];
+        reader.read(extent2, 0, &mut [cladefs::VolatileSliceMut::from(&mut bytes[..])]).unwrap();
+        assert_eq!(bytes, payload_v2);
+    }
 
     // Host B forks the newest listed version into an ephemeral cell (`persistent=false`) and reads
     // host A's data.

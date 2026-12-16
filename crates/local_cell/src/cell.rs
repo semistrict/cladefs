@@ -1873,13 +1873,7 @@ impl<D: Dir> Recovering<D> {
         }
         // cladefs: the versions its log's segments cut, which its cell's head names once their
         // segments are acknowledged (TASK-476).
-        let cuts: BTreeMap<u64, NewVersion> = (wal.segments())
-            .filter_map(|(footer, _)| {
-                let last = footer.contents.commits.last()?;
-                Some(footer.contents.versions.iter().map(move |cut| (epoch_of(*last), *cut)))
-            })
-            .flatten()
-            .collect();
+        let cuts = version_cuts(&wal);
         let assembled = Assembled {
             options,
             extents,
@@ -1914,6 +1908,16 @@ impl<D: Dir> Recovering<D> {
     }
 }
 
+fn version_cuts<T>(wal: &Wal<T>) -> BTreeMap<u64, NewVersion> {
+    (wal.segments())
+        .filter_map(|(footer, _)| {
+            let last = footer.contents.commits.last()?;
+            Some(footer.contents.versions.iter().map(move |cut| (epoch_of(*last), *cut)))
+        })
+        .flatten()
+        .collect()
+}
+
 /// Metadata observed by strictly read-only inspection of a closed bucket-backed cell
 /// (`upload::inspect_cancellable`, board 16190, review 724 #4459): carries only cell metadata and
 /// durability counters, never constructing a `LocalCell`/`OpenCell` or exposing synthetic extent
@@ -1923,6 +1927,7 @@ pub struct InspectedMetadata {
     pub cell: CellId,
     pub kind: Option<Kind>,
     pub info: Info,
+    pub versions: crate::upload::Versions,
     pub root: Vec<u8>,
     pub committed: u64,
     pub durability: Option<crate::upload::InspectedDurability>,
@@ -1987,6 +1992,7 @@ impl<D: Dir> ClaimedReadOnly<D> {
             info,
             root,
             committed,
+            versions: Default::default(),
             durability,
             disk_bytes,
             disk_charged,
@@ -2003,6 +2009,7 @@ impl<D: Dir> ClaimedReadOnly<D> {
         taken: &bucket_cell::TakenCell,
         keys: &Arc<Ring>,
         cold_uploaded: u64,
+        published: bool,
     ) -> Result<InspectedMetadata, crate::upload::Failure> {
         if state.cell != self.file.cell {
             return Err(crate::upload::Failure::msg(format!(
@@ -2050,6 +2057,7 @@ impl<D: Dir> ClaimedReadOnly<D> {
         let (disk_bytes, disk_charged) =
             self.dir.footprint().map_or((0, 0), |fp| (fp.bytes(), fp.charged()));
         let durability = crate::upload::InspectedDurability {
+            published,
             uploaded: cold_uploaded,
             pending_bytes,
             fsync: taken.head.level.unwrap_or(bucket_cell::layout::Fsync::Ordered),
@@ -2061,6 +2069,13 @@ impl<D: Dir> ClaimedReadOnly<D> {
             info,
             root,
             committed,
+            versions: crate::upload::Versions::combine(
+                taken.head.versions.clone(),
+                version_cuts(&wal)
+                    .into_iter()
+                    .filter(|(commit, _)| *commit > cold_uploaded)
+                    .collect(),
+            ),
             durability: Some(durability),
             disk_bytes,
             disk_charged,
