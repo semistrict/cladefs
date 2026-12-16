@@ -1486,7 +1486,7 @@ mod tests {
         let fault = |offset| {
             stage.try_map(offset, PhysLocation { arena: ArenaId::DEFAULT, offset }, unit).unwrap()
         };
-        for offset in (0..SLAB).step_by(unit as usize).rev() {
+        for offset in (0..SLAB / unit).rev().map(|i| i * unit) {
             file.as_file().write_all_at(&[(offset / unit) as u8], offset).unwrap();
             fault(offset);
         }
