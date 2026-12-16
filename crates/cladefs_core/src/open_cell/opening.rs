@@ -138,6 +138,14 @@ impl Opening {
     /// head, mutating local disk, fencing an active writer/Fast WAL, or returning an [`OpenCell`]
     /// (board 16190, review 724 #4453–#4461).
     pub async fn inspect(self, path: impl AsRef<Path>) -> Result<InspectedCell, Error> {
+        self.inspect_for_read(path).await?.ok_or_else(|| Errno::ESTALE.into())
+    }
+
+    /// As [`Self::inspect`], returning None for a take that needs recovery.
+    pub async fn inspect_for_read(
+        self,
+        path: impl AsRef<Path>,
+    ) -> Result<Option<InspectedCell>, Error> {
         let path = path.as_ref();
         let span = trace::Span::start("store.inspect");
         span.set_with(trace::STORE, || path.display().to_string());
@@ -154,10 +162,14 @@ impl Opening {
                 return Err(Errno::EBUSY.into());
             }
             if ephemeral {
-                return self.inspect_opened(path, &span).await;
+                return self.inspect_opened(path, &span).await.map(Some);
             }
             let keeping = self.keeping.clone();
-            let meta = host_cell::inspect_on(&self.host, path, keeping).await?;
+            let Some((meta, _)) =
+                host_cell::inspect_with_bucket_on(&self.host, path, keeping).await?
+            else {
+                return Ok(None);
+            };
             if crate::bucket::is_forgotten_on(&self.host, meta.cell) {
                 return Err(Errno::EACCES.into());
             }
@@ -193,7 +205,7 @@ impl Opening {
                 granted: meta.granted,
             };
             span.set_cell(cell.cell);
-            Ok(cell)
+            Ok(Some(cell))
         };
         span.run_async(inspected).await
     }

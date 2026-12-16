@@ -2897,6 +2897,12 @@ impl OpenCell {
         VersionInfo::list(uploader.versions())
     }
 
+    /// Versions after recovery of an unfinished take has confirmed its first state.
+    pub async fn recovered_versions(&self) -> Result<Vec<VersionInfo>, Errno> {
+        let Some(uploader) = self.uploader.as_ref() else { return Ok(Vec::new()) };
+        Ok(VersionInfo::list(uploader.recovered_versions().await.map_err(upload_errno)?))
+    }
+
     /// cladefs: the IDs of the versions [`OpenCell::versions`] says, uploaded or not, unless its
     /// writer's head is busy this instant: what a test reads without awaiting, its daemon's state
     /// taken at one instant (board 15001). Returns `(ids, settled)` where `settled` is `false`

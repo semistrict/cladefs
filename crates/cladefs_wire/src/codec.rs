@@ -2136,8 +2136,8 @@ mod tests {
     fn requests_with_flags_their_kinds_dont_know_are_refused() {
         let known = |kind: u32| -> u32 {
             match kind {
-                // `OPEN_SQLITE` alone, an existing SQLite cell's opening (board 16904).
-                OPEN => 0b10_1111,
+                // Single flags valid on an otherwise empty OPEN body.
+                OPEN => OPEN_CREATE | OPEN_FORK | OPEN_SQLITE | OPEN_EPHEMERAL | OPEN_DISK,
                 READ => 0b1,
                 WRITE => 0b11_1111,
                 COMMIT => 0b111,
@@ -2188,7 +2188,7 @@ mod tests {
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
-        // A disk read-only open also requires a nonzero named version.
+        // OPEN_DISK alone reads the current disk. Adding OPEN_READ_ONLY selects a named version.
         refused(OPEN, OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_CREATE | OPEN_SQLITE | OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_DISK | OPEN_READ_ONLY, b"store\0abc");

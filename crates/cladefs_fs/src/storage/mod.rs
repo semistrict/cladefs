@@ -76,7 +76,11 @@ impl Storage {
                 return Ok(None);
             }
             let cache = keeping.cache.clone();
-            let (meta, bucket) = host_cell::inspect_with_bucket_on(&owner, &dir, keeping).await?;
+            let Some((meta, bucket)) =
+                host_cell::inspect_with_bucket_on(&owner, &dir, keeping).await?
+            else {
+                return Ok(None);
+            };
             if meta.kind.is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk) {
                 return Err(cladefs_core::Errno::EINVAL.into());
             }

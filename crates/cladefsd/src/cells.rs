@@ -1736,7 +1736,7 @@ async fn inspect_closed(
     daemon: &Arc<Daemon>,
     path: &Path,
     hold: Hold,
-) -> Result<cladefs_core::InspectedCell, Errno> {
+) -> Result<Option<cladefs_core::InspectedCell>, Errno> {
     let daemon_bg = Arc::clone(daemon);
     let path_bg = path.to_owned();
     let cleanup = daemon.cleanup_work.track();
@@ -1751,7 +1751,7 @@ async fn inspect_closed(
                 cladefs_core::ArenaChoice::BypassCache,
             )
             .guest(false);
-            opening.inspect(&path_bg).await
+            opening.inspect_for_read(&path_bg).await
         })
         .await
         .map_err(|err| err.errno)
@@ -3099,7 +3099,19 @@ pub(super) async fn versions(
     daemon: &Arc<Daemon>,
     path: PathBuf,
 ) -> Result<Vec<cladefs_core::VersionInfo>, Errno> {
-    read_metadata(daemon, &path, |cell, _| Ok(cell.versions()), |meta| Ok(meta.versions)).await
+    if let Some(versions) =
+        read_metadata(daemon, &path, |cell, _| Ok(cell.versions()), |meta| Ok(meta.versions))
+            .await?
+    {
+        return Ok(versions);
+    }
+    // PlaceCell fenced a foreign holder without opening its epoch. Only a writer can
+    // recover that epoch and determine which version cuts survived.
+    with_cell_detailed(daemon, &path, async |cell| {
+        cell.recovered_versions().await.map_err(CellError::from)
+    })
+    .await
+    .map_err(|err| err.errno)
 }
 
 /// cladefs: the uploaded versions of `cell` read directly from its head in `daemon`'s bucket when
@@ -5213,7 +5225,8 @@ pub(super) async fn logical_capacity(daemon: &Arc<Daemon>, path: PathBuf) -> Res
         |cell, _| logical_capacity_of(cell),
         |meta| inspected_capacity(&meta),
     )
-    .await
+    .await?
+    .ok_or(Errno::ESTALE)
 }
 
 fn inspected_capacity(inspected: &cladefs_core::InspectedCell) -> Result<u64, Errno> {
@@ -5231,24 +5244,25 @@ fn inspected_capacity(inspected: &cladefs_core::InspectedCell) -> Result<u64, Er
 
 /// Metadata reads borrow an existing writer or inspect the closed directory without
 /// taking the cell. The boolean distinguishes a live connection from a lingering instance.
+/// None means the closed cell needs a writer to finish a take.
 async fn read_metadata<T>(
     daemon: &Arc<Daemon>,
     path: &Path,
     read: impl FnOnce(&OpenCell, bool) -> Result<T, Errno>,
     closed: impl FnOnce(cladefs_core::InspectedCell) -> Result<T, Errno>,
-) -> Result<T, Errno> {
+) -> Result<Option<T>, Errno> {
     if let Some(open_cell) = open_by_connection(daemon, path) {
-        return inspect(daemon, open_cell, |cell| read(cell, true));
+        return inspect(daemon, open_cell, |cell| read(cell, true)).map(Some);
     }
     if let Some(kept) = kept(daemon, &cell_dir_key(path)) {
         let result = read(&kept.open_cell, false);
         release_held(kept).await;
-        return result;
+        return result.map(Some);
     }
     let held = match daemon.table.writer_or_hold_async(&cell_dir_key(path), CLOSE_WAIT).await? {
         cladefs_core::cell_table::Holding::Writer(writer) => {
             let open_cell = writer.cell().cloned().ok_or(Errno::EBUSY)?;
-            return inspect(daemon, open_cell, |cell| read(cell, true));
+            return inspect(daemon, open_cell, |cell| read(cell, true)).map(Some);
         }
         cladefs_core::cell_table::Holding::Held(hold) => {
             close_kept_for_caller(daemon, hold).await?
@@ -5260,7 +5274,7 @@ async fn read_metadata<T>(
     if let Some(open_cell) = held.instance() {
         let here = Here::of(daemon, open_cell, Some(held));
         let state = read(&here.held().open_cell, false);
-        return finish_here(here, state).await;
+        return finish_here(here, state).await.map(Some);
     }
     held.wait_closed_async(CLOSE_WAIT).await?;
     if !exists(path).await?
@@ -5271,7 +5285,7 @@ async fn read_metadata<T>(
     {
         return Err(Errno::ENOENT);
     }
-    closed(inspect_closed(daemon, path, held).await?)
+    inspect_closed(daemon, path, held).await?.map(closed).transpose()
 }
 
 /// A pinned bucket view is sufficient only if it includes all local commits.
@@ -5305,7 +5319,8 @@ pub(super) async fn snapshot_kind(
             Ok((current && !meta.ephemeral).then(|| meta.kind.unwrap_or(Kind::Disk)))
         },
     )
-    .await?;
+    .await?
+    .flatten();
     if kind.is_none() {
         return Ok(None);
     }
@@ -5349,7 +5364,8 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
             })
         },
     )
-    .await
+    .await?
+    .ok_or(Errno::ESTALE)
 }
 
 /// How many cells connections have open on `daemon`, to write (`metrics`).

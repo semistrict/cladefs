@@ -1320,16 +1320,20 @@ pub async fn inspect_on(
     path: &Path,
     keeping: upload::Options,
 ) -> Result<local_cell::InspectedMetadata, Failure> {
-    inspect_with_bucket_on(host, path, keeping).await.map(|(meta, _)| meta)
+    inspect_with_bucket_on(host, path, keeping)
+        .await?
+        .map(|(meta, _)| meta)
+        .ok_or_else(|| bucket_cell::Error::Stale.into())
 }
 
 /// Keeps the bucket selected by the claimed directory alongside its metadata so a
 /// reader never resolves the directory a second time to decide where to pin.
+/// None means a take remains mid-way and requires recovery.
 pub async fn inspect_with_bucket_on(
     host: &crate::Host,
     path: &Path,
     keeping: upload::Options,
-) -> Result<(local_cell::InspectedMetadata, Arc<RoutedBucket>), Failure> {
+) -> Result<Option<(local_cell::InspectedMetadata, Arc<RoutedBucket>)>, Failure> {
     crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
     let claimed = host_fs::blocking_async(|| -> Result<_, Failure> {
         Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
@@ -1342,7 +1346,7 @@ pub async fn inspect_with_bucket_on(
         .ok_or(Failure::Cancelled)?
         .with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
-    let meta = upload::inspect_cancellable_on(
+    let meta = upload::inspect_for_read_on(
         claimed,
         Some(host.local()),
         bucket.clone(),
@@ -1351,7 +1355,7 @@ pub async fn inspect_with_bucket_on(
         crate::caller::cancelled(),
     )
     .await?;
-    Ok((meta, bucket))
+    Ok(meta.map(|meta| (meta, bucket)))
 }
 
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so

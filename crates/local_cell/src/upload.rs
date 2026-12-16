@@ -1154,6 +1154,21 @@ pub async fn inspect_cancellable_on<D: Dir>(
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<crate::InspectedMetadata, Failure> {
+    inspect_for_read_on(claimed, host, bucket, options, runtime, cancel)
+        .await?
+        .ok_or_else(|| bucket_cell::Error::Stale.into())
+}
+
+/// As [`inspect_cancellable_on`], distinguishing a take still mid-way after the retries
+/// (None) from a stale placement or diverged log. Only the former needs recovery.
+pub async fn inspect_for_read_on<D: Dir>(
+    claimed: crate::ClaimedReadOnly<D>,
+    host: Option<&crate::Host>,
+    bucket: Arc<RoutedBucket>,
+    options: Options,
+    runtime: &Runtime,
+    cancel: Option<BoxFuture<'static, ()>>,
+) -> Result<Option<crate::InspectedMetadata>, Failure> {
     const MAX_INSPECT_RETRIES: usize = 8;
     let mut cancel = Cancel::new(cancel);
     let cell = claimed.cell();
@@ -1180,7 +1195,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
             ))
             .await?;
         cancel.check()?;
-        return Ok(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?);
+        return Ok(Some(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?));
     }
 
     for attempt in 0..MAX_INSPECT_RETRIES {
@@ -1197,7 +1212,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
             {
                 cancel.check()?;
                 return host_fs::blocking_async(|| {
-                    inspect_unborn_plan(&claimed, &unborn, &options)
+                    inspect_unborn_plan(&claimed, &unborn, &options).map(Some)
                 })
                 .await;
             }
@@ -1233,7 +1248,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
                 )?;
                 cancel.check()?;
                 return host_fs::blocking_async(|| {
-                    inspect_unborn_plan(&claimed, &unborn, &options)
+                    inspect_unborn_plan(&claimed, &unborn, &options).map(Some)
                 })
                 .await;
             }
@@ -1255,7 +1270,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
         // yet published its first state, `head::read` can join the new record to a late uncounted
         // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker
         // froze at N; board 16784, review 928 #5380). Wait briefly for the first state to land and
-        // retry, failing with `Stale` if the take stays mid-way.
+        // retry. A cold placement can leave the head here until a writer recovers it.
         if found.mid_take() {
             if attempt + 1 < MAX_INSPECT_RETRIES {
                 cancel
@@ -1264,6 +1279,8 @@ pub async fn inspect_cancellable_on<D: Dir>(
                         Ok::<(), Failure>(())
                     })
                     .await?;
+            } else {
+                return Ok(None);
             }
             continue;
         }
@@ -1310,7 +1327,9 @@ pub async fn inspect_cancellable_on<D: Dir>(
         cancel.check()?;
         let ring = if has_deks { ring } else { ring.for_version(cell) };
         return host_fs::blocking_async(|| {
-            claimed.inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded, true)
+            claimed
+                .inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded, true)
+                .map(Some)
         })
         .await;
     }
@@ -2503,6 +2522,15 @@ impl<D: Dir> Uploader<D> {
     /// cell's owning bucket, if this uploader holds a writer (doc-28, board 15200).
     pub fn storage(&self) -> Option<u32> {
         self.shared.writer().map(|writer| writer.storage())
+    }
+
+    /// A take recovering an unfinished epoch cannot name its predecessor's versions
+    /// until the first state counts. Ordinary local listings never wait for this.
+    pub async fn recovered_versions(&self) -> Result<Versions, Failure> {
+        if let Some(writer) = self.shared.writer() {
+            writer.settle().await?;
+        }
+        Ok(self.versions())
     }
 
     /// cladefs: the cell's versions (doc-18, TASK-476): those its cell's head names, uploaded,
