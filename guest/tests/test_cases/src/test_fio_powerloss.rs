@@ -336,9 +336,14 @@ iodepth=4
     /// What `report`, fio's JSON output, says each of its reports' jobs failed with: 0 if none
     /// did. Its jobs report as one (`group_reporting`), with the first error any of them had.
     fn fio_errors(report: &str) -> Vec<i64> {
-        // fio may say something before the JSON (a warning, the signal it stopped on).
+        // fio may say something before the JSON or after it (a warning, the signal it stopped
+        // on, as it came before or after the report): the report is the first JSON value.
         let json = &report[report.find('{').expect("fio's report holds JSON")..];
-        let report: serde_json::Value = serde_json::from_str(json).expect("fio's report parses");
+        let report: serde_json::Value = serde_json::Deserializer::from_str(json)
+            .into_iter()
+            .next()
+            .expect("fio's report holds JSON")
+            .expect("fio's report parses");
         report["jobs"]
             .as_array()
             .expect("fio's report lists its jobs")
