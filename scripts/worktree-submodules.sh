@@ -23,6 +23,11 @@ common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)
 mirrors=$common/submodule-mirrors
 cd "$root"
 
+# Whether repository $1 exists and holds commit $2.
+has() {
+    [[ -d $1 ]] && git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null
+}
+
 # Brings the mirror of submodule $1 (fetched from $2) to hold commit $3.
 mirror() {
     local name=$1 url=$2 commit=$3
@@ -37,11 +42,22 @@ mirror() {
         git -C "$dir.partial" config gc.auto 0
         mv "$dir.partial" "$dir"
     fi
-    if ! git -C "$dir" cat-file -e "$commit^{commit}" 2>/dev/null; then
-        # No --prune: a ref deleted upstream keeps its commits here for the worktrees borrowing them.
-        git -C "$dir" fetch origin
-    fi
-    if ! git -C "$dir" cat-file -e "$commit^{commit}" 2>/dev/null; then
+    has "$dir" "$commit" && return
+    # A commit not yet pushed (a gitlink committed with its submodule's work) is only in the clones
+    # of the main checkout and the worktrees: take it from the first that has it.
+    local clone
+    for clone in "$common/modules/$name" "$common"/worktrees/*/modules/"$name"; do
+        if has "$clone" "$commit"; then
+            # By name, which upload-pack refuses for a commit that is no ref's tip unless told not to;
+            # kept under a ref of its own, which the mirror's fetches from origin leave alone.
+            git -C "$dir" fetch --upload-pack='git -c uploadpack.allowAnySHA1InWant=true upload-pack' \
+                "$clone" "$commit:refs/local/$commit"
+            return
+        fi
+    done
+    # No --prune: a ref deleted upstream keeps its commits here for the worktrees borrowing them.
+    git -C "$dir" fetch origin
+    if ! has "$dir" "$commit"; then
         # A commit no branch holds any more (a pointer to a rewritten series): ask for it by name.
         git -C "$dir" fetch origin "$commit"
     fi
