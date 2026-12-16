@@ -8,7 +8,9 @@
 //! pass with 8-bit inline edge counters and comparison tracing (`trace-compares`), while this
 //! crate stays uninstrumented and implements the SanCov C ABI hooks, AFL-style hit-count
 //! bucketing, CmpLog input-to-state (I2S) solving, havoc/splice mutation, per-input heap
-//! budgeting ([`BoundedAlloc`]), and automatic crash minimization.
+//! budgeting ([`BoundedAlloc`]), and automatic crash minimization. A target that knows its
+//! protocol also reports the abstract states it passed through ([`run_stateful`], [`state`]), so
+//! that a new combination of states and failures guides the run as a new edge does.
 //!
 //! Without `--config=fuzz` (ordinary `bazel test`), the same harnesses replay every seed corpus
 //! file and run a short deterministic mutation smoke pass so every fuzz target stays green and
@@ -19,8 +21,10 @@ pub mod cursor;
 pub mod engine;
 pub mod mutator;
 pub mod sancov;
+pub mod state;
 
 pub use alloc::{BoundedAlloc, HeapGuard};
 pub use cursor::InputCursor;
-pub use engine::{FuzzConfig, FuzzStats, run, run_with_fixup};
+pub use engine::{FuzzConfig, FuzzStats, run, run_stateful, run_with_fixup};
 pub use sancov::sancov_active;
+pub use state::StateTrace;
