@@ -184,8 +184,8 @@ fn a_host_taking_a_cell_back_over_its_stale_copy_never_reads_it_stale() {
 fn the_control_functions_refuse_what_means_nothing() {
     let (_dir, a, _b) = hosts();
 
-    // Flags unknown, or the WAL's asked of a cell to take apart from making one, are refused, as
-    // is the WAL of a daemon with none ([wal].dir): never a cell at a level other than asked.
+    // Refuse unknown flags and DROP_WAL on creation. Host::new configures disks without
+    // booting durable volumes, so a WAL request must fail rather than downgrade to Ordered.
     assert_eq!(create(&a.control, 1 << 30, 1 << 7), Err(libc::EINVAL));
     assert_eq!(create(&a.control, 1 << 30, DROP_WAL), Err(libc::EINVAL));
     assert!(create(&a.control, 1 << 30, WAL).is_err(), "a WAL cell of a daemon with no WAL");

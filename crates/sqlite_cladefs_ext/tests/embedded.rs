@@ -117,7 +117,7 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
     // A socket's path is short (SUN_LEN): in the system's temporary directory.
     let dir = tempfile::tempdir().unwrap();
     let control = dir.path().join("control.sock");
-    for sub in ["disk0", "wal", "bucket"] {
+    for sub in ["disk0", "bucket"] {
         std::fs::create_dir(dir.path().join(sub)).unwrap();
     }
     let config = dir.path().join("cladefs.toml");
@@ -125,11 +125,10 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
         &config,
         format!(
             "[daemon]\ncontrol_socket = \"{}\"\ntoken = 1\n[bucket]\nurl = \"file://{}/\"\n\
-             [memory]\nbytes = \"256MiB\"\n[wal]\ndir = \"{}\"\n[[disks]]\nid = \"disk0\"\n\
+             [memory]\nbytes = \"256MiB\"\n[[disks]]\nid = \"disk0\"\n\
              path = \"{}\"\n",
             control.display(),
             dir.path().join("bucket").display(),
-            dir.path().join("wal").display(),
             dir.path().join("disk0").display(),
         ),
     )

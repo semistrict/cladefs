@@ -62,8 +62,8 @@ int sqlite_cladefs_grant(const char *socket, const char *cell, char *name, size_
 int sqlite_cladefs_grant_readonly(const char *socket, const char *cell, char *name, size_t len);
 
 /* sqlite_cladefs_grant_embedded's flag: the cell's commits are ordered as SQLite makes them, and
- * durable once sqlite_cladefs_durable says, so that many cells' commits share the host WAL's
- * syncs, a commit at a time waiting for none: acknowledge none before. */
+ * durable once sqlite_cladefs_durable reports success. Waits for different cells can overlap.
+ * Acknowledge a commit only after its wait succeeds. */
 #define SQLITE_CLADEFS_DEFERRED 1u
 
 /* Grants, as sqlite_cladefs_grant does, the SQLite cell `cell` of the daemon this process embeds
@@ -110,8 +110,8 @@ int sqlite_cladefs_release(const char *name);
 /* The bytes a cell's ID takes written: two 13-digit numbers of base 32, a slash and a NUL. */
 #define SQLITE_CLADEFS_CELL_BYTES 28
 
-/* A flag: the cell's commits wait for the host's WAL ([wal].dir, FSYNC_LEVEL_WAL), surviving the
- * host's crash, rather than the daemon's memory alone. */
+/* Wait for the cell's commits to reach its durable volume (FSYNC_LEVEL_WAL) so they
+ * survive a host crash. */
 #define SQLITE_CLADEFS_WAL 1u
 /* A flag of sqlite_cladefs_take: a cell whose head names another host's WAL is taken from what
  * the bucket holds, the commits only that WAL held lost. */

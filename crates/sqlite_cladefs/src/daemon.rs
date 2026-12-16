@@ -279,8 +279,8 @@ impl Cells {
     /// As [`Cells::grant`], a SQLite cell of the daemon this process embeds (libcladefs), which
     /// must have booted by the time the cell's database opens: opened in the process, with no
     /// connection, window or thread of its own. `deferred`: its commits are ordered as SQLite makes
-    /// them, and durable once [`Database::durable`]'s wait returns (`sqlite_cladefs_durable`), so that
-    /// many cells' commits share the host WAL's syncs; the program acknowledges none before.
+    /// them. The program acknowledges them only after [`Database::durable`]'s wait succeeds
+    /// (`sqlite_cladefs_durable`). Waits for different cells can overlap.
     #[cfg(not(madsim))]
     pub fn grant_embedded(&self, cell: CellId, deferred: bool) -> Result<String, Error> {
         self.granting(Grant { of: Serving::Embedded { deferred }, cell, read_only: false })

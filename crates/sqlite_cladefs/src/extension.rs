@@ -256,8 +256,8 @@ unsafe fn grant_with(
 }
 
 /// `grant_embedded`'s flag: the cell's commits are ordered as SQLite makes them, and durable once
-/// [`durable`] says, so that many cells' commits share the host WAL's syncs; the program
-/// acknowledges none before (`SQLITE_CLADEFS_DEFERRED`).
+/// [`durable`] reports success. The program can overlap waits for different cells and must
+/// acknowledge each commit only after its wait succeeds (`SQLITE_CLADEFS_DEFERRED`).
 pub const DEFERRED: u32 = 1;
 
 /// Grants, as [`grant`] does, the SQLite cell `cell` of the daemon this process embeds ([`boot`]):

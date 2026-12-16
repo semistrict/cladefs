@@ -1799,8 +1799,7 @@ impl OpenCell {
     /// cladefs: commits as [`OpenCell::commit_ordered`] does, completing once ordered and within
     /// its uploader's lag, but not waiting for the host's WAL that a `Fsync::Wal` cell's ordered
     /// commit waits for: for a caller that acknowledges nothing until [`OpenCell::durable`] says,
-    /// so that many cells' commits are made durable by one sync of the WAL (its group commit) rather
-    /// than one each, a commit at a time (board 16889).
+    /// allowing durability waits for different cells to overlap (board 16889).
     pub async fn commit_ordered_unwaited(&self, root: Option<&[u8]>) -> Result<()> {
         self.commit_request(root, None, CommitRequest::Barrier).await
     }

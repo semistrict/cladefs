@@ -23,8 +23,8 @@ use std::ffi::c_int;
 use std::path::Path;
 use tonic::transport::Channel;
 
-/// A flag of [`create`], [`take`] and [`fork`]: the cell's commits wait for the host's WAL
-/// (`FSYNC_LEVEL_WAL`, `[wal].dir`) rather than the daemon's memory alone.
+/// A flag of [`create`], [`take`] and [`fork`]: wait for the cell's commits to reach
+/// its durable volume (`FSYNC_LEVEL_WAL`).
 pub const WAL: u32 = 1;
 /// A flag of [`take`]: a cell whose head names another host's WAL is taken from what the bucket
 /// holds, its commits that only that WAL held lost (`force_drop_wal`, board 16717).

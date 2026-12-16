@@ -1092,7 +1092,7 @@ intra-build wire is unfrozen and mismatches fail with `EPROTONOSUPPORT`):
   `sqlite_cladefs_take(control, cell, token, capacity, flags)` (strictly greater fencing token,
   `ESTALE` otherwise), `sqlite_cladefs_fork(control, cell, token, flags, fork, len)`,
   `sqlite_cladefs_sync`, `sqlite_cladefs_drop` (this host's copy alone), and
-  `sqlite_cladefs_delete`. `SQLITE_CLADEFS_WAL` makes commits wait for `[wal].dir`;
+  `sqlite_cladefs_delete`. `SQLITE_CLADEFS_WAL` waits for commits to reach the cell’s durable volume.
   `SQLITE_CLADEFS_DROP_WAL` takes over from what the bucket holds when another host's WAL is lost.
   Move a cell by syncing on the old host (closing alone uploads nothing), then taking at a later
   token on the new host; drop a stale local copy only if taking/holding refuses `ESTALE`.
