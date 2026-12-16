@@ -1619,19 +1619,26 @@ async fn govern_every(daemon: Arc<Daemon>, headroom: u64, floor: u64) {
 pub struct FixedBudget {
     /// Its caches' memory, `[memory].bytes`: the governor's allowance.
     pub caches: u64,
-    /// What the host's uploads hold at once, at most: `[bucket].upload_memory`, or the caches'
+    /// What the host's uploads may begin to hold at once: `[bucket].upload_memory`, or the caches'
     /// memory, no less than the largest object an upload holds whole, an extent's, and no more
-    /// than a small governed host's ([`local_cell::upload::UPLOAD_BYTES`]).
+    /// than a small governed host's ([`local_cell::upload::UPLOAD_BYTES`]). A grant goes past it
+    /// by an upload's overhead at most ([`Self::uploads_most`]).
     pub uploads: u64,
     /// The bytes its cells' pages may be dirty, at most: what of the page cache its caches'
-    /// allowance doesn't hold, as write-back alone lets go of it.
+    /// allowance doesn't hold, as write-back alone lets go of it. A fifth of the caches, as the
+    /// governor sizes the page cache's own bound (`local_cell::pages::PageCache::size_to`), 8 MiB
+    /// at least.
     pub dirty: u64,
+    /// The disks' own dirty budgets, together, each disk's pages held to its own rather than to
+    /// a share of [`Self::dirty`] (`[disk].dirty_budget`, `[[disks]].dirty_budget`).
+    pub disks_dirty: u64,
     /// What its page-ins' buffers hold at most ([`crate::process::page_ins_budget_on`]).
     pub page_ins: u64,
 }
 
 /// What the fetches of a bucket's objects hold in flight, at most: its GET budget
-/// (`cladefs_core::bucket`'s per-bucket fetch budget).
+/// (`cladefs_core::bucket`'s per-bucket fetch budget). Of one bucket: a member bucket's fetches
+/// have a budget of their own.
 const FIXED_FETCHES: u64 = 64 << 20;
 
 /// What a framing holds at once: its segment's parts read, and as much again framed
@@ -1639,13 +1646,17 @@ const FIXED_FETCHES: u64 = 64 << 20;
 /// how many cells of a host frame at once yet (board 18415).
 const FIXED_FRAMING: u64 = 2 * (32 << 20);
 
+/// What an upload's grant takes past the upload memory, at most: a coalesced upload's two parts
+/// beyond its data, and its footer and tail (`bucket_cell::writer`).
+const UPLOAD_OVERHEAD: u64 = 2 * cladefs_core::slabs::SLAB + (1 << 20);
+
 impl FixedBudget {
     /// The budget of a daemon given `caches`, its uploads' memory `uploads` if set, its page-ins'
-    /// buffers taking `page_ins`.
-    pub fn of(caches: u64, uploads: Option<u64>, page_ins: u64) -> Self {
+    /// buffers taking `page_ins`, and its disks' own dirty budgets `disks_dirty`, together.
+    pub fn of(caches: u64, uploads: Option<u64>, page_ins: u64, disks_dirty: u64) -> Self {
         let uploads = uploads.unwrap_or_else(|| Self::default_uploads(caches));
-        let dirty = (caches / 2).clamp(8 << 20, local_cell::pages::Options::default().hard);
-        Self { caches, uploads, dirty, page_ins }
+        let dirty = (caches / 5).max(8 << 20);
+        Self { caches, uploads, dirty, disks_dirty, page_ins }
     }
 
     /// The upload memory of a daemon given `caches`, unless set: as much, an extent's at least,
@@ -1654,16 +1665,36 @@ impl FixedBudget {
         caches.clamp(cladefs_core::OpenCell::MAX_EXTENT, local_cell::upload::UPLOAD_BYTES)
     }
 
-    /// The most the daemon holds at once, every holder at its bound: its caches and their bytes in
-    /// flight, and its work's, a bucket's fetches and a framing at once.
+    /// What the host's uploads hold at once, at most: their memory and a grant's overhead.
+    pub fn uploads_most(&self) -> u64 {
+        self.uploads.saturating_add(UPLOAD_OVERHEAD)
+    }
+
+    /// What its tenants' bytes in flight hold at most: a quarter of the caches, as the governor
+    /// bounds them (`super::memory`'s `GOVERNED_IN_FLIGHT_SHARE`), a payload's at least.
+    pub fn in_flight(&self) -> u64 {
+        (self.caches / 4).max(cladefs_wire::wire::MAX_PAYLOAD)
+    }
+
+    /// The most the daemon's bounded holders hold at once, each at its bound: its caches and
+    /// their bytes in flight, its uploads, its dirty pages, a bucket's fetches, a framing, its
+    /// page-ins and its own. Not what grows with its cells rather than its memory, their maps of
+    /// their extents ([`crate::process::extents_held_on`]), nor framings beside the first (board
+    /// 18415) or a second bucket's fetches.
     pub fn most(&self) -> u64 {
-        self.caches / 4 * 5
-            + self.uploads
-            + self.dirty
-            + FIXED_FETCHES
-            + FIXED_FRAMING
-            + self.page_ins
-            + crate::process::OWN
+        [
+            self.caches,
+            self.in_flight(),
+            self.uploads_most(),
+            self.dirty,
+            self.disks_dirty,
+            FIXED_FETCHES,
+            FIXED_FRAMING,
+            self.page_ins,
+            crate::process::OWN,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
     }
 
     /// The options of the page cache of a daemon of this budget: dirty within [`Self::dirty`],

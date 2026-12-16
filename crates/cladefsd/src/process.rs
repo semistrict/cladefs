@@ -209,9 +209,10 @@ pub(super) fn sample_on(daemon: &Daemon) -> Sample {
     let mut state = daemon.process.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let parts = budget(daemon, &mut state);
     // cladefs: given its memory, the daemon's anonymous memory is what its shared memory leaves of
-    // the most it holds, every holder at its bound (`crate::governor::FixedBudget`, board 17698).
+    // the most its bounded holders hold (`crate::governor::FixedBudget`, board 17698), and its
+    // cells' maps of their extents, which grow with its cells, not its memory.
     let budget = match crate::governor::fixed_on(daemon) {
-        Some(fixed) => fixed.most().saturating_sub(shmem),
+        Some(fixed) => fixed.most().saturating_add(parts.extents).saturating_sub(shmem),
         None => parts.total(),
     };
     let last = state.sample;

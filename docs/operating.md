@@ -253,8 +253,9 @@ cells. The [reference unit](examples/cladefsd.service) configures the following 
 - **`MemoryLow` and `MemoryMax`:** set `MemoryLow` to at least the shared DAX cache floor (default
   `1/8` of host/cgroup memory, or `[memory].floor`) on both the service and its ancestor slice
   (e.g. a dedicated top-level `Slice=cladefs.slice`, since Linux cgroup v2 caps effective
-  `memory.low` by every ancestor). In fixed mode (`[memory].bytes` set), set `MemoryMax` to at
-  least the most the daemon logs it holds as it starts (`memory fixed: ... at its most`).
+  `memory.low` by every ancestor). In fixed mode (`[memory].bytes` set), set `MemoryMax` above
+  the most the daemon logs its bounded holders hold as it starts (`memory fixed: ...`), by its
+  cells' extent maps (`cladefsd_process_anon_budget_bytes` says them) and a margin.
 - **`OOMScoreAdjust=-900`:** instructs the kernel OOM killer to take individual VMs before the
   daemon.
 - **Capabilities (`CAP_CHOWN`, `CAP_FOWNER`, `CAP_KILL`, `CAP_DAC_OVERRIDE` — and no others):**
@@ -311,13 +312,17 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 Setting `[memory].bytes` fixes the daemon's caches' memory (useful for tests or dedicated sizing):
 the governor holds the extent cache, the cells' page cache and every other cache it trims within
 it, as within an allowance that never changes, and its tenants' bytes in flight within a quarter of
-it. The daemon's work is bounded apart, scaled to it (`cladefsd::governor::FixedBudget`, board
-17698): its uploads to `[bucket].upload_memory`, by default `[memory].bytes` itself (64 MiB at
-least, 512 MiB at most); its cells' dirty pages to half of it (8 MiB at least, 128 MiB at most); its
-fetches to 64 MiB a bucket; and its framings, page-ins and own heap to what they hold at most. The
-daemon logs the most all of it holds together as it starts (`memory fixed: ... at its most`), and
-its anonymous memory's budget (`cladefsd_process_anon_budget_bytes`) is that, less its shared
-memory. In either mode:
+it (a 64 MiB payload at least). Past it, a page-in fails (`ENOMEM`) once nothing can be evicted, as
+past a control API limit: a fixed budget never grows, so nothing would come to wait for. The
+daemon's work is bounded apart, scaled to it (`cladefsd::governor::FixedBudget`, board 17698): its
+uploads to `[bucket].upload_memory`, by default `[memory].bytes` itself (64 MiB at least, 512 MiB
+at most); its cells' dirty pages to a fifth of it (8 MiB at least), and each disk with a
+`dirty_budget` to its own; its fetches to 64 MiB a bucket; and a framing, its page-ins and its own
+heap to what they hold at most. The daemon logs the most those bounded holders hold together as it
+starts (`memory fixed: ...`), and its anonymous memory's budget
+(`cladefsd_process_anon_budget_bytes`) is that and its cells' extent maps, which grow with its
+cells, less its shared memory. Framings beside the first (board 18415) and a second bucket's
+fetches are not counted. In either mode:
 
 - `SetMemoryLimit` / `SetMemoryWeight` bound and weight each tenant's arena and the total cache at
   runtime. Past a tenant's limit, the daemon evicts that tenant's least-recently-used clean pages;
@@ -326,7 +331,8 @@ memory. In either mode:
 - `ShrinkMemory` evicts pages down to a target immediately.
 - Under cgroup v2, arena `memfd`s are shmem charged to the cgroup of the process that first faults
   each page — `cladefsd`. Give `cladefsd` its own cgroup whose `memory.max` accommodates the most
-  it holds (fixed mode: what it logs as it starts; governed: the host's memory less the headroom),
+  it holds (fixed mode: what it logs as it starts, and its extent maps; governed: the host's
+  memory less the headroom),
   and limit individual tenants through the control API rather than cgroups.
 
 ## The host's disk and JBOD pool

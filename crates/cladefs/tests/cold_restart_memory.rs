@@ -18,7 +18,7 @@
 #![cfg(target_os = "linux")]
 
 use cladefs::cladefsd::governor::FixedBudget;
-use cladefs::{CellClient, CellId, ExtentId, VolatileSlice};
+use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -146,6 +146,8 @@ struct Peaks {
     caches: u64,
     /// The `memory:` line its caches held the most in.
     caches_line: String,
+    /// What its uploads held at most, as their own high-water mark says (`uploads: max-held=`).
+    uploads: u64,
 }
 
 /// The holders of the `memory:` line that are caches the governor holds within its allowance.
@@ -183,6 +185,9 @@ impl Watch {
                 if read.elapsed() >= Duration::from_millis(50) {
                     read = Instant::now();
                     let lines = std::fs::read_to_string(&stats).unwrap_or_default();
+                    if let Some(held) = field(&lines, "uploads:", "max-held") {
+                        peaks.uploads = peaks.uploads.max(held);
+                    }
                     if let Some(line) = lines.lines().find_map(|l| l.strip_prefix("memory: ")) {
                         let holders: HashMap<&str, u64> = line
                             .split_whitespace()
@@ -212,6 +217,18 @@ impl Watch {
     }
 }
 
+/// The number `name=` says in the line of `lines` that starts with `kind`, if one does.
+fn field(lines: &str, kind: &str, name: &str) -> Option<u64> {
+    let line = lines.lines().find(|line| line.starts_with(kind))?;
+    let value = line.split_whitespace().find_map(|f| f.strip_prefix(name)?.strip_prefix('='))?;
+    value.parse().ok()
+}
+
+/// The commits the daemon whose stats are `lines` made local so far (`local_lag_count`).
+fn local_commits(lines: &str) -> u64 {
+    field(lines, "daemon:", "local_lag_count").unwrap_or(0)
+}
+
 /// The bytes `/proc/PID/status` says of `field`, in KiB there.
 fn kib(status: &str, field: &str) -> u64 {
     let value = status.lines().find_map(|line| line.strip_prefix(field));
@@ -219,17 +236,20 @@ fn kib(status: &str, field: &str) -> u64 {
 }
 
 /// What of `peaks`, of `phase`, is past `budget`: the caches past their memory, but for the pages
-/// dirty past it, which write-back alone lets go of; the uploads past theirs; and the process past
-/// the most of them all. Said, each phase's, before the test fails on any.
+/// dirty past it, which write-back alone lets go of; the uploads and the bytes in flight past
+/// theirs; and the process past the most of them all and its extent maps. Said, each phase's,
+/// before the test fails on any.
 fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
     let mib = |bytes: u64| bytes >> 20;
     eprintln!(
-        "{phase}: resident {} MiB of {} MiB at most; caches {} MiB of {} + {} dirty; {:?}",
+        "{phase}: resident {} MiB of {} MiB at most; caches {} MiB of {} + {} dirty; uploads {} \
+         MiB; {:?}",
         mib(peaks.resident),
         mib(budget.most()),
         mib(peaks.caches),
         mib(budget.caches),
         mib(budget.dirty),
+        mib(peaks.uploads),
         peaks.holders,
     );
     let mut past = Vec::new();
@@ -242,19 +262,27 @@ fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
             peaks.caches_line,
         ));
     }
-    let uploads = peaks.holders["uploads"];
-    if uploads > budget.uploads {
+    if peaks.uploads > budget.uploads_most() {
         past.push(format!(
             "{phase}: the uploads held {} MiB, past their {} MiB",
-            mib(uploads),
-            mib(budget.uploads),
+            mib(peaks.uploads),
+            mib(budget.uploads_most()),
         ));
     }
-    if peaks.resident > budget.most() {
+    let in_flight = peaks.holders["in-flight"];
+    if in_flight > budget.in_flight() {
+        past.push(format!(
+            "{phase}: {} MiB in flight, past {} MiB",
+            mib(in_flight),
+            mib(budget.in_flight()),
+        ));
+    }
+    let most = budget.most() + peaks.holders["extents"];
+    if peaks.resident > most {
         past.push(format!(
             "{phase}: the process held {} MiB, past the {} MiB its holders may at their most",
             mib(peaks.resident),
-            mib(budget.most()),
+            mib(most),
         ));
     }
     past
@@ -262,7 +290,7 @@ fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
 
 #[test]
 fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
-    let budget = FixedBudget::of(MEMORY, None, cladefs::cladefsd::process::page_ins_budget());
+    let budget = FixedBudget::of(MEMORY, None, cladefs::cladefsd::process::page_ins_budget(), 0);
     let setup = Setup::new();
 
     // Cells made while the bucket answers, then written while it refuses every write: their
@@ -287,8 +315,33 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
             });
         }
     });
-    // Its ordered commits made local, as the daemon makes them soon after, before it is killed.
-    std::thread::sleep(Duration::from_secs(3));
+    // Each cell's extents read back, into the extent cache, which shares the caches' memory with
+    // the pages its writes left: the governor's to hold together.
+    std::thread::scope(|scope| {
+        for (n, client) in clients.iter().enumerate() {
+            scope.spawn(move || {
+                let mut data = vec![0; EXTENT];
+                for (i, at) in (0..PER_CELL).step_by(EXTENT).enumerate() {
+                    let extent = ExtentId { cell: client.cell(), sequence: 1 + i as u64 };
+                    client.read(extent, 0, &mut [VolatileSliceMut::from(&mut data[..])]).unwrap();
+                    assert!(data == noise((n * PER_CELL + at) as u64, EXTENT), "{extent:?} read");
+                }
+            });
+        }
+    });
+    // Its ordered commits made local, as the daemon says, before it is killed: as many as were
+    // made at least, and no more made for a second (the cells' makings' commits among them).
+    let commits = (CELLS * PER_CELL / COMMIT) as u64;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut local, mut since) = (0, Instant::now());
+    while local < commits || since.elapsed() < Duration::from_secs(1) {
+        assert!(Instant::now() < deadline, "the cells' {commits} commits never made local");
+        std::thread::sleep(Duration::from_millis(100));
+        let now = local_commits(&std::fs::read_to_string(&setup.stats).unwrap_or_default());
+        if now != local {
+            (local, since) = (now, Instant::now());
+        }
+    }
     drop(clients);
     drop(daemon);
     let mut over = past("writing", &watch.stop(), &budget);
@@ -308,20 +361,12 @@ fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
     for client in &reopened {
         assert_eq!(client.root().unwrap(), PER_CELL.to_le_bytes(), "the last commit recovered");
     }
-    // Until every cell's segments uploaded, as the daemon says its uploads hold nothing again.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    std::thread::sleep(Duration::from_secs(2));
-    loop {
-        let stats = std::fs::read_to_string(&setup.stats).unwrap_or_default();
-        let uploading = stats
-            .lines()
-            .any(|line| line.starts_with("uploads:") && !line.starts_with("uploads: held=0 "));
-        if !uploading {
-            break;
+    // Until every cell's commits uploaded, the recovered ones among them: an uploaded commit of each.
+    std::thread::scope(|scope| {
+        for client in &reopened {
+            scope.spawn(move || client.commit(None).unwrap());
         }
-        assert!(Instant::now() < deadline, "the cells' uploads never ended: {stats}");
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    });
     drop(reopened);
     drop(daemon);
     over.extend(past("starting again", &watch.stop(), &budget));

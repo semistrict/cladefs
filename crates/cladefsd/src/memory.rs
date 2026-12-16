@@ -105,16 +105,23 @@ impl Registry {
     }
 
     /// Limits every tenant's memory together to the least of the control API's limit and the
-    /// governor's allowance.
-    fn apply_total(&self, host: &cladefs_core::Host, governed: u64) {
+    /// governor's allowance, which is the host's memory if `hosts`.
+    fn apply_total(&self, host: &cladefs_core::Host, governed: u64, hosts: bool) {
         let cap = self.total.unwrap_or(u64::MAX).min(governed);
         host.slabs().set_total_cap((cap != u64::MAX).then_some(cap));
-        // cladefs: whose the cap is: the governor's, the host's memory, which page-ins finding no
-        // page wait out, or the control API's, which they fail past (board 5662).
+        // cladefs: whose the cap is: the governor's of the host's memory, which page-ins finding no
+        // page wait out, as the host's memory comes back; or the control API's, or a fixed
+        // budget's, which never grows, which they fail past (board 5662, board 17698).
         host.cache().set_total_is_the_hosts(
-            governed != u64::MAX && governed <= self.total.unwrap_or(u64::MAX),
+            hosts && governed != u64::MAX && governed <= self.total.unwrap_or(u64::MAX),
         );
     }
+}
+
+/// cladefs: whether `daemon`'s governor allows its memory the host's, which comes back, rather than
+/// a fixed budget's, which never grows (`crate::governor::FixedBudget`, board 17698).
+fn hosts_memory(daemon: &Daemon) -> bool {
+    crate::governor::fixed_on(daemon).is_none()
 }
 
 /// The tenant of the ID `id` on `daemon`, whose cells are in `dirs` (canonical, sorted), alive,
@@ -170,7 +177,8 @@ pub(super) fn set_limit_on(
     let Some(id) = tenant else {
         let mut registry = daemon.memory.registry.lock().unwrap();
         registry.total = bytes;
-        registry.apply_total(&daemon.host, daemon.memory.governed.load(Ordering::Relaxed));
+        let governed = daemon.memory.governed.load(Ordering::Relaxed);
+        registry.apply_total(&daemon.host, governed, hosts_memory(daemon));
         return Ok(());
     };
     crate::grants::check_tenant(id)?;
@@ -450,7 +458,7 @@ fn record_idle_scan(
 fn apply_governed_cap(daemon: &Daemon, effective_cap: u64) {
     let registry = daemon.memory.registry.lock().unwrap();
     daemon.memory.governed.store(effective_cap, Ordering::Relaxed);
-    registry.apply_total(&daemon.host, effective_cap);
+    registry.apply_total(&daemon.host, effective_cap, hosts_memory(daemon));
 }
 
 /// cladefs: `daemon`'s governor's look at the host's memory under `mode`: always trims derived
@@ -501,7 +509,7 @@ pub(super) async fn govern_with_on(
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
         let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, allowance);
+        registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
         return;
     }
 
@@ -585,7 +593,7 @@ fn govern_with_sync_on_wait(
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
         let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, allowance);
+        registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
         return;
     }
 

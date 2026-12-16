@@ -152,10 +152,16 @@ pub(super) async fn boot_embedded_with_vars(
     // cladefs: a daemon given its memory governed within it as within a constant allowance, its
     // work's bounds scaled to it ([`crate::governor::FixedBudget`], board 17698).
     let fixed = config.memory.bytes.map(|memory| {
+        // The disks' own dirty budgets, each held to its own rather than a share of the page
+        // cache's.
+        let disks_dirty = (config.disks.iter().enumerate())
+            .filter_map(|(i, disk)| disk.to_policy(i, &config.disk).dirty_budget)
+            .fold(0, u64::saturating_add);
         crate::governor::FixedBudget::of(
             memory.bytes(),
             config.bucket.upload_memory.map(cladefs_config::ByteSize::bytes),
             crate::process::page_ins_budget_on(daemon),
+            disks_dirty,
         )
     });
     let (memory, governed) = if let Some(budget) = fixed {
@@ -165,7 +171,8 @@ pub(super) async fn boot_embedded_with_vars(
         )?;
         daemon.host.local().configure_pages(budget.pages()).map_err(anyhow::Error::msg)?;
         log::info!(
-            "cladefsd: memory fixed: {} MiB of caches, {} MiB at its most ({budget:?})",
+            "cladefsd: memory fixed: {} MiB of caches, {} MiB its bounded holders hold at their \
+             most, its cells' extent maps and framings beside one apart ({budget:?})",
             budget.caches >> 20,
             budget.most() >> 20,
         );

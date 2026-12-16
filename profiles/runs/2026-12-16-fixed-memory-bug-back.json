@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
   "id": "2026-12-16-fixed-memory-bug-back",
-  "recorded_at": "2026-12-16T12:05:00Z",
+  "recorded_at": "2026-12-16T12:45:00Z",
   "kind": "e2e",
-  "title": "A daemon given 64 MiB, 4 cells writing under a refusing bucket, killed and started again: fixed budget's governing taken out of boot",
+  "title": "A daemon given 64 MiB, 4 cells writing and reading back under a refusing bucket, killed and started again: fixed budget's governing taken out of boot (governor, page cache options, scaled upload default)",
   "tags": [
     "memory",
     "governor",
@@ -12,7 +12,7 @@
     "baseline"
   ],
   "source": {
-    "commit": "684cbadb80566ca6a195450668a55fab33063c71",
+    "commit": "44baabbb0121b60f67a055d6fa6056e733fd5cf8",
     "branch": "t3/cold-restart-memory-budget",
     "dirty": true,
     "board_task": 17698,
@@ -29,7 +29,7 @@
     "isolated_bench": false,
     "build_config": "Bazel fastbuild"
   },
-  "command": "bash .hb-red-17698.sh (boot.rs without start_fixed_on, configure_pages and the scaled upload default; then bazel test //crates/cladefs:cold_restart_memory_test --test_output=streamed --test_arg=--nocapture --cache_test_results=no), hotbed command board-17698-red-cgzz",
+  "command": "bash .hb-r2-17698.sh (hotbed command board-17698-vmep): bazel test //crates/cladefs:cold_restart_memory_test --test_output=streamed --test_arg=--nocapture --cache_test_results=no",
   "cases": [
     {
       "suite": "cold-restart-memory",
@@ -43,13 +43,13 @@
       "metrics": [
         {
           "name": "resident_peak",
-          "value": 360,
+          "value": 433,
           "unit": "MiB",
           "direction": "lower_is_better"
         },
         {
-          "name": "page_cache_peak",
-          "value": 160,
+          "name": "caches_peak",
+          "value": 290,
           "unit": "MiB",
           "direction": "lower_is_better"
         },
@@ -73,12 +73,12 @@
       "metrics": [
         {
           "name": "resident_peak",
-          "value": 280,
+          "value": 325,
           "unit": "MiB",
           "direction": "lower_is_better"
         },
         {
-          "name": "page_cache_peak",
+          "name": "caches_peak",
           "value": 0,
           "unit": "MiB",
           "direction": "lower_is_better"
@@ -92,5 +92,5 @@
       ]
     }
   ],
-  "notes": "Peaks: resident is RssAnon+RssShmem sampled every 5 ms from /proc; page cache and uploads from the daemon's stats `memory:` line every 50 ms. Before the fix a fixed [memory].bytes ran no governor: the page cache kept its 256 MiB default `most`, and upload memory defaulted to 512 MiB, so every cell's segment upload was held at once under the refusing bucket and again as the 4 cells reopened together after the restart."
+  "notes": "Peaks: resident is RssAnon+RssShmem sampled every 5 ms from /proc; caches (slabs, pages, held parts, framing pool, recent, tails, decoded, versions, CAS) from the daemon's stats `memory:` line every 50 ms; uploads from its `uploads: max-held`. All three sides ran in one hotbed command on one node. Before the fix a fixed [memory].bytes ran no governor: the page cache kept its 256 MiB default `most`, the extent cache (filled by the read-back) and the recent parts their own 64 MiB each, and upload memory defaulted to 512 MiB, so every cell's segment upload was held at once under the refusing bucket and again as the 4 cells reopened together after the restart."
 }

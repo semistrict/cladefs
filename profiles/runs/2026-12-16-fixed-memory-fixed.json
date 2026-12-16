@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
   "id": "2026-12-16-fixed-memory-fixed",
-  "recorded_at": "2026-12-16T12:25:00Z",
+  "recorded_at": "2026-12-16T12:45:00Z",
   "kind": "e2e",
-  "title": "A daemon given 64 MiB, 4 cells writing under a refusing bucket, killed and started again: governed by its fixed budget",
+  "title": "A daemon given 64 MiB, 4 cells writing and reading back under a refusing bucket, killed and started again: governed by its fixed budget",
   "tags": [
     "memory",
     "governor",
@@ -11,7 +11,7 @@
     "cold-restart"
   ],
   "source": {
-    "commit": "684cbadb80566ca6a195450668a55fab33063c71",
+    "commit": "44baabbb0121b60f67a055d6fa6056e733fd5cf8",
     "branch": "t3/cold-restart-memory-budget",
     "dirty": true,
     "board_task": 17698,
@@ -28,7 +28,7 @@
     "isolated_bench": false,
     "build_config": "Bazel fastbuild"
   },
-  "command": "bazel test //crates/cladefs:cold_restart_memory_test --test_output=streamed --test_arg=--nocapture --cache_test_results=no, hotbed command board-17698-a-b-ol54",
+  "command": "bash .hb-r2-17698.sh (hotbed command board-17698-vmep): bazel test //crates/cladefs:cold_restart_memory_test --test_output=streamed --test_arg=--nocapture --cache_test_results=no",
   "cases": [
     {
       "suite": "cold-restart-memory",
@@ -42,13 +42,13 @@
       "metrics": [
         {
           "name": "resident_peak",
-          "value": 144,
+          "value": 167,
           "unit": "MiB",
           "direction": "lower_is_better"
         },
         {
-          "name": "page_cache_peak",
-          "value": 64,
+          "name": "caches_peak",
+          "value": 69,
           "unit": "MiB",
           "direction": "lower_is_better"
         },
@@ -72,12 +72,12 @@
       "metrics": [
         {
           "name": "resident_peak",
-          "value": 95,
+          "value": 105,
           "unit": "MiB",
           "direction": "lower_is_better"
         },
         {
-          "name": "page_cache_peak",
+          "name": "caches_peak",
           "value": 0,
           "unit": "MiB",
           "direction": "lower_is_better"
@@ -91,5 +91,5 @@
       ]
     }
   ],
-  "notes": "Same node and workload as the baseline. The fixed budget (governor::FixedBudget): caches 64 MiB, uploads 64 MiB, dirty 32 MiB, page-ins 48 MiB on this 48-CPU host; the daemon logs 400 MiB at its most."
+  "notes": "Peaks: resident is RssAnon+RssShmem sampled every 5 ms from /proc; caches (slabs, pages, held parts, framing pool, recent, tails, decoded, versions, CAS) from the daemon's stats `memory:` line every 50 ms; uploads from its `uploads: max-held`. All three sides ran in one hotbed command on one node. FixedBudget on this 48-CPU host: caches 64 MiB, uploads 64 MiB (+3 MiB grant overhead), dirty 12 MiB, page-ins 48 MiB; the bounded holders' most 431 MiB."
 }
