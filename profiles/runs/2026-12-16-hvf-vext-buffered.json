@@ -1,0 +1,149 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-16-hvf-vext-buffered",
+  "recorded_at": "2026-12-16T21:00:40Z",
+  "kind": "e2e",
+  "title": "Guest writeback on Mac HVF (buffered)",
+  "tags": [
+    "hvf",
+    "vext",
+    "writeback"
+  ],
+  "source": {
+    "commit": "6ae3235d9db4b1eb5f4bb982ffa512eaed02328a",
+    "branch": "t3/mac-hvf-writeback-verification",
+    "dirty": false,
+    "board_task": 18555
+  },
+  "environment": {
+    "host": "ramons-macbook-pro",
+    "arch": "aarch64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "Apple M5 Pro (HVF)",
+    "cpus": 2,
+    "filesystem": "XFS on /dev/vext0 with copy-on-write DAX",
+    "isolated_bench": false,
+    "build_config": "Hotbed build 765, stock VM, 4 GiB RAM"
+  },
+  "command": "hotbed run --fork --arch arm64 --runtime vm --vm-cpus 2 --vm-mem 4G --mem 3G --hard-limit 5m --wait 5s -- python3 -u -c '\nimport os,time,tempfile,subprocess\nprint(os.uname(),len(os.sched_getaffinity(0)),open(\"/proc/meminfo\").readline())\nsubprocess.run([\"findmnt\",\"-T\",\".\",\"-o\",\"TARGET,SOURCE,FSTYPE\"])\nprint(open(\"/proc/diskstats\").read()[-650:])\nwith tempfile.TemporaryFile(dir=\".\") as f:\n b=os.urandom(1024*1024)\n for i in range(32):\n  a=time.monotonic()\n  f.seek(0)\n  for j in range(16): f.write(b)\n  f.flush()\n  c=time.monotonic()\n  os.fdatasync(f.fileno())\n  d=time.monotonic()\n  print(i,round((c-a)*1000,2),round((d-c)*1000,2))\n  if i==0: start=a\n  if d-start>120: break\n  time.sleep(0.5)\nprint(open(\"/proc/diskstats\").read()[-650:])\nsubprocess.run([\"sh\",\"-c\",\"dmesg | grep -Ei \\\"soft lockup|watchdog|vext|virtio_extent|blocked for\\\" | tail -20\"])\n'",
+  "cases": [
+    {
+      "suite": "vext-writeback",
+      "name": "first",
+      "parameters": {
+        "batch_mib": 16,
+        "working_set_mib": 16
+      },
+      "metrics": [
+        {
+          "name": "buffered_write",
+          "value": 4.73,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            4.73
+          ]
+        },
+        {
+          "name": "fdatasync",
+          "value": 2271.72,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            2271.72
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "vext-writeback",
+      "name": "rewrite",
+      "parameters": {
+        "batch_mib": 16,
+        "working_set_mib": 16
+      },
+      "metrics": [
+        {
+          "name": "buffered_write",
+          "value": 1.88,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            2.0,
+            1.87,
+            1.89,
+            1.83,
+            1.92,
+            1.86,
+            1.88,
+            1.6,
+            1.07,
+            1.89,
+            1.99,
+            2.01,
+            1.86,
+            2.0,
+            1.84,
+            1.92,
+            1.63,
+            1.78,
+            1.98,
+            1.59,
+            1.82,
+            1.66,
+            1.95,
+            2.01,
+            1.92,
+            1.91,
+            1.63,
+            1.87,
+            1.85,
+            2.45,
+            1.94
+          ]
+        },
+        {
+          "name": "fdatasync",
+          "value": 93.74,
+          "unit": "ms",
+          "direction": "lower_is_better",
+          "samples": [
+            93.74,
+            96.99,
+            91.75,
+            98.33,
+            90.2,
+            108.66,
+            129.14,
+            79.85,
+            89.47,
+            94.99,
+            92.99,
+            95.57,
+            94.67,
+            95.57,
+            94.46,
+            93.59,
+            88.5,
+            97.99,
+            80.03,
+            88.06,
+            92.85,
+            95.14,
+            93.97,
+            92.91,
+            93.53,
+            92.08,
+            82.69,
+            97.62,
+            96.61,
+            93.2,
+            94.68
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Hotbed 7u3gndy2rp. Source identifies the synced checkout. The worker supplied the running kernel and VMM. Medians summarize guest wall times. These phases cannot distinguish host fault handling from mapping or copy costs."
+}
