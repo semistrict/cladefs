@@ -412,7 +412,7 @@ impl Vm {
         let index = self.window_of(device).ok_or(Errno::ENOENT)?;
         match &mut self.regions[index].kind {
             RegionKind::Disk(disk) => {
-                if !Arc::ptr_eq(disk.blocks.cell(), cell) {
+                if !disk.blocks.cell().live_cell().is_some_and(|c| Arc::ptr_eq(c, cell)) {
                     return Err(Errno::EBUSY);
                 }
                 Ok((index, disk))
@@ -424,7 +424,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn ensure_committer(&mut self) -> Result<(), String> {
         if self.committer.is_none() {
-            let worker = CommitWorker::spawn(&self.peer)?;
+            let worker = CommitWorker::spawn(&self.guest)?;
             // A replacement worker inherits every still-attached disk's counters.
             worker.flush.state.lock().unwrap_or_else(PoisonError::into_inner).monitors.extend(
                 self.regions.iter().filter_map(Region::disk).map(|d| (d.id, d.monitor.clone())),
@@ -438,7 +438,7 @@ impl Vm {
     pub(super) fn attach_disk(
         &mut self,
         device: &str,
-        cell: &Arc<OpenCell>,
+        cell: &ImageSource,
         read_only: bool,
     ) -> Result<Result<u64, Errno>, String> {
         bucket_cell::buggify::probe("fdisk_attach");
@@ -451,13 +451,11 @@ impl Vm {
         let region = &self.regions[index];
         match &region.kind {
             RegionKind::Disk(disk) => {
-                return Ok(
-                    if Arc::ptr_eq(disk.blocks.cell(), cell) && disk.read_only == read_only {
-                        Ok(disk.size)
-                    } else {
-                        Err(Errno::EBUSY)
-                    },
-                );
+                return Ok(if disk.blocks.cell().same(cell) && disk.read_only == read_only {
+                    Ok(disk.size)
+                } else {
+                    Err(Errno::EBUSY)
+                });
             }
             RegionKind::Unattached => {}
             RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
@@ -470,8 +468,16 @@ impl Vm {
             unit: ps,
             max_cached_nodes: Some(DISK_CELL_MAX_CACHED_NODES),
         };
-        let opened = cladefs_fs::OpenCellDevice::new_cached(cell.clone(), None)
-            .and_then(|device| crate::disk_image::open(cell, device, how));
+        let opened = match cell {
+            ImageSource::Live(live) => {
+                cladefs_fs::OpenCellDevice::new_cached(live.as_arc().clone(), None)
+                    .and_then(|device| crate::disk_image::open(live.as_arc(), device, how))
+            }
+            ImageSource::Version { reader, .. } if read_only => {
+                crate::disk_image::open_version(reader.clone(), how.max_cached_nodes)
+            }
+            ImageSource::Version { .. } => return Ok(Err(Errno::EROFS)),
+        };
         let (blocks, size) = match opened {
             Ok((blocks, size)) if how.fits(size) => (blocks, size),
             Ok((_, size)) => {
@@ -491,7 +497,15 @@ impl Vm {
         #[cfg(target_os = "linux")]
         self.ensure_committer()?;
         let available = self.budget.windows.saturating_sub(self.mappings(true));
-        let entries = initial_entries_for(&blocks, 0, size, available.max(1))?;
+        let entries = match initial_entries_for(&blocks, 0, size, available.max(1)) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return Ok(Err(crate::disk_image::errno_of(
+                    &err,
+                    format_args!("cell {}", cell.cell()),
+                )));
+            }
+        };
         let lazy_ranges: Vec<Range<u64>> = entries
             .iter()
             .filter_map(|e| match *e {
@@ -510,7 +524,7 @@ impl Vm {
         let monitor = Arc::new(disk_metrics::Monitor {
             vm: self._live_guard.as_ref().expect("registered before attach").id,
             cell: cell.cell(),
-            footprint: cell.disk_footprint(),
+            footprint: cell.live_cell().map(|c| c.disk_footprint()).unwrap_or_default(),
             counters: self.tenant.daemon().memory_backends.diagnostics.counters.clone(),
             failures: Default::default(),
         });
@@ -529,7 +543,7 @@ impl Vm {
             monitor,
             #[cfg(target_os = "linux")]
             id: disk_id,
-            blocks: CellBlocks::new(blocks, AsyncCell::new(cell.clone(), self.runtime.clone())),
+            blocks: CellBlocks::new(blocks, cell.clone()),
             nodes: HashMap::new(),
             lazy_ranges,
             size,
@@ -828,12 +842,12 @@ impl Vm {
                 let elapsed = if total_claimed > LARGE_DIRTY_CLAIM_BYTES {
                     let t0 = Instant::now();
                     let pagemap =
-                        self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+                        self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
                     let mut filtered: Vec<Range<u64>> = Vec::new();
                     for r in runs.drain(..) {
-                        let found =
-                            pagemap::private_runs(&pagemap, base + r.start, base + r.end)
-                                .map_err(|err| format!("filtering claimed dirty runs: {err}"))?;
+                        let found = pagemap
+                            .runs(base + r.start, base + r.end)
+                            .map_err(|err| format!("filtering claimed dirty runs: {err}"))?;
                         for pr in found {
                             let s = pr.start - base;
                             let e = pr.end - base;
@@ -1591,7 +1605,7 @@ impl Vm {
                 .writeprotect(base + r.start, r.end - r.start, true)
                 .map_err(|err| format!("protecting collapse {:#x}: {err}", base + r.start))?;
         }
-        let pagemap = self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+        let pagemap = self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
 
         struct DirtyNode {
             node: u64,
@@ -1629,7 +1643,8 @@ impl Vm {
                 .copied()
                 .filter(|p| !discard.contains(p))
                 .collect();
-            let priv_runs = pagemap::private_runs(&pagemap, base + start, base + end)
+            let priv_runs = pagemap
+                .runs(base + start, base + end)
                 .map_err(|err| format!("scanning collapse node {node}: {err}"))?;
             for pr in priv_runs {
                 for addr in (pr.start..pr.end).step_by(ps as usize) {
@@ -1659,7 +1674,7 @@ impl Vm {
             for &page in &surviving_dirty {
                 let within = (page - start) as usize;
                 let addr = base + page;
-                self.peer
+                self.guest
                     .read(addr, &mut bytes[within..within + ps as usize])
                     .map_err(|err| format!("reading its memory at {addr:#x}: {err}"))?;
             }
@@ -1728,14 +1743,18 @@ impl Vm {
     pub(super) fn detach_disk(
         &mut self,
         device: &str,
-        cell: &Arc<OpenCell>,
+        cell: &ImageSource,
     ) -> Result<Result<(), Errno>, String> {
         bucket_cell::buggify::probe("fdisk_detach");
-        let index = match self.disk_mut(device, cell) {
-            Ok((index, _)) => index,
-            Err(Errno::ENOENT | Errno::EINVAL) => return Ok(Ok(())),
-            Err(errno) => return Ok(Err(errno)),
+        let Some(index) = self.window_of(device) else {
+            return Ok(Ok(()));
         };
+        let Some(disk) = self.regions[index].disk() else {
+            return Ok(Ok(()));
+        };
+        if !disk.blocks.cell().same(cell) {
+            return Ok(Err(Errno::EBUSY));
+        }
         // Fence: revoke any direct commit virtqueue on this region, drain in-flight cold faults,
         // stop and join all lookahead tasks (so no upgraded `Arc<BlockDevice>` or `Arc<OpenCell>`
         // survives past detach; review 380 finding 2299), and drain queued async `Ordered` commits
@@ -1833,29 +1852,13 @@ impl Vm {
                 }
             }
             debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
-            if !peer_exited && verify_dax_dirty_enabled() {
-                match self.verify_disk_dax_scan_serving_faults(index, device, false) {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(errno)) => {
-                        if self.peer.has_exited() {
-                            peer_exited = true;
-                            self.gone.store(true, Ordering::Release);
-                        } else {
-                            log::error!(
-                                "cladefsd: DAX VERIFY ERROR on detach of {device}: {errno:?}"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        if self.peer.has_exited() {
-                            peer_exited = true;
-                            self.gone.store(true, Ordering::Release);
-                        } else {
-                            log::error!("cladefsd: DAX VERIFY ERROR on detach of {device}: {err}");
-                        }
-                    }
-                }
-            }
+            // Nothing here reads the window's pages to judge them. A detach is the VM process
+            // hanging up its cell, which this can't tell apart: a paused VM's `release_cell` for a
+            // migration, whose window stays mapped, or its VMM tearing down, which unmaps or
+            // reuses the window as it likes, unordered with this detach (board 17613, where a
+            // verify here read a window its exiting VMM was unmapping). Only a VM held still by
+            // whoever asks is verified (`Change::VerifyDiskDax`, its harness pausing the VM: a
+            // migration's at its hand-over, before the release).
             if let (Some(disk_id), Some(worker)) = (disk_id, self.committer.as_ref()) {
                 worker.forget_disk(disk_id);
             }
@@ -1990,10 +1993,11 @@ impl Vm {
             return Ok((Vec::new(), cursor.min(disk_size)));
         }
         let base = self.regions[index].described.base_host_virt_addr;
-        let pagemap = self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+        let pagemap = self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
         let mut out: Vec<Range<u64>> = Vec::new();
         for span in spans {
-            let found = pagemap::private_runs(&pagemap, base + span.start, base + span.end)
+            let found = pagemap
+                .runs(base + span.start, base + span.end)
                 .map_err(|err| format!("scanning disk private pages: {err}"))?;
             for r in found {
                 let start = r.start - base;

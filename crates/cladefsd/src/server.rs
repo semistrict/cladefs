@@ -275,6 +275,7 @@ pub(super) struct Connection {
     /// Pure in-memory read-only bucket snapshot, once open via `Opening::ReadOnlySqlite`
     /// (board 16957): holds no local directory, no write hold, and no head taking.
     read_only_cell: OnceLock<Arc<cladefs_core::ReadOnlyCell>>,
+    disk_version: OnceLock<Arc<Tenant>>,
     /// Where it is in its life: whether it has its cell, and how (TASK-160.8). Its locks are
     /// its requests', its teardown's and its window's, beyond what halts its cell: a panic
     /// holding one aborts the daemon (`local_cell::shared`, TASK-149.24).
@@ -417,9 +418,18 @@ impl Connection {
         }
     }
 
-    /// The arena of physical memory its cell's own pages are of: its tenant's.
+    // A version's arena belongs to the reader. The connection's original
+    // tenant still owns the VM's window registry and admission accounting.
+    fn image_memory(&self) -> &Memory {
+        if let Some(owner) = self.disk_version.get() {
+            return &owner.memory;
+        }
+        &self.tenant.memory
+    }
+
+    /// The arena of physical memory its cell's own pages are of.
     fn arena(&self) -> &Arc<cladefs_core::pages::Arena> {
-        &self.tenant.memory.arena
+        &self.image_memory().arena
     }
 
     /// cladefs: the arena's ID ([`Connection::arena`]).
@@ -879,6 +889,10 @@ impl Connection {
                 })
             }
             Request::Window { size, copying, .. } => {
+                // Version disks can only map the VM's registered pmem window.
+                if self.disk_version.get().is_some() {
+                    return Err(Errno::ENOTSUP);
+                }
                 if *copying {
                     return Err(Errno::EROFS);
                 }
@@ -1171,6 +1185,7 @@ mod malformed_ack_tests {
             wire_opening: Mutex::new(None),
             open_cell: OnceLock::new(),
             read_only_cell: OnceLock::new(),
+            disk_version: OnceLock::new(),
             reads: OnceLock::new(),
             phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
             window: SharedLock::new("connection window", Mutex::new(None)),

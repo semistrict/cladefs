@@ -78,6 +78,15 @@ impl DaemonConnection {
         self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Disk))
     }
 
+    /// Attach an immutable uploaded disk version without opening the live cell.
+    pub fn open_disk_version(
+        self,
+        cell: impl AsRef<Path>,
+        version: u64,
+    ) -> Result<CellClient, Error> {
+        self.opening(cell.as_ref(), Opening::DiskVersion(version))
+    }
+
     /// Opens an existing managed cell `cell` by its `(tenant, cell)` ID without passing a host
     /// directory (hotbed question 547).
     pub fn open_cell(self, cell: cladefs_core::CellId) -> Result<CellClient, Error> {
@@ -160,6 +169,16 @@ impl DaemonConnection {
         capacity: u64,
     ) -> Result<CellClient, Error> {
         self.opening(cell_dir.as_ref(), Opening::CreateEphemeral(capacity, Kind::Memory))
+    }
+
+    /// cladefs: creates (or reopens) a standalone host-local ephemeral block-device disk cell
+    /// (`Kind::Disk`) at `cell_dir` with `capacity` bytes (zero bucket uploads).
+    pub fn open_disk_ephemeral(
+        self,
+        cell_dir: impl AsRef<Path>,
+        capacity: u64,
+    ) -> Result<CellClient, Error> {
+        self.opening(cell_dir.as_ref(), Opening::CreateEphemeral(capacity, Kind::Disk))
     }
 
     /// cladefs: reopens an existing host-local ephemeral memory cell at `cell_dir` in place

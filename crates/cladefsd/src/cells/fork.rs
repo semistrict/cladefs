@@ -776,10 +776,7 @@ pub(crate) async fn versions(
     daemon: &Arc<Daemon>,
     path: PathBuf,
 ) -> Result<Vec<cladefs_core::VersionInfo>, Errno> {
-    with_cell(daemon, &path, async |open_cell| {
-        cladefs_core::caller::until_gone(open_cell.versions()).await.ok_or(Errno::ECONNABORTED)
-    })
-    .await
+    with_cell(daemon, &path, async |open_cell| Ok(open_cell.versions())).await
 }
 
 /// cladefs: the uploaded versions of `cell` read directly from its head in `daemon`'s bucket when

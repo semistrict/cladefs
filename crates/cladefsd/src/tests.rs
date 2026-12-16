@@ -904,7 +904,7 @@ mod surfaces;
 
 mod vsock;
 
-/// The mount's source is still the last reader when the writer disappears.
+/// A VM still holds the shared reader after the writer and mount disappear.
 /// A local cell hold alone cannot keep the collector from deleting its data.
 #[test]
 fn named_reader_survives_drop_and_collection() {
@@ -929,17 +929,78 @@ fn named_reader_survives_drop_and_collection() {
         let version = cells::make_version(daemon, path.clone(), None).await.unwrap();
         let key = (cell, version);
         let reader = cells::pin_version(daemon, key).await.unwrap();
+        let scoped = default_tenant().unwrap().scoped_to_cells(vec![], [(cell, version)].into());
+        let open = |tenant, how| {
+            let (stream, server) = UnixStream::pair().unwrap();
+            let served = std::thread::spawn(move || serve_connection(server, tenant));
+            (CellClient::over(stream, Path::new(&cell.to_string()), how), served)
+        };
+        for how in [
+            Opening::Existing,
+            Opening::Create(0, Kind::Disk),
+            Opening::DiskVersion(version.wrapping_add(1)),
+        ] {
+            let (refused, served) = open(scoped.clone(), how);
+            assert!(refused.is_err());
+            served.join().unwrap();
+        }
+        let (a, served_a) = open(scoped.clone(), Opening::DiskVersion(version));
+        let (b, served_b) = open(default_tenant().unwrap(), Opening::DiskVersion(version));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        #[cfg(target_os = "linux")]
+        let window = {
+            use std::os::fd::AsFd;
+            let window = scoped.memory_windows().test_disk("disk", 1 << 24);
+            let listener = UnixListener::bind(root.join("guest")).unwrap();
+            a.guest_stream(
+                false,
+                false,
+                stream::TOKEN,
+                Some("disk"),
+                true,
+                false,
+                listener.as_fd(),
+            )
+            .unwrap();
+            let base = memory(1);
+            // SAFETY: the anonymous mapping belongs to the test. The refused request
+            // must not register a window or retain the mapping.
+            let error = unsafe { a.create_dax_window_in_host_memory(base, page_size(), None, 0) }
+                .unwrap_err();
+            assert_eq!(error.errno(), Some(Errno::ENOTSUP));
+            // SAFETY: this releases the entire unused mapping above.
+            assert_eq!(unsafe { libc::munmap(base.as_ptr().cast(), page_size() as usize) }, 0);
+            window
+        };
+        assert_eq!(a.commit(None), Err(Errno::EROFS));
+        assert_eq!(write(&b, extent, 0, &data), Err(Errno::EROFS));
         cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();
         assert!(
             matches!(cells::pin_version(daemon, key).await, Err(e) if e.errno == Errno::ENOENT)
         );
         cells::delete(daemon, path).await.unwrap();
         bucket_cell::collector::collect_cell(&*bucket, cell, 77).await.unwrap();
+        let (late, served_late) = open(scoped, Opening::DiskVersion(version));
+        assert!(late.is_err());
+        served_late.join().unwrap();
+        assert_eq!(read(&a, extent, 0, BLOCK).unwrap(), data);
+        drop(a);
+        served_a.join().unwrap();
+        #[cfg(target_os = "linux")]
+        window.join().unwrap();
         let mut got = vec![0; BLOCK];
         reader.read_uncached(extent, 0, &mut got).await.unwrap();
         assert_eq!(got, data);
         assert_eq!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().len(), 1);
+        let weak = std::sync::Arc::downgrade(&reader);
         drop(reader);
+        assert!(weak.upgrade().is_some(), "second VM still owns the shared reader");
+        assert_eq!(read(&b, extent, 0, BLOCK).unwrap(), data);
+        weak.upgrade().unwrap().retire();
+        assert_eq!(read(&b, extent, 0, BLOCK), Err(Errno::ESTALE));
+        drop(b);
+        served_b.join().unwrap();
+        assert!(weak.upgrade().is_none());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1315,6 +1376,92 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
         eventually(Duration::from_secs(10), Poll::Sleep(10), || refs().is_empty()),
         "failed fork retained its parent after teardown"
     );
+}
+
+/// A local fork deleted while its protocol waits out its parent's take mid-way (board 17464) is
+/// ended in the bucket all the same: its deleter waits for its making, which must end once nothing
+/// is left to make. The parent is claimed after the version's ForkCell read it and never opened
+/// again, its taker's first state never written, so it stays mid-take for good.
+#[test]
+fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
+    use crate::cells;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("base");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    let extent = ExtentId { cell: cell.id, sequence: 1 };
+    write(&client, extent, 0, &pattern(85, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
+    control(cells::sync(daemon, path.clone())).unwrap();
+    daemon.configure_disks(&[root.join("disk")]).unwrap();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+    let (reached, waiting) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    fail::cfg_callback("version::record", move || {
+        let _ = reached.send(());
+        // Held until released, or until the test fails and drops its sender: never a deadline of
+        // its own, which a slow host would turn into a panic inside the fork's making.
+        tokio::task::block_in_place(|| {
+            let _ = released.lock().unwrap().recv();
+        });
+    })
+    .unwrap();
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let (child, child_path) =
+        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
+    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+    // The parent claimed by a taker that dies before its first state: mid-take for good.
+    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
+    let token = found.head().unwrap().unwrap().token;
+    let taking = bucket_cell::head::Taking {
+        holder: 0x1746_4dead,
+        token,
+        kind: None,
+        keys: None,
+        for_promotion: false,
+        without_states: false,
+        wal: None,
+        force_drop_wal: false,
+        require_wal: None,
+        level: None,
+        ordered_recovery_epochs: Vec::new(),
+        require_ordered_lineage: false,
+    };
+    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
+    let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
+    assert!(parent.mid_take(), "the parent is left mid-take");
+    fail::remove("version::record");
+    release.send(()).unwrap();
+    let head_of = || control(bucket_cell::head::get(&*bucket, child)).unwrap();
+    // Its head made, being made, so that its ending below is the deletion's, not a head never
+    // written yet (hotbed review 1185).
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()) {
+        assert!(std::time::Instant::now() < until, "the fork's head was never made, being made");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Deleted by its caller while its protocol waits the parent's take out.
+    control(cells::delete(daemon, child_path)).unwrap();
+    let ended = || head_of().is_none_or(|head| head.deleted());
+    // A bound, wall-clock as this test's host is: with the protocol ending at its next pause (at
+    // most 5 s apart) it ends in seconds; without it, never (Sashiko review of 41f8668d58).
+    let until = std::time::Instant::now() + Duration::from_secs(90);
+    while !ended() {
+        assert!(
+            std::time::Instant::now() < until,
+            "a local fork deleted as its parent stays mid-take is never ended in the bucket"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Board 17483: what the control API asks of a cell held for a process it is served to, the
