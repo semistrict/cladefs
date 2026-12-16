@@ -275,7 +275,7 @@ impl Feedback {
     }
 }
 
-fn drive<F, M>(config: FuzzConfig, mut target: F, mut fixup: M) -> FuzzStats
+fn drive<F, M>(config: FuzzConfig, mut target: F, fixup: M) -> FuzzStats
 where
     F: FnMut(&[u8], &mut StateTrace),
     M: FnMut(&mut Vec<u8>, &mut Rng),
@@ -308,6 +308,15 @@ where
         };
     }
 
+    explore(config, target, fixup)
+}
+
+/// The fuzzing loop proper, past [`drive`]'s replay of one input named by the environment.
+fn explore<F, M>(config: FuzzConfig, mut target: F, mut fixup: M) -> FuzzStats
+where
+    F: FnMut(&[u8], &mut StateTrace),
+    M: FnMut(&mut Vec<u8>, &mut Rng),
+{
     // A corpus that can't be kept fails the run here, not each save after it unseen (as a Bazel
     // sandbox's read-only file system would have it): the next night would start from nothing.
     if let Some(dir) = &config.corpus_dir
@@ -802,11 +811,13 @@ mod tests {
             cfg.corpus_dir = None;
             cfg.state_feedback = state_feedback;
             let mut opened = false;
-            let stats = run_stateful(cfg, |input, trace| {
+            // The loop itself: `run_stateful` would replay a `CLADEFS_FUZZ_REPLAY_*` input instead.
+            let target = |input: &[u8], trace: &mut StateTrace| {
                 let depth = input.iter().zip(&KEY).take_while(|(a, b)| a == b).count();
                 trace.observe(("depth", depth));
                 opened |= depth == KEY.len();
-            });
+            };
+            let stats = explore(cfg, target, |_, _| {});
             (opened, stats)
         };
 
