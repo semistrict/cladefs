@@ -4,10 +4,10 @@
 # Killer: sim::everything
 --- a/crates/bucket_cell/src/fetch.rs
 +++ b/crates/bucket_cell/src/fetch.rs
-@@ -566,7 +566,6 @@
-                     queues.ahead_bytes -= self.bytes;
-                 }
-             }
+@@ -691,7 +691,6 @@
+         if let Some(budget) = self.budget.take() {
+             let mut queues = budget.queues.lock().unwrap();
+             queues.release(self.priority, self.bytes);
 -            budget.admit(&mut queues);
          }
      }

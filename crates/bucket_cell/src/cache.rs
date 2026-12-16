@@ -1464,6 +1464,15 @@ impl Shard {
         }
     }
 
+    fn kept_part(&self, key: &str, part: u64) -> Option<extent_frame::Stored> {
+        let mut kept = self.kept.lock().unwrap();
+        let object = kept.objects.get(key)?;
+        let &stored = object.parts.stored.get(part as usize)?;
+        object.kept.get(&part)?;
+        kept.touch(key, part);
+        Some(stored)
+    }
+
     /// The stored bytes of part `part` of the object at `key` along with the `Stored` descriptor
     /// from the cache's tail whose CRC was verified.
     async fn part_meta(
@@ -1471,29 +1480,24 @@ impl Shard {
         key: &str,
         part: u64,
     ) -> io::Result<Option<extent_frame::Checked<Vec<u8>>>> {
-        let stored = {
-            let mut kept = self.kept.lock().unwrap();
-            let Some(object) = kept.objects.get(key) else { return Ok(None) };
-            let Some(&stored) = object.parts.stored.get(part as usize) else { return Ok(None) };
-            if !object.kept.contains_key(&part) {
-                return Ok(None);
-            }
-            kept.touch(key, part);
-            stored
-        };
+        let Some(stored) = self.kept_part(key, part) else { return Ok(None) };
         let Some(bytes) = self.read(key, stored.range()).await? else { return Ok(None) };
         let bytes = match stored.check_vec(bytes) {
             Ok(checked) => return Ok(Some(checked)),
             Err((_, bytes)) => bytes,
         };
+        self.bad_part(key, part, bytes.iter().all(|&byte| byte == 0)).await?;
+        Ok(None)
+    }
+
+    async fn bad_part(&self, key: &str, part: u64, all_zeros: bool) -> io::Result<()> {
         // Zeros are where no part is, a hole its filesystem reads as data (APFS fills those near
         // a write): what an opening counts kept unread, not a part gone bad.
-        match bytes.iter().all(|&byte| byte == 0) {
+        match all_zeros {
             true => log::debug!("cladefs: part {part} of {key} in the cache is zeros"),
             false => log::warn!("cladefs: part {part} of {key} in the cache failed its CRC"),
         }
-        self.forget_part(key, part).await?;
-        Ok(None)
+        self.forget_part(key, part).await
     }
 
     /// Reads part `part` of `key` into a reused direct-I/O bounce buffer, verifies the CRC from
@@ -1506,16 +1510,7 @@ impl Shard {
         part: u64,
         f: impl FnOnce(extent_frame::CheckedMut<'_>) -> R,
     ) -> io::Result<Option<R>> {
-        let stored = {
-            let mut kept = self.kept.lock().unwrap();
-            let Some(object) = kept.objects.get(key) else { return Ok(None) };
-            let Some(&stored) = object.parts.stored.get(part as usize) else { return Ok(None) };
-            if !object.kept.contains_key(&part) {
-                return Ok(None);
-            }
-            kept.touch(key, part);
-            stored
-        };
+        let Some(stored) = self.kept_part(key, part) else { return Ok(None) };
         let mut callback = Some(f);
         let outcome = self
             .read_with(key, stored.range(), |bytes| {
@@ -1529,13 +1524,7 @@ impl Shard {
         match outcome {
             Some(Ok(result)) => Ok(Some(result)),
             Some(Err(all_zeros)) => {
-                match all_zeros {
-                    true => log::debug!("cladefs: part {part} of {key} in the cache is zeros"),
-                    false => {
-                        log::warn!("cladefs: part {part} of {key} in the cache failed its CRC")
-                    }
-                }
-                self.forget_part(key, part).await?;
+                self.bad_part(key, part, all_zeros).await?;
                 Ok(None)
             }
             None => Ok(None),
@@ -1543,22 +1532,7 @@ impl Shard {
     }
 
     async fn read(&self, key: &str, place: Range<u64>) -> io::Result<Option<Vec<u8>>> {
-        match self.files.read(key, place).await {
-            Ok(bytes) => {
-                self.health.on_io_success();
-                Ok(Some(bytes))
-            }
-            Err(err)
-                if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) =>
-            {
-                self.forget(key).await?;
-                Ok(None)
-            }
-            Err(err) => {
-                self.health.on_io_error(&self.files.dir, &err);
-                Err(err)
-            }
-        }
+        self.finish_read(key, self.files.read(key, place).await).await
     }
 
     async fn read_with<R>(
@@ -1567,7 +1541,11 @@ impl Shard {
         place: Range<u64>,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> io::Result<Option<R>> {
-        match self.files.read_with(key, place, f).await {
+        self.finish_read(key, self.files.read_with(key, place, f).await).await
+    }
+
+    async fn finish_read<R>(&self, key: &str, result: io::Result<R>) -> io::Result<Option<R>> {
+        match result {
             Ok(value) => {
                 self.health.on_io_success();
                 Ok(Some(value))
@@ -2822,30 +2800,7 @@ impl Cache {
             }
             return s.part_meta(key, part).await;
         }
-        let ranked = self.ranked_shards(key, false);
-        let mut last_err = None;
-        for idx in ranked {
-            let shard = &self.shards[idx];
-            if !shard.has_key(key) {
-                continue;
-            }
-            match shard.part_meta(key, part).await {
-                Ok(Some(found)) => return Ok(Some(found)),
-                Ok(None) => {}
-                // Preserve non-disk errors over disk I/O errors so a failing secondary shard
-                // cannot mask an unexpected error like `EISDIR` on another shard (review 319
-                // #1854).
-                Err(err) => {
-                    if last_err.as_ref().is_none_or(is_disk_io_error) || !is_disk_io_error(&err) {
-                        last_err = Some(err);
-                    }
-                }
-            }
-        }
-        match last_err {
-            Some(err) => Err(err),
-            None => Ok(None),
-        }
+        self.read_shards(key, async |shard| shard.part_meta(key, part).await).await
     }
 
     /// Reads part `part` of `key` into a reused direct-I/O bounce buffer, verifies the CRC from
@@ -2864,6 +2819,14 @@ impl Cache {
             }
             return s.with_part(key, part, f).await;
         }
+        self.read_shards(key, async |shard| shard.with_part(key, part, &mut f).await).await
+    }
+
+    async fn read_shards<'a, R>(
+        &'a self,
+        key: &str,
+        mut read: impl AsyncFnMut(&'a Shard) -> io::Result<Option<R>>,
+    ) -> io::Result<Option<R>> {
         let ranked = self.ranked_shards(key, false);
         let mut last_err = None;
         for idx in ranked {
@@ -2871,9 +2834,12 @@ impl Cache {
             if !shard.has_key(key) {
                 continue;
             }
-            match shard.with_part(key, part, &mut f).await {
+            match read(shard).await {
                 Ok(Some(found)) => return Ok(Some(found)),
                 Ok(None) => {}
+                // Preserve non-disk errors over disk I/O errors so a failing secondary shard
+                // cannot mask an unexpected error like `EISDIR` on another shard (review 319
+                // #1854).
                 Err(err) => {
                     if last_err.as_ref().is_none_or(is_disk_io_error) || !is_disk_io_error(&err) {
                         last_err = Some(err);

@@ -611,6 +611,39 @@ struct Queues {
     waiting: [VecDeque<Waiter>; 2],
 }
 
+impl Queues {
+    fn charge(&mut self, priority: Priority, bytes: u64) {
+        self.requests += 1;
+        self.bytes += bytes;
+        match priority {
+            Priority::Demand => {
+                self.demand_requests += 1;
+                self.demand_bytes += bytes;
+            }
+            Priority::Ahead => {
+                self.ahead_requests += 1;
+                self.ahead_bytes += bytes;
+            }
+        }
+        self.peak = self.peak.max(self.bytes);
+    }
+
+    fn release(&mut self, priority: Priority, bytes: u64) {
+        self.requests -= 1;
+        self.bytes -= bytes;
+        match priority {
+            Priority::Demand => {
+                self.demand_requests -= 1;
+                self.demand_bytes -= bytes;
+            }
+            Priority::Ahead => {
+                self.ahead_requests -= 1;
+                self.ahead_bytes -= bytes;
+            }
+        }
+    }
+}
+
 struct Waiter {
     ticket: u64,
     bytes: u64,
@@ -657,18 +690,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         if let Some(budget) = self.budget.take() {
             let mut queues = budget.queues.lock().unwrap();
-            queues.requests -= 1;
-            queues.bytes -= self.bytes;
-            match self.priority {
-                Priority::Demand => {
-                    queues.demand_requests -= 1;
-                    queues.demand_bytes -= self.bytes;
-                }
-                Priority::Ahead => {
-                    queues.ahead_requests -= 1;
-                    queues.ahead_bytes -= self.bytes;
-                }
-            }
+            queues.release(self.priority, self.bytes);
             budget.admit(&mut queues);
         }
     }
@@ -872,6 +894,21 @@ impl Budget {
         }
     }
 
+    fn grant(self: &Arc<Self>, queues: &mut Queues, priority: Priority, waiter: Waiter) {
+        let bytes = waiter.bytes;
+        queues.charge(priority, bytes);
+        let slot = Slot { budget: Some(self.clone()), bytes, priority };
+        // Its reader gave up: its place goes to the next.
+        if let Err(mut slot) = waiter.go.send(slot) {
+            slot.budget = None;
+            queues.release(slot.priority, slot.bytes);
+        } else if let Some(at) = waiter.entered_at {
+            let p = priority as usize;
+            queues.wait_events[p] = queues.wait_events[p].saturating_add(1);
+            queues.wait_ns[p] = queues.wait_ns[p].saturating_add(at.elapsed().as_nanos() as u64);
+        }
+    }
+
     /// Lets the requests waiting first go, as far as the limits and [`AheadLimits`] QoS headroom
     /// allow (board 15557).
     fn admit(self: &Arc<Self>, queues: &mut Queues) {
@@ -884,25 +921,7 @@ impl Budget {
                 return;
             }
             let waiter = queues.waiting[Priority::Demand as usize].pop_front().unwrap();
-            queues.requests += 1;
-            queues.bytes += bytes;
-            queues.demand_requests += 1;
-            queues.demand_bytes += bytes;
-            queues.peak = queues.peak.max(queues.bytes);
-            let slot = Slot { budget: Some(self.clone()), bytes, priority: Priority::Demand };
-            // Its reader gave up: its place goes to the next.
-            if let Err(mut slot) = waiter.go.send(slot) {
-                slot.budget = None;
-                queues.requests -= 1;
-                queues.bytes -= bytes;
-                queues.demand_requests -= 1;
-                queues.demand_bytes -= bytes;
-            } else if let Some(at) = waiter.entered_at {
-                let p = Priority::Demand as usize;
-                queues.wait_events[p] = queues.wait_events[p].saturating_add(1);
-                queues.wait_ns[p] =
-                    queues.wait_ns[p].saturating_add(at.elapsed().as_nanos() as u64);
-            }
+            self.grant(queues, Priority::Demand, waiter);
         }
         // 2. Background Ahead goes only when no Demand waits, bounded by `AheadLimits` so
         //    foreground Demand retains reserved headroom and throttles Ahead while active.
@@ -951,25 +970,7 @@ impl Budget {
                 return;
             };
             let waiter = ahead_queue.remove(idx).unwrap();
-            let bytes = waiter.bytes;
-            queues.requests += 1;
-            queues.bytes += bytes;
-            queues.ahead_requests += 1;
-            queues.ahead_bytes += bytes;
-            queues.peak = queues.peak.max(queues.bytes);
-            let slot = Slot { budget: Some(self.clone()), bytes, priority: Priority::Ahead };
-            if let Err(mut slot) = waiter.go.send(slot) {
-                slot.budget = None;
-                queues.requests -= 1;
-                queues.bytes -= bytes;
-                queues.ahead_requests -= 1;
-                queues.ahead_bytes -= bytes;
-            } else if let Some(at) = waiter.entered_at {
-                let p = Priority::Ahead as usize;
-                queues.wait_events[p] = queues.wait_events[p].saturating_add(1);
-                queues.wait_ns[p] =
-                    queues.wait_ns[p].saturating_add(at.elapsed().as_nanos() as u64);
-            }
+            self.grant(queues, Priority::Ahead, waiter);
         }
     }
 }

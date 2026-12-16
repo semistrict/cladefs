@@ -79,6 +79,33 @@ struct EvictionIndex {
 }
 
 impl EvictionIndex {
+    fn link(&mut self, key: EvictionKey, arena: ArenaId) {
+        self.global.insert(key);
+        self.by_arena.entry(arena).or_default().insert(key);
+    }
+
+    fn unlink(&mut self, key: EvictionKey, arena: Option<ArenaId>) {
+        self.global.remove(&key);
+        if let Some(arena) = arena
+            && let Some(set) = self.by_arena.get_mut(&arena)
+        {
+            set.remove(&key);
+            if set.is_empty() {
+                self.by_arena.remove(&arena);
+            }
+        }
+    }
+
+    // Keep the arena's set allocated when only the ordering changes.
+    fn rekey(&mut self, old: EvictionKey, new: EvictionKey, arena: ArenaId) {
+        self.global.remove(&old);
+        if let Some(set) = self.by_arena.get_mut(&arena) {
+            set.remove(&old);
+            set.insert(new);
+        }
+        self.global.insert(new);
+    }
+
     fn upsert(
         &mut self,
         id: u64,
@@ -88,26 +115,13 @@ impl EvictionIndex {
         extent: Weak<CachedExtent>,
     ) {
         let key = EvictionKey { mapped, used, id };
-        if let Some(old) = self.entries.get_mut(&id) {
+        if let Some(old) = self.entries.insert(id, EvictionEntry { key, arena, extent }) {
             if old.key == key && old.arena == arena {
-                old.extent = extent;
                 return;
             }
-            self.global.remove(&old.key);
-            if let Some(set) = self.by_arena.get_mut(&old.arena) {
-                set.remove(&old.key);
-                if set.is_empty() {
-                    self.by_arena.remove(&old.arena);
-                }
-            }
-            old.key = key;
-            old.arena = arena;
-            old.extent = extent;
-        } else {
-            self.entries.insert(id, EvictionEntry { key, arena, extent });
+            self.unlink(old.key, Some(old.arena));
         }
-        self.global.insert(key);
-        self.by_arena.entry(arena).or_default().insert(key);
+        self.link(key, arena);
     }
 
     fn set_mapped(&mut self, id: u64, mapped: bool, used: u64) {
@@ -116,24 +130,14 @@ impl EvictionIndex {
         if entry.key == key {
             return;
         }
-        self.global.remove(&entry.key);
-        if let Some(set) = self.by_arena.get_mut(&entry.arena) {
-            set.remove(&entry.key);
-            set.insert(key);
-        }
-        entry.key = key;
-        self.global.insert(key);
+        let arena = entry.arena;
+        let old = std::mem::replace(&mut entry.key, key);
+        self.rekey(old, key, arena);
     }
 
     fn remove(&mut self, id: u64) {
         let Some(entry) = self.entries.remove(&id) else { return };
-        self.global.remove(&entry.key);
-        if let Some(set) = self.by_arena.get_mut(&entry.arena) {
-            set.remove(&entry.key);
-            if set.is_empty() {
-                self.by_arena.remove(&entry.arena);
-            }
-        }
+        self.unlink(entry.key, Some(entry.arena));
     }
 
     /// Pops the next eviction candidate in `(mapped, used)` order for `arena` (or any arena when
@@ -156,15 +160,7 @@ impl EvictionIndex {
                 return None;
             }
             let Some(entry) = self.entries.get(&key.id) else {
-                self.global.remove(&key);
-                if let Some(arena) = arena
-                    && let Some(set) = self.by_arena.get_mut(&arena)
-                {
-                    set.remove(&key);
-                    if set.is_empty() {
-                        self.by_arena.remove(&arena);
-                    }
-                }
+                self.unlink(key, arena);
                 continue;
             };
             let entry_arena = entry.arena;
@@ -184,12 +180,7 @@ impl EvictionIndex {
                 || (actual_mapped == key.mapped && actual_used > key.used && key.used < cutoff);
             if needs_rekey {
                 let new_key = EvictionKey { mapped: actual_mapped, used: actual_used, id: key.id };
-                self.global.remove(&key);
-                if let Some(set) = self.by_arena.get_mut(&entry_arena) {
-                    set.remove(&key);
-                    set.insert(new_key);
-                }
-                self.global.insert(new_key);
+                self.rekey(key, new_key, entry_arena);
                 if let Some(entry) = self.entries.get_mut(&key.id) {
                     entry.key = new_key;
                 }
