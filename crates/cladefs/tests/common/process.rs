@@ -7,7 +7,7 @@
 use cladefs::config::{DiskEntryConfig, PlacementSpec};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 pub fn disk_entry(path: PathBuf) -> DiskEntryConfig {
@@ -42,6 +42,11 @@ impl SpawnedDaemon {
 
     pub fn id(&self) -> u32 {
         self.0.as_ref().unwrap().id()
+    }
+
+    /// How the daemon exited, if it has.
+    pub fn exited(&mut self) -> Option<ExitStatus> {
+        self.0.as_mut().unwrap().try_wait().unwrap()
     }
 
     pub fn crash(&mut self) {

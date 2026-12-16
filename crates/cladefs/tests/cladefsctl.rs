@@ -233,7 +233,7 @@ fn scratch_disks_cannot_bypass_directory_or_legacy_wal_checks() {
 fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
     use std::time::{Duration, Instant};
     let log = dir.join("daemon.log");
-    let mut child = KillOnDrop(
+    let mut child = SpawnedDaemon::new(
         Command::new(env!("CARGO_BIN_EXE_cladefsd"))
             .arg("--config")
             .arg(config)
@@ -243,10 +243,13 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(15);
-    while child.0.try_wait().unwrap().is_none() {
+    let exited = loop {
+        if let Some(exited) = child.exited() {
+            break exited;
+        }
         assert!(Instant::now() < deadline, "daemon did not refuse the disk");
         std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!child.0.wait().unwrap().success());
+    };
+    assert!(!exited.success());
     std::fs::read_to_string(log).unwrap()
 }
