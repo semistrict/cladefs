@@ -512,7 +512,14 @@ impl Machines {
             if entries.closed {
                 return Err(Status::unavailable("machined is shutting down"));
             }
-            *lock(&entry.starting_cancel) = Some(cancel_tx);
+            let mut starting = lock(&entry.starting_cancel);
+            // A forced delete publishes intent before interrupt takes this
+            // lock. Either it sees our sender, or we see it and never boot.
+            #[cfg(target_os = "linux")]
+            if entry.forced_delete.get().is_some() {
+                return Err(Status::cancelled("machine is being deleted"));
+            }
+            *starting = Some(cancel_tx);
         }
         let _clear_starting = ClearStarting(&entry.starting_cancel);
 
@@ -851,6 +858,11 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!*entry.deleted.borrow());
         assert!(!started.has_changed().unwrap(), "retry interrupted the same VM again");
+        // A start already queued ahead of the delete can reach registration
+        // after the interrupt. It must never enter VM startup.
+        lock(&entry.starting_cancel).take();
+        assert_eq!(machines.boot(&entry).await.unwrap_err().code(), tonic::Code::Cancelled);
+        assert_eq!(entry.status.borrow().state, MachineState::Created);
         drop(turn);
         retry.await.unwrap();
         assert!(*entry.deleted.borrow());
