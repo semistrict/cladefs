@@ -1316,10 +1316,10 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<(Arc<LocalCell<D>>, RingHold, Option<Forked>), Failure> {
     let mut cancel = Cancel::new(cancel);
-    let checkpoint = host_fs::blocking_async(|| recovering.local_checkpoint()).await?;
-    let (parent, cell) = (checkpoint.parent(), recovering.cell());
+    let checkpoint = recovering.settled_checkpoint()?;
+    let (parent, cell) = (checkpoint.parent, recovering.cell());
     let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
+        crate::layout::read_versioned(&checkpoint.keys)
             .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
     let origin =
         parent.map(|parent| Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch });

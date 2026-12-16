@@ -454,6 +454,7 @@ impl LocalCheckpoint {
         dir: &D,
         keys: &dyn extent_frame::Keys,
     ) -> Result<(Self, u64), Error> {
+        fail::fail_point!("ephemeral::read_checkpoint");
         let file = dir
             .open(LOCAL_CHECKPOINT, false)
             .context("opening an ephemeral cell's local checkpoint")?;
@@ -528,11 +529,19 @@ fn number_of(cell: CellId, segment_key: &str) -> Option<u64> {
     base32_id::parse_padded(number)
 }
 
+/// What WAL recovery and key lookup need from the CRC-checked checkpoint (board 18050).
+/// Drop the extent table before recovering the WAL or waiting for the parent. Opening still
+/// reads and authenticates the checkpoint under the freshly unwrapped keys.
+pub(crate) struct Settled {
+    pub(super) through: Option<u64>,
+    pub(crate) parent: Option<Parent>,
+    pub(crate) keys: Vec<u8>,
+}
+
 /// Finishes in `dir`, an ephemeral cell, `cell`'s, a checkpoint a crash cut short (see the module's
 /// docs): removes any lingering `open-segments/` and `logs/` covered by `checkpoint.through`, and
-/// moves the write-ahead log's start to `checkpoint.last_commit` if behind. Returns
-/// `checkpoint.through` for [`crate::wal::recover`].
-pub(crate) fn settle<D: Dir>(dir: &D, cell: CellId) -> Result<Option<u64>, Error> {
+/// moves the write-ahead log's start to `checkpoint.last_commit` if behind.
+pub(crate) fn settle<D: Dir>(dir: &D, cell: CellId) -> Result<Settled, Error> {
     let checkpoint = LocalCheckpoint::read(dir)?;
     if let Some(through) = checkpoint.through {
         let segment = |number| SegmentId { cell: cell.id, number };
@@ -562,7 +571,7 @@ pub(crate) fn settle<D: Dir>(dir: &D, cell: CellId) -> Result<Option<u64>, Error
     if at != checkpoint.last_commit {
         start.write(dir, checkpoint.last_commit)?;
     }
-    Ok(checkpoint.through)
+    Ok(Settled { through: checkpoint.through, parent: checkpoint.parent, keys: checkpoint.keys })
 }
 
 /// What an ephemeral cell opens with, besides its directory ([`Recovering::open_ephemeral`]).
@@ -674,11 +683,15 @@ impl<D: Dir> Recovering<D> {
         self.file.ephemeral
     }
 
-    /// Its local checkpoint, of an ephemeral cell: what its opener reads its parent's state and its
-    /// keys of.
+    /// Read the complete local checkpoint for an ephemeral cell, checking its CRCs.
     pub fn local_checkpoint(&self) -> Result<LocalCheckpoint, Error> {
         ensure!(self.file.ephemeral, "cell {} is no ephemeral cell's", self.file.cell);
         LocalCheckpoint::read(&*self.dir)
+    }
+
+    /// The parent and wrapped keys read while settling this claimed directory.
+    pub(crate) fn settled_checkpoint(&self) -> Result<&Settled, Error> {
+        self.settled.as_deref().with_context(|| format!("cell {} is not ephemeral", self.file.cell))
     }
 
     /// Opens an ephemeral cell as `opening` says (see the module's docs): its authenticated local
@@ -690,7 +703,7 @@ impl<D: Dir> Recovering<D> {
         mut options: Options,
         opening: EphemeralOpening,
     ) -> Result<LocalCell<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage, .. } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, ephemeral, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");
@@ -964,7 +977,7 @@ impl<D: Dir> Recovering<D> {
     /// reading its parent's version from the bucket, closing any open segment left by a crash
     /// (board 14975). Used by `PromoteEphemeralCell` to re-pack live extents into bucket segments.
     pub fn open_ephemeral_delta(self, keys: Arc<Ring>) -> Result<EphemeralDelta<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage, .. } = self;
         let CellFile { cell, capacity, ephemeral, version, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");

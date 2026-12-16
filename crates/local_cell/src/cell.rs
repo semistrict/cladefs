@@ -1429,6 +1429,7 @@ pub struct Recovering<D: Dir> {
     claim: Claim<D>,
     file: CellFile,
     wal: Recovered,
+    settled: Option<Box<ephemeral::Settled>>,
     /// Owning bucket's active storage gate version, when known from `Bucket::storage_for`
     /// (board 15225).
     bucket_storage: Option<u32>,
@@ -1589,7 +1590,7 @@ impl<D: Dir> Recovering<D> {
     /// another segment opens, past them. A version's cell holds its state alone, and no log.
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage, .. } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
@@ -2623,10 +2624,14 @@ impl<D: Dir> LocalCell<D> {
             CellFile::parse(&text)?
         };
         // cladefs: an ephemeral cell's checkpoint cut short finished first (TASK-698.2, board 6905).
-        let ephemeral =
-            if file.ephemeral { Some(ephemeral::settle(&*dir, file.cell)?) } else { None };
-        let wal = crate::wal::recover(&*dir, file.cell, ephemeral)?;
-        Ok(Recovering { dir, taken, claim, file, wal, bucket_storage: None })
+        let settled = if file.ephemeral {
+            Some(Box::new(ephemeral::settle(&*dir, file.cell)?))
+        } else {
+            None
+        };
+        let through = settled.as_ref().map(|checkpoint| checkpoint.through);
+        let wal = crate::wal::recover(&*dir, file.cell, through)?;
+        Ok(Recovering { dir, taken, claim, file, wal, settled, bucket_storage: None })
     }
 
     /// cladefs: the sequence numbers of the cell's own extents it freed once sealed, which it

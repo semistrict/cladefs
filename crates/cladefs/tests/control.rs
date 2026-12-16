@@ -446,6 +446,19 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     assert_eq!(buf2, payload_v2);
     drop(vm_b);
     host_b.wait_closed(forked_id);
+    // Board 18050. A closed workspace stat needs at most the settlement read and the
+    // authenticated read, regardless of how many extents the checkpoint describes.
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = reads.clone();
+    fail::cfg_callback("ephemeral::read_checkpoint", move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    })
+    .unwrap();
+    let stat = host_b.stat(forked_id).unwrap();
+    fail::remove("ephemeral::read_checkpoint");
+    assert!(stat.ephemeral && !stat.open && stat.disk_charged_bytes > 0);
+    let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+    assert!((1..=2).contains(&reads), "StatCell read the local checkpoint {reads} times");
     host_b.delete(forked_id).unwrap();
 
     // A cell with no branch in the bucket stays NOT_FOUND (ENOENT).
