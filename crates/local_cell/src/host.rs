@@ -347,6 +347,20 @@ impl Host {
         self.bucket_threads.store(threads.clamp(1, 64), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Makes this host's page cache go by `options` (a daemon given its memory, board 17698):
+    /// before its first use, which makes it by the default's, and fails after.
+    pub fn configure_pages(&self, options: crate::pages::Options) -> Result<(), String> {
+        let mut made = false;
+        self.pages.get_or_init(|| {
+            made = true;
+            crate::pages::PageCache::new(options)
+        });
+        match made {
+            true => Ok(()),
+            false => Err("the page cache is in use already".to_owned()),
+        }
+    }
+
     /// This host's shared cell page cache, created on first use.
     pub fn pages(&self) -> &Arc<crate::pages::PageCache> {
         self.pages.get_or_init(|| crate::pages::PageCache::new(crate::pages::Options::default()))
