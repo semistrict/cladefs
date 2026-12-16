@@ -1041,7 +1041,9 @@ impl Daemon {
     ) -> anyhow::Result<()> {
         let serving = Arc::clone(self);
         crate::run::thread("cladefsd vms", move || {
-            server::serve_default_owned(&serving, bound, stop, accepting);
+            server::Listening::new(&serving, bound.listener, stop, accepting)
+                .with_lock(bound._lock)
+                .serve_default();
         })?;
         Ok(())
     }
@@ -1126,9 +1128,9 @@ impl Daemon {
         let connections = server::ListenerConnections::new();
         let tracked = Arc::clone(&connections);
         let handle = match crate::run::thread_joinable("cladefsd vm cell", move || {
-            server::serve_tenant_scoped(
-                &serving, listener, scoped, stopping, accepting, peer_pid, tracked,
-            );
+            server::Listening::new(&serving, listener, stopping, accepting)
+                .scoped(peer_pid, tracked)
+                .serve_tenant(scoped);
         }) {
             Ok(handle) => handle,
             Err(err) => {
@@ -1174,9 +1176,9 @@ impl Daemon {
         let connections = server::ListenerConnections::new();
         let tracked = Arc::clone(&connections);
         let handle = match crate::run::thread_joinable("cladefsd vm ver", move || {
-            server::serve_tenant_scoped(
-                &serving, listener, scoped, stopping, accepting, None, tracked,
-            );
+            server::Listening::new(&serving, listener, stopping, accepting)
+                .scoped(None, tracked)
+                .serve_tenant(scoped);
         }) {
             Ok(handle) => handle,
             Err(err) => {
@@ -1235,7 +1237,7 @@ impl Daemon {
         let listener = listener;
         match server::StopAccepting::once_made_on(self) {
             Ok(Some(stop)) => {
-                server::serve_tenant_guarded(self, listener, tenant, stop, accepting, None)
+                server::Listening::new(self, listener, stop, accepting).serve_tenant(tenant)
             }
             Ok(None) => {}
             Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),

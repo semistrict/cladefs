@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod common;
+use common::process::SpawnedDaemon;
 
 /// cladefsctl, acting on cells itself, with `env` in its environment, or through a daemon,
 /// `cladefsd`, of its own.
 struct Cladefsctl {
     /// The daemon's control socket, and the daemon, which goes with this.
-    daemon: Option<(PathBuf, KillOnDrop)>,
+    daemon: Option<(PathBuf, SpawnedDaemon)>,
     env: Vec<(&'static str, String)>,
 }
 
@@ -63,16 +64,7 @@ fn build_daemon_config(
     cfg.daemon.control_socket = Some(dir.join("control.sock"));
     cfg.daemon.token = Some(1);
     cfg.bucket.url = Some("memory:///cells".to_owned());
-    cfg.disks.push(cladefs::config::DiskEntryConfig {
-        id: None,
-        path: disk.to_path_buf(),
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: cladefs::config::PlacementSpec::ReadWrite,
-        wal_dir: None,
-    });
+    cfg.disks.push(common::process::disk_entry(disk.to_path_buf()));
     let mut extra_env = Vec::new();
     for &(name, value) in env {
         match name {
@@ -80,18 +72,7 @@ fn build_daemon_config(
             "CLADEFSD_TOKEN" => cfg.daemon.token = value.parse().ok(),
             "CLADEFSD_GRPC" => cfg.daemon.control_socket = Some(PathBuf::from(value)),
             "CLADEFSD_ROOTS" => {
-                cfg.disks = std::env::split_paths(value)
-                    .map(|path| cladefs::config::DiskEntryConfig {
-                        id: None,
-                        path,
-                        cap: None,
-                        headroom: None,
-                        cache_cap: None,
-                        dirty_budget: None,
-                        placement: cladefs::config::PlacementSpec::ReadWrite,
-                        wal_dir: None,
-                    })
-                    .collect();
+                cfg.disks = std::env::split_paths(value).map(common::process::disk_entry).collect();
             }
             "CLADEFSD_PART_CACHE" => cfg.disk.part_cache = true,
             "CLADEFSD_EPHEMERAL" => cfg.disk.ephemeral_journal = Some(PathBuf::from(value)),
@@ -114,8 +95,11 @@ fn build_daemon_config(
 /// environment too, and its standard error `stderr`, once it serves its control API and VM
 /// processes: the control socket, and the daemon, which goes with this. Each socket waited for: on
 /// macOS a test's VM found no `vms.sock` yet once the control socket served.
-fn daemon(dir: &Path, env: &[(&str, &str)], stderr: std::process::Stdio) -> (PathBuf, KillOnDrop) {
-    use std::time::{Duration, Instant};
+fn daemon(
+    dir: &Path,
+    env: &[(&str, &str)],
+    stderr: std::process::Stdio,
+) -> (PathBuf, SpawnedDaemon) {
     let disk = dir.join("disk0");
     std::fs::create_dir_all(&disk).unwrap();
     let (cfg, extra_env) = build_daemon_config(dir, &disk, env);
@@ -124,24 +108,11 @@ fn daemon(dir: &Path, env: &[(&str, &str)], stderr: std::process::Stdio) -> (Pat
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
     command.args(["--config", config_path.to_str().unwrap()]).envs(extra_env).stderr(stderr);
     let child = command.spawn().unwrap();
-    let child = KillOnDrop(child);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    for socket in [&control, &dir.join("vms.sock")] {
-        while std::os::unix::net::UnixStream::connect(socket).is_err() {
-            assert!(Instant::now() < deadline, "the daemon never served at {}", socket.display());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+    let child = SpawnedDaemon::new(child);
+    common::process::wait_for_sockets(&[&control, &dir.join("vms.sock")], |socket| {
+        format!("the daemon never served at {}", socket.display())
+    });
     (control, child)
-}
-
-struct KillOnDrop(std::process::Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// TASK-154: `cladefsctl drop` deletes what `take` made, a copy of a cell this host holds nothing
