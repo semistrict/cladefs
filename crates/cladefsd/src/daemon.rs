@@ -375,6 +375,7 @@ const _: () = {
             bucket,
             part_cache,
             wals,
+            legacy_rings,
             wal_detach_idle,
             drain_mode,
             wal_drainers,
@@ -451,6 +452,7 @@ const _: () = {
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
         assert_send_sync(wals);
+        assert_send_sync(legacy_rings);
         assert_send_sync(wal_detach_idle);
         assert_send_sync(drain_mode);
         assert_send_sync(wal_drainers);
