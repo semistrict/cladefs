@@ -3348,6 +3348,14 @@ impl Flood {
     }
 }
 
+/// Whether each of a tenant's `requests` flooding requests, each claiming the most a payload holds,
+/// is held or waits for room: nothing it sent is still on its way to the pool, so it holds all it
+/// may and would take more (board 17875). Its takes that waited count once each, however long.
+fn flooding(tenant: &Tenant, requests: u64) -> bool {
+    let in_flight = tenant.in_flight();
+    in_flight.held() / MAX_PAYLOAD + in_flight.waited() >= requests
+}
+
 impl Drop for Flood {
     /// Ends the flood, its connections closed.
     fn drop(&mut self) {
@@ -3387,8 +3395,10 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
         })
         .collect();
     assert!(comes_true(WAIT, || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
-    // Mallory floods on, past the paced wave's deadline, for as long as Alice's I/O takes.
+    // Mallory floods on, past the paced wave's deadline, for as long as Alice's I/O takes; Alice
+    // starts once all of Mallory's requests are held or wait.
     let flood = Flood::start(&socket, 12);
+    assert!(comes_true(WAIT, || flooding(&mallory, 24)), "Mallory's flood never took its room");
     let pacing = std::thread::spawn(move || {
         let mut open = streams;
         let until = std::time::Instant::now() + WAIT;
@@ -3402,13 +3412,14 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
     // Alice's requests find room at once, Mallory holding all she may: none of her takes waits,
     // however slow the host (a bound of time here measured the host, board 17875).
     let waited = alice.in_flight().waited();
+    let tenant = Arc::clone(&alice);
     within(WAIT, move || {
         let client = CellClient::connect(&other, cells.join("data"), CELL_BYTES).unwrap();
         let extent = ExtentId { cell: client.cell(), sequence: 1 };
         let data = super::pattern(7, 1 << 20);
         write(&client, extent, 0, &data).unwrap();
         assert_eq!(read(&client, extent, 0, data.len()).unwrap(), data);
-        let disk = alice.memory_windows().test_disk("disk", CELL_BYTES);
+        let disk = tenant.memory_windows().test_disk("disk", CELL_BYTES);
         let cell = CellClient::connect(&other, cells.join("image"), CELL_BYTES).unwrap();
         let port = cells.join("port");
         let bound = UnixListener::bind(&port).unwrap();
@@ -3443,9 +3454,11 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
 
     // Both flood for as long as Alice's I/O takes (board 17875).
     let floods = [Flood::start(&msocket, 6), Flood::start(&esocket, 6)];
-    // Mallory + Eve together must leave at least Alice's reserved share free in `total`.
+    // Every one of their requests is held or waits, so they hold all they may: together they must
+    // leave at least Alice's reserved share free in `total`.
     assert!(
-        comes_true(WAIT, || mallory.in_flight().held() + eve.in_flight().held() >= 6 * MAX_PAYLOAD)
+        comes_true(WAIT, || flooding(&mallory, 6) && flooding(&eve, 6)),
+        "the two floods never took their room"
     );
     assert!(
         total.held() <= 8 * MAX_PAYLOAD - crate::memory::RESERVED_IN_FLIGHT,

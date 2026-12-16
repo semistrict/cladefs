@@ -7,8 +7,8 @@
 printing the container's ID, `container-1`. `events` prints the lines of $FAKE_ENGINE/events, the
 container's health events as docker formats their Action, but for a line `sleep SECONDS`, which it
 waits for, then stays, as docker's stream does, until it is killed. It notes in $FAKE_ENGINE/times
-when it wrote each event and when it was killed (`wrote T`, `killed T`, on the system's monotonic
-clock), so that a test measures its caller's wait from within the one process. `logs` prints "the server's log"; `stop` and `info` print nothing. A command
+when it was about to write each event and when it was killed (`wrote T`, `killed T`, on the
+system's monotonic clock), so that a test measures its caller's wait from within the one process. `logs` prints "the server's log"; `stop` and `info` print nothing. A command
 this doesn't know fails, so that its test does too.
 
 Usage: python3 fake_container_engine.py ARG...
@@ -46,8 +46,9 @@ def main(args):
             if line.startswith("sleep "):
                 time.sleep(float(line.removeprefix("sleep ")))
             else:
-                print(line, flush=True)
+                # Noted first: its caller's wait for the next starts only once this is written.
                 note("wrote")
+                print(line, flush=True)
         signal.pause()
     elif command == "logs":
         print("the server's log")
