@@ -33,12 +33,16 @@ pub(super) enum Failure {
 #[derive(Debug)]
 pub(super) struct Hit {
     pub key: String,
-    answer: oneshot::Sender<Failure>,
+    answer: oneshot::Sender<Option<Failure>>,
 }
 
 impl Hit {
     pub fn fail(self, how: Failure) {
-        self.answer.send(how).expect("request ended before the fault");
+        self.answer.send(Some(how)).expect("request ended before the fault");
+    }
+
+    pub fn resume(self) {
+        self.answer.send(None).expect("request ended before resuming");
     }
 
     pub async fn cancelled(mut self) {
@@ -63,11 +67,20 @@ impl Cuts {
         step: Step,
         matches: impl Fn(&str) -> bool + Send + 'static,
     ) -> impl Future<Output = Hit> {
+        self.arm_within(step, matches, Duration::from_secs(30))
+    }
+
+    pub fn arm_within(
+        &self,
+        step: Step,
+        matches: impl Fn(&str) -> bool + Send + 'static,
+        within: Duration,
+    ) -> impl Future<Output = Hit> {
         let (hit, seen) = oneshot::channel();
         let armed = Armed { step, matches: Box::new(matches), hit };
         assert!(self.0.lock().unwrap().replace(armed).is_none(), "previous cut never reached");
         async move {
-            madsim::time::timeout(Duration::from_secs(30), seen)
+            madsim::time::timeout(within, seen)
                 .await
                 .unwrap_or_else(|_| panic!("never reached {step:?}"))
                 .unwrap()
@@ -81,11 +94,12 @@ impl Cuts {
         let (answer, reply) = oneshot::channel();
         armed.hit.send(Hit { key: path.to_string(), answer }).unwrap();
         Err(match reply.await.expect("controller dropped a live request") {
-            Failure::Lost => object_store::Error::Generic {
+            None => return Ok(()),
+            Some(Failure::Lost) => object_store::Error::Generic {
                 store: "interrupted",
                 source: "503 Service Unavailable".into(),
             },
-            Failure::Denied => object_store::Error::PermissionDenied {
+            Some(Failure::Denied) => object_store::Error::PermissionDenied {
                 path: path.to_string(),
                 source: "403 Forbidden".into(),
             },

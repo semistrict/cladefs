@@ -131,27 +131,37 @@ async fn reader(cut: ReaderCut) {
     } else {
         assert_eq!(one_reference(&bucket).await, first);
     }
-    match cut {
+    let watch_index = || {
+        let key = if matches!(cut, ReaderCut::CancelIndex) { first.clone() } else { index(&first) };
+        // Allow the minute scan to observe the missing reference and fence its incarnation.
+        cuts.arm_within(Step::Delete, move |k| k == key, Duration::from_secs(90))
+    };
+    let index_delete = match cut {
         ReaderCut::LostReply => {
             // The PUT landed. Deny the HEAD that would disambiguate it, too
             // (board 17528), so a retry must use a fresh reference.
             let key = first.clone();
             let head = cuts.arm(Step::Head, move |k| k == key);
             landed.fail(Failure::Lost);
-            head.await.fail(Failure::Denied);
+            let check = head.await;
+            let delete = watch_index();
+            check.fail(Failure::Denied);
             assert!(matches!(opening.await.unwrap(), Err(Errno::EACCES)));
+            Some(delete)
         }
         ReaderCut::Crash => {
             kill_down(on.id()).await;
             assert!(opening.await.is_err_and(|e| e.is_cancelled()));
             landed.cancelled().await;
             node_local::start(on.id());
+            None
         }
         ReaderCut::CancelIndex | ReaderCut::CancelReference | ReaderCut::FailedRelease => {
             let cleanup = matches!(cut, ReaderCut::FailedRelease).then(|| {
                 let key = first.clone();
                 cuts.arm(Step::Delete, move |k| k == key)
             });
+            let delete_index = cleanup.is_none().then(watch_index);
             opening.abort();
             assert!(opening.await.is_err_and(|e| e.is_cancelled()));
             landed.cancelled().await;
@@ -159,14 +169,24 @@ async fn reader(cut: ReaderCut) {
                 delete.await.fail(Failure::Denied);
                 assert_eq!(one_reference(&bucket).await, first);
             }
+            delete_index
         }
-    }
+    };
     // A sent reference must be withdrawn well before the minute scan. An
     // unanswered PUT's index may only be retired once the incarnation is idle.
     let live = madsim::runtime::Handle::current().get_node(on.id()).unwrap();
     ready(&live).await;
     if matches!(cut, ReaderCut::CancelReference | ReaderCut::LostReply) {
         released(&bucket, 5, false).await;
+    }
+    if let Some(delete) = index_delete {
+        let deletion = delete.await;
+        let (incarnation, parent, _, _) = layout::ephemeral_indexed(&deletion.key).unwrap();
+        assert!(
+            bucket_cell::lifecycle::decommissioned(&*bucket, incarnation, parent).await.unwrap(),
+            "unanswered publication lost its index before retirement"
+        );
+        deletion.resume();
     }
     released(&bucket, 125, true).await;
     let reader = live.spawn(open()).await.unwrap().unwrap();
@@ -281,6 +301,17 @@ async fn migration(cut: Retirement) {
     let destination = layout::ephemeral_reference(base, at, incarnation, cell);
     assert_ne!(source, destination);
     let live = restarted(&nodes[1]).await;
+    // The target must complete acceptance on its own. A retry of the
+    // hand-over can otherwise finish the work that boot missed.
+    live.spawn(async move {
+        let host = journal();
+        assert_eq!(host.accepted_cell(migration).await.unwrap(), Some(cell));
+        assert_eq!(host.entry(cell).await.unwrap().unwrap().migrating, None);
+    })
+    .await
+    .unwrap();
+    let (refs, indexes) = keys(&bucket).await;
+    assert!(refs.contains(&destination) && indexes.contains(&index(&destination)));
     let key = match cut {
         Retirement::Reference => source.clone(),
         Retirement::Index => index(&source),
@@ -291,13 +322,15 @@ async fn migration(cut: Retirement) {
     assert_eq!(retry.await.unwrap(), Err(Errno::EIO));
     // The source lost its files and owes the bucket a delete. Its journal
     // must still record who owns the cell, including after the first DELETE.
-    nodes[0]
+    let source_path = nodes[0]
         .spawn(async move {
             use cladefs::ephemeral_host::Migrating;
             let entry = journal().entry(cell).await.unwrap().unwrap();
             assert!(
                 matches!(entry.migrating, Some(Migrating::HandedOver { id, .. }) if id == migration)
             );
+            assert!(!host_fs::aio::exists(&entry.path).await.unwrap());
+            entry.path
         })
         .await
         .unwrap();
@@ -309,6 +342,7 @@ async fn migration(cut: Retirement) {
     recovered
         .spawn(async move {
             assert!(journal().entry(cell).await.unwrap().is_none());
+            assert!(!host_fs::aio::exists(&source_path).await.unwrap());
         })
         .await
         .unwrap();
