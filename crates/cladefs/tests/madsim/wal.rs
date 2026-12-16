@@ -658,8 +658,14 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     faults.set(BUCKET_OUTAGE);
     let _ = go_outage_a_tx.send(());
     let _ = go_outage_b_tx.send(());
-    outage_a_rx.await.unwrap();
-    outage_b_rx.await.unwrap();
+    // The bucket cannot heal until both writers finish. A commit waiting on bucket I/O
+    // here would otherwise run until the seed runner kills the entire test (board 18623).
+    madsim::time::timeout(Duration::from_secs(15), async {
+        outage_a_rx.await.unwrap();
+        outage_b_rx.await.unwrap();
+    })
+    .await
+    .expect("both WAL commits must finish during the bucket outage");
     assert!(!acked_a.lock().unwrap().is_empty(), "cell A acked no WAL commits");
     assert!(!acked_b.lock().unwrap().is_empty(), "cell B acked no WAL commits");
 
