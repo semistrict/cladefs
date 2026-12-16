@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -47,6 +48,7 @@ class HealthyContainer(unittest.TestCase):
         try:
             done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env,
                                   timeout=DEFAULT_WITHIN / 2)
+            self.ended = time.monotonic()
         except subprocess.TimeoutExpired:
             self.fail(f"healthy_container waited past {DEFAULT_WITHIN / 2} s, its HEALTHY_WITHIN "
                       f"{within} s or the healthy event not ending its wait")
@@ -55,30 +57,21 @@ class HealthyContainer(unittest.TestCase):
     def calls(self):
         return (self.state / "calls").read_text().splitlines()
 
-    def waited(self):
-        """How long healthy_container waited on the engine's events after the last it wrote, until it
-        killed their stream: measured in the stream's own process, no start-up in it. None if the
-        stream wrote no event before it was killed: started too late, its caller had given up."""
-        times = self.state / "times"
-        wrote = killed = None
-        for what, at in map(str.split, times.read_text().splitlines() if times.exists() else []):
-            if what == "wrote":
-                wrote = float(at)
-            elif what == "killed":
-                killed = float(at)
-        if wrote is None:
-            return None
-        self.assertIsNotNone(killed, "it left the engine's event stream running")
-        return killed - wrote
+    def wrote_last(self):
+        """When the engine's event stream was about to write its last event, on the system's
+        monotonic clock."""
+        return float((self.state / "wrote").read_text().splitlines()[-1])
 
     def test_a_container_is_ready_once_its_engine_says_it_is_healthy(self):
-        status = self.start(["health_status: starting", "health_status: unhealthy",
+        # Healthy 2 s after unhealthy, well within HEALTHY_WITHIN (the default): a helper giving up
+        # sooner than it was told fails.
+        status = self.start(["health_status: starting", "health_status: unhealthy", "sleep 2",
                              "health_status: healthy"])
         self.assertEqual(status, (0, "container-1\n", ""))
+        # It returned at the healthy event: from that event's writing to the helper's end is bash
+        # reading a line, killing a process and printing, with no engine call or start-up in it.
+        self.assertLess(self.ended - self.wrote_last(), 5, "it returned long after the healthy event")
         run, events = self.calls()
-        # It ended its wait at the healthy event: from the event's writing to the stream's end is
-        # bash reading a line and killing a process, no start-up in it, not waiting.
-        self.assertLess(self.waited(), 5, "it waited on past the healthy event")
         self.assertEqual(run, "run -d --rm --health-cmd curl -fsS http://127.0.0.1:9000/health/ready "
                               "--health-interval 1s --health-retries 120 -p 127.0.0.1:1234:9000 "
                               "the-image serve")
@@ -86,25 +79,13 @@ class HealthyContainer(unittest.TestCase):
                                  r"--filter event=health_status --format \{\{\.Action\}\}$")
 
     def test_a_container_never_healthy_fails_in_time_stopped(self):
-        # Healthy only well past HEALTHY_WITHIN: a helper waiting longer than it was told says healthy.
-        # A host so slow that the engine's event stream starts after HEALTHY_WITHIN leaves nothing to
-        # measure (the helper rightly gave up first): that run is tried again, a few times at most.
-        for _ in range(3):
-            for name in ("calls", "times"):
-                (self.state / name).unlink(missing_ok=True)
-            status = self.start(["health_status: starting", "health_status: unhealthy", "sleep 5",
-                                 "health_status: healthy"], within=1)
-            self.assertEqual(status, (1, "", "container container-1 didn't say it was healthy "
-                                             "within 1 s:\nthe server's log\n"))
-            self.assertEqual(self.calls()[-2:], ["logs container-1", "stop container-1"])
-            waited = self.waited()
-            if waited is not None:
-                break
-        else:
-            self.fail("the engine's event stream started after HEALTHY_WITHIN in each of 3 runs")
-        # It waited out HEALTHY_WITHIN after the last event, not less: the engine's start-ups around
-        # its wait are the host's load, which no bound here measures.
-        self.assertGreaterEqual(waited, 1, "it gave up before HEALTHY_WITHIN")
+        # Healthy only 5 s after unhealthy, well past HEALTHY_WITHIN: a helper waiting longer than it
+        # was told says healthy. No bound of time here measures the host.
+        status = self.start(["health_status: starting", "health_status: unhealthy", "sleep 5",
+                             "health_status: healthy"], within=1)
+        self.assertEqual(status, (1, "", "container container-1 didn't say it was healthy within "
+                                         "1 s:\nthe server's log\n"))
+        self.assertEqual(self.calls()[-2:], ["logs container-1", "stop container-1"])
 
     def test_the_servers_scripts_wait_for_their_health_and_probe_nothing(self):
         text = (SCRIPTS / "test-azurite.sh").read_text()

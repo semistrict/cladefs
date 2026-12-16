@@ -3348,12 +3348,11 @@ impl Flood {
     }
 }
 
-/// Whether each of a tenant's `requests` flooding requests, each claiming the most a payload holds,
-/// is held or waits for room: nothing it sent is still on its way to the pool, so it holds all it
-/// may and would take more (board 17875). Its takes that waited count once each, however long.
-fn flooding(tenant: &Tenant, requests: u64) -> bool {
-    let in_flight = tenant.in_flight();
-    in_flight.held() / MAX_PAYLOAD + in_flight.waited() >= requests
+/// Whether a flooding tenant holds all it may now: one of its requests waits for room, so its own
+/// budget or every tenant's together has none left for it (board 17875). A flood keeps more
+/// requests than its room holds, so one waits throughout, whichever of them expire.
+fn flooding(tenant: &Tenant) -> bool {
+    tenant.in_flight().waiting() > 0
 }
 
 impl Drop for Flood {
@@ -3398,7 +3397,7 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
     // Mallory floods on, past the paced wave's deadline, for as long as Alice's I/O takes; Alice
     // starts once all of Mallory's requests are held or wait.
     let flood = Flood::start(&socket, 12);
-    assert!(comes_true(WAIT, || flooding(&mallory, 24)), "Mallory's flood never took its room");
+    assert!(comes_true(WAIT, || flooding(&mallory)), "Mallory's flood never took her room");
     let pacing = std::thread::spawn(move || {
         let mut open = streams;
         let until = std::time::Instant::now() + WAIT;
@@ -3454,10 +3453,10 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
 
     // Both flood for as long as Alice's I/O takes (board 17875).
     let floods = [Flood::start(&msocket, 6), Flood::start(&esocket, 6)];
-    // Every one of their requests is held or waits, so they hold all they may: together they must
-    // leave at least Alice's reserved share free in `total`.
+    // Each has a request waiting, so they hold all they may: together they must leave at least
+    // Alice's reserved share free in `total`.
     assert!(
-        comes_true(WAIT, || flooding(&mallory, 6) && flooding(&eve, 6)),
+        comes_true(WAIT, || flooding(&mallory) && flooding(&eve)),
         "the two floods never took their room"
     );
     assert!(
