@@ -126,7 +126,7 @@ fn a_program_embeds_the_daemon_and_makes_its_cells_commits_durable_together() {
         format!(
             "[daemon]\ncontrol_socket = \"{}\"\ntoken = 1\n[bucket]\nurl = \"file://{}/\"\n\
              [memory]\nbytes = \"256MiB\"\n[[disks]]\nid = \"disk0\"\n\
-             path = \"{}\"\n",
+             path = \"{}\"\ndurable = true\n",
             control.display(),
             dir.path().join("bucket").display(),
             dir.path().join("disk0").display(),
