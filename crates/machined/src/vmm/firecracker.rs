@@ -22,6 +22,7 @@ mod fc_restore;
 mod fc_snapshot;
 
 use std::io::Write;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Child;
