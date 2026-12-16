@@ -217,3 +217,12 @@ pub(crate) fn is_disk_io_error(err: &io::Error) -> bool {
         Some(libc::EIO | libc::ENODEV | libc::ENXIO | libc::EROFS | libc::ESTALE)
     ) || matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::BrokenPipe)
 }
+
+/// Keeps in `last_err` what a read across shards answers: a non-disk error over disk I/O errors,
+/// so that a failing secondary shard cannot mask an unexpected error like `EISDIR` on another
+/// shard (review 319 #1854).
+pub(crate) fn keep_worse(last_err: &mut Option<io::Error>, err: io::Error) {
+    if last_err.as_ref().is_none_or(is_disk_io_error) || !is_disk_io_error(&err) {
+        *last_err = Some(err);
+    }
+}

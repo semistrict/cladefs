@@ -856,7 +856,15 @@ impl Cache {
             }
             return s.part_meta(key, part).await;
         }
-        self.read_shards(key, async |shard| shard.part_meta(key, part).await).await
+        let mut last_err = None;
+        for shard in self.shards_with(key) {
+            match shard.part_meta(key, part).await {
+                Ok(Some(found)) => return Ok(Some(found)),
+                Ok(None) => {}
+                Err(err) => keep_worse(&mut last_err, err),
+            }
+        }
+        last_err.map_or(Ok(None), Err)
     }
 
     /// Reads part `part` of `key` into a reused direct-I/O bounce buffer, verifies the CRC from
@@ -875,38 +883,23 @@ impl Cache {
             }
             return s.with_part(key, part, f).await;
         }
-        self.read_shards(key, async |shard| shard.with_part(key, part, &mut f).await).await
-    }
-
-    async fn read_shards<'a, R>(
-        &'a self,
-        key: &str,
-        mut read: impl AsyncFnMut(&'a Shard) -> io::Result<Option<R>>,
-    ) -> io::Result<Option<R>> {
-        let ranked = self.ranked_shards(key, false);
         let mut last_err = None;
-        for idx in ranked {
-            let shard = &self.shards[idx];
-            if !shard.has_key(key) {
-                continue;
-            }
-            match read(shard).await {
+        for shard in self.shards_with(key) {
+            match shard.with_part(key, part, &mut f).await {
                 Ok(Some(found)) => return Ok(Some(found)),
                 Ok(None) => {}
-                // Preserve non-disk errors over disk I/O errors so a failing secondary shard
-                // cannot mask an unexpected error like `EISDIR` on another shard (review 319
-                // #1854).
-                Err(err) => {
-                    if last_err.as_ref().is_none_or(is_disk_io_error) || !is_disk_io_error(&err) {
-                        last_err = Some(err);
-                    }
-                }
+                Err(err) => keep_worse(&mut last_err, err),
             }
         }
-        match last_err {
-            Some(err) => Err(err),
-            None => Ok(None),
-        }
+        last_err.map_or(Ok(None), Err)
+    }
+
+    /// The shards that may hold `key`, in the order a read tries them ([`Cache::ranked_shards`]):
+    /// a plain iterator, each caller awaiting its read in a loop of its own, so that its future is
+    /// `Send` for every lifetime, as one through an async closure taking the shard would not be.
+    fn shards_with<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a Shard> + 'a {
+        let ranked = self.ranked_shards(key, false);
+        ranked.into_iter().map(|idx| &self.shards[idx]).filter(move |shard| shard.has_key(key))
     }
 
     /// Drops part `part` of `key` from whichever shard holds it (e.g. after AEAD/GMAC
