@@ -39,7 +39,7 @@ fn connect(path: &Path, capacity: u64) -> (CellClient, JoinHandle<()>) {
 /// real flusher with a paused clock so scheduler load cannot obscure a second full
 /// batching delay after wakeup (board 18025).
 #[tokio::test(start_paused = true)]
-async fn idle_time_counts_toward_the_next_local_flush() {
+async fn idle_time_and_slow_turns_count_toward_the_next_local_flush() {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -66,6 +66,18 @@ async fn idle_time_counts_toward_the_next_local_flush() {
         async fn wait(&mut self, duration: Duration, _: &mut oneshot::Receiver<()>) -> bool {
             self.waits.push(duration);
             tokio::time::advance(duration).await;
+            if self.waits.len() == 2 {
+                // The second flush spends 30 ms waiting for its turn. Release the
+                // permits only once the flusher yields at the semaphore.
+                let permits = crate::Daemon::process()
+                    .flush_turns
+                    .try_acquire_many(crate::server::FLUSHES as u32)
+                    .unwrap();
+                tokio::spawn(async move {
+                    tokio::time::advance(Duration::from_millis(30)).await;
+                    drop(permits);
+                });
+            }
             true
         }
     }
@@ -85,7 +97,7 @@ async fn idle_time_counts_toward_the_next_local_flush() {
     .await;
     assert!(!cell.flush_pending());
     assert_eq!(cell.flush_turns(), 3);
-    assert_eq!(arrivals.waits, [15, 0, 45].map(Duration::from_millis));
+    assert_eq!(arrivals.waits, [15, 0, 15].map(Duration::from_millis));
 }
 
 /// `len` bytes of `byte` plus their offset modulo 251.
