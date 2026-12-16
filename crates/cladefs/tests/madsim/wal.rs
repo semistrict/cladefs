@@ -211,8 +211,10 @@ enum VerifyError {
 /// `head.wal` attached: its drain detaches both cells' heads within it.
 const PVC_DETACH_IDLE_SECS: u64 = 2;
 
-/// How often a [`pvc_writer`] commits to keep its cell attached: a quarter of
-/// [`PVC_DETACH_IDLE_SECS`], a round's commit and its wait for the head included.
+/// How long a [`pvc_writer`]'s round lasts between commits that keep its cell attached: a quarter
+/// of [`PVC_DETACH_IDLE_SECS`], leaving the round's own write and commit, which wait for nothing of
+/// the bucket's, the rest of it. (The idle detach counts from the cold uploader's catching up, not
+/// from the last commit: the bound is the margin, not a deadline.)
 const PVC_KEEPALIVE: Duration = Duration::from_millis(500);
 
 /// One of [`wal_commits_survive_crashes_and_pvc_reattach`]'s two guest writers on Host 1, of
