@@ -1189,6 +1189,9 @@ impl Rig {
                     return Err(Failure::Other(format!("get: {status:?}")));
                 }
                 assert_eq!(blob.data, data);
+                // Force this round's pack through the uploader before a
+                // successful probe can count as recovery.
+                cas.call(async |c| c.flush(FlushRequest {}).await).map_err(failed)?;
                 Ok(())
             }
         }
