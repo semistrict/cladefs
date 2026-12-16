@@ -452,8 +452,20 @@ struct ReclaimBatch<'a> {
 impl ReclaimBatch<'_> {
     /// Free is idempotent and IDs are never reused. Until the answer arrives,
     /// even the extent whose free is in flight stays ours to retry on drop.
-    async fn free(mut self) {
+    async fn free(mut self) -> usize {
         self.pending = free(&**self.blocks.device, &self.pending).await;
+        self.pending.len()
+    }
+
+    /// A cancelled or failed rollback can leave staged extents in the
+    /// queue that the last durable root does not name (board 18124).
+    async fn free_on_close(self) -> Result<(), Error> {
+        let remaining = self.free().await;
+        ensure!(
+            remaining == 0,
+            "closing block device with {remaining} extents that failed to free"
+        );
+        Ok(())
     }
 }
 
@@ -817,13 +829,7 @@ impl BlockDevice {
 
     async fn close_free_staged_async(&self, inner: &mut Inner) -> Result<(), Error> {
         if let Some(extents) = self.rollback_stage(inner) {
-            let mut batch = ReclaimBatch { blocks: self, pending: extents };
-            batch.pending = free(&**self.device, &batch.pending).await;
-            ensure!(
-                batch.pending.is_empty(),
-                "closing block device with {} staged extents that failed to free",
-                batch.pending.len()
-            );
+            ReclaimBatch { blocks: self, pending: extents }.free_on_close().await?;
         }
         Ok(())
     }
@@ -849,7 +855,7 @@ impl BlockDevice {
                 }
             };
             if !dying.is_empty() {
-                ReclaimBatch { blocks: self, pending: dying }.free().await;
+                ReclaimBatch { blocks: self, pending: dying }.free_on_close().await?;
             }
         }
         self.device.close().await.context("closing the device")

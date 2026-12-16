@@ -319,9 +319,18 @@ fn cancelled_cleanup_keeps_reclamation_across_commits() {
         blocks.resize(size as u64).unwrap();
         blocks.write(0, &vec![1; size]).unwrap();
         blocks.flush().unwrap();
-        // Carry an older dying extent through the cancelled operation.
+        // Overwrite an entire journal entry, leaving its extent dying
+        // but below the batch threshold at the cut (review 1267).
         blocks.write(0, &[2; PAGE]).unwrap();
         blocks.flush().unwrap();
+        let prior = blocks.runs(0, PAGE as u64).unwrap();
+        let Some(Contents::Extent { extent: dying, .. }) = prior[0].1 else {
+            panic!("expected a journal extent");
+        };
+        blocks.write(0, &[6; PAGE]).unwrap();
+        blocks.flush().unwrap();
+        assert_ne!(blocks.runs(0, PAGE as u64).unwrap(), prior);
+        assert!(blocks.device().extents().contains(&dying));
         let committed = read_image(&blocks);
         let staged = vec![3; size];
         blocks.write(0, &staged).unwrap();
@@ -353,6 +362,7 @@ fn cancelled_cleanup_keeps_reclamation_across_commits() {
         blocks.write(0, &[5; PAGE]).unwrap();
         blocks.flush().unwrap();
         blocks.reclaim_deferred_dying(&Default::default());
+        assert!(!blocks.device().extents().contains(&dying), "{cut:?} lost a pending free");
         assert_eq!(blocks.device().extents(), blocks.extents().unwrap(), "{cut:?}");
     }
 }
@@ -397,5 +407,42 @@ fn cancelled_cleanup_fences_unanswered_writes_until_reopen() {
         let reopened = BlockDevice::open(blocks.device().snapshot().unwrap(), options).unwrap();
         assert!(read_image(&reopened) == prior);
         assert_eq!(reopened.device().extents(), reopened.extents().unwrap());
+    }
+}
+
+#[test]
+fn cancelled_cleanup_close_retries_failed_staged_frees() {
+    use extent_device::fake_device::Op;
+    use futures::FutureExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for cancel in [false, true] {
+        let gate = Arc::new(futures::lock::Mutex::new(()));
+        let mut device = FakeDevice::new(4096, PAGE as u32).calm().with_frees_held_by(gate.clone());
+        let refuse = Arc::new(AtomicBool::new(true));
+        let fault = refuse.clone();
+        device.set_op_callback(move |op| {
+            anyhow::ensure!(
+                !matches!(op, Op::Free) || !fault.load(Ordering::Relaxed),
+                "free refused"
+            );
+            Ok(())
+        });
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.resize(PAGE as u64).unwrap();
+        blocks.write(0, &[1; PAGE]).unwrap();
+        blocks.stage().unwrap();
+        if cancel {
+            let held = block_on(gate.lock());
+            assert!(blocks.close_async().now_or_never().is_none());
+            drop(held);
+        } else {
+            assert!(blocks.close().is_err());
+        }
+        assert!(blocks.close().is_err(), "close accepted a repeated refusal");
+        refuse.store(false, Ordering::Relaxed);
+        blocks.close().unwrap();
+        assert!(blocks.device().extents().is_empty());
     }
 }

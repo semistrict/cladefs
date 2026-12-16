@@ -51,6 +51,13 @@ pub fn stale(bucket: &impl Bucket, meta: &Meta) -> bool {
     meta.modified.saturating_add(PIN_STALE) < bucket.now()
 }
 
+#[cfg(any(feature = "full", feature = "wasm-client"))]
+fn pin_run(bucket: &impl Bucket) -> u64 {
+    #[cfg(feature = "testing")]
+    fail::fail_point!("reader_pin::same_key", |_| 42);
+    bucket.random_u64()
+}
+
 /// The outstanding cleanup obligation of one read-only open. The caller
 /// retains this across acquisition, verification and withdrawal, so dropping
 /// any of those futures cannot lose the identity of a possible keeper.
@@ -96,10 +103,15 @@ impl Publication {
         for _ in 0..4 {
             #[cfg(feature = "full")]
             crate::buggify::maybe_yield("reader_pin::acquire").await;
-            let run = bucket.random_u64();
+            let run = pin_run(bucket);
             let key = layout::reader_pin(cell, at, run);
-            let bytes = layout::encode(&Reference::of_format(run, format));
+            // The key can collide. Its owner must independently identify
+            // this attempt to both create and withdrawal (board 18123).
+            let owner = bucket.random_u64();
+            let bytes = layout::encode(&Reference::of_format(owner, format));
             self.0 = Progress::Sent { key: key.clone(), bytes: bytes.clone() };
+            #[cfg(feature = "testing")]
+            failpoint!("reader_pin::before_create");
             if let Created::Created(version) = bucket::create(bucket, &key, bytes.clone()).await? {
                 #[cfg(feature = "full")]
                 {

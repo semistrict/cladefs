@@ -1444,9 +1444,21 @@ mod tests {
         // A second reader must keep its own pin throughout withdrawal.
         let open =
             || ReadOnlyCell::open(host.clone(), bucket.clone(), cell, Kind::Sqlite, None, None);
+        fail::cfg("reader_pin::same_key", "return").unwrap();
         let live = open().await.unwrap();
         let kept = pins().await;
         assert_eq!(kept.len(), 1);
+        // The new reader picks the live reader's key but its create
+        // never lands. The pending withdrawal must leave the owner alone.
+        fail::cfg("reader_pin::before_create", "return").unwrap();
+        assert!(open().await.is_err());
+        fail::remove("reader_pin::before_create");
+        assert_eq!(pins().await, kept, "withdrew another reader's pin");
+        // Four collisions must refuse the open, never adopt the old pin.
+        assert!(open().await.is_err());
+        fail::remove("reader_pin::same_key");
+        assert_eq!(pins().await, kept);
+
         fail::cfg("reader_pin::unanswered", "return").unwrap();
         assert!(open().await.is_err());
         fail::remove("reader_pin::unanswered");
