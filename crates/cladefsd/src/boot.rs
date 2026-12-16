@@ -339,11 +339,9 @@ pub(super) async fn boot_embedded_with_vars(
             std::collections::HashMap::new();
         let mut opened = Vec::with_capacity(pool.disks().len());
         for disk in pool.disks() {
-            if !config.disks.iter().enumerate().any(|(i, entry)| {
+            let eligible = config.disks.iter().enumerate().any(|(i, entry)| {
                 (entry.durable || entry.wal_dir.is_some()) && entry.effective_id(i) == disk.id
-            }) {
-                continue;
-            }
+            });
             let disk_root = disk
                 .cells_dir
                 .parent()
@@ -454,6 +452,20 @@ pub(super) async fn boot_embedded_with_vars(
                     canonical_root.display()
                 );
             }
+            if !eligible {
+                // A rollback can leave Ordered commits in the legacy ring even
+                // without an attachment. Never serve around the legacy verifier.
+                let legacy = legacy_wal_dir.join("wal.sb");
+                match host_fs::aio::symlink_metadata(&legacy).await {
+                    Ok(_) => anyhow::bail!(
+                        "legacy WAL at {} requires durable = true for recovery before serving this disk",
+                        legacy.display()
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+                continue;
+            }
             let volume =
                 open_volume(daemon, &canonical_root, &legacy_wal_dir).await.with_context(|| {
                     format!(
@@ -480,9 +492,13 @@ pub(super) async fn boot_embedded_with_vars(
     for (_, _, root, volume) in &opened_wals {
         use bucket_cell::Bucket as _;
         let id = volume.id();
+        let lost = tokio::select! {
+            biased;
+            _ = crate::drain::started(daemon) => anyhow::bail!("draining during WAL loss lookup"),
+            result = startup_meta_read(|| home.bucket.wal_lost(id), "checking WAL loss declaration") => result?,
+        };
         anyhow::ensure!(
-            !startup_meta_read(|| home.bucket.wal_lost(id), "checking WAL loss declaration")
-                .await?,
+            !lost,
             "WAL volume {} at {} was declared lost and must never be reused",
             bucket_cell::layout::format_wal_uuid(id),
             root.display()

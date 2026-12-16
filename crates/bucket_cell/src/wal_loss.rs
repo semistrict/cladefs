@@ -38,7 +38,13 @@ pub fn load_key(path: &std::path::Path) -> std::io::Result<Secret> {
     Ok(key)
 }
 
-fn encode(key: &Secret, id: [u8; 16], at: u64, reason: &str) -> Result<Vec<u8>, Error> {
+fn encode(
+    version: u32,
+    key: &Secret,
+    id: [u8; 16],
+    at: u64,
+    reason: &str,
+) -> Result<Vec<u8>, Error> {
     if !layout::is_valid_wal_uuid(id)
         || reason.len() > MAX_REASON
         || reason.chars().any(char::is_control)
@@ -47,7 +53,8 @@ fn encode(key: &Secret, id: [u8; 16], at: u64, reason: &str) -> Result<Vec<u8>, 
             "expected a WAL UUIDv7 and at most 512 bytes of printable reason".into(),
         ));
     }
-    let mut bytes = 1u32.to_le_bytes().to_vec();
+    FORMAT.check(version).map_err(|e| Error::Corrupt(e.to_string()))?;
+    let mut bytes = version.to_le_bytes().to_vec();
     bytes.extend(id);
     bytes.extend(at.to_le_bytes());
     bytes.extend(reason.as_bytes());
@@ -86,7 +93,7 @@ pub async fn declare(
     id: [u8; 16],
     reason: &str,
 ) -> Result<(), Error> {
-    let bytes = bytes::Bytes::from(encode(key, id, root.now(), reason)?);
+    let bytes = bytes::Bytes::from(encode(1, key, id, root.now(), reason)?);
     let name = path(id);
     let mut failures = 0;
     loop {
@@ -138,7 +145,7 @@ mod tests {
         fn write() -> Vec<(&'static str, Vec<u8>)> {
             vec![(
                 "lost",
-                encode(&Secret::from_bytes(&[7; 32]), ID, 123, "volume destroyed").unwrap(),
+                encode(1, &Secret::from_bytes(&[7; 32]), ID, 123, "volume destroyed").unwrap(),
             )]
         }
         fn written(_: u32, _: &str, bytes: &[u8]) -> Result<String, String> {
@@ -161,7 +168,7 @@ mod tests {
         let mut other = ID;
         other[15] ^= 1;
         for n in [0, 1, MAX_REASON - 1, MAX_REASON, MAX_REASON + 1] {
-            let bytes = encode(&key, ID, u64::MAX, &"x".repeat(n));
+            let bytes = encode(1, &key, ID, u64::MAX, &"x".repeat(n));
             if n > MAX_REASON {
                 assert!(bytes.is_err());
                 continue;

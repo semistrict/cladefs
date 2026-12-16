@@ -1800,11 +1800,15 @@ impl Cladefsd for Control {
                 && pool.disks().iter().any(|disk| self.daemon.disk_wal(&disk.id).is_none())
             {
                 let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-                bucket_cell::head::get(&*bucket, bucket_cell::layout::CellId { tenant, id: cell })
-                    .await
-                    .map_err(|err| bucket_status("reading the cell's placement requirements", err))?
-                    .and_then(|head| head.level)
-                    .unwrap_or(fsync)
+                cladefs_core::caller::until_gone(bucket_cell::head::get(
+                    &*bucket,
+                    bucket_cell::layout::CellId { tenant, id: cell },
+                ))
+                .await
+                .ok_or_else(|| Status::cancelled("placement cancelled"))?
+                .map_err(|err| bucket_status("reading the cell's placement requirements", err))?
+                .and_then(|head| head.level)
+                .unwrap_or(fsync)
             } else {
                 fsync
             };

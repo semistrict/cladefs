@@ -1105,7 +1105,7 @@ async fn recover_lost_volume(global: bool) {
         bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
     let (bucket, faults, _store) = world_spaced(HEAD_SPACE);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { loss_key: global, ..Kept::wal() });
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -1183,7 +1183,6 @@ async fn recover_lost_volume(global: bool) {
         if global {
             let id = bucket_cell::layout::parse_wal_uuid(&wal1_copy).unwrap();
             let key = extent_keys::Secret::from_bytes(&[12; 32]);
-            loss_bucket.set_loss_key(extent_keys::Secret::from_bytes(key.expose())).unwrap();
             let root = loss_bucket.own();
             let other = bucket_cell::layout::new_wal_uuid_v7();
             bucket_cell::wal_loss::declare(&*root, &key, other, "different volume").await.unwrap();
@@ -1191,7 +1190,10 @@ async fn recover_lost_volume(global: bool) {
             assert!(err.message().contains(&wal1_copy));
             bucket_cell::wal_loss::declare(&*root, &key, id, "permanent loss").await.unwrap();
             bucket_cell::wal_loss::declare(&*root, &key, id, "retry").await.unwrap();
-            assert!(bucket_cell::Bucket::wal_lost(&*loss_bucket, id).await.unwrap());
+            assert!(
+                bucket_cell::Bucket::wal_lost(&*loss_bucket, id).await.is_err(),
+                "shared test bucket must not inherit a daemon key"
+            );
         }
         take_wal_cell(2, cell, 2, !global).await.unwrap();
         let stat = connect(2)

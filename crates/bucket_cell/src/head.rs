@@ -589,6 +589,20 @@ pub async fn lost_attachment(
     }
 }
 
+pub(crate) async fn race<T>(
+    cancel: &mut Option<futures::future::BoxFuture<'static, ()>>,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let Some(signal) = cancel.as_mut() else {
+        return Some(fut.await);
+    };
+    let mut fut = std::pin::pin!(fut);
+    match futures::future::select(signal.as_mut(), fut.as_mut()).await {
+        futures::future::Either::Left(((), _)) => None,
+        futures::future::Either::Right((value, _)) => Some(value),
+    }
+}
+
 /// Takes `cell`'s head as [`Taking`] says, of the epoch after its last, starting from `read`,
 /// what a read of it before found ([`read`]): its write is conditional on what `read` found, so
 /// that another's taking since, which changed it, is read and gone on from. What it named, the
@@ -605,13 +619,34 @@ pub async fn take(
     found: Read,
     taking: &Taking,
 ) -> Result<Held, Error> {
+    take_cancellable(bucket, cell, found, taking, &mut None)
+        .await
+        .map(|held| held.expect("no cancellation signal"))
+}
+
+/// Stop during read-only preparation. Once a conditional write starts it must
+/// resolve, including a read-back when its reply was lost.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) async fn take_cancellable(
+    bucket: &impl Bucket,
+    cell: CellId,
+    found: Read,
+    taking: &Taking,
+    cancel: &mut Option<futures::future::BoxFuture<'static, ()>>,
+) -> Result<Option<Held>, Error> {
     let (holder, token) = (taking.holder, taking.token);
     let mut found = found;
     loop {
         let Some(head) = found.head()? else { return Err(Error::NoCell) };
-        let lost = !taking.force_drop_wal
-            && taking.require_wal.is_none()
-            && lost_attachment(bucket, &head, taking.wal).await?;
+        let lost = if !taking.force_drop_wal && taking.require_wal.is_none() {
+            let Some(answer) = race(cancel, lost_attachment(bucket, &head, taking.wal)).await
+            else {
+                return Ok(None);
+            };
+            answer?
+        } else {
+            false
+        };
         let kind = check_takeable_for(
             cell,
             &head,
@@ -686,7 +721,8 @@ pub async fn take(
             Head { epoch, holder: take_holder, token, kind, wal: next_wal, level, ..head.clone() };
         // cladefs: a claim of a record of 39+ (doc-33), the bucket ratcheted to it or the cell's
         // head one already.
-        let storage = bucket.storage_for(cell).await?;
+        let Some(storage) = race(cancel, bucket.storage_for(cell)).await else { return Ok(None) };
+        let storage = storage?;
         if level == Some(layout::Fsync::Wal) && storage < layout::STORAGE_WAL {
             return Err(Error::FormatGated {
                 family: "storage",
@@ -771,9 +807,12 @@ pub async fn take(
                     prior_level: head.level,
                     ..held
                 };
-                return Ok(held);
+                return Ok(Some(held));
             }
-            Err(Unwritten::Changed) => found = read(bucket, cell).await?,
+            Err(Unwritten::Changed) => {
+                let Some(next) = race(cancel, read(bucket, cell)).await else { return Ok(None) };
+                found = next?;
+            }
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
             Err(Unwritten::FormatGated(err)) => return Err(err),
         }
@@ -1090,6 +1129,50 @@ mod tests {
             ..Head::default()
         };
         assert_eq!(ordered_matching_origin(wal_a, cell, &[1, 2], &h_wal_normal), None);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_loss_lookup_preserves_the_attachment_and_epoch() {
+        use crate::faults::{Fault, Faults, Faulty};
+        use std::time::Duration;
+
+        let faults = Faults::new(Duration::ZERO, None);
+        let store = Faulty::new(Arc::new(object_store::memory::InMemory::new()), faults.clone());
+        let root = Arc::new(ObjectBucket::new(Arc::new(store), ""));
+        let bucket = crate::object_bucket::RoutedBucket::unrouted(root.clone());
+        let id = layout::new_wal_uuid_v7();
+        let key = extent_keys::Secret::from_bytes(&[42; 32]);
+        crate::wal_loss::declare(&*root, &key, id, "lost").await.unwrap();
+        bucket.set_loss_key(key).unwrap();
+        let cell = layout::test_cell(101);
+        lifecycle::create(&bucket, cell, 1).await.unwrap();
+        let mut taking = Taking {
+            holder: 10,
+            token: 1,
+            wal: Some(id),
+            level: Some(layout::Fsync::Wal),
+            ..Taking::default()
+        };
+        let held = take(&bucket, cell, read(&bucket, cell).await.unwrap(), &taking).await.unwrap();
+        let mut next = held.head.clone();
+        next.wal = Some(id);
+        let attached = swap(&bucket, cell, &held, next).await.unwrap();
+        taking.wal = Some(layout::new_wal_uuid_v7());
+        taking.token = 2;
+        faults.set(Fault { latency: Duration::from_secs(60), ..Default::default() });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut cancel: Option<futures::future::BoxFuture<'static, ()>> =
+            Some(Box::pin(async move { rx.await.unwrap() }));
+        let mut attempt =
+            Box::pin(take_cancellable(&bucket, cell, attached.read(), &taking, &mut cancel));
+        assert!(futures::poll!(&mut attempt).is_pending());
+        tx.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), attempt).await.unwrap().unwrap().is_none()
+        );
+        faults.set(Fault::default());
+        let after = get(&bucket, cell).await.unwrap().unwrap();
+        assert_eq!((after.epoch, after.wal), (attached.head.epoch, Some(id)));
     }
 
     #[tokio::test]

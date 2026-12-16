@@ -51,7 +51,7 @@ struct Route<B: Bucket> {
 /// A bucket wrapper routing requests for other buckets' cells to their resolved member buckets
 /// while serving local keys and mirrors directly from `home` (board 6023).
 pub struct RoutedBucket<B: Bucket = ObjectBucket> {
-    loss_key: std::sync::OnceLock<extent_keys::Secret>,
+    loss_key: Arc<std::sync::OnceLock<extent_keys::Secret>>,
     home: Arc<B>,
     route: Option<Route<B>>,
     mirrored: Mutex<BTreeMap<layout::CellId, (bool, Instant)>>,
@@ -86,6 +86,20 @@ impl<B: Bucket> RoutedBucket<B> {
     pub fn with_mirror_limiter(mut self, limiter: crate::mirror::MirrorLimiter) -> Self {
         self.mirrors = crate::mirror::Mirrors::with_limiter(limiter);
         self
+    }
+
+    /// Share recovery authority only among handles opened by one host.
+    pub fn with_loss_key(mut self, key: Arc<std::sync::OnceLock<extent_keys::Secret>>) -> Self {
+        self.loss_key = key;
+        self
+    }
+
+    /// Share object storage across simulated hosts, keeping daemon state local.
+    pub fn for_host(&self) -> Self {
+        match &self.route {
+            Some(route) => Self::new(self.own(), route.resolve.clone()),
+            None => Self::unrouted(self.own()),
+        }
     }
 
     /// Install the cluster's loss key at boot, before serving any cells.
