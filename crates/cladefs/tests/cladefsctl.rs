@@ -71,6 +71,7 @@ fn build_daemon_config(
         cache_cap: None,
         dirty_budget: None,
         placement: cladefs::config::PlacementSpec::ReadWrite,
+        durable: false,
         wal_dir: None,
     });
     let mut extra_env = Vec::new();
@@ -89,6 +90,7 @@ fn build_daemon_config(
                         cache_cap: None,
                         dirty_budget: None,
                         placement: cladefs::config::PlacementSpec::ReadWrite,
+                        durable: false,
                         wal_dir: None,
                     })
                     .collect();
@@ -200,4 +202,58 @@ fn cells_open_elsewhere_are_left_alone_through_the_daemon() {
         assert!(std::time::Instant::now() < deadline, "delete never succeeded after close");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[test]
+fn declaring_loss_prevents_reuse_of_the_old_volume() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("disk");
+    let root = dir.path().join("bucket");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let url = format!("file://{}/", root.display());
+    let key = dir.path().join("loss.key");
+    std::fs::write(&key, [42; 32]).unwrap();
+    let (mut cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
+    cfg.disks[0].durable = true;
+    cfg.wal.loss_key_file = Some(key);
+    cfg.bucket.url = Some(url.clone());
+    let config = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
+    let master = "ab".repeat(32);
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };
+    ctl.run(&[Path::new("format-bucket"), Path::new(&url)]).unwrap();
+    let id = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let volume = local_cell::wal_volume::WalVolume::open(&disk, None).await.unwrap();
+        let id = bucket_cell::layout::format_wal_uuid(volume.id());
+        volume.shutdown().await;
+        id
+    });
+    ctl.run(&[
+        Path::new("--config"),
+        &config,
+        Path::new("declare-wal-lost"),
+        Path::new(&url),
+        Path::new(&id),
+        Path::new("lost PVC"),
+    ])
+    .unwrap();
+    let log = dir.path().join("daemon.log");
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_cladefsd"))
+            .arg("--config")
+            .arg(&config)
+            .env("CLADEFS_MASTER_KEY", master)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "daemon did not refuse a lost volume");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!child.0.wait().unwrap().success());
+    let message = std::fs::read_to_string(log).unwrap();
+    assert!(message.contains("was declared lost") && message.contains(&id), "{message}");
 }

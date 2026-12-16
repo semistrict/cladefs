@@ -64,6 +64,8 @@ fn peer(host: u8) -> SocketAddr {
 /// What hosts' daemons keep, beyond their cells and their control API.
 #[derive(Clone, Copy, Debug)]
 struct Kept {
+    /// Simulate an ephemeral first disk on a single or mixed storage host.
+    scratch_first: bool,
     /// Of how many hosts, 1 to it, all serving their peers and asking each other: every host given
     /// the same list, itself among them, so that each finds a part's owner the same.
     peers: Option<u8>,
@@ -106,6 +108,7 @@ struct Kept {
 impl Kept {
     /// Nothing more.
     const NONE: Self = Self {
+        scratch_first: false,
         peers: None,
         part_cache: false,
         ephemeral: false,
@@ -293,6 +296,7 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
                 cache_cap: None,
                 dirty_budget: None,
                 placement: PlacementSpec::ReadWrite,
+                durable: !kept.scratch_first || idx != 0,
                 wal_dir: None,
             });
         }
@@ -309,6 +313,7 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
             cache_cap: None,
             dirty_budget: None,
             placement: PlacementSpec::ReadWrite,
+            durable: !kept.scratch_first,
             wal_dir: None,
         });
         for shard in 1..=kept.more_shards {
@@ -322,6 +327,7 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept) {
                 // Drain placement keeps cells on disk-0 while letting this shard cache parts and
                 // survive simulated `kill_disk` independently (board 15001, board 15027).
                 placement: PlacementSpec::Drain,
+                durable: true,
                 wal_dir: None,
             });
         }

@@ -158,6 +158,12 @@ pub(super) async fn boot_embedded_with_vars(
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
     let home = load_home_bucket_metadata(daemon).await?;
+    if let Some(path) = config.wal.loss_key_file.clone() {
+        let key = host_fs::blocking_async(move || bucket_cell::wal_loss::load_key(&path))
+            .await
+            .context("reading [wal].loss_key_file")?;
+        home.bucket.set_loss_key(key)?;
+    }
     cladefs_core::bucket::initialize_kms_on(&daemon.host, home.entry.as_ref())
         .map_err(anyhow::Error::msg)?;
     // Its bucket KMS told the identity boot verified, so that the first key it unwraps, a fork's,
@@ -333,6 +339,11 @@ pub(super) async fn boot_embedded_with_vars(
             std::collections::HashMap::new();
         let mut opened = Vec::with_capacity(pool.disks().len());
         for disk in pool.disks() {
+            if !config.disks.iter().enumerate().any(|(i, entry)| {
+                (entry.durable || entry.wal_dir.is_some()) && entry.effective_id(i) == disk.id
+            }) {
+                continue;
+            }
             let disk_root = disk
                 .cells_dir
                 .parent()
@@ -466,6 +477,17 @@ pub(super) async fn boot_embedded_with_vars(
         }
         opened
     };
+    for (_, _, root, volume) in &opened_wals {
+        use bucket_cell::Bucket as _;
+        let id = volume.id();
+        anyhow::ensure!(
+            !startup_meta_read(|| home.bucket.wal_lost(id), "checking WAL loss declaration")
+                .await?,
+            "WAL volume {} at {} was declared lost and must never be reused",
+            bucket_cell::layout::format_wal_uuid(id),
+            root.display()
+        );
+    }
     {
         let daemon = Arc::clone(daemon);
         host_fs::blocking_async(move || daemon.set_wals(opened_wals)).await;

@@ -576,6 +576,19 @@ pub fn check_takeable_for(
     }
 }
 
+/// Only a declaration for the UUID in this particular read authorizes clearing
+/// that attachment. Never carry this decision over a failed conditional write.
+pub async fn lost_attachment(
+    bucket: &impl Bucket,
+    head: &Head,
+    local: Option<[u8; 16]>,
+) -> Result<bool, Error> {
+    match head.wal {
+        Some(id) if Some(id) != local => bucket.wal_lost(id).await,
+        _ => Ok(false),
+    }
+}
+
 /// Takes `cell`'s head as [`Taking`] says, of the epoch after its last, starting from `read`,
 /// what a read of it before found ([`read`]): its write is conditional on what `read` found, so
 /// that another's taking since, which changed it, is read and gone on from. What it named, the
@@ -596,6 +609,9 @@ pub async fn take(
     let mut found = found;
     loop {
         let Some(head) = found.head()? else { return Err(Error::NoCell) };
+        let lost = !taking.force_drop_wal
+            && taking.require_wal.is_none()
+            && lost_attachment(bucket, &head, taking.wal).await?;
         let kind = check_takeable_for(
             cell,
             &head,
@@ -603,7 +619,7 @@ pub async fn take(
             taking.kind,
             taking.for_promotion,
             taking.wal,
-            taking.force_drop_wal,
+            taking.force_drop_wal || lost,
         )?;
         // Recovery-only drainer takeovers must verify the expected WAL UUID on EVERY CAS attempt
         // (including retries after a conflict) so a stale drainer can never fence a replacement
@@ -618,7 +634,9 @@ pub async fn take(
             .checked_add(1)
             .filter(|&next_epoch| next_epoch < Head::FINAL)
             .ok_or_else(|| Error::Corrupt(format!("{cell}: head epoch exhausted")))?;
-        let next_wal = if taking.force_drop_wal {
+        let next_wal = if lost {
+            None
+        } else if taking.force_drop_wal {
             if let Some(dropped) = head.wal {
                 log::warn!(
                     "cladefs: force-dropping POSIX WAL {} from cell {cell} on takeover \
@@ -734,6 +752,12 @@ pub async fn take(
         }
         match write(bucket, cell, &found, next).await {
             Ok(held) => {
+                if lost && let Some(id) = head.wal {
+                    log::warn!(
+                        "cladefs: cell {cell} recovered from bucket after declared loss of WAL volume {} (epoch {epoch}), unuploaded commits lost",
+                        layout::format_wal_uuid(id)
+                    );
+                }
                 #[cfg(feature = "full")]
                 let held = Held {
                     opens_later,

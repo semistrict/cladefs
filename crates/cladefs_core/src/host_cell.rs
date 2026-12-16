@@ -1290,7 +1290,26 @@ async fn learn_taken(
             .map(drop)
     };
     let read = bucket_cell::head::read_unless(bucket, cell, takeable);
-    let read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
+    let mut read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
+    if let Err(bucket_cell::Error::WalHeld { wal: held, .. }) = read.head() {
+        use bucket_cell::Bucket as _;
+        if crate::caller::until_gone(bucket.wal_lost(held)).await.ok_or(Failure::Cancelled)?? {
+            // A refusal has no joined state. Re-read, allowing only this UUID.
+            let retry = bucket_cell::head::read_unless(bucket, cell, |head| {
+                bucket_cell::head::check_takeable_for(
+                    cell,
+                    head,
+                    token,
+                    kind,
+                    false,
+                    wal,
+                    head.wal == Some(held),
+                )
+                .map(drop)
+            });
+            read = crate::caller::until_gone(retry).await.ok_or(Failure::Cancelled)??;
+        }
+    }
     Ok(read.head()?.is_some().then_some(read))
 }
 
