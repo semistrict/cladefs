@@ -145,13 +145,21 @@ struct Peaks {
     resident: u64,
     /// Its holders', each the most it held, by their names in its `memory:` line.
     holders: HashMap<String, u64>,
-    /// What every cache held together, at most: those the governor holds within its allowance.
+    /// What every cache held together past a look of the governor's, at most: the least they held
+    /// over [`SUSTAINED`], the most of that. Between its looks, every [`INTERVAL`], what one cache
+    /// takes another still holds what the last look left it, until the next trims it.
     caches: u64,
-    /// The `memory:` line its caches held the most in.
+    /// The `memory:` line of the window's least, where its caches held [`Peaks::caches`].
     caches_line: String,
     /// What its uploads held at most, as their own high-water mark says (`uploads: max-held=`).
     uploads: u64,
 }
+
+/// How often the governor looks (`cladefsd::governor::INTERVAL`).
+const INTERVAL: Duration = cladefs::cladefsd::governor::INTERVAL;
+
+/// How long the caches hold what they do for it to count: three of the governor's looks.
+const SUSTAINED: Duration = INTERVAL.saturating_mul(3);
 
 /// The holders of the `memory:` line that are caches the governor holds within its allowance.
 const CACHES: [&str; 9] = [
@@ -180,6 +188,7 @@ impl Watch {
         let thread = std::thread::spawn(move || {
             let mut peaks = Peaks::default();
             let mut read = Instant::now();
+            let mut window: std::collections::VecDeque<(Instant, u64, String)> = Default::default();
             while !stopping.load(Ordering::Relaxed) {
                 let status = std::fs::read_to_string(format!("/proc/{pid}/status"));
                 let Ok(status) = status else { break };
@@ -202,8 +211,18 @@ impl Watch {
                             *peak = (*peak).max(*bytes);
                         }
                         let caches: u64 = CACHES.iter().map(|name| holders[name]).sum();
-                        if caches > peaks.caches {
-                            (peaks.caches, peaks.caches_line) = (caches, line.to_owned());
+                        window.push_back((read, caches, line.to_owned()));
+                        while window.front().is_some_and(|(at, ..)| read - *at > SUSTAINED) {
+                            window.pop_front();
+                        }
+                        let first = window.front().map_or(read, |(at, ..)| *at);
+                        if read - first >= SUSTAINED.saturating_sub(INTERVAL) {
+                            let least = window.iter().min_by_key(|(_, caches, _)| *caches);
+                            if let Some((_, caches, line)) = least
+                                && *caches > peaks.caches
+                            {
+                                (peaks.caches, peaks.caches_line) = (*caches, line.clone());
+                            }
                         }
                     }
                 }

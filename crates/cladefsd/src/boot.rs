@@ -162,7 +162,7 @@ pub(super) async fn boot_embedded_with_vars(
             &daemon.host,
             cladefs_core::pages::Config::with_memory(budget.caches),
         )?;
-        daemon.host.local().configure_pages(budget.pages()).map_err(anyhow::Error::msg)?;
+        daemon.host.local().configure_pages(budget.pages());
         log::info!(
             "cladefsd: memory fixed: {} MiB of caches, uploads within {} MiB, {} MiB dirty",
             budget.caches >> 20,
