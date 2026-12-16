@@ -1039,7 +1039,13 @@ pub fn allotment(dir: &Path) -> io::Result<Arc<Allotment>> {
 /// The governor's charge for a local cell directory, including reserves. On a cold host,
 /// inventory its files once, just as when establishing a tenant allotment. Never claim the
 /// cell or reattach a closed directory merely to sample it (board 18086).
-pub fn charged_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<u64> {
+/// The caller excludes replacement during a cold inventory with `hold`. A daemon takes its
+/// cell table hold only on this path, never for a sample of an open or previously counted cell.
+pub fn charged_on<G>(
+    host: &Arc<crate::Host>,
+    path: &Path,
+    hold: impl FnOnce(&Path) -> io::Result<G>,
+) -> io::Result<u64> {
     // Keep the inode alive across the ledger lookup. A live opening in the ledger alone
     // could belong to another cell that recycled the sampled inode (review 1261).
     let missing = || io::Error::from(io::ErrorKind::NotFound);
@@ -1063,6 +1069,7 @@ pub fn charged_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<u64> {
             return checked(charge);
         }
     }
+    let _guard = hold(&canonical)?;
     // Reject a replacement before attaching its footprint. The original directory could
     // be back by the time we check the path again after inventory (review 1262).
     let disk = crate::DiskDir::new_on(host, path)?;
@@ -1098,7 +1105,8 @@ fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
             count_cells_in_on(host, &path)?;
             continue;
         }
-        charged_on(host, &path)?;
+        // The initial allotment scan already owns the tenant directory.
+        charged_on(host, &path, |_| Ok(()))?;
     }
     Ok(())
 }

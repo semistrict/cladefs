@@ -524,6 +524,16 @@ impl Dir for DiskDir {
 
     fn entries(&self) -> io::Result<Vec<DirFile>> {
         use host_fs::MetadataExt as _;
+        // Do not publish an inventory under the wrong inode if the path changed while
+        // waiting to attach or while walking it (board 18086).
+        let verify = || {
+            if crate::host_dir_inode(&self.path)? == Some(self.id) {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        };
+        verify()?;
         let mut found = Vec::new();
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {
@@ -544,6 +554,7 @@ impl Dir for DiskDir {
                 }
             }
         }
+        verify()?;
         Ok(found)
     }
 

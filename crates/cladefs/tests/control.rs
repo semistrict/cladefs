@@ -466,31 +466,40 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     // stale charge must not escape, even when the old inode is still in the ledger.
     let path = host_b.cell_path(forked_id);
     let moved = dir.path().join("moved");
-    let (source, target) = (path.clone(), moved.clone());
-    fail::cfg_callback("footprint::sampled", move || {
-        std::fs::rename(&source, &target).unwrap();
-        std::fs::create_dir(&source).unwrap();
-    })
-    .unwrap();
-    let replaced = usage(&mut host_b);
-    // On a cold host the replacement must be rejected before even attempting its
-    // inventory. Otherwise restoring the original could make a final stat pass.
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(&moved, &path).unwrap();
+    let replace_at = |point: &'static str| {
+        let (source, target) = (path.clone(), moved.clone());
+        fail::cfg_callback(point, move || {
+            std::fs::rename(&source, &target).unwrap();
+            std::fs::create_dir(&source).unwrap();
+        })
+        .unwrap();
+    };
+    let restore = || {
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+    };
+    replace_at("footprint::sampled");
+    assert_eq!(usage(&mut host_b).unwrap_err().code(), Code::NotFound);
+    restore();
+
+    // Reject a replacement before inventory, and a swap at inventory before publishing
+    // any counts. Restoring the original must leave it eligible for a fresh inventory.
     let cold = local_cell::Host::new();
+    let cold_usage = || local_cell::footprint::charged_on(&cold, &path, |_| Ok(()));
     fail::cfg("footprint::inventory", "return").unwrap();
-    let error = local_cell::footprint::charged_on(&cold, &path).unwrap_err();
+    assert_eq!(cold_usage().unwrap_err().kind(), std::io::ErrorKind::NotFound);
     fail::remove("footprint::inventory");
-    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     fail::remove("footprint::sampled");
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(moved, &path).unwrap();
-    let charge = local_cell::footprint::charged_on(&cold, &path).unwrap();
+    restore();
+    replace_at("footprint::inventory");
+    assert_eq!(cold_usage().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    fail::remove("footprint::inventory");
+    restore();
+    let charge = cold_usage().unwrap();
     assert!(charge > 0);
     fail::cfg("footprint::inventory", "return").unwrap();
-    assert_eq!(local_cell::footprint::charged_on(&cold, &path).unwrap(), charge);
+    assert_eq!(cold_usage().unwrap(), charge);
     fail::remove("footprint::inventory");
-    assert_eq!(replaced.unwrap_err().code(), Code::NotFound);
     host_b.delete(forked_id).unwrap();
     assert_eq!(usage(&mut host_b).unwrap_err().code(), Code::NotFound);
 

@@ -2592,9 +2592,10 @@ impl Cladefsd for Control {
     ) -> Result<Response<GetCellDiskUsageResponse>, Status> {
         let GetCellDiskUsageRequest { tenant, cell } = request.into_inner();
         let (id, path) = self.resolve_cell(tenant, cell).await?;
-        let host = Arc::clone(self.daemon.host.local());
+        let daemon = Arc::clone(&self.daemon);
         reply(
             cells::blocking(move || {
+                let host = daemon.host.local();
                 let failed = |err: std::io::Error| {
                     if err.kind() == std::io::ErrorKind::NotFound {
                         Errno::ENOENT
@@ -2604,7 +2605,7 @@ impl Cladefsd for Control {
                 };
                 if !host_fs::symlink_metadata(&path).map_err(failed)?.file_type().is_dir()
                     || local_cell::deleting_host(&path).map_err(failed)?
-                    || local_cell::unmade_host_on(&host, &path).map_err(failed)?
+                    || local_cell::unmade_host_on(host, &path).map_err(failed)?
                 {
                     return Err(Errno::ENOENT);
                 }
@@ -2615,8 +2616,19 @@ impl Cladefsd for Control {
                 if actual != id {
                     return Err(Errno::EIO);
                 }
-                let charged_bytes =
-                    local_cell::footprint::charged_on(&host, &path).map_err(failed)?;
+                let charged_bytes = local_cell::footprint::charged_on(host, &path, |key| {
+                    daemon
+                        .table
+                        .try_hold(key)
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                })
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        Errno::EBUSY
+                    } else {
+                        failed(err)
+                    }
+                })?;
                 Ok(GetCellDiskUsageResponse { charged_bytes })
             })
             .await,
