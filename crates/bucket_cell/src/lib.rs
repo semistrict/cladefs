@@ -145,6 +145,10 @@ pub mod keys {
             Arc::new(Self)
         }
 
+        pub(crate) fn keyless_ref() -> &'static Self {
+            &Self
+        }
+
         pub fn is_empty(&self) -> bool {
             true
         }
@@ -460,9 +464,6 @@ rules! {
     /// recovering the cell, that the head is still its taking.
     /// TLA+: `specs/bucket/mutations/NoEpochSequences.cfg`.
     epoch_sequences,
-    /// A fork's child gets its record once the segment holding the fork is acknowledged.
-    /// TLA+: `specs/bucket/mutations/NoRecordsAfterAck.cfg`.
-    #[cfg_attr(not(test), allow(dead_code))]
     /// The collector lists objects before it reads what cells need.
     /// TLA+: `specs/bucket/mutations/NoCandidatesFirst.cfg`.
     candidates_first,

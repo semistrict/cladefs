@@ -2114,12 +2114,6 @@ impl Cache {
         Self::open_on(crate::Host::process(), dir, budget).await
     }
 
-    /// The JBOD cache across `dirs` on the process's default host outside `madsim`.
-    #[cfg(not(madsim))]
-    pub async fn open_all(dirs: &[PathBuf], budget: u64) -> io::Result<Self> {
-        Self::open_all_on(crate::Host::process(), dirs, budget).await
-    }
-
     /// The cache in `dir` on `host`, keeping at most `budget` bytes of objects (`u64::MAX`, none),
     /// and what the disk governor leaves it, once it says ([`Cache::set_limit`]): what an earlier
     /// one kept, read from its files, those that fail their checks removed, then evicted, those
@@ -2651,16 +2645,6 @@ impl Cache {
                 }
             }
         }
-    }
-
-    /// All shard root directories (and object directories) currently held open by this cache.
-    pub fn shard_dirs(&self) -> Vec<PathBuf> {
-        let mut out = Vec::with_capacity(self.shards.len() * 2);
-        for shard in &self.shards {
-            out.push(shard.root.clone());
-            out.push(shard.files.dir.clone());
-        }
-        out
     }
 
     /// Runtime health state of each shard paired with its [`HostDisk`], for metrics.

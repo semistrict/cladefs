@@ -29,8 +29,8 @@
 //! fetches ([`BlockDevice::fetch`]) read it in place, as SQLite's memory-mapped reads do. While
 //! pages fetched are held, nothing is mapped again, as SQLite's own unix VFS remaps nothing while
 //! pages are out. A map that fails leaves what it was for unmapped, read from the extent device
-//! until the next read or fetch reaching it maps it again, and is counted
-//! ([`BlockDevice::map_failures`]): the window is never given up on for good (board 8549).
+//! until the next read or fetch reaching it maps it again. The window is never
+//! given up on for good (board 8549).
 //!
 //! **Opening** reads the root alone: the tree is read as it is used (`pages`, TASK-440).
 //!
@@ -406,8 +406,6 @@ pub struct BlockDevice {
     window: Option<(Box<dyn Window>, u64)>,
     /// How many times pages were fetched to read in place.
     fetched: AtomicU64,
-    /// How many times mapping the window failed.
-    map_failures: AtomicU64,
 }
 
 /// Lease keeping `ReclaimState::active_runs > 0` while a caller opens, maps, or reads extents
@@ -555,7 +553,7 @@ impl BlockDevice {
         reclaim: ReclaimState,
         window: Option<(Box<dyn Window>, u64)>,
     ) -> Arc<Self> {
-        let (fetched, map_failures) = (AtomicU64::new(0), AtomicU64::new(0));
+        let fetched = AtomicU64::new(0);
         let inner = HybridMutex::new(inner);
         let reclaim = Mutex::new(reclaim);
         let tree_epoch = AtomicU64::new(1);
@@ -570,7 +568,6 @@ impl BlockDevice {
             failed,
             window,
             fetched,
-            map_failures,
         })
     }
 
@@ -774,22 +771,6 @@ impl BlockDevice {
         block_on(self.close_finish_async(&mut inner))
     }
 
-    /// Async variant of [`BlockDevice::close`] (board 15939). Refuses mapped devices because
-    /// synchronous [`Window::map`] callbacks cannot run inside an async executor (review 514 #3282).
-    pub async fn close_async(&self) -> Result<(), Error> {
-        ensure!(
-            self.window.is_none(),
-            "async block_device operations do not support synchronous mapped windows"
-        );
-        if self.read_only {
-            return Ok(());
-        }
-        let mut inner = self.lock_async().await?;
-        self.close_preflight(&inner)?;
-        self.close_free_staged_async(&mut inner).await?;
-        self.close_finish_async(&mut inner).await
-    }
-
     fn close_preflight(&self, inner: &Inner) -> Result<(), Error> {
         // Refuse closing while fetched pointers or unlocked `runs_async` snapshots remain live so
         // we never free extents or close the device behind active readers (review 306 finding 1785,
@@ -932,9 +913,8 @@ impl BlockDevice {
 
     /// Maps `changed`, ranges of chunks, into the window as the last flush has them. A failure
     /// leaves them unmapped, read from the extent device until a read or fetch reaching them maps
-    /// them again, and is logged and counted ([`BlockDevice::map_failures`]): the window stays, as
-    /// pages held, fetched, read it in place (TASK-553), and no failure gives it up on for good
-    /// (board 8549).
+    /// them again. The failure is logged and the window stays open for pages already fetched
+    /// (TASK-553, board 8549).
     fn remap(&self, inner: &mut Inner, changed: impl IntoIterator<Item = Range<u64>>) {
         let Some((window, bytes)) = self.window.as_ref() else { return };
         let block_size = self.block_size();
@@ -971,7 +951,6 @@ impl BlockDevice {
                 inner.pages.mark_mapped(marked);
             }
             Err(error) => {
-                self.map_failures.fetch_add(1, Ordering::Relaxed);
                 log::error!(
                     "block_device: mapping the window, read from the device until mapped again: \
                      {error:#}"
@@ -1078,12 +1057,6 @@ impl BlockDevice {
     /// How many times pages were fetched to read in place ([`BlockDevice::fetch`]).
     pub fn fetched(&self) -> u64 {
         self.fetched.load(Ordering::Relaxed)
-    }
-
-    /// How many times mapping the window failed: each left what it was for read from the extent
-    /// device until mapped again.
-    pub fn map_failures(&self) -> u64 {
-        self.map_failures.load(Ordering::Relaxed)
     }
 
     /// Gives back a page fetched ([`BlockDevice::fetch`]).
@@ -1735,21 +1708,9 @@ impl BlockDevice {
         block_on(inner.pages.resize(&**self.device, size))
     }
 
-    /// Async variant of [`BlockDevice::resize`] (board 15939).
-    pub async fn resize_async(&self, size: u64) -> Result<(), Error> {
-        ensure!(!self.read_only, "block device is read-only");
-        let mut inner = self.lock_async().await?;
-        inner.pages.resize(&**self.device, size).await
-    }
-
     /// The contents' bytes, as written.
     pub fn size(&self) -> Result<u64, Error> {
         Ok(self.lock()?.pages.size())
-    }
-
-    /// Async variant of [`BlockDevice::size`] (board 15939).
-    pub async fn size_async(&self) -> Result<u64, Error> {
-        Ok(self.lock_async().await?.pages.size())
     }
 
     /// Whether `self`'s committed image is a pure size growth of `source`'s committed image:
@@ -1982,11 +1943,6 @@ impl BlockDevice {
     /// block-device root in the same extent-store commit (board 15661, hotbed review 429 #2689).
     pub fn flush_with_capacity(&self, capacity: u64) -> Result<(), Error> {
         self.flush_inner_sync(Some(capacity), None)
-    }
-
-    /// Async variant of [`BlockDevice::flush_with_capacity`] (board 15939).
-    pub async fn flush_with_capacity_async(&self, capacity: u64) -> Result<(), Error> {
-        self.flush_inner_async(Some(capacity)).await
     }
 
     fn flush_inner_sync(

@@ -457,8 +457,7 @@ pub struct DiskEntryConfig {
     /// Placement/write policy for this disk (`"read_write"`, `"drain"`, or `"read_only"`).
     #[serde(default)]
     pub placement: PlacementSpec,
-    /// Optional dedicated POSIX WAL directory for this disk (e.g. a separate NVMe partition or
-    /// per-disk PVC). When unset (and `[wal].dir` is unset), this disk's WAL opens at
+    /// Legacy WAL directory checked when opening this disk's WAL volume. Defaults to
     /// `<path>/wal`. Mutually exclusive with `[wal].dir`.
     #[serde(default)]
     pub wal_dir: Option<PathBuf>,
@@ -879,36 +878,24 @@ impl FuseConfig {
     }
 }
 
-/// `[wal]` section: POSIX write-ahead log (`Fsync::Wal` and `Fsync::Ordered`, boards 16717, 16996).
-///
-/// By default (`dir` unset), `cladefsd` opens one independent `PosixWal` per managed disk at
-/// `<disk.path>/wal` (or `[[disks]].wal_dir` when set), giving each JBOD disk its own writer,
-/// segment ring, and persistent RFC 9562 UUIDv7 (`wal_id`) with zero cross-disk SPOF. Set `dir`
-/// only when all managed disks should share a single dedicated WAL volume (e.g. a single
-/// Kubernetes StatefulSet PVC / EBS / Hyperdisk mount).
+/// WAL volumes for `Fsync::Wal`. Each managed disk has its own WAL volume identity by default.
+/// Set `dir` to share one identity across all managed disks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalConfig {
-    /// Optional single shared directory holding `wal.sb`, `wal.lock`, and segment files
-    /// (`seg-*.wal`) for all managed disks. Mutually exclusive with `[[disks]].wal_dir`. When
-    /// unset, each managed disk opens its own independent WAL at `<disk.path>/wal` (or
-    /// `[[disks]].wal_dir`).
+    /// Shared WAL volume directory. Mutually exclusive with `[[disks]].wal_dir`.
     #[serde(default)]
     pub dir: Option<PathBuf>,
-    /// Pre-extended segment file size (4 KiB multiple, `64 KiB..=1 GiB`; default `64 MiB`).
+    /// Retired segment size. Validation rejects this setting.
     #[serde(default)]
     pub segment_bytes: Option<ByteSize>,
-    /// Number of recycled/pre-allocated spare segments to keep ready (default 2, max 64).
+    /// Retired spare segment count. Validation rejects this setting.
     #[serde(default)]
     pub preallocate_segments: Option<usize>,
-    /// Optional soft cap on total bytes retained in the host-shared POSIX WAL before new WAL
-    /// commits pause and proactively nudge pinning cells' cold uploads to flush (`>= segment_bytes`;
-    /// unset = auto-sized from the WAL filesystem's capacity minus `reserve_bytes`).
+    /// Retired WAL size limit. Use `[[disks]].cap` and `[[disks]].headroom`.
     #[serde(default)]
     pub max_bytes: Option<ByteSize>,
-    /// Filesystem free-space headroom reserved when auto-sizing WAL `max_bytes` from the WAL
-    /// mount's capacity (default `min(16 GiB, 10% of WAL volume)` on dedicated WAL volumes, board
-    /// 17272).
+    /// Retired WAL reserve. Use `[[disks]].headroom`.
     #[serde(default)]
     pub reserve_bytes: Option<ByteSize>,
     /// Optional idle grace window in seconds after cold uploads catch up before detaching
@@ -920,17 +907,6 @@ pub struct WalConfig {
 }
 
 impl WalConfig {
-    /// Default WAL segment size (64 MiB).
-    pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
-    /// Minimum allowed WAL segment size (64 KiB).
-    pub const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
-    /// Maximum allowed WAL segment size (1 GiB).
-    pub const MAX_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
-    /// Required WAL segment alignment (4 KiB sector).
-    pub const SECTOR_BYTES: u64 = 4096;
-    /// Maximum recycled/pre-allocated spare segments kept ready.
-    pub const MAX_PREALLOCATE_SEGMENTS: usize = 64;
-
     /// Validates `[wal]` settings.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(dir) = &self.dir

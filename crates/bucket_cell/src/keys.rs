@@ -227,6 +227,11 @@ impl Ring {
         KEYLESS.clone()
     }
 
+    /// Borrows the empty ring for readers that hold a ring by reference.
+    pub(crate) fn keyless_ref() -> &'static Self {
+        &KEYLESS
+    }
+
     /// Revokes this ring in place, dropping and zeroizing all DEKs immediately while keeping
     /// `encrypted` set so subsequent reads fail authentication instead of reading plaintext
     /// (TASK-637, board 2704).
@@ -1352,15 +1357,6 @@ impl CachingKms {
         let wrapped = self.heard((&key, &kms), (cell.tenant, asked), answer).map_err(refused)?;
         self.refill_at((&key, &kms), cell.tenant);
         Ok((Arc::new(kek), wrapped, tenancy, asked))
-    }
-
-    /// How many new cell KEKs of `tenant`'s its pools hold, of every KMS.
-    pub fn in_pool(&self, tenant: u64) -> usize {
-        let ledger = self.ledger.lock().unwrap();
-        (ledger.pools.pools.iter())
-            .filter(|((_, of), _)| *of == tenant)
-            .map(|(_, pool)| pool.keks.len())
-            .sum()
     }
 
     /// Refills the pool of `cell`'s tenant of the KMS of its bucket, if it holds fewer than

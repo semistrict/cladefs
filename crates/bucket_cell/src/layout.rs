@@ -290,40 +290,6 @@ pub fn format_wal_uuid(uuid: [u8; 16]) -> String {
     out
 }
 
-/// Parses a canonical 36-character RFC 9562 hyphenated UUIDv7 string (case-insensitive).
-/// Returns `None` if malformed or if the version/variant bits are not UUIDv7.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn parse_wal_uuid(s: &str) -> Option<[u8; 16]> {
-    let raw = s.as_bytes();
-    if raw.len() != 36 {
-        return None;
-    }
-    let hex_nibble = |b: u8| -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b.wrapping_sub(b'0')),
-            b'a'..=b'f' => Some(b.wrapping_sub(b'a').wrapping_add(10)),
-            b'A'..=b'F' => Some(b.wrapping_sub(b'A').wrapping_add(10)),
-            _ => None,
-        }
-    };
-    let mut out = [0u8; 16];
-    let mut pos: usize = 0;
-    for (idx, slot) in out.iter_mut().enumerate() {
-        if matches!(idx, 4 | 6 | 8 | 10) {
-            if *raw.get(pos)? != b'-' {
-                return None;
-            }
-            pos = pos.checked_add(1)?;
-        }
-        let hi = hex_nibble(*raw.get(pos)?)?;
-        let next = pos.checked_add(1)?;
-        let lo = hex_nibble(*raw.get(next)?)?;
-        *slot = (hi << 4) | lo;
-        pos = next.checked_add(1)?;
-    }
-    is_valid_wal_uuid(out).then_some(out)
-}
-
 /// cladefs: the prefix of every tenant's cells' objects: all the bucket's cells (TASK-364).
 pub const TENANTS: &str = "tenants/";
 /// cladefs: under a cell's prefix, the collector's own: its lease, and what else its passes over
@@ -559,13 +525,6 @@ impl Keys for Paths {
 
 /// cladefs: root prefix of host-shared multi-cell fast WAL streams (`hosts/`, `storage` v5).
 pub const SHARED_WAL_HOSTS_PREFIX: &str = HOSTS;
-
-/// cladefs: the prefixes, each ending in `/`, under which `cell`'s per-cell fast WAL segments are
-/// in a zonal bucket, of either layout's keys ([`flat::wal`], [`Keys::wal`]): what a listing of them
-/// lists, its order unrelied on.
-pub fn wal_prefixes(cell: CellId) -> [String; 2] {
-    [flat::wal_prefix(cell), format!("{}{EPOCHS}", cell.prefix())]
-}
 
 /// cladefs: `cell`'s zonal made record (doc-33, "Cells made off the bucket path", board 16305): in
 /// the appendable zonal bucket of its maker's fast WAL, created once, before its cold record, holding
@@ -3318,23 +3277,6 @@ impl Head {
             level: record.level,
             wal: record.wal,
         }))
-    }
-
-    /// cladefs: the level of the epoch opened while no state names one (board 16425): of a record
-    /// of 39 with no state, nor a converted 38 head's progress, the level its maker made the cell
-    /// at ([`Head::level`]). A cell made at a fast WAL level then has its epoch 1's WAL named by its
-    /// zonal made record alone ([`layout::made`](made)), which a taker needs to open it; none once
-    /// a state of it exists, which names its fast WAL itself.
-    pub fn unstated_level(&self) -> Option<Fsync> {
-        self.level.filter(|_| self.of_states() && self.state.is_none() && self.legacy.is_none())
-    }
-
-    /// cladefs: the level a cell its zonal made record names the WAL of is opened at (doc-33, board
-    /// 16425): its record's; of a record written before it named one, Fast WAL, as every taker took
-    /// such a cell then: a zonal made record was written of a cell made with fast WAL alone, and the
-    /// stronger level keeps what its maker promised at either.
-    pub fn made_level(&self) -> Fsync {
-        self.level.unwrap_or(Fsync::FastWal)
     }
 
     /// cladefs: whether the head is a record of format 39 or later, its progress in states
