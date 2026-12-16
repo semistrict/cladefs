@@ -3400,7 +3400,10 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
     // starts once Mallory holds her half of the governed total and wants more.
     let flood = Flood::start(&socket, 12);
     let room = 4 * MAX_PAYLOAD;
-    assert!(comes_true(WAIT, || flooding(&[&mallory], room)), "Mallory's flood never took her room");
+    assert!(
+        comes_true(WAIT, || flooding(&[&mallory], room)),
+        "Mallory's flood never took her room"
+    );
     let pacing = std::thread::spawn(move || {
         let mut open = streams;
         let until = std::time::Instant::now() + WAIT;
