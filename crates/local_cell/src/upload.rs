@@ -4871,6 +4871,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             published,
             confirmed_token,
             raiser,
+            // A cell of its own, made of no parent: nothing of its making waits on another's take.
+            deleting: tokio::sync::watch::channel(false).0,
         };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
         self.open_unborn(recovering, options, storage, &unborn, placement).await?;
@@ -4954,6 +4956,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
         let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let confirmed_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (deleting, deleted) = tokio::sync::watch::channel(false);
         let making = {
             let parent_hold = parent_hold.clone();
             let (bucket, head, token, published, confirmed_token) = (
@@ -4987,6 +4990,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     parents,
                     hint,
                     Some((&published, &token)),
+                    Some(deleted),
                 )
                 .await;
                 // Once `fork_claimed_with_token` returns (whether `Ok` or `Err`), the child no
@@ -5079,6 +5083,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             published,
             confirmed_token,
             raiser,
+            deleting,
         };
         let (unborn, begin) = self.plan_unborn(planned, making.boxed());
         self.open_unborn(recovering, options, storage, &unborn, placement).await?;
