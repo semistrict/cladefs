@@ -64,3 +64,4 @@
 20261216206471 board 18053: a partial description in migration staging prevented every subsequent boot
 20261216214289 board 18032: late SQLite readers missed the entire writer loop
 20261216205511 board 18034: the last host was still backing off when the ratchet check expired
+20261216208452 board 18044: a quiet collector left an unanswered reader index awaiting its daemon scan
