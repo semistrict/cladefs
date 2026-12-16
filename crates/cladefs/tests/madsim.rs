@@ -24,6 +24,8 @@ mod bench;
 mod budgets;
 #[path = "madsim/cold_base.rs"]
 mod cold_base;
+#[path = "madsim/interrupt.rs"]
+mod interrupt;
 #[path = "madsim/regions.rs"]
 mod regions;
 #[path = "madsim/reopen.rs"]
@@ -717,7 +719,7 @@ fn world_spaced(
 /// cladefs: a bucket of `objects`, its requests ordered and failed as the seed and `odds` say, its
 /// writes of one key spaced `every` apart.
 fn seeded_bucket(
-    objects: Arc<object_store::memory::InMemory>,
+    objects: Arc<dyn object_store::ObjectStore>,
     odds: bucket_cell::faults::Odds,
     every: Duration,
 ) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
