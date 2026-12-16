@@ -154,16 +154,15 @@ pub fn staging(path: &Path, migration: u64) -> PathBuf {
     path.with_file_name(format!(".{name}.migrating-{migration:x}"))
 }
 
-/// Only a managed cell's migration staging directory can have this name. A partial
-/// transfer there need not contain a decodable cell description (board 18053).
-pub fn is_managed_staging(name: &str) -> bool {
-    let Some((cell, id)) = name.strip_prefix('.').and_then(|s| s.rsplit_once(".migrating-")) else {
-        return false;
-    };
-    let (Some(cell), Ok(id)) = (base32_id::parse_padded(cell), u64::from_str_radix(id, 16)) else {
-        return false;
-    };
-    staging(Path::new(&base32_id::Padded(cell).to_string()), id) == Path::new(name)
+/// Recognize only the canonical spelling emitted by staging, including the
+/// migration ID. The caller checks the target name against its placement rules.
+pub fn staged_target(name: &str) -> Option<&str> {
+    let (target, id) = name.strip_prefix('.')?.rsplit_once(".migrating-")?;
+    let migration = u64::from_str_radix(id, 16).ok()?;
+    if target.is_empty() || target.starts_with('.') || target.contains('/') {
+        return None;
+    }
+    (staging(Path::new(target), migration) == Path::new(name)).then_some(target)
 }
 
 /// A migration retry found the cell directory gone. Its last rmdir may have
@@ -543,6 +542,20 @@ impl Host {
             }
         }
         Ok(entries)
+    }
+
+    /// Snapshot the staging paths still owned after boot reconciliation, before
+    /// accepting any new migration. A failed forget may have unlinked the note
+    /// without syncing the directory. Make that absence durable before reaping
+    /// anything a crash could otherwise restore a Receiving note for (board 18093).
+    pub async fn receiving_staging(&self) -> Result<std::collections::BTreeSet<PathBuf>, Error> {
+        aio::sync_dir(self.dir.join(CELLS)).await?;
+        Ok(self
+            .entries()
+            .await?
+            .into_iter()
+            .filter_map(|entry| entry.receiving().map(|(id, _)| staging(&entry.path, id)))
+            .collect())
     }
 
     /// Writes `bytes` to a file at `path`, whole, durably, over any there, using a unique sibling

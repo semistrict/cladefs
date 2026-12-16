@@ -3124,6 +3124,63 @@ async fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
     }
 }
 
+/// Board 18093: a crash after journal retirement can leave a partial transfer
+/// with no entry to drive another cleanup. Only canonical staging belongs to us.
+#[madsim::test]
+async fn boot_recovers_abandoned_migration_staging() {
+    use host_fs::aio;
+    let (bucket, _) = world();
+    let (nodes, roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
+    let node = nodes[0].id();
+    let tenant = roots[0].join("cells").join(base32_id::Padded(0).to_string());
+    let target = tenant.join(base32_id::Padded(42).to_string());
+    let staged = cladefs::ephemeral_host::staging(&target, 17);
+    let unrelated = staged.with_extension("migrating-011");
+    let explicit = cladefs::ephemeral_host::staging(&roots[0].join("cells/custom"), 18);
+    let retained = cladefs::ephemeral_host::staging(&target, 19);
+    let paths = [staged.clone(), unrelated.clone(), explicit.clone(), retained.clone()];
+    nodes[0]
+        .spawn(async move {
+            guest().await.close();
+            // A newer transfer still needs recovery. Acceptance with the target
+            // missing keeps its Receiving note across boot (board 15554).
+            let journal =
+                cladefs::ephemeral_host::host_on(current_daemon().unwrap().host()).unwrap();
+            let entry = cladefs::ephemeral_host::Entry {
+                child: cladefs::CellId { tenant: 0, id: 42 },
+                origin: bucket_cell::layout::Origin {
+                    parent: cladefs::CellId { tenant: 0, id: 1 },
+                    at: 1,
+                    epoch: 1,
+                },
+                path: target,
+                bucket: "memory:///cells".into(),
+                epoch: 1,
+                migrating: Some(cladefs::ephemeral_host::Migrating::Receiving { id: 19, token: 1 }),
+            };
+            journal.note(&entry).await.unwrap();
+            journal.accept(19, entry.child).await.unwrap();
+            for dir in paths {
+                aio::create_dir_all_durably(dir.join("parts")).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    restart_host(node).await;
+    madsim::runtime::Handle::current()
+        .get_node(node)
+        .unwrap()
+        .spawn(async move {
+            guest().await.close();
+            assert!(aio::exists(unrelated.join("parts")).await.unwrap());
+            assert!(aio::exists(retained.join("parts")).await.unwrap());
+            assert!(!aio::exists(&explicit).await.unwrap(), "orphaned {}", explicit.display());
+            assert!(!aio::exists(&staged).await.unwrap(), "orphaned {}", staged.display());
+        })
+        .await
+        .unwrap();
+}
+
 /// Board 18035: a refused migration's rmdir succeeded but its parent sync did not.
 /// The next refusal must finish the barrier before it can forget the receiving entry.
 #[madsim::test]

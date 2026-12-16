@@ -2745,11 +2745,14 @@ pub(super) mod target {
     /// or `root` itself, names none, which every use of `to` checks here, never by itself.
     fn cell_path(root: &Path, to: &str) -> Option<PathBuf> {
         let name = to.strip_prefix(root.to_str()?)?.strip_prefix('/')?;
-        let normal = !name.is_empty()
+        valid_target_name(name).then(|| root.join(name))
+    }
+
+    pub(crate) fn valid_target_name(name: &str) -> bool {
+        !name.is_empty()
             && !name.starts_with('.')
             && !name.contains(['/', '\0'])
-            && name.len() <= NAME_MOST;
-        normal.then(|| root.join(name))
+            && name.len() <= NAME_MOST
     }
 
     /// Checks `to` against any of the configured `CLADEFSD_EPHEMERAL_CELLS` JBOD roots.
