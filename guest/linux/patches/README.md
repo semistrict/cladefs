@@ -29,6 +29,20 @@ The apply order is duplicated in two places and checked against this table by
 | `0019-dax-revert-cow-entry-on-fault-failure.patch` | `cladefs-generic` | v6 2/3, not yet public (from `9228e2cc5698` on v7.4-rc5) | Reverts a CoW entry to locked `DAX_EMPTY` when the fault fails after `dax_insert_entry()`, advances the PMD iterator only on `!(ret & VM_FAULT_ERROR)`, hardens `dax_insert_pfn_mkwrite()`. 6.18: `iomap_iter_advance()` takes `&length`. |
 | `0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch` | `cladefs-generic` | v6 3/3, not yet public (from `c93c18bb0788` on v7.4-rc5) | Leaves an existing shared entry and other mappings intact on read faults when it covers iomap's PFN (`dax_entry_covers_pfn()`); replaces (downgrading a PMD) a stale one. TASK-152: reads of shared blocks no longer ping-pong. Needs 0018 and 0019. |
 
+### 0018-0020 and `F_DISK` dirty tracking
+
+0018 and 0019 clear an entry's dirty marks without `dax_flush()` when a page of it carries
+`PageHWPoison`, when the device is dead, or when copy-around failed with `-EIO` (a short
+`copy_mc_to_kernel()`), recording `-EIO` on the mapping instead. With 0016's `->flush` hook
+that would drop the range from `F_DISK`'s dirty tracking, healthy pages included, as 0017's
+case did. None of them fires in cladefs's guest: `CONFIG_MEMORY_FAILURE` is off on both
+architectures, so no page carries `PageHWPoison`, and a short `copy_mc_to_kernel()` needs a
+machine check in the guest, which Firecracker never injects; a dead device has no disk left to
+track. Turning `MEMORY_FAILURE` on, or a VMM that forwards memory errors, makes them reachable:
+then record the range through the hook where the arch writeback is skipped. The series' own
+test program runs in `dax-disk-xfs-cow` (`guest/tests/test_cases/src/test_dax_disk_cow.rs`),
+its fault injection on the debug kernel.
+
 ## Maintaining this series
 
 When adding, removing, or reordering a patch:
