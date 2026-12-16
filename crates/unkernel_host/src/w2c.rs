@@ -996,8 +996,10 @@ impl HelperProcess {
         {
             // SAFETY: A plain system call; the descriptor it returns is this function's.
             let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-            let fd = RawFd::try_from(fd).ok().filter(|&fd| fd >= 0);
-            let fd = fd.ok_or_else(io::Error::last_os_error)?;
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = RawFd::try_from(fd).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
             // SAFETY: `fd` was just opened, and is owned here alone.
             Ok(Self { pid, pidfd: unsafe { OwnedFd::from_raw_fd(fd) } })
         }
