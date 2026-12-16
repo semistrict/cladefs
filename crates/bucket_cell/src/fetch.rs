@@ -752,11 +752,6 @@ impl Budget {
         self.limits
     }
 
-    /// Background [`Priority::Ahead`] sub-limits enforced by this budget (board 15557).
-    pub fn ahead_limits(&self) -> AheadLimits {
-        self.ahead
-    }
-
     /// Snapshot of current occupancy, queue depth, wait latency, and promotions (board 15591).
     pub fn stats(&self) -> BudgetStats {
         let q = self.queues.lock().unwrap();
@@ -1639,12 +1634,6 @@ impl Default for PartMemory {
     fn default() -> Self {
         Self { kept: Mutex::new(Recent::new(RECENT)), live_unpacked: Arc::new(AtomicU64::new(0)) }
     }
-}
-
-/// The process's default host's unified recent/unpacked part cache outside `madsim` (board 6026).
-#[cfg(not(madsim))]
-pub fn shared_parts() -> &'static Arc<PartMemory> {
-    crate::Host::process().parts()
 }
 
 impl PartMemory {

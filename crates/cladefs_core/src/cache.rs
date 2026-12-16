@@ -239,11 +239,6 @@ impl ExtentsIndex {
         self.entries.values()
     }
 
-    #[cfg(test)]
-    fn keys(&self) -> std::collections::hash_map::Keys<'_, (ArenaId, ExtentId), Cached> {
-        self.entries.keys()
-    }
-
     fn insert(&mut self, key: (ArenaId, ExtentId), value: Cached) -> Option<Cached> {
         let prev = self.entries.insert(key, value);
         if key.0 != ArenaId::DEFAULT && prev.is_none() {
@@ -904,7 +899,6 @@ pub const PARTS_AHEAD: u64 = 2;
 pub const REFAULT_WINDOW_MS: u64 = 30_000;
 
 /// Which cached extents an eviction pass may reclaim.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictScope {
     /// Only unmapped (`!mapped`) extents: reclaims memory with zero VM TLB shootdowns or DAX fault
@@ -920,13 +914,11 @@ pub enum EvictScope {
 
 impl ExtentCache {
     /// Advances the cache's wall-clock millisecond counter used for refault recency.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn advance_ms(&self, delta_ms: u64) -> u64 {
         self.clock_ms.fetch_add(delta_ms, Ordering::Relaxed).saturating_add(delta_ms)
     }
 
     /// Total governor-evicted part refaults observed within [`REFAULT_WINDOW_MS`] of eviction.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn refaults(&self) -> u64 {
         self.refaults.load(Ordering::Relaxed)
     }
@@ -1037,7 +1029,6 @@ impl ExtentCache {
     /// recently_evicted == 0`) on two consecutive scans. Calls `cachestat(2)` outside any extent
     /// lock so DAX faults are never blocked, inspects at most `scan_budget` extents per call, and
     /// does not count harvested parts toward governor refault thrashing.
-    #[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
     pub fn evict_kernel_cold(&self, scan_budget: usize, max_bytes: u64) -> u64 {
         if scan_budget == 0 || max_bytes == 0 {
             return 0;
@@ -1499,24 +1490,14 @@ impl ExtentCache {
     }
 
     /// The extents cached, as of now: a pass over them, under the cache's lock.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn entries(&self) -> Entries {
         let extents = self.extents.with(Mutex::lock);
         let idle = extents.values().filter(|cached| cached.extent.is_trim_idle()).count();
         Entries { pinned: (extents.len() - idle) as u64, idle: idle as u64 }
     }
 
-    #[cfg(test)]
-    pub fn keys(&self) -> Vec<(ArenaId, ExtentId)> {
-        self.extents.with(Mutex::lock).keys().copied().collect()
-    }
-
     /// cladefs: says whether the cap on every arena's memory together is the host's
     /// (`ExtentCache::total_is_the_hosts`).
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "the daemon, Linux's alone, sets it")
-    )]
     pub fn set_total_is_the_hosts(&self, is: bool) {
         self.total_is_the_hosts.store(is, Ordering::Relaxed);
     }
@@ -1564,18 +1545,6 @@ impl CachedIn {
     }
 }
 
-/// The sealed `extent`, of `len` bytes, in the process's default cache.
-#[cfg(test)]
-pub async fn cached(
-    local: &Arc<LocalCell<HostDir>>,
-    cached_in: CachedIn,
-    fetcher: Option<Arc<crate::bucket::HostFetcher>>,
-    extent: ExtentId,
-    len: u64,
-) -> Result<Arc<CachedExtent>> {
-    crate::Host::process().cache().cached(local, cached_in, fetcher, extent, len).await
-}
-
 /// The key `extent` of `arena` is cached by: the default arena's, if it holds it, as every VM
 /// process may read it, a tenant's too: one copy (TASK-234).
 fn held_key(extents: &ExtentsIndex, arena: ArenaId, extent: ExtentId) -> (ArenaId, ExtentId) {
@@ -1597,17 +1566,10 @@ pub fn find(arena: ArenaId, extent: ExtentId) -> Option<Arc<CachedExtent>> {
 /// read or a page-in does, which it keeps however many it holds, and how many nothing else does
 /// (`idle`), which it lets go of past its bound (TASK-104), the extent daemon's gauges
 /// (`crate::cladefsd::metrics`, TASK-131.6).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entries {
     pub pinned: u64,
     pub idle: u64,
-}
-
-/// The extents cached, by arena and ID.
-#[cfg(test)]
-pub fn keys() -> Vec<(ArenaId, ExtentId)> {
-    crate::Host::process().cache().keys()
 }
 
 /// Takes out of the cache `extents` those asked for longest ago that nothing else holds, down to
@@ -1715,11 +1677,6 @@ async fn with_memory<H: Send + 'static, T: Send + 'static>(
             Err(slabs::NoMemory) => return (Err(slabs::NoMemory), held),
         }
     }
-}
-
-#[cfg(test)]
-pub fn set_total_is_the_hosts(is: bool) {
-    crate::Host::process().cache().set_total_is_the_hosts(is);
 }
 
 /// cladefs: how many times page-ins waited for memory ([`waiting_for_memory`]).
@@ -2094,22 +2051,6 @@ fn read_local(
         }
         read => read,
     }
-}
-
-/// cladefs: fetches `len` bytes at `offset` in `id`, which `local` held at `location` in the
-/// bucket, through `fetcher`: as many as it holds; or reads them where `local` holds it now,
-/// relocated meanwhile (`HostFetcher::read_following`, doc-27). The cell held weakly, as the cache
-/// holds its cells, and looked at only if the fetch finds its object gone: the cache keeps none
-/// open, nor its files, once it closes.
-pub async fn fetched(
-    local: Weak<LocalCell<HostDir>>,
-    fetcher: Arc<crate::bucket::HostFetcher>,
-    id: ExtentId,
-    location: extent_frame::segment::Location,
-    offset: u64,
-    len: u64,
-) -> anyhow::Result<bucket_cell::fetch::ReadChunks> {
-    fetched_holder(WeakHolder::Local(local), fetcher, id, location, offset, len).await
 }
 
 async fn fetched_holder(
