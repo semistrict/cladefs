@@ -442,6 +442,12 @@ pub(crate) async fn bucket_of(
     }
 }
 
+/// cladefs: deletes this host's kept cell at `path` on `daemon`, leaving its branch in the bucket.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn drop_here(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
+    drop_here_result(daemon, path).await.outcome.map(|_| ()).map_err(|err| err.errno)
+}
+
 /// Deletes only the local cell, leaving its branch in the bucket. Callers clear disk-pool indices
 /// whenever the local directory was actually removed, including when a trailing parent sync
 /// failed after `rmdir` (hotbed review 406 #2483).

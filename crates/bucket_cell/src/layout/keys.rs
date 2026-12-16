@@ -50,8 +50,6 @@ pub const SEGMENTS: &str = "seg/";
 pub const CHECKPOINTS: &str = "ckpt/";
 /// cladefs: under a cell's prefix in a zonal bucket, its zonal made record ([`made`], doc-33).
 pub(super) const MADE: &str = "made";
-/// cladefs: under a format-39 cell's prefix, its epochs' paths ([`Paths`], doc-33).
-pub(super) const EPOCHS: &str = extent_frame::segment::EPOCHS;
 /// cladefs: prefix of host-shared multi-cell fast WAL streams in an appendable zonal bucket
 /// ([`shared_wal`], `storage` v5).
 pub(super) const HOSTS: &str = "hosts/";
