@@ -1676,7 +1676,8 @@ fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
     );
     // Refused, its parent never read trusted: answered so, or its answer lost to the control
     // server's shutdown. Never a fork made of a parent whose take it could not wait out.
-    if let Ok(Ok(made)) = runtime.block_on(forking) {
+    let answered = runtime.block_on(forking).expect("the fork's caller ended");
+    if let Ok(made) = answered {
         panic!("a fork was made of a parent mid-take: {:?}", made.into_inner());
     }
 }
