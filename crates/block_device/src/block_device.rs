@@ -441,6 +441,41 @@ async fn free(device: &dyn Device, extents: &[ExtentId]) -> Vec<ExtentId> {
     failed
 }
 
+/// Extents temporarily out of the reclaim queue while the caller holds Inner.
+/// Return them on *every* exit unless a new root explicitly takes them over.
+/// Concurrent background frees have their own owner in freeing_batches.
+struct ReclaimBatch<'a> {
+    blocks: &'a BlockDevice,
+    pending: Vec<ExtentId>,
+}
+
+impl Drop for ReclaimBatch<'_> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.dying.append(&mut self.pending);
+        }
+    }
+}
+
+/// The device may already have committed the root. Only a definite answer
+/// lets the caller install the new tree or roll back to the old one.
+struct RootWrite<'a> {
+    blocks: &'a BlockDevice,
+    awaiting: Option<&'a mut Inner>,
+}
+
+impl Drop for RootWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.awaiting.take() {
+            self.blocks.fail_commit(
+                inner,
+                "block device flush cancelled while root commit was in flight".into(),
+            );
+        }
+    }
+}
+
 /// Payload written alongside a `Root` commit in [`BlockDevice::commit_root_inner`].
 enum CommitPayload<'a> {
     Tree { plan: &'a Plan, capacity: Option<u64>, preserve_journal: bool },
@@ -2330,6 +2365,13 @@ impl BlockDevice {
         .await
     }
 
+    fn fail_commit(&self, inner: &mut Inner, reason: String) {
+        inner.failed = Some(reason);
+        self.failed.store(true, Ordering::Release);
+        self.tree_epoch.fetch_add(1, Ordering::Release);
+        self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+    }
+
     async fn commit_root_inner_async(
         &self,
         inner: &mut Inner,
@@ -2347,33 +2389,29 @@ impl BlockDevice {
                 reclaim.freeing_batches.values().flat_map(|b| b.iter().copied()).collect();
             (carried, freeing)
         };
-        let carried_lists = std::mem::take(&mut inner.dying_lists);
-        let named = inner.list.take();
-        let next_dying: Vec<_> = carried
+        let mut batch = ReclaimBatch { blocks: self, pending: carried };
+        let next_dying: Vec<_> = batch
+            .pending
             .iter()
             .copied()
-            .chain(carried_lists.iter().copied())
-            .chain(named)
+            .chain(inner.dying_lists.iter().copied())
+            .chain(inner.list)
             .chain(plan_dead.iter().copied())
             .collect();
         let root_dying: Vec<_> =
             next_dying.iter().copied().chain(in_flight_freeing.iter().copied()).collect();
         // More than a list holds, which no root read back may name (board 8549): nothing written.
-        if root_dying.len() as u64 > MAX_LISTED {
-            self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
-            (inner.dying_lists, inner.list) = (carried_lists, named);
-            bail!("{} extents dying, past the {MAX_LISTED} a list holds", root_dying.len());
-        }
+        ensure!(
+            root_dying.len() as u64 <= MAX_LISTED,
+            "{} extents dying, past the {MAX_LISTED} a list holds",
+            root_dying.len()
+        );
         // Too many dying extents for the root, listed in an extent of their own, written with it.
         let mut list = None;
         let (dying_slice, dying_list): (&[ExtentId], Option<(ExtentId, u64)>) = if root_dying.len()
             > DYING_KEPT
         {
             let Some(next_mint) = inner.mint.checked_add(1).filter(|&n| n < u64::MAX) else {
-                // Restore pending reclamation state before failing on sequence exhaustion
-                // (review 310 finding 1813, review 452 finding 2889).
-                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
-                (inner.dying_lists, inner.list) = (carried_lists, named);
                 bail!("extent sequence space exhausted");
             };
             let extent = ExtentId::new(device.cell(), inner.mint);
@@ -2403,7 +2441,7 @@ impl BlockDevice {
                     Some(&plan.entry),
                 ),
             };
-            match Root::encode_parts_as(
+            Root::encode_parts_as(
                 inner.mint,
                 dying_slice,
                 dying_list,
@@ -2412,57 +2450,10 @@ impl BlockDevice {
                 skip_mask,
                 extra_journal,
                 version,
-            ) {
-                Ok(encoded) => encoded,
-                Err(error) => {
-                    self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
-                    (inner.dying_lists, inner.list) = (carried_lists, named);
-                    return Err(error);
-                }
-            }
+            )?
         };
         let t_write = crate::Timer::start();
-        // Cancellation guard (review 514 #3281): if an async `flush_async()` future is dropped
-        // mid-commit, mark the block device failed and restore pending reclamation state so a
-        // later operation never observes stale in-memory pages or leaked dying extents.
-        struct CommitCancelGuard<'a> {
-            device: &'a BlockDevice,
-            inner: Option<&'a mut Inner>,
-            carried: Vec<ExtentId>,
-            carried_lists: Vec<ExtentId>,
-            named: Option<ExtentId>,
-            armed: bool,
-        }
-        impl Drop for CommitCancelGuard<'_> {
-            fn drop(&mut self) {
-                if !self.armed {
-                    return;
-                }
-                if let Some(inner) = self.inner.as_mut() {
-                    inner.failed =
-                        Some("block device flush cancelled while root commit was in flight".into());
-                    inner.dying_lists.extend(std::mem::take(&mut self.carried_lists));
-                    if let Some(ext) = self.named.take() {
-                        inner.dying_lists.push(ext);
-                    }
-                }
-                self.device.failed.store(true, Ordering::Release);
-                self.device.tree_epoch.fetch_add(1, Ordering::Release);
-                {
-                    let mut reclaim = self.device.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                    reclaim.failed = true;
-                    reclaim.dying.extend(std::mem::take(&mut self.carried));
-                }
-            }
-        }
-        let mut guard = CommitCancelGuard {
-            device: self,
-            inner: Some(inner),
-            carried,
-            carried_lists,
-            named,
-            armed: true,
-        };
+        let mut guard = RootWrite { blocks: self, awaiting: Some(inner) };
         let written = async {
             if let Some((extent, bytes)) = &list {
                 let listed = device
@@ -2482,17 +2473,13 @@ impl BlockDevice {
                 }
                 CommitPayload::Journal { plan } => {
                     let dirty_buf =
-                        guard.inner.as_deref().expect("commit guard inner").pages.dirty_buf();
+                        guard.awaiting.as_deref().expect("commit guard inner").pages.dirty_buf();
                     plan.write(device, dirty_buf, &encoded, on_durable).await
                 }
             }
         }
         .await;
-        guard.armed = false;
-        let carried = std::mem::take(&mut guard.carried);
-        let carried_lists = std::mem::take(&mut guard.carried_lists);
-        let named = guard.named.take();
-        let inner = guard.inner.take().expect("commit guard inner");
+        let inner = guard.awaiting.take().expect("root write in flight");
         inner.flush_stats.write_commit_ns += t_write.elapsed_ns();
         match written {
             Ok(()) => {}
@@ -2503,38 +2490,29 @@ impl BlockDevice {
                     CommitPayload::Tree { plan, .. } => wrote.extend(plan.extents()),
                     CommitPayload::Journal { plan } => wrote.push(plan.extent),
                 }
-                let failed = free(device, &wrote).await;
-                {
-                    let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                    reclaim.dying.extend(carried);
-                    reclaim.dying.extend(failed);
-                }
-                (inner.dying_lists, inner.list) = (carried_lists, named);
+                batch.pending.extend(free(device, &wrote).await);
                 return Err(error);
             }
             Err(Failure::Committing(error)) => {
                 let error = error.context("committing the block device's root");
-                inner.failed = Some(format!("{error:#}"));
-                self.failed.store(true, Ordering::Release);
-                self.tree_epoch.fetch_add(1, Ordering::Release);
-                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+                self.fail_commit(inner, format!("{error:#}"));
                 return Err(error);
             }
         }
+        let named = inner.list;
         inner.list = list.map(|(extent, _)| extent);
         // Install dying list metadata synchronously with zero `.await` points after `written`
         // succeeds so the caller immediately installs the committed page tree before yielding to
         // reclamation (review 522 #3348).
+        let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+        reclaim.list_present = inner.list.is_some();
         if self.window.is_none() {
-            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            reclaim.list_present = inner.list.is_some();
+            inner.dying_lists.clear();
+            batch.pending.clear();
             reclaim.dying.extend(next_dying);
         } else {
-            inner.dying_lists.extend(carried_lists);
             inner.dying_lists.extend(named);
-            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            reclaim.list_present = inner.list.is_some();
-            reclaim.dying.extend(carried);
+            reclaim.dying.append(&mut batch.pending);
             reclaim.dying.extend(plan_dead.iter().copied());
         }
         Ok(())
