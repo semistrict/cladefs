@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 # Copyright 2026 The cladefs Authors. All rights reserved.
-# Use of this source code is governed by a BSD-style license that can be
-# found in the LICENSE file.
 
 # Check the resolved config in both kernel builds. Kconfig silently drops
 # options when a prerequisite disappears from a Firecracker base config.
