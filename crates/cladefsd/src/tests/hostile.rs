@@ -4092,7 +4092,8 @@ fn managed_surfaces_isolate_tenants() {
                         )
                         .await
                         .unwrap();
-                        let grants = vec![crate::VmCellGrant { cell: id, read_only: true }];
+                        let grants =
+                            vec![crate::VmCellGrant { version: 0, cell: id, read_only: true }];
                         let guard =
                             remote.serve_vm_cells(grants, &path, None, None, None).await.unwrap();
                         refused(&path);
