@@ -1082,6 +1082,16 @@ pub struct InspectedDurability {
     pub wal: Option<[u8; 16]>,
 }
 
+impl InspectedDurability {
+    /// Does the published bucket state include everything committed locally?
+    pub fn current_in_bucket(&self, committed: u64) -> bool {
+        self.published
+            && self.pending_bytes == 0
+            && self.wal.is_none()
+            && self.uploaded >= committed
+    }
+}
+
 /// Inspects an unborn cell strictly read-only from its host-local `unborn` plan while `claimed`
 /// holds the read-only directory claim, allowing locally-owned `Made::Forking` plans (review 850
 /// #4979) while checking placement token, kind, and non-deleted flags without mutating `takings`

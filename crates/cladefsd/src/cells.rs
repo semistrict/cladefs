@@ -5301,12 +5301,7 @@ pub(super) async fn snapshot_kind(
             if meta.cell != cell {
                 return Err(Errno::EINVAL);
             }
-            let current = meta.durable.is_some_and(|s| {
-                s.published
-                    && s.pending_bytes == 0
-                    && s.wal.is_none()
-                    && s.uploaded >= meta.committed
-            });
+            let current = meta.durable.is_some_and(|s| s.current_in_bucket(meta.committed));
             Ok((current && !meta.ephemeral).then(|| meta.kind.unwrap_or(Kind::Disk)))
         },
     )

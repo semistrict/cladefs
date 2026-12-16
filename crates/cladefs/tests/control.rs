@@ -414,6 +414,12 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
         reader
     };
     let local_reader = read_disk(&host_a);
+    let standalone = host_a.runtime.block_on(cladefs::Storage::read_disk_on(
+        host_a.inner.host(),
+        &host_a.cell_path(cell),
+    )).unwrap();
+    assert!(standalone.is_read_only());
+    assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
     let after = epoch(&host_a);
     assert_eq!(after, before);
 
@@ -447,6 +453,8 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     host_a.wait_closed(cell);
     host_a.sync(cell).unwrap();
 
+    assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
+    drop(standalone);
     for reader in [local_reader, remote_reader] {
         assert_eq!(reader.root().unwrap(), b"v2");
         let mut bytes = vec![0; payload_v2.len()];

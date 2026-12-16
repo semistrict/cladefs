@@ -476,36 +476,6 @@ impl VersionReader {
         })
     }
 
-    pub async fn read_uncached(
-        &self,
-        extent: ExtentId,
-        offset: u64,
-        data: &mut [u8],
-    ) -> Result<()> {
-        self.check_live()?;
-        let location = self.snapshot.state.extents.get(&extent).ok_or(Errno::ENOENT)?;
-        let len = data.len() as u64;
-        if offset.checked_add(len).is_none_or(|end| end > MAX_EXTENT) {
-            return Err(Errno::EINVAL);
-        }
-        stats::add(Counter::Reads, 1);
-        stats::add(Counter::ReadBytes, len);
-        stats::add(Counter::ReadStoredBytes, len);
-        let count = location.len.saturating_sub(offset).min(len);
-        if count > 0 {
-            let read = self
-                .fetcher
-                .read_chunks(extent, location.clone(), offset, count)
-                .await
-                .map_err(|err| crate::bucket::errno(&err).unwrap_or(Errno::EIO))?;
-            if read.copy_into(&mut data[..count as usize]) != count as usize {
-                return Err(Errno::EIO);
-            }
-        }
-        data[count as usize..].fill(0);
-        self.check_live()
-    }
-
     fn list_range(&self, extent: ExtentId, offset: u64, len: u64) -> Result<(u64, u64)> {
         self.check_live()?;
         let extent_len = self.extent_len(extent).ok_or(Errno::ENOENT)?;
@@ -1014,6 +984,36 @@ impl ReadOnlyCell {
                 len,
             )
             .await
+    }
+
+    pub async fn read_uncached(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        data: &mut [u8],
+    ) -> Result<()> {
+        self.check_live()?;
+        let location = self.snapshot.state.extents.get(&extent).ok_or(Errno::ENOENT)?;
+        let len = data.len() as u64;
+        if offset.checked_add(len).is_none_or(|end| end > MAX_EXTENT) {
+            return Err(Errno::EINVAL);
+        }
+        stats::add(Counter::Reads, 1);
+        stats::add(Counter::ReadBytes, len);
+        stats::add(Counter::ReadStoredBytes, len);
+        let count = location.len.saturating_sub(offset).min(len);
+        if count > 0 {
+            let read = self
+                .fetcher
+                .read_chunks(extent, location.clone(), offset, count)
+                .await
+                .map_err(|err| crate::bucket::errno(&err).unwrap_or(Errno::EIO))?;
+            if read.copy_into(&mut data[..count as usize]) != count as usize {
+                return Err(Errno::EIO);
+            }
+        }
+        data[count as usize..].fill(0);
+        self.check_live()
     }
 
     pub async fn read(

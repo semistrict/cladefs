@@ -690,10 +690,12 @@ impl CladefsCellBacking {
             .build()
             .context("starting tokio runtime for cladefs cell")?;
         let host = Host::new();
-        let storage = rt
-            .block_on(Storage::open_on(&host, dir))
-            .with_context(|| format!("opening cladefs cell directory {}", dir.display()))?;
-        let device = storage.into_device();
+        let device = if read_only {
+            rt.block_on(Storage::read_disk_on(&host, dir))
+        } else {
+            rt.block_on(Storage::open_on(&host, dir)).map(Storage::into_device)
+        }
+        .with_context(|| format!("opening cladefs cell directory {}", dir.display()))?;
         let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
         let blocks = if read_only {
             BlockDevice::open_read_only(device, opts)
