@@ -1040,8 +1040,16 @@ pub fn allotment(dir: &Path) -> io::Result<Arc<Allotment>> {
 /// inventory its files once, just as when establishing a tenant allotment. Never claim the
 /// cell or reattach a closed directory merely to sample it (board 18086).
 pub fn charged_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<u64> {
-    let id = dir_id(path)?;
+    // Keep the inode alive across the ledger lookup. A live opening in the ledger alone
+    // could belong to another cell that recycled the sampled inode (review 1261).
+    let missing = || io::Error::from(io::ErrorKind::NotFound);
+    let pinned = pin_dir(path)?.ok_or_else(missing)?;
+    let id = pinned.id;
     let canonical = host_fs::canonicalize(path)?;
+    fail::fail_point!("footprint::sampled");
+    let checked = |charge| {
+        if crate::host_dir_inode(path)? == Some(id) { Ok(charge) } else { Err(missing()) }
+    };
     let entry =
         host.footprints.ledger.lock().unwrap().as_ref().and_then(|ledger| ledger.get(&id).cloned());
     if let Some(fp) = entry {
@@ -1050,13 +1058,15 @@ pub fn charged_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<u64> {
             && !opened.forgotten
             && (fp.path() == Some(canonical.as_path()) || opened.openings > 0)
         {
-            return Ok(fp.charged());
+            let charge = fp.charged();
+            drop(opened);
+            return checked(charge);
         }
     }
     let dir = crate::HostDir::new_on(host, path)?;
     let fp = dir.footprint().clone();
     drop(dir);
-    Ok(fp.charged())
+    checked(fp.charged())
 }
 
 /// Counts the footprint of each cell in `dir` on `host` not counted yet, at any depth: one listing
@@ -1651,7 +1661,7 @@ struct PinnedDir {
 /// directory (at the same or another path) before `forget_pinned_on` finishes, while still
 /// catching any first opening that raced during removal (review 680 #4287, #4292).
 #[cfg(all(unix, not(madsim)))]
-fn pin_dir_for_removal(path: &Path) -> io::Result<Option<PinnedDir>> {
+fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
@@ -1691,7 +1701,7 @@ fn pin_dir_for_removal(path: &Path) -> io::Result<Option<PinnedDir>> {
 }
 
 #[cfg(any(not(unix), madsim))]
-fn pin_dir_for_removal(path: &Path) -> io::Result<Option<PinnedDir>> {
+fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
     use host_fs::MetadataExt as _;
     match host_fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() => {
@@ -1737,7 +1747,7 @@ pub(crate) fn removing_io_on<T>(
     path: &Path,
     forgotten: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
-    let pinned = pin_dir_for_removal(path)?;
+    let pinned = pin_dir(path)?;
     let removed = forgotten();
     if removed.is_ok() {
         forget_pinned_on(host, pinned);
@@ -1754,7 +1764,7 @@ pub(crate) fn removing_on<T>(
     path: &Path,
     forgotten: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let pinned = pin_dir_for_removal(path)
+    let pinned = pin_dir(path)
         .map_err(|err| anyhow::Error::new(err).context(format!("{}", path.display())))?;
     let removed = forgotten();
     if removed.is_ok() || removed.as_ref().is_err_and(crate::host::local_removed_despite_error) {

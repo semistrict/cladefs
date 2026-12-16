@@ -461,6 +461,22 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     assert!(closed > 0);
     assert_eq!(usage(&mut host_b).unwrap(), closed);
     fail::remove("footprint::inventory");
+
+    // Replace the directory between sampling its inode and looking up the charge. A
+    // stale charge must not escape, even when the old inode is still in the ledger.
+    let path = host_b.cell_path(forked_id);
+    let moved = dir.path().join("moved");
+    let (source, target) = (path.clone(), moved.clone());
+    fail::cfg_callback("footprint::sampled", move || {
+        std::fs::rename(&source, &target).unwrap();
+        std::fs::create_dir(&source).unwrap();
+    })
+    .unwrap();
+    let replaced = usage(&mut host_b);
+    fail::remove("footprint::sampled");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(moved, path).unwrap();
+    assert_eq!(replaced.unwrap_err().code(), Code::NotFound);
     host_b.delete(forked_id).unwrap();
     assert_eq!(usage(&mut host_b).unwrap_err().code(), Code::NotFound);
 
