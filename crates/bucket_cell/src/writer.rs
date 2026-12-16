@@ -1085,7 +1085,7 @@ impl<B: Bucket> Writer<B> {
         });
         // cladefs: in a simulation, one at a time, as a host short of connections would (doc-24).
         // Keep this site's original line so existing seeds still select it (board 17903).
-        let at_once = if crate::buggify::fires(file!(), 1111, 0.5) { 1 } else { OWN_AT_ONCE };
+        let at_once = if crate::buggify!(0.5) { 1 } else { OWN_AT_ONCE };
         if let Err(error) = creates.buffer_unordered(at_once).try_collect::<()>().await {
             return Err(self.stop(error));
         }
