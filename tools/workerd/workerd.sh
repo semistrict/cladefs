@@ -7,11 +7,10 @@
 # (boards 16890, 16894):
 #
 #   bazel run //tools/workerd [-- BAZEL_ARGS...]        # build workerd
-#   bazel run //tools/workerd:test [-- BAZEL_ARGS...]   # its cluster tests, on cells
+#   bazel run //tools/workerd:test [-- [--multithreaded] BAZEL_ARGS...]   # cluster tests on cells
 #   bazel run -c opt //tools/workerd:density [-- BAZEL_ARGS... [-- OPTIONS...]]
 #
-# BAZEL_ARGS go to workerd's own `bazel build` or `bazel test` (`-- --config=hotbed` builds on
-# hotbed's REAPI: hotbed's bazelrc is read whenever $HOTBED_BAZELRC names one). vendor/workerd is a
+# BAZEL_ARGS go to workerd's own `bazel build` or `bazel test`. vendor/workerd is a
 # submodule of semistrict/workerd, branch `cladefs`, always based on Cloudflare's latest main. Its
 # `update = none` keeps every other `git submodule update --init [--recursive]` (CI's checkouts,
 # hotbed's bases) from cloning it, and .bazelignore keeps cladefs's `//...` out of it. workerd's
@@ -35,6 +34,11 @@ shift
 # (Relative to this script's runfiles, the directory `bazel run` starts it in.)
 test_env=()
 if [[ $mode == test ]]; then
+    suite=//src/workerd/server/tests/cluster:cluster-test
+    if [[ ${1:-} == --multithreaded ]]; then
+        suite=//src/workerd/server/tests/multithreaded:cluster-multithreaded-test
+        shift
+    fi
     test_env=(
         "--test_env=CLUSTER_CELLS_CLADEFSD=$PWD/${CLADEFSD:?}"
         "--test_env=CLUSTER_CELLS_EXTENSION=$PWD/${SQLITE_CLADEFS_EXT:?}"
@@ -79,7 +83,7 @@ case $mode in
         ;;
     test)
         "${BAZEL:-bazel}" ${startup[@]+"${startup[@]}"} test ${test_env[@]+"${test_env[@]}"} "$@" \
-            //src/workerd/server/tests/cluster:cluster-test
+            "$suite"
         ;;
     density)
         # BAZEL_ARGS, then after a `--` the benchmark's options.
