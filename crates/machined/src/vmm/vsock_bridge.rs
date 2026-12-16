@@ -255,7 +255,9 @@ async fn relay_port(
 /// descriptors, after its guest closed the connection, while the guest opened others in its
 /// place, past Firecracker's own bound. The host's side ending its writes is passed on, as
 /// Firecracker passes it to the guest, and what the guest sends meanwhile still reaches the host:
-/// Firecracker drains it (`LocalClosed`) until it ends the connection.
+/// Firecracker drains it (`LocalClosed`) until it ends the connection. The host's side gone both
+/// ways ends the relay at once: nothing the guest sends could reach it, and Firecracker, told only
+/// of the end of its writes, might wait on an idle guest for as long as it likes.
 async fn relay(mut guest: UnixStream, mut host: UnixStream) {
     use tokio::io::AsyncWriteExt as _;
     let (mut from_guest, mut to_guest) = guest.split();
@@ -268,7 +270,7 @@ async fn relay(mut guest: UnixStream, mut host: UnixStream) {
         _ = &mut upstream => return,
         downstream = tokio::io::copy(&mut from_host, &mut to_guest) => {
             // An error writing to Firecracker's stream ends the connection.
-            if downstream.is_err() {
+            if downstream.is_err() || hung_up(&from_host) {
                 return;
             }
         }
@@ -279,6 +281,17 @@ async fn relay(mut guest: UnixStream, mut host: UnixStream) {
     // Its end, or an error writing to the host's side, ends the connection: nothing of it remains
     // to tell.
     let _ = upstream.await;
+}
+
+/// Whether `stream`'s peer has closed it both ways, not only ended its writes.
+fn hung_up(stream: &impl AsRef<UnixStream>) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let fd = stream.as_ref().as_raw_fd();
+    let mut polled = libc::pollfd { fd, events: 0, revents: 0 };
+    // SAFETY: polls one descriptor that `stream` keeps open, without waiting.
+    let ready = unsafe { libc::poll(&mut polled, 1, 0) };
+    // Unknown is not gone: the relay goes on, as Firecracker's end of it would end it.
+    ready > 0 && polled.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 impl Drop for VsockBridge {
@@ -469,6 +482,11 @@ mod tests {
                 assert_eq!(late, b"late", "what the guest sent after the host's end");
                 assert!(comes_true(|| hung_up(&host)), "a relay outlived its guest's connection");
             }
+            // And the host's side gone both ways ends its relay, its guest idle.
+            let guest = mallory.connect();
+            assert!(comes_true(|| mallory.relays() == 1), "{} relays", mallory.relays());
+            mallory.accepted.lock().unwrap().clear();
+            assert!(comes_true(|| hung_up(&guest)), "a relay outlived the host's side");
         });
         guest.await.unwrap();
     }
