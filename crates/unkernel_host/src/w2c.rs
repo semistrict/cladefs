@@ -1557,8 +1557,16 @@ mod tests {
         }
 
         // Rust normally ignores SIGPIPE, which would mask a missing MSG_NOSIGNAL or
-        // SO_NOSIGPIPE. SAFETY: restore the default action only in the isolated probe.
-        assert_ne!(unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) }, libc::SIG_ERR);
+        // SO_NOSIGPIPE. A signal mask inherited across exec can also hide that bug.
+        // SAFETY: Only the isolated probe changes the disposition. Initialize the
+        // signal set before using it to unblock SIGPIPE on the sending thread.
+        unsafe {
+            assert_ne!(libc::signal(libc::SIGPIPE, libc::SIG_DFL), libc::SIG_ERR);
+            let mut set = std::mem::zeroed();
+            assert_eq!(libc::sigemptyset(&mut set), 0);
+            assert_eq!(libc::sigaddset(&mut set, libc::SIGPIPE), 0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()), 0);
+        }
         let (host, peer) = create_vsock_socketpair().unwrap();
         drop(peer);
         let rc = send_nosigpipe(host.as_raw_fd(), b"ping");
