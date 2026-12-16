@@ -207,6 +207,14 @@ enum VerifyError {
     Harness(String),
 }
 
+/// How long [`wal_commits_survive_crashes_and_pvc_reattach`]'s hosts keep an idle cell's
+/// `head.wal` attached: its drain detaches both cells' heads within it.
+const PVC_DETACH_IDLE_SECS: u64 = 2;
+
+/// How often a [`pvc_writer`] commits to keep its cell attached: a quarter of
+/// [`PVC_DETACH_IDLE_SECS`], a round's commit and its wait for the head included.
+const PVC_KEEPALIVE: Duration = Duration::from_millis(500);
+
 /// One of [`wal_commits_survive_crashes_and_pvc_reattach`]'s two guest writers on Host 1, of
 /// `cell`, its blocks tagged `tag`, recording in `acked` what its commits acknowledged: a burst
 /// under disk faults, a drain to cold storage, `head.wal` attached afresh, then a multi-part commit
@@ -265,30 +273,39 @@ async fn pvc_writer(
         return;
     }
     // Attach `<C>head.wal = Some(W_1)` freshly (exercising `ChunkKind::Reset`, #5289) and
-    // keep it attached until the coordinator injects `BUCKET_OUTAGE` (preventing a slow
-    // peer-attach seed such as seed 156 from letting an idle cell's cold uploader finish
-    // and detach before both cells enter `BUCKET_OUTAGE`).
+    // keep it attached until the coordinator injects `BUCKET_OUTAGE`, a commit every
+    // `PVC_KEEPALIVE`, well inside the hosts' idle detach (`PVC_DETACH_IDLE_SECS`), so that no
+    // cell's cold uploader catches up and detaches it before both cells enter `BUCKET_OUTAGE`
+    // (seed 156: a peer slow to attach). The round's commit waits for nothing of the bucket's: a
+    // read of the head the seeded bucket holds past a round says nothing that round (board 16861,
+    // seed 10: a `head::get` held for 3.5 s let the cell detach, and its commit under the outage
+    // then waited for ever to attach it again).
     let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
     let mut seq = g2.next_sequence().await.unwrap();
     let mut go_outage = phases.go_outage;
     let mut attached_tx = Some(phases.attached);
     loop {
-        let is_attached = tokio::select! {
-            biased;
-            res = &mut go_outage => {
-                if res.is_err() {
-                    return;
+        let round = madsim::time::Instant::now() + PVC_KEEPALIVE;
+        if attached_tx.is_some() {
+            let is_attached = tokio::select! {
+                biased;
+                res = &mut go_outage => {
+                    if res.is_err() {
+                        return;
+                    }
+                    break;
                 }
-                break;
-            }
-            head = bucket_cell::head::get(&*bucket, cell_id) => {
-                head.unwrap().and_then(|h| h.wal).is_some()
-            }
-        };
-        if is_attached {
-            if let Some(tx) = attached_tx.take() {
+                head = madsim::time::timeout(
+                    PVC_KEEPALIVE,
+                    bucket_cell::head::get(&*bucket, cell_id),
+                ) => head.is_ok_and(|head| head.unwrap().and_then(|h| h.wal).is_some()),
+            };
+            if is_attached && let Some(tx) = attached_tx.take() {
                 let _ = tx.send(());
             }
+        }
+        // Attached, it commits once a round; not yet, at once, which attaches it.
+        if attached_tx.is_none() {
             tokio::select! {
                 biased;
                 res = &mut go_outage => {
@@ -297,11 +314,7 @@ async fn pvc_writer(
                     }
                     break;
                 }
-                // If the peer cell takes a full `HEAD_SPACE` window to attach (e.g. seed
-                // 156 under `Latency::NVME`), fall through after 500ms to issue a
-                // keepalive WAL commit so cold catch-up cannot detach this cell out of
-                // phase before both cells hold `head.wal` simultaneously.
-                () = madsim::time::sleep(Duration::from_millis(500)) => {}
+                () = madsim::time::sleep_until(round) => {}
             }
         }
         let data = wal_block(tag, seq, 4096);
@@ -449,7 +462,8 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     const HEAD_SPACE: Duration = Duration::from_secs(5);
 
     let (bucket, faults, _) = world_spaced(HEAD_SPACE);
-    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal().with_wal_detach_idle_secs(2));
+    let (nodes, roots) =
+        hosts_keeping(3, &bucket, Kept::wal().with_wal_detach_idle_secs(PVC_DETACH_IDLE_SECS));
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
