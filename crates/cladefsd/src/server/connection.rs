@@ -184,6 +184,7 @@ pub(super) async fn run_connection(
         wire_opening: Mutex::new(wire_opening),
         open_cell: OnceLock::new(),
         read_only_cell: OnceLock::new(),
+        disk_version: OnceLock::new(),
         reads: OnceLock::new(),
         phase: SharedLock::new("connection phase", Mutex::new(Phase::Unopened)),
         window: SharedLock::new("connection window", Mutex::new(None)),
@@ -1020,6 +1021,7 @@ impl Drop for Connection {
         drop(self.dax_disk.get_mut().take());
         let open_cell = self.open_cell.take();
         let read_only_cell = self.read_only_cell.take();
+        let disk_version = self.disk_version.take();
         let window = self.window.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let phase = self.phase.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner);
         let phase = std::mem::replace(phase, Phase::Unopened);
@@ -1041,6 +1043,12 @@ impl Drop for Connection {
                 cell.close().await;
             }
             drop(window);
+            if let Some(owner) = disk_version {
+                // Last release can evict and punch the reader's entire slab arena.
+                if let Err(err) = crate::run::off_the_runtime(move || drop(owner)).await {
+                    log::error!("cladefsd: releasing disk version: {err}");
+                }
+            }
             drop(phase);
             drop(tenant);
             drop(alive);
@@ -1323,6 +1331,8 @@ impl Connection {
         }
         let request = Request::decode(&message).and_then(|request| {
             match &request {
+                // Disk versions have their own grant set, checked before pinning in open().
+                Request::Open { opening: codec::Opening::DiskVersion(_), .. } => {}
                 Request::Open { path, opening: codec::Opening::ReadOnlySqlite, .. } => {
                     self.named(path).map(drop)?;
                 }

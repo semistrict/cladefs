@@ -8,7 +8,7 @@
      /// it says ([`Opened`]): its tenant's arena, and the default one, each read-only (TASK-43,
      /// doc-26); the default tenant's as any other's (TASK-79.17).
      pub(super) fn memories(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
--        let memory = &self.tenant.memory;
+-        let memory = self.image_memory();
 +        let memory = &Box::leak(Box::new(default_tenant().unwrap())).memory;
          [memory.memory.as_fd(), memory.public.as_fd()]
      }

@@ -89,7 +89,7 @@ impl Connection {
     /// it says ([`Opened`]): its tenant's arena, and the default one, each read-only (TASK-43,
     /// doc-26); the default tenant's as any other's (TASK-79.17).
     pub(super) fn memories(&self) -> [std::os::fd::BorrowedFd<'_>; 2] {
-        let memory = &self.tenant.memory;
+        let memory = self.image_memory();
         [memory.memory.as_fd(), memory.public.as_fd()]
     }
 
@@ -220,7 +220,6 @@ impl Connection {
             return Err(Errno::ENOTSUP);
         }
         let opening = self.opening()?;
-        #[cfg(not(madsim))]
         if let Some(pinned) = self.tenant.policy.pinned_version.as_ref() {
             if !matches!(how, codec::Opening::Existing) {
                 return Err(Errno::EROFS);
@@ -240,6 +239,37 @@ impl Connection {
             let cell = ro.cell();
             opening.opened_read_only(Arc::new(ro));
             // Build-ID telemetry is advisory; failure does not invalidate the opened view.
+            let _ = self.report.said_build(build);
+            return Ok((cell, false, capacity));
+        }
+        if let codec::Opening::DiskVersion(version) = how {
+            let cell: cladefs_core::CellId =
+                path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
+            if self.tenant.policy.allowed_cells.is_some() {
+                if self.tenant.policy.versions.get(&cell) != Some(&version) {
+                    return Err(Errno::EACCES);
+                }
+            } else if self.tenant.granted().is_some_and(|tenant| tenant != cell.tenant) {
+                return Err(Errno::EACCES);
+            }
+            if cell.id == 0 {
+                return Err(Errno::EINVAL);
+            }
+            let reader = self
+                .daemon()
+                .versions
+                .open_uploaded(self.daemon(), (cell, version))
+                .await
+                .map_err(|e| e.errno)?;
+            if reader.kind() != bucket_cell::cell::Kind::Disk {
+                return Err(Errno::EINVAL);
+            }
+            let capacity = reader.info()?.capacity;
+            let owner = Tenant::for_version(self.daemon(), reader.clone())?;
+            let view = reader.open_view()?;
+            self.disk_version.set(owner).map_err(|_| Errno::EEXIST)?;
+            opening.opened_read_only(Arc::new(view));
+            // Build-ID telemetry is advisory.
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }
@@ -316,6 +346,7 @@ impl Connection {
                     codec::Opening::Existing
                     | codec::Opening::ExistingSqlite
                     | codec::Opening::ReadOnlySqlite
+                    | codec::Opening::DiskVersion(_)
                     | codec::Opening::LocalEphemeral { .. }
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
                         return Err(Errno::EINVAL);
@@ -719,7 +750,7 @@ impl Connection {
             (None, codec::Opening::Existing) => {
                 Arc::new(open_cell_at(daemon, path, None, arena).await?)
             }
-            (None, codec::Opening::ReadOnlySqlite) => {
+            (None, codec::Opening::ReadOnlySqlite | codec::Opening::DiskVersion(_)) => {
                 return Err(Errno::EINVAL);
             }
             // cladefs: a SQLite VFS's opening, of a SQLite cell alone: a VM's disk or memory would

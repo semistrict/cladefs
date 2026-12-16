@@ -22,29 +22,51 @@ class Freshen(unittest.TestCase):
             script = """
                 git() { return 0; }
                 nproc() { echo 16; }
+                # Keep a smaller test runner's memory.max out of the VM fixture.
+                read() { limit=max; }
                 bazel() {
+                    if [[ $OSTYPE == linux* ]]; then
+                        python3 -c 'import os; print("cpus", len(os.sched_getaffinity(0)))'
+                    fi
                     echo "call $*"
                     if [[ $* == *"$FAIL_ON"* ]]; then return 42; fi
                 }
                 source .hotbed/steps/160-bazel-build.sh
             """
-            for fail_on, code in [("none", 0), ("--config=madsim", 42), ("shutdown", 42)]:
-                with self.subTest(fail_on=fail_on):
+            grpc = "--repo=@org_golang_google_grpc"
+            # Cover the one-job floor, the second job threshold and ubu2's
+            # actual budget (board 17822), including cleanup after failure.
+            cases = [
+                (4 << 30, 1, "none", 0),
+                ((8 << 30) - 1, 1, "none", 0),
+                (8 << 30, 2, "none", 0),
+                (8_661_237_760, 2, "none", 0),
+                (4 << 30, 1, grpc, 42),
+                (4 << 30, 1, "--config=madsim", 42),
+                (4 << 30, 1, "shutdown", 42),
+            ]
+            for memory, jobs, fail_on, code in cases:
+                with self.subTest(memory=memory, fail_on=fail_on):
                     result = subprocess.run(
                         ["bash", "-c", script], cwd=root, capture_output=True, text=True,
-                        env=dict(os.environ, HOTBED_MEMORY_BYTES=str(4 << 30), FAIL_ON=fail_on),
+                        env=dict(os.environ, HOTBED_MEMORY_BYTES=str(memory), FAIL_ON=fail_on),
                     )
                     self.assertEqual(result.returncode, code, result.stderr)
                     calls = [line.split()[1:] for line in result.stdout.splitlines()
                              if line.startswith("call ")]
+                    if hasattr(os, "sched_getaffinity"):
+                        counts = [int(line.split()[1]) for line in result.stdout.splitlines()
+                                  if line.startswith("cpus ")]
+                        self.assertEqual(counts, [min(jobs, len(os.sched_getaffinity(0)))] * len(calls))
                     self.assertEqual(sum("shutdown" in args for args in calls), 1)
                     self.assertEqual(calls[-1][-1], "shutdown")
                     startup = calls[-1][:-1]
                     self.assertTrue(startup)
                     for args in calls[:-1]:
                         self.assertEqual(args[:len(startup)], startup)
-                        self.assertIn("--jobs=1", args)
+                        self.assertIn(f"--jobs={jobs}", args)
                     expected = [
+                        ["fetch", grpc],
                         ["build", "//vendor:sashiko_opt", "//:release_bins", "//crates/...",
                          "//go/...", "//guest/tests/...", "//scripts/tests:all"],
                         ["test", "//specs:placed_parts_tla_test"],
@@ -52,7 +74,9 @@ class Freshen(unittest.TestCase):
                         ["build", "--config=sim", "//crates/local_cell:shuttle_test",
                          "//crates/local_cell:local_cell_sim_test"],
                     ]
-                    if fail_on == "--config=madsim":
+                    if fail_on == grpc:
+                        expected = expected[:1]
+                    elif fail_on == "--config=madsim":
                         expected.pop()
                     self.assertEqual([[a for a in args[len(startup):] if not a.startswith("--jobs=")]
                                       for args in calls[:-1]], expected)

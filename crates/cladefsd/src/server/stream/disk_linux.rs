@@ -12,8 +12,11 @@ impl Connection {
     /// the attached disk size without mutating connection stream state so `serve_guest_stream`
     /// publishes atomically (board 15314).
     pub(super) async fn attach_disk_on(&self, device: &str) -> Result<u64, Errno> {
-        let open_cell = self.serving()?.clone();
         let (window, _) = self.window_for(device)?;
+        if let Some(owner) = self.disk_version.get() {
+            return window.attach_version(device, owner.clone()).await;
+        }
+        let open_cell = self.serving()?.clone();
         window.disk_with_mode(device, open_cell, self.is_read_only()).await.inspect_err(|errno| {
             log::error!("cladefsd: extent device {device}'s window as its cell's disk: {errno:?}");
         })
@@ -126,13 +129,17 @@ impl Connection {
     }
 
     pub(super) async fn detach_disk_on(&self, device: &str) {
-        let Some(open_cell) = self.cell() else {
-            return;
-        };
         let Ok((window, _)) = self.window_for(device) else {
             return;
         };
-        if let Err(errno) = window.detach_disk(device, open_cell.clone()).await
+        let detached = if let Some(owner) = self.disk_version.get() {
+            window.detach_version(device, owner.clone()).await
+        } else if let Some(open_cell) = self.cell() {
+            window.detach_disk(device, open_cell.clone()).await
+        } else {
+            return;
+        };
+        if let Err(errno) = detached
             && errno != Errno::EIO
             && errno != Errno::ENOENT
         {

@@ -41,10 +41,11 @@ pub(super) struct Policy {
     /// When set, connections on this tenant view may only open managed cells listed here (`EACCES`
     /// for any other cell ID or cell creation). Maps each allowed cell ID to its `read_only` flag.
     pub(super) allowed_cells: Option<Arc<HashMap<cladefs_core::CellId, bool>>>,
+    // Disjoint from live grants, so a version can never authorize a live open.
+    pub(super) versions: HashMap<cladefs_core::CellId, u64>,
     /// When set, connections on this tenant view open an independent read-only view of this
     /// pinned immutable [`cladefs_core::read_only::VersionReader`] (for out-of-process `Serve9p` /
     /// `ServeNfs` exports of named versions).
-    #[cfg(not(madsim))]
     pub(super) pinned_version: Option<Arc<cladefs_core::read_only::VersionReader>>,
 }
 
@@ -65,8 +66,8 @@ impl Policy {
         Self {
             cell_dirs: CellDirs::Dirs(dirs.into()),
             allowed_cells: None,
-            #[cfg(not(madsim))]
             pinned_version: None,
+            versions: HashMap::new(),
         }
     }
 
@@ -75,8 +76,8 @@ impl Policy {
         Self {
             cell_dirs: CellDirs::Roots(roots(daemon)),
             allowed_cells: None,
-            #[cfg(not(madsim))]
             pinned_version: None,
+            versions: HashMap::new(),
         }
     }
 
@@ -92,11 +93,11 @@ impl Policy {
             cell_dirs: CellDirs::Dirs(dirs.into()),
             allowed_cells: Some(Arc::new(allowed)),
             pinned_version: None,
+            versions: HashMap::new(),
         }
     }
 
     /// Scoped exclusively to one pinned immutable version reader (read-only).
-    #[cfg(not(madsim))]
     pub(super) fn version(version: Arc<cladefs_core::read_only::VersionReader>) -> Self {
         let mut allowed = HashMap::with_capacity(1);
         allowed.insert(version.cell(), true);
@@ -104,6 +105,7 @@ impl Policy {
             cell_dirs: CellDirs::Dirs(Arc::from([])),
             allowed_cells: Some(Arc::new(allowed)),
             pinned_version: Some(version),
+            versions: HashMap::new(),
         }
     }
 }
@@ -389,11 +391,12 @@ impl Tenant {
     pub(crate) fn scoped_to_cells(
         self: &Arc<Self>,
         cells: Vec<(cladefs_core::CellId, PathBuf, bool)>,
+        versions: HashMap<cladefs_core::CellId, u64>,
     ) -> Arc<Self> {
         Arc::new(Self {
             daemon: Arc::clone(&self.daemon),
             id: self.id,
-            policy: Policy::cells(cells),
+            policy: Policy { versions, ..Policy::cells(cells) },
             memory: Arc::clone(&self.memory),
             disk: self.disk.clone(),
             _owner: Some(Arc::clone(self)),
@@ -402,15 +405,14 @@ impl Tenant {
 
     /// Returns a read-only tenant view exposing one pinned immutable [`VersionReader`] and its
     /// private slab arena to an out-of-process export helper (`cladefs-unkernel-dax`).
-    #[cfg(not(madsim))]
     pub(crate) fn for_version(
         daemon: &Arc<Daemon>,
         version: Arc<cladefs_core::read_only::VersionReader>,
     ) -> Result<Arc<Self>, Errno> {
         let arena = version.arena().cloned().ok_or(Errno::EIO)?;
         let memory = Arc::new(Memory::for_arena(daemon, arena).map_err(|err| {
-            log::error!("cladefsd: version export memory for {}: {err}", version.cell());
-            Errno::EIO
+            log::error!("cladefsd: version memory for {}: {err}", version.cell());
+            err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
         })?);
         let id = version.cell().tenant;
         Ok(Arc::new(Self {
@@ -419,8 +421,14 @@ impl Tenant {
             policy: Policy::version(version),
             memory,
             disk: None,
+            #[cfg(not(madsim))]
             _owner: None,
         }))
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(crate) fn pinned_version(&self) -> Option<&Arc<cladefs_core::read_only::VersionReader>> {
+        self.policy.pinned_version.as_ref()
     }
 
     /// Checks whether `cell` is authorized on a cell-scoped tenant view, returning `Some(read_only)`
