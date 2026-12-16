@@ -3309,9 +3309,9 @@ pub(super) mod target {
                     "retiring {child}'s reference was interrupted by daemon drain"
                 ))
             })?,
+            // A reply can arrive between polling the receiver and the timer.
+            // Close the receiver and report the timeout only if no reply won the race.
             Err(_) => {
-                // A send may have won between polling the receiver and the timer.
-                // Close first so either we take the result or the worker keeps it.
                 rx.close();
                 rx.try_recv().map_err(|_| {
                     Status::unavailable(format!("retiring {child}'s reference timed out"))
