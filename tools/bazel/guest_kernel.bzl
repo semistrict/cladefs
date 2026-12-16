@@ -78,7 +78,8 @@ if [[ "{debug}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable PROVE_LOCKING \\
         --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable KCSAN --enable DEBUG_FS \\
         --enable FAULT_INJECTION --enable FAILSLAB --enable FAIL_PAGE_ALLOC \\
-        --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER
+        --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER \\
+        --enable XFS_DEBUG
 fi
 if [[ "{kasan}" == "1" ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable KASAN \\

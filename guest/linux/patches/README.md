@@ -39,9 +39,14 @@ case did. None of them fires in cladefs's guest: `CONFIG_MEMORY_FAILURE` is off 
 architectures, so no page carries `PageHWPoison`, and a short `copy_mc_to_kernel()` needs a
 machine check in the guest, which Firecracker never injects; a dead device has no disk left to
 track. Turning `MEMORY_FAILURE` on, or a VMM that forwards memory errors, makes them reachable:
-then record the range through the hook where the arch writeback is skipped. The series' own
-test program runs in `dax-disk-xfs-cow` (`guest/tests/test_cases/src/test_dax_disk_cow.rs`),
-its fault injection on the debug kernel.
+then record the range through the hook where the arch writeback is skipped.
+
+`dax-disk-xfs-cow` (`guest/tests/test_cases/src/test_dax_disk_cow.rs`) runs the series' own test
+program on `/dev/vext0`: all its cases on the release kernel but for fault injection; on the debug
+kernel, fault injection (failslab, fail_page_alloc) and, remounted under XFS_DEBUG's
+`always_cow`, the dirty-entry cases (`--dirty-pmd`), every case required to run. A second VM
+checks, from the host's copy, every file the cases keep (`--keep`, `--check-kept`): their last
+round's, racing and fault-injection cases' included.
 
 ## Maintaining this series
 

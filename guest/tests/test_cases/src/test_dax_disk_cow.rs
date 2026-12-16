@@ -14,22 +14,28 @@
 //!    a leaked `nrpages`, which unmounting then hits), with readers, PMD faults and `pwrite(2)`
 //!    racing them, read faults of one page through two mappings counted (0020: no ping-pong),
 //!    and, on the debug kernel, the same with failslab and fail_page_alloc failing the split's
-//!    node allocations and the PTE's page table (0018's retry and rollback, 0019's revert).
-//!    Unmounts, and fails on any kernel warning, BUG or oops since the program started.
-//! 2. `verify`: a second VM on the same cell mounts it and reads, through `pread(2)` and a 2 MiB
-//!    mapping, the files the program kept: the CoW writes it made through 4K mappings and
-//!    fsynced, and their twins unchanged. What a fault path dropped of `F_DISK`'s dirty tracking
-//!    the host never got, and this VM reads the old bytes.
-//!
-//! The program's write/invalidate race (`--only-invrace`) is left out: it trips a
-//! `WARN_ON_ONCE` in `dax_folio_put()` that the unpatched kernel trips too (the series' tests, 3
-//! of 3 runs on its base).
+//!    node allocations and the PTE's page table (0018's retry and rollback, 0019's revert),
+//!    then, remounted under XFS_DEBUG's `always_cow`, `--dirty-pmd`: CoW faults into entries
+//!    already dirty, which 0018's downgrade and 0019's revert must flush through 0016's
+//!    `->flush` before clearing their marks.
+//!    On the debug kernel every injection case must run: a SKIP, or no failslab, fails it.
+//!    Fails on any kernel warning, BUG or oops; then runs the write/invalidate race
+//!    (`--only-invrace`), allowing only its `WARN_ON_ONCE` in `dax_folio_put()`, which the
+//!    unpatched kernel trips too (board 17906). Every run keeps its cases' last files
+//!    (`--keep`), each described by a `KEEP` line of what it must hold, which go into
+//!    `kept.log` on the disk; checks them all (`--check-kept`), unmounts, and fails on any
+//!    kernel complaint since.
+//! 2. `verify`: a second VM on the same cell mounts it and checks the kept files again, every
+//!    byte, from the host's copy: what a fault path dropped of `F_DISK`'s dirty tracking the
+//!    host never got, and this VM reads the old bytes.
 
 use macros::{guest, host};
 
 pub struct TestDaxDiskCow;
 
 const ROLE: &str = "CLADEFS_DAX_COW_ROLE";
+/// Set (`1`) when the guest kernel is the debug one, whose fault injection the cases need.
+const FAULTS: &str = "CLADEFS_DAX_COW_FAULTS";
 #[cfg(feature = "host")]
 const MIB: u64 = 1 << 20;
 #[cfg(feature = "host")]
@@ -81,6 +87,8 @@ RUN gcc -O2 -Wall -Wextra -Werror -pthread -static /tmp/test_dax.c -o /usr/local
         vm.cell_id_served("disk", cell, CAPACITY, 0, daemon_sock);
         vm.disk_window(WINDOW);
         vm.env(&CString::new(format!("{ROLE}={role}"))?);
+        let debug = std::env::var("CLADEFS_GUEST_KERNEL_BUILD").as_deref() == Ok("debug");
+        vm.env(&CString::new(format!("{FAULTS}={}", u8::from(debug)))?);
         vm.root_image(&format!("{role}.rootfs.ext4"));
         let fc = vm.spawn_api(root, &test_setup.test_case, role, &Vm::api_socket(role))?;
         let (status, console) = fc.wait()?;
@@ -129,49 +137,20 @@ RUN gcc -O2 -Wall -Wextra -Werror -pthread -static /tmp/test_dax.c -o /usr/local
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_dax::is_dax;
     use crate::guest_init::{complain_out, say_out};
     use nix::libc;
     use std::ffi::CString;
     use std::fs;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::FileExt;
+    use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     const DEVICE: &str = "/dev/vext0";
     const MNT: &str = "/mnt/disk";
     const DIR: &str = "/mnt/disk/cow";
-    const PAGE: usize = 4096;
-    const PMD: usize = 2 << 20;
-    const PMD_PAGES: usize = PMD / PAGE;
 
-    /// A page's every byte as test_dax.c's `create_file()` wrote it.
-    fn expected_byte(page: usize, salt: u8) -> u8 {
-        ((page as u32).wrapping_mul(37) as u8) ^ salt ^ 0x5a
-    }
-
-    /// A file the program kept, its salt, and the pages whose first byte it flipped through a 4K
-    /// CoW write (`expected_byte ^ 0xff`) and fsynced.
-    struct Kept {
-        name: &'static str,
-        salt: u8,
-        flipped: &'static [usize],
-    }
-
-    /// What test_dax.c leaves behind: `run_cow_in_pmd_test()`'s files (salt `cow_page_idx + 17`)
-    /// and `run_cow_pmd_multi_writes_test()`'s (salt 0x91); each `_b` is the `_a`'s untouched
-    /// reflink twin.
-    const KEPT: &[Kept] = &[
-        Kept { name: "cow_pmd_off0_a", salt: 17, flipped: &[0] },
-        Kept { name: "cow_pmd_off0_b", salt: 17, flipped: &[] },
-        Kept { name: "cow_pmd_mid_a", salt: 18, flipped: &[1] },
-        Kept { name: "cow_pmd_mid_b", salt: 18, flipped: &[] },
-        Kept { name: "cow_pmd_end_a", salt: (PMD_PAGES - 1 + 17) as u8, flipped: &[PMD_PAGES - 1] },
-        Kept { name: "cow_pmd_end_b", salt: (PMD_PAGES - 1 + 17) as u8, flipped: &[] },
-        Kept { name: "multi_a", salt: 0x91, flipped: &[0, 1, 127, 256, 511] },
-        Kept { name: "multi_b", salt: 0x91, flipped: &[] },
-    ];
+    /// The `KEEP` lines of the write VM's runs of test_dax, on the disk for the verify VM.
+    const KEPT: &str = "/mnt/disk/kept.log";
 
     fn run(program: &str, args: &[&str]) {
         let status = Command::new(program)
@@ -206,96 +185,150 @@ mod guest {
         assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
     }
 
-    /// The kernel's log since it was last cleared: what it said went wrong, a line each.
-    fn kernel_complaints() -> Vec<String> {
-        let output = Command::new("dmesg").output().expect("dmesg");
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| {
-                ["WARNING:", "BUG:", "kernel BUG", "Oops", "Call Trace", "nrpages"]
-                    .iter()
-                    .any(|word| line.contains(word))
-            })
-            .map(str::to_owned)
-            .collect()
+    fn dmesg() -> String {
+        String::from_utf8_lossy(&Command::new("dmesg").output().expect("dmesg").stdout).into_owned()
+    }
+
+    /// The kernel's log since it was last cleared: what it said went wrong, a line each, but for
+    /// the warnings whose `WARNING:` line names one of `allowed`, each skipped to its end,
+    /// `---[ end trace`; and how many of those there were.
+    fn kernel_complaints(allowed: &[&str]) -> (Vec<String>, usize) {
+        let (mut complaints, mut skipped, mut in_allowed) = (Vec::new(), 0, false);
+        for line in dmesg().lines() {
+            if in_allowed {
+                in_allowed = !line.contains("---[ end trace");
+                continue;
+            }
+            if line.contains("WARNING:") && allowed.iter().any(|site| line.contains(site)) {
+                skipped += 1;
+                in_allowed = true;
+                continue;
+            }
+            if ["WARNING:", "BUG:", "kernel BUG", "Oops", "Call Trace", "nrpages"]
+                .iter()
+                .any(|word| line.contains(word))
+            {
+                complaints.push(line.to_owned());
+            }
+        }
+        (complaints, skipped)
     }
 
     fn assert_kernel_quiet(phase: &str) {
-        let complaints = kernel_complaints();
+        let (complaints, _) = kernel_complaints(&[]);
         assert!(complaints.is_empty(), "the kernel complained {phase}:\n{}", complaints.join("\n"));
     }
 
-    /// Runs the series' test program on `DIR`, its lines into the log, and asserts it found
-    /// nothing.
-    fn run_test_dax() {
+    /// Runs the series' test program with `args`, `input` its standard input, its lines into the
+    /// log; asserts it exited 0, and, with `faults`, that every fault-injection case ran. Its
+    /// standard output.
+    fn run_test_dax(args: &[&str], input: Stdio, faults: bool) -> String {
         let output = Command::new("/usr/local/bin/test_dax")
-            .arg(DIR)
+            .args(args)
+            .stdin(input)
             .stderr(Stdio::from(std::io::stderr()))
             .output()
             .expect("test_dax");
-        let text = String::from_utf8_lossy(&output.stdout);
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
         for line in text.lines() {
             complain_out(line);
         }
-        assert!(output.status.success(), "test_dax exited {}:\n{text}", output.status);
-        assert!(text.contains("=== SUMMARY: 0 failures"), "test_dax reported failures:\n{text}");
-        let fault_injection = Command::new("sh")
-            .args(["-c", "test -w /sys/kernel/debug/failslab/probability"])
-            .status()
-            .is_ok_and(|status| status.success());
-        complain_out(&format!(
-            "test_dax: fault injection {}",
-            if fault_injection { "on" } else { "off (not the debug kernel)" }
-        ));
+        assert!(output.status.success(), "test_dax {args:?} exited {}:\n{text}", output.status);
+        if faults {
+            let skipped: Vec<&str> = text.lines().filter(|line| line.contains("SKIP (")).collect();
+            assert!(
+                skipped.is_empty(),
+                "the debug kernel's run of test_dax {args:?} skipped cases:\n{}",
+                skipped.join("\n")
+            );
+            assert!(
+                !text.contains("failslab=off"),
+                "the debug kernel's run of test_dax {args:?} ran without failslab:\n{text}"
+            );
+        }
+        text
     }
 
-    /// Reads `kept` whole through pread(2) and through a 2 MiB mapping, and checks each page's
-    /// every byte.
-    fn check_kept(kept: &Kept) {
-        let path = format!("{DIR}/{}", kept.name);
-        assert!(is_dax(&path), "{path} is not DAX");
-        let file = fs::File::open(&path).unwrap_or_else(|e| panic!("open {path}: {e}"));
-        assert_eq!(file.metadata().unwrap().len() as usize, PMD, "{path}: wrong length");
-        let mut read = vec![0u8; PMD];
-        file.read_exact_at(&mut read, 0).unwrap();
-        // SAFETY: Mapping the PMD-long file just opened, read-only.
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                PMD,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(map, libc::MAP_FAILED, "mmap {path}: {}", std::io::Error::last_os_error());
-        // SAFETY: `map` is a valid PMD-long read-only mapping until the munmap below.
-        let mapped = unsafe { std::slice::from_raw_parts(map.cast::<u8>(), PMD) };
-        for (how, bytes) in [("pread", &read[..]), ("mmap", mapped)] {
-            for page in 0..PMD_PAGES {
-                let expected = expected_byte(page, kept.salt);
-                let first = if kept.flipped.contains(&page) { expected ^ 0xff } else { expected };
-                let bytes = &bytes[page * PAGE..(page + 1) * PAGE];
-                let bad = bytes
-                    .iter()
-                    .enumerate()
-                    .find(|&(i, &b)| b != if i == 0 { first } else { expected });
-                if let Some((i, &b)) = bad {
-                    panic!(
-                        "{path} ({how}): page {page} byte {i} is {b:#04x}, not {:#04x}{}",
-                        if i == 0 { first } else { expected },
-                        if kept.flipped.contains(&page) {
-                            ": a CoW write the host never got"
-                        } else {
-                            ""
-                        }
-                    );
-                }
-            }
+    /// Runs the series' cases with `args` and `--keep`: their files stay, each described by a
+    /// `KEEP` line, which this returns.
+    fn run_cases(args: &[&str], faults: bool) -> Vec<String> {
+        let text = run_test_dax(&[&["--keep"], args, &[DIR]].concat(), Stdio::null(), faults);
+        assert!(
+            text.contains("=== SUMMARY: 0 failures"),
+            "test_dax {args:?} reported failures:\n{text}"
+        );
+        let kept: Vec<String> =
+            text.lines().filter(|line| line.contains("KEEP case=")).map(str::to_owned).collect();
+        assert!(!kept.is_empty(), "test_dax {args:?} kept no files");
+        kept
+    }
+
+    /// Checks every file `KEPT` describes, byte by byte (`test_dax --check-kept`).
+    fn check_kept() {
+        let kept = fs::File::open(KEPT).unwrap_or_else(|e| panic!("{KEPT}: {e}"));
+        let text = run_test_dax(&["--check-kept", DIR], Stdio::from(kept), false);
+        assert!(
+            text.contains(" ok, 0 failed ==="),
+            "a kept file lost a write the host never got:\n{text}"
+        );
+    }
+
+    /// Sets XFS's debug knob `always_cow` (XFS_DEBUG), which a mount takes as it mounts.
+    fn always_cow(on: bool) {
+        fs::write("/sys/fs/xfs/debug/always_cow", if on { "1" } else { "0" })
+            .unwrap_or_else(|e| panic!("/sys/fs/xfs/debug/always_cow (XFS_DEBUG): {e}"));
+    }
+
+    /// The write VM's work: the program's cases, keeping their files, then those checked.
+    fn write(faults: bool) {
+        // su=2m: PMD-aligned extents, so that a file's first read maps a 2 MiB entry, which
+        // test_dax.c checks for.
+        let mkfs = ["-K", "-f", "-d", "su=2m,sw=1", "-m", "reflink=1", "-b", "size=4096"];
+        run("mkfs.xfs", &[&mkfs[..], &[DEVICE]].concat());
+        mount_xfs();
+        fs::create_dir_all(DIR).unwrap();
+        run("dmesg", &["--clear"]);
+        let mut kept = run_cases(&[], faults);
+        if faults {
+            // XFS takes always_cow at mount time alone (xfs_fs_fill_super()), so remount under
+            // it; its dirty-entry cases' 4K writes are CoW faults only then.
+            umount_xfs();
+            always_cow(true);
+            mount_xfs();
+            assert!(
+                dmesg().contains("using DEBUG-only always_cow mode"),
+                "XFS did not mount {DEVICE} in always_cow mode"
+            );
+            kept.extend(run_cases(&["--dirty-pmd"], faults));
+            umount_xfs();
+            always_cow(false);
+            mount_xfs();
         }
-        // SAFETY: `map` was mapped above.
-        assert_eq!(unsafe { libc::munmap(map, PMD) }, 0);
+        assert_kernel_quiet("running test_dax");
+        run("dmesg", &["--clear"]);
+        kept.extend(run_cases(&["--only-invrace"], faults));
+        // The race's WARN_ON_ONCE(folio refcount) in dax_folio_put(), inlined into
+        // dax_disassociate_entry(), which the unpatched kernel trips too: board 17906.
+        let (complaints, allowed) = kernel_complaints(&["dax_folio_put", "dax_disassociate_entry"]);
+        complain_out(&format!(
+            "test_dax --only-invrace: {allowed} allowed warning(s), board 17906"
+        ));
+        assert!(
+            complaints.is_empty(),
+            "the kernel complained running test_dax --only-invrace:\n{}",
+            complaints.join("\n")
+        );
+        run("dmesg", &["--clear"]);
+        let mut log = fs::File::create(KEPT).unwrap_or_else(|e| panic!("{KEPT}: {e}"));
+        log.write_all(format!("{}\n", kept.join("\n")).as_bytes()).unwrap();
+        log.sync_all().unwrap();
+        drop(log);
+        check_kept();
+        // SAFETY: plain sync(2).
+        unsafe { libc::sync() };
+        // Unmounting evicts the inodes: a leaked nrpages is a BUG in clear_inode().
+        umount_xfs();
+        assert_kernel_quiet("checking the kept files and unmounting");
     }
 
     impl Test for TestDaxDiskCow {
@@ -306,44 +339,26 @@ mod guest {
                 std::thread::sleep(Duration::from_millis(10));
             }
             fs::create_dir_all(MNT).unwrap();
+            let faults = std::env::var(FAULTS).as_deref() == Ok("1");
             // test_dax.c's fault injection is configured through debugfs: mounted already is
-            // fine, and a kernel without it (ENOENT, ENODEV) runs the cases without injection.
+            // fine, and a kernel without it (ENOENT, ENODEV) runs the cases without injection,
+            // which only the debug kernel's run refuses.
             match mount("debugfs", "/sys/kernel/debug", "debugfs", "") {
                 Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
                 Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::EBUSY | libc::ENOENT | libc::ENODEV)
-                    ) => {}
+                    if !faults && matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => {
+                }
                 Err(e) => panic!("mount debugfs: {e}"),
             }
-            let role = std::env::var(ROLE).expect("role env");
-            match role.as_str() {
+            match std::env::var(ROLE).expect("role env").as_str() {
                 "write" => {
-                    // su=2m: PMD-aligned extents, so that a file's first read maps a 2 MiB entry,
-                    // which test_dax.c checks for.
-                    let mkfs =
-                        ["-K", "-f", "-d", "su=2m,sw=1", "-m", "reflink=1", "-b", "size=4096"];
-                    run("mkfs.xfs", &[&mkfs[..], &[DEVICE]].concat());
-                    mount_xfs();
-                    fs::create_dir_all(DIR).unwrap();
-                    run("dmesg", &["--clear"]);
-                    run_test_dax();
-                    for kept in KEPT {
-                        check_kept(kept);
-                    }
-                    // SAFETY: plain sync(2).
-                    unsafe { libc::sync() };
-                    // Unmounting evicts the inodes: a leaked nrpages is a BUG in clear_inode().
-                    umount_xfs();
-                    assert_kernel_quiet("running test_dax and unmounting");
+                    write(faults);
                     say_out("WRITE_OK");
                 }
                 "verify" => {
                     mount_xfs();
-                    for kept in KEPT {
-                        check_kept(kept);
-                    }
+                    check_kept();
                     umount_xfs();
                     assert_kernel_quiet("reading the kept files back");
                     say_out("VERIFY_OK");

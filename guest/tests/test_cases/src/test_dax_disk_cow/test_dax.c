@@ -2,12 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 //
-// The fs/dax shared-read series' own test program (v6, tested against
-// dc802643f13e..c93c18bb0788 on v7.4-rc5 in /Volumes/srcdir/dax-test), kept
-// as it is there so the two stay one: test_dax_disk_cow.rs builds it into the
-// guest's root filesystem and runs it on XFS dax=always over /dev/vext0. Its
-// fault-injection cases (failslab, fail_page_alloc) run on the debug guest
-// kernel and print SKIP on the others.
+// The fs/dax shared-read series' own test program (v6; sha256
+// de871b7e6b8c0481c50f40296baa874af600caf51693583bfe3fc11c1212120e, with
+// --keep and --check-kept), tested against dc802643f13e..c93c18bb0788 on
+// v7.4-rc5 in /Volumes/srcdir/dax-test, kept as it is there so the two stay
+// one: test_dax_disk_cow.rs builds it into the guest's root filesystem and
+// runs it on XFS dax=always over /dev/vext0. Its fault-injection cases
+// (failslab, fail_page_alloc) run on the debug guest kernel and print SKIP on
+// the others.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -150,6 +152,258 @@ static int clone_file(const char *path, int src_fd)
 	return fd;
 }
 
+/*
+ * Expected content of a test file: page p filled with expected_byte(p, salt)
+ * as create_file() wrote it, then each write applied in order, so a later
+ * write wins where two overlap.  Every case describes the files it wrote this
+ * way and checks every byte of them before removing them.  Under --keep the
+ * last round's files stay on disk and the description is printed as a KEEP
+ * line, which --check-kept parses to check the same files again later, e.g.
+ * after a reboot.
+ */
+#define EXPECT_MAX_WRITES 8
+
+struct expect_write {
+	size_t off;
+	size_t len;
+	uint8_t val;
+};
+
+struct file_expect {
+	char name[64];
+	char path[256];
+	size_t size;
+	uint8_t salt;
+	unsigned int nr_writes;
+	struct expect_write writes[EXPECT_MAX_WRITES];
+};
+
+static void expect_init(struct file_expect *e, const char *name,
+			const char *path, size_t size, uint8_t salt)
+{
+	memset(e, 0, sizeof(*e));
+	snprintf(e->name, sizeof(e->name), "%s", name);
+	snprintf(e->path, sizeof(e->path), "%s", path);
+	e->size = size;
+	e->salt = salt;
+}
+
+static int expect_add_write(struct file_expect *e, size_t off, size_t len,
+			    uint8_t val)
+{
+	if (e->nr_writes == EXPECT_MAX_WRITES || len == 0 ||
+	    off > e->size || len > e->size - off)
+		return -1;
+	e->writes[e->nr_writes++] = (struct expect_write){ off, len, val };
+	return 0;
+}
+
+static void expect_write(struct file_expect *e, size_t off, size_t len,
+			 uint8_t val)
+{
+	if (expect_add_write(e, off, len, val) < 0) {
+		fprintf(stderr, "expect_write: bad write %zu+%zu to %s\n",
+			off, len, e->path);
+		exit(1);
+	}
+}
+
+/* Compare every byte of e->path with @e and report the first difference. */
+static int expect_check(const struct file_expect *e)
+{
+	int fd = open(e->path, O_RDONLY);
+	if (fd < 0) {
+		printf("FAIL [%s]: open %s: %s\n", e->name, e->path,
+		       strerror(errno));
+		return 1;
+	}
+	struct stat st = { 0 };
+	if (fstat(fd, &st) < 0 || (size_t)st.st_size != e->size) {
+		printf("FAIL [%s]: %s has size %lld, expected %zu\n", e->name,
+		       e->path, (long long)st.st_size, e->size);
+		close(fd);
+		return 1;
+	}
+
+	uint8_t *exp = malloc(e->size);
+	uint8_t *got = malloc(e->size);
+	if (!exp || !got) {
+		perror("malloc");
+		exit(1);
+	}
+	for (size_t p = 0; p < e->size / PAGE_SZ; p++)
+		memset(exp + p * PAGE_SZ, expected_byte((unsigned int)p, e->salt),
+		       PAGE_SZ);
+	for (unsigned int i = 0; i < e->nr_writes; i++)
+		memset(exp + e->writes[i].off, e->writes[i].val,
+		       e->writes[i].len);
+
+	int failed = 0;
+	size_t done = 0;
+	while (done < e->size) {
+		ssize_t n = pread(fd, got + done, e->size - done, (off_t)done);
+		if (n <= 0) {
+			printf("FAIL [%s]: pread %s at %zu: %s\n", e->name,
+			       e->path, done, n < 0 ? strerror(errno) : "EOF");
+			failed = 1;
+			break;
+		}
+		done += (size_t)n;
+	}
+	if (!failed && memcmp(exp, got, e->size) != 0) {
+		size_t first = 0, bad = 0;
+		for (size_t i = e->size; i-- > 0;) {
+			if (exp[i] != got[i]) {
+				first = i;
+				bad++;
+			}
+		}
+		printf("FAIL [%s]: %s differs in %zu bytes, first at %zu (page %zu): got 0x%02x exp 0x%02x\n",
+		       e->name, e->path, bad, first, first / PAGE_SZ,
+		       got[first], exp[first]);
+		failed = 1;
+	}
+	free(exp);
+	free(got);
+	close(fd);
+	return failed;
+}
+
+static void expect_print(const struct file_expect *e)
+{
+	printf("KEEP case=%s size=%zu salt=0x%02x writes=", e->name, e->size,
+	       e->salt);
+	if (!e->nr_writes)
+		printf("-");
+	for (unsigned int i = 0; i < e->nr_writes; i++)
+		printf("%s%zu+%zu=0x%02x", i ? "," : "", e->writes[i].off,
+		       e->writes[i].len, e->writes[i].val);
+	printf(" path=%s\n", e->path);
+}
+
+/* Parse a line printed by expect_print(); anything before "KEEP case=" is skipped. */
+static int expect_parse(const char *line, struct file_expect *e)
+{
+	const char *s = strstr(line, "KEEP case=");
+	char writes[512];
+	unsigned int salt;
+	int pos = 0;
+
+	memset(e, 0, sizeof(*e));
+	if (!s || sscanf(s, "KEEP case=%63s size=%zu salt=0x%x writes=%511s path=%n",
+			 e->name, &e->size, &salt, writes, &pos) != 4 || !pos)
+		return -1;
+	if (salt > 0xff || e->size == 0 || e->size % PAGE_SZ)
+		return -1;
+	e->salt = (uint8_t)salt;
+
+	size_t len = strcspn(s + pos, "\r\n");
+	if (len == 0 || len >= sizeof(e->path))
+		return -1;
+	memcpy(e->path, s + pos, len);
+
+	if (strcmp(writes, "-") == 0)
+		return 0;
+	char *save = NULL;
+	for (char *w = strtok_r(writes, ",", &save); w;
+	     w = strtok_r(NULL, ",", &save)) {
+		size_t off, wlen;
+		unsigned int val;
+		int end = 0;
+		if (sscanf(w, "%zu+%zu=0x%x%n", &off, &wlen, &val, &end) != 3 ||
+		    w[end] != '\0' || val > 0xff ||
+		    expect_add_write(e, off, wlen, (uint8_t)val) < 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* --keep: leave each case's last-round files and print KEEP lines for them. */
+static int g_keep = 0;
+static struct file_expect g_kept[8];
+static int g_nr_kept = 0;
+
+/*
+ * Finish a round's files: unless the round already failed, check every byte
+ * of each.  Then remove them, or under --keep on a passing last round leave
+ * them for case_result() to report.  Returns the round's updated failed flag.
+ */
+static int settle_files(int failed, int last_round,
+			const struct file_expect *ex, int n)
+{
+	for (int i = 0; i < n && !failed; i++)
+		failed = expect_check(&ex[i]);
+
+	if (g_keep && last_round && !failed) {
+		for (int i = 0; i < n; i++) {
+			if (g_nr_kept == (int)(sizeof(g_kept) / sizeof(g_kept[0]))) {
+				fprintf(stderr, "settle_files: too many kept files\n");
+				exit(1);
+			}
+			g_kept[g_nr_kept++] = ex[i];
+		}
+		return 0;
+	}
+	for (int i = 0; i < n; i++)
+		unlink(ex[i].path);
+	return failed;
+}
+
+/* Print a case's PASS line followed by the KEEP lines of the files it left. */
+static int case_result(const char *name, int failed)
+{
+	if (!failed) {
+		printf("PASS [%s]\n", name);
+		for (int i = 0; i < g_nr_kept; i++)
+			expect_print(&g_kept[i]);
+	}
+	g_nr_kept = 0;
+	return failed;
+}
+
+/*
+ * --check-kept: read KEEP lines (other lines are ignored, so a whole earlier
+ * log can be fed in) from stdin and check each file.  With @dir, each file is
+ * looked up by its basename in @dir instead of by the path printed.
+ */
+static int run_check_kept(const char *dir)
+{
+	char line[2048];
+	int ok = 0, bad = 0;
+
+	while (fgets(line, sizeof(line), stdin)) {
+		if (!strstr(line, "KEEP case="))
+			continue;
+		struct file_expect e;
+		if (expect_parse(line, &e) < 0) {
+			printf("FAIL: malformed KEEP line: %s", line);
+			bad++;
+			continue;
+		}
+		if (dir) {
+			const char *base = strrchr(e.path, '/');
+			char path[2 * sizeof(e.path)];
+			int n = snprintf(path, sizeof(path), "%s/%s", dir,
+					 base ? base + 1 : e.path);
+			if (n < 0 || (size_t)n >= sizeof(e.path)) {
+				printf("FAIL [%s]: %s is too long under %s\n",
+				       e.name, e.path, dir);
+				bad++;
+				continue;
+			}
+			memcpy(e.path, path, (size_t)n + 1);
+		}
+		if (expect_check(&e)) {
+			bad++;
+		} else {
+			printf("OK [%s] %s\n", e.name, e.path);
+			ok++;
+		}
+	}
+	printf("=== KEPT: %d ok, %d failed ===\n", ok, bad);
+	return (bad || !ok) ? 1 : 0;
+}
+
 static int run_cow_in_pmd_test(const char *name, const char *dir,
 			       unsigned int cow_page_idx, int map_twin_pmd)
 {
@@ -257,9 +511,12 @@ static int run_cow_in_pmd_test(const char *name, const char *dir,
 	close(fd1);
 	close(fd2);
 
-	if (!failed)
-		printf("PASS [%s]\n", name);
-	return failed;
+	struct file_expect ex[2];
+	expect_init(&ex[0], name, p1, PMD_SZ, salt);
+	expect_write(&ex[0], cow_off, 1, new_val);
+	expect_init(&ex[1], name, p2, PMD_SZ, salt);
+	failed = settle_files(failed, 1, ex, 2);
+	return case_result(name, failed);
 }
 
 static int run_cow_pmd_multi_writes_test(const char *dir)
@@ -342,9 +599,15 @@ static int run_cow_pmd_multi_writes_test(const char *dir)
 	munmap((void *)v1, PMD_SZ);
 	close(fd1);
 	close(fd2);
-	if (!failed)
-		printf("PASS [cow_pmd_multi_writes]\n");
-	return failed;
+
+	struct file_expect ex[2];
+	expect_init(&ex[0], "cow_pmd_multi_writes", p1, PMD_SZ, salt);
+	for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++)
+		expect_write(&ex[0], (size_t)targets[i] * PAGE_SZ, 1,
+			     (uint8_t)(expected_byte(targets[i], salt) ^ 0xffU));
+	expect_init(&ex[1], "cow_pmd_multi_writes", p2, PMD_SZ, salt);
+	failed = settle_files(failed, 1, ex, 2);
+	return case_result("cow_pmd_multi_writes", failed);
 }
 
 struct reader_ctx {
@@ -458,14 +721,17 @@ static int run_cow_pmd_concurrent_test(const char *dir)
 		munmap((void *)v1, PMD_SZ);
 		close(fd1);
 		close(fd2);
-		unlink(p1);
-		unlink(p2);
+
+		struct file_expect ex[2];
+		expect_init(&ex[0], "cow_pmd_concurrent", p1, PMD_SZ, salt);
+		expect_write(&ex[0], (size_t)pg * PAGE_SZ, 1,
+			     (uint8_t)(expected_byte(pg, salt) ^ 0xffU));
+		expect_init(&ex[1], "cow_pmd_concurrent", p2, PMD_SZ, salt);
+		failed = settle_files(failed, r == rounds - 1, ex, 2);
 	}
 
 	printf("[cow_pmd_concurrent] rounds=%d total_reads=%ld\n", rounds, total_reads);
-	if (!failed)
-		printf("PASS [cow_pmd_concurrent]\n");
-	return failed;
+	return case_result("cow_pmd_concurrent", failed);
 }
 
 static int run_shared_read_pingpong_test(const char *dir)
@@ -513,12 +779,16 @@ static int run_shared_read_pingpong_test(const char *dir)
 	close(fd1);
 	close(fd2);
 
+	int failed = 0;
 	if (before_kb < 2048 || after_kb < 2048 || faults > 2) {
 		printf("FAIL [pingpong]: PMD dropped or read ping-pong detected\n");
-		return 1;
+		failed = 1;
 	}
-	printf("PASS [pingpong]\n");
-	return 0;
+	struct file_expect ex[2];
+	expect_init(&ex[0], "pingpong", p1, PMD_SZ, 0x33);
+	expect_init(&ex[1], "pingpong", p2, PMD_SZ, 0x33);
+	failed = settle_files(failed, 1, ex, 2);
+	return case_result("pingpong", failed);
 }
 
 static int run_non_cow_write_in_pmd_test(const char *dir)
@@ -550,12 +820,16 @@ static int run_non_cow_write_in_pmd_test(const char *dir)
 	munmap((void *)v1, PMD_SZ);
 	close(fd);
 
+	int failed = 0;
 	if (!ok) {
 		printf("FAIL [noncow_write]\n");
-		return 1;
+		failed = 1;
 	}
-	printf("PASS [noncow_write]\n");
-	return 0;
+	struct file_expect ex;
+	expect_init(&ex, "noncow_write", p1, PMD_SZ, 0x77);
+	expect_write(&ex, PAGE_SZ, 1, 0xee);
+	failed = settle_files(failed, 1, &ex, 1);
+	return case_result("noncow_write", failed);
 }
 
 static int write_sysfs_str(const char *path, const char *val)
@@ -733,8 +1007,13 @@ static int run_cow_pmd_failslab_writers_test(const char *dir)
 		munmap((void *)v1, PMD_SZ);
 		close(fd1);
 		close(fd2);
-		unlink(p1);
-		unlink(p2);
+
+		struct file_expect ex[2];
+		expect_init(&ex[0], "cow_pmd_failslab_writers", p1, PMD_SZ, salt);
+		expect_write(&ex[0], (size_t)pg * PAGE_SZ + 0, 1, val_a);
+		expect_write(&ex[0], (size_t)pg * PAGE_SZ + 16, 1, val_b);
+		expect_init(&ex[1], "cow_pmd_failslab_writers", p2, PMD_SZ, salt);
+		failed = settle_files(failed, r == rounds - 1, ex, 2);
 	}
 
 	long injected = 0;
@@ -753,9 +1032,7 @@ static int run_cow_pmd_failslab_writers_test(const char *dir)
 
 	printf("[cow_pmd_failslab_writers] rounds=%d failslab=%s injected=%ld\n",
 	       rounds, have_failslab ? "on" : "off", injected);
-	if (!failed)
-		printf("PASS [cow_pmd_failslab_writers]\n");
-	return failed;
+	return case_result("cow_pmd_failslab_writers", failed);
 }
 
 static int have_failslab_support(void)
@@ -967,8 +1244,12 @@ static int run_cow_pmd_pmd_contender_test(const char *dir)
 		munmap((void *)v1, PMD_SZ);
 		close(fd1);
 		close(fd2);
-		unlink(p1);
-		unlink(p2);
+
+		struct file_expect ex[2];
+		expect_init(&ex[0], "cow_pmd_pmd_contender", p1, PMD_SZ, salt);
+		expect_write(&ex[0], (size_t)pg * PAGE_SZ, 1, new_val);
+		expect_init(&ex[1], "cow_pmd_pmd_contender", p2, PMD_SZ, salt);
+		failed = settle_files(failed, r == rounds - 1, ex, 2);
 	}
 
 	long injected = 0;
@@ -985,9 +1266,7 @@ static int run_cow_pmd_pmd_contender_test(const char *dir)
 
 	printf("[cow_pmd_pmd_contender] rounds=%d contender_faults=%ld max_ms=%.1f injected=%ld\n",
 	       rounds, total_faults, max_ms, injected);
-	if (!failed)
-		printf("PASS [cow_pmd_pmd_contender]\n");
-	return failed;
+	return case_result("cow_pmd_pmd_contender", failed);
 }
 
 struct pwrite_ctx {
@@ -1157,8 +1436,13 @@ static int run_cow_pmd_concurrent_write2_test(const char *dir)
 		munmap((void *)v1, PMD_SZ);
 		close(fd1);
 		close(fd2);
-		unlink(p1);
-		unlink(p2);
+
+		struct file_expect ex[2];
+		expect_init(&ex[0], "cow_pmd_concurrent_write2", p1, PMD_SZ, salt);
+		expect_write(&ex[0], (size_t)pg * PAGE_SZ, 1, val_m);
+		expect_write(&ex[0], pw.off, pw.len, val_w);
+		expect_init(&ex[1], "cow_pmd_concurrent_write2", p2, PMD_SZ, salt);
+		failed = settle_files(failed, r == rounds - 1, ex, 2);
 	}
 
 	long injected = 0;
@@ -1175,9 +1459,7 @@ static int run_cow_pmd_concurrent_write2_test(const char *dir)
 
 	printf("[cow_pmd_concurrent_write2] rounds=%d failslab=%s injected=%ld\n",
 	       rounds, have_fs ? "on" : "off", injected);
-	if (!failed)
-		printf("PASS [cow_pmd_concurrent_write2]\n");
-	return failed;
+	return case_result("cow_pmd_concurrent_write2", failed);
 }
 
 static int run_cow_pmd_edge_offsets_and_hi_pmd_test(const char *dir)
@@ -1241,8 +1523,14 @@ static int run_cow_pmd_edge_offsets_and_hi_pmd_test(const char *dir)
 		munmap((void *)v1, PMD_SZ);
 		close(fd1);
 		close(fd2);
-		unlink(p1);
-		unlink(p2);
+
+		struct file_expect ex[2];
+		expect_init(&ex[0], "cow_pmd_edge_hi", p1, PMD_SZ, salt);
+		expect_write(&ex[0], (size_t)pg * PAGE_SZ, 1, new_val);
+		expect_init(&ex[1], "cow_pmd_edge_hi", p2, PMD_SZ, salt);
+		failed = settle_files(failed,
+				      i == sizeof(lo_offsets) / sizeof(lo_offsets[0]) - 1,
+				      ex, 2);
 	}
 
 	/* Part B: 4 MiB file downgrading 2nd PMD [512..1023] while 1st PMD [0..511] stays intact */
@@ -1311,8 +1599,15 @@ static int run_cow_pmd_edge_offsets_and_hi_pmd_test(const char *dir)
 			munmap((void *)v1, len4m);
 			close(fd1);
 			close(fd2);
-			unlink(p1);
-			unlink(p2);
+
+			struct file_expect ex[2];
+			expect_init(&ex[0], "cow_pmd_edge_hi", p1, len4m, salt);
+			expect_write(&ex[0], (size_t)pg * PAGE_SZ, 1, new_val);
+			expect_init(&ex[1], "cow_pmd_edge_hi", p2, len4m, salt);
+			failed = settle_files(failed,
+					      i == sizeof(hi_offsets) / sizeof(hi_offsets[0]) - 1 &&
+					      fault_lo == 0,
+					      ex, 2);
 		}
 	}
 
@@ -1329,9 +1624,7 @@ static int run_cow_pmd_edge_offsets_and_hi_pmd_test(const char *dir)
 
 	printf("[cow_pmd_edge_hi] lo_cases=7 hi_cases=10 failslab=%s injected=%ld\n",
 	       have_fs ? "on" : "off", injected);
-	if (!failed)
-		printf("PASS [cow_pmd_edge_hi]\n");
-	return failed;
+	return case_result("cow_pmd_edge_hi", failed);
 }
 
 static int run_cow_pmd_fatal_oom_rollback_test(const char *dir)
@@ -1463,14 +1756,18 @@ static int run_cow_pmd_fatal_oom_rollback_test(const char *dir)
 		munmap((void *)v1, PMD_SZ);
 		close(fd1);
 		close(fd2);
-		unlink(p1);
-		unlink(p2);
+
+		struct file_expect ex[2];
+		expect_init(&ex[0], "cow_pmd_fatal_oom_rollback", p1, PMD_SZ, salt);
+		expect_write(&ex[0], (size_t)pg * PAGE_SZ, 1, new_val);
+		expect_init(&ex[1], "cow_pmd_fatal_oom_rollback", p2, PMD_SZ, salt);
+		failed = settle_files(failed,
+				      i == sizeof(offsets) / sizeof(offsets[0]) - 1,
+				      ex, 2);
 	}
 
 	printf("[cow_pmd_fatal_oom_rollback] cases=4 total_injected=%ld\n", total_injected);
-	if (!failed)
-		printf("PASS [cow_pmd_fatal_oom_rollback]\n");
-	return failed;
+	return case_result("cow_pmd_fatal_oom_rollback", failed);
 }
 
 static int have_fail_page_alloc_support(void)
@@ -1693,8 +1990,13 @@ static int run_cow_pte_oom_stale_entry_test(const char *dir)
 		fsync(fd1);
 		close(fd1);
 		close(fd2);
-		unlink(p1);
-		unlink(p2);
+
+		/* The retry write above stores new_val whether or not the OOM hit. */
+		struct file_expect ex[2];
+		expect_init(&ex[0], "cow_pte_oom_stale_entry", p1, PMD_SZ, salt);
+		expect_write(&ex[0], (size_t)pg * PAGE_SZ, 1, new_val);
+		expect_init(&ex[1], "cow_pte_oom_stale_entry", p2, PMD_SZ, salt);
+		failed = settle_files(failed, mode == 1 && sp == 3, ex, 2);
 		}
 	}
 
@@ -1705,9 +2007,7 @@ static int run_cow_pte_oom_stale_entry_test(const char *dir)
 	}
 	printf("[cow_pte_oom_stale_entry] modes=2 spaces=0..3 oom_hits=%ld total_injected=%ld\n",
 	       oom_hits, total_injected);
-	if (!failed)
-		printf("PASS [cow_pte_oom_stale_entry]\n");
-	return failed;
+	return case_result("cow_pte_oom_stale_entry", failed);
 }
 
 struct delay_writer_ctx {
@@ -1824,16 +2124,32 @@ static int run_cow_write2_invalidate_race_test(const char *dir)
 			munmap((void *)v2, PMD_SZ);
 		}
 
+		/*
+		 * The mmap write races pwrite(2) over the same byte, so either
+		 * value may be last; anything else is a lost or torn write.
+		 */
+		uint8_t raced = 0;
+		if (!failed &&
+		    (pread(fd1, &raced, 1, pw.off) != 1 ||
+		     (raced != pw.val && raced != mw.val))) {
+			printf("FAIL [cow_write2_invalidate_race]: round %d raced byte 0x%02x (exp 0x%02x or 0x%02x)\n",
+			       r, raced, pw.val, mw.val);
+			failed = 1;
+		}
+
 		close(fd1);
 		close(fd2);
-		unlink(p1);
-		unlink(p2);
+
+		struct file_expect ex[2];
+		expect_init(&ex[0], "cow_write2_invalidate_race", p1, PMD_SZ, salt);
+		expect_write(&ex[0], pw.off, pw.len, pw.val);
+		expect_write(&ex[0], pw.off, 1, raced);
+		expect_init(&ex[1], "cow_write2_invalidate_race", p2, PMD_SZ, salt);
+		failed = settle_files(failed, r == rounds - 1, ex, 2);
 	}
 
 	printf("[cow_write2_invalidate_race] rounds=%d sigbus=%d\n", rounds, total_sigbus);
-	if (!failed)
-		printf("PASS [cow_write2_invalidate_race]\n");
-	return failed;
+	return case_result("cow_write2_invalidate_race", failed);
 }
 
 /*
@@ -1960,7 +2276,13 @@ static int run_cow_pte_oom_dirty_old_entry_test(const char *dir)
 
 		munmap((void *)v1, PAGE_SZ);
 		close(fd);
-		unlink(p1);
+
+		/* Which value is current depends on whether the OOM hit. */
+		struct file_expect ex;
+		expect_init(&ex, "cow_pte_oom_dirty_old_entry", p1, PMD_SZ, salt);
+		expect_write(&ex, (size_t)pg * PAGE_SZ, 1,
+			     fault_failed ? val_dirty : val_new);
+		failed = settle_files(failed, sp == 3, &ex, 1);
 	}
 
 	if (!failed && oom_hits < 2) {
@@ -1969,9 +2291,7 @@ static int run_cow_pte_oom_dirty_old_entry_test(const char *dir)
 	}
 	printf("[cow_pte_oom_dirty_old_entry] spaces=0..3 oom_hits=%ld total_injected=%ld\n",
 	       oom_hits, total_injected);
-	if (!failed)
-		printf("PASS [cow_pte_oom_dirty_old_entry]\n");
-	return failed;
+	return case_result("cow_pte_oom_dirty_old_entry", failed);
 }
 
 struct fsync_ctx {
@@ -2085,7 +2405,15 @@ static int run_dirty_pmd_always_cow_test(const char *dir)
 
 			munmap((void *)v1, PMD_SZ);
 			close(fd);
-			unlink(p1);
+
+			struct file_expect ex;
+			expect_init(&ex, "dirty_pmd_always_cow", p1, PMD_SZ, salt);
+			expect_write(&ex, 0, 1, pmd_val);
+			expect_write(&ex, (size_t)pg * PAGE_SZ, 1, pte_val);
+			failed = settle_files(failed,
+					      i == sizeof(offsets) / sizeof(offsets[0]) - 1 &&
+					      with_fsync == 1,
+					      &ex, 1);
 		}
 	}
 
@@ -2095,26 +2423,31 @@ static int run_dirty_pmd_always_cow_test(const char *dir)
 		injected = (rem >= 0) ? (start_times - rem) : -1;
 		disable_failslab();
 		if (injected <= 0) {
-			printf("FAIL [dirty_pmd_always_cow]: failslab injected=%ld (expected >0)\n",
-			       injected);
+			/*
+			 * These files are not reflinked, so only always_cow
+			 * makes the 4K write a CoW that splits the PMD entry.
+			 * XFS latches always_cow at mount time.
+			 */
+			printf("FAIL [dirty_pmd_always_cow]: failslab injected=%ld (expected >0); was %s mounted after setting /sys/fs/xfs/debug/always_cow=1?\n",
+			       injected, dir);
 			failed = 1;
 		}
 	}
 
 	printf("[dirty_pmd_always_cow] cases=8 fsyncs=%ld failslab=%s injected=%ld\n",
 	       total_syncs, have_fs ? "on" : "off", injected);
-	if (!failed)
-		printf("PASS [dirty_pmd_always_cow]\n");
-	return failed;
+	return case_result("dirty_pmd_always_cow", failed);
 }
 
 int main(int argc, char **argv)
 {
 	const char *dir = "/mnt";
+	int dir_given = 0;
 	int run_both_mapped = 0;
 	int only_dirty_pmd = 0;
 	int only_both_mapped = 0;
 	int only_invrace = 0;
+	int check_kept = 0;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--both-mapped") == 0)
 			run_both_mapped = 1;
@@ -2124,9 +2457,22 @@ int main(int argc, char **argv)
 			only_both_mapped = 1;
 		else if (strcmp(argv[i], "--only-invrace") == 0)
 			only_invrace = 1;
-		else
+		else if (strcmp(argv[i], "--keep") == 0)
+			g_keep = 1;
+		else if (strcmp(argv[i], "--check-kept") == 0)
+			check_kept = 1;
+		else if (strncmp(argv[i], "--", 2) == 0) {
+			fprintf(stderr, "usage: %s [--both-mapped|--dirty-pmd|--only-both-mapped|--only-invrace] [--keep] [DIR]\n"
+				"       %s --check-kept [DIR] < KEEP-lines\n",
+				argv[0], argv[0]);
+			return 2;
+		} else {
 			dir = argv[i];
+			dir_given = 1;
+		}
 	}
+	if (check_kept)
+		return run_check_kept(dir_given ? dir : NULL);
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));

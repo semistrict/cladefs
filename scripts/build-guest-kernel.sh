@@ -112,12 +112,14 @@ if [[ $arch == x86_64 && ${CLADEFS_GUEST_KERNEL_PROFILE:-} == 1 ]]; then
         --enable UNWINDER_FRAME_POINTER
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_DEBUG=1, a kernel that checks its locking (lockdep, sleeping in
-# atomic context) and, with KCSAN, its data races, and supports fault injection through debugfs.
+# atomic context) and, with KCSAN, its data races, and supports fault injection through debugfs,
+# and XFS's own checks and debug knobs (XFS_DEBUG: always_cow, which dax-disk-xfs-cow sets).
 if [[ ${CLADEFS_GUEST_KERNEL_DEBUG:-} == 1 ]]; then
     "$src/scripts/config" --file "$src/.config" --enable DEBUG_KERNEL --enable PROVE_LOCKING \
         --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_LIST --enable KCSAN --enable DEBUG_FS \
         --enable FAULT_INJECTION --enable FAILSLAB --enable FAIL_PAGE_ALLOC \
-        --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER
+        --enable FAULT_INJECTION_DEBUG_FS --enable FAULT_INJECTION_STACKTRACE_FILTER \
+        --enable XFS_DEBUG
 fi
 # cladefs: with CLADEFS_GUEST_KERNEL_KASAN=1, a kernel that checks its memory accesses (KASAN, and
 # KFENCE's sampled checks), its undefined behaviour (UBSAN: out-of-bounds indices, shifts, bools
@@ -144,7 +146,7 @@ if [[ ${CLADEFS_GUEST_KERNEL_LOCK_STAT:-} == 1 ]]; then
 fi
 if [[ ${CLADEFS_GUEST_KERNEL_DEBUG:-} == 1 ]]; then
     for option in PROVE_LOCKING DEBUG_ATOMIC_SLEEP KCSAN FAILSLAB FAIL_PAGE_ALLOC \
-        FAULT_INJECTION_DEBUG_FS FAULT_INJECTION_STACKTRACE_FILTER; do
+        FAULT_INJECTION_DEBUG_FS FAULT_INJECTION_STACKTRACE_FILTER XFS_DEBUG; do
         grep -q "^CONFIG_$option=y" "$src/.config" ||
             { echo "the debug kernel has no CONFIG_$option" >&2; exit 1; }
     done
