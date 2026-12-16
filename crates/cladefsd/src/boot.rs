@@ -52,8 +52,7 @@ async fn open_volume(
 
 /// Retires the legacy ring a disk that isn't durable may hold, once the bucket holds every
 /// commit in it, as [`open_volume`] does a durable disk's, without making the disk a volume
-/// (board 18528). Its `wal.lock` is let go after: the disk's root, locked for the daemon's life
-/// (`disks::own`), keeps the builds that wrote rings off it.
+/// (board 18528). The daemon keeps the ring, and so its `wal.lock`, in `Daemon::legacy_rings`.
 async fn retire_legacy(daemon: &Arc<Daemon>, legacy: &std::path::Path) -> anyhow::Result<()> {
     let Some(ring) = local_cell::wal_volume::LegacyRing::lock(legacy).await? else {
         return Ok(());
@@ -61,8 +60,10 @@ async fn retire_legacy(daemon: &Arc<Daemon>, legacy: &std::path::Path) -> anyhow
     tokio::select! {
         biased;
         _ = crate::drain::started(daemon) => anyhow::bail!("draining during legacy WAL check"),
-        retired = ring.verify_and_retire(legacy_bucket(daemon)) => retired,
+        retired = ring.verify_and_retire(legacy_bucket(daemon)) => retired?,
     }
+    daemon.legacy_rings.lock().unwrap().push(ring);
+    Ok(())
 }
 
 fn legacy_bucket(

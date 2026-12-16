@@ -4013,15 +4013,17 @@ async fn scratch_disk_with_a_drained_legacy_wal_serves() {
         })
         .await
         .unwrap();
-    let (left, volume) = handle
+    let (left, volume, locked) = handle
         .get_node(node.id())
         .unwrap()
         .spawn(async move {
             host_fs::may_block(|| {
+                let lock = host_fs::File::open(legacy.join("wal.lock")).unwrap();
                 (
                     ["wal.sb".to_owned(), segment_filename(4)]
                         .map(|name| host_fs::exists(legacy.join(name)).unwrap()),
                     host_fs::exists(root.join("volume.sb")).unwrap(),
+                    host_fs::Flock::try_lock(lock).map(drop).map_err(|err| err.kind()),
                 )
             })
         })
@@ -4029,6 +4031,12 @@ async fn scratch_disk_with_a_drained_legacy_wal_serves() {
         .unwrap();
     assert_eq!(left, [true, true], "a ring with no batch is left as it is");
     assert!(!volume, "a disk that isn't durable never becomes a volume");
+    // An older build, whose `[wal].dir` could name this ring, must not write to it meanwhile.
+    assert_eq!(
+        locked,
+        Err(std::io::ErrorKind::WouldBlock),
+        "the daemon holds wal.lock while it runs"
+    );
 }
 
 /// Board 17272: By default (`detach_idle_secs` unset), an open writable `Fsync::Wal` cell
