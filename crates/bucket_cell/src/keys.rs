@@ -192,6 +192,12 @@ struct RingState {
     revocation: Revocation,
 }
 
+impl RingState {
+    fn encryption_key(&self, id: KeyId) -> Option<Arc<Secret>> {
+        self.unwritten.as_ref().or_else(|| self.deks.get(&id)).cloned()
+    }
+}
+
 /// What a reader of a cell's objects holds: the DEKs of its cell and its ancestors, by which
 /// they are; and the key its writer encrypts new objects under, its cell's newest, if it writes.
 /// Holding any key, it refuses every object authenticated under a key it lacks ([`View`]). Empty
@@ -267,14 +273,8 @@ impl Ring {
         let id = state
             .encrypting
             .ok_or_else(|| Error::Kms("a reader's ring encrypts nothing".to_owned()))?;
-        if let Some(unwritten) = &state.unwritten {
-            return Ok((unwritten.clone(), id));
-        }
-        let dek = state
-            .deks
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| Error::Kms("key ring revoked".to_owned()))?;
+        let dek =
+            state.encryption_key(id).ok_or_else(|| Error::Kms("key ring revoked".to_owned()))?;
         Ok((dek, id))
     }
 
@@ -283,10 +283,7 @@ impl Ring {
     pub fn encrypting(&self) -> (Arc<Secret>, KeyId) {
         let state = self.state.read().unwrap();
         let id = state.encrypting.expect("a writer's ring, which encrypts");
-        if let Some(unwritten) = &state.unwritten {
-            return (unwritten.clone(), id);
-        }
-        (state.deks.get(&id).expect("a ring holds the key it encrypts under").clone(), id)
+        (state.encryption_key(id).expect("a ring holds the key it encrypts under"), id)
     }
 
     /// cladefs: the DEK of `cell`'s it holds of the newest generation, and which it is, if it holds

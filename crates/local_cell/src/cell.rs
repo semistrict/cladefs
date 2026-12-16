@@ -438,22 +438,7 @@ struct Pending<F> {
 /// userspace `PageCache` (`crate::pages`), which leaves pages dirty on write-back failure instead
 /// of discarding them like the Linux page cache.
 pub(crate) fn is_transient_os_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::StorageFull {
-        return true;
-    }
-    matches!(
-        err.raw_os_error(),
-        Some(
-            libc::ENOSPC
-                | libc::EDQUOT
-                | libc::EMFILE
-                | libc::ENFILE
-                | libc::ENOMEM
-                | libc::ENOBUFS
-                | libc::EAGAIN
-                | libc::EIO
-        )
-    )
+    err.kind() == io::ErrorKind::StorageFull || host_fs::transient_errno(err, true)
 }
 
 /// cladefs: whether any `io::Error` in `error`'s chain is a transient host resource or I/O
