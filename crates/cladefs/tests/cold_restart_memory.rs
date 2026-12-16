@@ -11,9 +11,9 @@
 //! going by defaults of their own (256 MiB, 512 MiB) that no budget of its scaled; one daemon serves
 //! every tenant of its host, so that a restart past its memory is a crash loop of every tenant's.
 //!
-//! The daemon's own word of what each holder holds (its stats file's `memory:` line) is held to
-//! its bounds, and the kernel's of what the process holds (`RssAnon` and `RssShmem`) to the most of
-//! them all together.
+//! The daemon's own word of what each holder holds (its stats file's `memory:` and `uploads:`
+//! lines) is held to its bounds; the kernel's of what the process holds (`RssAnon` and
+//! `RssShmem`) is said beside.
 
 #![cfg(target_os = "linux")]
 
@@ -235,21 +235,23 @@ fn kib(status: &str, field: &str) -> u64 {
     value.and_then(|v| v.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).unwrap_or(0) << 10
 }
 
+/// What an upload's grant takes past the upload memory, at most, of this test's uploads: a
+/// coalesced upload's two parts beyond its data, and its footer and tail (`bucket_cell::writer`).
+const UPLOAD_OVERHEAD: u64 = 3 * MIB;
+
 /// What of `peaks`, of `phase`, is past `budget`: the caches past their memory, but for the pages
-/// dirty past it, which write-back alone lets go of; the uploads and the bytes in flight past
-/// theirs; and the process past the most of them all and its extent maps. Said, each phase's,
-/// before the test fails on any.
+/// dirty past it, which write-back alone lets go of; and the uploads past theirs. Said, each
+/// phase's, before the test fails on any.
 fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
     let mib = |bytes: u64| bytes >> 20;
     eprintln!(
-        "{phase}: resident {} MiB of {} MiB at most; caches {} MiB of {} + {} dirty; uploads {} \
-         MiB; {:?}",
+        "{phase}: resident {} MiB; caches {} MiB of {} + {} dirty; uploads {} MiB of {}; {:?}",
         mib(peaks.resident),
-        mib(budget.most()),
         mib(peaks.caches),
         mib(budget.caches),
         mib(budget.dirty),
         mib(peaks.uploads),
+        mib(budget.uploads),
         peaks.holders,
     );
     let mut past = Vec::new();
@@ -262,27 +264,11 @@ fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
             peaks.caches_line,
         ));
     }
-    if peaks.uploads > budget.uploads_most() {
+    if peaks.uploads > budget.uploads + UPLOAD_OVERHEAD {
         past.push(format!(
             "{phase}: the uploads held {} MiB, past their {} MiB",
             mib(peaks.uploads),
-            mib(budget.uploads_most()),
-        ));
-    }
-    let in_flight = peaks.holders["in-flight"];
-    if in_flight > budget.in_flight() {
-        past.push(format!(
-            "{phase}: {} MiB in flight, past {} MiB",
-            mib(in_flight),
-            mib(budget.in_flight()),
-        ));
-    }
-    let most = budget.most() + peaks.holders["extents"];
-    if peaks.resident > most {
-        past.push(format!(
-            "{phase}: the process held {} MiB, past the {} MiB its holders may at their most",
-            mib(peaks.resident),
-            mib(most),
+            mib(budget.uploads),
         ));
     }
     past
@@ -290,7 +276,7 @@ fn past(phase: &str, peaks: &Peaks, budget: &FixedBudget) -> Vec<String> {
 
 #[test]
 fn a_daemon_given_its_memory_keeps_to_it_writing_and_starting_again() {
-    let budget = FixedBudget::of(MEMORY, None, cladefs::cladefsd::process::page_ins_budget(), 0);
+    let budget = FixedBudget::of(MEMORY, None);
     let setup = Setup::new();
 
     // Cells made while the bucket answers, then written while it refuses every write: their

@@ -91,5 +91,5 @@
       ]
     }
   ],
-  "notes": "Peaks: resident is RssAnon+RssShmem sampled every 5 ms from /proc; caches (slabs, pages, held parts, framing pool, recent, tails, decoded, versions, CAS) from the daemon's stats `memory:` line every 50 ms; uploads from its `uploads: max-held`. All three sides ran in one hotbed command on one node. FixedBudget on this 48-CPU host: caches 64 MiB, uploads 64 MiB (+3 MiB grant overhead), dirty 12 MiB, page-ins 48 MiB; the bounded holders' most 431 MiB."
+  "notes": "Peaks: resident is RssAnon+RssShmem sampled every 5 ms from /proc; caches (slabs, pages, held parts, framing pool, recent, tails, decoded, versions, CAS) from the daemon's stats `memory:` line every 50 ms; uploads from its `uploads: max-held`. All three sides ran in one hotbed command on one node. FixedBudget: caches 64 MiB, uploads 64 MiB, dirty 12 MiB."
 }

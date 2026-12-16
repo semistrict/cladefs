@@ -16,10 +16,7 @@
 //! budget counts (TASK-317's per-try copy of each upload), what the allocator kept of what was
 //! freed (TASK-317's glibc arenas), a leak. Each sample is weighed against the budget as of then,
 //! [`over-budget`](Sample::over_budget) counting those past it; a soak's or a test's assertion that
-//! none were is what holds the daemon to its design. cladefs: a daemon given its memory
-//! (`[memory].bytes`) holds its caches within it and its work within bounds scaled to it
-//! (`super::governor::FixedBudget`, board 17698): its anonymous memory's budget is then what its
-//! shared memory leaves of the most those hold together.
+//! none were is what holds the daemon to its design.
 
 use crate::Daemon;
 use std::sync::Mutex;
@@ -208,13 +205,7 @@ pub(super) fn sample_on(daemon: &Daemon) -> Sample {
     let (anon, shmem) = resident();
     let mut state = daemon.process.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let parts = budget(daemon, &mut state);
-    // cladefs: given its memory, the daemon's anonymous memory is what its shared memory leaves of
-    // the most its bounded holders hold (`crate::governor::FixedBudget`, board 17698), and its
-    // cells' maps of their extents, which grow with its cells, not its memory.
-    let budget = match crate::governor::fixed_on(daemon) {
-        Some(fixed) => fixed.most().saturating_add(parts.extents).saturating_sub(shmem),
-        None => parts.total(),
-    };
+    let budget = parts.total();
     let last = state.sample;
     let over = anon.saturating_sub(budget);
     state.sample = Sample {
