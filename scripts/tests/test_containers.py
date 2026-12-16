@@ -12,13 +12,15 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
 from script import SCRIPTS
 
 FAKE = Path(__file__).resolve().parent / "fake_container_engine.py"
+# healthy_container's HEALTHY_WITHIN when unset: a test that waits half of it waited for something
+# other than what it set, whatever the host's load.
+DEFAULT_WITHIN = 120
 
 
 class HealthyContainer(unittest.TestCase):
@@ -33,7 +35,7 @@ class HealthyContainer(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
-    def start(self, events, within=5):
+    def start(self, events, within=DEFAULT_WITHIN):
         """healthy_container's status, output and error, the engine's health events `events`."""
         (self.state / "events").write_text("".join(f"{event}\n" for event in events))
         script = (
@@ -42,14 +44,21 @@ class HealthyContainer(unittest.TestCase):
             f"-p 127.0.0.1:1234:9000 the-image serve"
         )
         env = dict(os.environ, FAKE_ENGINE=str(self.state), HEALTHY_WITHIN=str(within))
-        began = time.monotonic()
-        done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env,
-                              timeout=60)
-        self.took = time.monotonic() - began
+        try:
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env,
+                                  timeout=DEFAULT_WITHIN / 2)
+        except subprocess.TimeoutExpired:
+            self.fail(f"healthy_container waited past {DEFAULT_WITHIN / 2} s, its HEALTHY_WITHIN "
+                      f"{within} s or the healthy event not ending its wait")
         return done.returncode, done.stdout, done.stderr
 
     def calls(self):
         return (self.state / "calls").read_text().splitlines()
+
+    def began(self, command):
+        """When the engine's call `command` began, on the system's monotonic clock."""
+        times = (self.state / "times").read_text().splitlines()
+        return next(float(at) for name, at in map(str.split, times) if name == command)
 
     def test_a_container_is_ready_once_its_engine_says_it_is_healthy(self):
         status = self.start(["health_status: starting", "health_status: unhealthy",
@@ -61,14 +70,18 @@ class HealthyContainer(unittest.TestCase):
                               "the-image serve")
         self.assertRegex(events, r"^events --since \d+ --filter container=container-1 "
                                  r"--filter event=health_status --format \{\{\.Action\}\}$")
-        self.assertLess(self.took, 5, "it waited past the healthy event")
 
     def test_a_container_never_healthy_fails_in_time_stopped(self):
         status = self.start(["health_status: starting", "health_status: unhealthy"], within=1)
         self.assertEqual(status, (1, "", "container container-1 didn't say it was healthy within "
                                          "1 s:\nthe server's log\n"))
         self.assertEqual(self.calls()[-2:], ["logs container-1", "stop container-1"])
-        self.assertLess(self.took, 5)
+        # Its wait, from the engine's first event to its asking for the log, is HEALTHY_WITHIN's:
+        # not shorter, and nowhere near the default. The engine's start-ups around it are the
+        # host's load, which no bound here measures.
+        waited = self.began("logs") - self.began("events")
+        self.assertGreaterEqual(waited, 1, "it gave up before HEALTHY_WITHIN")
+        self.assertLess(waited, DEFAULT_WITHIN / 2, "it waited out the default, not HEALTHY_WITHIN")
 
     def test_the_servers_scripts_wait_for_their_health_and_probe_nothing(self):
         text = (SCRIPTS / "test-azurite.sh").read_text()
