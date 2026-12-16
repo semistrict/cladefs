@@ -398,7 +398,7 @@ impl Footprint {
     pub(crate) fn attach<D: Dir>(&self, dir: &D) -> io::Result<()> {
         let mut opened = self.opened.lock().unwrap();
         if opened.openings == 0 {
-            fail::fail_point!("footprint::inventory", |_| Err(io::Error::other("inventory")));
+            fail::fail_point!("footprint::attach", |_| Err(io::Error::other("attach")));
             let found = dir.entries()?;
             let (files, dirs) = self.found(found);
             opened.files = files;
@@ -1053,8 +1053,8 @@ pub fn charged_on<G>(
     let id = pinned.id;
     let canonical = host_fs::canonicalize(path)?;
     fail::fail_point!("footprint::sampled");
-    let checked = |charge| {
-        if crate::host_dir_inode(path)? == Some(id) { Ok(charge) } else { Err(missing()) }
+    let check = || {
+        if crate::host_dir_inode(path)? == Some(id) { Ok(()) } else { Err(missing()) }
     };
     let entry =
         host.footprints.ledger.lock().unwrap().as_ref().and_then(|ledger| ledger.get(&id).cloned());
@@ -1066,7 +1066,8 @@ pub fn charged_on<G>(
         {
             let charge = fp.charged();
             drop(opened);
-            return checked(charge);
+            check()?;
+            return Ok(charge);
         }
     }
     let _guard = hold(&canonical)?;
@@ -1076,10 +1077,25 @@ pub fn charged_on<G>(
     if disk.identity() != id {
         return Err(missing());
     }
-    let dir = crate::HostDir::on_host(host, disk, host.pages().clone())?;
-    let fp = dir.footprint().clone();
-    drop(dir);
-    checked(fp.charged())
+    let fp = disk.footprint_on(host)?;
+    let mut opened = fp.opened.lock().unwrap();
+    if opened.forgotten {
+        return Err(missing());
+    }
+    if !opened.inventoried {
+        // Only a cold sample needs a walk. Keep the path held and check its identity
+        // before publishing any totals. No opening, page cache or open-cell reserve.
+        fail::fail_point!("footprint::inventory", |_| Err(io::Error::other("inventory")));
+        check()?;
+        let entries = disk.entries()?;
+        check()?;
+        drop(fp.found(entries));
+        opened.inventoried = true;
+    }
+    let charge = fp.charged();
+    drop(opened);
+    check()?;
+    Ok(charge)
 }
 
 /// Counts the footprint of each cell in `dir` on `host` not counted yet, at any depth: one listing

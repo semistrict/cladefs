@@ -457,6 +457,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     // A closed workspace keeps its charge. Even a directory inventory would walk all
     // its segments, and StatCell would also reopen the cell (board 18086).
     fail::cfg("footprint::inventory", "return").unwrap();
+    fail::cfg("footprint::attach", "return").unwrap();
     let closed = usage(&mut host_b).unwrap();
     assert!(closed > 0);
     assert_eq!(usage(&mut host_b).unwrap(), closed);
@@ -495,7 +496,9 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     assert_eq!(cold_usage().unwrap_err().kind(), std::io::ErrorKind::NotFound);
     fail::remove("footprint::inventory");
     restore();
+    // Even the first inventory must leave the cell closed.
     let charge = cold_usage().unwrap();
+    fail::remove("footprint::attach");
     assert!(charge > 0);
     fail::cfg("footprint::inventory", "return").unwrap();
     assert_eq!(cold_usage().unwrap(), charge);

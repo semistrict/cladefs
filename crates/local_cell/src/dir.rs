@@ -348,7 +348,7 @@ impl HostDir {
         dir: DiskDir,
         cache: Arc<crate::pages::PageCache>,
     ) -> io::Result<Self> {
-        let footprint = crate::footprint::of_host_on(host, &dir.path, dir.id, &dir.disk)?;
+        let footprint = dir.footprint_on(host)?;
         Self::over(crate::CachedDir::over(dir, cache), footprint)
     }
 
@@ -389,6 +389,14 @@ impl DiskDir {
     /// The identity pinned by the open directory handle.
     pub(crate) fn identity(&self) -> DirId {
         self.id
+    }
+
+    /// Register this handle in the host's ledger without attaching a page cache.
+    pub(crate) fn footprint_on(
+        &self,
+        host: &crate::Host,
+    ) -> io::Result<Arc<crate::footprint::Footprint>> {
+        crate::footprint::of_host_on(host, &self.path, self.id, &self.disk)
     }
 
     /// The directory at `path` on `host`, which exists.
@@ -524,16 +532,6 @@ impl Dir for DiskDir {
 
     fn entries(&self) -> io::Result<Vec<DirFile>> {
         use host_fs::MetadataExt as _;
-        // Do not publish an inventory under the wrong inode if the path changed while
-        // waiting to attach or while walking it (board 18086).
-        let verify = || {
-            if crate::host_dir_inode(&self.path)? == Some(self.id) {
-                Ok(())
-            } else {
-                Err(io::Error::from(io::ErrorKind::NotFound))
-            }
-        };
-        verify()?;
         let mut found = Vec::new();
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {
@@ -554,7 +552,6 @@ impl Dir for DiskDir {
                 }
             }
         }
-        verify()?;
         Ok(found)
     }
 

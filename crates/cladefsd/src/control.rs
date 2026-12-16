@@ -2603,6 +2603,8 @@ impl Cladefsd for Control {
                         cells::stat_failed(&path, err)
                     }
                 };
+                // sync host_fs: cells::blocking runs this check and the synchronous
+                // footprint lookup together off the async worker.
                 if !host_fs::symlink_metadata(&path).map_err(failed)?.file_type().is_dir()
                     || local_cell::deleting_host(&path).map_err(failed)?
                     || local_cell::unmade_host_on(host, &path).map_err(failed)?
