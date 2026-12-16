@@ -64,7 +64,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use zerocopy::IntoBytes as _;
@@ -3307,6 +3307,61 @@ fn acknowledgements_of_operations_never_sent_let_their_vm_process_go() {
     assert!(comes_true(WAIT, || pages.iter().all(free)), "its pages kept once it was let go");
 }
 
+/// Board 17875: a tenant flooding its room for as long as a test looks at the room it leaves others.
+/// `count` of its connections each send a `WRITE`'s header claiming the most a payload holds and one
+/// byte of it; each the daemon ends, its payload's deadline past (`STALL` and its transfer time after
+/// its header), another replaces, until the flood is dropped. So the tenant holds all it may
+/// throughout, however slow the host, not only until its first payloads' deadlines.
+struct Flood {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Flood {
+    fn start(socket: &Path, count: u64) -> Self {
+        use std::io::Write as _;
+        let socket = socket.to_path_buf();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let open = |n| {
+                let mut stream = UnixStream::connect(&socket).unwrap();
+                let mut header = Header::new(WRITE, n);
+                header.len = MAX_PAYLOAD;
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&[1]).unwrap();
+                stream
+            };
+            let mut streams: Vec<_> = (1..=count).map(open).collect();
+            let mut next = count;
+            while !stopped.load(Ordering::Acquire) {
+                for stream in &mut streams {
+                    if hung_up(stream, Duration::ZERO) {
+                        next += 1;
+                        *stream = open(next);
+                    }
+                }
+                std::thread::park_timeout(Duration::from_millis(50));
+            }
+        });
+        Self { stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for Flood {
+    /// Ends the flood, its connections closed.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let Some(thread) = self.thread.take() else { return };
+        thread.thread().unpark();
+        let joined = thread.join();
+        // Unwinding already: the test's own failure is the one to report, not the flood's.
+        if !std::thread::panicking() {
+            joined.unwrap();
+        }
+    }
+}
+
 /// Board 17162. A tenant pacing payloads just inside the idle timeout must
 /// leave another tenant room immediately and eventually lose its reservations.
 #[test]
@@ -3332,6 +3387,8 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
         })
         .collect();
     assert!(comes_true(WAIT, || mallory.in_flight().held() >= 4 * MAX_PAYLOAD));
+    // Mallory floods on, past the paced wave's deadline, for as long as Alice's I/O takes.
+    let flood = Flood::start(&socket, 12);
     let pacing = std::thread::spawn(move || {
         let mut open = streams;
         let until = std::time::Instant::now() + WAIT;
@@ -3342,8 +3399,8 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
         open.len()
     });
 
-    // Alice's requests find room at once, while the first wave still holds its bytes: none of her
-    // takes waits, however slow the host (a bound of time here measured the host, board 17875).
+    // Alice's requests find room at once, Mallory holding all she may: none of her takes waits,
+    // however slow the host (a bound of time here measured the host, board 17875).
     let waited = alice.in_flight().waited();
     within(WAIT, move || {
         let client = CellClient::connect(&other, cells.join("data"), CELL_BYTES).unwrap();
@@ -3365,6 +3422,7 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
     })
     .expect("Alice's I/O finished");
     assert_eq!(alice.in_flight().waited(), waited, "Alice's I/O waited for room Mallory held");
+    drop(flood);
     assert!(mallory.in_flight().peak() <= 4 * MAX_PAYLOAD);
     assert_eq!(pacing.join().unwrap(), 0, "paced connections survived the deadline");
     assert!(comes_true(WAIT, || total.held() == 0));
@@ -3375,8 +3433,6 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
 /// I/O completes immediately without waiting for timeouts.
 #[test]
 fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
-    use std::io::Write as _;
-
     host();
     let dir = tempfile::tempdir().unwrap();
     let (_, msocket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
@@ -3385,20 +3441,8 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
     let total = crate::memory::total_in_flight_on(crate::Daemon::process());
     total.govern(8 * MAX_PAYLOAD);
 
-    let flood = |socket: &Path| -> Vec<UnixStream> {
-        (1..=6)
-            .map(|n| {
-                let mut stream = UnixStream::connect(socket).unwrap();
-                let mut header = Header::new(WRITE, n);
-                header.len = MAX_PAYLOAD;
-                stream.write_all(header.as_bytes()).unwrap();
-                stream.write_all(&[1]).unwrap();
-                stream
-            })
-            .collect()
-    };
-    let mstreams = flood(&msocket);
-    let estreams = flood(&esocket);
+    // Both flood for as long as Alice's I/O takes (board 17875).
+    let floods = [Flood::start(&msocket, 6), Flood::start(&esocket, 6)];
     // Mallory + Eve together must leave at least Alice's reserved share free in `total`.
     assert!(
         comes_true(WAIT, || mallory.in_flight().held() + eve.in_flight().held() >= 6 * MAX_PAYLOAD)
@@ -3425,8 +3469,7 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
         "Alice waited on two flooding tenants despite reserved in-flight share"
     );
 
-    drop(mstreams);
-    drop(estreams);
+    drop(floods);
     assert!(comes_true(WAIT, || total.held() == 0));
 }
 
