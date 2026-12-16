@@ -4153,7 +4153,13 @@ pub(crate) async fn resume_tombstoned_deletions(daemon: &Arc<Daemon>) -> anyhow:
                 anyhow::anyhow!("scanning disks for tombstoned deletions failed: {}", Errno::EIO)
             })? {
                 let cell_name = cell_entry.file_name();
-                if cell_name.to_str().is_some_and(|n| n.starts_with(".staging-")) {
+                // Creation and migration staging belong to their own recovery paths.
+                // A failed transfer may leave only part of a description, even after
+                // cleanup renamed it to store.deleted (board 18053).
+                if cell_name.to_str().is_some_and(|n| {
+                    n.starts_with(".staging-")
+                        || cladefs_core::ephemeral_host::is_managed_staging(n)
+                }) {
                     continue;
                 }
                 let parsed_cell = cell_name.to_str().and_then(base32_id::parse_padded);

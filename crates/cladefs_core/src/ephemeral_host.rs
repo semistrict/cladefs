@@ -154,6 +154,18 @@ pub fn staging(path: &Path, migration: u64) -> PathBuf {
     path.with_file_name(format!(".{name}.migrating-{migration:x}"))
 }
 
+/// Only a managed cell's migration staging directory can have this name. A partial
+/// transfer there need not contain a decodable cell description (board 18053).
+pub fn is_managed_staging(name: &str) -> bool {
+    let Some((cell, id)) = name.strip_prefix('.').and_then(|s| s.rsplit_once(".migrating-")) else {
+        return false;
+    };
+    let (Some(cell), Ok(id)) = (base32_id::parse_padded(cell), u64::from_str_radix(id, 16)) else {
+        return false;
+    };
+    staging(Path::new(&base32_id::Padded(cell).to_string()), id) == Path::new(name)
+}
+
 /// Opens the host's ephemeral cells' directory at `dir` on `host_ctx`, made if it is not there
 /// with a new incarnation, as `host_ctx`'s from now on.
 pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
@@ -794,18 +806,50 @@ impl Host {
     /// its cell's: taken into place already, its acceptance not (boards 5721, 5728). Its source,
     /// letting the cell go only once it is accepted, holds it still; left, a retry took it after
     /// its reference was retired, and it kept the path from every later migration to it. Its
-    /// removal no more held at its first step.
+    /// removal may have stopped after renaming the description (board 18035).
     pub async fn drop_moved(&self, entry: &Entry) -> Result<(), Error> {
-        if self.holds(entry).await? {
+        if !aio::exists(&entry.path).await? {
+            return Ok(());
+        }
+        if held_at(&self.local, entry).await? {
             log::warn!(
                 "cladefsd: {}: a migration's cell, never accepted, removed",
                 entry.path.display()
             );
             let path = entry.path.clone();
             let local = self.local.clone();
-            host_fs::blocking_async(move || local_cell::remove_cell_dir_on(&local, &path)).await?;
+            return host_fs::blocking_async(move || local_cell::remove_cell_dir_on(&local, &path))
+                .await;
         }
-        Ok(())
+        // A retry cannot use holds alone: store.deleted makes the directory look
+        // unmade. Keep the journal until cleanup finishes. Never remove a live
+        // replacement, a different cell's tombstone, or a pending bucket deletion.
+        host_fs::blocking_async(|| {
+            use local_cell::{DeletedKind, ExpectedTombstone, TombstonedDir};
+            if host_fs::exists(entry.path.join(local_cell::DESCRIPTION))? {
+                return Ok(());
+            }
+            let Some(dir) = TombstonedDir::lock_on(&self.local, &entry.path)? else {
+                return Ok(());
+            };
+            match dir.deleted_kind()? {
+                DeletedKind::Ephemeral(cell, Some(bucket))
+                    if cell == entry.child
+                        && bucket == entry.bucket
+                        && dir.delete_bucket_intent()?.is_none() =>
+                {
+                    dir.remove(&self.local, ExpectedTombstone::Any)?;
+                }
+                DeletedKind::None => {
+                    // The last unlink succeeded but rmdir failed. Recheck under lock.
+                    drop(dir);
+                    local_cell::remove_empty_cell_dir_on(&self.local, &entry.path)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Whether it holds `entry`'s cell: its cell directory there, whole, its ephemeral cell's.
@@ -1587,6 +1631,10 @@ async fn held(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Erro
     if !aio::exists(&entry.path).await? {
         return Ok(false);
     }
+    held_at(local, entry).await
+}
+
+async fn held_at(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Error> {
     host_fs::blocking_async(|| {
         if local_cell::unmade_host_on(local, &entry.path)? {
             return Ok(false);

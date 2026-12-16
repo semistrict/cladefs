@@ -2456,7 +2456,7 @@ async fn base_round(
     node: madsim::runtime::NodeHandle,
     manager: &madsim::runtime::NodeHandle,
     source: u8,
-    (target, target_node): (u8, madsim::task::NodeId),
+    (target, target_node, disk_faults): (u8, madsim::task::NodeId, bool),
 ) -> Result<Option<Inherited>, String> {
     use cladefs::cladefsd::control::proto::DeleteCellRequest;
     let block = block_of(1000 + round, 1);
@@ -2500,7 +2500,7 @@ async fn base_round(
         let synced = || async move {
             connect(target).await.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await
         };
-        if let Err(errno) = calling(target, synced).await {
+        if let Err(errno) = sync_fork(target, disk_faults, synced).await {
             return Ok(Err((child, errno)));
         }
         let deleting = || async move {
@@ -2888,7 +2888,7 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
                     node(source),
                     &manager,
                     source as u8 + 1,
-                    (target as u8 + 1, nodes[target].id()),
+                    (target as u8 + 1, nodes[target].id(), disk && cell.is_some()),
                 )
                 .await?,
             );
@@ -3425,6 +3425,23 @@ where
     panic!("{:?} never finished its check", host().id())
 }
 
+/// A disk fault can refuse the creation of the fork's first open segment with ENOSPC
+/// (board 17985). Like EIO, this fails one operation. Require the very same fork to
+/// sync on retry before deleting its base and checking the inherited block.
+async fn sync_fork<T, F>(
+    host: u8,
+    disk_faults: bool,
+    sync: impl Fn() -> F,
+) -> Result<T, cladefs::Errno>
+where
+    F: std::future::Future<Output = Result<T, tonic::Status>>,
+{
+    match calling(host, &sync).await {
+        Err(cladefs::Errno::ENOSPC) if disk_faults => calling(host, sync).await,
+        result => result,
+    }
+}
+
 /// Calls `call` on host `host`'s control API until it answers otherwise than the bucket or a peer
 /// being out of reach: what it answered.
 async fn calling<T, F>(host: u8, call: impl Fn() -> F) -> Result<T, cladefs::Errno>
@@ -3845,15 +3862,21 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         let writing = write_round(Some(child), round, WRITES, told.clone());
         let mut written = node(host).spawn(writing);
         let wait = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
-        if madsim::time::timeout(wait, &mut written).await.is_err() {
-            // Killed as it writes: what it was told committed is Local, on the disk kept.
-            if madsim::rand::thread_rng().gen_bool(0.5) {
-                // Replaced immediately by `restart(host)` next.
+        let done = match madsim::time::timeout(wait, &mut written).await {
+            Ok(done) => done,
+            Err(_) if madsim::rand::thread_rng().gen_bool(0.5) => {
+                // Killed as it writes: what it was told committed is Local, on the disk kept.
                 let _ = node_local::kill(nodes[host].id()).await;
                 restart(host).await;
-            } else {
-                written.await.unwrap();
+                written.await
             }
+            Err(_) => written.await,
+        };
+        // A disk fault can also fail a boot under the writer waiting in guest().
+        // In either case keep every acknowledgement in told and surface any panic.
+        if let Err(ended) = done {
+            assert!(ended.is_cancelled(), "round {round}: writer failed: {ended}");
+            log::info!("round {round}: host {} stopped under its writer", host + 1);
         }
         if !madsim::rand::thread_rng().gen_bool(0.6) {
             continue;
@@ -4116,9 +4139,21 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     let mut noted = Vec::new();
     for each in 0..nodes.len() {
         let cells = roots[each].join("ephemeral/cells");
+        let directory = roots[each]
+            .join("cells")
+            .join(base32_id::Padded(0).to_string())
+            .join(base32_id::Padded(child).to_string());
         let listed = async move {
             host_fs::may_block(|| {
-                host_fs::read_dir(cells).is_ok_and(|mut found| found.next().is_some())
+                // A lost journal entry can leave a partial directory that would block
+                // the next migration back, even on a host never picked again (board 18035).
+                assert_eq!(
+                    host_fs::exists(&directory).unwrap(),
+                    each == host,
+                    "unexpected placement of {}",
+                    directory.display()
+                );
+                host_fs::read_dir(cells).unwrap().next().transpose().unwrap().is_some()
             })
         };
         if handle.get_node(nodes[each].id()).unwrap().spawn(listed).await.unwrap() {
@@ -4801,9 +4836,11 @@ async fn read_only_sqlite_buggify_storm() {
     // Concurrent read-only readers on host 2 (node 1) and host 3 (node 2), asserting snapshot
     // consistency (ext1 and ext2 always match the same committed generation, never torn/missing)
     // and EROFS on writes across BUGGIFY holds, early refreshes, GC passes, and fork deletion.
+    let first_open = Arc::new(tokio::sync::Notify::new());
     let mut reader_tasks = Vec::new();
     for host_idx in [1usize, 2usize] {
         let stop_r = stop.clone();
+        let opened_once = first_open.clone();
         let n = node(host_idx);
         reader_tasks.push(n.spawn(async move {
             let mut opens = 0usize;
@@ -4815,6 +4852,9 @@ async fn read_only_sqlite_buggify_storm() {
                     Ok(opened) => {
                         assert_eq!(opened, target.id);
                         opens += 1;
+                        if opens == 1 {
+                            opened_once.notify_one();
+                        }
                         // Writes through a read-only open must always fail EROFS.
                         assert_eq!(
                             g.write(ext_a(99), 0, &block_of(99, 1)).await,
@@ -4888,6 +4928,12 @@ async fn read_only_sqlite_buggify_storm() {
     let mut writer_guest = writer_guest;
     for generation in 2u64..=6 {
         if generation == 4 {
+            // Board 18032: keep racing both readers against the first writes, but
+            // require a successful open before injecting faults and deleting the fork.
+            // A late-booting reader can otherwise miss the entire writer loop.
+            madsim::time::timeout(STARTED_WITHIN, first_open.notified())
+                .await
+                .expect("no reader opened a snapshot before the fault window");
             faults.set(bucket_cell::faults::Odds {
                 fail_before: 0.15,
                 fail_after: 0.05,

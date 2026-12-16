@@ -2175,6 +2175,12 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
         let (_, version) = Gates::decode_versioned(&refused.bytes).unwrap();
         assert_eq!(version, formats::gates::MOVED, "builds before the move read its `formats`");
     }
+    // Both buckets have advanced under faults. Heal before bounding how long *every*
+    // host takes to catch up: a member's retry backs off to 60 s, and a continuing
+    // outage can refuse any number of those retries (board 18034).
+    for region in &world.regions {
+        region.mend(Odds::NONE);
+    }
     // What region 1's hosts write: gated as their own bucket is, and as region 2's is.
     madsim::time::timeout(Duration::from_secs(120), async {
         for host in hosts_of(1) {
