@@ -77,6 +77,9 @@ impl Storage {
             }
             let cache = keeping.cache.clone();
             let (meta, bucket) = host_cell::inspect_with_bucket_on(&owner, &dir, keeping).await?;
+            if meta.kind.is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk) {
+                return Err(cladefs_core::Errno::EINVAL.into());
+            }
             if !meta.durability.is_some_and(|s| s.current_in_bucket(meta.committed))
                 || !cladefs_core::ReadOnlyCell::supported(&bucket, meta.cell).await?
             {
@@ -96,7 +99,20 @@ impl Storage {
         .await?;
         match snapshot {
             Some(device) => Ok(DeviceHolder::new(device)),
-            None => Ok(Self::open_on(host, path).await?.into_device()),
+            None => {
+                let storage = Self::open_on(host, path).await?;
+                let cell = storage
+                    .open_cell_weak()
+                    .and_then(|weak| weak.upgrade())
+                    .ok_or(cladefs_core::Errno::EIO)?;
+                let kind = cell.kind();
+                drop(cell);
+                if kind.is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk) {
+                    storage.close().await;
+                    return Err(cladefs_core::Errno::EINVAL.into());
+                }
+                Ok(storage.into_device())
+            }
         }
     }
 

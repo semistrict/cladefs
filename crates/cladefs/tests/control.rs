@@ -388,10 +388,15 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     host_a.sync(cell).unwrap();
     host_a.share(cell, v2.version, true).unwrap();
 
-    // A new placement cannot reuse the previous taking. Listing a closed local copy
-    // should still leave the bucket head untouched.
-    host_a.place(cell, 11).unwrap();
+    // Start cold with the closed directory. Raising the token on the original
+    // host alone can keep its cached taking, masking a writer open by ListVersions.
     let home = host_a.inner.home_bucket().unwrap();
+    let restart = dir.path().join("restart");
+    let moved = common::cell_dir(&restart.join("disk0"), cell);
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(host_a.cell_path(cell), &moved).unwrap();
+    let mut host_a = Daemon::cold(&restart);
+    host_a.place(cell, 11).unwrap();
     let epoch = |host: &Daemon| {
         host.runtime
             .block_on(bucket_cell::states::read_trusted(&*home, cell))
@@ -403,6 +408,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     };
     let before = epoch(&host_a);
     let local = host_a.list_versions(cell).unwrap();
+    assert_eq!(epoch(&host_a), before, "listing a closed cell took its head");
     let read_disk = |host: &Daemon| {
         let reader = cladefs::DaemonConnection::connect(&host.vms)
             .unwrap()
@@ -414,10 +420,10 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
         reader
     };
     let local_reader = read_disk(&host_a);
-    let standalone = host_a.runtime.block_on(cladefs::Storage::read_disk_on(
-        host_a.inner.host(),
-        &host_a.cell_path(cell),
-    )).unwrap();
+    let standalone = host_a
+        .runtime
+        .block_on(cladefs::Storage::read_disk_on(host_a.inner.host(), &host_a.cell_path(cell)))
+        .unwrap();
     assert!(standalone.is_read_only());
     assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
     let after = epoch(&host_a);
