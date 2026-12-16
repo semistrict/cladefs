@@ -4265,16 +4265,12 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
                     "unexpected placement of {}",
                     directory.display()
                 );
-                // A daemon's boot makes its journal's directory: a host whose boots have all
-                // failed before it (a disk fault, board 17902) notes nothing. The holder still
-                // must, which `noted` checks.
-                match host_fs::read_dir(cells) {
-                    Ok(mut entries) => entries.next().transpose().unwrap().is_some(),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(err) => panic!("listing host {}'s journal: {err}", each + 1),
-                }
+                host_fs::read_dir(cells).unwrap().next().transpose().unwrap().is_some()
             })
         };
+        // Its daemon booted first, which makes its journal's directory: a host whose boots all
+        // failed on disk faults until now, madsim starting it again, has none yet (board 17902).
+        manager.spawn(async move { drop(connect(each as u8 + 1).await) }).await.unwrap();
         if handle.get_node(nodes[each].id()).unwrap().spawn(listed).await.unwrap() {
             noted.push(each);
         }
