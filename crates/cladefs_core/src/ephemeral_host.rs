@@ -158,6 +158,7 @@ pub fn staging(path: &Path, migration: u64) -> PathBuf {
 /// migration ID. The caller checks the target name against its placement rules.
 pub fn staged_target(name: &str) -> Option<&str> {
     let (target, id) = name.strip_prefix('.')?.rsplit_once(".migrating-")?;
+    // An invalid ID means this name is not migration staging. Leave it untouched.
     let migration = u64::from_str_radix(id, 16).ok()?;
     if target.is_empty() || target.starts_with('.') || target.contains('/') {
         return None;
