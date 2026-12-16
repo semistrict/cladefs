@@ -12,13 +12,13 @@
 //! - `--initrd /dev/fd/N` (macOS) or `/proc/self/fd/N` (Linux): unlinked anonymous CPIO initramfs
 //! - `--sandbox`: macOS Seatbelt default-deny / Linux `seccomp-bpf` strict syscall allowlist
 //!
-//! Every helper, `cladefs-unkernel-dax` too (board 17372), starts with an empty environment but
-//! for [`HELPER_ENV`] (none of the daemon's bucket or KMS credentials), and on Linux with
-//! `PR_SET_PDEATHSIG(SIGKILL)` set from a thread that lives as long as this process, so that no
-//! helper outlives it, a livelocked guest included. A `cladefs-unkernel-dax` helper connects to
-//! its VM socket itself (the daemon knows its peer by who connected: the helper's pid is what it
-//! kills and waits on before slabs leave quarantine), and confines itself with [`crate::sandbox`]
-//! before its guest boots.
+//! Every helper, `cladefs-unkernel-dax` too (boards 17372, 17799), is spawned confined to what
+//! this process hands it ([`confine::spawn::Spawn`]): an environment of diagnostics alone (none
+//! of the daemon's bucket or KMS credentials), its standard streams and the descriptors its flags
+//! name, no new privileges, and on Linux death with this process, a livelocked guest's included.
+//! A `cladefs-unkernel-dax` helper connects to its VM socket itself (the daemon knows its peer by
+//! who connected: the helper's pid is what it kills and waits on before slabs leave quarantine),
+//! and confines itself (`confine::Role::DaxHelper`) before its guest boots.
 //!
 //! Keeping the `wasm2c`-transpiled Linux kernel in a standalone executable provides two-layer
 //! defense-in-depth (Wasm64 memory-bounds + hardened kernel inside an OS-sandboxed process) while
@@ -31,16 +31,17 @@ use crate::vsock::{VSOCK_HEADER_SIZE, VsockAction, VsockHost, VsockStream};
 use crate::wasi::ConsoleSink;
 use crate::{ExitKind, ExitResult};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use confine::spawn::Spawn;
 use std::collections::VecDeque;
 // Real OS subprocess/helper binary file I/O (outside the simulation).
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 // Real OS temporary initrd permissions (outside the simulation).
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -65,20 +66,8 @@ const SIGTERM_EXIT_WAIT: Duration = Duration::from_secs(2);
 // Process-wide unique temp filename suffix; never holds per-host or simulation state.
 static INITRD_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// The only variables of this process's environment a helper is given: diagnostics, never a
-/// credential (the daemon's `AWS_SECRET_ACCESS_KEY`, `CLADEFSD_BUCKET_*`, KMS settings).
-pub const HELPER_ENV: &[&str] = &[
-    "RUST_BACKTRACE",
-    "RUST_LIB_BACKTRACE",
-    "ASAN_OPTIONS",
-    "LSAN_OPTIONS",
-    "MSAN_OPTIONS",
-    "TSAN_OPTIONS",
-    "UBSAN_OPTIONS",
-];
-
 /// Controls whether a helper process confines itself with its OS sandbox: `--sandbox` for
-/// `unkernel-fs-hardened`, and for `cladefs-unkernel-dax` unless `--no-sandbox`.
+/// `unkernel-fs-hardened`, and for `cladefs-unkernel-dax` unless `--unconfined`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SandboxMode {
     /// Sandbox unless the parent process is already inside a macOS App Sandbox (where macOS
@@ -88,7 +77,7 @@ pub enum SandboxMode {
     Auto,
     /// Always sandbox (the helper fails hard if OS sandboxing cannot be applied).
     Required,
-    /// No sandbox (for debugging only).
+    /// No sandbox: for a test or a debugging session alone, which the helper says loudly.
     Disabled,
 }
 
@@ -161,8 +150,8 @@ pub struct W2cDaxProcessConfig {
     /// Optional sink of the helper's own messages (its stderr), on a pipe of its own: what no
     /// guest can write, unlike its console, nor cut into a line of its own.
     pub diagnostics_sink: Option<ConsoleSink>,
-    /// Whether the helper confines itself with [`crate::sandbox`] before its guest boots
-    /// (`--no-sandbox` when not): required unless a test's host forbids seccomp.
+    /// Whether the helper confines itself (`confine::Role::DaxHelper`) before its guest boots
+    /// (`--unconfined` when not): required unless a test's host forbids seccomp.
     pub sandbox: SandboxMode,
 }
 
@@ -1032,38 +1021,32 @@ impl W2cProcessVm {
             (None, None)
         };
 
-        let mut cmd = Command::new(&config.binary_path);
+        let mut spawn = Spawn::new(&config.binary_path);
         let mem_mib = config.memory_mib.max(64);
-        cmd.arg("--mem").arg(mem_mib.to_string());
+        spawn.command().arg("--mem").arg(mem_mib.to_string());
         if let Some(cmdline) = &config.cmdline {
-            cmd.arg("--cmdline").arg(cmdline);
+            spawn.command().arg("--cmdline").arg(cmdline);
         }
-
-        let mut inherit_fds: Vec<RawFd> = Vec::new();
-        if let Some(ref fd) = initrd_fd {
-            let raw = fd.as_raw_fd();
-            inherit_fds.push(raw);
-            cmd.arg("--initrd").arg(fd_path_for_child(raw));
+        if let Some(fd) = &initrd_fd {
+            let raw = spawn.pass(fd.as_fd());
+            spawn.command().arg("--initrd").arg(fd_path_for_child(raw));
         }
         for disk in &config.disks {
-            let raw = disk.fd.as_raw_fd();
-            inherit_fds.push(raw);
+            let raw = spawn.pass(disk.fd.as_fd());
             let spec = if disk.read_only { format!("{raw}:ro") } else { raw.to_string() };
-            cmd.arg("--blk-fd").arg(spec);
+            spawn.command().arg("--blk-fd").arg(spec);
         }
-        if let Some(ref gfd) = vsock_guest_fd {
-            let raw = gfd.as_raw_fd();
-            inherit_fds.push(raw);
-            cmd.arg("--vsock-fd").arg(raw.to_string());
+        if let Some(gfd) = &vsock_guest_fd {
+            let raw = spawn.pass(gfd.as_fd());
+            spawn.command().arg("--vsock-fd").arg(raw.to_string());
         }
         if enable_sandbox {
-            cmd.arg("--sandbox");
+            spawn.command().arg("--sandbox");
         }
 
         let res = Self::finish_spawn(
-            cmd,
+            spawn,
             &config.binary_path,
-            inherit_fds,
             enable_sandbox,
             vsock_host_fd,
             config.console_sink,
@@ -1109,52 +1092,46 @@ impl W2cProcessVm {
             ),
         };
 
-        let mut cmd = Command::new(&config.binary_path);
+        let mut spawn = Spawn::new(&config.binary_path);
         let mem_mib = config.memory_mib.max(64);
-        cmd.arg("--mem").arg(mem_mib.to_string());
-        cmd.arg("--dax-private-mib").arg(config.dax_private_mib.to_string());
+        spawn.command().arg("--mem").arg(mem_mib.to_string());
+        spawn.command().arg("--dax-private-mib").arg(config.dax_private_mib.to_string());
         if let Some(cmdline) = &config.cmdline {
-            cmd.arg("--cmdline").arg(cmdline);
+            spawn.command().arg("--cmdline").arg(cmdline);
         }
-        let mut inherit_fds: Vec<RawFd> = Vec::new();
         if let W2cDaxBacking::VmSocket { socket, cell } = &config.backing {
-            cmd.arg("--vm-socket").arg(socket).arg("--cell").arg(cell);
+            spawn.command().arg("--vm-socket").arg(socket).arg("--cell").arg(cell);
         }
         if let Some(fd) = &disk_fd {
-            inherit_fds.push(fd.as_raw_fd());
-            cmd.arg("--disk-fd").arg(fd.as_raw_fd().to_string());
+            let raw = spawn.pass(fd.as_fd());
+            spawn.command().arg("--disk-fd").arg(raw.to_string());
         }
         if config.read_only {
-            cmd.arg("--read-only");
+            spawn.command().arg("--read-only");
         }
         if config.read_only_cell {
-            cmd.arg("--read-only-cell");
+            spawn.command().arg("--read-only-cell");
         }
         let sandboxed = config.sandbox.enabled();
         if !sandboxed {
-            cmd.arg("--no-sandbox");
+            spawn.command().arg("--unconfined");
         }
-
-        if let Some(ref fd) = initrd_fd {
-            let raw = fd.as_raw_fd();
-            inherit_fds.push(raw);
-            cmd.arg("--initrd-fd").arg(raw.to_string());
+        if let Some(fd) = &initrd_fd {
+            let raw = spawn.pass(fd.as_fd());
+            spawn.command().arg("--initrd-fd").arg(raw.to_string());
         }
-        if let Some(ref gfd) = vsock_guest_fd {
-            let raw = gfd.as_raw_fd();
-            inherit_fds.push(raw);
-            cmd.arg("--vsock-fd").arg(raw.to_string());
+        if let Some(gfd) = &vsock_guest_fd {
+            let raw = spawn.pass(gfd.as_fd());
+            spawn.command().arg("--vsock-fd").arg(raw.to_string());
         }
-        if let Some(ref dfd) = config.dax_read_fd {
-            let raw = dfd.as_raw_fd();
-            inherit_fds.push(raw);
-            cmd.arg("--dax-read-fd").arg(raw.to_string());
+        if let Some(dfd) = &config.dax_read_fd {
+            let raw = spawn.pass(dfd.as_fd());
+            spawn.command().arg("--dax-read-fd").arg(raw.to_string());
         }
 
         let res = Self::finish_spawn(
-            cmd,
+            spawn,
             &config.binary_path,
-            inherit_fds,
             sandboxed,
             vsock_host_fd,
             config.console_sink,
@@ -1167,12 +1144,11 @@ impl W2cProcessVm {
         res
     }
 
-    /// Spawns `cmd`, its stdout drained into `console_sink`, and its stderr into
+    /// Spawns `spawn`, its stdout drained into `console_sink`, and its stderr into
     /// `diagnostics_sink` from a pipe of its own, or with its stdout when none.
     fn finish_spawn(
-        mut cmd: Command,
+        mut spawn: Spawn<'_>,
         binary_path: &Path,
-        inherit_fds: Vec<RawFd>,
         sandboxed: bool,
         vsock_host_fd: Option<OwnedFd>,
         console_sink: Option<ConsoleSink>,
@@ -1188,36 +1164,9 @@ impl W2cProcessVm {
             }
             None => dup_cloexec(console_wr.as_raw_fd()).context("duping console pipe")?,
         };
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::from(console_wr));
-        cmd.stderr(Stdio::from(stderr_wr));
-        cmd.env_clear();
-        for name in HELPER_ENV {
-            if let Some(value) = std::env::var_os(name) {
-                cmd.env(name, value);
-            }
-        }
-
-        // SAFETY: `getpid` has no preconditions.
-        let parent = unsafe { libc::getpid() };
-        // SAFETY: Between `fork` and `exec` the closure makes only async-signal-safe calls
-        // (`prctl`, `getppid`, `fcntl`) on values captured before the fork.
-        unsafe {
-            cmd.pre_exec(move || {
-                #[cfg(target_os = "linux")]
-                die_with(parent)?;
-                #[cfg(not(target_os = "linux"))]
-                let _ = parent;
-                for &fd in &inherit_fds {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-
-        let child = spawn_tied_to_process(cmd)
+        spawn.command().stdout(Stdio::from(console_wr)).stderr(Stdio::from(stderr_wr));
+        let child = spawn
+            .spawn()
             .with_context(|| format!("spawning wasm2c helper {}", binary_path.display()))?;
         let child = StartingChild(Some(child));
         let pid = i32::try_from(child.id()).context("helper PID overflows pid_t")?;
@@ -1346,67 +1295,6 @@ impl Drop for W2cProcessVm {
     }
 }
 
-/// Has the kernel kill a forked helper once the thread that forked it exits, and fails if its
-/// parent `parent` already has. Async-signal-safe.
-///
-/// `PR_SET_PDEATHSIG` fires on the forking *thread's* exit, not its process's: the helper must be
-/// forked from a thread that lives as long as the process ([`spawn_tied_to_process`]).
-#[cfg(target_os = "linux")]
-fn die_with(parent: libc::pid_t) -> io::Result<()> {
-    // SAFETY: Plain system calls on integers.
-    unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // The parent died before the signal was armed: the child was reparented already.
-        if libc::getppid() != parent {
-            return Err(io::Error::from_raw_os_error(libc::ESRCH));
-        }
-    }
-    Ok(())
-}
-
-/// Spawns `cmd` from the process's spawner thread, which lives as long as the process, so that a
-/// helper's `PR_SET_PDEATHSIG` fires when this process dies and never when a caller's thread does
-/// (a Tokio blocking thread exits once idle, which would kill a healthy helper).
-#[cfg(target_os = "linux")]
-fn spawn_tied_to_process(cmd: Command) -> io::Result<Child> {
-    type Request = (Command, mpsc::Sender<io::Result<Child>>);
-    // The process's one spawner thread: a fact of the process, outside the simulation (no
-    // helper runs under madsim), shared by every caller of every host.
-    static SPAWNER: Mutex<Option<mpsc::Sender<Request>>> = Mutex::new(None);
-    let spawner = {
-        let mut spawner = SPAWNER.lock().unwrap_or_else(|e| e.into_inner());
-        match &*spawner {
-            Some(tx) => tx.clone(),
-            None => {
-                let (tx, rx) = mpsc::channel::<Request>();
-                thread::Builder::new().name("cladefs-w2c-spawner".into()).spawn(move || {
-                    while let Ok((mut cmd, reply)) = rx.recv() {
-                        // A caller that went away leaves no helper behind.
-                        if let Err(mpsc::SendError(Ok(mut child))) = reply.send(cmd.spawn()) {
-                            // Best effort: the child is ours to kill and reap, and nobody waits.
-                            let _ = child.kill();
-                            // Reaping a child just killed; nobody waits for its status.
-                            let _ = child.wait();
-                        }
-                    }
-                })?;
-                *spawner = Some(tx.clone());
-                tx
-            }
-        }
-    };
-    let (reply, spawned) = mpsc::channel();
-    spawner.send((cmd, reply)).map_err(|_| io::Error::other("helper spawner thread is gone"))?;
-    spawned.recv().map_err(|_| io::Error::other("helper spawner thread is gone"))?
-}
-
-#[cfg(not(target_os = "linux"))]
-fn spawn_tied_to_process(mut cmd: Command) -> io::Result<Child> {
-    cmd.spawn()
-}
-
 /// Feeds what a helper writes to `rd` into `sink` until it closes the pipe.
 fn drain_output(rd: OwnedFd, sink: Option<ConsoleSink>) {
     // Wraps real OS pipe FD for the child's stdout or stderr (outside the simulation).
@@ -1495,6 +1383,7 @@ fn reap_child(
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn framed_packet_reader_rejects_hostile_lengths_and_handles_fragmentation() {
