@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::alloc::HeapGuard;
 use crate::mutator::{Dictionary, Rng, generate_i2s_candidates, mutate};
+use crate::running::{Running, Watchdog};
 use crate::sancov::{CmpEntry, CmpLogGuard, CoverageMap, sancov_active};
 use crate::state::{StateMap, StateTrace};
 
@@ -27,6 +28,10 @@ pub struct FuzzConfig {
     pub max_duration: Duration,
     /// Optional hard cap on fuzzing iterations (overridden by `CLADEFS_FUZZ_ITERS` when set).
     pub max_iters: Option<u64>,
+    /// The longest one input may run, past which it is reported as a hang and the process ends
+    /// (overridden by `CLADEFS_FUZZ_INPUT_SECS` when set): [`FuzzConfig::max_duration`] is checked
+    /// between inputs, which a hung one never reaches (board 17911).
+    pub input_timeout: Duration,
     /// Deterministic PRNG seed (overridden by `CLADEFS_FUZZ_SEED` when set).
     pub seed: u64,
     /// Programmatic initial seeds.
@@ -53,6 +58,8 @@ impl FuzzConfig {
     /// - `CLADEFS_FUZZ_SECS`: duration in seconds (default: `3` under `--config=fuzz`, `1` without)
     /// - `CLADEFS_FUZZ_ITERS`: optional iteration cap (default: unlimited under `--config=fuzz`,
     ///   `256` without SanCov so normal `bazel test` stays fast)
+    /// - `CLADEFS_FUZZ_INPUT_SECS`: the longest one input may run, in seconds (default: `60`, far
+    ///   past any harness's inputs and short of Bazel's timeout of a fuzz test)
     /// - `CLADEFS_FUZZ_SEED`: deterministic u64 seed (default: `0x5eed_c1ad_ef50_0001`)
     /// - `CLADEFS_FUZZ_CORPUS_DIR`: optional persistent corpus directory, each harness's inputs in
     ///   a directory of its own there, named for it ([`corpus_name`]), so that one directory kept
@@ -71,6 +78,7 @@ impl FuzzConfig {
             None if active => None,
             None => Some(256),
         };
+        let input_secs = env_u64("CLADEFS_FUZZ_INPUT_SECS").unwrap_or(60);
         let seed = env_u64("CLADEFS_FUZZ_SEED").unwrap_or(0x5eed_c1ad_ef50_0001);
         let corpus_dir = std::env::var_os("CLADEFS_FUZZ_CORPUS_DIR")
             .filter(|v| !v.is_empty())
@@ -85,6 +93,7 @@ impl FuzzConfig {
             heap_limit_bytes: 64 * 1024 * 1024,
             max_duration: Duration::from_secs(secs),
             max_iters,
+            input_timeout: Duration::from_secs(input_secs),
             seed,
             seeds: Vec::new(),
             seed_dirs: Vec::new(),
@@ -120,6 +129,14 @@ impl FuzzConfig {
     pub fn max_iters(mut self, iters: Option<u64>) -> Self {
         if env_u64("CLADEFS_FUZZ_ITERS").is_none() {
             self.max_iters = iters;
+        }
+        self
+    }
+
+    /// Sets the longest one input may run (unless `CLADEFS_FUZZ_INPUT_SECS` was explicitly set).
+    pub fn input_timeout(mut self, timeout: Duration) -> Self {
+        if env_u64("CLADEFS_FUZZ_INPUT_SECS").is_none() {
+            self.input_timeout = timeout;
         }
         self
     }
@@ -260,10 +277,7 @@ impl Feedback {
         F: FnMut(&[u8], &mut StateTrace),
     {
         let cmp_guard = cmplog.then(CmpLogGuard::start);
-        let result = {
-            let _heap = HeapGuard::enter(config.heap_limit_bytes, input);
-            catch_unwind(AssertUnwindSafe(|| target(input, &mut self.trace)))
-        };
+        let result = run_one(config, target, input, &mut self.trace);
         let cmps = cmp_guard.map(CmpLogGuard::finish).unwrap_or_default();
         if let Err(payload) = result {
             self.coverage.clear_live_counters();
@@ -280,6 +294,10 @@ where
     F: FnMut(&[u8], &mut StateTrace),
     M: FnMut(&mut Vec<u8>, &mut Rng),
 {
+    // Every input's run bounded, a replayed one's too.
+    let _watchdog =
+        Watchdog::start(&config.name, config.input_timeout, config.artifact_dir.clone());
+
     // Direct single-input replay mode for reproducing crashes from CI/local logs.
     if let Some(replay) = load_replay_input() {
         eprintln!(
@@ -288,9 +306,8 @@ where
             replay.len()
         );
         let mut trace = StateTrace::default();
-        {
-            let _heap = HeapGuard::enter(config.heap_limit_bytes, &replay);
-            target(&replay, &mut trace);
+        if let Err(panic) = run_one(&config, &mut target, &replay, &mut trace) {
+            std::panic::resume_unwind(panic);
         }
         let (state_features, _) = StateMap::new(config.max_state_features).harvest(&mut trace);
         return FuzzStats {
@@ -432,7 +449,7 @@ where
                 }
 
                 if let Some(corpus_dir) = &config.corpus_dir {
-                    save_artifact(corpus_dir, "corpus", hash, &saved);
+                    report_unsaved(save_artifact(corpus_dir, "corpus", hash, &saved));
                 }
                 corpus.push(Entry { input: saved, states: found.state_set });
             }
@@ -528,6 +545,22 @@ fn rarest_entry(corpus: &[Entry], states: &StateMap, rng: &mut Rng) -> Option<us
     best.map(|(_, idx)| idx)
 }
 
+/// Runs `target` on `input` once, under the input's heap budget, and catches its panic: entered as
+/// [`Running`] for the watchdog's bound, and for a report that ends the process to name the input.
+fn run_one<F>(
+    config: &FuzzConfig,
+    target: &mut F,
+    input: &[u8],
+    trace: &mut StateTrace,
+) -> std::thread::Result<()>
+where
+    F: FnMut(&[u8], &mut StateTrace),
+{
+    let _running = Running::enter(input);
+    let _heap = HeapGuard::enter(config.heap_limit_bytes);
+    catch_unwind(AssertUnwindSafe(|| target(input, trace)))
+}
+
 fn handle_crash<F>(
     config: &FuzzConfig,
     target: &mut F,
@@ -541,7 +574,7 @@ where
     let hash = fnv64(&minimized);
     let hex = encode_hex(&minimized);
     if let Some(dir) = &config.artifact_dir {
-        save_artifact(dir, "crash", hash, &minimized);
+        report_unsaved(save_artifact(dir, "crash", hash, &minimized));
     }
     let msg = panic_message(original_panic);
     eprintln!(
@@ -625,8 +658,7 @@ fn panics<F>(config: &FuzzConfig, target: &mut F, input: &[u8]) -> bool
 where
     F: FnMut(&[u8], &mut StateTrace),
 {
-    let _heap = HeapGuard::enter(config.heap_limit_bytes, input);
-    catch_unwind(AssertUnwindSafe(|| target(input, &mut StateTrace::default()))).is_err()
+    run_one(config, target, input, &mut StateTrace::default()).is_err()
 }
 
 /// A panic's message. The payload is taken as the `Box` `catch_unwind`
@@ -689,14 +721,24 @@ pub fn corpus_name(name: &str) -> String {
         .collect()
 }
 
-fn save_artifact(dir: &Path, prefix: &str, hash: u64, bytes: &[u8]) {
-    // Best-effort artifact persistence; directory creation errors must not mask a fuzz crash.
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
+/// Saves `bytes` in `dir` as `<prefix>-<hash>.bin`, or says why it couldn't, for its caller to say
+/// as it may: a report ending the process can't take stderr's lock, which `eprintln!` does.
+pub(crate) fn save_artifact(
+    dir: &Path,
+    prefix: &str,
+    hash: u64,
+    bytes: &[u8],
+) -> Result<(), String> {
     let path = dir.join(format!("{prefix}-{hash:016x}.bin"));
-    if let Err(err) = std::fs::write(&path, bytes) {
-        eprintln!("fuzz_engine: failed to write {}: {err}", path.display());
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&path, bytes))
+        .map_err(|err| format!("fuzz_engine: failed to write {}: {err}", path.display()))
+}
+
+/// Says that an artifact went unsaved: saving one is best-effort, and mustn't mask what it records.
+fn report_unsaved(saved: Result<(), String>) {
+    if let Err(unsaved) = saved {
+        eprintln!("{unsaved}");
     }
 }
 
@@ -719,7 +761,7 @@ fn env_u64(key: &str) -> Option<u64> {
     std::env::var(key).ok()?.trim().parse::<u64>().ok()
 }
 
-fn fnv64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {
         h ^= u64::from(b);
