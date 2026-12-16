@@ -21,7 +21,7 @@
 #                                          its own as scripts/test.sh runs them (Linux, as its
 #                                          daemon is)
 #
-# Needs a nightly toolchain with llvm-tools, nightly-2026-10-12 unless CLADEFS_COVERAGE_TOOLCHAIN
+# Needs a nightly toolchain with llvm-tools, guest/rust's dated one unless CLADEFS_COVERAGE_TOOLCHAIN
 # names another (`rustup toolchain install nightly-YYYY-MM-DD --component llvm-tools`; the one
 # nightly the repository pins, board 8603), and cargo-llvm-cov (MIT/Apache-2.0).
 set -euo pipefail
@@ -31,19 +31,6 @@ which=${1:?usage: scripts/sim-coverage.sh local|madsim [OUT]}
 out=${2:-$root/target/sim-coverage/$which}
 toolchain=${CLADEFS_COVERAGE_TOOLCHAIN:-nightly-2026-10-12}
 mkdir -p "$out"
-
-# The protocol's code: the stores' uploads and cells, the bucket's writer and heads, and the
-# daemon's cells, requests and peers.
-protocol=(
-    local_cell/src/upload.rs local_cell/src/upload/gather.rs local_cell/src/cell.rs
-    local_cell/src/cell/{commit,flush,framer,handoff,opening,punch,write}.rs
-    bucket_cell/src/writer.rs bucket_cell/src/head.rs
-    cladefsd/src/{cells,server,peers}.rs
-    cladefsd/src/cells/{capacity,delete,fork,hold,open,stat,wal}.rs
-    cladefsd/src/server/{connection,flush,listen,open,tenant,transfer,vm_process}.rs
-    cladefsd/src/{migration,migration/target}.rs cladefs/src/host_cell.rs
-    cladefs_core/src/open_cell.rs cladefs_core/src/open_cell/{forks,versions,window}.rs
-)
 
 cov=(cargo "+$toolchain" llvm-cov)
 case "$which" in
@@ -77,5 +64,5 @@ madsim)
     exit 2
     ;;
 esac
-"$root/scripts/coverage-branches.py" "$out/coverage.json" "${protocol[@]}" > "$out/branches.md"
+"$root/scripts/coverage-branches.py" "$out/coverage.json" --simulation "$which" > "$out/branches.md"
 echo "sim-coverage: $out/branches.md"
