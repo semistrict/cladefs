@@ -22,14 +22,6 @@ pub(super) const MAX_DAX_VERIFY_SAMPLES: usize = 16;
 )]
 pub(super) const MAX_DAX_SAMPLE_BYTES: usize = 16;
 
-/// Whether automatic `F_DISK` DAX differential verification on clean detach is opted in via
-/// `CLADEFSD_VERIFY_DAX_DIRTY=1` (set by `scripts/test-e2e.sh`). It reports, as `VerifyDiskDax`
-/// does, stores a guest left in blocks it freed and never discarded (board 17482).
-#[cfg(target_os = "linux")]
-pub(super) fn verify_dax_dirty_enabled() -> bool {
-    std::env::var_os("CLADEFSD_VERIFY_DAX_DIRTY").is_some_and(|v| v == "1")
-}
-
 /// Formats `bytes` as lowercase space-less hex for `UNTRACKED DAX MUTATION` diagnostics.
 #[cfg_attr(
     not(target_os = "linux"),
@@ -160,7 +152,7 @@ pub(super) fn materialized_spans_step(
 /// zero-filling.
 #[cfg(target_os = "linux")]
 pub(super) fn verify_disk_dax_incremental(
-    peer: &Peer,
+    guest: &dyn GuestMemory,
     blocks: &CellBlocks,
     base: u64,
     disk_size: u64,
@@ -169,7 +161,7 @@ pub(super) fn verify_disk_dax_incremental(
     abort: &AtomicBool,
 ) -> Result<window::DaxVerifyReport, String> {
     let ps = page_size();
-    let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+    let pagemap = guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
     let mut report = window::DaxVerifyReport { disk_size, ..Default::default() };
     let mut live_buf = Vec::new();
     let mut committed_buf = Vec::new();
@@ -185,7 +177,8 @@ pub(super) fn verify_disk_dax_incremental(
             if abort.load(Ordering::Acquire) {
                 return Err("DAX verification aborted".to_owned());
             }
-            let found = pagemap::private_runs(&pagemap, base + span.start, base + span.end)
+            let found = pagemap
+                .runs(base + span.start, base + span.end)
                 .map_err(|err| format!("scanning disk private pages: {err}"))?;
             for r in found {
                 let start = (r.start - base).min(disk_size);
@@ -207,7 +200,8 @@ pub(super) fn verify_disk_dax_incremental(
                     if committed_buf.len() < len {
                         committed_buf.resize(len, 0);
                     }
-                    peer.read(base + off, &mut live_buf[..len])
+                    guest
+                        .read(base + off, &mut live_buf[..len])
                         .map_err(|err| format!("reading live DAX window at {off:#x}: {err}"))?;
                     let read = blocks
                         .read_no_fill(off, &mut committed_buf[..len])
@@ -364,14 +358,14 @@ impl Vm {
                 let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();
                 let mut fatal: Option<String> = None;
                 let scanned = std::thread::scope(|scope| {
-                    let peer = &self.peer;
+                    let guest = &*self.guest;
                     let blocks_ref = &blocks;
                     let lazy_ref = &lazy_ranges[..];
                     let discards_ref = &pending_discards[..];
                     let abort_ref = &abort;
                     let verifying = scope.spawn(move || {
                         verify_disk_dax_incremental(
-                            peer,
+                            guest,
                             blocks_ref,
                             base,
                             disk_size,
@@ -465,7 +459,7 @@ impl Vm {
                 scanned
             } else {
                 verify_disk_dax_incremental(
-                    &self.peer,
+                    &*self.guest,
                     &blocks,
                     base,
                     disk_size,

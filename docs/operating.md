@@ -504,12 +504,31 @@ part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off
 - **Persistent identity (`wal_id`) & legacy upgrade:** on first boot, `cladefsd` writes a
   persistent RFC 9562 UUIDv7 into `<disk>/volume.sb` and holds an exclusive `flock` on
   `<disk>/volume.lock` (plus `<disk>/wal/wal.lock` whenever a legacy `wal.sb` is present so older
-  binaries cannot open the volume concurrently). When upgrading from a legacy `<disk>/wal/wal.sb`,
-  `cladefsd` verifies that no un-drained commit frames remain in `<disk>/wal/seg-*.wal` (refusing
-  startup if any do, so operators drain with the previous release first), then inherits the exact
-  legacy UUIDv7 into `volume.sb`. Advertised via `ListDisks` (`DiskInfo.wal_id`, `cladefsctl
+  binaries cannot open the volume concurrently). The upgrade inherits the exact legacy UUIDv7
+  from `wal.sb`. Advertised via `ListDisks` (`DiskInfo.wal_id`, `cladefsctl
   disks`), `GetStatsResponse.wal_ids` / `wal_id` (`cladefsctl stats`), and
   `cladefsd_wal_info{disk="...",wal_id="..."} 1`.
+- **Upgrading a host that wrote a POSIX WAL.** A clean shutdown can leave uploaded commits in
+  the active segment. On startup, including after rollback, `cladefsd` checks the entire ring
+  under both locks. It authenticates each entry with the cell's keys and checks the commit
+  against the recovered bucket state. The bucket and KMS must be available for this check.
+  A cell lookup that takes over 30 seconds stops startup with the ring intact. A later
+  writer may have superseded an earlier Ordered branch, so retirement does not prove
+  every historical write was uploaded. If the bucket covers the commit sequences and
+  the cells have no WAL attachment, the daemon moves the
+  segments into a new `retired-<uuid>/` directory beside `wal.sb`, oldest first. This keeps
+  the original files on the same disk without copying them. They still occupy disk space.
+  An interrupted move leaves a suffix that the next startup checks again.
+- **If verification fails**, preserve the entire disk, including the cell directories, `wal.sb`
+  and all segments. Check bucket and KMS access first. This upgrade does not replay pending
+  commits. For a ring that still needs recovery, exclude other writers, snapshot the disk
+  and confirm the previous release supports the bucket's current storage version. Start that
+  release alone with all original mounts and its original configuration. Let its startup
+  recovery finish before shutdown. For each affected cell still owned here, use
+  `cladefsctl --socket "$CONTROL_SOCKET" sync TENANT/CELL` to wait for upload. This command
+  covers one cell and does not rotate the ring. Check the recovery logs for errors, then
+  stop cleanly and retry the upgrade. Never delete live segments or force-drop WAL ownership
+  to bypass verification.
 - **Migrating durable volume layout:** because active `FSYNC_LEVEL_WAL` cells record their owning
   volume's `wal_id` in `<C>head.wal`, changing a disk's volume identity while cells still reference
   the old volume will safely refuse takes with `WalHeld` until the old volume is mounted again to
@@ -741,6 +760,23 @@ pair `PUT /cladefs/{id}` (`"disk": true`, **no `dax_window_size`** — legacy PC
 - Firecracker allocates the pmem region in guest physical memory and passes it to `cladefsd`'s
   `Mappings` backend tagged with `pmem_id = "disk"`, and `cladefsd` maps sealed extents into that
   window directly.
+
+#### Attach an uploaded disk version read-only
+
+Use `"path_on_host": "<TENANT>/<CELL>@<VERSION>"` on the extent device. Keep
+the usual base32 tenant and cell IDs and append the decimal ID returned by
+`MakeVersion`. Call `SyncCell` on the writer before attaching from another host.
+Keep `disk` true and supply the matching pmem device as above. The version
+determines the disk size. Firecracker marks the pmem slots read-only and the
+guest registers a read-only disk. Mount a clean filesystem read-only.
+
+On a `ServeVmCells` socket, set `version_cell` to the source cell ID, leave
+`cell` zero and send `read_only: true` with the same nonzero `version`. Older
+daemons reject the zero live cell ID. This grant allows only that version. Omitting `version` grants
+the live cell, whose bytes can change. VMs on the host share the version reader.
+Dropping the version prevents new opens while existing readers keep their bytes
+until disconnect. No fork or cleanup RPC is needed. VM snapshot and migration
+are unavailable while a version disk is attached.
 
 > **Firecracker snapshot format versions:** snapshots containing a backend-served pmem device
 > (`size_mib`) or any extent device are written in Firecracker snapshot format `13.0.0`, and
@@ -1251,8 +1287,10 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 - **Old versions stay readable indefinitely:** every later build reads every version from each
   family's frozen `oldest` through `current` (`oldest..=current`), converting on read without
   in-place rewrites.
-- **New versions wait for the ratchet:** each bucket stores a monotonic `formats` ratchet object
-  (`storage` version `1..=8`, plus the frozen retired `fxfs 66` line). During a rolling upgrade,
+- **New versions wait for the ratchet:** each bucket stores a monotonic ratchet in its
+  `metadata.json` (`storage` version `1..=9`, the frozen retired `fxfs` 66, and
+  `storage_versions`: every storage version the bucket may hold objects of, shown by
+  `cladefsctl formats`). During a rolling upgrade,
   upgraded daemons read all older versions while continuing to write the bucket's current gated
   `storage` version so old and new hosts interoperate and rollbacks remain safe.
 - **Ratcheting forward:** once **all** hosts and `cladefs-gc` run the new build and you no longer
@@ -1263,6 +1301,26 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   ```
   Ratchets are strictly monotonic (cannot be lowered). Requesting a feature gated on a higher
   storage version before ratcheting fails hard with `ENOTSUP` / format-gated error.
+- **`metadata.json` replaces `formats` (one-way):** the bucket's gates used to live in a text
+  `formats` object that refused any field it didn't know. The first daemon, `format-bucket`,
+  `add-bucket`, or `cladefsctl ratchet` of a build with `metadata.json` to touch a bucket moves it:
+  `formats` is rewritten as format gates v2, which every older build refuses by name, then
+  `metadata.json` is written and read alone from then on. **Upgrade every host and `cladefs-gc`
+  before the first new build touches a bucket**: older builds no longer open it afterwards.
+- **Ratcheting at every boot (`[bucket] ratchet = "latest"`):** for environments that should
+  always run the newest writers (staging, or before cladefs is in production), set
+  ```toml
+  [bucket]
+  ratchet = "latest"   # default "manual": only `cladefsctl ratchet` advances the gates
+  ```
+  Each `cladefsd` then ratchets its home bucket to its build's latest `storage` at boot, before it
+  writes anything (a pre-ratchet bucket included), and logs the old and new `storage` when it
+  does. It then spreads the gates to every other bucket of its registry, each checked to be the
+  bucket recorded, as `cladefsctl ratchet` does, in the background: a member out of reach delays
+  no boot and is retried until reached. Concurrent boots and `cladefsctl ratchet` race safely
+  (compare-and-swap, never lowered). **Rollback is one-way:** once a bucket is ratcheted, hosts and
+  `cladefs-gc` on an older build fail hard on it, so a rollback must stay on a build that reads the
+  new version. Leave it unset in production until every host runs the new build.
 
 **Current storage ratchet milestones (`crates/formats/src/gates.rs`):**
 
@@ -1276,15 +1334,17 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 | 6 | 39 | Taking record + per-epoch states (`<C>e/<E>/state/<n>`), GET-acknowledged commits |
 | 7 | 40 (+ local wal v1) | `FSYNC_LEVEL_WAL` (`[wal]` host-shared POSIX WAL, `Record::wal`) |
 | 8 | 41 | `Kind::ReaderPin` expiring GC pins for placement-free read-only opens |
+| 9 | 41 (+ cell dir v21) | In-place `Encryption::Sectors` local segments, authenticated local punch-tail journals |
 
 **Format compatibility table (frozen vs. unfrozen):**
 
 | Format | Versions (this build) | Compatibility & refusal behavior |
 |---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `40` (unfrozen, exact) | Must match: `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` upgrade together. Mismatch refuses `OPEN` (`EPROTONOSUPPORT`). |
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `41` (unfrozen, exact) | Must match: `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` upgrade together. Mismatch refuses `OPEN` (`EPROTONOSUPPORT`). |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
 | Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
-| Format gates (`formats::gates::FORMAT`) | Frozen `1..=1` | Bucket `formats` ratchet object; older builds refuse a bucket ratcheted past their `CURRENT_STORAGE`. |
+| Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |
+| Bucket metadata (`bucket_cell::metadata::FORMAT`) | Frozen `1..=1` | `metadata.json`: gates and `storage_versions`. Unknown fields are read past and kept; a field is added with no version bump. |
 | Bucket events (`bucket_cell::events::FORMAT`) | Frozen `1..=1` | Global control-plane bucket events. |
 | Cell directories (`local_cell::layout::FORMAT`) | Frozen `18..=20` | `store`, WAL slots, segment logs, local checkpoints (`18`–`20`; v20 adds `Kind::Disk`). Refused with `ENOTSUP` outside range. |
 | Cell records (`cladefs_core::cell_dir::FORMAT`) | Frozen `1..=1` | `ancestry` and migration markers in cell directories. |
