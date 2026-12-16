@@ -82,12 +82,16 @@ async fn write(cell: CellId) {
     // must return through SQLite and xClose without issuing a second flush.
     let committing = Rc::new(Cell::new(false));
     let phase = committing.clone();
+    let outcome = Rc::new(Cell::new(None));
+    let observed = outcome.clone();
     let mut transaction =
         Box::pin(run(device(&g, cell, false), Options { max_extent_blocks: 2 }, move |db| {
             check(db)?;
             db.execute_batch("BEGIN; UPDATE items SET value = -value, payload = zeroblob(4096);")?;
             phase.set(true);
-            db.execute_batch("COMMIT")
+            let result = db.execute_batch("COMMIT");
+            observed.set(result.as_ref().err().and_then(rusqlite::Error::sqlite_error_code));
+            result
         }));
     poll_fn(|cx| {
         if let Poll::Ready(result) = transaction.as_mut().poll(cx) {
@@ -97,6 +101,8 @@ async fn write(cell: CellId) {
     })
     .await;
     drop(transaction);
+    // Recovery alone cannot tell whether SQLite falsely acknowledged the interrupted write.
+    assert_eq!(outcome.get(), Some(rusqlite::ErrorCode::SystemIoFailure));
     Arc::into_inner(g).unwrap().close();
 }
 
@@ -105,7 +111,7 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts(3, &bucket);
-    let _ended = Ended(nodes.iter().map(|n| n.id()).collect());
+    let ended = Ended(nodes.iter().map(|n| n.id()).collect());
     let cell = manager()
         .spawn(async {
             let made = connect(1)
@@ -154,4 +160,7 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
     for reader in readers {
         reader.await.unwrap();
     }
+    drop(ended);
+    let violations = bucket_cell::buggify::violations();
+    assert!(violations.is_empty(), "SQLite protocol violations: {violations:?}");
 }
