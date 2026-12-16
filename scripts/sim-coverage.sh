@@ -21,7 +21,7 @@
 #                                          its own as scripts/test.sh runs them (Linux, as its
 #                                          daemon is)
 #
-# Needs a nightly toolchain with llvm-tools, guest/rust's dated one unless CLADEFS_COVERAGE_TOOLCHAIN
+# Needs a nightly toolchain with llvm-tools, nightly-2026-10-12 unless CLADEFS_COVERAGE_TOOLCHAIN
 # names another (`rustup toolchain install nightly-YYYY-MM-DD --component llvm-tools`; the one
 # nightly the repository pins, board 8603), and cargo-llvm-cov (MIT/Apache-2.0).
 set -euo pipefail

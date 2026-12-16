@@ -402,20 +402,20 @@ linked into its caller's process on Hypervisor.framework, imported from semistri
 2026-11-26 (board 13054) and cut down on 2026-11-27 (the user, board 14519) to what the Mac path
 needs: cladefs's guests on an Apple Silicon Mac (`crates/libmachine-firecracker`, a
 Firecracker-compatible VMM on libmachine, which cladefs's guest tests run as `CLADEFS_FIRECRACKER`;
-DAX included), and a Mac build worker's VMM (`crates/machined`, whose calls its client makes are
-CreateMachine, StartMachine, GetMachine, ListMachines, DeleteMachine and StreamConsole). The KVM and
-x86-64 backend, suspension, the `Sandbox` layer, the Python bindings and machined's other calls are
-gone: Firecracker is the production VMM on Linux, and what the two share lives once, in crates of
-this workspace (`virtio_extent`, the guest kernel). doc-30 is libmachine's architecture, doc-31 the
-decisions it made before. Its tasks are `tag.libmachine=yes` on the board; those from its Backlog
+DAX included), and a Mac build worker's VMM (`crates/machined`). Its API includes CreateMachine,
+StartMachine, GetMachine, ListMachines, DeleteMachine, StreamConsole, PauseMachine, ResumeMachine,
+SnapshotMachine, ReleaseMachineCells, ReopenMachineCells and RestoreMachine. The KVM and x86-64
+backend, the `Sandbox` layer and the Python bindings are gone. Firecracker is the production VMM on
+Linux. Both VMMs use this workspace’s `virtio_extent` and guest kernel.
+doc-30 is libmachine's architecture, doc-31 the decisions it made before.
+Its tasks are `tag.libmachine=yes` on the board; those from its Backlog
 carry `libmachine=TASK-N`, never cited as `TASK-N` (cladefs's own numbers): cite them by board ID.
 
 - **Formats are not frozen** (the user, 2026-11-26): libmachine's snapshot files and its agent's
   wire protocol stay outside `formats/`. Each changes outright when the design is better, with its
   version bumped; the new code refuses every other version by name, with no migration, conversion
   or dual reader. machined's API is held to its client's by `go/compat.sh`.
-- **Guest code in tests is assembly, never raw bytes:** Rust tests and examples use dynasm
-  (`crates/libmachine/tests/common`).
+- **Guest code in tests is assembly, never raw bytes.**
 - **Guests.** Its tests boot cladefs's arm64 kernel and a small initramfs with libmachine's agent
   (`crates/libmachine/scripts/arm64-guest.sh` builds both on Linux and fetches them into
   `target/arm64-guest`); a test that needs the guest skips itself with a note, and

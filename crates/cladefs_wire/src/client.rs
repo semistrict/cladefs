@@ -111,15 +111,6 @@ impl CustomStageSlot {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    fn take_if(&self, expected: &Arc<dyn CustomStage>) -> Option<Arc<dyn CustomStage>> {
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if active.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
-            active.take()
-        } else {
-            None
-        }
-    }
-
     fn set_if_empty(&self, stage: Arc<dyn CustomStage>) -> Result<(), Errno> {
         if stage.size() != self.size {
             return Err(Errno::EINVAL);
@@ -745,14 +736,6 @@ impl CellClient {
         self.transfer.get().map_or(0, |transfer| transfer.used.load(Ordering::Relaxed))
     }
 
-    /// The transfer area's slots, taken until dropped, which no read or write then has.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn take_transfer_slots(&self) -> Vec<impl Sized> {
-        let transfer = blocking(self.transfer.get_or_init(&self.client))
-            .expect("taking transfer slots registers the transfer area");
-        std::iter::from_fn(|| Transfer::take(&transfer, 1)).collect()
-    }
-
     /// Sends `header`, `payload` and `fds`, a request, as they are, however malformed, and
     /// returns its reply.
     #[cfg(any(test, feature = "testing"))]
@@ -955,15 +938,6 @@ impl CellClient {
         Ok((mappings, frozen))
     }
 
-    /// Whether the guest's filesystem is frozen on the connection's stream (`MAPPINGS_FROZEN`,
-    /// board 15014).
-    pub fn stream_frozen(&self) -> Result<bool> {
-        let reply = self
-            .client
-            .request_blocking(&Request::Mappings { quiescent: false, release: false })?;
-        Ok(reply.header.flags & MAPPINGS_FROZEN != 0)
-    }
-
     /// cladefs: maps `mappings`, each at its offset in the window, its extent's bytes or zeros, in
     /// order, the first that fails failing the call, those before it mapped, in as few `MAP`
     /// requests as their payloads hold, each one change of the window (TASK-92.14, board 6917,
@@ -1121,19 +1095,6 @@ impl CellClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn stage_counts(&self) -> StageCounts {
         self.client.stage_counts()
-    }
-
-    /// cladefs: the runs of private pages this process made of the cell's window so far, their
-    /// pages and nanoseconds, which it tells the daemon ([`STAGE_COUNTS`]).
-    #[cfg(any(test, feature = "testing"))]
-    pub fn private_counts(&self) -> PrivateCosts {
-        self.client.stage_counts.private(self.client.stage().as_ref())
-    }
-
-    /// cladefs: the runs of pages its window keeps installed at most, once it is created.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn window_budget(&self) -> Option<usize> {
-        self.client.stage().map(|stage| stage.budget())
     }
 
     /// cladefs: whether its daemon went, closing the connection: what fails from then on fails for
@@ -1431,38 +1392,16 @@ impl CellClient {
     /// synchronous round-trip so every receiver-thread callback has finished and been ACKed before
     /// returning. Allows a subsequent same-sized [`Self::attach_custom_window`].
     pub fn detach_custom_window(&self) -> Result<(), Error> {
-        self.detach_custom_window_inner(None)
-    }
-
-    /// Detaches the active [`CustomStage`] only if it matches `expected` by `Arc::ptr_eq`, so a
-    /// failed secondary attachment's cleanup can never disturb an already-registered stage.
-    pub fn detach_custom_window_if(&self, expected: &Arc<dyn CustomStage>) -> Result<(), Error> {
-        self.detach_custom_window_inner(Some(expected))
-    }
-
-    fn detach_custom_window_inner(
-        &self,
-        expected: Option<&Arc<dyn CustomStage>>,
-    ) -> Result<(), Error> {
         let mut faults = self.faults.lock().unwrap();
         if !matches!(*faults, Some(FaultHandle::External)) {
             return Ok(());
         }
         let size = if let Some(existing) = self.client.stage() {
             if let WindowStage::Custom(slot) = &*existing {
-                let taken = match expected {
-                    Some(exp) => slot.take_if(exp),
-                    None => slot.take(),
-                };
-                if let Some(old) = taken {
+                if let Some(old) = slot.take() {
                     old.release();
-                    Some(slot.size)
-                } else {
-                    if expected.is_some() {
-                        return Ok(());
-                    }
-                    Some(slot.size)
                 }
+                Some(slot.size)
             } else {
                 None
             }
@@ -1742,13 +1681,6 @@ impl DaemonConnection {
         self.opening(Path::new(&target), Opening::Create(capacity, Kind::Memory))
     }
 
-    /// Creates and opens a new managed block-device disk cell (`Kind::Disk`) for `tenant` with
-    /// `capacity` bytes on a disk chosen automatically by the daemon.
-    pub fn create_disk_cell(self, tenant: u64, capacity: u64) -> Result<CellClient, Error> {
-        let target = cladefs_core::CellId { tenant, id: 0 }.to_string();
-        self.opening(Path::new(&target), Opening::Create(capacity, Kind::Disk))
-    }
-
     /// Forks version `from` into a new managed cell for `tenant` on a disk chosen automatically by
     /// the daemon (hotbed question 547).
     pub fn open_forked_cell(
@@ -1794,23 +1726,6 @@ impl DaemonConnection {
         capacity: u64,
     ) -> Result<CellClient, Error> {
         self.opening(cell_dir.as_ref(), Opening::CreateEphemeral(capacity, Kind::Memory))
-    }
-
-    /// cladefs: the cell at `cell_dir`, as [`DaemonConnection::open`] has it, made, if it doesn't
-    /// exist, a block-device disk cell (`Kind::Disk`, `VIRTIO_EXTENT_F_DISK`) rather than an Fxfs
-    /// one.
-    pub fn open_disk(self, cell_dir: impl AsRef<Path>, capacity: u64) -> Result<CellClient, Error> {
-        self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Disk))
-    }
-
-    /// cladefs: creates (or reopens) a standalone host-local ephemeral block-device disk cell
-    /// (`Kind::Disk`) at `cell_dir` with `capacity` bytes (zero bucket uploads).
-    pub fn open_disk_ephemeral(
-        self,
-        cell_dir: impl AsRef<Path>,
-        capacity: u64,
-    ) -> Result<CellClient, Error> {
-        self.opening(cell_dir.as_ref(), Opening::CreateEphemeral(capacity, Kind::Disk))
     }
 
     /// cladefs: reopens an existing host-local ephemeral memory cell at `cell_dir` in place
@@ -3059,14 +2974,6 @@ impl Drop for Transfer {
         unsafe { libc::munmap(self.addr.as_ptr().cast(), self.len()) };
     }
 }
-
-/// The bytes of a VM cell's transfer area's slot, for tests.
-#[cfg(any(test, feature = "testing"))]
-pub const TRANSFER_SLOT: usize = TransferShape::VM.slot;
-
-/// The slots of a VM cell's transfer area, for tests.
-#[cfg(any(test, feature = "testing"))]
-pub const TRANSFER_SLOTS: usize = TransferShape::VM.slots;
 
 /// A slot of the transfer area, a request's: taken from the area's free slots while the request's
 /// caller has it, and while the daemon may access it, until it answers the request
