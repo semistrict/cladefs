@@ -420,12 +420,11 @@ fn strict_a_refused_call_kills_after_reporting_it() {
         libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
         "status {status:#x}, stderr {err}"
     );
-    // `openat(AT_FDCWD, path)`: the whole line, its first argument the directory's.
-    let dir = libc::AT_FDCWD as libc::c_long as u64;
-    assert!(
-        err.starts_with(&format!("{REFUSAL_MARKER}{} ({dir:#x}, 0x", libc::SYS_openat)),
-        "{err}"
-    );
+    // `openat(AT_FDCWD, path)`: the whole line, its first argument the directory's. An `int`, whose
+    // register's high word the caller may leave sign-extended or zero: the kernel reads the low.
+    let dir = format!("{:x}, 0x", libc::AT_FDCWD as u32);
+    let head = format!("{REFUSAL_MARKER}{} (0x", libc::SYS_openat);
+    assert!(err.starts_with(&head) && err.contains(&dir), "{err}");
     assert!(err.ends_with(")\n") && err.lines().count() == 1, "{err}");
 }
 
