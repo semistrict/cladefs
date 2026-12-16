@@ -3124,7 +3124,7 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
             super::call(&sender, &mut receiver, Header { id, ..header }, payload)
         };
         if copying {
-            // A writer's extents of its own, as the read-only cell's.
+            // A writer's extents of its own, committed, as the read-only cell's.
             for sequence in 1..=2 {
                 let written = Header::new(WRITE, 0).with_body(&WriteBody {
                     cell,
@@ -3135,6 +3135,9 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
                 let written = call(written, &vec![0x5a; 2 * ps as usize]);
                 assert_eq!(written.header.status, 0, "{whose} write");
             }
+            // Sealed, as a window maps only an extent committed.
+            let committed = call(Header::new(COMMIT, 0).with_flags(COMMIT_UPLOADED), &[]);
+            assert_eq!(committed.header.status, 0, "{whose} commit");
         }
         let flags = if copying { WINDOW_COPYING } else { 0 };
         let window = Header::new(WINDOW, 0)
