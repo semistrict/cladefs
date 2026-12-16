@@ -101,7 +101,7 @@ struct Staged {
     base_minted: u64,
     /// Extents minted and written during this staged batch (never referenced by `committed`).
     extents: BTreeSet<ExtentId>,
-    /// Extents from `committed` (or staged extents whose immediate free failed) left unreferenced
+    /// Extents from `committed` (or staged extents still pinned by readers) left unreferenced
     /// by staged writes, freed only after the final root commit.
     dead: Vec<ExtentId>,
 }
@@ -207,6 +207,18 @@ struct ReclaimState {
     failed: bool,
     /// Cumulative nanoseconds spent in async dying-extent reclamation.
     async_free_ns: u64,
+}
+
+impl ReclaimState {
+    fn ensure_idle(&self) -> Result<(), Error> {
+        ensure!(
+            self.active_runs == 0 && self.freeing_batches.is_empty(),
+            "closing block device with {} active runs snapshot(s) and {} free batch(es) in flight",
+            self.active_runs,
+            self.freeing_batches.len()
+        );
+        Ok(())
+    }
 }
 
 /// Inserts `range` into a sorted, non-overlapping coalesced range list (review 308 finding 1802).
@@ -439,6 +451,68 @@ async fn free(device: &dyn Device, extents: &[ExtentId]) -> Vec<ExtentId> {
         }
     }
     failed
+}
+
+/// Extents temporarily out of the reclaim queue while the caller holds Inner.
+/// Return them on *every* exit unless a new root explicitly takes them over.
+/// Concurrent background frees have their own owner in freeing_batches.
+struct ReclaimBatch<'a> {
+    blocks: &'a BlockDevice,
+    pending: Vec<ExtentId>,
+}
+
+impl ReclaimBatch<'_> {
+    /// Free is idempotent and IDs are never reused. Until the answer arrives,
+    /// even the extent whose free is in flight stays ours to retry on drop.
+    async fn free(mut self) -> usize {
+        self.pending = free(&**self.blocks.device, &self.pending).await;
+        self.pending.len()
+    }
+
+    /// A cancelled or failed rollback can leave staged extents in the
+    /// queue that the last durable root does not name (board 18124).
+    async fn free_on_close(self) -> Result<(), Error> {
+        let remaining = self.free().await;
+        ensure!(
+            remaining == 0,
+            "closing block device with {remaining} extents that failed to free"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for ReclaimBatch<'_> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let mut reclaim = self.blocks.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.dying.append(&mut self.pending);
+        }
+    }
+}
+
+/// A cancelled write can land after its would-be cleanup. Until answered,
+/// only recovery may decide what to free, including for an uncommitted stage.
+enum Writing {
+    Stage,
+    Root,
+}
+
+struct InFlightWrite<'a> {
+    writing: Writing,
+    blocks: &'a BlockDevice,
+    awaiting: Option<&'a mut Inner>,
+}
+
+impl Drop for InFlightWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.awaiting.take() {
+            let reason = match self.writing {
+                Writing::Stage => "block device stage cancelled while writing extents",
+                Writing::Root => "block device flush cancelled while root commit was in flight",
+            };
+            self.blocks.fail_write(inner, reason.into());
+        }
+    }
 }
 
 /// Payload written alongside a `Root` commit in [`BlockDevice::commit_root_inner`].
@@ -751,14 +825,7 @@ impl BlockDevice {
             "closing block device while {} fetched page(s) remain held",
             inner.fetches
         );
-        {
-            let reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            ensure!(
-                reclaim.active_runs == 0 && reclaim.freeing_batches.is_empty(),
-                "closing block device while {} active runs snapshot(s) remain held",
-                reclaim.active_runs
-            );
-        }
+        self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).ensure_idle()?;
         if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
         }
@@ -766,17 +833,8 @@ impl BlockDevice {
     }
 
     async fn close_free_staged_async(&self, inner: &mut Inner) -> Result<(), Error> {
-        if let Some(mut staged) = inner.staged.take() {
-            let extents: Vec<_> = staged.extents.iter().copied().collect();
-            if !extents.is_empty() {
-                let failed = free(&**self.device, &extents).await;
-                if !failed.is_empty() {
-                    staged.extents = failed.into_iter().collect();
-                    let count = staged.extents.len();
-                    inner.staged = Some(staged);
-                    bail!("closing block device with {count} staged extents that failed to free");
-                }
-            }
+        if let Some(extents) = self.rollback_stage(inner) {
+            ReclaimBatch { blocks: self, pending: extents }.free_on_close().await?;
         }
         Ok(())
     }
@@ -784,30 +842,29 @@ impl BlockDevice {
     async fn close_finish_async(&self, inner: &mut Inner) -> Result<(), Error> {
         // Superseded dying-list metadata extents are never mapped in the window, so always try to
         // free any remaining ones on close.
-        let dying_lists = std::mem::take(&mut inner.dying_lists);
-        if !dying_lists.is_empty() {
-            inner.dying_lists = free(&**self.device, &dying_lists).await;
+        if !inner.dying_lists.is_empty() {
+            inner.dying_lists = free(&**self.device, &inner.dying_lists).await;
         }
         // What waits to be freed, which the last root names, so that a crash before the extent
         // device's closing seals the frees frees them again; not the list it names, which the
         // next opening reads. If physical window unmapping still failed, leave `reclaim.dying` for
         // recovery on reopen rather than freeing extents still physically mapped (review 306 #1786).
-        if self.window.is_none() || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty())
-        {
-            let dying = {
-                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                if reclaim.active_runs == 0 {
-                    std::mem::take(&mut reclaim.dying)
-                } else {
-                    Vec::new()
-                }
-            };
-            if !dying.is_empty() {
-                let failed = free(&**self.device, &dying).await;
-                if !failed.is_empty() {
-                    self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
-                }
+        let dying = {
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            // Neither pin_runs nor background reclamation needs Inner. They
+            // can start during staged cleanup after preflight (board 18315).
+            // Check and take under one lock, before issuing the last free.
+            reclaim.ensure_idle()?;
+            if self.window.is_none()
+                || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty())
+            {
+                std::mem::take(&mut reclaim.dying)
+            } else {
+                Vec::new()
             }
+        };
+        if !dying.is_empty() {
+            ReclaimBatch { blocks: self, pending: dying }.free_on_close().await?;
         }
         self.device.close().await.context("closing the device")
     }
@@ -829,7 +886,7 @@ impl BlockDevice {
         self.tree_epoch.load(Ordering::Acquire)
     }
 
-    /// Returns `true` if a root commit failed with uncertain durability (lock-free; review 393
+    /// Returns `true` if a stage or root write has an uncertain outcome (lock-free; review 393
     /// finding 2382).
     pub fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
@@ -1940,18 +1997,15 @@ impl BlockDevice {
         }
         // What it minted is spent, whatever came of it.
         inner.mint = next;
-        if let Err(error) = plan.write(device, None).await {
+        let mut guard =
+            InFlightWrite { writing: Writing::Stage, blocks: self, awaiting: Some(inner) };
+        let written = plan.write(device, None).await;
+        let inner = guard.awaiting.take().expect("stage write in flight");
+        if let Err(error) = written {
             let error = match error {
                 Failure::Writing(err) | Failure::Committing(err) => err,
             };
-            let wrote: Vec<_> = plan.extents().collect();
-            let failed = free(device, &wrote).await;
-            if let Some(staged) = &mut inner.staged {
-                staged.extents.extend(failed.iter().copied());
-            }
-            if !failed.is_empty() {
-                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
-            }
+            ReclaimBatch { blocks: self, pending: plan.extents().collect() }.free().await;
             return Err(error.context("staging the block device"));
         }
         let staged = inner.staged.get_or_insert_with(|| Staged {
@@ -1974,16 +2028,26 @@ impl BlockDevice {
                 staged.dead.push(*extent);
             }
         }
-        if !free_now.is_empty() {
-            let failed = free(device, &free_now).await;
-            staged.extents.extend(failed.iter().copied());
-            staged.dead.extend(failed);
-        }
+        // Install the replacement before retiring what it superseded.
         inner.pages.apply(plan);
+        if !free_now.is_empty() {
+            ReclaimBatch { blocks: self, pending: free_now }.free().await;
+        }
         // Do not bump `tree_epoch`: `committed_pages()` (served to `runs*`, `warm_tree*`, and
         // `resolve_extents_async`) stays pinned to `staged.committed` until `flush()` commits and
         // seals the staged extents (board 16700).
         Ok(())
+    }
+
+    /// Restore the committed view before the first free can land. From here
+    /// on only reclamation can be outstanding, including on a cancelled close.
+    fn rollback_stage(&self, inner: &mut Inner) -> Option<Vec<ExtentId>> {
+        let staged = inner.staged.take()?;
+        inner.pages = staged.committed;
+        inner.pages.set_sparse_denom(inner.sparse_denom);
+        inner.pages.set_max_nodes(inner.max_cached_nodes);
+        self.tree_epoch.fetch_add(1, Ordering::Release);
+        Some(staged.extents.into_iter().collect())
     }
 
     /// Discards uncommitted writes and staged batches ([`BlockDevice::stage`]), freeing extents
@@ -2001,28 +2065,17 @@ impl BlockDevice {
         let inner = &mut *inner;
         let device = &**self.device;
         let block_size = device.block_size() as usize;
-        if let Some(staged) = inner.staged.take() {
-            let extents: Vec<_> = staged.extents.into_iter().collect();
+        if let Some(extents) = self.rollback_stage(inner) {
             if !extents.is_empty() {
+                let batch = ReclaimBatch { blocks: self, pending: extents };
                 let active_runs =
                     self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).active_runs;
-                if active_runs > 0 {
-                    // Defer freeing while an unlocked `runs_async` snapshot may still be reading
-                    // staged tree nodes (review 387 finding 2326).
-                    self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(extents);
-                } else {
-                    let failed = free(device, &extents).await;
-                    if !failed.is_empty() {
-                        self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
-                    }
+                if active_runs == 0 {
+                    batch.free().await;
                     // Best-effort flush of staged-extent frees; unreferenced extents stay reclaimable by GC.
                     let _ = device.flush().await;
                 }
             }
-            inner.pages = staged.committed;
-            inner.pages.set_sparse_denom(inner.sparse_denom);
-            inner.pages.set_max_nodes(inner.max_cached_nodes);
-            self.tree_epoch.fetch_add(1, Ordering::Release);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
             let base_journal = inner.pages.journal();
@@ -2217,18 +2270,14 @@ impl BlockDevice {
             inner.flush_stats.sparse_chunks += plan.sparse_chunks;
             inner.flush_stats.plan_sparse_ns += plan.plan_sparse_ns;
             inner.flush_stats.plan_rest_ns += plan_ns.saturating_sub(plan.plan_sparse_ns);
-            let staged = inner.staged.take();
-            if let Some(staged) = &staged {
+            if let Some(staged) = &inner.staged {
                 plan.dead.extend(staged.dead.iter().copied());
             }
-            if let Err(err) = self
-                .commit_root_async(inner, &plan, version, capacity, on_durable.take())
+            // The committed view remains authoritative until the root is confirmed.
+            self.commit_root_async(inner, &plan, version, capacity, on_durable.take())
                 .await
-                .context("flushing the block device")
-            {
-                inner.staged = staged;
-                return Err(err);
-            }
+                .context("flushing the block device")?;
+            let staged = inner.staged.take();
             inner.min_write_version = inner.min_write_version.max(version);
             if changed || !inner.pages.journal_entries().is_empty() {
                 let t_apply = crate::Timer::start();
@@ -2246,9 +2295,8 @@ impl BlockDevice {
         // cancellation during reclamation can never leave the in-memory tree behind the durable
         // root (review 306 #1787, review 522 #3348).
         if self.window.is_some() && !inner.dying_lists.is_empty() {
-            let lists_to_free = std::mem::take(&mut inner.dying_lists);
             let t_free = crate::Timer::start();
-            inner.dying_lists = free(&**self.device, &lists_to_free).await;
+            inner.dying_lists = free(&**self.device, &inner.dying_lists).await;
             inner.flush_stats.free_ns += t_free.elapsed_ns();
         }
         self.maybe_free_dying_async(inner).await;
@@ -2283,11 +2331,8 @@ impl BlockDevice {
             std::mem::take(&mut reclaim.dying)
         };
         let t_free = crate::Timer::start();
-        let failed = free(&**self.device, &dying).await;
+        ReclaimBatch { blocks: self, pending: dying }.free().await;
         inner.flush_stats.free_ns += t_free.elapsed_ns();
-        if !failed.is_empty() {
-            self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(failed);
-        }
     }
 
     /// Commits the root naming `plan`'s tree: the plan's extents written first, the last write
@@ -2330,6 +2375,13 @@ impl BlockDevice {
         .await
     }
 
+    fn fail_write(&self, inner: &mut Inner, reason: String) {
+        inner.failed = Some(reason);
+        self.failed.store(true, Ordering::Release);
+        self.tree_epoch.fetch_add(1, Ordering::Release);
+        self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+    }
+
     async fn commit_root_inner_async(
         &self,
         inner: &mut Inner,
@@ -2347,33 +2399,29 @@ impl BlockDevice {
                 reclaim.freeing_batches.values().flat_map(|b| b.iter().copied()).collect();
             (carried, freeing)
         };
-        let carried_lists = std::mem::take(&mut inner.dying_lists);
-        let named = inner.list.take();
-        let next_dying: Vec<_> = carried
+        let mut batch = ReclaimBatch { blocks: self, pending: carried };
+        let next_dying: Vec<_> = batch
+            .pending
             .iter()
             .copied()
-            .chain(carried_lists.iter().copied())
-            .chain(named)
+            .chain(inner.dying_lists.iter().copied())
+            .chain(inner.list)
             .chain(plan_dead.iter().copied())
             .collect();
         let root_dying: Vec<_> =
             next_dying.iter().copied().chain(in_flight_freeing.iter().copied()).collect();
         // More than a list holds, which no root read back may name (board 8549): nothing written.
-        if root_dying.len() as u64 > MAX_LISTED {
-            self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
-            (inner.dying_lists, inner.list) = (carried_lists, named);
-            bail!("{} extents dying, past the {MAX_LISTED} a list holds", root_dying.len());
-        }
+        ensure!(
+            root_dying.len() as u64 <= MAX_LISTED,
+            "{} extents dying, past the {MAX_LISTED} a list holds",
+            root_dying.len()
+        );
         // Too many dying extents for the root, listed in an extent of their own, written with it.
         let mut list = None;
         let (dying_slice, dying_list): (&[ExtentId], Option<(ExtentId, u64)>) = if root_dying.len()
             > DYING_KEPT
         {
             let Some(next_mint) = inner.mint.checked_add(1).filter(|&n| n < u64::MAX) else {
-                // Restore pending reclamation state before failing on sequence exhaustion
-                // (review 310 finding 1813, review 452 finding 2889).
-                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
-                (inner.dying_lists, inner.list) = (carried_lists, named);
                 bail!("extent sequence space exhausted");
             };
             let extent = ExtentId::new(device.cell(), inner.mint);
@@ -2403,7 +2451,7 @@ impl BlockDevice {
                     Some(&plan.entry),
                 ),
             };
-            match Root::encode_parts_as(
+            Root::encode_parts_as(
                 inner.mint,
                 dying_slice,
                 dying_list,
@@ -2412,57 +2460,11 @@ impl BlockDevice {
                 skip_mask,
                 extra_journal,
                 version,
-            ) {
-                Ok(encoded) => encoded,
-                Err(error) => {
-                    self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).dying.extend(carried);
-                    (inner.dying_lists, inner.list) = (carried_lists, named);
-                    return Err(error);
-                }
-            }
+            )?
         };
         let t_write = crate::Timer::start();
-        // Cancellation guard (review 514 #3281): if an async `flush_async()` future is dropped
-        // mid-commit, mark the block device failed and restore pending reclamation state so a
-        // later operation never observes stale in-memory pages or leaked dying extents.
-        struct CommitCancelGuard<'a> {
-            device: &'a BlockDevice,
-            inner: Option<&'a mut Inner>,
-            carried: Vec<ExtentId>,
-            carried_lists: Vec<ExtentId>,
-            named: Option<ExtentId>,
-            armed: bool,
-        }
-        impl Drop for CommitCancelGuard<'_> {
-            fn drop(&mut self) {
-                if !self.armed {
-                    return;
-                }
-                if let Some(inner) = self.inner.as_mut() {
-                    inner.failed =
-                        Some("block device flush cancelled while root commit was in flight".into());
-                    inner.dying_lists.extend(std::mem::take(&mut self.carried_lists));
-                    if let Some(ext) = self.named.take() {
-                        inner.dying_lists.push(ext);
-                    }
-                }
-                self.device.failed.store(true, Ordering::Release);
-                self.device.tree_epoch.fetch_add(1, Ordering::Release);
-                {
-                    let mut reclaim = self.device.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                    reclaim.failed = true;
-                    reclaim.dying.extend(std::mem::take(&mut self.carried));
-                }
-            }
-        }
-        let mut guard = CommitCancelGuard {
-            device: self,
-            inner: Some(inner),
-            carried,
-            carried_lists,
-            named,
-            armed: true,
-        };
+        let mut guard =
+            InFlightWrite { writing: Writing::Root, blocks: self, awaiting: Some(inner) };
         let written = async {
             if let Some((extent, bytes)) = &list {
                 let listed = device
@@ -2482,17 +2484,13 @@ impl BlockDevice {
                 }
                 CommitPayload::Journal { plan } => {
                     let dirty_buf =
-                        guard.inner.as_deref().expect("commit guard inner").pages.dirty_buf();
+                        guard.awaiting.as_deref().expect("commit guard inner").pages.dirty_buf();
                     plan.write(device, dirty_buf, &encoded, on_durable).await
                 }
             }
         }
         .await;
-        guard.armed = false;
-        let carried = std::mem::take(&mut guard.carried);
-        let carried_lists = std::mem::take(&mut guard.carried_lists);
-        let named = guard.named.take();
-        let inner = guard.inner.take().expect("commit guard inner");
+        let inner = guard.awaiting.take().expect("root write in flight");
         inner.flush_stats.write_commit_ns += t_write.elapsed_ns();
         match written {
             Ok(()) => {}
@@ -2503,38 +2501,31 @@ impl BlockDevice {
                     CommitPayload::Tree { plan, .. } => wrote.extend(plan.extents()),
                     CommitPayload::Journal { plan } => wrote.push(plan.extent),
                 }
-                let failed = free(device, &wrote).await;
-                {
-                    let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                    reclaim.dying.extend(carried);
-                    reclaim.dying.extend(failed);
-                }
-                (inner.dying_lists, inner.list) = (carried_lists, named);
+                // A definite refusal transfers the new extents to cleanup.
+                // The old root still owns its list and staged view.
+                ReclaimBatch { blocks: self, pending: wrote }.free().await;
                 return Err(error);
             }
             Err(Failure::Committing(error)) => {
                 let error = error.context("committing the block device's root");
-                inner.failed = Some(format!("{error:#}"));
-                self.failed.store(true, Ordering::Release);
-                self.tree_epoch.fetch_add(1, Ordering::Release);
-                self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).failed = true;
+                self.fail_write(inner, format!("{error:#}"));
                 return Err(error);
             }
         }
+        let named = inner.list;
         inner.list = list.map(|(extent, _)| extent);
         // Install dying list metadata synchronously with zero `.await` points after `written`
         // succeeds so the caller immediately installs the committed page tree before yielding to
         // reclamation (review 522 #3348).
+        let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+        reclaim.list_present = inner.list.is_some();
         if self.window.is_none() {
-            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            reclaim.list_present = inner.list.is_some();
+            inner.dying_lists.clear();
+            batch.pending.clear();
             reclaim.dying.extend(next_dying);
         } else {
-            inner.dying_lists.extend(carried_lists);
             inner.dying_lists.extend(named);
-            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            reclaim.list_present = inner.list.is_some();
-            reclaim.dying.extend(carried);
+            reclaim.dying.append(&mut batch.pending);
             reclaim.dying.extend(plan_dead.iter().copied());
         }
         Ok(())
