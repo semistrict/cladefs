@@ -10,13 +10,16 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use serde_json::Value;
 use tokio::io::unix::AsyncFd;
+use tokio::net::UnixStream;
 use tokio::sync::{oneshot, watch};
 use tonic::Status;
 
-use super::{MAX_FC_LOG_READ_BYTES, MAX_FC_LOG_TAIL_BYTES, SOCKET_WAIT, open_regular_nofollow};
+use super::{MAX_FC_LOG_READ_BYTES, MAX_FC_LOG_TAIL_BYTES, open_regular_nofollow};
+use crate::vmm::fc_http;
 use crate::vmm::jail::{self, JailSpawnPlan};
 
 /// Ensures a newly spawned Firecracker child is killed immediately if `Vm::start` / `Vm::restore`
@@ -225,27 +228,55 @@ pub(super) async fn take_spawned(
     Ok(child)
 }
 
-pub(super) async fn wait_for_socket(api_sock: &Path, child: &mut Child) -> Result<(), Status> {
-    let deadline = Instant::now() + SOCKET_WAIT;
-    while Instant::now() < deadline {
-        if api_sock.exists() {
-            return Ok(());
+pub(super) async fn initial_put(
+    api: UnixStream,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Option<Value>, Status> {
+    fc_http::request_on(std::future::ready(Ok(api)), "PUT", path, Some(body), timeout).await
+}
+
+/// bind creates the path before listen. Retry only connection establishment and give the
+/// first PUT this stream so a failed request (especially snapshot load) is never replayed.
+pub(super) async fn wait_for_socket(
+    api_sock: &Path,
+    child: &mut Child,
+    wait: Duration,
+) -> Result<UnixStream, Status> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+
+    tokio::time::timeout(wait, async {
+        loop {
+            if let Some(st) = child
+                .try_wait()
+                .map_err(|e| Status::internal(format!("polling Firecracker process: {e}")))?
+            {
+                return Err(Status::failed_precondition(format!(
+                    "firecracker exited before API socket was ready ({st})"
+                )));
+            }
+            match UnixStream::connect(api_sock).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => {
+                    return Err(Status::failed_precondition(format!(
+                        "connecting to Firecracker API socket {}: {e}",
+                        api_sock.display()
+                    )));
+                }
+            }
         }
-        if let Some(st) = child
-            .try_wait()
-            .map_err(|e| Status::internal(format!("polling Firecracker process: {e}")))?
-        {
-            return Err(Status::failed_precondition(format!(
-                "firecracker exited before binding API socket ({st})"
-            )));
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    Err(Status::deadline_exceeded(format!(
-        "firecracker did not create API socket {} within {}s",
-        api_sock.display(),
-        SOCKET_WAIT.as_secs()
-    )))
+    })
+    .await
+    .map_err(|_| {
+        Status::deadline_exceeded(format!(
+            "firecracker API socket {} was not ready within {wait:?}",
+            api_sock.display()
+        ))
+    })?
 }
 
 pub(super) fn spawn_console_pump(

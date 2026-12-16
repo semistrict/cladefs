@@ -36,7 +36,7 @@ use tonic::Status;
 use super::cpu_template::{CpuTemplate, FirecrackerCpuConfig, HostCpu};
 use super::{Ended, StartContext, errno_status, fc_http, jail, kvm_mmu};
 use crate::{checks, proto};
-use fc_process::{read_fc_log_tail, wait_for_socket};
+use fc_process::{initial_put, read_fc_log_tail, wait_for_socket};
 use fc_resources::{AutoMemCell, VmCleanup};
 
 /// Default Firecracker vsock guest CID (Firecracker isolates each VM's vsock to its own UDS).
@@ -45,7 +45,7 @@ const GUEST_VSOCK_CID: u32 = 3;
 const CLADEFS_VSOCK_PORT: u32 = 0x4658_0000;
 /// Alignment for backend-served `pmem` DAX windows (2 MiB).
 const DAX_ALIGN: u64 = 2 << 20;
-/// Timeout waiting for Firecracker to create its API Unix socket after spawn.
+/// Timeout waiting for Firecracker to listen on its API Unix socket after spawn.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
 /// Timeout for ordinary Firecracker REST calls.
 const API_TIMEOUT: Duration = Duration::from_secs(30);
@@ -412,7 +412,7 @@ impl Vm {
             .map(|net| (net.tap_name().to_owned(), net.guest_mac().to_owned()));
 
         let setup_fut = async {
-            wait_for_socket(&api_sock, child.as_mut()).await?;
+            let api = wait_for_socket(&api_sock, child.as_mut(), SOCKET_WAIT).await?;
 
             let mut machine_cfg = json!({
                 "vcpu_count": plan.vcpus,
@@ -423,8 +423,7 @@ impl Vm {
             if let FirecrackerCpuConfig::Static(static_name) = fc_cpu_config {
                 machine_cfg["cpu_template"] = json!(static_name);
             }
-            fc_http::request(&api_sock, "PUT", "/machine-config", Some(&machine_cfg), API_TIMEOUT)
-                .await?;
+            initial_put(api, "/machine-config", &machine_cfg, API_TIMEOUT).await?;
             if let FirecrackerCpuConfig::Custom(custom_cfg) = &fc_cpu_config {
                 fc_http::request(&api_sock, "PUT", "/cpu-config", Some(custom_cfg), API_TIMEOUT)
                     .await?;
@@ -865,10 +864,79 @@ impl Drop for Vm {
 
 #[cfg(test)]
 mod spawn_tests {
-    use super::fc_process::{ChildKillOnDrop, take_spawned};
+    use super::SOCKET_WAIT;
+    use super::fc_process::{ChildKillOnDrop, initial_put, take_spawned, wait_for_socket};
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+    use std::time::Duration;
     use tokio::sync::{oneshot, watch};
     use tonic::Code;
+
+    #[tokio::test]
+    async fn api_socket_waits_for_listen_and_observes_child_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api");
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        let mut child =
+            ChildKillOnDrop::new(std::process::Command::new("sleep").arg("30").spawn().unwrap());
+        let _listening = {
+            let ready = wait_for_socket(&path, child.as_mut(), SOCKET_WAIT);
+            tokio::pin!(ready);
+            assert!(futures::poll!(&mut ready).is_pending());
+            socket.bind(&path).unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut ready).await.is_err());
+            let listener = socket.listen(1).unwrap();
+            let api = ready.await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            // A rejected snapshot must reach the caller on the original connection.
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            peer.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 7\r\n\r\ninvalid")
+                .await
+                .unwrap();
+            let err = initial_put(api, "/snapshot/load", &json!({}), Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            let mut request = String::new();
+            peer.read_to_string(&mut request).await.unwrap();
+            assert!(request.starts_with("PUT /snapshot/load HTTP/1.1\r\n"));
+            assert!(request.ends_with("\r\n\r\n{}"));
+            assert_eq!(err.code(), Code::InvalidArgument);
+            assert!(err.message().contains("invalid"));
+            listener
+        };
+        child.as_mut().kill().unwrap();
+        child.as_mut().wait().unwrap();
+        let err = wait_for_socket(&path, child.as_mut(), SOCKET_WAIT).await.unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("exited"));
+    }
+
+    #[tokio::test]
+    async fn api_socket_bounds_refusal_and_preserves_other_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api");
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&path).unwrap();
+        let mut child =
+            ChildKillOnDrop::new(std::process::Command::new("sleep").arg("30").spawn().unwrap());
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_socket(&path, child.as_mut(), Duration::from_millis(50)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.code(), Code::DeadlineExceeded);
+        let bad = dir.path().join("loop");
+        symlink(&bad, &bad).unwrap();
+        let err =
+            wait_for_socket(&bad, child.as_mut(), Duration::from_millis(100)).await.unwrap_err();
+        assert!(
+            err.message().contains(&std::io::Error::from_raw_os_error(libc::ELOOP).to_string())
+        );
+        child.kill_and_wait().await;
+    }
 
     #[tokio::test]
     async fn cancellation_during_spawn_waits_for_child_reaping() {

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tonic::Status;
 
@@ -251,7 +252,7 @@ impl VsockBridge {
                     let target = host_target.clone();
                     let mut conn_stop = stop_rx.clone();
                     tokio::spawn(async move {
-                        let Ok(mut to_host) = tokio::net::UnixStream::connect(&target).await else {
+                        let Ok(mut to_host) = UnixStream::connect(&target).await else {
                             return;
                         };
                         tokio::select! {
