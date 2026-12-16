@@ -3124,6 +3124,40 @@ async fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
     }
 }
 
+/// Board 18035: a refused migration's rmdir succeeded but its parent sync did not.
+/// The next refusal must finish the barrier before it can forget the receiving entry.
+#[madsim::test]
+async fn refused_migration_retries_the_removal_barrier() {
+    use cladefs::ephemeral_host::{self, Entry, Migrating};
+    use host_fs::{aio, faults};
+
+    let host = cladefs::Host::new();
+    let journal = ephemeral_host::open_on(&host, Path::new("/journal")).await.unwrap();
+    let entry = Entry {
+        child: cladefs::CellId { tenant: 0, id: 2 },
+        origin: bucket_cell::layout::Origin {
+            parent: cladefs::CellId { tenant: 0, id: 1 },
+            at: 1,
+            epoch: 1,
+        },
+        path: PathBuf::from("/cells/child"),
+        bucket: "memory:///migration".into(),
+        epoch: 1,
+        migrating: Some(Migrating::Receiving { id: 1, token: 1 }),
+    };
+    journal.note(&entry).await.unwrap();
+    aio::create_dir_all_durably(&entry.path).await.unwrap();
+    aio::remove_dir(&entry.path).await.unwrap();
+    faults::set(faults::Odds { fail: 1.0, reads: 0.0 });
+    let refused = journal.drop_moved(&entry).await;
+    faults::set(faults::Odds::NONE);
+    assert!(refused.is_err(), "an unsynced removal is not durable");
+    assert_eq!(journal.entry(entry.child).await.unwrap(), Some(entry.clone()));
+    journal.drop_moved(&entry).await.unwrap();
+    journal.forget(entry.child).await.unwrap();
+    assert!(!aio::exists(&entry.path).await.unwrap());
+}
+
 /// Board 5654: the ephemeral profile, the hosts' disks failing calls too, as the seed says, once
 /// the cell is forked: its host journal, its migrations' staging, notes and markers, its own
 /// checkpoints among them.

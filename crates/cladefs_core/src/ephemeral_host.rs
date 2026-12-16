@@ -166,6 +166,17 @@ pub fn is_managed_staging(name: &str) -> bool {
     staging(Path::new(&base32_id::Padded(cell).to_string()), id) == Path::new(name)
 }
 
+/// A migration retry found the cell directory gone. Its last rmdir may have
+/// succeeded without a durable parent sync, so finish that before forgetting
+/// the journal entry. A missing parent has no directory entry to sync.
+pub async fn sync_removed_parent(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    match aio::sync_dir(parent).await {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Opens the host's ephemeral cells' directory at `dir` on `host_ctx`, made if it is not there
 /// with a new incarnation, as `host_ctx`'s from now on.
 pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
@@ -809,6 +820,7 @@ impl Host {
     /// removal may have stopped after renaming the description (board 18035).
     pub async fn drop_moved(&self, entry: &Entry) -> Result<(), Error> {
         if !aio::exists(&entry.path).await? {
+            sync_removed_parent(&entry.path).await?;
             return Ok(());
         }
         if held_at(&self.local, entry).await? {
@@ -824,13 +836,13 @@ impl Host {
         // A retry cannot use holds alone: store.deleted makes the directory look
         // unmade. Keep the journal until cleanup finishes. Never remove a live
         // replacement, a different cell's tombstone, or a pending bucket deletion.
-        host_fs::blocking_async(|| {
-            use local_cell::{DeletedKind, ExpectedTombstone, TombstonedDir};
-            if host_fs::exists(entry.path.join(local_cell::DESCRIPTION))? {
-                return Ok(());
-            }
+        if aio::exists(entry.path.join(local_cell::DESCRIPTION)).await? {
+            return Ok(());
+        }
+        let outcome = host_fs::blocking_async(|| {
+            use local_cell::{DeletedKind, EmptyDirRemoval, ExpectedTombstone, TombstonedDir};
             let Some(dir) = TombstonedDir::lock_on(&self.local, &entry.path)? else {
-                return Ok(());
+                return Ok(EmptyDirRemoval::Gone);
             };
             match dir.deleted_kind()? {
                 DeletedKind::Ephemeral(cell, Some(bucket))
@@ -839,17 +851,21 @@ impl Host {
                         && dir.delete_bucket_intent()?.is_none() =>
                 {
                     dir.remove(&self.local, ExpectedTombstone::Any)?;
+                    Ok(EmptyDirRemoval::Removed)
                 }
                 DeletedKind::None => {
                     // The last unlink succeeded but rmdir failed. Recheck under lock.
                     drop(dir);
-                    local_cell::remove_empty_cell_dir_on(&self.local, &entry.path)?;
+                    local_cell::remove_empty_cell_dir_on(&self.local, &entry.path)
                 }
-                _ => {}
+                _ => Ok(EmptyDirRemoval::NotEmpty),
             }
-            Ok(())
         })
-        .await
+        .await?;
+        if matches!(outcome, local_cell::EmptyDirRemoval::Gone) {
+            sync_removed_parent(&entry.path).await?;
+        }
+        Ok(())
     }
 
     /// Whether it holds `entry`'s cell: its cell directory there, whole, its ephemeral cell's.
