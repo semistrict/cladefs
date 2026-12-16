@@ -222,7 +222,7 @@ cladefs_rust_test(
 
 cladefs_rust_fuzz_test(
     name = "madsim_fuzz_test",
-    srcs = ["tests/madsim_fuzz.rs"],
+    srcs = ["tests/madsim_fuzz.rs", "tests/madsim/world.rs"],
     crate_root = "tests/madsim_fuzz.rs",
     aliases = _CLADEFS_ALIASES,
     data = [":peer_tls_testdata"],
