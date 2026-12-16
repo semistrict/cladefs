@@ -273,3 +273,129 @@ fn staged_writes_never_expose_open_extents_to_runs_or_warmers() {
         Some(Contents::Extent { extent, .. }) if sealed_after.contains(extent) && !sealed_before.contains(extent)
     )));
 }
+
+/// Block an actual Device::free_extents round trip, then drop its caller. Every
+/// extent on disk must still have an owner, even after the next root advances.
+#[test]
+fn cancelled_cleanup_keeps_reclamation_across_commits() {
+    use extent_device::fake_device::Op;
+    use futures::FutureExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    enum Cut {
+        FailedFlush,
+        FailedStage,
+        Committed,
+        Restage,
+        Abort,
+        Close,
+    }
+    for cut in
+        [Cut::FailedFlush, Cut::FailedStage, Cut::Committed, Cut::Restage, Cut::Abort, Cut::Close]
+    {
+        let gate = Arc::new(futures::lock::Mutex::new(()));
+        let mut device = FakeDevice::new(4096, PAGE as u32).calm().with_frees_held_by(gate.clone());
+        let writes = Arc::new(AtomicUsize::new(0));
+        let frees = Arc::new(AtomicUsize::new(0));
+        let (count, started) = (writes.clone(), frees.clone());
+        device.set_op_callback(move |op| {
+            match op {
+                Op::Write if count.fetch_add(1, Ordering::Relaxed) == 1 => {
+                    anyhow::bail!("second write refused before root publication");
+                }
+                Op::Free => {
+                    started.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Ok(())
+        });
+        writes.store(2, Ordering::Relaxed);
+        let blocks =
+            BlockDevice::open(DeviceHolder::new(device), Options { max_extent_blocks: 2 }).unwrap();
+        let size = PAGES * PAGE;
+        blocks.resize(size as u64).unwrap();
+        blocks.write(0, &vec![1; size]).unwrap();
+        blocks.flush().unwrap();
+        // Carry an older dying extent through the cancelled operation.
+        blocks.write(0, &[2; PAGE]).unwrap();
+        blocks.flush().unwrap();
+        let committed = read_image(&blocks);
+        let staged = vec![3; size];
+        blocks.write(0, &staged).unwrap();
+        if matches!(cut, Cut::Abort | Cut::Close | Cut::Restage | Cut::FailedFlush) {
+            blocks.stage().unwrap();
+        }
+        if matches!(cut, Cut::Restage | Cut::FailedFlush) {
+            blocks.write(0, &vec![4; size]).unwrap();
+        }
+        if matches!(cut, Cut::FailedFlush | Cut::FailedStage) {
+            writes.store(0, Ordering::Relaxed);
+        }
+        frees.store(0, Ordering::Relaxed);
+        let held = block_on(gate.lock());
+        let pending = match cut {
+            Cut::FailedFlush | Cut::Committed => blocks.flush_async().now_or_never(),
+            Cut::FailedStage | Cut::Restage => blocks.stage_async().now_or_never(),
+            Cut::Abort => blocks.abort_staged_async().now_or_never(),
+            Cut::Close => blocks.close_async().now_or_never(),
+        };
+        assert!(
+            pending.is_none() && frees.load(Ordering::Relaxed) > 0,
+            "{cut:?} missed free: {pending:?}"
+        );
+        drop(held);
+        blocks.abort_staged().unwrap();
+        let expected = if matches!(cut, Cut::Committed) { staged } else { committed };
+        assert!(read_image(&blocks) == expected, "{cut:?} restored the wrong view");
+        blocks.write(0, &[5; PAGE]).unwrap();
+        blocks.flush().unwrap();
+        blocks.reclaim_deferred_dying(&Default::default());
+        assert_eq!(blocks.device().extents(), blocks.extents().unwrap(), "{cut:?}");
+    }
+}
+
+/// A missing write answer is different from a refused write. No free may
+/// race a delayed write, and a fresh open must recover the previous root.
+#[test]
+fn cancelled_cleanup_fences_unanswered_writes_until_reopen() {
+    use futures::FutureExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for staging in [false, true] {
+        let mut device = FakeDevice::new(4096, PAGE as u32).calm();
+        let writes = Arc::new(AtomicUsize::new(2));
+        let count = writes.clone();
+        device.set_write_hook(move |_| {
+            if count.fetch_add(1, Ordering::Relaxed) == 1 {
+                std::future::pending().boxed()
+            } else {
+                std::future::ready(()).boxed()
+            }
+        });
+        let options = Options { max_extent_blocks: 2 };
+        let blocks = BlockDevice::open(DeviceHolder::new(device), options).unwrap();
+        blocks.resize((PAGES * PAGE) as u64).unwrap();
+        blocks.write(0, &[1; PAGE]).unwrap();
+        blocks.flush().unwrap();
+        let prior = read_image(&blocks);
+        blocks.write(0, &vec![2; PAGES * PAGE]).unwrap();
+        writes.store(0, Ordering::Relaxed);
+        let result = if staging {
+            blocks.stage_async().now_or_never()
+        } else {
+            blocks.flush_async().now_or_never()
+        };
+        assert!(result.is_none());
+        assert_eq!(writes.load(Ordering::Relaxed), 2);
+        assert!(blocks.is_failed());
+        assert!(blocks.abort_staged().is_err());
+        assert!(blocks.flush().is_err());
+        let reopened = BlockDevice::open(blocks.device().snapshot().unwrap(), options).unwrap();
+        assert!(read_image(&reopened) == prior);
+        assert_eq!(reopened.device().extents(), reopened.extents().unwrap());
+    }
+}
