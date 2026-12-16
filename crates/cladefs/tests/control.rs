@@ -431,7 +431,15 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
         .unwrap()
         .into_inner();
     let forked_id = CellId { tenant: forked.tenant, id: forked.cell };
+    let usage = |daemon: &mut Daemon| {
+        let request = GetCellDiskUsageRequest { tenant: forked_id.tenant, cell: forked_id.id };
+        daemon
+            .runtime
+            .block_on(daemon.client.get_cell_disk_usage(request))
+            .map(|response| response.into_inner().charged_bytes)
+    };
     let vm_b = host_b.open(forked_id);
+    assert_eq!(usage(&mut host_b).unwrap(), host_b.stat(forked_id).unwrap().disk_charged_bytes);
     assert_eq!(vm_b.root().unwrap(), b"v2");
     let mut buf1 = vec![0u8; payload_v1.len()];
     vm_b.read(
@@ -446,7 +454,15 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     assert_eq!(buf2, payload_v2);
     drop(vm_b);
     host_b.wait_closed(forked_id);
+    // A closed workspace keeps its charge. Even a directory inventory would walk all
+    // its segments, and StatCell would also reopen the cell (board 18086).
+    fail::cfg("footprint::inventory", "return").unwrap();
+    let closed = usage(&mut host_b).unwrap();
+    assert!(closed > 0);
+    assert_eq!(usage(&mut host_b).unwrap(), closed);
+    fail::remove("footprint::inventory");
     host_b.delete(forked_id).unwrap();
+    assert_eq!(usage(&mut host_b).unwrap_err().code(), Code::NotFound);
 
     // A cell with no branch in the bucket stays NOT_FOUND (ENOENT).
     let missing = CellId { tenant: 1, id: 0xdead_beef };

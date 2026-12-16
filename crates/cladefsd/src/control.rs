@@ -2586,6 +2586,43 @@ impl Cladefsd for Control {
         reply(cells::stat(&self.daemon, cell_dir).await.map(stat_response))
     }
 
+    async fn get_cell_disk_usage(
+        &self,
+        request: Request<GetCellDiskUsageRequest>,
+    ) -> Result<Response<GetCellDiskUsageResponse>, Status> {
+        let GetCellDiskUsageRequest { tenant, cell } = request.into_inner();
+        let (id, path) = self.resolve_cell(tenant, cell).await?;
+        let host = Arc::clone(self.daemon.host.local());
+        reply(
+            cells::blocking(move || {
+                let failed = |err: std::io::Error| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        Errno::ENOENT
+                    } else {
+                        cells::stat_failed(&path, err)
+                    }
+                };
+                if !host_fs::symlink_metadata(&path).map_err(failed)?.file_type().is_dir()
+                    || local_cell::deleting_host(&path).map_err(failed)?
+                    || local_cell::unmade_host_on(&host, &path).map_err(failed)?
+                {
+                    return Err(Errno::ENOENT);
+                }
+                let actual = local_cell::host_cell(&path).map_err(|err| {
+                    log::warn!("cladefsd: reading cell {id} for disk usage: {err:#}");
+                    Errno::EIO
+                })?;
+                if actual != id {
+                    return Err(Errno::EIO);
+                }
+                let charged_bytes =
+                    local_cell::footprint::charged_on(&host, &path).map_err(failed)?;
+                Ok(GetCellDiskUsageResponse { charged_bytes })
+            })
+            .await,
+        )
+    }
+
     async fn list_cells(
         &self,
         _request: Request<ListCellsRequest>,

@@ -70,6 +70,8 @@ pub struct Footprint {
 /// A footprint's names, while any opening of its cell is alive.
 #[derive(Default)]
 struct Opened {
+    /// The first inventory succeeded. Registration alone precedes the fallible listing.
+    inventoried: bool,
     /// The openings alive.
     openings: usize,
     /// The takings of its cell directory alive in this process ([`Dir::take`]): the first, which
@@ -396,10 +398,12 @@ impl Footprint {
     pub(crate) fn attach<D: Dir>(&self, dir: &D) -> io::Result<()> {
         let mut opened = self.opened.lock().unwrap();
         if opened.openings == 0 {
+            fail::fail_point!("footprint::inventory", |_| Err(io::Error::other("inventory")));
             let found = dir.entries()?;
             let (files, dirs) = self.found(found);
             opened.files = files;
             opened.dirs = dirs;
+            opened.inventoried = true;
             opened.forgotten = false;
             self.counting(|tally| tally.cell(true));
         }
@@ -1032,6 +1036,29 @@ pub fn allotment(dir: &Path) -> io::Result<Arc<Allotment>> {
     allotment_on(crate::Host::process(), dir)
 }
 
+/// The governor's charge for a local cell directory, including reserves. On a cold host,
+/// inventory its files once, just as when establishing a tenant allotment. Never claim the
+/// cell or reattach a closed directory merely to sample it (board 18086).
+pub fn charged_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<u64> {
+    let id = dir_id(path)?;
+    let canonical = host_fs::canonicalize(path)?;
+    let entry =
+        host.footprints.ledger.lock().unwrap().as_ref().and_then(|ledger| ledger.get(&id).cloned());
+    if let Some(fp) = entry {
+        let opened = fp.opened.lock().unwrap();
+        if opened.inventoried
+            && !opened.forgotten
+            && (fp.path() == Some(canonical.as_path()) || opened.openings > 0)
+        {
+            return Ok(fp.charged());
+        }
+    }
+    let dir = crate::HostDir::new_on(host, path)?;
+    let fp = dir.footprint().clone();
+    drop(dir);
+    Ok(fp.charged())
+}
+
 /// Counts the footprint of each cell in `dir` on `host` not counted yet, at any depth: one listing
 /// of each. A cell directory is one holding its description, or what its deletion or making leaves
 /// of it.
@@ -1055,19 +1082,7 @@ fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
             count_cells_in_on(host, &path)?;
             continue;
         }
-        let id = dir_id(&path)?;
-        let canonical = host_fs::canonicalize(&path)?;
-        let counted = host
-            .footprints
-            .ledger
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|ledger| ledger.get(&id))
-            .is_some_and(|fp| fp.path() == Some(canonical.as_path()) || fp.has_openings());
-        if !counted {
-            drop(crate::HostDir::new_on(host, &path)?);
-        }
+        charged_on(host, &path)?;
     }
     Ok(())
 }
