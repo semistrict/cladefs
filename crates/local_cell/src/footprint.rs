@@ -1063,7 +1063,13 @@ pub fn charged_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<u64> {
             return checked(charge);
         }
     }
-    let dir = crate::HostDir::new_on(host, path)?;
+    // Reject a replacement before attaching its footprint. The original directory could
+    // be back by the time we check the path again after inventory (review 1262).
+    let disk = crate::DiskDir::new_on(host, path)?;
+    if disk.identity() != id {
+        return Err(missing());
+    }
+    let dir = crate::HostDir::on_host(host, disk, host.pages().clone())?;
     let fp = dir.footprint().clone();
     drop(dir);
     checked(fp.charged())

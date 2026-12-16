@@ -386,6 +386,11 @@ pub struct DiskDir {
 }
 
 impl DiskDir {
+    /// The identity pinned by the open directory handle.
+    pub(crate) fn identity(&self) -> DirId {
+        self.id
+    }
+
     /// The directory at `path` on `host`, which exists.
     pub fn new_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<Self> {
         use host_fs::MetadataExt as _;

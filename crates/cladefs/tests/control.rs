@@ -473,9 +473,23 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     })
     .unwrap();
     let replaced = usage(&mut host_b);
+    // On a cold host the replacement must be rejected before even attempting its
+    // inventory. Otherwise restoring the original could make a final stat pass.
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&moved, &path).unwrap();
+    let cold = local_cell::Host::new();
+    fail::cfg("footprint::inventory", "return").unwrap();
+    let error = local_cell::footprint::charged_on(&cold, &path).unwrap_err();
+    fail::remove("footprint::inventory");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     fail::remove("footprint::sampled");
     std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(moved, path).unwrap();
+    std::fs::rename(moved, &path).unwrap();
+    let charge = local_cell::footprint::charged_on(&cold, &path).unwrap();
+    assert!(charge > 0);
+    fail::cfg("footprint::inventory", "return").unwrap();
+    assert_eq!(local_cell::footprint::charged_on(&cold, &path).unwrap(), charge);
+    fail::remove("footprint::inventory");
     assert_eq!(replaced.unwrap_err().code(), Code::NotFound);
     host_b.delete(forked_id).unwrap();
     assert_eq!(usage(&mut host_b).unwrap_err().code(), Code::NotFound);
