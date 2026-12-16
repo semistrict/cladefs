@@ -25,8 +25,6 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from pylib.repo import ROOT
-
 # The local simulation builds only the storage layer. The full stack adds the daemon
 # and core. Require their own paths even when another crate has a similar name.
 STORAGE = {
@@ -77,6 +75,9 @@ def tests_start(lines: list[str]) -> int:
             if re.match(r"(pub(\([^)]*\))? )?mod \w+ \{", following):
                 return at + 1
     return len(lines) + 1
+
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def merged(
