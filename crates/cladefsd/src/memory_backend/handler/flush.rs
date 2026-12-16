@@ -1129,13 +1129,13 @@ pub(super) fn flush_queued_batch_with(
     Ok(DiskStats { write_ns, flush_ns, ..DiskStats::default() })
 }
 
-/// Reads `runs` from `peer` at `base`, writes them into `blocks` (all-zero pages as holes), and
+/// Reads `runs` from `guest` at `base`, writes them into `blocks` (all-zero pages as holes), and
 /// commits `blocks`, reusing `buf` across commits. On error, calls `BlockDevice::abort_staged()`
 /// and returns `(err, rollback_ok)` so callers know whether the last committed root was cleanly
 /// restored.
 #[cfg(target_os = "linux")]
 pub(super) fn commit_runs(
-    peer: &Peer,
+    guest: &dyn GuestMemory,
     buf: &mut Vec<u8>,
     blocks: &BlockDevice,
     base: u64,
@@ -1143,7 +1143,7 @@ pub(super) fn commit_runs(
     discards: &[Range<u64>],
     wp_ns: u64,
 ) -> Result<DiskStats, (anyhow::Error, bool)> {
-    match commit_runs_inner(peer, buf, blocks, base, runs, discards, wp_ns) {
+    match commit_runs_inner(guest, buf, blocks, base, runs, discards, wp_ns) {
         Ok(stats) => Ok(stats),
         Err(err) => {
             let rollback_ok = blocks.abort_staged().is_ok();
@@ -1154,7 +1154,7 @@ pub(super) fn commit_runs(
 
 #[cfg(target_os = "linux")]
 fn commit_runs_inner(
-    peer: &Peer,
+    guest: &dyn GuestMemory,
     buf: &mut Vec<u8>,
     blocks: &BlockDevice,
     base: u64,
@@ -1196,7 +1196,8 @@ fn commit_runs_inner(
         }
         let bytes = &mut buf[..*batch_len];
         let t = Instant::now();
-        peer.read_vectored(remote, bytes)
+        guest
+            .read_vectored(remote, bytes)
             .with_context(|| format!("reading its memory ({} runs)", remote.len()))?;
         *read_ns += t.elapsed().as_nanos() as u64;
         let t = Instant::now();

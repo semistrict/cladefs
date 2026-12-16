@@ -6,10 +6,7 @@ set -euo pipefail
 if [ ! -f MODULE.bazel ]; then exit 0; fi
 git submodule update --init vendor/firecracker vendor/tlx vendor/sashiko
 source .hotbed/build-resources.sh
-heap_gib=2
-if (( mem_bytes >= 32 * gib )); then heap_gib=4; fi
-jobs=$(build_jobs "$heap_gib")
-echo "bazel-build: mem_bytes=$mem_bytes nproc=$ncpu --jobs=$jobs -Xmx${heap_gib}g"
+bazel_resources
 export CARGO_BAZEL_ISOLATED="${CARGO_BAZEL_ISOLATED:-false}"
 export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"
 
@@ -19,7 +16,10 @@ export CARGO_BAZEL_TIMEOUT="${CARGO_BAZEL_TIMEOUT:-1800}"
 bazel_cmd=(bazel --local_startup_timeout_secs=300 "--host_jvm_args=-Xmx${heap_gib}g")
 trap '"${bazel_cmd[@]}" shutdown' EXIT
 
-# Group the default builds before sim configs discard the analysis cache.
+# Fetch one go_repository to build Gazelle's tools before Rust repositories
+# compete for I/O outside --jobs (board 17781). Fetch by repo so protobuf
+# toolchains and the client graph wait for the grouped build (board 17981).
+"${bazel_cmd[@]}" fetch --jobs="$jobs" --repo=@org_golang_google_grpc
 "${bazel_cmd[@]}" build --jobs="$jobs" \
   //vendor:sashiko_opt \
   //:release_bins \
