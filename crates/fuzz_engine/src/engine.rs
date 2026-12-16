@@ -206,9 +206,9 @@ where
             config.name,
             replay.len()
         );
-        let _running = Running::enter(&replay);
-        let _heap = HeapGuard::enter(config.heap_limit_bytes);
-        target(&replay);
+        if let Err(panic) = run_one(&config, &mut target, &replay) {
+            std::panic::resume_unwind(panic);
+        }
         return FuzzStats {
             executions: 1,
             seeds_loaded: 1,

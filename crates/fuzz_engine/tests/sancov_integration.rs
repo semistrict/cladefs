@@ -107,8 +107,9 @@ const HANG_CHILD: &str = "FUZZ_ENGINE_HANG_CHILD";
 
 /// An input that runs past its bound ends the process, which says so in the form of the engine's
 /// crash report, which `scripts/fuzz-digest.py` reads, with the way to replay it, under libtest's
-/// capture too, and saves it among the artifacts; the inputs before it ran (board 17911: a Gofer
-/// input that never returned ran into Bazel's timeout, and nothing named it).
+/// capture too and with the target holding stderr's lock, and saves it among the artifacts; the
+/// inputs before it ran (board 17911: a Gofer input that never returned ran into Bazel's timeout,
+/// and nothing named it).
 #[test]
 fn a_hung_input_ends_the_run_naming_it() {
     if let Some(artifacts) = std::env::var_os(HANG_CHILD) {
@@ -120,8 +121,12 @@ fn a_hung_input_ends_the_run_naming_it() {
         cfg.corpus_dir = None;
         cfg.artifact_dir = Some(artifacts.into());
         fuzz_engine::run(cfg, |input| {
-            while input == b"hang" {
-                std::thread::park();
+            if input == b"hang" {
+                // A hung target may hold what a report would take, stderr's lock among them.
+                let _stderr = std::io::stderr().lock();
+                loop {
+                    std::thread::park();
+                }
             }
         });
         unreachable!("the second seed hangs, which ends the process");

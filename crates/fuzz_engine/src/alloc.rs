@@ -40,15 +40,20 @@ impl BoundedAlloc {
     }
 }
 
+/// Lifts the heap budget for good, for a report ending the process, which mustn't end it first.
+pub(crate) fn lift_limit() {
+    LIMIT.store(0, Ordering::Relaxed);
+}
+
 /// Says on the process's stderr that the input went past its heap budget, and which input, then
-/// aborts. It writes to the stream itself, not through `eprintln!`, whose output libtest captures
-/// for a test and loses when the process dies.
+/// aborts. It writes to the descriptor itself ([`crate::running::stderr`]), not through
+/// `eprintln!`, whose output libtest captures for a test and loses when the process dies.
 #[cold]
 fn over_limit(held: usize, limit: usize) -> ! {
     // Lift the limit first, so that what the report allocates can't come back here.
-    LIMIT.store(0, Ordering::Relaxed);
+    lift_limit();
     // A report that fails to write has nowhere else to go, and the abort follows either way.
-    let _ = report_over_limit(&mut std::io::stderr().lock(), held, limit);
+    let _ = report_over_limit(&mut *crate::running::stderr(), held, limit);
     std::process::abort();
 }
 
@@ -58,7 +63,7 @@ fn report_over_limit(err: &mut impl Write, held: usize, limit: usize) -> std::io
         "\nfuzz_engine: heap limit exceeded ({held} bytes live, limit {limit} bytes): \
          untrusted input triggered excessive allocation"
     )?;
-    crate::running::write_replay(err)
+    crate::running::write_current_replay(err)
 }
 
 // SAFETY: delegates every allocation operation directly to `std::alloc::System` with identical

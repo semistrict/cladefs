@@ -13,27 +13,28 @@
 //! The input is the process's, as one fuzz test runs at a time in its binary
 //! (`cladefs_rust_fuzz_test`'s `--test-threads=1`).
 
+use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// The input the target runs on, and since when; none between inputs.
-struct Current {
-    input: Vec<u8>,
-    since: Option<Instant>,
+/// The run of the target on one input: the input, copied once as it starts, so that a report
+/// shares it without allocating, and since when.
+#[derive(Clone)]
+struct Run {
+    input: Arc<[u8]>,
+    since: Instant,
 }
 
-impl Current {
-    const IDLE: Self = Self { input: Vec::new(), since: None };
-}
-
-/// The process's: one fuzz test runs at a time in its binary.
-static CURRENT: Mutex<Current> = Mutex::new(Current::IDLE);
+/// The process's: one fuzz test runs at a time in its binary. `None` between inputs.
+static CURRENT: Mutex<Option<Run>> = Mutex::new(None);
 
 /// A poisoned lock still holds the input: a panicking target is what the engine catches.
-fn current() -> MutexGuard<'static, Current> {
+fn current() -> MutexGuard<'static, Option<Run>> {
     CURRENT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -41,7 +42,7 @@ fn current() -> MutexGuard<'static, Current> {
 /// ending the process names, and since when it runs. One entered inside another restores the
 /// outer one's on drop, its clock running on.
 pub struct Running {
-    outer: Current,
+    outer: Option<Run>,
 }
 
 impl Running {
@@ -49,37 +50,52 @@ impl Running {
     /// race this run's end, and a copy outlives it. Entered before a [`crate::HeapGuard`], so that
     /// the copy can't go past the budget.
     pub fn enter(input: &[u8]) -> Self {
-        let run = Current { input: input.to_vec(), since: Some(Instant::now()) };
-        Self { outer: std::mem::replace(&mut *current(), run) }
+        let run = Run { input: Arc::from(input), since: Instant::now() };
+        Self { outer: current().replace(run) }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        *current() = std::mem::replace(&mut self.outer, Current::IDLE);
+        *current() = self.outer.take();
     }
 }
 
-/// Writes to `err` how to replay the input running now, in chunks from the stack: what calls it
-/// may have just run out of heap.
-pub(crate) fn write_replay(err: &mut impl Write) -> std::io::Result<()> {
-    // One held elsewhere is being copied into, maybe by this very thread (whose copy then went
-    // past a budget), so it is skipped, not waited on.
-    let current = match CURRENT.try_lock() {
-        Ok(current) => current,
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+/// The process's stderr, written to without [`std::io::Stderr`]'s lock, which a hung target may
+/// hold, nor through `eprintln!`, whose output libtest captures and loses with the process.
+pub(crate) fn stderr() -> ManuallyDrop<File> {
+    // SAFETY: descriptor 2 is the process's for its whole life; `ManuallyDrop` never closes it.
+    ManuallyDrop::new(unsafe { File::from_raw_fd(2) })
+}
+
+/// Says on stderr how to replay the input running now, for a report ending the process from the
+/// thread running it, which may have just run out of heap: it allocates nothing.
+pub(crate) fn write_current_replay(err: &mut impl Write) -> std::io::Result<()> {
+    // One held elsewhere is being entered, maybe by this very thread (whose copy then went past a
+    // budget), so it is skipped, not waited on.
+    let run = match CURRENT.try_lock() {
+        Ok(current) => current.clone(),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().clone(),
         Err(TryLockError::WouldBlock) => {
-            return writeln!(err, "fuzz_engine: the input was being copied in; not printed");
+            return writeln!(err, "fuzz_engine: the input was being entered; not printed");
         }
     };
+    match run {
+        Some(run) => write_replay(err, &run.input),
+        None => writeln!(err, "fuzz_engine: no input was running"),
+    }
+}
+
+/// Says on stderr how to replay `input`, its hex in chunks from the stack.
+fn write_replay(err: &mut impl Write, input: &[u8]) -> std::io::Result<()> {
     // An empty `CLADEFS_FUZZ_REPLAY_HEX` reads as unset, so an empty input replays from a file.
-    if current.input.is_empty() {
+    if input.is_empty() {
         return writeln!(err, "fuzz_engine: replay with CLADEFS_FUZZ_REPLAY_FILE=/dev/null");
     }
     write!(err, "fuzz_engine: replay with CLADEFS_FUZZ_REPLAY_HEX=")?;
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf = [0u8; 512];
-    for chunk in current.input.chunks(buf.len() / 2) {
+    for chunk in input.chunks(buf.len() / 2) {
         for (pair, &b) in buf.chunks_exact_mut(2).zip(chunk) {
             pair.copy_from_slice(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 0x0f)]]);
         }
@@ -110,9 +126,8 @@ impl Watchdog {
                 let (lock, wake) = &*watching;
                 let mut stop = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 while !*stop {
-                    let since = current().since;
-                    if since.is_some_and(|since| since.elapsed() >= bound) {
-                        hung(&name, bound, artifacts.as_deref());
+                    if let Some(input) = running_past(bound) {
+                        hung(&name, bound, &input, artifacts.as_deref());
                     }
                     stop = wake.wait_timeout(stop, every).unwrap_or_else(PoisonError::into_inner).0;
                 }
@@ -134,16 +149,24 @@ impl Drop for Watchdog {
     }
 }
 
-/// Reports the input that ran past `bound` in the engine's crash report's form, which
-/// `scripts/fuzz-digest.py` reads, saves it, and ends the process. It writes to stderr itself,
-/// not through `eprintln!`, whose output libtest captures and loses with the process.
+/// The input running since `bound` ago or longer, if one is: the time taken before the lock, so
+/// that the input found under it, which started before `now` and runs on, ran all of `bound`,
+/// however late the lock comes; its bytes shared, not copied, under the target's heap budget.
+fn running_past(bound: Duration) -> Option<Arc<[u8]>> {
+    let now = Instant::now();
+    current()
+        .as_ref()
+        .filter(|run| now.saturating_duration_since(run.since) >= bound)
+        .map(|run| Arc::clone(&run.input))
+}
+
+/// Reports `input`, which ran past `bound`, in the engine's crash report's form, which
+/// `scripts/fuzz-digest.py` reads; saves it; and ends the process.
 #[cold]
-fn hung(name: &str, bound: Duration, artifacts: Option<&std::path::Path>) -> ! {
-    let input = current().input.clone();
-    if let Some(dir) = artifacts {
-        crate::engine::save_artifact(dir, "hang", crate::engine::fnv64(&input), &input);
-    }
-    let mut err = std::io::stderr().lock();
+fn hung(name: &str, bound: Duration, input: &[u8], artifacts: Option<&Path>) -> ! {
+    // The process ends here: what the report allocates mustn't end it first.
+    crate::alloc::lift_limit();
+    let mut err = stderr();
     // A report that fails to write has nowhere else to go, and the exit follows either way.
     let _ = writeln!(
         err,
@@ -153,8 +176,11 @@ fn hung(name: &str, bound: Duration, artifacts: Option<&std::path::Path>) -> ! {
         bound.as_secs_f64(),
         len = input.len(),
     )
-    .and_then(|()| write_replay(&mut err));
-    drop(err);
+    .and_then(|()| write_replay(&mut *err, input));
+    // After the report, which a stalled disk can't then hold up.
+    if let Some(dir) = artifacts {
+        crate::engine::save_artifact(dir, "hang", crate::engine::fnv64(input), input);
+    }
     // As a test's panic ends it, libtest's own failure code.
     std::process::exit(101);
 }

@@ -593,24 +593,31 @@ fn fuzz_gofer_transport_uds_connection() {
         .seeds(seeds);
 
     let stats = fuzz_engine::run(cfg, |input| {
-        let (server, mut client) = UnixStream::pair().expect("socketpair");
-        // The Sentry's side, as a peer is: it sends the input, closes its sending side, so that the
-        // server reads every frame and then its end, and reads every reply until the server
-        // closes. A peer that never read held the server for good once its replies filled the
-        // socket's buffer, as 256 header-only frames' replies do (board 17911).
+        let (server, mut sending) = UnixStream::pair().expect("socketpair");
+        let reading = sending.try_clone().expect("the Sentry's reading side");
+        // The Sentry's side, as a peer is: it sends the input and closes its sending side, so that
+        // the server reads every frame and then its end, and meanwhile reads every reply until the
+        // server closes, each on a thread of its own, as neither may wait on the other: a peer
+        // that never read held the server for good once its replies filled the socket's buffer,
+        // as 256 header-only frames' replies do (board 17911), and one that read only once it
+        // had sent did too on a replayed input past the buffer (hotbed review 1269).
         let input = input.to_vec();
-        let peer = std::thread::spawn(move || {
-            // A server that refuses a frame stops reading the input and closes: the rest of the
-            // input finds it gone (EPIPE), and what it sent, read or not, is all there is
-            // (ECONNRESET), which a fuzzed stream may well end in.
-            let _sent = client.write_all(&input).and_then(|()| client.shutdown(Shutdown::Write));
-            let _read = io::copy(&mut client, &mut io::sink());
+        let sender = std::thread::spawn(move || {
+            // A server that refuses a frame stops reading and closes: the rest of the input finds
+            // it gone (EPIPE), which a fuzzed stream may well end in.
+            let _sent = sending.write_all(&input).and_then(|()| sending.shutdown(Shutdown::Write));
+        });
+        let replies = std::thread::spawn(move || {
+            // What the server sent, read or not, is all there is once it closes (ECONNRESET).
+            let _read = io::copy(&mut &reading, &mut io::sink());
         });
         let stop = Arc::new(AtomicBool::new(false));
         // Expected errors (truncated frame, EMSGSIZE, EPIPE) are normal for fuzzed wire bytes.
         let _res = serve_connection(OwnedFd::from(server), Arc::clone(&backend), stop);
-        // The server's end of the socket closed as it returned, so the peer reads its end.
-        peer.join().expect("the Sentry's side of the socket");
+        // The server's end of the socket closed as it returned: the sender's writes fail, and the
+        // reader reads its end.
+        sender.join().expect("the Sentry's sending side");
+        replies.join().expect("the Sentry's reading side");
     });
 
     if fuzz_engine::sancov_active() {
