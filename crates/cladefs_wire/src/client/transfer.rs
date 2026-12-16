@@ -101,13 +101,6 @@ impl CellClient {
         self.transfer.get().map_or(0, |transfer| transfer.used.load(Ordering::Relaxed))
     }
 
-    /// The transfer area's slots, taken until dropped, which no read or write then has.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn take_transfer_slots(&self) -> Vec<impl Sized> {
-        let transfer = blocking(self.transfer.get_or_init(&self.client))
-            .expect("taking transfer slots registers the transfer area");
-        std::iter::from_fn(|| Transfer::take(&transfer, 1)).collect()
-    }
 }
 
 /// Lazily creates and registers a connection's transfer area on the first non-DAX read or write
@@ -465,14 +458,6 @@ impl Drop for Transfer {
         unsafe { libc::munmap(self.addr.as_ptr().cast(), self.len()) };
     }
 }
-
-/// The bytes of a VM cell's transfer area's slot, for tests.
-#[cfg(any(test, feature = "testing"))]
-pub const TRANSFER_SLOT: usize = TransferShape::VM.slot;
-
-/// The slots of a VM cell's transfer area, for tests.
-#[cfg(any(test, feature = "testing"))]
-pub const TRANSFER_SLOTS: usize = TransferShape::VM.slots;
 
 /// A slot of the transfer area, a request's: taken from the area's free slots while the request's
 /// caller has it, and while the daemon may access it, until it answers the request

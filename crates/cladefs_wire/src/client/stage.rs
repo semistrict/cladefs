@@ -8,7 +8,7 @@ use super::connection::WindowWork;
 use super::*;
 use crate::codec::{Fault, Made};
 #[cfg(any(test, feature = "testing"))]
-use crate::codec::{PrivateCosts, StageCounts};
+use crate::codec::StageCounts;
 #[cfg(target_os = "linux")]
 use cladefs_core::Prefault;
 use cladefs_core::SecondStage;
@@ -93,15 +93,6 @@ impl CustomStageSlot {
 
     fn take(&self) -> Option<Arc<dyn CustomStage>> {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-
-    fn take_if(&self, expected: &Arc<dyn CustomStage>) -> Option<Arc<dyn CustomStage>> {
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if active.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
-            active.take()
-        } else {
-            None
-        }
     }
 
     fn set_if_empty(&self, stage: Arc<dyn CustomStage>) -> Result<(), Errno> {
@@ -369,19 +360,6 @@ impl CellClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn stage_counts(&self) -> StageCounts {
         self.client.stage_counts()
-    }
-
-    /// cladefs: the runs of private pages this process made of the cell's window so far, their
-    /// pages and nanoseconds, which it tells the daemon ([`STAGE_COUNTS`]).
-    #[cfg(any(test, feature = "testing"))]
-    pub fn private_counts(&self) -> PrivateCosts {
-        self.client.stage_counts.private(self.client.stage().as_ref())
-    }
-
-    /// cladefs: the runs of pages its window keeps installed at most, once it is created.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn window_budget(&self) -> Option<usize> {
-        self.client.stage().map(|stage| stage.budget())
     }
 
     /// Creates the cell's window in the `size` bytes of this process's memory at `base`, which a
@@ -664,38 +642,16 @@ impl CellClient {
     /// synchronous round-trip so every receiver-thread callback has finished and been ACKed before
     /// returning. Allows a subsequent same-sized [`Self::attach_custom_window`].
     pub fn detach_custom_window(&self) -> Result<(), Error> {
-        self.detach_custom_window_inner(None)
-    }
-
-    /// Detaches the active [`CustomStage`] only if it matches `expected` by `Arc::ptr_eq`, so a
-    /// failed secondary attachment's cleanup can never disturb an already-registered stage.
-    pub fn detach_custom_window_if(&self, expected: &Arc<dyn CustomStage>) -> Result<(), Error> {
-        self.detach_custom_window_inner(Some(expected))
-    }
-
-    fn detach_custom_window_inner(
-        &self,
-        expected: Option<&Arc<dyn CustomStage>>,
-    ) -> Result<(), Error> {
         let mut faults = self.faults.lock().unwrap();
         if !matches!(*faults, Some(FaultHandle::External)) {
             return Ok(());
         }
         let size = if let Some(existing) = self.client.stage() {
             if let WindowStage::Custom(slot) = &*existing {
-                let taken = match expected {
-                    Some(exp) => slot.take_if(exp),
-                    None => slot.take(),
-                };
-                if let Some(old) = taken {
+                if let Some(old) = slot.take() {
                     old.release();
-                    Some(slot.size)
-                } else {
-                    if expected.is_some() {
-                        return Ok(());
-                    }
-                    Some(slot.size)
                 }
+                Some(slot.size)
             } else {
                 None
             }

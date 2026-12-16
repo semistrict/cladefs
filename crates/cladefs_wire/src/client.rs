@@ -33,7 +33,6 @@ pub use stage::{CustomStage, Unmapped};
 use stage::{DaemonFaults, FaultHandle};
 use transfer::{LazyTransfer, TransferShape};
 #[cfg(any(test, feature = "testing"))]
-pub use transfer::{TRANSFER_SLOT, TRANSFER_SLOTS};
 
 /// An extent store that an extent daemon serves this process. See the module docs.
 pub struct CellClient {
@@ -561,15 +560,6 @@ impl CellClient {
         let frozen = reply.header.flags & MAPPINGS_FROZEN != 0;
         let mappings = crate::codec::mappings(&reply.payload).map_err(|_| Errno::EIO)?;
         Ok((mappings, frozen))
-    }
-
-    /// Whether the guest's filesystem is frozen on the connection's stream (`MAPPINGS_FROZEN`,
-    /// board 15014).
-    pub fn stream_frozen(&self) -> Result<bool> {
-        let reply = self
-            .client
-            .request_blocking(&Request::Mappings { quiescent: false, release: false })?;
-        Ok(reply.header.flags & MAPPINGS_FROZEN != 0)
     }
 
     /// cladefs: maps `mappings`, each at its offset in the window, its extent's bytes or zeros, in
