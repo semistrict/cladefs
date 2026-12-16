@@ -41,7 +41,8 @@ protocol=(
     cladefsd/src/{cells,server,peers}.rs
     cladefsd/src/cells/{capacity,delete,fork,hold,open,stat,wal}.rs
     cladefsd/src/server/{connection,flush,listen,open,tenant,transfer,vm_process}.rs
-    cladefsd/src/{migration,migration/target}.rs cladefs/src/host_cell.rs cladefs/src/open_cell.rs
+    cladefsd/src/{migration,migration/target}.rs cladefs/src/host_cell.rs
+    cladefs_core/src/open_cell.rs cladefs_core/src/open_cell/{forks,versions,window}.rs
 )
 
 cov=(cargo "+$toolchain" llvm-cov)
