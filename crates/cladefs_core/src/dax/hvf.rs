@@ -39,7 +39,9 @@ use crate::error::{Errno, Error, Result};
 use crate::pages::{ArenaId, PhysLocation, page_size};
 use crate::slabs::SLAB;
 use std::collections::BTreeMap;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::fs::File;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -250,10 +252,34 @@ struct HostRun {
     len: usize,
 }
 
-// SAFETY: An address range of this process's, which only the guest accesses through its mapping.
+// SAFETY: An address range read only by the guest and by the stage under its lock.
 unsafe impl Send for HostRun {}
 // SAFETY: As above.
 unsafe impl Sync for HostRun {}
+
+impl HostRun {
+    /// Darwin can preserve the old bytes of a MAP_PRIVATE slab when the daemon fills or
+    /// recycles a neighboring page. Only the requested range is immutable from the map
+    /// request until guest unmap. Check those bytes before sharing an older snapshot.
+    fn matches(&self, file: &File, offset: u64, len: u64) -> std::io::Result<bool> {
+        let start = (offset % SLAB) as usize;
+        let len = len as usize;
+        assert!(start <= self.len && len <= self.len - start);
+        let mut buf = [0u8; 16 * 1024];
+        for done in (0..len).step_by(buf.len()) {
+            let n = buf.len().min(len - done);
+            file.read_exact_at(&mut buf[..n], offset + done as u64)?;
+            // SAFETY: Only read the pinned subrange. The mapping lives through self,
+            // start+done+n fits, and neither the guest nor daemon can write these bytes.
+            let chunk =
+                unsafe { std::slice::from_raw_parts(self.addr.as_ptr().add(start + done), n) };
+            if chunk != &buf[..n] {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
 
 impl Drop for HostRun {
     fn drop(&mut self) {
@@ -403,7 +429,7 @@ pub struct HvfSecondStage {
     unit: u64,
     guest: Arc<dyn GuestMemory>,
     /// The arenas' memory objects, which the window's pages are of.
-    memories: Vec<(ArenaId, OwnedFd)>,
+    memories: Vec<(ArenaId, File)>,
     /// Its private memory, of `most` host pages at most, once it copies on write.
     private: OnceLock<(PrivateMemory, u64)>,
     state: Mutex<State>,
@@ -440,7 +466,7 @@ impl HvfSecondStage {
             size,
             unit,
             guest,
-            memories,
+            memories: memories.into_iter().map(|(id, fd)| (id, File::from(fd))).collect(),
             private: OnceLock::new(),
             state: Mutex::new(State {
                 slabs: BTreeMap::new(),
@@ -786,7 +812,7 @@ impl HvfSecondStage {
             state.insert_unit(at, Unit::Private(PrivateState::MappedRw));
         }
         for (at, phys) in named {
-            let Some((fd, _)) = self.memory(phys.arena) else {
+            let Some(file) = self.memory(phys.arena) else {
                 log::error!("privatizing DAX unit at {at:#x}: unknown arena {:?}", phys.arena);
                 return Err(Errno::EIO);
             };
@@ -798,7 +824,7 @@ impl HvfSecondStage {
                     self.unit as usize,
                 )
             };
-            super::read_at(fd, bytes, phys.offset);
+            super::read_at(file.as_raw_fd(), bytes, phys.offset);
             if let Err(err) = self.guest.unmap(at, self.unit) {
                 log::error!("unmapping shared DAX unit at {at:#x} for copy-on-write: {err}");
                 return Err(Errno::EIO);
@@ -846,12 +872,8 @@ impl HvfSecondStage {
         self.copies[2].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// The descriptor of `arena`'s memory object, and whether it is read-only.
-    fn memory(&self, arena: ArenaId) -> Option<(RawFd, bool)> {
-        let fd = self.memories.iter().find(|(given, _)| *given == arena)?.1.as_raw_fd();
-        // SAFETY: Plain system call on a descriptor the stage holds.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        Some((fd, flags >= 0 && flags & libc::O_ACCMODE == libc::O_RDONLY))
+    fn memory(&self, arena: ArenaId) -> Option<&File> {
+        self.memories.iter().find(|(given, _)| *given == arena).map(|(_, file)| file)
     }
 
     /// Share a host mapping across the separate faults for one slab (board 18475). The arena
@@ -863,16 +885,22 @@ impl HvfSecondStage {
         phys: PhysLocation,
         len: u64,
     ) -> std::io::Result<(Arc<HostRun>, NonNull<u8>)> {
+        let Some(file) = self.memory(phys.arena) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("mapping {len:#x} bytes: arena {:?} is not among the window's", phys.arena),
+            ));
+        };
         let delta = phys.offset % SLAB;
         if len > SLAB - delta {
-            return self.host_run(phys, len);
+            return Self::host_run(file, phys, len);
         }
         let offset = phys.offset - delta;
         let key = (phys.arena, offset);
         let run = match state.slabs.get(&key).and_then(Weak::upgrade) {
-            Some(run) => run,
-            None => {
-                let (run, _) = self.host_run(PhysLocation { offset, ..phys }, SLAB)?;
+            Some(run) if run.matches(file, phys.offset, len)? => run,
+            _ => {
+                let (run, _) = Self::host_run(file, PhysLocation { offset, ..phys }, SLAB)?;
                 state.slabs.insert(key, Arc::downgrade(&run));
                 run
             }
@@ -892,16 +920,10 @@ impl HvfSecondStage {
     /// `HostRun` is mapped `PROT_READ` and stage-2 read-only
     /// (`write = false`), so neither host nor guest writes through `HostRun`.
     fn host_run(
-        &self,
+        file: &File,
         phys: PhysLocation,
         len: u64,
     ) -> std::io::Result<(Arc<HostRun>, NonNull<u8>)> {
-        let Some((fd, _)) = self.memory(phys.arena) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("mapping {len:#x} bytes: arena {:?} is not among the window's", phys.arena),
-            ));
-        };
         let host_page = page_size();
         let from = phys.offset - phys.offset % host_page;
         let delta = (phys.offset - from) as usize;
@@ -931,7 +953,7 @@ impl HvfSecondStage {
                 mapped,
                 libc::PROT_READ,
                 libc::MAP_PRIVATE,
-                fd,
+                file.as_raw_fd(),
                 from as libc::off_t,
             )
         };
@@ -1446,7 +1468,6 @@ impl Drop for HvfSecondStage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::FileExt;
 
     #[derive(Default)]
     struct Guest(Mutex<BTreeMap<u64, (usize, u8)>>);
@@ -1468,7 +1489,10 @@ mod tests {
         }
 
         fn unmap(&self, offset: u64, len: u64) -> std::io::Result<()> {
-            self.0.lock().unwrap().retain(|at, _| !(offset..offset + len).contains(at));
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|at, _| !(offset..offset + len).contains(at));
             Ok(())
         }
     }
@@ -1488,6 +1512,8 @@ mod tests {
         };
         for offset in (0..SLAB / unit).rev().map(|i| i * unit) {
             file.as_file().write_all_at(&[(offset / unit) as u8], offset).unwrap();
+        }
+        for offset in (0..SLAB / unit).rev().map(|i| i * unit) {
             fault(offset);
         }
         {
@@ -1503,9 +1529,18 @@ mod tests {
                 assert_eq!(byte, (at / unit) as u8);
             }
         }
+        // Keep other units live while recycling the first host page.
         stage.try_unmap(0, page_size(), Private::Keep).unwrap();
         file.as_file().write_all_at(&[99], 0).unwrap();
         fault(0);
         assert_eq!(guest.0.lock().unwrap()[&0].1, 99);
+        // Interleave writes and faults so a private snapshot predates later writes.
+        stage.try_unmap(0, SLAB, Private::Keep).unwrap();
+        for offset in (0..SLAB / unit).rev().map(|i| i * unit) {
+            let value = (offset / unit) as u8 ^ 0xff;
+            file.as_file().write_all_at(&[value], offset).unwrap();
+            fault(offset);
+            assert_eq!(guest.0.lock().unwrap()[&offset].1, value);
+        }
     }
 }
