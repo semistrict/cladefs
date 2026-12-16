@@ -496,6 +496,11 @@ pub(super) struct State {
     /// #2965). Blocks any replacement migration from reusing the reference key or touching the
     /// child's journal entry until the in-flight bucket DELETE finishes.
     retiring_children: Mutex<HashSet<CellId>>,
+    /// Force either side of the retirement reply to run first (boards 15836, 17891).
+    #[cfg(test)]
+    before_retire_reply: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    after_retire_reply: tokio::sync::Mutex<()>,
     /// `(child, origin.parent, origin.at, bucket)` bucket reference keys (matching
     /// `layout::ephemeral_reference`, which omits `origin.epoch`) for which an earlier `retire`
     /// failed ambiguously or was interrupted by daemon drain, so this daemon refuses to reuse that
@@ -519,6 +524,10 @@ impl State {
             incoming_gen,
             verified_accepted: Mutex::new(HashSet::new()),
             retiring_children: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            before_retire_reply: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            after_retire_reply: tokio::sync::Mutex::new(()),
             tainted_refs: Mutex::new(HashSet::new()),
         }
     }
@@ -3223,15 +3232,11 @@ pub(super) mod target {
             }
         }
         let guard = RetiringChildGuard { daemon: Arc::clone(daemon), child };
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
         let daemon_bg = Arc::clone(daemon);
         let host_bg = Arc::clone(host);
         let entry_bg = entry.clone();
         let _bg = daemon.spawn(async move {
-            // Keep `_guard` alive across BOTH remote DELETE, local journal forget, AND any
-            // detached staging cleanup / outcome publication so a retry cannot recreate the
-            // staging directory before cleanup finishes (review 473 #2986).
-            let _guard = guard;
             // Track per-attempt remote DELETE ambiguity separately from local journal cleanup:
             // - Any failed/retried remote DELETE (even if a later retry returns `Ok(())`) or
             //   daemon drain interrupting remote DELETE permanently taints `ref_key` (review 477
@@ -3259,7 +3264,7 @@ pub(super) mod target {
             let entry_gone = retired.is_ok()
                 || (remote_ok && matches!(host_bg.entry(entry_bg.child).await, Ok(None)));
             // For `RetireKind::Supersede`, complete supersession bookkeeping and drop staging
-            // BEFORE signaling `tx.send` (while still holding `_guard`) whenever the old journal
+            // BEFORE signaling `tx.send` (while still holding `guard`) whenever the old journal
             // entry is confirmed absent—even if `sync_dir` failed after unlink—eliminating any
             // handoff race between the worker and `Prepare` (review 482 #3040).
             let superseded_cleaned = entry_gone
@@ -3275,9 +3280,18 @@ pub(super) mod target {
                 } else {
                     false
                 };
-            let caller_dropped = tx.send(retired).is_err();
-            if caller_dropped
-                && entry_gone
+            // Transfer the fence with the result. The caller can finish and
+            // another Prepare can run before this worker gets another turn
+            // (boards 17891, 16842). A timed-out caller leaves us the fence
+            // until detached cleanup finishes (review 473 #2986).
+            #[cfg(test)]
+            drop(daemon_bg.migrations.before_retire_reply.lock().await);
+            let Err((_, _guard)) = tx.send((retired, guard)) else {
+                #[cfg(test)]
+                drop(daemon_bg.migrations.after_retire_reply.lock().await);
+                return;
+            };
+            if entry_gone
                 && !superseded_cleaned
                 && let Some((migration, _)) = entry_bg.receiving()
             {
@@ -3289,14 +3303,22 @@ pub(super) mod target {
                 let _ = drop_staged(daemon_bg.host.local(), &staged).await;
             }
         });
-        match tokio::time::timeout(BUCKET_BOUND, rx).await {
-            Ok(Ok(retired)) => retired.map_err(|err| status("retiring its reference", err)),
-            // Translate the failure to the caller's error type.
-            Ok(Err(_)) => Err(Status::unavailable(format!(
-                "retiring {child}'s reference was interrupted by daemon drain"
-            ))),
-            Err(_) => Err(Status::unavailable(format!("retiring {child}'s reference timed out"))),
-        }
+        let (retired, _guard) = match tokio::time::timeout(BUCKET_BOUND, &mut rx).await {
+            Ok(result) => result.map_err(|_| {
+                Status::unavailable(format!(
+                    "retiring {child}'s reference was interrupted by daemon drain"
+                ))
+            })?,
+            Err(_) => {
+                // A send may have won between polling the receiver and the timer.
+                // Close first so either we take the result or the worker keeps it.
+                rx.close();
+                rx.try_recv().map_err(|_| {
+                    Status::unavailable(format!("retiring {child}'s reference timed out"))
+                })?
+            }
+        };
+        retired.map_err(|err| status("retiring its reference", err))
     }
 
     /// Streams chunks from a client-streaming `MigrateFile` RPC into their migration's staging
@@ -4638,6 +4660,39 @@ pub(super) mod target {
             assert_eq!(listed(outside.path()), vec!["alias".to_owned()], "nothing made");
         }
 
+        /// The inverse of an immediate retry after a refusal. If the timer
+        /// wins, the worker still owns staging and the next Prepare must wait.
+        #[test]
+        fn timed_out_retirement_fences_the_child_through_detached_cleanup() {
+            let daemon = Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let (_host, root) = target_host(&daemon, dir.path());
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let cell = root.join("vm");
+            let child = CellId { tenant: 1, id: 7 };
+            runtime.block_on(prepare(&daemon, prepare_of(1, &cell))).unwrap();
+            let blocked = daemon.migrations.before_retire_reply.try_lock().unwrap();
+            let error = runtime.block_on(async {
+                // Only the caller's clock advances. The daemon runs the
+                // DELETE and staging cleanup on its own runtime.
+                tokio::time::pause();
+                let result = give_up(daemon.clone(), 1).await;
+                tokio::time::resume();
+                result.unwrap_err()
+            });
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            assert!(error.message().contains("timed out"), "{error}");
+            let retry = runtime.block_on(prepare(&daemon, prepare_of(2, &cell)));
+            assert_eq!(retry.unwrap_err().code(), tonic::Code::Unavailable);
+            assert!(staging(&cell, 1).is_dir());
+            drop(blocked);
+            until("retirement did not finish", || !daemon.migrations.is_retiring(child));
+            assert!(!staging(&cell, 1).exists());
+            runtime.block_on(prepare(&daemon, prepare_of(2, &cell))).unwrap();
+            runtime.block_on(abort(&daemon, MigrateAbortRequest { migration: 2 })).unwrap();
+        }
+
         /// Board 8455: a hand-over naming every file it staged whole is refused if the cell they
         /// make does not open as the cell prepared: a cell directory of another build's format,
         /// its description's first line another, which its first opening would refuse (`ENOTSUP`)
@@ -4662,6 +4717,9 @@ pub(super) mod target {
                 local_cell::FORMAT.current,
                 "x".repeat(64 << 10)
             );
+            // Let the next Prepare run while the worker that sent the first
+            // refusal is still alive. Its reply must already release the child.
+            let _pause = daemon.migrations.after_retire_reply.try_lock().unwrap();
             for (migration, bytes) in [(0x21, other), (0x23, long.into_bytes())] {
                 let len = bytes.len() as u64;
                 let cell = root.join("vm");
