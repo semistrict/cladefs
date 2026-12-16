@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 
 /// Keep the host's real file operations, but isolate staging and recovery from
 /// unrelated stalls on the CI workspace disk (board 17858).
-pub(crate) fn isolated_dir() -> tempfile::TempDir {
+pub(crate) fn isolated_test_dir() -> tempfile::TempDir {
     #[cfg(target_os = "linux")]
     let dir = tempfile::tempdir_in("/dev/shm");
     #[cfg(not(target_os = "linux"))]

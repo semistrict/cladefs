@@ -17,7 +17,8 @@ use tonic::transport::Channel;
 /// Keep a daemon's disk and file bucket together on Linux tmpfs. Shared CI disk
 /// stalls otherwise dominate both RPC budgets and repeated crash/reopen cycles
 /// (boards 16444 and 17858). Killing the daemon leaves this filesystem intact.
-pub fn isolated_dir() -> tempfile::TempDir {
+#[cfg(test)]
+pub fn isolated_test_dir() -> tempfile::TempDir {
     #[cfg(target_os = "linux")]
     let dir = tempfile::tempdir_in("/dev/shm");
     #[cfg(not(target_os = "linux"))]

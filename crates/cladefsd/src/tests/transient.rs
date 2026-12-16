@@ -418,7 +418,7 @@ fn a_disk_failing_for_a_while_fails_eio_and_works_again() {
 
 impl Rig {
     fn disk(&self) -> (tempfile::TempDir, Disk) {
-        let dir = super::isolated_dir();
+        let dir = super::isolated_test_dir();
         let mut disk = Disk::new(dir.path(), 64 << 20);
         disk.write(0, 1);
         disk.uploaded().unwrap();
