@@ -207,6 +207,182 @@ enum VerifyError {
     Harness(String),
 }
 
+/// One of [`wal_commits_survive_crashes_and_pvc_reattach`]'s two guest writers on Host 1, of
+/// `cell`, its blocks tagged `tag`, recording in `acked` what its commits acknowledged: a burst
+/// under disk faults, a drain to cold storage, `head.wal` attached afresh, then a multi-part commit
+/// under a full bucket outage, each phase as its coordinator says ([`PvcPhases`]).
+async fn pvc_writer(
+    cell: u64,
+    tag: u64,
+    acked: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
+    bucket: Arc<RoutedBucket>,
+    phases: PvcPhases,
+) {
+    let g = guest().await;
+    if open_cell_retrying(&g, cell).await {
+        let mut next_seq = 1u64;
+        for step in 0u64..4 {
+            let mut staged = Vec::new();
+            let count = if step == 2 { 3u64 } else { 1u64 };
+            let len = if step == 2 { 32 * 1024 } else { 4096 };
+            let mut ok = true;
+            for _ in 0..count {
+                let seq = next_seq;
+                next_seq += 1;
+                let data = wal_block(tag, seq, len);
+                let ext = cladefs::ExtentId { cell, sequence: seq };
+                if g.write(ext, 0, &data).await.is_err() {
+                    ok = false;
+                    break;
+                }
+                staged.push((seq, data));
+            }
+            if !ok {
+                break;
+            }
+            if g.commit(cladefs::Commit::Ordered).await.is_ok() {
+                let mut map = acked.lock().unwrap();
+                for (seq, data) in staged {
+                    map.insert(seq, data);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    let _ = phases.burst.send(());
+    if phases.go_drain.await.is_err() {
+        return;
+    }
+    // Re-open after the disk-fault burst and flush any pre-existing un-WALed local commits
+    // (`wal_cold_floor`, review 899 #5305) cleanly to cold storage.
+    g.close();
+    let g2 = guest().await;
+    assert!(open_cell_retrying(&g2, cell).await, "cell {cell} reopen after burst must succeed");
+    g2.commit(cladefs::Commit::Uploaded).await.unwrap();
+    let _ = phases.drained.send(());
+    if phases.go_attach.await.is_err() {
+        return;
+    }
+    // Attach `<C>head.wal = Some(W_1)` freshly (exercising `ChunkKind::Reset`, #5289) and
+    // keep it attached until the coordinator injects `BUCKET_OUTAGE` (preventing a slow
+    // peer-attach seed such as seed 156 from letting an idle cell's cold uploader finish
+    // and detach before both cells enter `BUCKET_OUTAGE`).
+    let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let mut seq = g2.next_sequence().await.unwrap();
+    let mut go_outage = phases.go_outage;
+    let mut attached_tx = Some(phases.attached);
+    loop {
+        let is_attached = tokio::select! {
+            biased;
+            res = &mut go_outage => {
+                if res.is_err() {
+                    return;
+                }
+                break;
+            }
+            head = bucket_cell::head::get(&*bucket, cell_id) => {
+                head.unwrap().and_then(|h| h.wal).is_some()
+            }
+        };
+        if is_attached {
+            if let Some(tx) = attached_tx.take() {
+                let _ = tx.send(());
+            }
+            tokio::select! {
+                biased;
+                res = &mut go_outage => {
+                    if res.is_err() {
+                        return;
+                    }
+                    break;
+                }
+                // If the peer cell takes a full `HEAD_SPACE` window to attach (e.g. seed
+                // 156 under `Latency::NVME`), fall through after 500ms to issue a
+                // keepalive WAL commit so cold catch-up cannot detach this cell out of
+                // phase before both cells hold `head.wal` simultaneously.
+                () = madsim::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+        let data = wal_block(tag, seq, 4096);
+        let ext = cladefs::ExtentId { cell, sequence: seq };
+        g2.write(ext, 0, &data).await.unwrap();
+        g2.commit(cladefs::Commit::Ordered).await.unwrap();
+        acked.lock().unwrap().insert(seq, data);
+        seq += 1;
+    }
+    // Under 100% bucket outage, steady-state `Fsync::Wal` MUST succeed with zero bucket I/O
+    // for a 3 x 32 KiB = 96 KiB multi-part commit (guaranteed un-uploaded on crash!).
+    let mut staged = Vec::new();
+    for _ in 0..3 {
+        let data = wal_block(tag, seq, 32 * 1024);
+        let ext = cladefs::ExtentId { cell, sequence: seq };
+        g2.write(ext, 0, &data).await.unwrap();
+        staged.push((seq, data));
+        seq += 1;
+    }
+    g2.commit(cladefs::Commit::Ordered)
+        .await
+        .expect("steady-state Fsync::Wal commit must succeed during 100% bucket outage");
+    {
+        let mut map = acked.lock().unwrap();
+        for (s, data) in staged {
+            map.insert(s, data);
+        }
+    }
+    let _ = phases.outage.send(());
+    std::future::pending::<()>().await;
+}
+
+/// A [`pvc_writer`]'s end of its phases: what it tells its coordinator it reached, and what it
+/// waits for to go on.
+struct PvcPhases {
+    burst: Signal,
+    go_drain: Wait,
+    drained: Signal,
+    go_attach: Wait,
+    attached: Signal,
+    go_outage: Wait,
+    outage: Signal,
+}
+
+/// The coordinator's end of a [`pvc_writer`]'s phases.
+struct PvcCoordinator {
+    burst: Wait,
+    go_drain: Signal,
+    drained: Wait,
+    go_attach: Signal,
+    attached: Wait,
+    go_outage: Signal,
+    outage: Wait,
+}
+
+type Signal = futures::channel::oneshot::Sender<()>;
+type Wait = futures::channel::oneshot::Receiver<()>;
+
+/// A writer's phases and its coordinator's, joined.
+fn pvc_phases() -> (PvcPhases, PvcCoordinator) {
+    let (burst, burst_rx) = futures::channel::oneshot::channel();
+    let (go_drain_tx, go_drain) = futures::channel::oneshot::channel();
+    let (drained, drained_rx) = futures::channel::oneshot::channel();
+    let (go_attach_tx, go_attach) = futures::channel::oneshot::channel();
+    let (attached, attached_rx) = futures::channel::oneshot::channel();
+    let (go_outage_tx, go_outage) = futures::channel::oneshot::channel();
+    let (outage, outage_rx) = futures::channel::oneshot::channel();
+    (
+        PvcPhases { burst, go_drain, drained, go_attach, attached, go_outage, outage },
+        PvcCoordinator {
+            burst: burst_rx,
+            go_drain: go_drain_tx,
+            drained: drained_rx,
+            go_attach: go_attach_tx,
+            attached: attached_rx,
+            go_outage: go_outage_tx,
+            outage: outage_rx,
+        },
+    )
+}
+
 async fn verify_blocks(
     node: madsim::runtime::NodeHandle,
     cell: u64,
@@ -349,283 +525,37 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
 
     let acked_a: Arc<Mutex<BTreeMap<u64, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let acked_b: Arc<Mutex<BTreeMap<u64, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let (burst_a_tx, burst_a_rx) = futures::channel::oneshot::channel::<()>();
-    let (burst_b_tx, burst_b_rx) = futures::channel::oneshot::channel::<()>();
-    let (go_drain_a_tx, go_drain_a_rx) = futures::channel::oneshot::channel::<()>();
-    let (go_drain_b_tx, go_drain_b_rx) = futures::channel::oneshot::channel::<()>();
-    let (drained_a_tx, drained_a_rx) = futures::channel::oneshot::channel::<()>();
-    let (drained_b_tx, drained_b_rx) = futures::channel::oneshot::channel::<()>();
-    let (go_attach_a_tx, go_attach_a_rx) = futures::channel::oneshot::channel::<()>();
-    let (go_attach_b_tx, go_attach_b_rx) = futures::channel::oneshot::channel::<()>();
-    let (attached_a_tx, attached_a_rx) = futures::channel::oneshot::channel::<()>();
-    let (attached_b_tx, attached_b_rx) = futures::channel::oneshot::channel::<()>();
-    let (go_outage_a_tx, go_outage_a_rx) = futures::channel::oneshot::channel::<()>();
-    let (go_outage_b_tx, go_outage_b_rx) = futures::channel::oneshot::channel::<()>();
-    let (outage_a_tx, outage_a_rx) = futures::channel::oneshot::channel::<()>();
-    let (outage_b_tx, outage_b_rx) = futures::channel::oneshot::channel::<()>();
+    let (phases_a, coord_a) = pvc_phases();
+    let (phases_b, coord_b) = pvc_phases();
 
     // Spawn two concurrent guest writers on Host 1 so commits coalesce into shared WAL group-commit
     // batches across segment rolls (including 3 x 32 KiB = 96 KiB multi-part commits in 64 KiB segs!).
-    let writer_a = node(0).spawn({
-        let acked = Arc::clone(&acked_a);
-        let bucket = bucket.clone();
-        async move {
-            let g = guest().await;
-            if open_cell_retrying(&g, cell_a).await {
-                let mut next_seq = 1u64;
-                for step in 0u64..4 {
-                    let mut staged = Vec::new();
-                    let count = if step == 2 { 3u64 } else { 1u64 };
-                    let len = if step == 2 { 32 * 1024 } else { 4096 };
-                    let mut ok = true;
-                    for _ in 0..count {
-                        let seq = next_seq;
-                        next_seq += 1;
-                        let data = wal_block(101, seq, len);
-                        let ext = cladefs::ExtentId { cell: cell_a, sequence: seq };
-                        if g.write(ext, 0, &data).await.is_err() {
-                            ok = false;
-                            break;
-                        }
-                        staged.push((seq, data));
-                    }
-                    if !ok {
-                        break;
-                    }
-                    if g.commit(cladefs::Commit::Ordered).await.is_ok() {
-                        let mut map = acked.lock().unwrap();
-                        for (seq, data) in staged {
-                            map.insert(seq, data);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let _ = burst_a_tx.send(());
-            if go_drain_a_rx.await.is_err() {
-                return;
-            }
-            // Re-open after the disk-fault burst and flush any pre-existing un-WALed local commits
-            // (`wal_cold_floor`, review 899 #5305) cleanly to cold storage.
-            g.close();
-            let g2 = guest().await;
-            assert!(
-                open_cell_retrying(&g2, cell_a).await,
-                "cell A reopen after burst must succeed"
-            );
-            g2.commit(cladefs::Commit::Uploaded).await.unwrap();
-            let _ = drained_a_tx.send(());
-            if go_attach_a_rx.await.is_err() {
-                return;
-            }
-            // Attach `<C>head.wal = Some(W_1)` freshly (exercising `ChunkKind::Reset`, #5289) and
-            // keep it attached until the coordinator injects `BUCKET_OUTAGE` (preventing a slow
-            // peer-attach seed such as seed 156 from letting an idle cell's cold uploader finish
-            // and detach before both cells enter `BUCKET_OUTAGE`).
-            let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell_a };
-            let mut seq = g2.next_sequence().await.unwrap();
-            let mut go_outage = go_outage_a_rx;
-            let mut attached_tx = Some(attached_a_tx);
-            loop {
-                let is_attached = tokio::select! {
-                    biased;
-                    res = &mut go_outage => {
-                        if res.is_err() {
-                            return;
-                        }
-                        break;
-                    }
-                    head = bucket_cell::head::get(&*bucket, cell_id) => {
-                        head.unwrap().and_then(|h| h.wal).is_some()
-                    }
-                };
-                if is_attached {
-                    if let Some(tx) = attached_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    tokio::select! {
-                        biased;
-                        res = &mut go_outage => {
-                            if res.is_err() {
-                                return;
-                            }
-                            break;
-                        }
-                        // If the peer cell takes a full `HEAD_SPACE` window to attach (e.g. seed
-                        // 156 under `Latency::NVME`), fall through after 500ms to issue a
-                        // keepalive WAL commit so cold catch-up cannot detach this cell out of
-                        // phase before both cells hold `head.wal` simultaneously.
-                        () = madsim::time::sleep(Duration::from_millis(500)) => {}
-                    }
-                }
-                let data = wal_block(101, seq, 4096);
-                let ext = cladefs::ExtentId { cell: cell_a, sequence: seq };
-                g2.write(ext, 0, &data).await.unwrap();
-                g2.commit(cladefs::Commit::Ordered).await.unwrap();
-                acked.lock().unwrap().insert(seq, data);
-                seq += 1;
-            }
-            // Under 100% bucket outage, steady-state `Fsync::Wal` MUST succeed with zero bucket I/O
-            // for a 3 x 32 KiB = 96 KiB multi-part commit (guaranteed un-uploaded on crash!).
-            let mut staged = Vec::new();
-            for _ in 0..3 {
-                let data = wal_block(101, seq, 32 * 1024);
-                let ext = cladefs::ExtentId { cell: cell_a, sequence: seq };
-                g2.write(ext, 0, &data).await.unwrap();
-                staged.push((seq, data));
-                seq += 1;
-            }
-            g2.commit(cladefs::Commit::Ordered)
-                .await
-                .expect("steady-state Fsync::Wal commit must succeed during 100% bucket outage");
-            {
-                let mut map = acked.lock().unwrap();
-                for (s, data) in staged {
-                    map.insert(s, data);
-                }
-            }
-            let _ = outage_a_tx.send(());
-            std::future::pending::<()>().await;
-        }
-    });
-    let writer_b = node(0).spawn({
-        let acked = Arc::clone(&acked_b);
-        let bucket = bucket.clone();
-        async move {
-            let g = guest().await;
-            if open_cell_retrying(&g, cell_b).await {
-                let mut next_seq = 1u64;
-                for step in 0u64..4 {
-                    let mut staged = Vec::new();
-                    let count = if step == 2 { 3u64 } else { 1u64 };
-                    let len = if step == 2 { 32 * 1024 } else { 4096 };
-                    let mut ok = true;
-                    for _ in 0..count {
-                        let seq = next_seq;
-                        next_seq += 1;
-                        let data = wal_block(202, seq, len);
-                        let ext = cladefs::ExtentId { cell: cell_b, sequence: seq };
-                        if g.write(ext, 0, &data).await.is_err() {
-                            ok = false;
-                            break;
-                        }
-                        staged.push((seq, data));
-                    }
-                    if !ok {
-                        break;
-                    }
-                    if g.commit(cladefs::Commit::Ordered).await.is_ok() {
-                        let mut map = acked.lock().unwrap();
-                        for (seq, data) in staged {
-                            map.insert(seq, data);
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let _ = burst_b_tx.send(());
-            if go_drain_b_rx.await.is_err() {
-                return;
-            }
-            g.close();
-            let g2 = guest().await;
-            assert!(
-                open_cell_retrying(&g2, cell_b).await,
-                "cell B reopen after burst must succeed"
-            );
-            g2.commit(cladefs::Commit::Uploaded).await.unwrap();
-            let _ = drained_b_tx.send(());
-            if go_attach_b_rx.await.is_err() {
-                return;
-            }
-            let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell_b };
-            let mut seq = g2.next_sequence().await.unwrap();
-            let mut go_outage = go_outage_b_rx;
-            let mut attached_tx = Some(attached_b_tx);
-            loop {
-                let is_attached = tokio::select! {
-                    biased;
-                    res = &mut go_outage => {
-                        if res.is_err() {
-                            return;
-                        }
-                        break;
-                    }
-                    head = bucket_cell::head::get(&*bucket, cell_id) => {
-                        head.unwrap().and_then(|h| h.wal).is_some()
-                    }
-                };
-                if is_attached {
-                    if let Some(tx) = attached_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    tokio::select! {
-                        biased;
-                        res = &mut go_outage => {
-                            if res.is_err() {
-                                return;
-                            }
-                            break;
-                        }
-                        // If the peer cell takes a full `HEAD_SPACE` window to attach (e.g. seed
-                        // 156 under `Latency::NVME`), fall through after 500ms to issue a
-                        // keepalive WAL commit so cold catch-up cannot detach this cell out of
-                        // phase before both cells hold `head.wal` simultaneously.
-                        () = madsim::time::sleep(Duration::from_millis(500)) => {}
-                    }
-                }
-                let data = wal_block(202, seq, 4096);
-                let ext = cladefs::ExtentId { cell: cell_b, sequence: seq };
-                g2.write(ext, 0, &data).await.unwrap();
-                g2.commit(cladefs::Commit::Ordered).await.unwrap();
-                acked.lock().unwrap().insert(seq, data);
-                seq += 1;
-            }
-            let mut staged = Vec::new();
-            for _ in 0..3 {
-                let data = wal_block(202, seq, 32 * 1024);
-                let ext = cladefs::ExtentId { cell: cell_b, sequence: seq };
-                g2.write(ext, 0, &data).await.unwrap();
-                staged.push((seq, data));
-                seq += 1;
-            }
-            g2.commit(cladefs::Commit::Ordered)
-                .await
-                .expect("steady-state Fsync::Wal commit must succeed during 100% bucket outage");
-            {
-                let mut map = acked.lock().unwrap();
-                for (s, data) in staged {
-                    map.insert(s, data);
-                }
-            }
-            let _ = outage_b_tx.send(());
-            std::future::pending::<()>().await;
-        }
-    });
+    let writer_a =
+        node(0).spawn(pvc_writer(cell_a, 101, Arc::clone(&acked_a), bucket.clone(), phases_a));
+    let writer_b =
+        node(0).spawn(pvc_writer(cell_b, 202, Arc::clone(&acked_b), bucket.clone(), phases_b));
 
     // Wait for both concurrent bursts (which ran under full bucket ODDS + DISK_FAULTS), then
     // heal faults, drain any pre-existing `wal_cold_floor` commits + verify clean detach, re-attach
     // `head.wal = Some(W_1)`, and inject a 100% bucket outage so both writers commit 96 KiB
     // multi-part WAL-only commits before sudden power loss.
-    let _ = burst_a_rx.await;
-    let _ = burst_b_rx.await;
+    let _ = coord_a.burst.await;
+    let _ = coord_b.burst.await;
     host_fs::faults::set(host_fs::faults::Odds::NONE);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let _ = go_drain_a_tx.send(());
-    let _ = go_drain_b_tx.send(());
-    drained_a_rx.await.unwrap();
-    drained_b_rx.await.unwrap();
+    let _ = coord_a.go_drain.send(());
+    let _ = coord_b.go_drain.send(());
+    coord_a.drained.await.unwrap();
+    coord_b.drained.await.unwrap();
     wait_head_wal_cleared(&bucket, cell_a, Duration::from_secs(15)).await.unwrap();
     wait_head_wal_cleared(&bucket, cell_b, Duration::from_secs(15)).await.unwrap();
     // Advance past the prior detach's head-rewrite pacing window so both cells attach in lockstep
     // and hold `head.wal == Some(W_1)` for a full `HEAD_SPACE` window before `BUCKET_OUTAGE`.
     madsim::time::sleep(HEAD_SPACE).await;
-    let _ = go_attach_a_tx.send(());
-    let _ = go_attach_b_tx.send(());
-    attached_a_rx.await.unwrap();
-    attached_b_rx.await.unwrap();
+    let _ = coord_a.go_attach.send(());
+    let _ = coord_b.go_attach.send(());
+    coord_a.attached.await.unwrap();
+    coord_b.attached.await.unwrap();
     // Wait until both cells hold `head.wal == Some(W_1)` simultaneously, then immediately inject
     // `BUCKET_OUTAGE` and wake both writers in the same cooperative turn so neither cell detaches
     // before entering the outage phase.
@@ -656,10 +586,10 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
         madsim::time::sleep(Duration::from_millis(25)).await;
     }
     faults.set(BUCKET_OUTAGE);
-    let _ = go_outage_a_tx.send(());
-    let _ = go_outage_b_tx.send(());
-    outage_a_rx.await.unwrap();
-    outage_b_rx.await.unwrap();
+    let _ = coord_a.go_outage.send(());
+    let _ = coord_b.go_outage.send(());
+    coord_a.outage.await.unwrap();
+    coord_b.outage.await.unwrap();
     assert!(!acked_a.lock().unwrap().is_empty(), "cell A acked no WAL commits");
     assert!(!acked_b.lock().unwrap().is_empty(), "cell B acked no WAL commits");
 
