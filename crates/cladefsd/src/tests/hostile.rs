@@ -3342,8 +3342,10 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
         open.len()
     });
 
-    // The operations must finish while the first wave still holds its bytes.
-    within(STALL.min(WAIT), move || {
+    // Alice's requests find room at once, while the first wave still holds its bytes: none of her
+    // takes waits, however slow the host (a bound of time here measured the host, board 17875).
+    let waited = alice.in_flight().waited();
+    within(WAIT, move || {
         let client = CellClient::connect(&other, cells.join("data"), CELL_BYTES).unwrap();
         let extent = ExtentId { cell: client.cell(), sequence: 1 };
         let data = super::pattern(7, 1 << 20);
@@ -3361,7 +3363,8 @@ fn paced_payloads_leave_other_tenants_room_and_expire() {
         drop(cell);
         disk.join().unwrap();
     })
-    .expect("Alice's I/O waited for Mallory to time out");
+    .expect("Alice's I/O finished");
+    assert_eq!(alice.in_flight().waited(), waited, "Alice's I/O waited for room Mallory held");
     assert!(mallory.in_flight().peak() <= 4 * MAX_PAYLOAD);
     assert_eq!(pacing.join().unwrap(), 0, "paced connections survived the deadline");
     assert!(comes_true(WAIT, || total.held() == 0));
@@ -3378,7 +3381,7 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
     let dir = tempfile::tempdir().unwrap();
     let (_, msocket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
     let (_, esocket, eve) = served_tenant(dir.path(), "eve", 3);
-    let (cells, asocket, _alice) = served_tenant(dir.path(), "alice", ALICE);
+    let (cells, asocket, alice) = served_tenant(dir.path(), "alice", ALICE);
     let total = crate::memory::total_in_flight_on(crate::Daemon::process());
     total.govern(8 * MAX_PAYLOAD);
 
@@ -3406,14 +3409,21 @@ fn reserved_in_flight_share_protects_third_tenant_from_two_flooders() {
         total.held() >> 20
     );
 
-    within(STALL.min(WAIT), move || {
+    // None of Alice's takes waits for room, however slow the host (board 17875).
+    let waited = alice.in_flight().waited();
+    within(WAIT, move || {
         let client = CellClient::connect(&asocket, cells.join("data"), CELL_BYTES).unwrap();
         let extent = ExtentId { cell: client.cell(), sequence: 1 };
         let data = super::pattern(9, 1 << 20);
         write(&client, extent, 0, &data).unwrap();
         assert_eq!(read(&client, extent, 0, data.len()).unwrap(), data);
     })
-    .expect("Alice waited on two flooding tenants despite reserved in-flight share");
+    .expect("Alice's I/O finished");
+    assert_eq!(
+        alice.in_flight().waited(),
+        waited,
+        "Alice waited on two flooding tenants despite reserved in-flight share"
+    );
 
     drop(mstreams);
     drop(estreams);

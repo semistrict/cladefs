@@ -35,6 +35,9 @@ pub struct InFlight {
     governed: AtomicU64,
     /// The most it held, which the tests measure.
     peak: AtomicU64,
+    /// How many takes found no room at once and waited for it, which the tests measure: a
+    /// tenant another leaves room never waits (board 17162), however slow its host.
+    waited: AtomicU64,
     /// What says it held less, or its budget grew.
     less: event_listener::Event,
     /// cladefs: its budget unless set.
@@ -58,6 +61,7 @@ impl InFlight {
             budget: AtomicU64::new(0),
             governed: AtomicU64::new(u64::MAX),
             peak: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
             less: event_listener::Event::new(),
             default,
             within: None,
@@ -75,6 +79,7 @@ impl InFlight {
             budget: AtomicU64::new(0),
             governed: AtomicU64::new(u64::MAX),
             peak: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
             less: event_listener::Event::new(),
             default,
             within: Some(Arc::clone(parent)),
@@ -103,6 +108,11 @@ impl InFlight {
     /// The most it held.
     pub fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
+    }
+
+    /// How many of its takes waited for room.
+    pub fn waited(&self) -> u64 {
+        self.waited.load(Ordering::Relaxed)
     }
 
     /// Its budget: its own, or its default; no more than the governor allows, and for a member of
@@ -214,6 +224,10 @@ impl InFlight {
     /// reserved share.
     pub async fn take(&self, bytes: u64) {
         let Some(within) = &self.within else {
+            if self.try_take_root(bytes) {
+                return;
+            }
+            self.waited.fetch_add(1, Ordering::Relaxed);
             loop {
                 if self.try_take_root(bytes) {
                     return;
@@ -225,6 +239,10 @@ impl InFlight {
                 less.await;
             }
         };
+        if self.try_take_within(within, bytes) {
+            return;
+        }
+        self.waited.fetch_add(1, Ordering::Relaxed);
         loop {
             if self.try_take_within(within, bytes) {
                 return;
