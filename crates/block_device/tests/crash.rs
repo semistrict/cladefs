@@ -446,3 +446,37 @@ fn cancelled_cleanup_close_retries_failed_staged_frees() {
         assert!(blocks.device().extents().is_empty());
     }
 }
+
+/// A pin can arrive after preflight, while close awaits staged cleanup.
+/// The final drain must refuse before it loses ownership of the old queue.
+#[test]
+fn close_rechecks_pins_after_staged_cleanup() {
+    use futures::FutureExt;
+    use std::sync::Arc;
+
+    let gate = Arc::new(futures::lock::Mutex::new(()));
+    let device = FakeDevice::new(4096, PAGE as u32).calm().with_frees_held_by(gate.clone());
+    let blocks =
+        Arc::new(BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap());
+    blocks.resize(PAGE as u64).unwrap();
+    for value in [1, 2, 3] {
+        blocks.write(0, &[value; PAGE]).unwrap();
+        blocks.flush().unwrap();
+    }
+    blocks.write(0, &[4; PAGE]).unwrap();
+    blocks.stage().unwrap();
+    let held = block_on(gate.lock());
+    let mut closing = Box::pin(blocks.close_async());
+    assert!(closing.as_mut().now_or_never().is_none());
+    let pin = blocks.pin_runs();
+    drop(held);
+    assert!(block_on(closing).is_err(), "closed while pinned");
+    drop(pin);
+    blocks.close().unwrap();
+    let mut data = [0; PAGE];
+    let reopened =
+        BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+    reopened.read(0, &mut data).unwrap();
+    assert_eq!(data, [3; PAGE]);
+    assert_eq!(reopened.device().extents(), reopened.extents().unwrap());
+}

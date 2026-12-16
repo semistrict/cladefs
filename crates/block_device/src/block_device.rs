@@ -209,6 +209,18 @@ struct ReclaimState {
     async_free_ns: u64,
 }
 
+impl ReclaimState {
+    fn ensure_idle(&self) -> Result<(), Error> {
+        ensure!(
+            self.active_runs == 0 && self.freeing_batches.is_empty(),
+            "closing block device with {} active runs snapshot(s) and {} free batch(es) in flight",
+            self.active_runs,
+            self.freeing_batches.len()
+        );
+        Ok(())
+    }
+}
+
 /// Inserts `range` into a sorted, non-overlapping coalesced range list (review 308 finding 1802).
 fn insert_coalesced(ranges: &mut Vec<Range<u64>>, mut range: Range<u64>) {
     if range.is_empty() {
@@ -813,14 +825,7 @@ impl BlockDevice {
             "closing block device while {} fetched page(s) remain held",
             inner.fetches
         );
-        {
-            let reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-            ensure!(
-                reclaim.active_runs == 0 && reclaim.freeing_batches.is_empty(),
-                "closing block device while {} active runs snapshot(s) remain held",
-                reclaim.active_runs
-            );
-        }
+        self.reclaim.lock().unwrap_or_else(|e| e.into_inner()).ensure_idle()?;
         if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
         }
@@ -844,19 +849,22 @@ impl BlockDevice {
         // device's closing seals the frees frees them again; not the list it names, which the
         // next opening reads. If physical window unmapping still failed, leave `reclaim.dying` for
         // recovery on reopen rather than freeing extents still physically mapped (review 306 #1786).
-        if self.window.is_none() || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty())
-        {
-            let dying = {
-                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
-                if reclaim.active_runs == 0 {
-                    std::mem::take(&mut reclaim.dying)
-                } else {
-                    Vec::new()
-                }
-            };
-            if !dying.is_empty() {
-                ReclaimBatch { blocks: self, pending: dying }.free_on_close().await?;
+        let dying = {
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            // Neither pin_runs nor background reclamation needs Inner. They
+            // can start during staged cleanup after preflight (board 18315).
+            // Check and take under one lock, before issuing the last free.
+            reclaim.ensure_idle()?;
+            if self.window.is_none()
+                || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty())
+            {
+                std::mem::take(&mut reclaim.dying)
+            } else {
+                Vec::new()
             }
+        };
+        if !dying.is_empty() {
+            ReclaimBatch { blocks: self, pending: dying }.free_on_close().await?;
         }
         self.device.close().await.context("closing the device")
     }
