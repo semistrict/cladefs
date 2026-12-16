@@ -29,7 +29,7 @@ use bucket_cell::cell::Kind;
 use bucket_cell::keys::{CellKeys, Ring, RingHold};
 use bucket_cell::layout::CellId;
 use bucket_cell::object_bucket::RoutedBucket;
-use bucket_cell::reader_pin::{PIN_LIVE_MS, PIN_REFRESH, ReaderPin};
+use bucket_cell::reader_pin::{PIN_LIVE_MS, PIN_REFRESH, Publication, ReaderPin};
 use bucket_cell::recovery::State;
 use extent_device::{ExtentId, NoExtent};
 use std::sync::Arc;
@@ -191,6 +191,44 @@ impl BucketSnapshot {
             })),
             None => Err(anyhow::Error::new(NoExtent(extent))),
         }
+    }
+}
+
+/// The open owns the pin until the verified snapshot takes it. Refusals
+/// await withdrawal. Cancellation, even during withdrawal, leaves that work
+/// on the same host's bucket runtime (board 17847).
+struct OpeningPin<'a> {
+    runtime: &'a tokio::runtime::Handle,
+    bucket: &'a Arc<RoutedBucket>,
+    incarnation: node_local::Incarnation,
+    publication: Publication,
+}
+
+impl OpeningPin<'_> {
+    async fn withdraw(mut self) {
+        Self::release(&self.publication, self.bucket).await;
+        self.publication = Publication::default();
+    }
+
+    async fn release(publication: &Publication, bucket: &RoutedBucket) {
+        if let Err(error) = publication.withdraw(bucket).await {
+            log::warn!("cladefs: withdrawing reader pin failed, leaving it to expire: {error}");
+        }
+    }
+
+    fn verified(mut self) -> ReaderPin {
+        std::mem::take(&mut self.publication).into_pin()
+    }
+}
+
+impl Drop for OpeningPin<'_> {
+    fn drop(&mut self) {
+        if !self.publication.pending() || (cfg!(madsim) && self.incarnation.is_gone()) {
+            return;
+        }
+        let publication = std::mem::take(&mut self.publication);
+        let bucket = self.bucket.clone();
+        drop(self.runtime.spawn(async move { Self::release(&publication, &bucket).await }));
     }
 }
 
@@ -781,7 +819,21 @@ impl ReadOnlyCell {
             };
             let pin_and_lease = if let Some((pin_cell, at)) = pin_target {
                 let acquired_at = Monotonic::now();
-                let pin = ReaderPin::acquire(&*bucket, pin_cell, at).await.map_err(bucket_err)?;
+                let mut pin = OpeningPin {
+                    runtime: &runtime.handle,
+                    bucket: &bucket,
+                    incarnation: node_local::Incarnation::now(),
+                    publication: Publication::default(),
+                };
+                if let Err(error) = pin.publication.acquire(&*bucket, pin_cell, at).await {
+                    pin.withdraw().await;
+                    return Err(bucket_err(error));
+                }
+                #[cfg(test)]
+                {
+                    fail::fail_point!("read_only::pin_unverified");
+                    tokio::task::yield_now().await;
+                }
                 // Widen the pin -> post-pin `states::read_trusted` window under simulation.
                 bucket_cell::buggify::maybe_yield("read_only::after_pin").await;
                 if bucket_cell::buggify!(0.3) {
@@ -795,24 +847,21 @@ impl ReadOnlyCell {
                 let after = match bucket_cell::states::read_trusted(&*bucket, cell).await {
                     Ok(after) => after,
                     Err(bucket_cell::Error::Raced) => {
-                        // Preserve the open error. An unreleased pin expires with its lease.
-                        let _ = pin.release(&*bucket).await;
+                        pin.withdraw().await;
                         if attempt + 1 < MAX_OPEN_RETRIES {
                             bucket.pause(attempt as u32 + 1).await;
                         }
                         continue;
                     }
                     Err(err) => {
-                        // Best-effort cleanup of unverified pin; GC reaps after PIN_STALE if lost.
-                        let _ = pin.release(&*bucket).await;
+                        pin.withdraw().await;
                         return Err(bucket_err(err));
                     }
                 };
                 let after_head = match after.head() {
                     Ok(h) => h,
                     Err(err) => {
-                        // Preserve the open error. An unreleased pin expires with its lease.
-                        let _ = pin.release(&*bucket).await;
+                        pin.withdraw().await;
                         return Err(bucket_err(err));
                     }
                 };
@@ -825,8 +874,7 @@ impl ReadOnlyCell {
                 let lease = PinLease::new(acquired_at);
                 if !(head_same && version_same) || lease.is_expired_at(Monotonic::now()) {
                     bucket_cell::buggify::probe("read_only_open_retried");
-                    // Preserve the open error. An unreleased pin expires with its lease.
-                    let _ = pin.release(&*bucket).await;
+                    pin.withdraw().await;
                     continue;
                 }
                 Some((pin, lease))
@@ -838,8 +886,7 @@ impl ReadOnlyCell {
             let keys_hold = runtime.keys.ring.hold(Arc::clone(&ring));
             if crate::bucket::is_forgotten_on(&host, cell) {
                 if let Some((pin, _)) = pin_and_lease {
-                    // Preserve the open error. An unreleased pin expires with its lease.
-                    let _ = pin.release(&*bucket).await;
+                    pin.withdraw().await;
                 }
                 return Err(Errno::EACCES.into());
             }
@@ -852,8 +899,7 @@ impl ReadOnlyCell {
                 Ok(fetcher) => fetcher,
                 Err(failure) => {
                     if let Some((pin, _)) = pin_and_lease {
-                        // Preserve the open error. An unreleased pin expires with its lease.
-                        let _ = pin.release(&*bucket).await;
+                        pin.withdraw().await;
                     }
                     return Err(failure_err(failure));
                 }
@@ -867,8 +913,7 @@ impl ReadOnlyCell {
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             if ring.is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
                 if let Some((pin, _)) = pin_and_lease {
-                    // Preserve the open error. An unreleased pin expires with its lease.
-                    let _ = pin.release(&*bucket).await;
+                    pin.withdraw().await;
                 }
                 return Err(Errno::EACCES.into());
             }
@@ -877,13 +922,12 @@ impl ReadOnlyCell {
                 .is_some_and(|(_, lease)| lease.is_expired_at(Monotonic::now()))
             {
                 if let Some((pin, _)) = pin_and_lease {
-                    // Preserve the open error. An unreleased pin expires with its lease.
-                    let _ = pin.release(&*bucket).await;
+                    pin.withdraw().await;
                 }
                 continue;
             }
             let (pin, pin_lease) = match pin_and_lease {
-                Some((pin, lease)) => (Some(pin), Some(lease)),
+                Some((pin, lease)) => (Some(pin.verified()), Some(lease)),
                 None => (None, None),
             };
 
@@ -1372,6 +1416,60 @@ mod tests {
         let mut slices = [VolatileSliceMut::from(&mut buf[..])];
         ro.read(extent, 0, &mut slices).await.unwrap();
         buf
+    }
+
+    #[tokio::test]
+    async fn cancelled_cleanup_withdraws_unverified_reader_pin() {
+        let _scenario = fail::FailScenario::setup();
+        let (host, bucket, kms) = setup_bucket_and_host().await;
+        let cell = CellId { tenant: 0, id: (1 << 48) | 42 };
+        let writer = open_sqlite_writer(&bucket, cell, &kms).await;
+        let ext = ExtentId::new(cell.id, 1);
+        write_commit(
+            &writer,
+            Commit { tag: 1, extents: vec![(ext, vec![1; 4096])], ..Commit::default() },
+            None,
+        )
+        .await;
+        let pins = || async {
+            bucket
+                .list(&cell.prefix())
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|m| matches!(layout::kind(&m.key), LayoutKind::ReaderPin { .. }))
+                .map(|m| m.key)
+                .collect::<Vec<_>>()
+        };
+        // A second reader must keep its own pin throughout withdrawal.
+        let open =
+            || ReadOnlyCell::open(host.clone(), bucket.clone(), cell, Kind::Sqlite, None, None);
+        let live = open().await.unwrap();
+        let kept = pins().await;
+        assert_eq!(kept.len(), 1);
+        fail::cfg("reader_pin::unanswered", "return").unwrap();
+        assert!(open().await.is_err());
+        fail::remove("reader_pin::unanswered");
+        assert_eq!(pins().await, kept, "lost PUT answer left its pin standing");
+
+        let reached = Arc::new(Notify::new());
+        let notify = reached.clone();
+        fail::cfg_callback("read_only::pin_unverified", move || notify.notify_one()).unwrap();
+        tokio::select! {
+            biased;
+            () = reached.notified() => {}
+            _ = open() => panic!("missed pin verification"),
+        }
+        fail::remove("read_only::pin_unverified");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while pins().await != kept {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled open left its pin standing");
+        live.close().await;
+        assert!(pins().await.is_empty());
     }
 
     /// Review 1004 #5601: on an epoch-state (format 39+) cell, if the writer commits a newer
