@@ -290,6 +290,40 @@ pub fn format_wal_uuid(uuid: [u8; 16]) -> String {
     out
 }
 
+/// Parses a canonical 36-character RFC 9562 hyphenated UUIDv7 string (case-insensitive).
+/// Returns `None` if malformed or if the version/variant bits are not UUIDv7.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn parse_wal_uuid(s: &str) -> Option<[u8; 16]> {
+    let raw = s.as_bytes();
+    if raw.len() != 36 {
+        return None;
+    }
+    let hex_nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b.wrapping_sub(b'0')),
+            b'a'..=b'f' => Some(b.wrapping_sub(b'a').wrapping_add(10)),
+            b'A'..=b'F' => Some(b.wrapping_sub(b'A').wrapping_add(10)),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 16];
+    let mut pos: usize = 0;
+    for (idx, slot) in out.iter_mut().enumerate() {
+        if matches!(idx, 4 | 6 | 8 | 10) {
+            if *raw.get(pos)? != b'-' {
+                return None;
+            }
+            pos = pos.checked_add(1)?;
+        }
+        let hi = hex_nibble(*raw.get(pos)?)?;
+        let next = pos.checked_add(1)?;
+        let lo = hex_nibble(*raw.get(next)?)?;
+        *slot = (hi << 4) | lo;
+        pos = next.checked_add(1)?;
+    }
+    is_valid_wal_uuid(out).then_some(out)
+}
+
 mod keys;
 
 pub use keys::*;
