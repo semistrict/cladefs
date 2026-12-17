@@ -510,9 +510,11 @@ GcRelistRefs ==
                        ELSE {p \in nowPins :
                                IsStale(p) \/
                                (\E fp \in gc_first_pins : fp.run = p.run /\ IsStale(fp))}
-           freshPins == nowPins \ reapPins
            childAts == IF c = "parent" /\ child_ref THEN {1} ELSE {}
-       IN /\ gc_active_ats' = childAts \cup {p.at : p \in freshPins}
+       \* Pass 1 keeps origins with stale pins active while reaping only the stale pins
+       \* (`passPrefixes`, board 18881); pass 2 then reclaims the origin once `<C>refs/<at>/`
+       \* is empty in the delimiter listing.
+       IN /\ gc_active_ats' = childAts \cup {p.at : p \in nowPins}
           /\ gc_reap_runs' = {p.run : p \in reapPins}
           /\ gc_saw_new_ref' = ~(PinRuns(c) \subseteq gc_first_runs)
           /\ reaped_fresh_pin' = (reaped_fresh_pin \/
@@ -546,7 +548,8 @@ GcApply ==
            nextPins == {p \in pins : p.run \notin gc_reap_runs}
            nextSegs == [segs EXCEPT ![c] = keepSegs]
            nextChildRef == IF c = "child" /\ dead THEN FALSE ELSE child_ref
-           reapedCrashed == \E r \in Readers : r_pc[r] = "crashed" /\ r_pin_run[r] \in gc_reap_runs
+           crashedReaped == \E r \in Readers :
+               r_pc[r] = "crashed" /\ r_pin_run[r] > 0 /\ (\A p \in nextPins : p.run # r_pin_run[r])
            recordedDigest ==
                IF gc_saw_new_ref \/ (gc_reap_runs # {}) \/ deletedAny THEN
                    EmptyDigest
@@ -557,7 +560,7 @@ GcApply ==
           /\ child_ref' = nextChildRef
           /\ skip_digest' = [skip_digest EXCEPT ![c] = recordedDigest]
           /\ reaped_fresh_pin' = (reaped_fresh_pin \/ reapingFreshNow)
-          /\ reclaimed_after_crash' = (reclaimed_after_crash \/ (reapedCrashed /\ deletedAny))
+          /\ reclaimed_after_crash' = (reclaimed_after_crash \/ (crashedReaped /\ deletedAny))
           /\ gc_pc' = "idle"
           /\ gc_cell' = NoCell
           /\ gc_state_end' = 0

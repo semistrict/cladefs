@@ -37,7 +37,7 @@ CONSTANTS
 
 AllRules == {"cloneRefBeforeRetireEphemeral", "decommBarrier",
              "uploadBeforeFlip", "markerBeforeUpload", "retireOnlyAfterFlip",
-             "incarnationMatch", "transferHeadOnMigrate"}
+             "incarnationMatch", "transferHeadOnMigrate", "abandonPrefixes"}
 
 ASSUME Rules \subseteq AllRules
 
@@ -331,4 +331,78 @@ LivePromotionNotDeleted ==
 NoPromotedAfterDrop == ~(lst = "bucket" /\ ~named /\ ~eref /\ data)
 NoTransferredReadyAfterDecomm ==
     ~(transferred /\ head = "ready" /\ head_inc = 2 /\ 1 \in decomm /\ lst = "ephemeral")
+
+\* ---- Paged-listing handoff projection for collector::abandon (board 18894) ----
+\* Models a forked ephemeral cell whose old host (incarnation 1) prepared a staged promotion head
+\* and was decommissioned, while the cell lives on incarnation 2 and migrates to incarnation 3
+\* (writing the new ephemeral reference `cref` behind page 1's cursor before retiring the old
+\* reference `eref` ahead of page 2's cursor). With `abandonPrefixes`, child GC checks
+\* `<parent>/refs/` by delimiter (`eref \/ cref`) and fails closed while `<at>/` is non-empty;
+\* without `abandonPrefixes`, a two-page flat scan of `<parent>/refs/<at>/` misses both keys and
+\* deletes the live migrated cell's staged head, violating `LivePromotionNotDeleted`.
+AbandonHandoffInit ==
+    /\ named = FALSE /\ data = TRUE
+    /\ eref = TRUE /\ eref_inc = 2
+    /\ cref = FALSE
+    /\ decomm = {1}
+    /\ inc = 2
+    /\ phase = "serving"
+    /\ lst = "ephemeral"
+    /\ llog = 0 /\ told = 0
+    /\ head = "ready" /\ head_inc = 1 /\ hlog = 0
+    /\ gphase = "idle" /\ gnamed = FALSE /\ grefs = FALSE
+    /\ passes = 0 /\ crashes = 0 /\ losses = 0 /\ migrations = 0 /\ transferred = FALSE
+
+AbandonMigrateWriteTarget ==
+    /\ lst = "ephemeral" /\ eref /\ ~cref /\ migrations = 0
+    /\ cref' = TRUE
+    /\ migrations' = 1
+    /\ transferred' = (gphase = "read")
+    /\ UNCHANGED <<named, data, eref, eref_inc, decomm, inc, phase, lst, llog, told,
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+AbandonMigrateRetireSource ==
+    /\ lst = "ephemeral" /\ eref /\ cref
+    /\ eref' = FALSE
+    /\ inc' = 3
+    /\ eref_inc' = 3
+    /\ transferred' = (transferred /\ gphase = "read")
+    /\ UNCHANGED <<named, data, cref, decomm, phase, lst, llog, told,
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses,
+                   migrations>>
+
+AbandonScanPage1 ==
+    /\ gphase = "idle" /\ passes < MaxPasses
+    /\ gphase' = "read"
+    /\ passes' = passes + 1
+    /\ grefs' = IF On("abandonPrefixes") THEN (eref \/ cref) ELSE cref
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, head_inc, hlog, gnamed, crashes, losses, migrations, transferred>>
+
+AbandonScanPage2 ==
+    /\ gphase = "read"
+    /\ gphase' = "listed"
+    /\ grefs' = (grefs \/ (IF On("abandonPrefixes") THEN (eref \/ cref) ELSE eref))
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, head_inc, hlog, gnamed, passes, crashes, losses, migrations, transferred>>
+
+AbandonDecide ==
+    /\ gphase = "listed"
+    /\ head' = IF ~grefs THEN "deleted" ELSE head
+    /\ head_inc' = IF ~grefs THEN 0 ELSE head_inc
+    /\ gphase' = "idle"
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   hlog, gnamed, grefs, passes, crashes, losses, migrations, transferred>>
+
+AbandonHandoffNext ==
+    \/ AbandonMigrateWriteTarget
+    \/ AbandonMigrateRetireSource
+    \/ AbandonScanPage1
+    \/ AbandonScanPage2
+    \/ AbandonDecide
+
+AbandonHandoffSpec == AbandonHandoffInit /\ [][AbandonHandoffNext]_vars
+
+NoPagedAbandonHandoff ==
+    ~(transferred /\ ~eref /\ cref /\ head = "ready" /\ gphase = "idle" /\ passes > 0)
 =============================================================================

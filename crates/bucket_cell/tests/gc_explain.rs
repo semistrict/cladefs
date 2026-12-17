@@ -880,4 +880,378 @@ mod handoff {
             }
         });
     }
+
+    /// Blind-spot closure (boards 18881, 18894): a small-page bucket fake that paginates EVERY
+    /// `list` and EVERY `list_delimited` at `page_size` entries per page (re-querying the live
+    /// store after the cursor key on each page) and executes queued concurrent handoffs whenever
+    /// any listing's cursor advances between `new_key` and `old_key` — without hard-coding a
+    /// target prefix or synthetically stripping keys.
+    struct PagedBucket {
+        inner: Arc<Direct>,
+        page_size: usize,
+        handoffs: std::sync::Mutex<std::collections::VecDeque<PagedHandoff>>,
+    }
+
+    enum PagedHandoff {
+        /// Migrates ephemeral `child` at `origin` from `from_inc` to `to_inc` (`to_inc < from_inc`).
+        Migrate { origin: Origin, child: CellId, from_inc: u64, to_inc: u64 },
+        /// Replaces mirror pin `(origin, run)` in `inner` with fork reference `child`.
+        MirrorPinToFork { origin: Origin, child: CellId, run: u64 },
+    }
+
+    impl PagedHandoff {
+        fn old_key(&self) -> String {
+            match *self {
+                Self::Migrate { origin, child, from_inc, .. } => {
+                    layout::ephemeral_reference(origin.parent, origin.at, from_inc, child)
+                }
+                Self::MirrorPinToFork { origin, run, .. } => {
+                    layout::pin(origin.parent, origin.at, run)
+                }
+            }
+        }
+
+        fn new_key(&self) -> String {
+            match *self {
+                Self::Migrate { origin, child, to_inc, .. } => {
+                    layout::ephemeral_reference(origin.parent, origin.at, to_inc, child)
+                }
+                Self::MirrorPinToFork { origin, child, .. } => {
+                    layout::reference(origin.parent, origin.at, child)
+                }
+            }
+        }
+
+        async fn run(self, inner: &Direct) {
+            match self {
+                Self::Migrate { origin, child, from_inc, to_inc } => {
+                    lifecycle::refer_ephemeral(inner, origin, to_inc, child).await.unwrap();
+                    lifecycle::unrefer_ephemeral(inner, origin, from_inc, child).await.unwrap();
+                }
+                Self::MirrorPinToFork { origin, child, run } => {
+                    let ref_key = layout::reference(origin.parent, origin.at, child);
+                    let format = layout::format_for_storage(inner.ratchet().storage());
+                    let bytes = layout::encode(&layout::Reference::of_format(1, format));
+                    inner.put(&ref_key, bytes::Bytes::from(bytes), PutMode::Create).await.unwrap();
+                    inner.delete(&layout::pin(origin.parent, origin.at, run)).await.unwrap();
+                }
+            }
+        }
+    }
+
+    impl PagedBucket {
+        fn new(
+            inner: Arc<Direct>,
+            page_size: usize,
+            handoffs: impl IntoIterator<Item = PagedHandoff>,
+        ) -> Self {
+            Self {
+                inner,
+                page_size: page_size.max(1),
+                handoffs: std::sync::Mutex::new(handoffs.into_iter().collect()),
+            }
+        }
+
+        async fn maybe_handoff(&self, cursor: &str) {
+            let fire = {
+                let mut queue = self.handoffs.lock().unwrap();
+                let should_fire = queue.front().is_some_and(|h| {
+                    let new_k = h.new_key();
+                    let old_k = h.old_key();
+                    cursor >= new_k.as_str() && cursor < old_k.as_str()
+                });
+                if should_fire { queue.pop_front() } else { None }
+            };
+            if let Some(handoff) = fire {
+                handoff.run(&self.inner).await;
+            }
+        }
+    }
+
+    impl Bucket for PagedBucket {
+        async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+            let mut out = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let mut page: Vec<Meta> = self
+                    .inner
+                    .list(prefix)
+                    .await?
+                    .into_iter()
+                    .filter(|m| after.as_deref().is_none_or(|a| m.key.as_str() > a))
+                    .collect();
+                page.sort_by(|a, b| a.key.cmp(&b.key));
+                let truncated = page.len() > self.page_size;
+                page.truncate(self.page_size);
+                let last = page.last().map(|m| m.key.clone());
+                out.extend(page);
+                if !truncated {
+                    break;
+                }
+                let cursor = last.unwrap();
+                self.maybe_handoff(&cursor).await;
+                after = Some(cursor);
+            }
+            Ok(out)
+        }
+
+        async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+            let capped = Page { after: page.after, max: page.max.min(self.page_size).max(1) };
+            let listing = self.inner.list_delimited(prefix, capped).await?;
+            if let Some(cursor) = listing.next.as_deref() {
+                self.maybe_handoff(cursor).await;
+            }
+            Ok(listing)
+        }
+
+        async fn get(&self, key: &str) -> Result<Object, Error> {
+            self.inner.get(key).await
+        }
+
+        async fn head(&self, key: &str) -> Result<Meta, Error> {
+            self.inner.head(key).await
+        }
+
+        async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+            self.inner.get_range(key, range).await
+        }
+
+        async fn put(
+            &self,
+            key: &str,
+            bytes: bytes::Bytes,
+            mode: PutMode,
+        ) -> Result<Version, Error> {
+            self.inner.put(key, bytes, mode).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), Error> {
+            self.inner.delete(key).await
+        }
+
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+
+        async fn stopping(&self) {
+            self.inner.stopping().await
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+    }
+
+    #[test]
+    fn small_page_bucket_preserves_handoffs_across_all_paths() {
+        block_on(async {
+            // 1. Stale pin + multi-page refs/<at>/ listing: two queued migrations (44 -> 42 during
+            // passed::list, then 42 -> 40 if active_referenced were to flat-list refs/<at>/) with
+            // unretired decommissioned refs 43 and 41 in between (`most = 0` leaves them on disk).
+            {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim.clone()));
+                let cell = test_cell(1);
+                let child = test_cell(4);
+                let (writer, origin) = image(&inner, cell, &[VERSION]).await;
+                lifecycle::refer_ephemeral(&*inner, origin, 41, test_cell(9)).await.unwrap();
+                lifecycle::refer_ephemeral(&*inner, origin, 43, test_cell(9)).await.unwrap();
+                lifecycle::refer_ephemeral(&*inner, origin, 44, child).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 43, 0).await.unwrap();
+                reader_pin::ReaderPin::acquire(&*inner, cell, origin.at).await.unwrap();
+                reader_pin::ReaderPin::acquire(&*inner, cell, origin.at + 1).await.unwrap();
+                sim.advance(reader_pin::PIN_STALE + 1);
+                writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+                let checkpoint = inner
+                    .0
+                    .keys()
+                    .into_iter()
+                    .find(|key| {
+                        matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                            if segment == origin.at)
+                    })
+                    .unwrap();
+                let paged = PagedBucket::new(
+                    Arc::clone(&inner),
+                    1,
+                    [
+                        PagedHandoff::Migrate { origin, child, from_inc: 44, to_inc: 42 },
+                        PagedHandoff::Migrate { origin, child, from_inc: 42, to_inc: 40 },
+                    ],
+                );
+                bucket_cell::collector::collect_cell(&paged, cell, 81).await.unwrap();
+                assert!(
+                    inner.0.keys().contains(&checkpoint),
+                    "lost {checkpoint} under 1-key pages"
+                );
+                bucket_cell::collector::collect_cell(&*inner, cell, 82).await.unwrap();
+            }
+
+            // 2. Abandon staged promotion under 1-key pages: unretired decommissioned inc 41 sits
+            // between 40 and 42 so a flat listing splits across the migration.
+            {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                let (_, origin) = image(&inner, parent, &[VERSION]).await;
+                lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+                let keys = lifecycle::PromoteKeys {
+                    owner: 99,
+                    kek: None,
+                    deks: Vec::new(),
+                    inherited: Vec::new(),
+                };
+                lifecycle::promote_ephemeral(
+                    &*inner,
+                    child,
+                    bucket_cell::cell::Kind::Disk,
+                    Some(origin),
+                    10,
+                    &keys,
+                )
+                .await
+                .unwrap();
+                lifecycle::refer_ephemeral(&*inner, origin, 41, test_cell(9)).await.unwrap();
+                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
+                let paged = PagedBucket::new(
+                    Arc::clone(&inner),
+                    1,
+                    [PagedHandoff::Migrate { origin, child, from_inc: 42, to_inc: 40 }],
+                );
+                bucket_cell::collector::collect_cell(&paged, child, 81).await.unwrap();
+                let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+                assert!(!head.deleted(), "abandon deleted live migrated child under 1-key pages");
+            }
+
+            // 3. collect_copy under 1-key pages: a deleted child's fork ref sorts between the
+            // live child's fork ref (new_key) and mirror-pins/77 (old_key). A flat listing splits
+            // at the deleted child's ref, misses both the new fork ref and the released pin, retires
+            // the deleted child's ref, and deletes the mirror copy.
+            {
+                let sim =
+                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = Arc::new(Direct(sim.clone()));
+                let own = Arc::new(Direct(sim.at(2).own()));
+                let parent = test_cell((1 << 48) | 1);
+                let child = test_cell((2 << 48) | 4);
+                let dead_child = test_cell((2 << 48) | 9);
+                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
+                testing::fork_version(&*bucket, child, VERSION, origin, 17).await.unwrap();
+                testing::fork_version(&*bucket, dead_child, VERSION, origin, 18).await.unwrap();
+                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
+                    .await
+                    .unwrap();
+                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
+                let ref_key = layout::reference(parent, origin.at, child);
+                own.delete(&ref_key).await.unwrap();
+                let pin_key = layout::pin(parent, origin.at, 77);
+                own.put(&pin_key, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+                lifecycle::delete(&*bucket, dead_child, 24, 2).await.unwrap();
+                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
+                let paged_own = PagedBucket::new(
+                    Arc::clone(&own),
+                    1,
+                    [PagedHandoff::MirrorPinToFork { origin, child, run: 77 }],
+                );
+                Collector::new().collect_copy(&*bucket, &paged_own, 2, parent).await.unwrap();
+                let marker = layout::mirror(parent, origin.at);
+                assert!(
+                    own.0.keys().contains(&marker),
+                    "collect_copy deleted mirror copy marker under 1-key pages"
+                );
+            }
+
+            // 4. Lost origin (`needing`) under 1-key pages: two queued migrations (44 -> 42 during
+            // passed::list, 42 -> 40 if needing were to flat-list refs/<at>/); pass 1 retires only
+            // dead keepers without deleting data, and pass 2 returns Error::Lost preserving segment.
+            {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
+                let segment = layout::flat::segment(parent, 0, 1);
+                inner
+                    .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
+                    .await
+                    .unwrap();
+                let origin = Origin { parent, at: 1, epoch: 1 };
+                lifecycle::refer_ephemeral(&*inner, origin, 41, test_cell(9)).await.unwrap();
+                lifecycle::refer_ephemeral(&*inner, origin, 43, test_cell(9)).await.unwrap();
+                lifecycle::refer_ephemeral(&*inner, origin, 44, child).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 43, 0).await.unwrap();
+                let paged = PagedBucket::new(
+                    Arc::clone(&inner),
+                    1,
+                    [
+                        PagedHandoff::Migrate { origin, child, from_inc: 44, to_inc: 42 },
+                        PagedHandoff::Migrate { origin, child, from_inc: 42, to_inc: 40 },
+                    ],
+                );
+                let _ = bucket_cell::collector::collect_cell(&paged, parent, 81).await;
+                assert!(
+                    inner.0.keys().contains(&segment),
+                    "lost origin deleted {segment} on pass 1 under 1-key pages"
+                );
+                let result = bucket_cell::collector::collect_cell(&*inner, parent, 82).await;
+                assert!(
+                    matches!(result, Err(bucket_cell::Error::Lost(_))),
+                    "expected Error::Lost on pass 2 under 1-key pages, got {result:?}"
+                );
+                assert!(
+                    inner.0.keys().contains(&segment),
+                    "lost origin deleted {segment} on pass 2 under 1-key pages"
+                );
+            }
+
+            // 5. has_references under 1-key pages: deleted child holds a migrating grandchild
+            // (42 -> 40) with an unretired decommissioned ref 41 in between.
+            {
+                let sim =
+                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = Arc::new(Direct(sim.clone()));
+                let own = Arc::new(Direct(sim.at(2).own()));
+                let parent = test_cell((1 << 48) | 1);
+                let child = test_cell((2 << 48) | 2);
+                let grandchild = test_cell(4);
+                let (_, origin_p) = image(&bucket, parent, &[VERSION]).await;
+                testing::fork_version(&*bucket, child, VERSION, origin_p, 17).await.unwrap();
+                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin_p.at)
+                    .await
+                    .unwrap();
+                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
+                let child_writer = Writer::open(bucket.clone(), child, 22, 2).await.unwrap();
+                let at_c = testing::versioned_by(&child_writer, Vec::new(), 12).await;
+                child_writer.state_now().await.unwrap();
+                let origin_c = Origin { parent: child, at: at_c, epoch: child_writer.epoch() };
+                lifecycle::refer_ephemeral(&*bucket, origin_c, 41, test_cell(9)).await.unwrap();
+                lifecycle::refer_ephemeral(&*bucket, origin_c, 42, grandchild).await.unwrap();
+                lifecycle::decommission(&*bucket, &BTreeSet::from([2]), 41, 0).await.unwrap();
+                drop(child_writer);
+                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
+                lifecycle::delete(&*bucket, child, 26, 4).await.unwrap();
+                let paged_bucket = PagedBucket::new(
+                    Arc::clone(&bucket),
+                    1,
+                    [PagedHandoff::Migrate {
+                        origin: origin_c,
+                        child: grandchild,
+                        from_inc: 42,
+                        to_inc: 40,
+                    }],
+                );
+                Collector::new().collect_copy(&paged_bucket, &*own, 2, parent).await.unwrap();
+                let child_ref = layout::reference(parent, origin_p.at, child);
+                assert!(
+                    own.0.keys().contains(&child_ref),
+                    "collect_copy retired deleted child's mirror ref under 1-key pages"
+                );
+            }
+        });
+    }
 }

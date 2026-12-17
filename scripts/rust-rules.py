@@ -967,6 +967,10 @@ RULES = [
     (madsim_tempfile, []),
     (flat_refs_list, [
         "writer-cleanup-flat-lists-refs",
+        "collector-stale-pin-relist-flat-lists-refs",
+        "collector-abandon-flat-lists-refs",
+        "collector-has-references-flat-lists-refs",
+        "collector-needing-flat-lists-refs",
     ]),
     (mixed_orderings, [
         "occurrence-happens-relaxed", "occurrence-listens-relaxed", "answers-release-no-capacity",

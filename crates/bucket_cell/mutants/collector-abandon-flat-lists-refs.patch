@@ -1,0 +1,26 @@
+# Mutant (board 18894 / TLA+ abandonPrefixes): flat-list `<parent>/refs/<at>/` in
+# collector::abandon to check whether another live incarnation holds `cell`, allowing a migrating
+# ephemeral cell across listing pages to vanish so abandon marks its staged promotion head deleted.
+# Killer: handoff::abandon_promotion_preserves_migrating_ephemeral_child
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -1795,9 +1795,16 @@
+         // live cell's staged head. Consult the delimiter listing of `<parent>/refs/` instead and
+         // fail closed while `<at>/` holds any keeper (or unrecognized entry).
+         if let Some(origin) = head.origin() {
+-            let refs = crate::refs::list(bucket, origin.parent).await?;
+-            if refs.holds(origin.at) {
+-                return Ok(());
++            let prefix = layout::origin(origin.parent, origin.at);
++            for meta in bucket::list(bucket, &prefix).await? {
++                if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
++                    layout::kind(&meta.key)
++                    && (parent, at, child) == (origin.parent, origin.at, cell)
++                    && live_inc != incarnation
++                    && !lifecycle::decommissioned(bucket, live_inc, origin.parent).await?
++                {
++                    return Ok(());
++                }
+             }
+         }
+         let abandoned = match writes {

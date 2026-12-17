@@ -891,11 +891,19 @@ pub fn seeded_bucket(
 ) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
-    let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
+    // Boards 18881/18894: on half of seeds, paginate both flat `list` and delimited `list_delimited`
+    // at 2 entries per `Gate` turn so multi-page listings interleave with concurrent writes and
+    // deletes as they do on S3/GCS (rather than returning one atomic snapshot of `InMemory`).
+    let mut seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
+    let paged = bucket_cell::buggify::fires_named("madsim-small-list-pages", 0.5);
+    if paged {
+        seeded = seeded.with_list_page(2);
+    }
     let seeded = Arc::new(seeded);
     madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
-    let backend = bucket_cell::faults::SeededBackend(seeded.clone());
-    let bucket = ObjectBucket::new(Arc::new(backend), "").rewriting_every(every);
+    let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded.clone()));
+    let pages = paged.then(|| backend.clone() as Arc<dyn object_store::list::PaginatedListStore>);
+    let bucket = ObjectBucket::paged(backend, pages, "").rewriting_every(every);
     (Arc::new(bucket.unrouted()), seeded.gate())
 }
 
