@@ -2963,6 +2963,47 @@ async fn fork_ephemeral(
     Ok((parent, child.into_inner().cell))
 }
 
+/// Retiring a base and migrating its deleted head leaves the fork's exact checkpoint
+/// under its flat key, but no epoch history in the parent's record.
+#[madsim::test]
+async fn ephemeral_reopens_after_base_retirement() {
+    use bucket_cell::{Bucket as _, bucket::PutMode, layout, lifecycle};
+
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    format_at_storage(&bucket, 3).await;
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
+    let manager = manager();
+    let (parent, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
+    let base = cladefs::CellId { tenant: 0, id: parent };
+    lifecycle::delete(&*bucket, base, 9, u64::MAX).await.unwrap();
+    let head = bucket_cell::head::get(&*bucket, base).await.unwrap().unwrap();
+    assert!(head.deleted() && head.end > 0);
+    ratchet_live(&bucket, 9).await;
+    let mut record = layout::Record::of(&head);
+    record.paths_from = layout::Head::FINAL - 2;
+    let (_, bytes) = record.encode_for_storage(9).unwrap();
+    bucket.put(&layout::head(base), bytes.into(), PutMode::Overwrite).await.unwrap();
+    manager
+        .spawn(async move {
+            connect(1).await.stat_cell(StatCellRequest { tenant: 0, cell: child }).await.unwrap();
+        })
+        .await
+        .unwrap();
+    nodes[0]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: child }).await.unwrap();
+            assert_eq!(
+                g.read(cladefs::ExtentId { cell: parent, sequence: 1 }, 0, 4096).await.unwrap(),
+                block_of(99, 1)
+            );
+            g.close();
+        })
+        .await
+        .unwrap();
+}
+
 use cladefs::cladefsd::migration::{TargetFault, target_fault};
 
 /// Board 17160. Lose the source before it can retry a durable acceptance. The

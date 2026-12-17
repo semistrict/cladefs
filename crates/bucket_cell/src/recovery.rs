@@ -1776,6 +1776,22 @@ async fn state_of_origin<B: Bucket>(
     Ok(state)
 }
 
+/// An ephemeral fork keeps its origin in its local checkpoint. A retired parent's
+/// record can still name the paths without retaining the runs that once named
+/// this segment (board 18970). Use the epoch the fork pinned at creation.
+#[cfg(feature = "full")]
+pub async fn recover_ephemeral_origin(
+    bucket: &impl Bucket,
+    child: CellId,
+    origin: Origin,
+    ring: &Ring,
+) -> Result<Arc<State>, Error> {
+    let paths = head::paths(bucket, origin.parent).await?;
+    let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
+    let (_, state) = read_origin(&checkpoints, origin, Some(paths), child).await?;
+    Ok(state)
+}
+
 /// A fork pins an exact checkpoint. Its identity includes the writer's epoch.
 async fn read_origin<B: Bucket>(
     checkpoints: &Checkpoints<'_, B>,
