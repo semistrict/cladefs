@@ -398,3 +398,127 @@ fn cli_never_probes_or_publishes_partial_savings() {
         failed("refuses");
     });
 }
+
+// Directory bucket order for this origin: receiving incarnation, stale pin,
+// sending incarnation. Page one ends at the pin. Migration publishes before
+// retiring, so the common prefix never disappears (boards 18881, 18883).
+mod handoff {
+    use super::*;
+    use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
+
+    struct Pages {
+        inner: Arc<Direct>,
+        origin: Origin,
+        split: String,
+    }
+
+    impl Bucket for Pages {
+        async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+            let mut first = self.inner.list(prefix).await?;
+            let o = self.origin;
+            let child = test_cell(4);
+            let old = layout::ephemeral_reference(o.parent, o.at, 42, child);
+            if prefix == self.split && first.iter().any(|m| m.key == old) {
+                first.retain(|m| m.key != old);
+                lifecycle::refer_ephemeral(&*self.inner, o, 41, child).await.unwrap();
+                lifecycle::unrefer_ephemeral(&*self.inner, o, 42, child).await.unwrap();
+                first.extend(self.inner.list(prefix).await?.into_iter().filter(|m| m.key == old));
+            }
+            Ok(first)
+        }
+
+        async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+            self.inner.list_delimited(prefix, page).await
+        }
+
+        async fn get(&self, key: &str) -> Result<Object, Error> {
+            self.inner.get(key).await
+        }
+
+        async fn head(&self, key: &str) -> Result<Meta, Error> {
+            self.inner.head(key).await
+        }
+
+        async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+            self.inner.get_range(key, range).await
+        }
+
+        async fn put(
+            &self,
+            key: &str,
+            bytes: bytes::Bytes,
+            mode: PutMode,
+        ) -> Result<Version, Error> {
+            self.inner.put(key, bytes, mode).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), Error> {
+            self.inner.delete(key).await
+        }
+
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+
+        async fn stopping(&self) {
+            self.inner.stopping().await
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+    }
+
+    async fn migrating(relist: bool) -> Pages {
+        let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+        let inner = Arc::new(Direct(sim.clone()));
+        let cell = test_cell(1);
+        let (writer, origin) = image(&inner, cell, &[VERSION]).await;
+        lifecycle::refer_ephemeral(&*inner, origin, 42, test_cell(4)).await.unwrap();
+        let pin_at = if relist { origin.at } else { origin.at + 1 };
+        reader_pin::ReaderPin::acquire(&*inner, cell, pin_at).await.unwrap();
+        sim.advance(reader_pin::PIN_STALE + 1);
+        writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+        let split = if relist { layout::origin(cell, origin.at) } else { layout::references(cell) };
+        Pages { inner, origin, split }
+    }
+
+    #[test]
+    fn stale_pin_relist_preserves_migrating_origin() {
+        block_on(async {
+            let pages = migrating(true).await;
+            let cell = pages.origin.parent;
+            let checkpoint = pages.inner.0.keys().into_iter().find(|key| {
+                matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                    if segment == pages.origin.at)
+            }).unwrap();
+            bucket_cell::collector::collect_cell(&pages, cell, 81).await.unwrap();
+            assert!(pages.inner.0.keys().contains(&checkpoint), "lost {checkpoint}");
+            // A new pass must still recover the origin through its surviving reference.
+            bucket_cell::collector::collect_cell(&*pages.inner, cell, 82).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn referenced_at_includes_pins_and_unrecognized_keepers() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let bucket = Direct(sim);
+            let cell = test_cell(1);
+            reader_pin::ReaderPin::acquire(&bucket, cell, 1).await.unwrap();
+            let unknown = format!("{}future", layout::origin(cell, 2));
+            bucket.put(&unknown, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+            let held = lifecycle::referenced_at(&bucket, cell).await.unwrap();
+            assert_eq!(held, BTreeSet::from([1, 2]));
+        });
+    }
+
+    #[test]
+    fn referenced_at_includes_migrating_origin() {
+        block_on(async {
+            let pages = migrating(false).await;
+            let held = lifecycle::referenced_at(&pages, pages.origin.parent).await.unwrap();
+            assert!(held.contains(&pages.origin.at));
+        });
+    }
+}

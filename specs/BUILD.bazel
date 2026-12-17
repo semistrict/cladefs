@@ -40,3 +40,23 @@ test_suite(
     tags = ["tla"],
     tests = [":" + spec.replace("-", "_") + "_tla_test" for spec in _SPECS],
 )
+
+# The two projections of the bucket's cleanup order, including their
+# counterexamples. Also checked by the complete bucket target above.
+tla_spec_test(
+    name = "bucket_cleanup_tla_test",
+    spec_dir = "bucket",
+    srcs = glob([
+        "bucket/Bucket.tla",
+        "bucket/BucketCleanup.cfg",
+        "bucket/BucketHandoff.cfg",
+        "bucket/mutations/NoPassPrefixes.cfg",
+        "bucket/mutations/NoWriter*.cfg",
+        "bucket/mutations/ReachesDropWin.cfg",
+        "bucket/mutations/ReachesLateDelete.cfg",
+        "bucket/mutations/ReachesOverlapDelete.cfg",
+        "bucket/mutations/ReachesPagedTransfer.cfg",
+        "bucket/mutations/ReachesWriter*.cfg",
+    ]),
+    tags = ["manual"],
+)

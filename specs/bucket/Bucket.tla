@@ -325,7 +325,8 @@ CONSTANTS
     None,           \* a model value: nothing
     Rules           \* the protocol's rules in force (all, but in a mutation)
 
-AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochSequences",
+AllRules == {"writerCounts", "writerListsAfter", "writerKeepsRecovery", "writerPrefixes",
+             "passPrefixes", "headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochSequences",
              "candidatesFirst", "tokens", "deleteTokens", "forksCheck", "forksPending",
              "collectorAbandons", "walFollows", "acksBetweenCommits", "wholeCommitsKept",
              "references", "forksReferFirst", "referencesHeld", "referencesRelisted",
@@ -335,7 +336,7 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
              "droppedNamed", "collectorToStateEnd", "recordBeforeUpload", "stateBeforeAck",
              "walAcksAfterState", "rereadAfterListing"}
 
-AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
+AllCan == {"transfer", "commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
            "deleteRoot", "version", "dropVersion", "state", "ackSplit", "lateStates",
            "slowClaim", "makeLocal", "localFork", "openLazy", "listSplit", "unrecorded"}
@@ -1819,9 +1820,107 @@ Init ==
     /\ seen = {}
     /\ gen = 0 /\ takes = 0 /\ passes = 0 /\ places = 0 /\ crashes = 0 /\ mints = 0
 
+\* One cell projected onto a single cut. A violation has a first lost key,
+\* so we need just its extent and the checkpoint needed to find that extent.
+\* "dead" is an older, unreachable key both deleters may remove. Candidates
+\* all predate both scans (candidatesFirst). Other origins' page entries
+\* stutter. Keep this separate from the WAL and placement state spaces:
+\* only the publication, claim, freeze and trusted reads affect this cut.
+\* Take 0 owns the cell, 1 has claimed it, 2 has opened the frozen state.
+\* A late PUT to epoch zero cannot change what epoch one froze.
+VARIABLE clean
+CleanupVars == <<vars, clean>>
+Deleters == {"writer", "pass"}
+CutKeys == {"extent", "checkpoint"}
+CleanupInit ==
+    /\ Init
+    /\ clean = [take |-> 0, frozen |-> FALSE, put |-> FALSE, counted |-> FALSE,
+                holder |-> IF "transfer" \in Can THEN "source" ELSE "idle",
+                stage |-> [d \in Deleters |-> 0], seen |-> [d \in Deleters |-> FALSE],
+                plan |-> [d \in Deleters |-> {}], remaining |-> CutKeys \cup {"dead"},
+                late |-> FALSE, crossed |-> FALSE]
+
+DroppedCut == IF clean.take = 2 THEN clean.frozen ELSE clean.put
+CleanupPublish ==
+    \/ /\ ~clean.put
+       /\ clean' = [clean EXCEPT !.put = TRUE]
+    \/ /\ clean.put /\ ~clean.counted
+       /\ (clean.take = 0 \/ "writerCounts" \notin Rules)
+       /\ clean' = [clean EXCEPT !.counted = TRUE]
+    \/ /\ clean.take = 0
+       /\ clean' = [clean EXCEPT !.take = 1]
+    \/ /\ clean.take = 1
+       /\ clean' = [clean EXCEPT !.take = 2, !.frozen = clean.put]
+
+\* A new fork has to check the name. A migration or promotion of an
+\* already admitted holder may transfer even after the name has gone.
+CleanupHolder ==
+    \/ /\ clean.holder = "idle"
+       /\ clean' = [clean EXCEPT !.holder = "checking"]
+    \/ /\ clean.holder = "checking" /\ clean.take # 1
+       /\ clean' = [clean EXCEPT !.holder = IF DroppedCut THEN "refused" ELSE "fork"]
+    \/ /\ clean.holder = "source"
+       /\ clean' = [clean EXCEPT !.holder = "both",
+                     !.crossed = \A d \in Deleters : clean.stage[d] = 2]
+    \/ /\ clean.holder = "both"
+       /\ clean' = [clean EXCEPT !.holder = "target",
+                     !.crossed = @ /\ (\A d \in Deleters : clean.stage[d] = 2)]
+
+\* Page one crosses the destination, page two the source. With delimiter
+\* '/' only one page crosses their common prefix. For a stale pin, the
+\* pass sees the prefix first but may discard it after a flat relist.
+FlatScan(d) == IF d = "writer" THEN "writerPrefixes" \notin Rules
+               ELSE "passPrefixes" \notin Rules
+CleanupList(d) ==
+    \/ /\ clean.stage[d] = 0
+       /\ IF d = "writer" THEN clean.counted \/ "writerListsAfter" \notin Rules
+          ELSE clean.take # 1 /\ DroppedCut
+       /\ clean' = [clean EXCEPT !.stage[d] = 1]
+    \/ /\ clean.stage[d] = 1
+       /\ clean' = [clean EXCEPT !.stage[d] = 2,
+                     !.seen[d] = IF FlatScan(d)
+                                    THEN clean.holder \in {"checking", "fork", "both", "target"}
+                                    ELSE clean.holder \notin {"idle", "refused"}]
+    \/ /\ clean.stage[d] = 2
+       /\ clean' = [clean EXCEPT !.stage[d] = 3,
+                     !.seen[d] = @ \/ (FlatScan(d) /\ clean.holder \in {"source", "both"})]
+
+CleanupDecide(d) ==
+    /\ clean.stage[d] = 3
+    /\ d = "pass" \/ clean.counted
+    /\ LET keep == IF ~clean.seen[d] THEN {}
+                   ELSE IF d = "pass" \/ "writerKeepsRecovery" \in Rules THEN CutKeys
+                   ELSE {"extent"}
+       IN clean' = [clean EXCEPT !.stage[d] = 4, !.plan[d] = (CutKeys \cup {"dead"}) \ keep]
+
+CleanupDelete(d) ==
+    /\ clean.stage[d] = 4
+    /\ clean' = [clean EXCEPT !.stage[d] = 5, !.remaining = @ \ clean.plan[d],
+                  !.late = @ \/ (d = "writer" /\ clean.take = 2)]
+
+CleanupNext ==
+    /\ UNCHANGED vars
+    /\ \/ CleanupPublish
+       \/ CleanupHolder
+       \/ \E d \in Deleters : CleanupList(d) \/ CleanupDecide(d) \/ CleanupDelete(d)
+CleanupSpec == CleanupInit /\ [][CleanupNext]_CleanupVars
+
+CutRecoverable ==
+    ((clean.take # 1 /\ ~DroppedCut) \/ clean.holder \in {"fork", "source", "both", "target"})
+        => CutKeys \subseteq clean.remaining
+NoPagedTransfer == ~(clean.crossed /\ clean.holder = "target" /\ clean.remaining = CutKeys
+                      /\ (\A d \in Deleters : clean.stage[d] = 5))
+NoLateDelete == ~clean.late
+NoOverlapDelete == ~(clean.stage["pass"] = 4 /\ clean.stage["writer"] = 4)
+NoForkWin == ~(clean.holder = "fork" /\ clean.stage["writer"] = 5)
+NoDropWin == ~(clean.holder = "refused" /\ clean.stage["writer"] = 5 /\ clean.remaining = {})
+NoKeptRecovery == ~(clean.stage["writer"] = 5 /\ clean.holder = "target"
+                     /\ clean.remaining = CutKeys)
+NoCountedListing == ~(clean.counted /\ clean.stage["writer"] = 1 /\ clean.take = 0)
+
 Next == WriterNext \/ HostNext \/ GcNext
 
-Spec == Init /\ [][Next]_vars
+Spec == (Init /\ clean = None) /\ [][Next /\ UNCHANGED clean]_CleanupVars
 
 \* Hosts are alike.
 HostPerms == Permutations(Hosts)
