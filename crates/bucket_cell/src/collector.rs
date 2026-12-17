@@ -465,6 +465,7 @@ impl Collector {
     ) -> Result<Report, Error> {
         let mut report = Report::default();
         let alive = crate::head::get(bucket, cell).await?.is_some_and(|head| !head.deleted());
+        let cutoff = own.now();
         let listed = bucket::list(own, &cell.prefix()).await?;
         let refs_prefix = layout::references(cell);
         let (mut pinned, mut referring, mut ephemeral) = (false, Vec::new(), Vec::new());
@@ -507,7 +508,7 @@ impl Collector {
                             ephemeral.push((incarnation, child));
                         }
                         Keeper::ReaderPin { .. } => {
-                            if !crate::reader_pin::stale(own, meta) {
+                            if !crate::reader_pin::stale_at(cutoff, meta) {
                                 standing = true;
                             }
                         }
@@ -1331,26 +1332,17 @@ impl Remembered {
             // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
             Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
             Ok(()) => {
-                let raw_referenced = match listed_first {
+                // Only the delimiter listing decides which cuts to keep. A
+                // reader can hand off to a UUID behind a flat LIST cursor
+                // even when this sweep cached the pre-upgrade storage gate.
+                let referenced = match listed_first {
                     Some(listed) => listed,
                     None => referenced(bucket, cell).await?,
                 };
-                let (referenced, reapable, new_ref) =
-                    active_referenced(bucket, cell, objects, raw_referenced).await?;
-                reapable_reader_pins = reapable;
-                if matches!(writes, Writes::Some)
-                    && let Some(objects) = objects
-                {
-                    for meta in objects.values() {
-                        if let Some(pin) = crate::pinned::PinnedVersion::keeper(&meta.key)
-                            && pin.abandoned(bucket, meta, objects)
-                            && pin.retire_if_unpublished(bucket).await?
-                        {
-                            reapable_reader_pins.insert(meta.key.clone());
-                        }
-                    }
+                if let Some(objects) = objects {
+                    (reapable_reader_pins, saw_new_ref) =
+                        reapable_pins(bucket, cell, objects, &referenced, writes).await?;
                 }
-                saw_new_ref = new_ref;
                 let by = KeptBy::Referred;
                 let view = record.as_ref().filter(|record| record.of_states());
                 keep_origins(bucket, (&checkpoints, view), &mut live, &referenced, by, shredded)
@@ -1500,7 +1492,10 @@ async fn passable(bucket: &impl Bucket, cell: CellId) -> Result<bool, Error> {
         return Ok(true);
     }
     let listing = bucket::list_delimited(bucket, &cell.prefix()).await?;
-    Ok(!listing.objects.is_empty() || !listing.prefixes.is_empty())
+    // A removed cell may have permanent UUID fences. They need neither
+    // a head nor a newly created lease on every subsequent sweep.
+    let decisions = layout::version_decisions(cell);
+    Ok(!listing.objects.is_empty() || listing.prefixes.iter().any(|prefix| prefix != &decisions))
 }
 
 /// cladefs: every object of `cell`, listed before a pass reads anything else of it, its candidates
@@ -1923,18 +1918,18 @@ async fn referenced(bucket: &impl Bucket, cell: CellId) -> Result<BTreeSet<(Cell
 }
 
 /// Maximum simulated hold injected under BUGGIFY to widen collector/reader-pin race windows
-/// between `first_listing`, `active_referenced`, and `fates()` (board 16957).
+/// between `first_listing`, `reapable_pins`, and `fates()` (board 16957).
 #[cfg(feature = "full")]
 const READER_PIN_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Returns whether `objects` holds any expired [`Kind::ReaderPin`] (board 16957).
+/// A reader has expired or an interrupted publication or drop needs cleanup.
 #[deny(clippy::wildcard_enum_match_arm)]
 fn has_stale_reader_pins(bucket: &impl Bucket, objects: &BTreeMap<String, Meta>) -> bool {
     objects.iter().any(|(key, meta)| match layout::kind(key).role() {
         Role::Keeper(Keeper::ReaderPin { .. }) => {
             crate::reader_pin::stale(bucket, meta)
                 || crate::pinned::PinnedVersion::keeper(&meta.key)
-                    .is_some_and(|pin| pin.abandoned(bucket, meta, objects))
+                    .is_some_and(|pin| pin.publication(bucket, meta, objects).reapable())
         }
         Role::Keeper(
             Keeper::Fork { .. }
@@ -1954,116 +1949,84 @@ fn has_stale_reader_pins(bucket: &impl Bucket, objects: &BTreeMap<String, Meta>)
     })
 }
 
-/// Filters `raw_referenced` against expired [`Kind::ReaderPin`]s (board 16957):
-///
-/// Only for origins where `objects` (from `first_listing`) saw an expired `ReaderPin`, freshly
-/// lists `<C>refs/<at>/` after `self.read()` so a pin that was refreshed or a new pin/reference
-/// written after `first_listing` is never dropped or deleted. Returns:
-/// - the origins that are actively held (by any non-`ReaderPin` or any non-stale `ReaderPin`);
-/// - the stale `ReaderPin` keys from `objects` that remained stale and may be reaped in `fates()`;
-/// - whether any fresh listing observed a key absent from `objects` (invalidating `settled`).
+/// Select keys to reap, never cuts to release. A subsequent delimiter
+/// listing must prove the cut unused. A new reference invalidates the
+/// listing digest even if it names a cut the pass already protects.
 #[deny(clippy::wildcard_enum_match_arm)]
-async fn active_referenced(
+async fn reapable_pins(
     bucket: &impl Bucket,
     cell: CellId,
-    objects: Option<&BTreeMap<String, Meta>>,
-    raw_referenced: BTreeSet<(CellId, u64)>,
-) -> Result<(BTreeSet<(CellId, u64)>, BTreeSet<String>, bool), Error> {
-    let Some(objects) = objects else {
-        return Ok((raw_referenced, BTreeSet::new(), false));
-    };
-    let mut stale_by_at: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+    objects: &BTreeMap<String, Meta>,
+    referenced: &BTreeSet<(CellId, u64)>,
+    writes: Writes,
+) -> Result<(BTreeSet<String>, bool), Error> {
+    let mut reapable = BTreeSet::new();
+    let mut stale_at = BTreeSet::new();
     for (key, meta) in objects {
-        match layout::kind(key).role() {
-            Role::Keeper(Keeper::ReaderPin { parent, at })
-                if parent == cell && crate::reader_pin::stale(bucket, meta) =>
-            {
-                stale_by_at.entry(at).or_default().push(key.as_str());
+        let Role::Keeper(Keeper::ReaderPin { parent, at }) = layout::kind(key).role() else {
+            continue;
+        };
+        if parent != cell {
+            continue;
+        }
+        if let Some(pin) = crate::pinned::PinnedVersion::keeper(key) {
+            if !pin.publication(bucket, meta, objects).reapable() {
+                continue;
             }
-            Role::Keeper(
-                Keeper::ReaderPin { .. }
-                | Keeper::Fork { .. }
-                | Keeper::Ephemeral { .. }
-                | Keeper::MirrorHold { .. }
-                | Keeper::MirrorPin { .. },
-            )
-            | Role::CellData(_)
-            | Role::Head { .. }
-            | Role::Evidence { .. }
-            | Role::Retired { .. }
-            | Role::Mirror { .. }
-            | Role::CollectorLease { .. }
-            | Role::Former { .. }
-            | Role::External
-            | Role::Unknown => {}
+            // The first listing can miss a racing publication. A dry run
+            // reads the winner without fencing a creator or writing a key.
+            let retire = match writes {
+                Writes::Some => pin.retire_if_unpublished(bucket).await?,
+                Writes::None => pin.recheck(bucket, meta).await?.reapable(),
+            };
+            if retire {
+                reapable.insert(key.clone());
+            }
+        } else if referenced.contains(&(cell, at)) && crate::reader_pin::stale(bucket, meta) {
+            stale_at.insert(at);
         }
     }
-    if stale_by_at.is_empty() {
-        return Ok((raw_referenced, BTreeSet::new(), false));
-    }
-    let mut active = BTreeSet::new();
-    let mut reapable = BTreeSet::new();
     let mut saw_new = false;
-    for (parent, at) in raw_referenced {
-        if parent == cell
-            && let Some(listed_stale) = stale_by_at.remove(&at)
+    for at in stale_at {
+        // Widen the window between `first_listing` and the fresh `refs/<at>/` relist so
+        // mid-pass pin refreshes and new pins exercise `relistStalePins` under simulation.
+        #[cfg(feature = "full")]
         {
-            // Widen the window between `first_listing` and the fresh `refs/<at>/` relist so
-            // mid-pass pin refreshes and new pins exercise `relistStalePins` under simulation.
-            #[cfg(feature = "full")]
-            {
-                crate::buggify::maybe_yield("collector::before_relist_reader_pins").await;
-                if crate::buggify!(0.3) {
-                    crate::buggify::hold(READER_PIN_HOLD).await;
-                }
+            crate::buggify::maybe_yield("collector::before_relist_reader_pins").await;
+            if crate::buggify!(0.3) {
+                crate::buggify::hold(READER_PIN_HOLD).await;
             }
-            let fresh = bucket::list(bucket, &layout::origin(cell, at)).await?;
-            let mut origin_active = false;
-            let mut fresh_keys = BTreeSet::new();
-            for meta in fresh {
-                if !objects.contains_key(&meta.key) {
-                    saw_new = true;
-                }
-                match layout::kind(&meta.key).role() {
-                    Role::Former { cell, format } => return Err(Error::Format { cell, format }),
-                    Role::Keeper(Keeper::ReaderPin { .. })
-                        if crate::reader_pin::stale(bucket, &meta) =>
-                    {
-                        if objects.contains_key(&meta.key) {
-                            reapable.insert(meta.key.clone());
-                        }
-                    }
-                    Role::Keeper(
-                        Keeper::ReaderPin { .. }
-                        | Keeper::Fork { .. }
-                        | Keeper::Ephemeral { .. }
-                        | Keeper::MirrorHold { .. }
-                        | Keeper::MirrorPin { .. },
-                    )
-                    | Role::Unknown
-                    | Role::CellData(_)
-                    | Role::Head { .. }
-                    | Role::Evidence { .. }
-                    | Role::Retired { .. }
-                    | Role::Mirror { .. }
-                    | Role::CollectorLease { .. }
-                    | Role::External => origin_active = true,
-                }
-                fresh_keys.insert(meta.key);
+        }
+        let cutoff = bucket.now();
+        let fresh = bucket::list(bucket, &layout::origin(cell, at)).await?;
+        for meta in fresh {
+            let candidate = objects.contains_key(&meta.key);
+            if !candidate {
+                saw_new = true;
             }
-            for key in listed_stale {
-                if !fresh_keys.contains(key) {
-                    reapable.insert(key.to_owned());
+            match layout::kind(&meta.key).role() {
+                Role::Former { cell, format } => return Err(Error::Format { cell, format }),
+                Role::Keeper(Keeper::ReaderPin { .. })
+                    if candidate && crate::reader_pin::stale_at(cutoff, &meta) =>
+                {
+                    reapable.insert(meta.key);
                 }
+                Role::Keeper(
+                    Keeper::ReaderPin { .. }
+                    | Keeper::Fork { .. }
+                    | Keeper::Ephemeral { .. }
+                    | Keeper::MirrorHold { .. }
+                    | Keeper::MirrorPin { .. },
+                )
+                | Role::Unknown
+                | Role::CellData(_)
+                | Role::Head { .. }
+                | Role::Evidence { .. }
+                | Role::Retired { .. }
+                | Role::Mirror { .. }
+                | Role::CollectorLease { .. }
+                | Role::External => {}
             }
-            // A live reader may have handed off to a UUID (or the UUID to
-            // a child) behind the flat LIST cursor. Reap stale keys now,
-            // but let a subsequent delimiter listing prove the cut is unused.
-            if origin_active || bucket.storage_for(cell).await? >= layout::STORAGE_PINNED_VERSIONS {
-                active.insert((parent, at));
-            }
-        } else {
-            active.insert((parent, at));
         }
     }
     #[cfg(feature = "full")]
@@ -2076,13 +2039,7 @@ async fn active_referenced(
             crate::buggify::hold(READER_PIN_HOLD).await;
         }
     }
-    // Any stale pin whose origin prefix disappeared since `first_listing` is already gone.
-    for (_, keys) in stale_by_at {
-        for key in keys {
-            reapable.insert(key.to_owned());
-        }
-    }
-    Ok((active, reapable, saw_new))
+    Ok((reapable, saw_new))
 }
 
 /// cladefs: what keeps an origin a pass keeps ([`keep_origins`]).
@@ -2201,6 +2158,7 @@ async fn needing(
     (parent, at): (CellId, u64),
     shredded: &BTreeSet<u64>,
 ) -> Result<Option<String>, Error> {
+    let cutoff = bucket.now();
     let listed = bucket::list(bucket, &layout::origin(parent, at)).await?;
     for meta in listed {
         match layout::kind(&meta.key).role() {
@@ -2221,7 +2179,7 @@ async fn needing(
                 {
                     continue;
                 }
-                if !crate::reader_pin::stale(bucket, &meta) {
+                if !crate::reader_pin::stale_at(cutoff, &meta) {
                     return Ok(Some(format!("reader pin {}", meta.key)));
                 }
             }
@@ -2488,8 +2446,7 @@ struct Pass {
     recording: Recording,
     /// cladefs: whether its cell's take is mid-way ([`Live::mid_take`]).
     mid_take: bool,
-    /// cladefs: expired [`Kind::ReaderPin`] keys from `objects` confirmed stale after `self.read()`
-    /// and eligible for deletion in [`Pass::fates`] (board 16957).
+    /// Expired reader pins and fenced UUID keepers confirmed after `self.read()`.
     reapable_reader_pins: BTreeSet<String>,
 }
 
@@ -2683,9 +2640,7 @@ impl Pass {
                 Role::CellData(CellData::State { epoch, n, .. }) => goes(self.state_goes(epoch, n)),
                 // cladefs: the head slots of formats before 29, which nothing of this one reads.
                 Role::Former { cell, format } => return Err(Error::Format { cell, format }),
-                // Standing keepers: only a `ReaderPin` positively confirmed stale after
-                // `self.read()` (`relistStalePins`) may be reaped here; every other keeper is
-                // retired only by its dedicated retirement path.
+                // The survey confirmed expiry or retirement before scheduling deletion.
                 Role::Keeper(Keeper::ReaderPin { .. }) => {
                     goes(self.reapable_reader_pins.contains(key))
                 }
@@ -2790,6 +2745,11 @@ impl Pass {
                     removal.head = Some(meta);
                 }
                 Role::CollectorLease { .. } => removal.lease = Some(meta),
+                // Keep terminal decisions forever, independently of the
+                // deleted head. A live or unknown decision still blocks removal.
+                Role::External
+                    if meta.size == 0
+                        && matches!(layout::kind(key), Kind::VersionDecision { .. }) => {}
                 Role::Keeper(_)
                 | Role::CellData(_)
                 | Role::Evidence { .. }

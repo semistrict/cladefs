@@ -1135,9 +1135,10 @@ intra-build wire is unfrozen and mismatches fail with `EPROTONOSUPPORT`):
   a writer keeps writing. Any write statement fails with `SQLITE_READONLY`. Each open snapshots the
   latest **uploaded** bucket state (reopen after closing the last connection to see newer commits;
   call `SyncCell` on the writer if you need to observe a specific commit). While open, `cladefsd`
-  maintains an expiring GC pin (`<C>refs/<at>/reader-pins/<run>`, 10-minute bucket-clock TTL,
-  refreshed every ~3m20s, deleted on close). If refresh cannot be confirmed within the 9-minute
-  safety deadline or the pin is reaped, the daemon halts that open (`ESTALE`); close and reopen.
+  maintains an expiring GC pin and deletes it on close. By default it refreshes every 200 seconds
+  and the pin expires after 600 seconds. On storage v10, `[bucket].reader_pin_timeout_secs`
+  sets the lifetime. If the daemon cannot confirm a refresh within 90% of that lifetime or
+  the pin is reaped, the open halts with `ESTALE`. Close and reopen it.
 
 ### 5. Content-addressed blob store and action cache (`[cas]`)
 
@@ -1338,8 +1339,11 @@ Each prints one JSON object. To find what keeps a segment, look up its key under
   `references` with the selected cell as `parent` and `at` equal to 7. Follow `child` to its
   references for nested forks. Even a deleted child can retain its parent through a grandchild.
   A standing reference keeps the whole origin regardless of what its child has since freed.
-- An expired reader pin no longer counts. A decommissioned host's reference or a reference
-  marked retired still keeps the origin during the pass that retires it. A mirror hold keeps
+- An expired reader pin keeps its origin during the pass that removes the pin. A later
+  pass can release the data once the last reference is gone. The same rule applies to
+  decommissioned hosts, retired references and interrupted UUID operations. A pinned version
+  marked `staging` is pending publication. The collector fences an `abandoned` attempt and
+  removes its reference, or finishes removing a reference marked `dropped`. A mirror hold keeps
   the original until the copy's collector releases it. Another tenant's child is shown as
   `other tenant` and its descendants are omitted. Another tenant's recording has a null key.
 - `capacity_bytes` is the configured limit when recorded. `logical_bytes` sums live extent lengths,

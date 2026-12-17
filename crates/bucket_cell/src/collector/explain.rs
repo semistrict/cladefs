@@ -15,6 +15,7 @@
 use super::{Collector, DrySurvey, Pass, fenced, terminal};
 use crate::bucket::{self, Bucket};
 use crate::layout::{self, CellData, CellId, Keeper, Location, Role};
+use crate::pinned::{PinnedVersion, Publication};
 use crate::recovery::{self, Checkpoints, State};
 use crate::{Error, passed, reader_pin};
 use serde::Serialize;
@@ -490,25 +491,27 @@ impl Collector {
                         }
                     }
                     Role::Keeper(Keeper::ReaderPin { .. }) => {
-                        reference.kind = if matches!(
-                            crate::layout::pin_key(&meta.key),
-                            Some((_, _, crate::layout::PinKey::Pinned { .. }))
-                        ) {
-                            "pinned_version"
+                        if let Some(pin) = PinnedVersion::keeper(&meta.key) {
+                            reference.kind = "pinned_version";
+                            let publication = if parent == pass.cell {
+                                pin.publication(bucket, meta, &pass.objects)
+                            } else {
+                                pin.recheck(bucket, meta).await?
+                            };
+                            reference.status = match publication {
+                                Publication::Standing => "standing",
+                                Publication::Staging => "staging",
+                                Publication::Dropped => "dropped",
+                                Publication::Abandoned => "abandoned",
+                            };
                         } else {
-                            "reader_pin"
-                        };
-                        let expired = reader_pin::stale(bucket, meta);
-                        if parent == pass.cell
-                            && expired != pass.reapable_reader_pins.contains(&meta.key)
-                        {
-                            return Err(Error::Raced);
+                            reference.kind = "reader_pin";
+                            if reader_pin::stale(bucket, meta) {
+                                reference.status = "expired";
+                            }
                         }
-                        if expired {
-                            reference.status = "expired";
-                            result.push(reference);
-                            continue;
-                        }
+                        // An expired or retired keeper still protects the
+                        // cut for the pass that removes that keeper.
                     }
                     Role::Former { cell, format } => return Err(Error::Format { cell, format }),
                     Role::CellData(_)
@@ -546,7 +549,11 @@ async fn check_cut(
         || fenced(bucket, pass.cell, epoch).await?
         || listed.objects.values().any(|meta| match layout::kind(&meta.key).role() {
             Role::Keeper(Keeper::ReaderPin { .. }) => {
-                reader_pin::stale(bucket, meta) != pass.reapable_reader_pins.contains(&meta.key)
+                let reapable = match PinnedVersion::keeper(&meta.key) {
+                    Some(pin) => pin.publication(bucket, meta, &listed.objects).reapable(),
+                    None => reader_pin::stale(bucket, meta),
+                };
+                reapable != pass.reapable_reader_pins.contains(&meta.key)
             }
             Role::Keeper(
                 Keeper::Fork { .. }

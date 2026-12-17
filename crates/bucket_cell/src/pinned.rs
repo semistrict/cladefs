@@ -58,6 +58,20 @@ pub struct PinnedVersion {
     pub id: [u8; 16],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Publication {
+    Staging,
+    Standing,
+    Abandoned,
+    Dropped,
+}
+
+impl Publication {
+    pub(crate) fn reapable(self) -> bool {
+        matches!(self, Self::Dropped | Self::Abandoned)
+    }
+}
+
 impl PinnedVersion {
     fn key(self) -> String {
         let Origin { parent, at, epoch } = self.origin;
@@ -77,15 +91,36 @@ impl PinnedVersion {
 
     // LIST may have missed a concurrent publication. Only the conditional
     // decision below authorizes deletion, never the listing alone.
-    pub(crate) fn abandoned(
+    pub(crate) fn publication(
         self,
         bucket: &impl Bucket,
-        meta: &bucket::Meta,
+        keeper: &bucket::Meta,
         objects: &std::collections::BTreeMap<String, bucket::Meta>,
-    ) -> bool {
-        match objects.get(&self.decision()) {
-            Some(name) => name.size == 0,
-            None => meta.modified.saturating_add(crate::reader_pin::PIN_STALE) < bucket.now(),
+    ) -> Publication {
+        Self::classify(bucket, keeper, objects.get(&self.decision()))
+    }
+
+    pub(crate) async fn recheck(
+        self,
+        bucket: &impl Bucket,
+        keeper: &bucket::Meta,
+    ) -> Result<Publication, Error> {
+        let decision = bucket::head(bucket, &self.decision()).await?;
+        Ok(Self::classify(bucket, keeper, decision.as_ref()))
+    }
+
+    fn classify(
+        bucket: &impl Bucket,
+        keeper: &bucket::Meta,
+        decision: Option<&bucket::Meta>,
+    ) -> Publication {
+        match decision {
+            Some(name) if name.size == 0 => Publication::Dropped,
+            Some(_) => Publication::Standing,
+            None if keeper.modified.saturating_add(crate::reader_pin::PIN_STALE) < bucket.now() => {
+                Publication::Abandoned
+            }
+            None => Publication::Staging,
         }
     }
 

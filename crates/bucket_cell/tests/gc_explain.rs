@@ -11,6 +11,7 @@ use bucket_cell::collector::{
 };
 use bucket_cell::evidence::{self, Of, Unit};
 use bucket_cell::layout::{CellId, NewVersion, Origin, test_cell};
+use bucket_cell::pinned::PinnedVersion;
 use bucket_cell::testing::{self, Direct, Fault, SimBucket, VERSION};
 use bucket_cell::{Bucket, Commit, Error, SegmentBuilder, Writer, layout, lifecycle, reader_pin};
 use extent_device::ExtentId;
@@ -251,19 +252,23 @@ fn nested_and_cross_tenant_forks_keep_the_origin_without_disclosing_the_other_te
 }
 
 #[test]
-fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries() {
+fn pin_expiry_and_host_retirement_release_the_cut_on_the_following_pass() {
     block_on(async {
-        for expired in [false, true] {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+        for (storage, expired) in [(9, true), (10, true), (10, false)] {
+            // A sweep that cached v9 can overlap a v10 publication behind
+            // its flat LIST cursor. Both gates must preserve the delimiter cut.
+            let sim = SimBucket::new().with_ratchet(testing::ratchet_at(storage));
             let bucket = Arc::new(Direct(sim.clone()));
             let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
             let pin =
                 reader_pin::ReaderPin::acquire(&*bucket, writer.cell(), origin.at).await.unwrap();
             sim.advance(reader_pin::PIN_STALE + u64::from(expired));
             let report = compare(&bucket, &writer, VERSION).await;
-            assert_eq!(report.drop.unwrap().reclaimable_bytes > 0, expired);
+            assert_eq!(report.drop.unwrap().reclaimable_bytes, 0);
             assert_eq!(report.references.iter().any(|r| r.status == "expired"), expired);
             assert_eq!(!sim.keys().contains(&pin.key().to_owned()), expired);
+            let next = Collector::new().collect_cell(&*bucket, writer.cell(), 121).await.unwrap();
+            assert_eq!(next.deleted_bytes > 0, expired);
         }
         let bucket = Arc::new(Direct(SimBucket::new()));
         let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
@@ -281,6 +286,102 @@ fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries(
         let next = bucket_cell::collector::collect_cell(&*bucket, writer.cell(), 82).await.unwrap();
         assert!(next.deleted_bytes > 0);
     });
+}
+
+// Complete LIST before the reader renews, then delay delivery of its
+// result across a whole lease. Only the abandoned reader can be reaped.
+#[test]
+fn slow_pin_relist_cannot_reap_a_live_generation() {
+    let sim = SimBucket::new().with_ratchet(testing::ratchet_at(10));
+    let bucket = Arc::new(Direct(sim.clone()));
+    let (writer, origin) = block_on(image(&bucket, test_cell(1), &[]));
+    let cell = writer.cell();
+    let acquire = || {
+        reader_pin::ReaderPin::acquire_with_timeout(
+            &*bucket,
+            cell,
+            origin.at,
+            reader_pin::Timeout::seconds(10).unwrap(),
+        )
+    };
+    let abandoned = block_on(acquire()).unwrap();
+    sim.advance(11_000);
+    let mut live = block_on(acquire()).unwrap();
+    let gc = Collector::new();
+    let mut pass = std::pin::pin!(gc.collect_cell(&*sim, cell, 31));
+    let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
+    let mut stalled = false;
+    loop {
+        if let std::task::Poll::Ready(done) = pass.as_mut().poll(&mut context) {
+            done.unwrap();
+            break;
+        }
+        let request = sim.describe(0);
+        sim.complete(0, Fault::None);
+        if request == format!("list {}", layout::origin(cell, origin.at)) {
+            for _ in 0..4 {
+                sim.advance(3000);
+                assert!(block_on(live.refresh(&*bucket)).unwrap());
+            }
+            stalled = true;
+        }
+    }
+    assert!(stalled);
+    assert!(!sim.keys().contains(&abandoned.key().to_owned()));
+    assert!(block_on(live.refresh(&*bucket)).unwrap());
+}
+
+#[test]
+fn abandoned_publication_and_interrupted_drop_match_dry_run_and_leave_only_the_fence() {
+    for dropped in [false, true] {
+        let sim = SimBucket::new().with_ratchet(testing::ratchet_at(10));
+        let bucket = Arc::new(Direct(sim.clone()));
+        let cell = test_cell(1);
+        let (writer, origin) = block_on(image(&bucket, cell, &[]));
+        let published = block_on(PinnedVersion::publish(
+            &*bucket,
+            origin,
+            || if dropped { Ok(()) } else { Err(Error::Stale) },
+            std::convert::identity,
+        ));
+        if dropped {
+            let pin = published.unwrap();
+            // Lose the creator between writing the fence and deleting the keeper.
+            let mut drop_pin = std::pin::pin!(pin.delete(&*sim));
+            let mut context = std::task::Context::from_waker(futures::task::noop_waker_ref());
+            assert!(drop_pin.as_mut().poll(&mut context).is_pending());
+            assert!(sim.describe(0).starts_with("put "));
+            sim.complete(0, Fault::None);
+        } else {
+            assert!(matches!(published, Err(Error::Stale)));
+            sim.advance(reader_pin::PIN_STALE + 1);
+        }
+        let gc = Collector::new();
+        let keeper = block_on(bucket.list(&layout::references(cell))).unwrap().pop().unwrap();
+        let before = block_on(bucket.list("")).unwrap();
+        let dry = block_on(gc.dry_run_cell(&*bucket, cell)).unwrap();
+        let report = block_on(gc.explain_cell(&*bucket, cell, None)).unwrap();
+        assert_eq!(before, block_on(bucket.list("")).unwrap());
+        assert!(dry.doomed.iter().any(|m| m.key == keeper.key));
+        assert!(report.references.iter().any(|r| r.kind == "pinned_version"
+            && r.status == if dropped { "dropped" } else { "abandoned" }));
+        block_on(gc.collect_cell(&*bucket, cell, 31)).unwrap();
+        assert!(!sim.keys().contains(&keeper.key));
+        drop(writer);
+        block_on(lifecycle::delete(&*bucket, cell, 40, 2)).unwrap();
+        block_on(gc.collect_cell(&*bucket, cell, 41)).unwrap();
+        let left = block_on(bucket.list(&cell.prefix())).unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].size, 0);
+        assert!(matches!(layout::kind(&left[0].key), layout::Kind::VersionDecision { .. }));
+        let (again, requests) = sim.served(gc.collect_cell(&*sim, cell, 42));
+        again.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.starts_with("put ") && !request.starts_with("delete "))
+        );
+    }
 }
 
 #[test]

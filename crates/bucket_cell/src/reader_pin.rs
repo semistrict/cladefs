@@ -10,8 +10,8 @@
 //!
 //! The lifetime is in the key, defaulting to ten minutes. A fresh pin keeps the
 //! cell's state at `at` (and the cell's head/state if the cell was deleted). Once a pin goes
-//! unrefreshed past its lifetime (e.g. after a reader host crashes), the collector stops keeping
-//! `at` on its behalf and deletes the stale pin.
+//! unrefreshed past its lifetime, the collector deletes the stale pin. A later pass can
+//! reclaim the cut once a delimiter listing confirms no other reference has taken over.
 
 #[cfg(feature = "full")]
 use crate::Error;
@@ -89,9 +89,15 @@ pub const PIN_REFRESH: Duration = Duration::from_millis(PIN_STALE / 3);
 
 /// Only a renewable reader pin can expire. Use its own timeout on the bucket clock.
 pub fn stale(bucket: &impl Bucket, meta: &Meta) -> bool {
+    stale_at(bucket.now(), meta)
+}
+
+/// A listing may take longer than a lease. Judge every page against the
+/// time before requesting the first page, never the time of delivery.
+pub(crate) fn stale_at(cutoff: u64, meta: &Meta) -> bool {
     match crate::layout::pin_key(&meta.key) {
         Some((_, _, PinKey::Reader(seconds))) => {
-            meta.modified.saturating_add(u64::from(seconds) * 1000) < bucket.now()
+            meta.modified.saturating_add(u64::from(seconds) * 1000) < cutoff
         }
         _ => false,
     }
