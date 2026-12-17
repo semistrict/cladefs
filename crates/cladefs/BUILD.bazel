@@ -325,6 +325,7 @@ _CLI_PROGRAMS = [
     "//crates/cladefs_gofer:cladefs-gofer",
     "//crates/cladefs_lisafs_guest:cladefs-lisafsd",
     "//crates/cladefs_nfs_guest:cladefs-nfsd",
+    "//crates/fused_guest:fused-guest-localize",
     "//crates/libmachine-agent:libmachine-agent",
     "//crates/machined:machined",
     "//crates/sqlite_cladefs:cladefs-rewind-driver",

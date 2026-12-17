@@ -224,6 +224,12 @@ crate formats_macros production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
   lib.rs
 
+crate fused_guest harness
+hostile //crates/fused_guest:fused_guest_test fused_guest/src/lib.rs refuses_malformed_objects_without_panicking
+  lib.rs
+e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
+  main.rs
+
 crate fuzz_engine harness
 fuzz //crates/fuzz_engine:fuzz_engine_sancov_test fuzz_engine/tests/sancov_integration.rs sancov_and_cmplog_solve_nested_magic_puzzle
   alloc.rs cursor.rs engine.rs lib.rs mutator.rs sancov.rs
