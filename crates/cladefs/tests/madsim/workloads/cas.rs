@@ -139,14 +139,11 @@ async fn acknowledged_blobs_survive_restart_and_flushed_actions_survive_disk_los
 
             // The disk must suffice even if a peer has just cached every output.
             drop(writer);
-            let net = madsim::net::NetSim::current();
-            net.clog_link(one, two);
-            net.clog_link(two, one);
+            let partition = crate::Cuts::default().both_ways(one, two);
             crate::restart_host(one).await;
             let mut writer = client(1).await;
             build.read(&mut writer, String::new()).await;
-            net.unclog_link(one, two);
-            net.unclog_link(two, one);
+            drop(partition);
 
             // Recovery may already be uploading the first pack. Give this action
             // fresh outputs whose pack cannot possibly have landed yet.
