@@ -11,7 +11,7 @@
 //!     [--lease SECONDS] [--metrics FILE] [--max-delete-objects N] [--max-delete-bytes N]
 //!     [--max-requests-per-second N] [--max-refused-passes N]
 //! cladefs-gc URL [--cell TENANT/CELL] --dry-run
-//! cladefs-gc URL --explain TENANT/CELL [--drop-version HEX]
+//! cladefs-gc URL --explain TENANT/CELL [--drop-version HEX_OR_UUID]
 //! cladefs-gc URL --cells [--cell TENANT/CELL] [--held FILE]
 //! cladefs-gc URL --delete-cell TENANT/CELL [--force-missing]
 //! cladefs-gc URL --usage [--tenant TENANT]
@@ -132,6 +132,7 @@ use bucket_cell::layout::Head;
 use bucket_cell::layout::Keys as _;
 use bucket_cell::object_bucket::{Request, RoutedBucket, probe};
 use bucket_cell::passed::{self, Sum, Usage};
+use bucket_cell::pinned::VersionId;
 use bucket_cell::sweep::{self, Limits, Outcome, Ran, Requests, Stop, Stopped, Sweep, Swept};
 use bucket_cell::{cell, lifecycle};
 use futures::{Stream, StreamExt as _};
@@ -147,7 +148,7 @@ fn usage() -> String {
      [--max-delete-objects N] [--max-delete-bytes N] [--max-requests-per-second N] \
      [--max-refused-passes N] | \
      cladefs-gc URL [--cell TENANT/CELL] --dry-run | \
-     cladefs-gc URL --explain TENANT/CELL [--drop-version HEX] | \
+     cladefs-gc URL --explain TENANT/CELL [--drop-version HEX_OR_UUID] | \
      cladefs-gc URL --cells [--cell TENANT/CELL] [--held FILE] | \
      cladefs-gc URL --delete-cell TENANT/CELL [--force-missing] | \
      cladefs-gc URL --delete-tenant TENANT | \
@@ -170,7 +171,7 @@ enum Command {
     /// Collects, every so long if more than once, every cell or one.
     Collect { every: Option<Duration>, mode: Mode, cell: Option<CellId>, run: Run },
     /// Explain a dry run, optionally modelling removal of one uploaded version.
-    Explain { cell: CellId, version: Option<u64> },
+    Explain { cell: CellId, version: Option<VersionId> },
     /// Lists the live cells, of every cell or one, but those a file names.
     Cells { held: Option<PathBuf>, cell: Option<CellId> },
     /// Deletes a cell: one of no head only if `missing` says so (board 8511).
@@ -255,7 +256,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             cell: cell.parse().map_err(|_| usage())?,
             version: match rest {
                 [] => None,
-                ["--drop-version", id] => Some(u64::from_str_radix(id, 16).map_err(|_| usage())?),
+                ["--drop-version", id] => Some(id.parse().map_err(|_| usage())?),
                 _ => return Err(usage()),
             },
         },
@@ -942,7 +943,11 @@ async fn dry_run_cells(
 
 /// A separate read-only entry point, before the write probe and the sweep machinery. Bound
 /// even retries of a transiently unavailable authority. Publish nothing until all reads succeed.
-async fn explain(bucket: &RoutedBucket, cell: CellId, version: Option<u64>) -> Result<(), String> {
+async fn explain(
+    bucket: &RoutedBucket,
+    cell: CellId,
+    version: Option<VersionId>,
+) -> Result<(), String> {
     let read = async {
         let own = bucket.own();
         if let Some(home) = foreign_bucket(own_number(&*own).await?, cell) {
@@ -951,7 +956,7 @@ async fn explain(bucket: &RoutedBucket, cell: CellId, version: Option<u64>) -> R
         load_gc_gates(&*own).await?;
         let shredded = shredded_tenants(bucket).await?;
         let collector = Collector::new().shredded(shredded.clone());
-        let report = collector.explain_cell(bucket, cell, version).await.map_err(|err| {
+        let report = collector.explain_version(bucket, cell, version).await.map_err(|err| {
             // A bucket error can contain a different tenant's key. Only print the reason.
             use bucket_cell::Error;
             match err {

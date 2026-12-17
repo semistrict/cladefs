@@ -15,7 +15,7 @@
 use super::{Collector, DrySurvey, Pass, fenced, terminal};
 use crate::bucket::{self, Bucket};
 use crate::layout::{self, CellData, CellId, Keeper, Location, Role};
-use crate::pinned::{PinnedVersion, Publication};
+use crate::pinned::{PinnedVersion, Publication, VersionId};
 use crate::recovery::{self, Checkpoints, State};
 use crate::{Error, passed, reader_pin};
 use serde::Serialize;
@@ -166,6 +166,7 @@ impl Trace {
         bucket: &impl Bucket,
         pass: &Pass,
         selected: Option<u64>,
+        pins: &BTreeMap<[u8; 16], PinnedVersion>,
     ) -> Result<Self, Error> {
         let mut trace = Self::default();
         let cell = pass.cell;
@@ -178,6 +179,9 @@ impl Trace {
             for v in &head.versions {
                 origins.entry(v.at).or_default().push(format!("{:x}", v.id));
             }
+        }
+        for pin in pins.values() {
+            origins.entry(pin.origin.at).or_default().push(layout::format_uuid(pin.id));
         }
         let checkpoints = Checkpoints::new(bucket, 0).listed(Some(&pass.objects));
         let mut origins: Vec<_> = origins.into_iter().collect();
@@ -224,13 +228,34 @@ impl Trace {
         Ok(trace)
     }
 
-    /// Change only the named root. Keep the pass's reader-pin decisions, references, writer's
-    /// end, checkpoint and epoch. Use the same predicate for evidence and for every data object.
-    fn without(&mut self, pass: &mut Pass, id: u64, at: u64) -> Result<DropEstimate, Error> {
-        let head = pass.record.take().ok_or(Error::NoCell)?.without(&BTreeSet::from([id]));
-        let kept =
-            head.versions.iter().any(|v| v.at == at) || pass.referenced.contains(&(pass.cell, at));
-        pass.record = Some(head);
+    /// Drop one writer name or one UUID. Every other reference at the
+    /// same cut still protects it, including those reaped during this pass.
+    fn without(
+        &mut self,
+        pass: &mut Pass,
+        id: VersionId,
+        at: u64,
+        references: &[Reference],
+    ) -> Result<DropEstimate, Error> {
+        match id {
+            VersionId::Writer(number) => {
+                let head = pass.record.as_mut().ok_or(Error::NoCell)?;
+                head.versions.retain(|v| v.id != number);
+            }
+            VersionId::Pinned(_) => {
+                let parent = pass.cell.to_string();
+                let keepers =
+                    references.iter().filter(|r| r.parent == parent && r.at == at).count();
+                if keepers == 1 {
+                    pass.referenced.remove(&(pass.cell, at));
+                }
+            }
+        }
+        let kept = pass
+            .record
+            .as_ref()
+            .is_some_and(|h| !terminal(h) && h.versions.iter().any(|v| v.at == at))
+            || pass.referenced.contains(&(pass.cell, at));
         if kept {
             self.exclusive.clear();
         } else {
@@ -280,6 +305,7 @@ impl Trace {
         shredded: &BTreeSet<u64>,
         before: &BTreeSet<String>,
         estimate: &mut Option<DropEstimate>,
+        writer_drop: bool,
     ) -> Result<Vec<Object>, Error> {
         let after: BTreeSet<_> = pass.doomed(now, shredded)?.into_iter().map(|m| &m.key).collect();
         // A deleted cell can still have a head object and a writer state while its forks
@@ -312,7 +338,7 @@ impl Trace {
                 Role::CellData(CellData::State { epoch, n, .. }) => {
                     if pass.record.as_ref().and_then(|h| h.state) == Some((epoch, n)) {
                         paths.recovery.extend(head);
-                        replaced = estimate.is_some();
+                        replaced = writer_drop;
                     } else {
                         paths.in_flight = !before.contains(key);
                     }
@@ -371,6 +397,16 @@ impl Collector {
         cell: CellId,
         version: Option<u64>,
     ) -> Result<Explanation, Error> {
+        self.explain_version(bucket, cell, version.map(VersionId::Writer)).await
+    }
+
+    /// Model removal of either kind of uploaded name at the observed cut.
+    pub async fn explain_version(
+        &self,
+        bucket: &impl Bucket,
+        cell: CellId,
+        version: Option<VersionId>,
+    ) -> Result<Explanation, Error> {
         let DrySurvey { epoch, listing, mut pass } =
             self.dry_survey(bucket, cell).await?.ok_or(Error::NoCell)?;
         if pass.is_mirrored_copy() {
@@ -382,19 +418,48 @@ impl Collector {
         }
         let parent = head.origin().map(|o| visible(cell, o.parent));
         let parent_at = head.origin().filter(|o| o.parent.tenant == cell.tenant).map(|o| o.at);
+        let mut pins = BTreeMap::new();
+        for meta in pass.objects.values() {
+            if let Some(pin) = PinnedVersion::keeper(&meta.key)
+                && pin.publication(bucket, meta, &pass.objects) == Publication::Standing
+                && pins.insert(pin.id, pin).is_some()
+            {
+                return Err(Error::Corrupt("duplicate pinned version".into()));
+            }
+        }
         let selected = match version {
-            Some(id) if !terminal(head) => Some((id, head.version(id).ok_or(Error::NoCell)?.at)),
+            Some(id @ VersionId::Pinned(uuid)) => {
+                Some((id, pins.get(&uuid).ok_or(Error::NoCell)?.origin.at))
+            }
+            Some(id @ VersionId::Writer(n)) if !terminal(head) => {
+                Some((id, head.version(n).ok_or(Error::NoCell)?.at))
+            }
             Some(_) => return Err(Error::Deleted),
             None => None,
         };
-        let mut trace = Trace::recover(bucket, &pass, selected.map(|(_, at)| at)).await?;
+        let mut trace = Trace::recover(bucket, &pass, selected.map(|(_, at)| at), &pins).await?;
         let references = self.references(bucket, &pass).await?;
         let now = bucket.now();
         let before: BTreeSet<_> =
             pass.doomed(now, &self.shredded)?.into_iter().map(|m| m.key.clone()).collect();
-        let mut estimate = selected.map(|(id, at)| trace.without(&mut pass, id, at)).transpose()?;
-        let objects = trace.objects(&pass, now, &self.shredded, &before, &mut estimate)?;
         check_cut(bucket, &pass, epoch, listing).await?;
+        // All reads are complete. Model the two changes made by deleting
+        // a UUID so removal of a dead cell's head uses the real GC rule.
+        if let Some(VersionId::Pinned(uuid)) = version {
+            let pin = pins.get(&uuid).ok_or(Error::Raced)?;
+            pass.objects.remove(&pin.key()).ok_or(Error::Raced)?;
+            pass.objects.get_mut(&pin.decision()).ok_or(Error::Raced)?.size = 0;
+        }
+        let mut estimate =
+            selected.map(|(id, at)| trace.without(&mut pass, id, at, &references)).transpose()?;
+        let objects = trace.objects(
+            &pass,
+            now,
+            &self.shredded,
+            &before,
+            &mut estimate,
+            matches!(version, Some(VersionId::Writer(_))),
+        )?;
         Ok(Explanation {
             cell: cell.to_string(),
             parent,

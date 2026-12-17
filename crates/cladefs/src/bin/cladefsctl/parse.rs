@@ -80,12 +80,7 @@ pub(super) fn seconds(what: &str, given: &str) -> anyhow::Result<std::time::Dura
 
 use bucket_cell::pinned::VersionId;
 fn selected(id: &str) -> anyhow::Result<VersionId> {
-    if let Some(uuid) = bucket_cell::layout::parse_uuid_v7(id) {
-        return Ok(VersionId::Pinned(uuid));
-    }
-    let n = version(id)?;
-    anyhow::ensure!(n != 0, "expected a nonzero version or pinned version UUIDv7");
-    Ok(VersionId::Writer(n))
+    id.parse().map_err(|why: &str| anyhow::anyhow!("bad version {id:?}: {why}"))
 }
 
 /// A version's ID, in hexadecimal, as `version` prints it.

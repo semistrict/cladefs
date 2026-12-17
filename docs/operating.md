@@ -1322,14 +1322,16 @@ emit a single JSON object; otherwise `name value` lines.
 ## Explaining collection
 
 Run against the cell's home bucket with bucket operator read credentials. Cell IDs use
-Crockford base 32. Copy the hexadecimal ID of an uploaded version from `cladefsctl versions`.
+Crockford base 32. Copy an uploaded version’s hexadecimal ID or UUIDv7 from `cladefsctl versions`.
 
 ```sh
 cladefs-gc URL --explain 1/2f
 cladefs-gc URL --explain 1/2f --drop-version a
 ```
 
-Both commands are read-only. The second models removing just the name `a`. Neither command
+Both commands are read-only. The second models removing just the name `a`. Use a pinned
+version’s UUID in place of `a` to model dropping that reference. Other names and readers
+at the same cut keep the data. The estimate excludes the UUID marker itself. Neither command
 contacts the writer, takes a collector lease, writes a probe or reader pin, starts a mirror, or sweeps.
 Each prints one JSON object. To find what keeps a segment, look up its key under `objects`.
 

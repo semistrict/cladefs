@@ -453,8 +453,8 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     assert_eq!(
         listed,
         vec![
-            Version { id: v1.version, uploaded: true, shared: false },
-            Version { id: v2.version, uploaded: true, shared: true },
+            Version { id: v1.version, uuid: None, uploaded: true, shared: false },
+            Version { id: v2.version, uuid: None, uploaded: true, shared: true },
         ]
     );
     // Listing left no local copy on host B.

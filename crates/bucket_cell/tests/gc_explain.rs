@@ -385,6 +385,44 @@ fn abandoned_publication_and_interrupted_drop_match_dry_run_and_leave_only_the_f
 }
 
 #[test]
+fn uuid_estimates_match_collection_after_the_last_name_is_removed() {
+    for deleted in [false, true] {
+        block_on(async {
+            let cell = test_cell(1);
+            let bucket = Arc::new(Direct(SimBucket::new().with_ratchet(testing::ratchet_at(10))));
+            let (writer, origin) = image(&bucket, cell, &[]).await;
+            let pin =
+                || PinnedVersion::publish(&*bucket, origin, || Ok(()), std::convert::identity);
+            let first = pin().await.unwrap();
+            let second = pin().await.unwrap();
+            drop(writer);
+            if deleted {
+                lifecycle::delete(&*bucket, cell, 39, 2).await.unwrap();
+            }
+            let gc = Collector::new();
+            gc.collect_cell(&*bucket, cell, 40).await.unwrap();
+            for (pin, last) in [(first, false), (second, true)] {
+                let id = bucket_cell::pinned::VersionId::Pinned(pin.id);
+                let report = gc.explain_version(&*bucket, cell, Some(id)).await.unwrap();
+                let estimate = report.drop.unwrap();
+                assert_eq!(estimate.version, layout::format_uuid(pin.id));
+                assert_eq!(estimate.origin_kept, !last);
+                assert_eq!(estimate.reclaimable_bytes > 0, last);
+                assert!(!report.objects.iter().any(|o| o.fate == Fate::ReplacedState));
+                pin.delete(&*bucket).await.unwrap();
+                let actual =
+                    gc.collect_cell(&*bucket, cell, if last { 42 } else { 41 }).await.unwrap();
+                assert_eq!(actual.deleted_bytes, estimate.reclaimable_bytes);
+                assert!(matches!(
+                    gc.explain_version(&*bucket, cell, Some(id)).await,
+                    Err(Error::NoCell)
+                ));
+            }
+        });
+    }
+}
+
+#[test]
 fn mirror_hold_keeps_original_without_counting_or_mutating_copy() {
     block_on(async {
         let sim = SimBucket::new().at(1);
@@ -451,16 +489,17 @@ fn cli_never_probes_or_publishes_partial_savings() {
         )
         .await
         .unwrap();
-        let run = |extra: &[&str]| {
+        let predict = |name: &str, extra: &[&str]| {
             Command::new(env!("CARGO_BIN_EXE_cladefs-gc"))
                 .env_clear()
                 .envs(server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)))
                 .arg(format!("s3://{BUCKET}/explain"))
-                .args(["--explain", "1/1", "--drop-version", "a"])
+                .args(["--explain", "1/1", "--drop-version", name])
                 .args(extra)
                 .output()
                 .unwrap()
         };
+        let run = |extra: &[&str]| predict("a", extra);
         let unchanged = bucket.list("").await.unwrap();
         let writes = || {
             let requests = server.requests();
@@ -480,6 +519,20 @@ fn cli_never_probes_or_publishes_partial_savings() {
         assert!(!run(&["--delete-tenant", "1"]).status.success());
         assert_eq!(bucket.list("").await.unwrap(), unchanged);
         assert_eq!(writes(), before);
+
+        let pin = PinnedVersion::publish(&*bucket, origin, || Ok(()), std::convert::identity)
+            .await
+            .unwrap();
+        let uuid = layout::format_uuid(pin.id);
+        let start = writes();
+        let result = predict(&uuid, &[]);
+        assert!(result.status.success(), "{result:?}");
+        let view: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(view["drop"]["version"], uuid);
+        assert_eq!(view["drop"]["origin_kept"], true);
+        assert_eq!(view["drop"]["reclaimable_bytes"], 0);
+        assert_eq!(writes(), start);
+        pin.delete(&*bucket).await.unwrap();
 
         // A reference to a cell in a bucket absent from this registry. The home cell is
         // readable but a same-tenant retaining path is incomplete.

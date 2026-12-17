@@ -21,6 +21,20 @@ impl From<u64> for VersionId {
     }
 }
 
+impl std::str::FromStr for VersionId {
+    type Err = &'static str;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        if let Some(uuid) = layout::parse_uuid_v7(id) {
+            return Ok(Self::Pinned(uuid));
+        }
+        match u64::from_str_radix(id, 16) {
+            Ok(n) if n != 0 => Ok(Self::Writer(n)),
+            _ => Err("expected a nonzero hexadecimal version or a pinned version UUIDv7"),
+        }
+    }
+}
+
 impl std::fmt::LowerHex for VersionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -73,12 +87,12 @@ impl Publication {
 }
 
 impl PinnedVersion {
-    fn key(self) -> String {
+    pub(crate) fn key(self) -> String {
         let Origin { parent, at, epoch } = self.origin;
         layout::pinned_version(parent, at, epoch, self.id)
     }
 
-    fn decision(self) -> String {
+    pub(crate) fn decision(self) -> String {
         let Origin { parent, at, epoch } = self.origin;
         layout::version_decision(parent, at, epoch, self.id)
     }
