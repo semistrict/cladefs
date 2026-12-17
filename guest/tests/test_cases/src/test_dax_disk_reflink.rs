@@ -335,6 +335,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 &Vm::api_socket("crash-vm"),
             )?;
             let stream = crash_fc.accept_within(&listener, Some(Duration::from_secs(300)))?;
+            let mut writer = stream.try_clone()?;
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             reader.read_line(&mut line)?;
@@ -342,7 +343,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 line.trim() == "ready-for-sigkill",
                 "reclaim_crash guest sent unexpected vsock line {line:?}"
             );
-            drop(reader);
 
             let crash_metrics = scrape_disk_reclaim(crash_metrics_addr)?;
             eprintln!("dax-disk-xfs-reflink: reclaim_crash metrics={crash_metrics:?}");
@@ -353,8 +353,23 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                  {crash_metrics:?}"
             );
 
-            // Hard crash (SIGKILL) while background reflink/CoW threads are actively mutating!
-            let crash_console = crash_fc.kill()?;
+            // Confirm the guest and its background reflink churn workers are still healthy right
+            // up to SIGKILL (after the metrics scrape), so an early worker failure or guest exit
+            // can never hide behind SIGKILL.
+            writeln!(writer, "ping")?;
+            writer.flush()?;
+            line.clear();
+            reader.read_line(&mut line)?;
+            ensure!(
+                line.trim() == "alive",
+                "reclaim_crash guest failed final pre-SIGKILL health check: {line:?}"
+            );
+            drop(reader);
+            drop(writer);
+
+            // Hard crash (SIGKILL) while background reflink/CoW threads are actively mutating,
+            // and verify Firecracker actually died from SIGKILL.
+            let crash_console = crash_fc.kill_expect_sigkill()?;
             let _ = std::fs::remove_file(&listen_path);
             crate::vm::split_console(std::fs::File::open(&crash_console)?)?;
             wait_closed(&crash_sock, cell)?;
@@ -684,7 +699,22 @@ mod guest {
                         |f| f.try_clone(),
                     )
                     .expect("connecting to host crash vsock");
+                    use std::io::BufRead as _;
+                    let mut conn_reader = std::io::BufReader::new(conn.try_clone().unwrap());
                     writeln!(conn, "ready-for-sigkill").unwrap();
+                    conn.flush().unwrap();
+
+                    // Respond to host's post-metrics-scrape health ping before SIGKILL so any
+                    // background reflink churn error is surfaced immediately to the host.
+                    let mut ping = String::new();
+                    conn_reader.read_line(&mut ping).expect("reading pre-SIGKILL ping from host");
+                    assert_eq!(ping.trim(), "ping", "unexpected host handshake line: {ping:?}");
+                    if let Some(err) = bg_churn.first_err.lock().unwrap().as_ref() {
+                        let _ = writeln!(conn, "err: {err}");
+                        let _ = conn.flush();
+                        panic!("background reflink churn failed before SIGKILL: {err}");
+                    }
+                    writeln!(conn, "alive").unwrap();
                     conn.flush().unwrap();
                     // Wait for host SIGKILL while background reflink/CoW threads keep running.
                     loop {

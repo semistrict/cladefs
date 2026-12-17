@@ -125,6 +125,9 @@ pub struct ReflinkStressConfig {
     pub enable_mmap: bool,
     pub enable_threads: bool,
     pub require_dax: bool,
+    /// Require 2 MiB PMD-aligned physical extents and verified live PMD mappings/CoW downgrade
+    /// in Case 1b (true on Firecracker x86_64 `su=2m,sw=1`, false on `unkernel`).
+    pub require_pmd: bool,
     pub require_fitrim: bool,
     pub drop_caches: bool,
     pub verify_every: usize,
@@ -143,6 +146,7 @@ impl ReflinkStressConfig {
             enable_mmap: true,
             enable_threads: true,
             require_dax: true,
+            require_pmd: true,
             require_fitrim: true,
             drop_caches: true,
             verify_every: 24,
@@ -165,6 +169,7 @@ impl ReflinkStressConfig {
             enable_mmap: true,
             enable_threads: true,
             require_dax: true,
+            require_pmd: false,
             require_fitrim: false,
             drop_caches: false,
             verify_every: 20,
@@ -748,6 +753,47 @@ fn mmap_write_pte_chunked(
     Ok(())
 }
 
+const PM_PRESENT: u64 = 1u64 << 63;
+const PM_PFN_MASK: u64 = (1u64 << 55) - 1;
+
+fn read_pagemap_entry(addr: *const u8) -> io::Result<u64> {
+    let pagemap = File::open("/proc/self/pagemap")?;
+    let page_idx = (addr as usize as u64) / (PAGE as u64);
+    let mut buf = [0u8; 8];
+    pagemap.read_exact_at(&mut buf, page_idx * 8)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn verify_live_pmd_fault(label: &str, base: *const u8, expected_byte0: u8) -> io::Result<u64> {
+    // Touch ONLY byte 0 of the 2 MiB-aligned VMA. If the kernel installed a 2 MiB PMD entry,
+    // `/proc/self/pagemap` immediately reports page 511 present with `pfn(511) == pfn(0) + 511`
+    // without userspace ever reading page 511; a 4 KiB PTE fallback leaves page 511 absent.
+    // SAFETY: `base` is mapped readable for at least `PMD` bytes.
+    let b0 = unsafe { std::ptr::read_volatile(base) };
+    if b0 != expected_byte0 {
+        return Err(io::Error::other(format!(
+            "{label}: byte 0 mismatch on PMD fault: got={b0:#04x} expected={expected_byte0:#04x}"
+        )));
+    }
+    let e0 = read_pagemap_entry(base)?;
+    // SAFETY: `base + PMD - PAGE` lies inside the `PMD`-byte mapping.
+    let e511 = read_pagemap_entry(unsafe { base.add(PMD - PAGE) })?;
+    if (e0 & PM_PRESENT) == 0 || (e511 & PM_PRESENT) == 0 {
+        return Err(io::Error::other(format!(
+            "{label}: expected 2 MiB PMD fault after touching byte 0, but pagemap shows \
+             page0={e0:#018x} page511={e511:#018x} (fell back to 4 KiB PTEs)"
+        )));
+    }
+    let pfn0 = e0 & PM_PFN_MASK;
+    let pfn511 = e511 & PM_PFN_MASK;
+    if pfn0 == 0 || pfn511 != pfn0 + 511 {
+        return Err(io::Error::other(format!(
+            "{label}: expected contiguous 2 MiB PMD PFNs (pfn0+511), got pfn0={pfn0:#x} pfn511={pfn511:#x}"
+        )));
+    }
+    Ok(pfn0)
+}
+
 fn check_bytes(
     label: &str,
     file: &File,
@@ -1219,8 +1265,40 @@ pub fn run_directed(
         let f_pmd_cow = open_rw_create(&p_pmd_cow)?;
         ficlone(&f_pmd_src, &f_pmd_cow)?;
         report.ficlones += 1;
+        if cfg.require_pmd {
+            // Verify both files share a single contiguous, 2 MiB-aligned physical extent before
+            // attempting PMD faults.
+            let m_src = query_fiemap(&f_pmd_src)?;
+            let m_cow = query_fiemap(&f_pmd_cow)?;
+            let src_ext = m_src
+                .iter()
+                .find(|e| e.logical == 0 && e.length >= PMD as u64)
+                .ok_or_else(|| {
+                    io::Error::other(format!("pmd_src lacks contiguous 2 MiB extent: {m_src:?}"))
+                })?;
+            let cow_ext = m_cow
+                .iter()
+                .find(|e| e.logical == 0 && e.length >= PMD as u64)
+                .ok_or_else(|| {
+                    io::Error::other(format!("pmd_cow lacks contiguous 2 MiB extent: {m_cow:?}"))
+                })?;
+            if src_ext.physical % (PMD as u64) != 0
+                || src_ext.physical != cow_ext.physical
+                || (src_ext.flags & FIEMAP_EXTENT_SHARED) == 0
+                || (cow_ext.flags & FIEMAP_EXTENT_SHARED) == 0
+            {
+                return Err(io::Error::other(format!(
+                    "pmd_src/pmd_cow not sharing a 2 MiB-aligned extent: src={src_ext:?} cow={cow_ext:?}"
+                )));
+            }
+        }
         if cfg.enable_mmap {
             let src_map = MmapSlice::new_pmd_aligned(&f_pmd_src, PMD, false)?;
+            let src_pfn0 = if cfg.require_pmd {
+                Some(verify_live_pmd_fault("pmd_src", src_map.base, pmd_orig[0])?)
+            } else {
+                None
+            };
             let mut probe = vec![0u8; PMD];
             src_map.read_into(&mut probe);
             check_bytes(
@@ -1232,6 +1310,14 @@ pub fn run_directed(
                 "case 1b",
             )?;
             let mut cow_map = MmapSlice::new_pmd_aligned(&f_pmd_cow, PMD, true)?;
+            if let Some(want_pfn0) = src_pfn0 {
+                let cow_pfn0 = verify_live_pmd_fault("pmd_cow", cow_map.base, pmd_orig[0])?;
+                if cow_pfn0 != want_pfn0 {
+                    return Err(io::Error::other(format!(
+                        "pmd_cow did not share pmd_src PMD PFN before CoW: src={want_pfn0:#x} cow={cow_pfn0:#x}"
+                    )));
+                }
+            }
             cow_map.read_into(&mut probe);
             check_bytes(
                 "pmd_cow live PMD before CoW",
@@ -1247,6 +1333,15 @@ pub fn run_directed(
                 let buf = make_payload(len, tag, off);
                 cow_map.write_at(off, &buf);
                 report.mmap_writes += 1;
+            }
+            if let Some(orig_pfn0) = src_pfn0 {
+                let cow_e0 = read_pagemap_entry(cow_map.base)?;
+                let cow_pfn0_after = cow_e0 & PM_PFN_MASK;
+                if (cow_e0 & PM_PRESENT) == 0 || cow_pfn0_after == orig_pfn0 {
+                    return Err(io::Error::other(format!(
+                        "pmd_cow page 0 did not CoW-downgrade off shared PMD PFN {orig_pfn0:#x}: entry={cow_e0:#018x}"
+                    )));
+                }
             }
             // While both PMD mappings remain live:
             // 1. Re-read ALL 2 MiB of `src_map` (still PMD-mapped) to catch any CoW bleed.
@@ -1635,12 +1730,14 @@ pub fn run_directed(
         let stop_rd = Arc::clone(&stop);
         let errs_rd = Arc::clone(&reader_errs);
         let start = Arc::new(std::sync::Barrier::new(4));
-        let reader_iters = Arc::new(AtomicUsize::new(0));
-        let cloner_iters = Arc::new(AtomicUsize::new(0));
+        let writer_started = Arc::new(AtomicBool::new(false));
+        let reader_during_writes = Arc::new(AtomicUsize::new(0));
+        let cloner_during_writes = Arc::new(AtomicUsize::new(0));
         let enable_mmap = cfg.enable_mmap;
 
         let start_rd = Arc::clone(&start);
-        let iters_rd = Arc::clone(&reader_iters);
+        let ws_rd = Arc::clone(&writer_started);
+        let iters_rd = Arc::clone(&reader_during_writes);
         let reader = std::thread::spawn(move || {
             let Ok(f) = File::open(&p_a_rd) else {
                 errs_rd.fetch_add(1, Ordering::Relaxed);
@@ -1651,6 +1748,7 @@ pub fn run_directed(
             let mut buf = vec![0u8; PAGE];
             let mut step = 0usize;
             while !stop_rd.load(Ordering::Acquire) {
+                let active = ws_rd.load(Ordering::Acquire);
                 let page_idx = (step * 17) % (large_len / PAGE);
                 let off = page_idx * PAGE;
                 if enable_mmap && step % 2 == 0 {
@@ -1668,7 +1766,9 @@ pub fn run_directed(
                     return;
                 }
                 step += 1;
-                iters_rd.fetch_add(1, Ordering::Release);
+                if active {
+                    iters_rd.fetch_add(1, Ordering::Release);
+                }
             }
         });
 
@@ -1678,7 +1778,8 @@ pub fn run_directed(
         let stop_churn = Arc::clone(&stop);
         let errs_churn = Arc::clone(&reader_errs);
         let start_churn = Arc::clone(&start);
-        let iters_churn = Arc::clone(&cloner_iters);
+        let ws_churn = Arc::clone(&writer_started);
+        let iters_churn = Arc::clone(&cloner_during_writes);
         let cloner = std::thread::spawn(move || {
             let Ok(src) = File::open(&p_a_churn) else {
                 errs_churn.fetch_add(1, Ordering::Relaxed);
@@ -1687,8 +1788,10 @@ pub fn run_directed(
             };
             start_churn.wait();
             let mut iter = 0usize;
-            while !stop_churn.load(Ordering::Acquire) && iter < 24 {
-                let tmp = dir_churn.join(format!("conc_tmp_{iter}.bin"));
+            let mut post_start_iters = 0usize;
+            while !stop_churn.load(Ordering::Acquire) && post_start_iters < 24 {
+                let active = ws_churn.load(Ordering::Acquire);
+                let tmp = dir_churn.join(format!("conc_tmp_{}.bin", iter % 24));
                 let ok = (|| -> io::Result<()> {
                     let dst = open_rw_create(&tmp)?;
                     ficlone(&src, &dst)?;
@@ -1704,20 +1807,26 @@ pub fn run_directed(
                     return;
                 }
                 iter += 1;
-                iters_churn.fetch_add(1, Ordering::Release);
+                if active {
+                    post_start_iters += 1;
+                    iters_churn.fetch_add(1, Ordering::Release);
+                }
             }
         });
 
         let p_b_wr = p_b.clone();
         let start_b = Arc::clone(&start);
-        let rd_iters_b = Arc::clone(&reader_iters);
-        let cl_iters_b = Arc::clone(&cloner_iters);
+        let ws_b = Arc::clone(&writer_started);
+        let rd_iters_b = Arc::clone(&reader_during_writes);
+        let cl_iters_b = Arc::clone(&cloner_during_writes);
         let errs_b = Arc::clone(&reader_errs);
-        let writer_b = std::thread::spawn(move || -> io::Result<usize> {
+        let writer_b = std::thread::spawn(move || -> io::Result<(usize, usize, usize)> {
             let f = open_rw(&p_b_wr);
             start_b.wait();
             let f = f?;
             let mut count = 0usize;
+            let mut mid_reader = 0usize;
+            let mut mid_cloner = 0usize;
             for p in (0..64usize).step_by(2) {
                 let off = p * PAGE;
                 let buf = make_payload(256, 0x7100 + p as u64, off);
@@ -1728,14 +1837,32 @@ pub fn run_directed(
                 } else {
                     f.write_all_at(&buf, off as u64)?;
                 }
-                if p == 32 {
-                    // Ensure reader and cloner both make real progress while writers are mid-way.
+                if p == 0 {
+                    // Gate counted reader/cloner overlap strictly after the first write completes.
+                    ws_b.store(true, Ordering::Release);
+                } else if p == 32 {
+                    // Require reader and cloner to both complete >= 1 iteration strictly between
+                    // writer_b's first write (p == 0) and its second half (p > 32).
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    while (rd_iters_b.load(Ordering::Acquire) == 0
-                        || cl_iters_b.load(Ordering::Acquire) == 0)
-                        && errs_b.load(Ordering::Acquire) == 0
-                        && std::time::Instant::now() < deadline
-                    {
+                    loop {
+                        let r = rd_iters_b.load(Ordering::Acquire);
+                        let c = cl_iters_b.load(Ordering::Acquire);
+                        if r > 0 && c > 0 {
+                            mid_reader = r;
+                            mid_cloner = c;
+                            break;
+                        }
+                        if errs_b.load(Ordering::Acquire) != 0 {
+                            return Err(io::Error::other(
+                                "concurrent reader/cloner reported error during writer midpoint",
+                            ));
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(io::Error::other(format!(
+                                "timed out waiting for concurrent reader/cloner overlap during \
+                                 writes: reader_during={r} cloner_during={c}"
+                            )));
+                        }
                         std::thread::yield_now();
                     }
                 } else if p % 8 == 0 {
@@ -1743,7 +1870,7 @@ pub fn run_directed(
                 }
             }
             f.sync_all()?;
-            Ok(count)
+            Ok((count, mid_reader, mid_cloner))
         });
 
         let p_c_wr = p_c.clone();
@@ -1764,14 +1891,13 @@ pub fn run_directed(
             Ok(())
         });
 
-        let mmap_count =
-            writer_b.join().map_err(|_| io::Error::other("conc writer_b panicked"))??;
-        writer_c.join().map_err(|_| io::Error::other("conc writer_c panicked"))??;
-        let reader_during_writers = reader_iters.load(Ordering::Acquire);
-        let cloner_during_writers = cloner_iters.load(Ordering::Acquire);
+        let wb_res = writer_b.join().map_err(|_| io::Error::other("conc writer_b panicked"))?;
+        let wc_res = writer_c.join().map_err(|_| io::Error::other("conc writer_c panicked"))?;
         stop.store(true, Ordering::Release);
         reader.join().map_err(|_| io::Error::other("conc reader panicked"))?;
         cloner.join().map_err(|_| io::Error::other("conc cloner panicked"))?;
+        let (mmap_count, reader_during_writers, cloner_during_writers) = wb_res?;
+        wc_res?;
         report.mmap_writes += mmap_count;
 
         let errs = reader_errs.load(Ordering::Acquire);
