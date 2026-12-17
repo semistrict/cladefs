@@ -726,5 +726,33 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn synced_partial_eof_hole_survives_crash() {
+            let mut fs = Fs::new();
+            let root = fs.lookup(Path::new("")).unwrap();
+            let ino = fs.create(Path::new("sparse")).unwrap();
+            fs.write(ino, 0, &[0x5a]).unwrap();
+            fs.set_len(ino, (HOLE_BLOCK + 1) as u64).unwrap();
+            fs.sync(ino).unwrap();
+            fs.sync(root).unwrap();
+
+            assert_eq!(fs.stat(ino).unwrap().allocated, HOLE_BLOCK as u64);
+            assert_eq!(
+                fs.data_ranges(ino, (HOLE_BLOCK + 1) as u64).unwrap(),
+                vec![0..HOLE_BLOCK as u64]
+            );
+
+            for corrupting in [false, true] {
+                let crashed = fs.crashed(7, corrupting);
+                let c_ino = crashed.lookup(Path::new("sparse")).unwrap();
+                assert_eq!(crashed.stat(c_ino).unwrap().len, (HOLE_BLOCK + 1) as u64);
+                assert_eq!(crashed.stat(c_ino).unwrap().allocated, HOLE_BLOCK as u64);
+                assert_eq!(
+                    crashed.data_ranges(c_ino, (HOLE_BLOCK + 1) as u64).unwrap(),
+                    vec![0..HOLE_BLOCK as u64]
+                );
+            }
+        }
     }
 }
