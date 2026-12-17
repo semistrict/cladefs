@@ -978,8 +978,9 @@ impl HvfSecondStage {
                     ),
                 )
             })?;
-        // SAFETY: A new read-only private mapping of an open descriptor's object, whose result is
-        // checked.
+        // SAFETY: A new private mapping of an open read-only descriptor, checked below.
+        // Host writes refresh unaliased units and cannot modify the file. The guest only
+        // receives read-only mappings of these bytes.
         let addr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
