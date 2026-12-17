@@ -526,6 +526,10 @@ pub struct Options {
     /// ([`relocations`], doc-27), the only way they shrink: always, but where a caller runs the
     /// rounds itself, as the simulation and tests that count a round's work do.
     pub relocate: bool,
+    /// cladefs: whether this writer deletes its own cell's dead `CellData` objects inline during
+    /// checkpoint rounds and clears predecessor-epoch leftovers after a take (board 18874).
+    /// Default off in production config (`[bucket].inline_cleanup`), on in tests and `madsim`.
+    pub inline_cleanup: bool,
     /// Durable EBS/PVC volume (`volume.sb` + `volume.lock`) bound to this cell's disk, if opened
     /// on this host (board 17308).
     pub volume: Option<Arc<crate::wal_volume::WalVolume>>,
@@ -580,6 +584,7 @@ impl Default for Options {
             ack_coalesce: ACK_COALESCE,
             filling_wait: Duration::from_secs(30),
             relocate: true,
+            inline_cleanup: cfg!(any(test, feature = "testing", madsim)),
             fetching: None,
             volume: None,
             fsync: bucket_cell::layout::Fsync::Ordered,
@@ -3804,6 +3809,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // next may copy; and the keys the states the cell keeps read (doc-27, board 6214).
         let mut relocating: Option<(u64, Round)> = None;
         let mut relocate_wanted = false;
+        let mut cleanup_wanted = false;
+        let mut take_leftovers_wanted = writer.has_take_leftovers();
         let mut credit = relocations::Credit::default();
         let pins = Arc::new(relocations::Pins::default());
         // Whether the next gather closes the cell's open segment: for a commit waiting for its
@@ -4083,16 +4090,37 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     }
                 }
             }
-            // cladefs: a relocation round after a checkpoint, once any earlier round is done, the
-            // uploader isn't stopping and the cell's disk has room (doc-27, board 10918).
-            if relocate_wanted && self.options.relocate && relocating.is_none() && !stop {
+            // cladefs: a relocation and/or inline cleanup round after a checkpoint (or once a take's
+            // first state counts with predecessor leftovers), once any earlier round is done and
+            // the uploader isn't stopping (doc-27, board 10918, board 18874).
+            let take_leftovers =
+                self.options.inline_cleanup && take_leftovers_wanted && writer.counted();
+            let do_relocate = relocate_wanted && self.options.relocate;
+            let do_cleanup = self.options.inline_cleanup && (cleanup_wanted || take_leftovers);
+            if (do_relocate || do_cleanup) && relocating.is_none() && !stop {
                 relocate_wanted = false;
+                if do_cleanup {
+                    cleanup_wanted = false;
+                }
+                if take_leftovers {
+                    take_leftovers_wanted = false;
+                }
                 let pressed = crate::dir::Dir::disk(self.cell().dir())
                     .is_some_and(|disk| disk.under_pressure());
-                if !pressed {
-                    let allowance = credit.take();
-                    let round =
-                        self.relocating(writer.clone(), (bucket.clone(), pins.clone()), allowance);
+                let run_relocate = do_relocate && !pressed;
+                if run_relocate || do_cleanup {
+                    let allowance = if run_relocate { credit.take() } else { 0 };
+                    let mode = relocations::RoundMode {
+                        relocate: run_relocate,
+                        inline_cleanup: do_cleanup,
+                        take_leftovers,
+                    };
+                    let round = self.relocating(
+                        writer.clone(),
+                        (bucket.clone(), pins.clone()),
+                        allowance,
+                        mode,
+                    );
                     relocating = Some((allowance, round));
                 }
             }
@@ -4272,9 +4300,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 Happened::Checkpointed => {
                     slots.checkpoint_work = None;
-                    // cladefs: queue a relocation round for after this checkpoint (started at the
-                    // top of the loop once any earlier round has ended, doc-27, board 10918).
+                    // cladefs: queue a relocation + inline cleanup round for after this checkpoint
+                    // (started at the top of the loop once any earlier round has ended, doc-27,
+                    // board 10918, board 18874).
                     relocate_wanted = true;
+                    cleanup_wanted = true;
                     // cladefs: if enough segments were acknowledged while this checkpoint was in
                     // flight, start the next checkpoint now instead of waiting for another
                     // acknowledgement (board 16813). Require `slots.acknowledged_segments > slots.checkpointed`
@@ -4311,6 +4341,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .in_flight
                                 .clear();
+                            cleanup_wanted = true;
                             self.changed.notify(usize::MAX);
                             Ok(())
                         }
@@ -4483,9 +4514,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         writer: Arc<Writer<B>>,
         (bucket, pins): (Arc<B>, Arc<relocations::Pins>),
         allowance: u64,
+        mode: relocations::RoundMode,
     ) -> Round {
         let (cell, uploads) = (self.cell().clone(), self.uploads.clone());
         let (fetching, cache) = (self.options.fetching.clone(), self.options.cache.clone());
+        let host = self.host.clone();
         let (ended, round) = futures::channel::oneshot::channel();
         let (abort, registration) = futures::future::AbortHandle::new_pair();
         let (done, gone) = futures::channel::oneshot::channel::<()>();
@@ -4493,7 +4526,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let ending = async move {
             fail::fail_point!("upload::relocating", |_| Err(anyhow::anyhow!("failpoint")));
             let budgets = relocations::Budgets { uploads: &uploads, fetching, cache };
-            relocations::round(&cell, &writer, (&bucket, budgets), &pins, allowance).await
+            relocations::round(
+                &cell,
+                &writer,
+                (&bucket, budgets),
+                &pins,
+                host.as_ref(),
+                allowance,
+                mode,
+            )
+            .await
         };
         let ending = futures::future::Abortable::new(ending, registration);
         let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
@@ -5676,6 +5718,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         if let Some(last) = recovered {
             self.progress().recorded_through(epoch_of(last));
+        }
+        if self.options.inline_cleanup && writer.has_take_leftovers() {
+            self.wake.notify_one();
         }
         self.changed.notify(usize::MAX);
     }

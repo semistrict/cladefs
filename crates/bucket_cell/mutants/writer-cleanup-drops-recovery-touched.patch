@@ -1,0 +1,17 @@
+# Inline cleanup keeps only `origin.named` (segments referenced by live extents) and drops
+# `origin.touched` (checkpoints and segments read while recovering a kept origin; rule
+# `writer_keeps_recovery`, board 18874): a kept origin whose recovery replays a checkpoint or
+# free-only segment loses those objects and becomes unrecoverable.
+# Killer: cleanup::tests::keeps_origin_recovery_touched_objects
+--- a/crates/bucket_cell/src/cleanup.rs
++++ b/crates/bucket_cell/src/cleanup.rs
+@@ -237,9 +237,6 @@
+     let keep_recovery = rules().writer_keeps_recovery;
+     for origin in origins.values() {
+         named.extend(origin.named.iter().cloned());
+-        if keep_recovery {
+-            touched.extend(origin.touched.iter().cloned());
+-        }
+     }
+     let ended = [Ended::of(&snapshot.counted.head)];
+     let keep = CellDataKeep {

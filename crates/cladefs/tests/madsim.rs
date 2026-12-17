@@ -1568,6 +1568,8 @@ struct Profile {
     forks: bool,
     /// The collector killed midway through its passes, and relocations (`workloads::collector`).
     collector_dies: bool,
+    /// Writer inline cleanup racing version readers and read-only opens (`workloads::cleanup`).
+    cleanup: bool,
     /// cladefs: whether writers write a large extent now and then ([`Told::large`]), an object of
     /// its own uploaded ahead of the segment naming it, which a pass may list first.
     large: bool,
@@ -1601,6 +1603,7 @@ impl Profile {
         stale: false,
         forks: false,
         collector_dies: false,
+        cleanup: false,
         large: false,
         gcs: false,
         grpc_gcs: None,
@@ -1671,6 +1674,7 @@ impl Profile {
             } else {
                 host_fs::faults::Latency::NONE
             },
+            cleanup: rng.gen_bool(0.3),
         };
         eprintln!("swarm: {profile:?}");
         profile

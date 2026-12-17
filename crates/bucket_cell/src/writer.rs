@@ -107,6 +107,9 @@ struct First {
     /// acknowledged, unlike those its take's walk found cut past that state's end, until the first
     /// state counts.
     named: Vec<layout::Version>,
+    /// The lazy first state's [`crate::cleanup::CountedState`], held here until `count_first`
+    /// confirms a `states::count` GET succeeded (rule `writer_counts`, board 18874).
+    pending_counted: std::sync::Mutex<Option<crate::cleanup::CountedState>>,
 }
 
 impl First {
@@ -131,6 +134,8 @@ struct Prepared {
     named: BTreeSet<u64>,
     removed_named: BTreeSet<u64>,
     retire_through: Option<u64>,
+    /// Exact extent map at `next.end` captured in O(1) when `retire_through` is `None`.
+    extents: Option<(u64, crate::recovery::Extents)>,
 }
 
 /// Monotonic floor of a layout-39 state whose `states::create` was initiated but not yet counted
@@ -505,6 +510,16 @@ struct Inner {
     wal_uncertain: bool,
     /// `head.level` observed before this writer's `head::take` (board 17308).
     prior_level: Option<layout::Fsync>,
+    /// Exact snapshot of the last layout-39 state both written and counted by `states::count`
+    /// (board 18874, rule `writer_counts`).
+    counted_state: Option<crate::cleanup::CountedState>,
+    /// Own-cell [`layout::CellData`] keys known in memory to this layout-39 writer (from initial
+    /// recovery, `states::freeze` predecessor leftovers, and this epoch's writes) not yet deleted
+    /// by inline cleanup (board 18874).
+    known_data: BTreeSet<String>,
+    /// Whether `states::freeze` found predecessor-epoch leftovers awaiting an initial cleanup
+    /// pass once this writer's first state counts (board 18874, step 4).
+    take_leftovers_pending: bool,
 }
 
 /// What an acknowledgement names ([`Writer::naming`]): the last segment and the versions cut at
@@ -604,10 +619,12 @@ impl<B: Bucket> Writer<B> {
             None => held.head.legacy.is_some() && held.head.paths.from == held.head.epoch,
         };
         let claimed_versions = if trusted { held.head.versions.clone() } else { Vec::new() };
-        // The footers its freeze's walk read, which its recovery reads no more.
+        // The footers its freeze's walk read, which its recovery reads no more, and any
+        // predecessor-epoch leftovers its freeze already listed (board 18874, step 4).
         let mut walked = recovery::Footers::new();
+        let mut freeze_leftovers = BTreeSet::new();
         if opens_later {
-            let (mut frozen, footers) =
+            let states::Frozen { head: mut frozen, footers, leftovers } =
                 Box::pin(states::freeze(&*bucket, cell, &held, &keys)).await?;
             if frozen.fast_wal.is_some() || frozen.level == Some(layout::Fsync::FastWal) {
                 return Err(Error::Corrupt(format!(
@@ -622,6 +639,7 @@ impl<B: Bucket> Writer<B> {
             }
             held.head = frozen;
             walked = footers;
+            freeze_leftovers = leftovers;
         }
         let epoch = held.head.epoch;
         let (origin, named) = (held.head.origin(), Some(held.head.clone()));
@@ -637,7 +655,7 @@ impl<B: Bucket> Writer<B> {
                 Box::pin(recovering).await
             }
         };
-        let Recovered { state, layer, freed: recovered_freed, .. } = recovered?;
+        let Recovered { state, layer, freed: recovered_freed, touched, .. } = recovered?;
         let chain = chain_of(cell, epoch, held.head.end, &state);
         let taken = TakenCell::of(held.head.clone(), &state, chain);
         let storage = bucket.storage_for(cell).await?;
@@ -648,6 +666,45 @@ impl<B: Bucket> Writer<B> {
         let dropped = inherited_dropped.clone();
         let initial_wal = held.head.wal;
         let prior_level = held.prior_level;
+        let mut known_data = BTreeSet::new();
+        let mut take_leftovers_pending = false;
+        let mut initial_counted = None;
+        let handed_leftovers = std::mem::take(&mut held.take_leftovers);
+        if states {
+            let own_data = |key: &str| {
+                layout::cell_of(key) == Some(cell)
+                    && matches!(layout::kind(key).role(), layout::Role::CellData(_))
+            };
+            for loc in state.extents.values() {
+                if own_data(&loc.key) {
+                    known_data.insert(loc.key.to_string());
+                }
+            }
+            for key in touched {
+                if own_data(&key) {
+                    known_data.insert(key);
+                }
+            }
+            if !freeze_leftovers.is_empty() {
+                known_data.extend(freeze_leftovers);
+                take_leftovers_pending = true;
+            }
+            if !handed_leftovers.is_empty() {
+                known_data.extend(handed_leftovers);
+                take_leftovers_pending = true;
+            }
+            // Same-epoch clean-close handoff (`!opens_later`): `held.head` was already counted
+            // by the previous writer of `epoch` and `state` matches `held.head.end`.
+            if !opens_later && let Some((of, n)) = held.head.state
+                && of == epoch
+            {
+                known_data.insert(layout::state(cell, of, n));
+                initial_counted = Some(crate::cleanup::CountedState {
+                    head: held.head.clone(),
+                    extents: state.extents.clone(),
+                });
+            }
+        }
         let lazy = open == Open::Lazy;
         let mut writer = Self {
             bucket,
@@ -677,6 +734,9 @@ impl<B: Bucket> Writer<B> {
                 wal: initial_wal,
                 wal_uncertain: false,
                 prior_level,
+                counted_state: initial_counted,
+                known_data,
+                take_leftovers_pending,
             }),
             keys,
             layer,
@@ -718,11 +778,27 @@ impl<B: Bucket> Writer<B> {
         };
         let put =
             futures::FutureExt::shared(Box::pin(put) as futures::future::BoxFuture<'static, _>);
-        self.landed_state(&mut held, prepared, n)?;
+        let mut pending_counted = prepared
+            .extents
+            .as_ref()
+            .filter(|(end, _)| *end == prepared.next.end)
+            .map(|(_, extents)| {
+                let mut head = prepared.next.clone();
+                head.state = Some((self.epoch, n));
+                crate::cleanup::CountedState { head, extents: extents.clone() }
+            });
+        // `first_state` has not yet been counted by `states::count`: hold `pending_counted` in
+        // `First` until `count_first` confirms the GET (rule `writer_counts`).
+        let install_now = !rules().writer_counts;
+        self.landed_state_inner(&mut held, prepared, n, install_now)?;
+        if install_now {
+            pending_counted = None;
+        }
         Ok(First {
             put: std::sync::Mutex::new(Some(put)),
             counted: std::sync::atomic::AtomicBool::new(false),
             named,
+            pending_counted: std::sync::Mutex::new(pending_counted),
         })
     }
 
@@ -788,10 +864,20 @@ impl<B: Bucket> Writer<B> {
     /// meanwhile, another of its GETs finding it taken over, whose answer then came first (review
     /// 739; specs/bucket's `Ready` where a GET's answer applies). Under the lock that stops it.
     fn count_first(&self, first: &First) -> Result<(), Error> {
+        let pending = first
+            .pending_counted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         {
-            let inner = self.inner();
+            let mut inner = self.inner();
             if let Some(error) = &inner.stopped {
                 return Err(error.clone());
+            }
+            if let Some(counted) = pending
+                && inner.counted_state.is_none()
+            {
+                inner.counted_state = Some(counted);
             }
             first.counted.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -1161,6 +1247,11 @@ impl<B: Bucket> Writer<B> {
         span.set_count(trace::EXTENTS, own.len() as u64);
         let bytes = framed.len + own.iter().map(|(_, body)| body.len).sum::<u64>();
         span.set_count(trace::BYTES, bytes);
+        let own_keys: Vec<String> = if self.states {
+            own.iter().map(|(key, _)| key.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let creates = futures::stream::iter(own).map(|(key, body)| async move {
             let check = |bytes: &[u8]| {
                 extent_frame::check(bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))
@@ -1195,6 +1286,10 @@ impl<B: Bucket> Writer<B> {
             Ok(Created::Created(_)) => {
                 failpoint!("writer::uploaded");
                 let mut inner = self.inner();
+                if self.states {
+                    inner.known_data.extend(own_keys);
+                    inner.known_data.insert(key);
+                }
                 if let Some(pending) = inner.pending.get_mut(&segment) {
                     pending.objects = None;
                 }
@@ -1388,7 +1483,11 @@ impl<B: Bucket> Writer<B> {
         if inner.next_state != expected_next {
             return None;
         }
-        Some(held.clone())
+        let mut out = held.clone();
+        if inner.take_leftovers_pending {
+            out.take_leftovers = inner.known_data.clone();
+        }
+        Some(out)
     }
 
     /// Acknowledges the segments uploaded with every one before them, by swapping the cell's head
@@ -1805,7 +1904,7 @@ impl<B: Bucket> Writer<B> {
         acknowledging: Option<(u64, &[(u64, layout::NewVersion)])>,
         change: impl FnOnce(layout::Head) -> layout::Head,
     ) -> Result<Prepared, Error> {
-        let (mut next, prev_named, named, prior_removed, retire_through) = {
+        let (mut next, prev_named, named, prior_removed, retire_through, extents) = {
             let inner = self.inner();
             if let Some(error) = &inner.stopped {
                 return Err(error.clone());
@@ -1829,6 +1928,9 @@ impl<B: Bucket> Writer<B> {
                 next = next.holding(self.epoch, through.saturating_add(1));
             }
             let end = next.end;
+            let extents = (retire_through.is_none()
+                && before.map_or(0, |done| done.saturating_add(1)) == end)
+                .then(|| (end, inner.state.extents.clone()));
             let enforce = rules().versions_acked;
             // Exclude cuts already applied to `uncounted_pub.head` so a retry after a cancelled
             // batched acknowledgement never re-applies (and resurrects) a version that was pruned
@@ -1859,7 +1961,7 @@ impl<B: Bucket> Writer<B> {
             }
             let prior_removed =
                 inner.uncounted_pub.as_ref().map(|p| p.removed_named.clone()).unwrap_or_default();
-            (next, prev_named, named, prior_removed, retire_through)
+            (next, prev_named, named, prior_removed, retire_through, extents)
         };
         next = change(next);
         let end = next.end;
@@ -1897,7 +1999,7 @@ impl<B: Bucket> Writer<B> {
             false => Vec::new(),
         };
         next.state = held.head.state;
-        Ok(Prepared { next, named, removed_named, retire_through })
+        Ok(Prepared { next, named, removed_named, retire_through, extents })
     }
 
     /// cladefs: the number of the state about to be written, `next_state`'s, never handed out
@@ -1913,6 +2015,9 @@ impl<B: Bucket> Writer<B> {
         let mut inner = self.inner();
         let n = inner.next_state;
         inner.next_state = n.saturating_add(1);
+        if self.states {
+            inner.known_data.insert(layout::state(self.cell, self.epoch, n));
+        }
         n
     }
 
@@ -1921,8 +2026,18 @@ impl<B: Bucket> Writer<B> {
     /// a state counted by a GET answered after another GET found it taken over names nothing
     /// done (review 740; specs/bucket's `Ready` where a GET's answer applies).
     fn landed_state(&self, held: &mut Held, prepared: Prepared, n: u64) -> Result<(), Error> {
+        self.landed_state_inner(held, prepared, n, true)
+    }
+
+    fn landed_state_inner(
+        &self,
+        held: &mut Held,
+        prepared: Prepared,
+        n: u64,
+        install_counted: bool,
+    ) -> Result<(), Error> {
         let mut inner = self.inner();
-        self.landed_state_locked(&mut inner, held, prepared, n)
+        self.landed_state_locked_inner(&mut inner, held, prepared, n, install_counted)
     }
 
     fn landed_state_locked(
@@ -1932,10 +2047,21 @@ impl<B: Bucket> Writer<B> {
         prepared: Prepared,
         n: u64,
     ) -> Result<(), Error> {
+        self.landed_state_locked_inner(inner, held, prepared, n, true)
+    }
+
+    fn landed_state_locked_inner(
+        &self,
+        inner: &mut Inner,
+        held: &mut Held,
+        prepared: Prepared,
+        n: u64,
+        install_counted: bool,
+    ) -> Result<(), Error> {
         if let Some(error) = &inner.stopped {
             return Err(error.clone());
         }
-        let Prepared { mut next, named, removed_named, retire_through } = prepared;
+        let Prepared { mut next, named, removed_named, retire_through, extents } = prepared;
         if let Some(through) = retire_through {
             self.retire_locked(inner, through)?;
         }
@@ -1943,6 +2069,19 @@ impl<B: Bucket> Writer<B> {
         let end = next.end;
         next.state = Some((self.epoch, n));
         held.head = next;
+        if self.states && install_counted {
+            let exact = match extents {
+                Some((captured_end, map)) if captured_end == end => Some(map),
+                _ if inner.state.through.map_or(0, |t| t.saturating_add(1)) == end => {
+                    Some(inner.state.extents.clone())
+                }
+                _ => None,
+            };
+            if let Some(extents) = exact {
+                inner.counted_state =
+                    Some(crate::cleanup::CountedState { head: held.head.clone(), extents });
+            }
+        }
         inner.cuts.retain(|(_, cut)| !named.contains(&cut.id));
         inner.since_state =
             inner.state.through.map_or(0, |through| through.saturating_add(1).saturating_sub(end));
@@ -2043,7 +2182,7 @@ impl<B: Bucket> Writer<B> {
         }
         failpoint!("writer::acknowledge");
         if self.states {
-            return self.cut_over(through, state, final_token).await;
+            return self.cut_over(through, key, state, final_token).await;
         }
         self.bucket.rewritable(&layout::head(self.cell)).await;
         {
@@ -2117,6 +2256,7 @@ impl<B: Bucket> Writer<B> {
     async fn cut_over(
         &self,
         through: u64,
+        checkpoint_key: String,
         state: State,
         final_token: u64,
     ) -> Result<Option<u64>, Error> {
@@ -2137,6 +2277,7 @@ impl<B: Bucket> Writer<B> {
             inner.cached_spent = None;
             inner.cached_root = None;
             inner.checkpoint = inner.checkpoint.max(Some(through));
+            inner.known_data.insert(checkpoint_key);
         }
         self.write_state(true, |head| head).await?;
         let mut held = self.held.lock().await;
@@ -2345,6 +2486,7 @@ impl<B: Bucket> Writer<B> {
             {
                 let mut inner = self.inner();
                 inner.checkpoint = inner.checkpoint.max(Some(segment));
+                inner.known_data.insert(key);
             }
             self.write_state(false, |head| head).await?;
         } else {
@@ -2375,6 +2517,91 @@ impl<B: Bucket> Writer<B> {
             inner.state.lengths.remove(key);
         }
         Ok(inner.checkpoint)
+    }
+
+    /// Whether this take's [`states::freeze`] observed predecessor-epoch leftovers awaiting an
+    /// initial inline cleanup pass once this writer's first state counts (board 18874, step 4).
+    pub fn has_take_leftovers(&self) -> bool {
+        self.states && self.inner().take_leftovers_pending
+    }
+
+    /// Marks predecessor-epoch take leftovers as processed (board 18874, step 4). Any key whose
+    /// delete batch failed remains in `known_data` for the next checkpoint round.
+    pub fn clear_take_leftovers(&self) {
+        self.inner().take_leftovers_pending = false;
+    }
+
+    /// Snapshots this writer's last counted layout-39 state together with the in-memory candidate
+    /// [`layout::CellData`] keys already covered by that state (board 18874).
+    ///
+    /// Returns `None` outside layout 39, while stopped, before a state of this epoch has been
+    /// written and counted (`writer_counts`), or if no counted snapshot is available.
+    pub fn cleanup_snapshot(&self) -> Option<crate::cleanup::CleanupSnapshot> {
+        if !self.states {
+            return None;
+        }
+        if rules().writer_counts && !self.counted() {
+            return None;
+        }
+        let inner = self.inner();
+        if inner.stopped.is_some() {
+            return None;
+        }
+        let counted = inner.counted_state.clone()?;
+        let candidates = inner
+            .known_data
+            .iter()
+            .filter(|key| is_covered_candidate(self.cell, self.epoch, &counted.head, key))
+            .cloned()
+            .collect();
+        Some(crate::cleanup::CleanupSnapshot { counted, candidates })
+    }
+
+    /// Removes keys whose bucket deletion succeeded from this writer's in-memory candidate set
+    /// (board 18874). Failed batches are never passed here and retry on the next round.
+    pub fn forget_deleted(&self, keys: &[&str]) {
+        let mut inner = self.inner();
+        for key in keys {
+            inner.known_data.remove(*key);
+        }
+    }
+}
+
+/// Whether `key` is an own-cell [`layout::CellData`] key already covered by `counted_head`
+/// (nothing uploaded for a state not yet written and counted is ever a candidate; board 18874).
+#[deny(clippy::wildcard_enum_match_arm)]
+fn is_covered_candidate(
+    cell: CellId,
+    writer_epoch: u64,
+    counted_head: &layout::Head,
+    key: &str,
+) -> bool {
+    match layout::kind(key).role() {
+        layout::Role::CellData(
+            layout::CellData::Segment { cell: of, segment, epoch }
+            | layout::CellData::Extent { cell: of, segment, epoch, .. },
+        ) => {
+            of == cell
+                && (epoch < writer_epoch || (epoch == writer_epoch && segment < counted_head.end))
+        }
+        layout::Role::CellData(layout::CellData::Checkpoint { cell: of, segment, epoch }) => {
+            of == cell
+                && (epoch < writer_epoch
+                    || (epoch == writer_epoch
+                        && counted_head.checkpoint.is_some_and(|at| (segment, epoch) <= at)))
+        }
+        layout::Role::CellData(layout::CellData::State { cell: of, epoch, n }) => {
+            of == cell && counted_head.state.is_some_and(|newest| (epoch, n) < newest)
+        }
+        layout::Role::Keeper(_)
+        | layout::Role::Head { .. }
+        | layout::Role::Evidence { .. }
+        | layout::Role::Retired { .. }
+        | layout::Role::Mirror { .. }
+        | layout::Role::CollectorLease { .. }
+        | layout::Role::Former { .. }
+        | layout::Role::External
+        | layout::Role::Unknown => false,
     }
 }
 

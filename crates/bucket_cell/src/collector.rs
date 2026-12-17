@@ -2361,6 +2361,16 @@ pub(crate) struct Ended {
 }
 
 impl Ended {
+    /// Builds [`Ended`] from a live cell's trusted head.
+    #[cfg(feature = "full")]
+    pub(crate) fn of(head: &Head) -> Self {
+        let epoch = match head.of_states() {
+            true => head.opened_epoch().unwrap_or(head.epoch),
+            false => head.epoch,
+        };
+        Self { end: head.end, epoch, checkpoint: head.checkpoint }
+    }
+
     /// Whether the head may yet name `data`, which it names not (rule `collector_epochs`): of its
     /// epoch, or a later one, a segment or an extent of its own at or past its end, or a
     /// checkpoint newer than its own. An object of an earlier epoch, its writer's swaps all fail:
