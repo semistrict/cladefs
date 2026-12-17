@@ -8,6 +8,14 @@ use super::{Version, v39};
 use formats::TypeFingerprint;
 use serde::{Deserialize, Serialize};
 
+/// Bucket layout 38: the one layout below 40 that this build still writes.
+///
+/// A change that is no take (delete, shred, key rotation, DEK generation, placement token)
+/// rewrites an existing layout 31..=38 head in layout 38 rather than converting it in place
+/// (`AGENTS.md`: nothing is rewritten in place to convert it; only a take converts a layout-38
+/// head into a taking record).
+pub const FORMAT: u32 = 38;
+
 /// Format 38's host-shared stream coordinates: a stream of `fast wal` v2, with no key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct SharedWal {
@@ -44,6 +52,29 @@ impl FastWal {
                 }),
             }),
         }
+    }
+
+    /// `fw` as layout 38 holds it: none if it names a stream of `fast wal` v3, by its key, which
+    /// only layout 39+ holds, or `Fsync::Wal`, which only layout 40+ holds.
+    pub(crate) fn of(fw: &super::FastWal) -> Option<Self> {
+        let fsync = v39::Fsync::try_from_current(fw.fsync)?;
+        let active = match &fw.active {
+            Some(active) => Some(ActiveWal {
+                epoch: active.epoch,
+                bucket: active.bucket.clone(),
+                shared: match active.shared {
+                    Some(shared) if shared.key.is_some() => return None,
+                    Some(shared) => Some(SharedWal {
+                        host_incarnation: shared.host_incarnation,
+                        stream_epoch: shared.stream_epoch,
+                        start_seg: shared.start_seg,
+                    }),
+                    None => None,
+                },
+            }),
+            None => None,
+        };
+        Some(Self { fsync, active })
     }
 }
 
@@ -94,5 +125,43 @@ impl Head {
             promoting: self.promoting,
             ..super::Head::default()
         }
+    }
+
+    /// `head` as format 38 holds it: what a head of an older format, or one of 38, holds; none
+    /// if it names a stream of `fast wal` v3 (39+) or `Fsync::Wal` (40+).
+    ///
+    /// Kept so a change that is no take rewrites an old layout 31..=38 head in its own layout
+    /// rather than converting it in place (`AGENTS.md`); only a take converts an old head into a
+    /// taking record.
+    pub fn try_of(head: &super::Head) -> Option<Self> {
+        let replication = match &head.replication {
+            Some(r) => Some(v39::Replication::try_from_current(r)?),
+            None => None,
+        };
+        let fast_wal = match &head.fast_wal {
+            Some(fw) => Some(FastWal::of(fw)?),
+            None => None,
+        };
+        Some(Self {
+            format: FORMAT,
+            owner: head.owner,
+            made: head.made,
+            kind: head.kind,
+            keks: head.keks.clone(),
+            shredded: head.shredded,
+            deks: head.deks.clone(),
+            inherited: head.inherited.clone(),
+            epoch: head.epoch,
+            holder: head.holder,
+            token: head.token,
+            end: head.end,
+            swaps: head.swaps,
+            runs: head.runs.clone(),
+            checkpoint: head.checkpoint,
+            versions: head.versions.clone(),
+            replication,
+            fast_wal,
+            promoting: head.promoting,
+        })
     }
 }

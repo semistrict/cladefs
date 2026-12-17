@@ -24,6 +24,15 @@ impl Fsync {
             Self::FastWal => super::Fsync::FastWal,
         }
     }
+
+    pub(crate) fn try_from_current(fsync: super::Fsync) -> Option<Self> {
+        match fsync {
+            super::Fsync::Ordered => Some(Self::Ordered),
+            super::Fsync::Replicated => Some(Self::Replicated),
+            super::Fsync::FastWal => Some(Self::FastWal),
+            super::Fsync::Wal => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
@@ -44,6 +53,13 @@ impl Replication {
             wish: super::Wish { f: self.wish.f, fsync: self.wish.fsync.into_current() },
             configuration: self.configuration,
         }
+    }
+
+    pub(crate) fn try_from_current(r: &super::Replication) -> Option<Self> {
+        Some(Self {
+            wish: Wish { f: r.wish.f, fsync: Fsync::try_from_current(r.wish.fsync)? },
+            configuration: r.configuration.clone(),
+        })
     }
 }
 

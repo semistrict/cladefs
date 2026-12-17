@@ -859,56 +859,36 @@ async fn write(
     // A head that failed to decode stopped its writer before ([`Read::head`]'s `?`): none here is
     // a head not there.
     let found_head = found.head.as_ref().ok().and_then(Option::as_ref);
-    // Convert any legacy v31..=v38 head written through `change_leaving` (delete, shred, key
-    // rotation, place_token, fork finish) into a taking `Record` keeping its flat-key epochs intact
-    // (board 18791).
-    if let Some(found) = found_head.filter(|found| !found.of_states())
-        && next.paths == layout::Paths::FLAT
-    {
-        if next.deleted() {
-            next.legacy =
-                found.opened_epoch().map(|opened| layout::EpochState::of(found, opened, 0));
-            next.paths = layout::Paths {
-                from: found.epoch.saturating_add(1).min(Head::FINAL.saturating_sub(2)),
-            };
-        } else if found.epoch == 0 {
-            next.paths = layout::Paths::NEW;
-        } else {
-            if next.epoch == found.epoch {
-                next.epoch = found
-                    .epoch
-                    .checked_add(1)
-                    .filter(|&e| e < Head::FINAL.saturating_sub(1))
-                    .ok_or_else(|| {
-                        Unwritten::FormatGated(Error::Corrupt(format!(
-                            "{cell}: head epoch exhausted converting legacy head"
-                        )))
-                    })?;
+    let bytes = match as_record(&next, found_head) {
+        true => {
+            // A claim's progress is its writer's to freeze and state, none of the record's.
+            if let Some(found) = found_head.filter(|found| found.of_states())
+                && (found.epoch == next.epoch || next.deleted())
+            {
+                unprogressed(cell, found, &next).map_err(Unwritten::FormatGated)?;
             }
-            next.legacy =
-                found.opened_epoch().map(|opened| layout::EpochState::of(found, opened, 0));
-            next.paths = layout::Paths { from: next.epoch };
+            // A record names the paths of its epochs: a claim converting a head of 38 gave them;
+            // only an offline move of an epoch's objects lowers them (board 16396), nothing
+            // raises them.
+            let raised = found_head
+                .is_some_and(|found| found.of_states() && next.paths.from > found.paths.from);
+            if next.paths == layout::Paths::FLAT || raised {
+                return Err(Unwritten::FormatGated(Error::Corrupt(format!(
+                    "{cell}: a record of 39+ naming no paths of its epochs (doc-33, Keys)"
+                ))));
+            }
+            let (format, bytes) =
+                Record::of(&next).encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
+            next.format = format;
+            bytes
         }
-    }
-    // A claim's progress is its writer's to freeze and state, none of the record's.
-    if let Some(found) = found_head.filter(|found| found.of_states())
-        && (found.epoch == next.epoch || next.deleted())
-    {
-        unprogressed(cell, found, &next).map_err(Unwritten::FormatGated)?;
-    }
-    // A record names the paths of its epochs: a claim converting a head of 38 gave them;
-    // only an offline move of an epoch's objects lowers them (board 16396), nothing
-    // raises them.
-    let raised =
-        found_head.is_some_and(|found| found.of_states() && next.paths.from > found.paths.from);
-    if next.paths == layout::Paths::FLAT || raised {
-        return Err(Unwritten::FormatGated(Error::Corrupt(format!(
-            "{cell}: a record of 39+ naming no paths of its epochs (doc-33, Keys)"
-        ))));
-    }
-    let (format, bytes) =
-        Record::of(&next).encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
-    next.format = format;
+        false => {
+            let (format, bytes) =
+                next.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
+            next.format = format;
+            bytes
+        }
+    };
     let key = layout::head(cell);
     let version = match rules().head_swap {
         true => {
@@ -929,6 +909,14 @@ async fn write(
         ordered_recovery_origin: None,
         prior_level: None,
     })
+}
+
+/// cladefs: whether `next`, written over `found`, if any, is a taking record of layout 39+
+/// (doc-33): a record written over one of 39+, or a take converting a layout-38 or older head
+/// (`next.format >= 39`), unless it keeps a 38 head's format (a change of a 38 head that is no
+/// take, nothing rewritten in place to convert it).
+fn as_record(next: &Head, found: Option<&Head>) -> bool {
+    found.is_some_and(Head::of_states) || next.format >= 39
 }
 
 /// cladefs: refuses a write of a record of 39+ that changes progress, which states alone hold
@@ -1322,5 +1310,461 @@ mod tests {
         let live = get(&bucket, cell).await.unwrap().unwrap();
         assert_eq!(live.epoch, 3, "drainer must not fence live foreign writer");
         assert_eq!(live.holder, 999);
+    }
+
+    /// Bucket at storage level 8 (the write floor) with a fresh in-memory KMS.
+    fn bucket_at_floor() -> (Arc<ObjectBucket>, Arc<crate::keys::CachingKms>) {
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
+                .with_ratchet(crate::testing::ratchet_at(formats::gates::OLDEST_WRITABLE_STORAGE)),
+        );
+        let kms = crate::keys::CachingKms::new(Arc::new(extent_keys::testing::MemoryKms::new()));
+        (bucket, kms)
+    }
+
+    /// Seeds `cell` with a layout-38 head at `epoch` (with real KEK + DEK wrapped under `kms`)
+    /// using the surviving layout-38 encoder (`Head::encode_for_storage`).
+    async fn seed_legacy_v38_head(
+        bucket: &ObjectBucket,
+        kms: &Arc<crate::keys::CachingKms>,
+        cell: CellId,
+        mut base: Head,
+    ) -> (Head, crate::keys::CellKeys) {
+        base.format = layout::v38::FORMAT;
+        let (head, cell_keys) = crate::keys::root_taken(kms, cell, base).await.unwrap();
+        let (format, bytes) =
+            head.encode_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).unwrap();
+        assert_eq!(format, layout::v38::FORMAT);
+        bucket::create(bucket, &layout::head(cell), bytes).await.unwrap();
+        (head, cell_keys)
+    }
+
+    async fn state_keys(bucket: &ObjectBucket, cell: CellId) -> Vec<String> {
+        bucket
+            .list(&cell.prefix())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|o| o.key)
+            .filter(|k| matches!(layout::kind(k), layout::Kind::State { .. }))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn legacy_v38_delete_and_shred_rewrite_in_layout_38() {
+        let (bucket, kms) = bucket_at_floor();
+
+        // (a) delete on a layout-38 head in a level-8 bucket leaves a layout-38 head.
+        let cell_del = layout::test_cell(201);
+        seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell_del,
+            Head {
+                owner: 11,
+                epoch: 4,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                ..Head::default()
+            },
+        )
+        .await;
+        lifecycle::delete(&*bucket, cell_del, 99, 1).await.unwrap();
+        let after_del = get(&*bucket, cell_del).await.unwrap().unwrap();
+        assert_eq!(after_del.format, layout::v38::FORMAT);
+        assert!(!after_del.of_states());
+        assert!(after_del.deleted());
+        assert_eq!(after_del.epoch, Head::FINAL);
+        assert!(state_keys(&bucket, cell_del).await.is_empty());
+        let trusted = crate::states::trusted(&*bucket, cell_del).await.unwrap().unwrap();
+        assert!(trusted.deleted());
+
+        // (b) shred on a layout-38 head in a level-8 bucket leaves a layout-38 head.
+        let cell_shred = layout::test_cell(202);
+        seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell_shred,
+            Head {
+                owner: 12,
+                epoch: 4,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                ..Head::default()
+            },
+        )
+        .await;
+        let removed_keks = crate::keys::shred(&*bucket, cell_shred).await.unwrap();
+        assert_eq!(removed_keks, 1);
+        let after_shred = get(&*bucket, cell_shred).await.unwrap().unwrap();
+        assert_eq!(after_shred.format, layout::v38::FORMAT);
+        assert!(!after_shred.of_states());
+        assert!(after_shred.shredded);
+        assert_eq!(after_shred.epoch, 4);
+        assert!(after_shred.keks.is_empty());
+        assert!(state_keys(&bucket, cell_shred).await.is_empty());
+        let trusted = crate::states::trusted(&*bucket, cell_shred).await.unwrap().unwrap();
+        assert!(trusted.shredded);
+        assert_eq!(trusted.epoch, 4);
+    }
+
+    #[tokio::test]
+    async fn legacy_v38_add_generation_keeps_layout_38_and_stays_readable() {
+        // (d) finding 6240: adding a DEK generation to a live layout-38 head must rewrite in
+        // layout 38 with epoch unchanged, so readers (`states::trusted`) never see a half-taken
+        // record with no state.
+        let (bucket, kms) = bucket_at_floor();
+        let cell = layout::test_cell(203);
+        let (_, cell_keys) = seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell,
+            Head {
+                owner: 13,
+                epoch: 4,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                ..Head::default()
+            },
+        )
+        .await;
+
+        let generation = crate::keys::add_generation(&*bucket, &cell_keys, cell).await.unwrap();
+        assert_eq!(generation, 2);
+
+        let after = get(&*bucket, cell).await.unwrap().unwrap();
+        assert_eq!(after.format, layout::v38::FORMAT);
+        assert!(!after.of_states());
+        assert_eq!(after.epoch, 4);
+        assert_eq!(after.deks.len(), 2);
+        assert!(state_keys(&bucket, cell).await.is_empty());
+
+        let trusted = crate::states::trusted(&*bucket, cell).await.unwrap().unwrap();
+        assert_eq!(trusted.format, layout::v38::FORMAT);
+        assert_eq!(trusted.epoch, 4);
+        assert_eq!(trusted.deks.len(), 2);
+        let ring = crate::keys::ring(&*bucket, &cell_keys, cell, &trusted, true).await.unwrap();
+        assert_eq!(ring.encrypting().1.generation, 2);
+    }
+
+    #[tokio::test]
+    async fn legacy_v38_rotate_keeps_layout_38_in_one_write() {
+        // (c) finding 6253: rotating a live layout-38 head rewrites it in layout 38 in a single
+        // bucket write, epoch unchanged, no state object written, readable afterwards.
+        let (bucket, kms) = bucket_at_floor();
+        let cell = layout::test_cell(204);
+        seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell,
+            Head {
+                owner: 14,
+                epoch: 4,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                ..Head::default()
+            },
+        )
+        .await;
+
+        let (generation, rewrapped) = crate::keys::rotate(&*bucket, &kms, cell).await.unwrap();
+        assert_eq!(generation, 2);
+        assert!(rewrapped);
+
+        let after = get(&*bucket, cell).await.unwrap().unwrap();
+        assert_eq!(after.format, layout::v38::FORMAT);
+        assert!(!after.of_states());
+        assert_eq!(after.epoch, 4);
+        assert_eq!(after.swaps, 1);
+        assert_eq!(after.keks.len(), 2);
+        assert_eq!(after.deks[0].kek, 2);
+        assert!(state_keys(&bucket, cell).await.is_empty());
+
+        let trusted = crate::states::trusted(&*bucket, cell).await.unwrap().unwrap();
+        assert_eq!(trusted.epoch, 4);
+        let ck = crate::keys::CellKeys::of(cell, &trusted, kms.clone());
+        let ring = crate::keys::ring(&*bucket, &ck, cell, &trusted, true).await.unwrap();
+        assert_eq!(ring.encrypting().1.generation, 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_v38_rotate_deleted_head_stays_deleted_without_state() {
+        // (g) findings 6241 & 6249: rotating a deleted layout-38 head retaining its KEKs must
+        // rewrite it in layout 38, stay deleted, and never create a state of epoch Head::FINAL.
+        let (bucket, kms) = bucket_at_floor();
+        let cell = layout::test_cell(205);
+        seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell,
+            Head {
+                owner: 15,
+                epoch: Head::FINAL,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                ..Head::default()
+            },
+        )
+        .await;
+
+        let (generation, rewrapped) = crate::keys::rotate(&*bucket, &kms, cell).await.unwrap();
+        assert_eq!(generation, 2);
+        assert!(rewrapped);
+
+        let after = get(&*bucket, cell).await.unwrap().unwrap();
+        assert_eq!(after.format, layout::v38::FORMAT);
+        assert!(!after.of_states());
+        assert!(after.deleted());
+        assert_eq!(after.epoch, Head::FINAL);
+        assert_eq!(after.keks.len(), 2);
+        assert!(state_keys(&bucket, cell).await.is_empty());
+        let trusted = crate::states::trusted(&*bucket, cell).await.unwrap().unwrap();
+        assert!(trusted.deleted());
+    }
+
+    #[tokio::test]
+    async fn legacy_v38_place_token_keeps_layout_38_and_replication_marker() {
+        // (e) + finding 6252: giving a layout-38 head a placement token keeps it in layout 38 with
+        // epoch unchanged, and preserves any peer-replication marker so `check_takeable_for` and
+        // `head::take` continue to refuse opening it as a Standard cell.
+        let (bucket, kms) = bucket_at_floor();
+
+        let cell_plain = layout::test_cell(206);
+        let (seeded_plain, _) = seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell_plain,
+            Head {
+                owner: 16,
+                epoch: 4,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                ..Head::default()
+            },
+        )
+        .await;
+        let found_plain = read(&*bucket, cell_plain).await.unwrap();
+        let hint_plain = Held {
+            head: seeded_plain,
+            version: found_plain.version.unwrap(),
+            opens_later: false,
+            ordered_recovery_origin: None,
+            prior_level: None,
+        };
+        let (_, same_holder) =
+            lifecycle::place_token(&*bucket, cell_plain, Some(hint_plain), 5).await.unwrap();
+        assert!(same_holder);
+        let after_plain = get(&*bucket, cell_plain).await.unwrap().unwrap();
+        assert_eq!(after_plain.format, layout::v38::FORMAT);
+        assert!(!after_plain.of_states());
+        assert_eq!(after_plain.epoch, 4);
+        assert_eq!(after_plain.token, 5);
+        assert!(state_keys(&bucket, cell_plain).await.is_empty());
+
+        let cell_rep = layout::test_cell(207);
+        seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell_rep,
+            Head {
+                owner: 17,
+                epoch: 4,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                replication: Some(layout::Replication {
+                    wish: layout::Wish { f: 1, fsync: layout::Fsync::Replicated },
+                    configuration: None,
+                }),
+                ..Head::default()
+            },
+        )
+        .await;
+        lifecycle::place_token(&*bucket, cell_rep, None, 5).await.unwrap();
+        let after_rep = get(&*bucket, cell_rep).await.unwrap().unwrap();
+        assert_eq!(after_rep.format, layout::v38::FORMAT);
+        assert!(!after_rep.of_states());
+        assert_eq!(after_rep.epoch, 5);
+        assert_eq!(after_rep.token, 5);
+        assert!(
+            after_rep.replication.is_some(),
+            "peer-replication marker must survive place_token on layout-38 head"
+        );
+        let err = check_takeable_for(cell_rep, &after_rep, 5, Some(Kind::Disk), false, None, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt(ref msg) if msg.contains("peer replication")),
+            "expected peer replication refusal, got {err:?}"
+        );
+        let found = read(&*bucket, cell_rep).await.unwrap();
+        let take_err = take(
+            &*bucket,
+            cell_rep,
+            found,
+            &Taking { holder: 20, token: 5, kind: Some(Kind::Disk), ..Taking::default() },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(take_err, Error::Corrupt(ref msg) if msg.contains("peer replication")));
+    }
+
+    #[tokio::test]
+    async fn legacy_v38_take_converts_and_supports_writer_reader_and_second_take() {
+        // (f) taking a layout-38 head converts it into a taking record with `legacy` naming what
+        // the head named and `paths.from` equal to the claim's epoch; a Writer writes through it,
+        // a reader recovers and reads the data back, and a second take succeeds.
+        let (bucket, kms) = bucket_at_floor();
+        let cell = layout::test_cell(208);
+        let (seeded, _) = seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell,
+            Head {
+                owner: 18,
+                epoch: 4,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                ..Head::default()
+            },
+        )
+        .await;
+
+        let found = read(&*bucket, cell).await.unwrap();
+        let held = take(
+            &*bucket,
+            cell,
+            found,
+            &Taking { holder: 20, token: 2, kind: Some(Kind::Disk), ..Taking::default() },
+        )
+        .await
+        .unwrap();
+        assert!(held.head.of_states());
+        assert_eq!(held.head.format, layout::FORMAT.current);
+        assert_eq!(held.head.epoch, 5);
+        assert_eq!(held.head.paths, layout::Paths { from: 5 });
+        let legacy = held.head.legacy.as_ref().expect("converted record carries legacy state");
+        assert_eq!(legacy.epoch, seeded.epoch);
+        assert_eq!(legacy.end, seeded.end);
+
+        // Open a Writer on the converted record, write and acknowledge an extent, and read it back.
+        let ck = crate::keys::CellKeys::of(cell, &held.head, kms.clone());
+        let ring = crate::keys::ring(&*bucket, &ck, cell, &held.head, true).await.unwrap();
+        let writer = crate::writer::Writer::holding(
+            bucket.clone(),
+            cell,
+            held,
+            None,
+            ring.clone(),
+            crate::writer::Open::Eager,
+        )
+        .await
+        .unwrap();
+        let extent_id = extent_device::ExtentId::new(cell.id, 1);
+        let payload = b"written-after-v38-take".to_vec();
+        let batch = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+            tag: 1,
+            extents: vec![(extent_id, payload.clone())],
+            ..crate::batch::Commit::default()
+        });
+        let seg =
+            batch.close(&mut writer.chain()).frame_as(writer.keys().encrypting(), writer.framing());
+        let at = writer.add_segment(seg).unwrap();
+        writer.upload(at).await.unwrap();
+        writer.acknowledge().await.unwrap();
+        writer.state_now().await.unwrap();
+
+        let trusted = crate::states::trusted(&*bucket, cell).await.unwrap().unwrap();
+        assert_eq!(trusted.epoch, 5);
+        assert_eq!(trusted.end, 1);
+        let recovered =
+            crate::recovery::recover_from(&*bucket, cell, trusted.origin(), Some(trusted), &ring)
+                .await
+                .unwrap();
+        let loc = recovered.state.extents.get(&extent_id).expect("extent recovered");
+        let got = crate::fetch::read(&bucket, &ring, extent_id, loc).await.unwrap();
+        assert_eq!(got, payload);
+
+        // A second take after conversion succeeds and preserves the written extent.
+        let found2 = read(&*bucket, cell).await.unwrap();
+        let held2 = take(
+            &*bucket,
+            cell,
+            found2,
+            &Taking { holder: 30, token: 3, kind: Some(Kind::Disk), ..Taking::default() },
+        )
+        .await
+        .unwrap();
+        assert!(held2.head.of_states());
+        assert_eq!(held2.head.epoch, 6);
+        assert_eq!(held2.head.paths, layout::Paths { from: 5 });
+        assert!(held2.head.legacy.is_none(), "legacy cleared once epoch-5 state landed");
+        let writer2 = crate::writer::Writer::holding(
+            bucket.clone(),
+            cell,
+            held2,
+            None,
+            ring.clone(),
+            crate::writer::Open::Eager,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer2.epoch(), 6);
+        let state2 = writer2.state();
+        let loc2 = state2.extents.get(&extent_id).expect("extent carried into take 2");
+        let got2 = crate::fetch::read(&bucket, &ring, extent_id, loc2).await.unwrap();
+        assert_eq!(got2, payload);
+    }
+
+    #[tokio::test]
+    async fn writer_holding_refuses_legacy_v38_head_with_corrupt() {
+        let (bucket, kms) = bucket_at_floor();
+        let cell = layout::test_cell(209);
+        let (head, ck) = seed_legacy_v38_head(
+            &bucket,
+            &kms,
+            cell,
+            Head {
+                owner: 19,
+                epoch: 4,
+                holder: 10,
+                token: 1,
+                kind: Some(Kind::Disk),
+                ..Head::default()
+            },
+        )
+        .await;
+        let ring = crate::keys::ring(&*bucket, &ck, cell, &head, true).await.unwrap();
+        let found = read(&*bucket, cell).await.unwrap();
+        let held = Held {
+            head,
+            version: found.version.unwrap(),
+            opens_later: false,
+            ordered_recovery_origin: None,
+            prior_level: None,
+        };
+        let err = match crate::writer::Writer::holding(
+            bucket,
+            cell,
+            held,
+            None,
+            ring,
+            crate::writer::Open::Eager,
+        )
+        .await
+        {
+            Ok(_) => panic!("Writer::holding must refuse a non-record layout-38 head"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::Corrupt(ref msg) if msg.contains(&cell.to_string())),
+            "expected Error::Corrupt naming cell {cell}, got {err:?}"
+        );
     }
 }

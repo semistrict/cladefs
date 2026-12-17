@@ -183,7 +183,11 @@ on. The move is one-way: hosts and collectors before it no longer open the bucke
   writer in the same change). Any writer opening a bucket ratcheted below `OLDEST_WRITABLE_STORAGE`
   (including pre-ratchet buckets) refuses hard with `BelowWriteFloor` naming the bucket's level,
   the floor, and `cladefsctl ratchet`; `[bucket] ratchet = "latest"` ratchets first and checks
-  after; read-only paths and `cladefsctl ratchet` still work on older buckets.
+  after; read-only paths and `cladefsctl ratchet` still work on older buckets. The one layout
+  below 40 this build still writes is `bucket layout` v38 (`v38::Head`), at storage levels 8 and 9
+  exactly as the build before did, when a non-take metadata change (delete, shred, key rotation,
+  DEK generation, or placement token) rewrites an existing layout 31..=38 head without converting
+  it in place; only a take converts an old head into a taking record.
 - **`storage_versions` readability check:** every reader and writer opening a bucket for cells
   checks `metadata.json`'s `storage_versions` (treating a pre-ratchet bucket as `{OLDEST_STORAGE}`)
   against `OLDEST_STORAGE..=CURRENT_STORAGE`, refusing hard with `UnreadableStorageVersions` if

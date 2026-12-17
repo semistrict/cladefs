@@ -333,7 +333,8 @@ pub struct Origin {
 /// ([`Head::removable`]).
 ///
 /// Never encoded as it is: a writer writes a [`Record`] and its states ([`Record::of`],
-/// [`EpochState::of`]).
+/// [`EpochState::of`]), and non-take metadata rewrites of an existing layout 31..=38 head write a
+/// [`v38::Head`] ([`Head::encode_for_storage`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Head {
     /// The format of the cell's objects ([`FORMAT`]), first, so that a reader of any format reads
@@ -574,7 +575,8 @@ pub(crate) mod v37;
 
 /// Frozen format 38 head (doc-28): the one object a cell's head was before 39 split it into the
 /// taking [`Record`] and per-epoch [`EpochState`]s, kept for reading existing v38 heads through
-/// [`Head`].
+/// [`Head`] and for non-take rewrites of existing layout 31..=38 heads (the one layout below 40
+/// this build still writes, at storage levels 8 and 9, matching the build before).
 pub mod v38;
 
 /// Frozen format 39 types (doc-28, board 16717): 3-variant [`Fsync`] (`Ordered`, `Replicated`,
@@ -1138,6 +1140,27 @@ impl Head {
             )));
         }
         Ok(head)
+    }
+
+    /// Encodes `self` as a layout-38 head ([`v38::Head`]) for a bucket gated at `storage`.
+    ///
+    /// A change that is no take (delete, shred, key rotation, DEK generation, placement token)
+    /// rewrites an existing layout 31..=38 head in its own layout rather than converting it in
+    /// place (`AGENTS.md`: nothing is rewritten in place to convert it; only a take converts an
+    /// old head into a taking [`Record`]). This is the one layout below 40 this build still
+    /// writes, at `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` (levels 8 and 9), matching what
+    /// the build before wrote there.
+    pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        formats::gates::check_writable_storage(storage)?;
+        if self.wal.is_some() || self.level == Some(Fsync::Wal) {
+            return Err(crate::Error::Corrupt(
+                "legacy layout-38 head cannot hold WAL coordinates or Fsync::Wal".into(),
+            ));
+        }
+        let head = v38::Head::try_of(self).ok_or_else(|| {
+            crate::Error::Corrupt("legacy layout-38 head cannot hold layout-39+ fields".into())
+        })?;
+        Ok((v38::FORMAT, encode(&head)))
     }
 
     /// Whether the cell was deleted: no writer takes it again.

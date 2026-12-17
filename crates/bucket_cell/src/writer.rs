@@ -587,6 +587,12 @@ impl<B: Bucket> Writer<B> {
         keys: Arc<Ring>,
         open: Open,
     ) -> Result<Self, Error> {
+        if !held.head.of_states() {
+            return Err(Error::Corrupt(format!(
+                "{cell}: writer requires a taking record (layout 39+), found layout {}",
+                held.head.format
+            )));
+        }
         // Its take's steps boxed, the freeze, the recovery and the first state (board 16360): each
         // holds a walk or a recovery of the cell's objects, which inline would make this future,
         // and every future up an opening's chain holding it, as large, each copied two or three
@@ -639,7 +645,6 @@ impl<B: Bucket> Writer<B> {
         let taken = TakenCell::of(held.head.clone(), &state, chain);
         let storage = bucket.storage_for(cell).await?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
-        debug_assert!(held.head.of_states(), "writers hold a taking record (layout 39+)");
         let (holder, paths) = (held.head.holder, held.head.paths);
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
