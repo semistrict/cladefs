@@ -161,17 +161,8 @@ const INTERVAL: Duration = cladefs::cladefsd::governor::INTERVAL;
 const SUSTAINED: Duration = INTERVAL.saturating_mul(3);
 
 /// The holders of the `memory:` line that are caches the governor holds within its allowance.
-const CACHES: [&str; 9] = [
-    "slabs",
-    "pages",
-    "held-parts",
-    "framing-kept",
-    "recent",
-    "tails",
-    "decoded-kept",
-    "versions",
-    "cas",
-];
+const CACHES: [&str; 8] =
+    ["slabs", "pages", "held-parts", "framing-kept", "recent", "tails", "decoded-kept", "versions"];
 
 /// Watches `pid` until stopped: what the kernel says it holds, every few milliseconds, and its
 /// stats file's `memory:` line, as often as it rewrites it.
