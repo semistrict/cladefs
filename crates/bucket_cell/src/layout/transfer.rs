@@ -114,6 +114,24 @@ impl Transfer {
         {
             return Err(Error::Corrupt("invalid pending hand-over".into()));
         }
+        // Unknown fields survive read/modify/write. Check the canonical
+        // encoding before the CAS, including every outcome a reservation
+        // still has to accommodate. A decision must remain readable even
+        // after the only copy of the reservation has been overwritten.
+        self.check_size()?;
+        if self.decision().is_none() {
+            for outcome in [Decision::Accept, Decision::Abort] {
+                self.decided(outcome).check_size()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_size(&self) -> Result<(), Error> {
+        let json = serde_json::to_string(&self.0).map_err(|e| Error::Corrupt(e.to_string()))?;
+        if json.len() > MAX_BYTES {
+            return Err(Error::Corrupt("oversized hand-over".into()));
+        }
         Ok(())
     }
 }

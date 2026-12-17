@@ -90,6 +90,7 @@ impl LiveBackends {
         {
             return Ok(key.to_vec());
         }
+        // A capability for a real paused VMM, outside the simulation.
         let ticket: Ticket = rand::random();
         if active.contains_key(&ticket) {
             return Err(Errno::EAGAIN);
@@ -246,6 +247,7 @@ impl Incoming {
             _channel: channel,
             request: ReadGuestRamRequest {
                 transfer,
+                // Bind the capability to one UFFD session outside the simulation.
                 receiver: rand::random::<Ticket>().to_vec(),
                 tenant: vm.memory().embedded.id().tenant,
                 site: peers::site_on(daemon).to_owned(),
@@ -272,6 +274,7 @@ impl Incoming {
             region: 0,
             done,
         };
+        // The dedicated userfaultfd thread runs outside the simulation.
         vm.runtime.block_on(Self::fetch(incoming.client.clone(), incoming.request.clone()))?;
         incoming.request.layout.clear();
         Ok(incoming)
@@ -356,6 +359,7 @@ impl Vm {
                 .blocking_recv()
                 .map_err(|_| "post-copy read cancelled".to_owned())??
         } else {
+            // Only the userfaultfd thread blocks here, outside the simulation.
             self.runtime.block_on(post_copy::Incoming::fetch(
                 incoming.client.clone(),
                 incoming.request_for(r, start),

@@ -1180,3 +1180,41 @@ fn transfer_rejects_illegal_owners_and_downlevel_encoders() {
         assert!(Record::decode(CELL, &layout::encode(&bad)).is_err());
     }
 }
+
+#[test]
+fn transfer_reserves_room_for_either_decision_with_unknown_fields() {
+    let record = Record::of(&Head { paths: Paths::NEW, ..head_transfer() });
+    let plan = record.transfer.as_ref().unwrap();
+    let encoded = serde_json::to_value(plan).unwrap();
+    let mut fields: serde_json::Value = serde_json::from_str(encoded.as_str().unwrap()).unwrap();
+    fields["extension"] = "".into();
+    let base = serde_json::to_string(&fields).unwrap().len();
+    // "Accept" takes four bytes more than null. Include both edges of
+    // the input limit and every size in between the two decision limits.
+    for len in 4091..=4097 {
+        fields["extension"] = "x".repeat(len - base).into();
+        let wire = layout::encode(&fields.to_string());
+        let transfer: layout::Transfer = match layout::decode(&wire) {
+            Ok(t) => t,
+            Err(_) if len > 4096 => continue,
+            Err(err) => panic!("{err}"),
+        };
+        let pending = Record { transfer: Some(transfer.clone()), ..record.clone() };
+        if len > 4092 {
+            assert!(pending.encode_for_storage(10).is_err(), "accepted {len} bytes");
+            assert!(Record::decode(CELL, &layout::encode(&pending)).is_err());
+        } else {
+            let (_, bytes) = pending.encode_for_storage(10).unwrap();
+            assert_eq!(Record::decode(CELL, &bytes).unwrap(), pending);
+        }
+        for (decision, extra) in [(layout::Decision::Accept, 4), (layout::Decision::Abort, 3)] {
+            let decided = Record { transfer: Some(transfer.decided(decision)), ..record.clone() };
+            if len + extra > 4096 {
+                assert!(decided.encode_for_storage(10).is_err());
+            } else {
+                let (_, bytes) = decided.encode_for_storage(10).unwrap();
+                assert_eq!(Record::decode(CELL, &bytes).unwrap(), decided);
+            }
+        }
+    }
+}
