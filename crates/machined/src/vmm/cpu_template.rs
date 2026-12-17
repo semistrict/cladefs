@@ -255,6 +255,26 @@ impl HostCpu {
         Self::from_cpuinfo(arch, &cpuinfo, kvm_cpuid)
     }
 
+    /// Host CPU flags alone do not say what KVM will let Firecracker expose.
+    pub(crate) fn probe_nested() -> Result<Self, Status> {
+        let cpu = Self::probe_with_kvm()?;
+        cpu.require_nesting()?;
+        Ok(cpu)
+    }
+
+    fn require_nesting(&self) -> Result<(), Status> {
+        let supported =
+            [(1, LEAF1_ECX_VMX), (0x8000_0001, EXT1_ECX_SVM)].into_iter().any(|(leaf, mask)| {
+                self.kvm_cpuid.get(&(leaf, 0)).is_some_and(|entry| entry.ecx & mask != 0)
+            });
+        if !supported {
+            return Err(Status::failed_precondition(
+                "nested_virtualization requires KVM to expose VMX or SVM",
+            ));
+        }
+        Ok(())
+    }
+
     /// Parses `/proc/cpuinfo` text for `arch` and attaches `kvm_cpuid`.
     pub(crate) fn from_cpuinfo(
         arch: &str,
@@ -1039,6 +1059,20 @@ mod tests {
             '1' => v | (1 << bit),
             _ => panic!("{bitmap}"),
         })
+    }
+
+    #[test]
+    fn nesting_requires_kvm_virtualization_bits_in_the_right_leaf() {
+        let mut cpu = host("x86_64");
+        assert!(cpu.require_nesting().is_err());
+        for (leaf, bit) in [(1, 5), (0x8000_0001, 2)] {
+            cpu.kvm_cpuid.clear();
+            cpu.kvm_cpuid
+                .insert((leaf, 0), KvmCpuidEntry { ecx: !(1 << bit), ..Default::default() });
+            assert!(cpu.require_nesting().is_err());
+            cpu.kvm_cpuid.insert((leaf, 0), KvmCpuidEntry { ecx: 1 << bit, ..Default::default() });
+            cpu.require_nesting().unwrap();
+        }
     }
 
     // Board 17371: with no cpu_template, an x86_64 guest saw VMX or SVM, and its nested guest

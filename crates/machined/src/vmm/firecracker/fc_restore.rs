@@ -98,7 +98,9 @@ impl Vm {
             return cleanup.fail(err).await;
         }
 
-        let host_cpu_res = if cpu_template::is_template_snapshot(
+        let host_cpu_res = if meta.kvm.is_some_and(|kvm| kvm.nested()) {
+            HostCpu::probe_nested()
+        } else if cpu_template::is_template_snapshot(
             &meta.cpu_fingerprint,
             meta.cpu_template.as_deref(),
         ) {
@@ -309,7 +311,7 @@ impl Vm {
                 labels: Default::default(),
                 root_dax_window_bytes: restored_cfg.root_dax_window_bytes,
                 balloon: restored_cfg.balloon,
-                nested_virtualization: cfg!(target_arch = "x86_64") && !restored_kvm.nesting_hidden,
+                nested_virtualization: restored_kvm.nested(),
                 memory_backend_socket: restore.memory_backend_socket,
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
                 extra_disks: restored_cfg.extra_disks,

@@ -183,7 +183,9 @@ impl Vm {
             return Err(Status::cancelled("machine startup cancelled"));
         }
         let plan = checks::plan(&ctx.images, &spec)?;
-        let host_cpu = if plan.cpu_template == CpuTemplate::None {
+        let host_cpu = if spec.nested_virtualization {
+            HostCpu::probe_nested()?
+        } else if plan.cpu_template == CpuTemplate::None {
             HostCpu::probe_cpuinfo_only()?
         } else {
             HostCpu::probe_with_kvm()?
