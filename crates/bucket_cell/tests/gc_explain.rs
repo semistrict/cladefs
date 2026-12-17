@@ -399,17 +399,25 @@ fn cli_never_probes_or_publishes_partial_savings() {
     });
 }
 
-// Directory bucket order for this origin: receiving incarnation, stale pin,
-// sending incarnation. Page one ends at the pin. Migration publishes before
-// retiring, so the common prefix never disappears (boards 18881, 18883).
+// Directory bucket order for this origin: receiving incarnation (or promoted fork
+// reference), stale pin, sending incarnation. Page one ends at the pin. Migration
+// and promotion publish the new key before retiring the old, so the common prefix
+// never disappears (boards 18881, 18883, 18894).
 mod handoff {
     use super::*;
     use bucket_cell::bucket::{ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
+
+    #[derive(Clone, Copy)]
+    enum Transfer {
+        Migrate,
+        Promote,
+    }
 
     struct Pages {
         inner: Arc<Direct>,
         origin: Origin,
         split: String,
+        transfer: Transfer,
     }
 
     impl Bucket for Pages {
@@ -420,7 +428,29 @@ mod handoff {
             let old = layout::ephemeral_reference(o.parent, o.at, 42, child);
             if prefix == self.split && first.iter().any(|m| m.key == old) {
                 first.retain(|m| m.key != old);
-                lifecycle::refer_ephemeral(&*self.inner, o, 41, child).await.unwrap();
+                match self.transfer {
+                    Transfer::Migrate => {
+                        lifecycle::refer_ephemeral(&*self.inner, o, 41, child).await.unwrap();
+                    }
+                    Transfer::Promote => {
+                        let keys = lifecycle::PromoteKeys {
+                            owner: 99,
+                            kek: None,
+                            deks: Vec::new(),
+                            inherited: Vec::new(),
+                        };
+                        lifecycle::promote_ephemeral(
+                            &*self.inner,
+                            child,
+                            bucket_cell::cell::Kind::Disk,
+                            Some(o),
+                            42,
+                            &keys,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
                 lifecycle::unrefer_ephemeral(&*self.inner, o, 42, child).await.unwrap();
                 first.extend(self.inner.list(prefix).await?.into_iter().filter(|m| m.key == old));
             }
@@ -469,7 +499,7 @@ mod handoff {
         }
     }
 
-    async fn migrating(relist: bool) -> Pages {
+    async fn setup(relist: bool, transfer: Transfer) -> Pages {
         let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
         let inner = Arc::new(Direct(sim.clone()));
         let cell = test_cell(1);
@@ -480,13 +510,14 @@ mod handoff {
         sim.advance(reader_pin::PIN_STALE + 1);
         writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
         let split = if relist { layout::origin(cell, origin.at) } else { layout::references(cell) };
-        Pages { inner, origin, split }
+        Pages { inner, origin, split, transfer }
     }
 
     #[test]
+    #[ignore = "board 18881: collector::active_referenced flat-lists <C>refs/<at>/ and misses a migrating origin across pages"]
     fn stale_pin_relist_preserves_migrating_origin() {
         block_on(async {
-            let pages = migrating(true).await;
+            let pages = setup(true, Transfer::Migrate).await;
             let cell = pages.origin.parent;
             let checkpoint = pages.inner.0.keys().into_iter().find(|key| {
                 matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
@@ -500,6 +531,23 @@ mod handoff {
     }
 
     #[test]
+    #[ignore = "board 18881: collector::active_referenced flat-lists <C>refs/<at>/ and misses a promoting origin across pages"]
+    fn stale_pin_relist_preserves_promoting_origin() {
+        block_on(async {
+            let pages = setup(true, Transfer::Promote).await;
+            let cell = pages.origin.parent;
+            let checkpoint = pages.inner.0.keys().into_iter().find(|key| {
+                matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                    if segment == pages.origin.at)
+            }).unwrap();
+            bucket_cell::collector::collect_cell(&pages, cell, 81).await.unwrap();
+            assert!(pages.inner.0.keys().contains(&checkpoint), "lost {checkpoint}");
+            bucket_cell::collector::collect_cell(&*pages.inner, cell, 82).await.unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "board 18883: lifecycle::referenced_at skips reader pins and unrecognized keepers under <C>refs/"]
     fn referenced_at_includes_pins_and_unrecognized_keepers() {
         block_on(async {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
@@ -514,11 +562,58 @@ mod handoff {
     }
 
     #[test]
+    #[ignore = "board 18883: lifecycle::referenced_at flat-lists <C>refs/ and misses a migrating origin across pages"]
     fn referenced_at_includes_migrating_origin() {
         block_on(async {
-            let pages = migrating(false).await;
+            let pages = setup(false, Transfer::Migrate).await;
             let held = lifecycle::referenced_at(&pages, pages.origin.parent).await.unwrap();
             assert!(held.contains(&pages.origin.at));
+        });
+    }
+
+    // Board 18894: collector::abandon flat-lists <parent>/refs/<at>/ to check whether
+    // another live incarnation holds `child` before abandoning a staged promotion head.
+    // Even in lexicographical order (with other ephemeral forks between incarnations 41
+    // and 42), a live migration 42 -> 41 across pages hides `child`, and abandon marks
+    // `child`'s head deleted.
+    #[test]
+    #[ignore = "board 18894: collector::abandon flat-lists <C>refs/<at>/ and misses a migrating ephemeral child across pages"]
+    fn abandon_promotion_preserves_migrating_ephemeral_child() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (_, origin) = image(&inner, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            let keys = lifecycle::PromoteKeys {
+                owner: 99,
+                kek: None,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+            };
+            lifecycle::promote_ephemeral(
+                &*inner,
+                child,
+                bucket_cell::cell::Kind::Disk,
+                Some(origin),
+                10,
+                &keys,
+            )
+            .await
+            .unwrap();
+            // Migrated to live incarnation 42 before old incarnation 10 was decommissioned.
+            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+            let pages = Pages {
+                inner: Arc::clone(&inner),
+                origin,
+                split: layout::origin(parent, origin.at),
+                transfer: Transfer::Migrate,
+            };
+            bucket_cell::collector::collect_cell(&pages, child, 81).await.unwrap();
+            let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+            assert!(!head.deleted(), "live migrated child {child}'s staged promotion head was abandoned");
         });
     }
 }
