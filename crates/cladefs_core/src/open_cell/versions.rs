@@ -9,14 +9,16 @@ use super::*;
 /// cladefs: a version of a cell, as a VM snapshot holds it and its restores fork it
 /// (`CellClient::make_version`, `DaemonConnection::open_forked`): the cell's tenant, its
 /// ID and the version's.
+/// Snapshot files retain the original numeric ID by default. A caller
+/// selecting either kind of version uses `CellVersion<VersionId>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct CellVersion {
+pub struct CellVersion<I = u64> {
     /// The cell's tenant.
     pub tenant: u64,
     /// The cell's ID, its cell's.
     pub cell: u64,
     /// The version's ID.
-    pub version: u64,
+    pub version: I,
 }
 
 /// cladefs: what a VM snapshot records for one extent device (`CellClient::snapshot_cell`):

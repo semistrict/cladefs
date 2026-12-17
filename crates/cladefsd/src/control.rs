@@ -2568,8 +2568,12 @@ impl Cladefsd for Control {
             }
             _ => return Err(status(Errno::EINVAL)),
         };
-        let (version, uuid) =
-            self.daemon.make_version(cell_id(tenant, cell)?, source).await.map_err(status)?.wire();
+        let (version, uuid) = self
+            .daemon
+            .make_version_detailed(cell_id(tenant, cell)?, source)
+            .await
+            .map_err(cell_status)?
+            .wire();
         Ok(Response::new(MakeVersionResponse { version, uuid }))
     }
 
@@ -2580,9 +2584,9 @@ impl Cladefsd for Control {
         let ListVersionsRequest { tenant, cell, include_pinned } = request.into_inner();
         let versions = self
             .daemon
-            .list_versions(cell_id(tenant, cell)?, include_pinned)
+            .list_versions_detailed(cell_id(tenant, cell)?, include_pinned)
             .await
-            .map_err(status)?;
+            .map_err(cell_status)?;
         let listed = ListVersionsResponse {
             versions: versions
                 .into_iter()
@@ -2612,7 +2616,10 @@ impl Cladefsd for Control {
         } else {
             cell
         };
-        self.daemon.drop_versions(cell_id(tenant, source)?, ids).await.map_err(status)?;
+        self.daemon
+            .drop_versions_detailed(cell_id(tenant, source)?, ids)
+            .await
+            .map_err(cell_status)?;
         Ok(Response::new(DropVersionsResponse {}))
     }
 

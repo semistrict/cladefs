@@ -926,10 +926,11 @@ const MOST_PATH: u64 = 4096 - 1;
 /// that means nothing.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn most_payload(header: &Header) -> u64 {
-    const OPEN_MAX: u64 = MOST_PATH + 1 + MAX_BUILD as u64 + 16;
+    const OPEN_MAX: u64 = MOST_PATH + 1 + MAX_BUILD as u64;
     const ROOT: u64 = cladefs_core::protocol::MAX_ROOT as u64;
     let has = |flag: u32| header.flags & flag != 0;
     let most = match header.kind {
+        OPEN if has(OPEN_PINNED) => OPEN_MAX + 16,
         OPEN => OPEN_MAX,
         // Its data and its root after it; or, through the transfer area, its root alone.
         WRITE if has(WRITE_TRANSFER) => ROOT,

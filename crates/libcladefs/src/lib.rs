@@ -316,28 +316,6 @@ impl Daemon {
         self.connect()?.open_at(cell, id)
     }
 
-    /// Fork a writer version or a pinned version into a managed cell.
-    pub fn fork_at(
-        &self,
-        tenant: u64,
-        cell: CellId,
-        version: VersionId,
-        capacity: u64,
-    ) -> Result<CellClient, Error> {
-        let target = CellId { tenant, id: 0 }.to_string();
-        self.connect()?.open_forked_at(target, cell, version, capacity)
-    }
-
-    pub async fn fork_embedded_at(
-        &self,
-        tenant: u64,
-        cell: CellId,
-        version: VersionId,
-        capacity: u64,
-    ) -> Result<Arc<EmbeddedCell>, Error> {
-        Ok(self.daemon.fork_embedded_at(tenant, cell, version, capacity).await?)
-    }
-
     /// A new managed cell of `tenant`'s, of `capacity` bytes, on a disk the daemon picks, opened
     /// for a device: its ID is the client's ([`CellClient::cell`]).
     pub fn create(&self, tenant: u64, capacity: u64) -> Result<CellClient, Error> {
@@ -346,7 +324,12 @@ impl Daemon {
 
     /// A new managed cell of `tenant`'s, forked from the version `from`, of `capacity` bytes,
     /// opened for a device.
-    pub fn fork(&self, tenant: u64, from: CellVersion, capacity: u64) -> Result<CellClient, Error> {
+    pub fn fork(
+        &self,
+        tenant: u64,
+        from: CellVersion<impl Into<VersionId>>,
+        capacity: u64,
+    ) -> Result<CellClient, Error> {
         self.connect()?.open_forked_cell(tenant, from, capacity)
     }
 
@@ -377,9 +360,11 @@ impl Daemon {
     pub async fn fork_embedded(
         &self,
         tenant: u64,
-        from: CellVersion,
+        from: CellVersion<impl Into<VersionId>>,
         capacity: u64,
     ) -> Result<Arc<EmbeddedCell>, Error> {
+        let from =
+            CellVersion { tenant: from.tenant, cell: from.cell, version: from.version.into() };
         let forked = self.daemon.fork_embedded(tenant, from, capacity).await;
         forked.map_err(|errno| {
             Error::new(anyhow::Error::new(errno).context(format!("forking cell version {from:?}")))

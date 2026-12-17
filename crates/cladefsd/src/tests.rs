@@ -1066,7 +1066,11 @@ fn pinned_versions_survive_overwrite_delete_and_collection() {
         assert!(matches!(refused, Err(e) if e.errno == Errno::EACCES));
         cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();
         let (client, served) = connect(&path, 1 << 24);
-        write(&client, extent, 0, &pattern(82, BLOCK)).unwrap();
+        // A committed extent is sealed. Replace it by freeing the old ID and
+        // committing a fresh one, as a writer updating the block would.
+        client.free(extent).unwrap();
+        let replacement = ExtentId { cell: cell.id, sequence: 2 };
+        write(&client, replacement, 0, &pattern(82, BLOCK)).unwrap();
         client.commit(None).unwrap();
         drop(client);
         served.join().unwrap();

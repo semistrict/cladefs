@@ -150,15 +150,11 @@ impl DaemonConnection {
     pub fn open_forked_cell(
         self,
         tenant: u64,
-        from: CellVersion,
+        from: CellVersion<impl Into<bucket_cell::pinned::VersionId>>,
         capacity: u64,
     ) -> Result<CellClient, Error> {
         let target = cladefs_core::CellId { tenant, id: 0 }.to_string();
-        let CellVersion { tenant: from_tenant, cell, version } = from;
-        self.opening(
-            Path::new(&target),
-            Opening::ForkOf { tenant: from_tenant, cell, version: version.into(), capacity },
-        )
+        self.open_forked(target, from, capacity)
     }
 
     /// cladefs: the cell at `cell_dir`, as [`DaemonConnection::open`] has it, made, if it doesn't
@@ -241,29 +237,13 @@ impl DaemonConnection {
     pub fn open_forked(
         self,
         cell_dir: impl AsRef<Path>,
-        from: CellVersion,
+        from: CellVersion<impl Into<bucket_cell::pinned::VersionId>>,
         capacity: u64,
     ) -> Result<CellClient, Error> {
         let CellVersion { tenant, cell, version } = from;
-        self.open_forked_at(
-            cell_dir,
-            cladefs_core::CellId { tenant, id: cell },
-            version.into(),
-            capacity,
-        )
-    }
-
-    /// Fork a writer version or pinned version into the named directory or managed target.
-    pub fn open_forked_at(
-        self,
-        target: impl AsRef<Path>,
-        from: cladefs_core::CellId,
-        version: bucket_cell::pinned::VersionId,
-        capacity: u64,
-    ) -> Result<CellClient, Error> {
         self.opening(
-            target.as_ref(),
-            Opening::ForkOf { tenant: from.tenant, cell: from.id, version, capacity },
+            cell_dir.as_ref(),
+            Opening::ForkOf { tenant, cell, version: version.into(), capacity },
         )
     }
 

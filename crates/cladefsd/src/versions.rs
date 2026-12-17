@@ -46,20 +46,25 @@ impl Daemon {
         cell: CellId,
         source: VersionSource,
     ) -> Result<VersionId, Errno> {
+        self.make_version_detailed(cell, source).await.map_err(|err| err.errno)
+    }
+
+    pub(crate) async fn make_version_detailed(
+        self: &Arc<Self>,
+        cell: CellId,
+        source: VersionSource,
+    ) -> Result<VersionId, CellError> {
         if let VersionSource::Writer { keep_last } = source {
             let path =
                 crate::cells::managed_cell_dir(self.disk_pool().ok_or(Errno::ENOTSUP)?, cell)
                     .await?;
-            return crate::cells::make_version(self, path, keep_last)
-                .await
-                .map(VersionId::Writer)
-                .map_err(|e| e.errno);
+            return crate::cells::make_version(self, path, keep_last).await.map(VersionId::Writer);
         }
         let bucket = daemon_bucket_on(self)?;
-        PinnedVersion::check_storage(&*bucket, cell).await.map_err(|e| bucket_error(e).errno)?;
+        PinnedVersion::check_storage(&*bucket, cell).await.map_err(bucket_error)?;
         let head = bucket_cell::states::trusted_waiting(&*bucket, cell)
             .await
-            .map_err(|e| bucket_error(e).errno)?
+            .map_err(bucket_error)?
             .ok_or(Errno::ENOENT)?;
         let kind = head.kind.unwrap_or(bucket_cell::cell::Kind::Disk);
         let reader = Box::pin(cladefs_core::ReadOnlyCell::open(
@@ -71,10 +76,12 @@ impl Daemon {
             part_cache(self)?,
         ))
         .await
-        .map_err(|e| e.errno().unwrap_or(Errno::EIO))?;
+        .map_err(|err| error_of(format_args!("opening {cell} to pin its latest upload"), err))?;
         let result = reader.pin_version().await;
         reader.close().await;
-        result.map(|pin| VersionId::Pinned(pin.id)).map_err(|e| e.errno().unwrap_or(Errno::EIO))
+        result
+            .map(|pin| VersionId::Pinned(pin.id))
+            .map_err(|err| error_of(format_args!("pinning the latest upload of {cell}"), err))
     }
 
     pub async fn list_versions(
@@ -82,6 +89,14 @@ impl Daemon {
         cell: CellId,
         include_pinned: bool,
     ) -> Result<Vec<cladefs_core::VersionInfo<VersionId>>, Errno> {
+        self.list_versions_detailed(cell, include_pinned).await.map_err(|err| err.errno)
+    }
+
+    pub(crate) async fn list_versions_detailed(
+        self: &Arc<Self>,
+        cell: CellId,
+        include_pinned: bool,
+    ) -> Result<Vec<cladefs_core::VersionInfo<VersionId>>, CellError> {
         use crate::cells;
         use cladefs_core::VersionInfo;
         let found = match self.disk_pool() {
@@ -89,8 +104,8 @@ impl Daemon {
             None => None,
         };
         let versions = match found {
-            Some(path) => cells::versions(self, path).await,
-            None => cells::bucket_versions(self, cell).await.map_err(|e| e.errno),
+            Some(path) => cells::versions(self, path).await.map_err(CellError::from),
+            None => cells::bucket_versions(self, cell).await,
         };
         let pins = if include_pinned {
             let bucket = daemon_bucket_on(self)?;
@@ -98,13 +113,13 @@ impl Daemon {
                 Ok(pins) => pins,
                 // A bucket below v10 cannot contain pinned versions.
                 Err(bucket_cell::Error::FormatGated { .. }) => vec![],
-                Err(err) => return Err(bucket_error(err).errno),
+                Err(err) => return Err(bucket_error(err)),
             }
         } else {
             vec![]
         };
         let versions = match versions {
-            Err(Errno::ENOENT) if !pins.is_empty() => vec![],
+            Err(err) if err.errno == Errno::ENOENT && !pins.is_empty() => vec![],
             result => result?,
         };
         let mut listed: Vec<_> = versions
@@ -128,6 +143,14 @@ impl Daemon {
         cell: CellId,
         ids: Vec<VersionId>,
     ) -> Result<(), Errno> {
+        self.drop_versions_detailed(cell, ids).await.map_err(|err| err.errno)
+    }
+
+    pub(crate) async fn drop_versions_detailed(
+        self: &Arc<Self>,
+        cell: CellId,
+        ids: Vec<VersionId>,
+    ) -> Result<(), CellError> {
         let mut writer = std::collections::BTreeSet::new();
         let mut pinned = std::collections::BTreeSet::new();
         for id in ids {
@@ -138,18 +161,17 @@ impl Daemon {
                 VersionId::Pinned(id) if layout::is_valid_uuid_v7(id) => {
                     pinned.insert(id);
                 }
-                VersionId::Pinned(_) => return Err(Errno::EINVAL),
+                VersionId::Pinned(_) => return Err(Errno::EINVAL.into()),
             }
         }
         let remove = if pinned.is_empty() {
             None
         } else {
             let bucket = daemon_bucket_on(self)?;
-            let mut pins =
-                PinnedVersion::list(&*bucket, cell).await.map_err(|e| bucket_error(e).errno)?;
+            let mut pins = PinnedVersion::list(&*bucket, cell).await.map_err(bucket_error)?;
             pins.retain(|p| pinned.contains(&p.id));
             if pins.len() != pinned.len() {
-                return Err(Errno::ENOENT);
+                return Err(Errno::ENOENT.into());
             }
             Some((bucket, pins))
         };
@@ -157,11 +179,11 @@ impl Daemon {
             let path =
                 crate::cells::managed_cell_dir(self.disk_pool().ok_or(Errno::ENOTSUP)?, cell)
                     .await?;
-            crate::cells::drop_versions(self, path, writer).await.map_err(|e| e.errno)?;
+            crate::cells::drop_versions(self, path, writer).await?;
         }
         if let Some((bucket, pins)) = remove {
             for pin in pins {
-                pin.delete(&*bucket).await.map_err(|e| bucket_error(e).errno)?;
+                pin.delete(&*bucket).await.map_err(bucket_error)?;
             }
         }
         Ok(())

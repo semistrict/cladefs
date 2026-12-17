@@ -130,7 +130,7 @@ impl MemoryCell {
     pub fn open_forked_cell(
         socket: &Path,
         tenant: u64,
-        from: CellVersion,
+        from: CellVersion<impl Into<bucket_cell::pinned::VersionId>>,
         size: u64,
     ) -> Result<Self, Error> {
         let daemon = DaemonConnection::connect(socket)?;
@@ -143,7 +143,7 @@ impl MemoryCell {
     pub fn open_forked(
         socket: &Path,
         cell_dir: &Path,
-        from: CellVersion,
+        from: CellVersion<impl Into<bucket_cell::pinned::VersionId>>,
         size: u64,
     ) -> Result<Self, Error> {
         let daemon = DaemonConnection::connect(socket)?;

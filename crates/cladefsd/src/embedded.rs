@@ -512,21 +512,11 @@ impl Daemon {
     pub async fn fork_embedded(
         self: &Arc<Self>,
         tenant: u64,
-        from: cladefs_core::CellVersion,
+        from: cladefs_core::CellVersion<impl Into<bucket_cell::pinned::VersionId>>,
         capacity: u64,
     ) -> Result<Arc<EmbeddedCell>, Errno> {
         let source = CellId { tenant: from.tenant, id: from.cell };
-        self.fork_embedded_at(tenant, source, from.version.into(), capacity).await
-    }
-
-    /// Fork either a writer version or a UUIDv7 pinned version.
-    pub async fn fork_embedded_at(
-        self: &Arc<Self>,
-        tenant: u64,
-        source: CellId,
-        version: bucket_cell::pinned::VersionId,
-        capacity: u64,
-    ) -> Result<Arc<EmbeddedCell>, Errno> {
+        let version = from.version.into();
         let daemon = Arc::clone(self);
         self.run(async move {
             #[cfg(not(madsim))]

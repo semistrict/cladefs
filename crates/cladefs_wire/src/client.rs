@@ -112,7 +112,7 @@ impl CellClient {
     pub fn connect_forked_cell(
         socket: impl AsRef<Path>,
         tenant: u64,
-        from: CellVersion,
+        from: CellVersion<impl Into<bucket_cell::pinned::VersionId>>,
         capacity: u64,
     ) -> Result<Self, Error> {
         DaemonConnection::connect(socket)?.open_forked_cell(tenant, from, capacity)
@@ -123,7 +123,7 @@ impl CellClient {
     pub fn connect_forked(
         socket: impl AsRef<Path>,
         cell_dir: impl AsRef<Path>,
-        from: CellVersion,
+        from: CellVersion<impl Into<bucket_cell::pinned::VersionId>>,
         capacity: u64,
     ) -> Result<Self, Error> {
         DaemonConnection::connect(socket)?.open_forked(cell_dir, from, capacity)
