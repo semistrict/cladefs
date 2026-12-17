@@ -212,7 +212,9 @@ impl Settling {
     /// `cell`'s head names `version` no more (given up, its version gone first: its head ended, or
     /// being made still, its giving up not landed, or none); if its host was started again since it
     /// was forked on a disk of its own anew (lost with its host's disk before its protocol was
-    /// done: a host started again on its disk resumes it, board 18522). Otherwise, why not.
+    /// done). Never otherwise: a host started again on its disk resumes the making it kept (board
+    /// 18522), and an opening there finishes a fork whose head is there being made, its version
+    /// named (board 17659). Otherwise, why not.
     async fn excused(
         &self,
         (healed, node): (&Healed<'_>, &madsim::runtime::NodeHandle),
@@ -249,7 +251,17 @@ impl Settling {
             // Given up, its version gone: with its head ended, or before its head was created
             // (the version found gone before the child's head was).
             _ if !named => Ok(format!("{fork}, given up, its version gone: {errno:?}")),
+            // Lost with its host's disk: its directory, which keeps its making and its commits,
+            // gone with it, as the Ordered level allows.
             _ if disk_lost => Ok(format!("{fork}, lost with its host's disk: {errno:?}")),
+            // Being made still, its version named: its making kept in its directory, its head
+            // there, which its host keeps across a start; its next boot resumes it, and an opening
+            // there finishes it, whatever ended its maker (boards 17659, 18522). Stranded
+            // otherwise, for good: no pass gives up a fork whose version is named.
+            Some(head) if !head.deleted() && head.epoch != 0 => Err(format!(
+                "{fork}, its head being made, its version named, did not open ({errno:?}): \
+                 stranded"
+            )),
             Some(_) => Err(format!(
                 "{fork}, did not open ({errno:?}), given up though its version is named"
             )),
