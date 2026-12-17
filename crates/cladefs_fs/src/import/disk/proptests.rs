@@ -876,8 +876,10 @@ fn materialize_layer(model: &mut ModelTree, layer: &GenLayer) -> Vec<u8> {
     }
 
     // Interleave whiteouts before, between, and after concrete entries.
-    // A whiteout that clears a lower non-directory which an entry traverses as a parent MUST
-    // precede that entry so `ensure_dir` does not see ENOTDIR.
+    // Workaround for board 18942: `DiskImporter::apply_layer` applies entries in tar streaming
+    // order rather than running all layer whiteouts before additions, so a whiteout that clears a
+    // lower non-directory which an entry traverses as a parent currently hits `ENOTDIR` in
+    // `ensure_dir` if placed after that entry. Remove this `max_slot` cap once board 18942 lands.
     let mut slots: Vec<Vec<Vec<u8>>> = vec![Vec::new(); concrete.len() + 1];
     for (w, pos_hint) in &layer.whiteouts {
         let mut max_slot = concrete.len();

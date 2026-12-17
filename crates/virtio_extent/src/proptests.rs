@@ -28,15 +28,15 @@ use crate::protocol::{
     VIRTIO_EXTENT_F_DAX, VIRTIO_EXTENT_F_DISK, VIRTIO_EXTENT_F_FREE_MANY, VIRTIO_EXTENT_F_FREEZE,
     VIRTIO_EXTENT_F_GRANT, VIRTIO_EXTENT_F_MAP_MANY, VIRTIO_EXTENT_F_MAP_PREFAULT,
     VIRTIO_EXTENT_F_READ_ONLY, VIRTIO_EXTENT_F_RESIZE, VIRTIO_EXTENT_F_STATS,
-    VIRTIO_EXTENT_F_WRITE_COMMIT, VIRTIO_EXTENT_FREEZE_FROZEN, VIRTIO_EXTENT_MAP_MANY,
-    VIRTIO_EXTENT_MAP_PREFAULT, VIRTIO_EXTENT_MAP_ZEROS, VIRTIO_EXTENT_RESIZED_TOOK,
-    VIRTIO_EXTENT_T_COMMIT, VIRTIO_EXTENT_T_FREE, VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_T_INFO,
-    VIRTIO_EXTENT_T_LAST, VIRTIO_EXTENT_T_MAP, VIRTIO_EXTENT_T_PRIVATE, VIRTIO_EXTENT_T_READ,
-    VIRTIO_EXTENT_T_RESERVE, VIRTIO_EXTENT_T_RESIZED, VIRTIO_EXTENT_T_ROOT, VIRTIO_EXTENT_T_STATS,
-    VIRTIO_EXTENT_T_UNMAP, VIRTIO_EXTENT_T_WRITE, VIRTIO_EXTENT_VERSION,
-    VIRTIO_EXTENT_WRITE_BARRIER, VIRTIO_EXTENT_WRITE_COMMIT, VIRTIO_EXTENT_WRITE_ROOT,
-    VIRTIO_EXTENT_WRITE_UPLOADED, check_acked, check_version, known_flags, ordered_only,
-    write_barriers,
+    VIRTIO_EXTENT_F_WRITE_COMMIT, VIRTIO_EXTENT_FREE_MANY, VIRTIO_EXTENT_FREEZE_FROZEN,
+    VIRTIO_EXTENT_MAP_MANY, VIRTIO_EXTENT_MAP_PREFAULT, VIRTIO_EXTENT_MAP_ZEROS,
+    VIRTIO_EXTENT_RESIZED_TOOK, VIRTIO_EXTENT_T_COMMIT, VIRTIO_EXTENT_T_FREE,
+    VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_T_INFO, VIRTIO_EXTENT_T_LAST, VIRTIO_EXTENT_T_MAP,
+    VIRTIO_EXTENT_T_PRIVATE, VIRTIO_EXTENT_T_READ, VIRTIO_EXTENT_T_RESERVE,
+    VIRTIO_EXTENT_T_RESIZED, VIRTIO_EXTENT_T_ROOT, VIRTIO_EXTENT_T_STATS, VIRTIO_EXTENT_T_UNMAP,
+    VIRTIO_EXTENT_T_WRITE, VIRTIO_EXTENT_VERSION, VIRTIO_EXTENT_WRITE_BARRIER,
+    VIRTIO_EXTENT_WRITE_COMMIT, VIRTIO_EXTENT_WRITE_ROOT, VIRTIO_EXTENT_WRITE_UPLOADED,
+    check_acked, check_version, known_flags, ordered_only, write_barriers,
 };
 use crate::{
     Backend, Buffers, CacheType, Config, ConfigError, DaxWindowError, Guest, GuestBackend,
@@ -59,6 +59,36 @@ const ALL_KNOWN_TYPES: [u32; 13] = [
     VIRTIO_EXTENT_T_STATS,
     VIRTIO_EXTENT_T_RESERVE,
 ];
+
+/// Independent specification of valid guest flag masks per opcode, verified against
+/// `protocol::known_flags` so widening a production mask cannot silently hide reserved bits.
+fn expected_known_flags(req_type: u32) -> u32 {
+    match req_type {
+        VIRTIO_EXTENT_T_WRITE => {
+            VIRTIO_EXTENT_WRITE_BARRIER
+                | VIRTIO_EXTENT_WRITE_COMMIT
+                | VIRTIO_EXTENT_WRITE_UPLOADED
+                | VIRTIO_EXTENT_WRITE_ROOT
+        }
+        VIRTIO_EXTENT_T_FREE => VIRTIO_EXTENT_FREE_MANY,
+        VIRTIO_EXTENT_T_MAP => {
+            VIRTIO_EXTENT_MAP_MANY | VIRTIO_EXTENT_MAP_PREFAULT | VIRTIO_EXTENT_MAP_ZEROS
+        }
+        VIRTIO_EXTENT_T_COMMIT => {
+            VIRTIO_EXTENT_COMMIT_UPLOADED | VIRTIO_EXTENT_COMMIT_ROOT | VIRTIO_EXTENT_COMMIT_DIRTY
+        }
+        VIRTIO_EXTENT_T_RESIZED => VIRTIO_EXTENT_RESIZED_TOOK,
+        VIRTIO_EXTENT_T_FREEZE => VIRTIO_EXTENT_FREEZE_FROZEN,
+        VIRTIO_EXTENT_T_READ
+        | VIRTIO_EXTENT_T_UNMAP
+        | VIRTIO_EXTENT_T_ROOT
+        | VIRTIO_EXTENT_T_INFO
+        | VIRTIO_EXTENT_T_PRIVATE
+        | VIRTIO_EXTENT_T_STATS
+        | VIRTIO_EXTENT_T_RESERVE => 0,
+        other => panic!("unexpected opcode in ALL_KNOWN_TYPES: {other}"),
+    }
+}
 
 /// Edge-heavy `u64` strategy hitting `0`, `1`, page/window alignments, protocol limits ± 1, and
 /// `u64::MAX` neighbours.
@@ -614,8 +644,15 @@ proptest! {
         offered in edge_u64(),
         acked in edge_u64(),
         version in edge_u32(),
-        req_type in edge_u32(),
-        flags in any::<u32>(),
+        req_type in prop_oneof![
+            2 => Just(VIRTIO_EXTENT_T_WRITE),
+            2 => Just(VIRTIO_EXTENT_T_COMMIT),
+            2 => edge_u32(),
+        ],
+        flags in prop_oneof![
+            3 => 0u32..16,
+            1 => any::<u32>(),
+        ],
     ) {
         let id = ExtentIdLe { cell: cell.to_le(), sequence: sequence.to_le() };
         if sequence == u64::MAX {
@@ -702,9 +739,10 @@ proptest! {
             prop_assert_eq!(notices.calls.load(Ordering::Relaxed), 0);
         }
 
-        // For every known request type, any flag bit outside `known_flags(type_)` is refused
-        // with EINVAL before touching backend/notices.
-        let mask = known_flags(req_type).expect("known request type has mask");
+        // For every known request type, compare `known_flags` against the independent mask table
+        // and confirm any flag bit outside it is refused with EINVAL before touching backend/notices.
+        let mask = expected_known_flags(req_type);
+        prop_assert_eq!(known_flags(req_type), Some(mask));
         let unknown_mask = !mask;
         prop_assert_ne!(unknown_mask, 0);
         let forced_bit = if (unknown_mask & (1u32 << unknown_bit)) != 0 {
@@ -753,7 +791,19 @@ proptest! {
         write_flags in 0u32..16,
         commit_flags in 0u32..8,
         map_flags_bits in 0u32..8,
-        entry_flags_raw in any::<u32>(),
+        entry_flags_raw in prop_oneof![
+            3 => (0u32..4).prop_map(|bits| {
+                let mut f = 0u32;
+                if (bits & 1) != 0 {
+                    f |= VIRTIO_EXTENT_MAP_PREFAULT;
+                }
+                if (bits & 2) != 0 {
+                    f |= VIRTIO_EXTENT_MAP_ZEROS;
+                }
+                f
+            }),
+            1 => any::<u32>(),
+        ],
         root_payload in prop::collection::vec(any::<u8>(), 0..24),
         dirty_runs in prop::collection::vec((0u64..16, 1u64..=8), 0..6),
         ordered in any::<bool>(),
