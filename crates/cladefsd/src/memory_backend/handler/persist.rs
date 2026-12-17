@@ -126,8 +126,9 @@ impl Vm {
             )
             .map_err(|err| err.to_string());
         }
-        let _deadline = Deadline::arm(&self.peer, &self.writer, self.persist_deadline)
-            .map_err(|err| format!("a persist's deadline: {err}"))?;
+        let _deadline =
+            Deadline::arm(&self.runtime, &self.peer, &self.writer, self.persist_deadline)
+                .map_err(|err| format!("a persist's deadline: {err}"))?;
         // Pause attached direct commit queues, drain any in-flight cold faults, and drain queued
         // async `Ordered` disk commits before persist-time faults or `keep_private` scan memory or
         // read disk `BlockDevice`s.

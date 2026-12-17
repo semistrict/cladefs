@@ -308,8 +308,15 @@ Omit `[memory].bytes` in `cladefs.toml` to run the unified memory governor:
 
 ### Fixed mode and runtime tenant controls
 
-Setting `[memory].bytes` fixes the extent cache size ungoverned (useful for tests or dedicated
-sizing). In either mode:
+Setting `[memory].bytes` fixes the daemon's caches' memory (useful for tests or dedicated sizing):
+the governor holds the extent cache, the cells' page cache and every other cache it trims within
+it, as within an allowance that never changes, and its tenants' bytes in flight within a quarter of
+it (a 64 MiB payload at least). Past it, a page-in fails (`ENOMEM`) once nothing can be evicted, as
+past a control API limit: a fixed budget never grows, so nothing would come to wait for. The bounds
+of its work that a governed daemon takes from the host's memory are scaled to it
+(`cladefsd::governor::FixedBudget`, board 17698): its uploads to `[bucket].upload_memory`, by
+default `[memory].bytes` itself (64 MiB at least, 512 MiB at most), and its cells' dirty pages to a
+fifth of it (8 MiB at least). In either mode:
 
 - `SetMemoryLimit` / `SetMemoryWeight` bound and weight each tenant's arena and the total cache at
   runtime. Past a tenant's limit, the daemon evicts that tenant's least-recently-used clean pages;
@@ -318,8 +325,9 @@ sizing). In either mode:
 - `ShrinkMemory` evicts pages down to a target immediately.
 - Under cgroup v2, arena `memfd`s are shmem charged to the cgroup of the process that first faults
   each page — `cladefsd`. Give `cladefsd` its own cgroup whose `memory.max` accommodates the extent
-  cache plus its heap (`[bucket].upload_memory`, default 512 MiB, plus open-cell metadata and
-  connection buffers), and limit individual tenants through the control API rather than cgroups.
+  cache plus its heap (`cladefsd_process_anon_budget_bytes`: its uploads' memory, framings,
+  fetches, open-cell metadata and connection buffers), and limit individual tenants through the
+  control API rather than cgroups.
 
 ## The host's disk and JBOD pool
 
@@ -471,13 +479,12 @@ moving a snapshot, pause and capture the VM, then sync each persistent cell as d
 
 Declare a managed directory durable only if its contents survive host loss and can be
 reattached. Set `durable = true` on each such `[[disks]]` entry **before upgrading**
-hosts that already have WAL cells. An explicit legacy `wal_dir` also declares that disk
-durable, and a shared `[wal].dir` declares all disks on that volume durable. A directory
-without any of these settings accepts only Ordered cells, even if it contains an old
-`volume.sb`. WAL cells on it cannot reopen until the configuration is corrected. A disk with a
-legacy `wal/wal.sb`, durable or not, serves only once the ring passes the upgrade check
-described below. A disk that isn't durable still accepts only Ordered cells afterwards. Never
-remove the old ring to bypass that check.
+hosts that already have WAL cells, or set `[disk].shared_volume_dir` to share one durable
+volume across all managed disks on that filesystem. A directory without either setting accepts
+only Ordered cells, even if it contains an old `volume.sb`. WAL cells on it cannot reopen until
+the configuration is corrected. A disk with a legacy `wal/wal.sb`, durable or not, serves only
+once the ring passes the upgrade check described below. A disk that isn't durable still accepts
+only Ordered cells afterwards. Never remove the old ring to bypass that check.
 
 The caller still chooses the cell's level. New WAL cells and forks require a writable
 durable disk with spare space. Without a durable volume the daemon returns `ENOTSUP`.
@@ -506,16 +513,17 @@ headroom = "16GiB"                # free-space headroom reserved by the disk gov
 
 [disk]
 part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off the durable EBS/PVC
-
-[wal]
 # detach_idle_secs = 2            # optional idle detach grace window (unset: keep head.wal attached while open and writable)
 ```
 
-- **Retired ring controls:** `wal.segment_bytes`, `wal.preallocate_segments`, `wal.max_bytes`, and
-  `wal.reserve_bytes` were retired with the POSIX WAL ring and are explicitly rejected at config
-  validation time; govern durable volume space via `[[disks]].cap` and `[[disks]].headroom`.
-  Separate `[wal].dir` or `[[disks]].wal_dir` mounts outside `[[disks]].path` are also rejected at
-  startup because durable payloads live directly in each disk's `cells/` directory.
+- **Removed legacy `[wal]` config:** the `[wal]` section (`dir`, `loss_key_file`,
+  `detach_idle_secs`, and the retired POSIX WAL ring controls `segment_bytes`,
+  `preallocate_segments`, `max_bytes`, `reserve_bytes`) and `[[disks]].wal_dir` were removed and
+  fail immediately at startup; govern durable volume space via `[[disks]].cap` and
+  `[[disks]].headroom`, and configure shared durable roots or idle detach under `[disk]`
+  (`shared_volume_dir`, `detach_idle_secs`). Separate `[disk].shared_volume_dir` mounts outside
+  `[[disks]].path` are rejected at startup because durable payloads live directly in each disk's
+  `cells/` directory.
 - **Persistent identity (`wal_id`) & legacy upgrade:** on first boot, `cladefsd` writes a
   persistent RFC 9562 UUIDv7 into `<disk>/volume.sb` and holds an exclusive `flock` on
   `<disk>/volume.lock` (plus `<disk>/wal/wal.lock` whenever a legacy `wal.sb` is present so older
@@ -561,24 +569,21 @@ part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off
 **Irreversible across all tenants.** Fence the old instance and prevent its volume,
 snapshots and clones from ever being mounted by a writer again. Confirm the UUID against
 the volume inventory. A declaration cannot stop a running writer. Upgrade every host
-before declaring loss. Older builds ignore declarations and must stay fenced.
-
-Provision a dedicated random 32-byte binary key per cluster. Set `[wal].loss_key_file`
-to its protected path on every daemon and on the operator machine. Keep this key for
-the lifetime of the declarations. Never reuse a KMS key. Restrict writes and deletes
-under `lost-wal-volumes/` to the recovery operator and exclude it from lifecycle expiry.
+before declaring loss: older builds either ignore declarations or cannot decode v2 JSON
+declarations and must stay fenced. Restrict writes and deletes under `lost-wal-volumes/`
+to the recovery operator via bucket IAM and exclude it from lifecycle expiry.
 
 ```sh
-cladefsctl --config /etc/cladefs.toml declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"
+cladefsctl declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"
 ```
 
-The command creates one authenticated object at `lost-wal-volumes/<uuid>` in the
+The command creates one immutable JSON object at `lost-wal-volumes/<uuid>` in the
 formatted root bucket. Its first timestamp and optional reason (up to 512 bytes)
 survive retries. No cell scan is needed. A host refuses to start with a declared-lost
 WAL volume. When another host takes an affected cell, the daemon warns, clears
 the matching attachment in the conditional head write and recovers the uploaded
 state. All later local-only commits may be lost. Placement tokens, storage gates
-and WAL eligibility still apply. An unreadable or unauthenticated declaration
+and WAL eligibility still apply. An unreadable or malformed declaration
 never authorizes takeover. This does not change the storage ratchet.
 
 - **Disaster recovery (`--force-drop-wal`):** if a durable volume is permanently destroyed before
