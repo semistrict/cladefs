@@ -1192,3 +1192,318 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
         .await
         .unwrap();
 }
+
+// Crash between live rounds, then corrupt a reused chunk on the second
+// member. The first may be staged but the group must still be undecided.
+#[madsim::test]
+async fn a_restarted_receiver_rechecks_every_member_before_accepting() {
+    use cladefs::cladefsd::control::proto::{
+        AllowCellPreCopyRequest, PreCopyCellHandoverRequest, ReceiveCellHandoverRequest,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let mut plan = CellHandover { tenant: 0, secret: vec![91; 32], cells: Vec::new() };
+    for kind in [CellKind::Disk, CellKind::Sqlite] {
+        let cell = made_cell(&mgr, kind, FsyncLevel::Ordered).await;
+        plan.cells.push(HandoverCell {
+            cell,
+            source_token: 10,
+            target_token: 12,
+            ..Default::default()
+        });
+    }
+    plan.cells.sort_by_key(|c| c.cell);
+    let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
+    mgr.spawn(async move {
+        connect(1).await.allow_cell_pre_copy(grant).await.unwrap();
+    })
+    .await
+    .unwrap();
+    let mut cold = None;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            restart_host(nodes[1].id()).await;
+            nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+            nodes[1]
+                .spawn(async {
+                    serving().await;
+                })
+                .await
+                .unwrap();
+        }
+        let copy = PreCopyCellHandoverRequest {
+            plan: Some(plan.clone()),
+            peer: peer(1).to_string(),
+            max_rounds: 16,
+            stop_below_bytes: u64::MAX,
+        };
+        let stats = mgr
+            .spawn(async move {
+                connect(2).await.pre_copy_cell_handover(copy).await.unwrap().into_inner()
+            })
+            .await
+            .unwrap();
+        assert_eq!((stats.rounds, stats.reused_bytes), (1, 0));
+        assert!(stats.transferred_bytes > 0);
+        assert_eq!(*cold.get_or_insert(stats.transferred_bytes), stats.transferred_bytes);
+    }
+    let tenant = roots[1].join("cells").join(base32_id::Padded(0).to_string());
+    let bad = plan.cells[1].cell;
+    nodes[1]
+        .spawn(async move {
+            host_fs::may_block(|| {
+                let stages: Vec<_> = host_fs::read_dir(&tenant)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".staging-"))
+                    .collect();
+                assert_eq!(stages.len(), 2, "live files from before restart survived");
+                for stage in stages {
+                    if local_cell::host_cell(&stage).unwrap().id == bad {
+                        let store = stage.join(local_cell::DESCRIPTION);
+                        let mut bytes = host_fs::read(&store).unwrap();
+                        bytes[0] ^= 1;
+                        host_fs::write(&store, &bytes).unwrap();
+                    } else {
+                        // Stale files left by an earlier round must disappear.
+                        host_fs::write(stage.join("obsolete"), b"old").unwrap();
+                    }
+                }
+            });
+        })
+        .await
+        .unwrap();
+    let first = CellId { tenant: 0, id: plan.cells[0].cell };
+    let request = mgr
+        .spawn(async move {
+            let digests = connect(1)
+                .await
+                .start_cell_handover(StartCellHandoverRequest {
+                    plan: Some(plan.clone()),
+                    transfer: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .digests;
+            let req =
+                ReceiveCellHandoverRequest { plan: Some(plan), digests, peer: peer(1).to_string() };
+            let err = connect(2).await.receive_cell_handover(req.clone()).await.unwrap_err();
+            assert!(err.message().contains("staged cell differs from source"), "{err}");
+            req
+        })
+        .await
+        .unwrap();
+    let h = head::get(&*bucket, first).await.unwrap().unwrap();
+    assert_eq!(h.transfer.unwrap().decision(), None);
+    let installed = mgr
+        .spawn(async move {
+            connect(2).await.receive_cell_handover(request).await.unwrap().into_inner()
+        })
+        .await
+        .unwrap();
+    assert!(installed.transferred_bytes > 0 && installed.transferred_bytes < cold.unwrap());
+    for id in [first.id, bad] {
+        let h = head::get(&*bucket, CellId { tenant: 0, id }).await.unwrap().unwrap();
+        assert_eq!(h.token, 12);
+        assert!(h.transfer.is_none());
+    }
+}
+
+// Reusing disposable data must meet the same placement and recovery
+// conditions as a fresh hand-over, even after a failed directory removal.
+#[madsim::test]
+async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
+    use cladefs::cladefsd::control::proto::{
+        AllowCellPreCopyRequest, DiskPlacementMode, PreCopyCellHandoverRequest,
+        ReceiveCellHandoverRequest, SetDiskGovernanceRequest,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let plan = CellHandover {
+        tenant: 0,
+        secret: vec![72; 32],
+        cells: vec![HandoverCell {
+            cell,
+            source_token: 10,
+            target_token: 12,
+            ..Default::default()
+        }],
+    };
+    let req = mgr
+        .spawn(async move {
+            let mut src = connect(1).await;
+            src.allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan.clone()) })
+                .await
+                .unwrap();
+            connect(2)
+                .await
+                .pre_copy_cell_handover(PreCopyCellHandoverRequest {
+                    plan: Some(plan.clone()),
+                    peer: peer(1).to_string(),
+                    max_rounds: 1,
+                    stop_below_bytes: 0,
+                })
+                .await
+                .unwrap();
+            let digests = src
+                .start_cell_handover(StartCellHandoverRequest {
+                    plan: Some(plan.clone()),
+                    transfer: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .digests;
+            ReceiveCellHandoverRequest { plan: Some(plan), digests, peer: peer(1).to_string() }
+        })
+        .await
+        .unwrap();
+    let tenant = roots[1].join("cells").join(base32_id::Padded(0).to_string());
+    nodes[1]
+        .spawn(async move {
+            host_fs::may_block(|| {
+                let stage = host_fs::read_dir(&tenant)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(".staging-"))
+                    .unwrap();
+                let bytes = host_fs::read(stage.join(local_cell::DESCRIPTION)).unwrap();
+                host_fs::write(stage.join("store.deleted"), &bytes).unwrap();
+            });
+        })
+        .await
+        .unwrap();
+    let request = mgr
+        .spawn(async move {
+            let mut dst = connect(2).await;
+            for placement in
+                [DiskPlacementMode::DiskPlacementDrain, DiskPlacementMode::DiskPlacementReadWrite]
+            {
+                dst.set_disk_governance(SetDiskGovernanceRequest {
+                    id: "disk-0".into(),
+                    placement: Some(placement as i32),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                let err = dst.receive_cell_handover(req.clone()).await.unwrap_err();
+                if placement == DiskPlacementMode::DiskPlacementReadWrite {
+                    assert!(err.message().contains("reserved control file"), "{err}");
+                } else {
+                    assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+                }
+            }
+            req
+        })
+        .await
+        .unwrap();
+    let h = head::get(&*bucket, CellId { tenant: 0, id: cell }).await.unwrap().unwrap();
+    assert_eq!(h.transfer.unwrap().decision(), None);
+    mgr.spawn(async move {
+        connect(2).await.receive_cell_handover(request).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[madsim::test]
+async fn cancelling_an_unread_stream_releases_the_writer_and_idle_cleanup_retries() {
+    use cladefs::cladefsd::{
+        control::proto::{
+            AllowCellPreCopyRequest, CancelCellPreCopyRequest, PreCopyCellHandoverRequest,
+        },
+        migration::stalled_pre_copy,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let mut plan = CellHandover { tenant: 0, secret: vec![31; 32], cells: vec![] };
+    for kind in [CellKind::Disk, CellKind::Sqlite] {
+        let cell = made_cell(&mgr, kind, FsyncLevel::Ordered).await;
+        plan.cells.push(HandoverCell {
+            cell,
+            source_token: 10,
+            target_token: 12,
+            ..Default::default()
+        });
+    }
+    plan.cells.sort_by_key(|c| c.cell);
+    let live = plan.clone();
+    mgr.spawn(async move {
+        connect(1)
+            .await
+            .allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(live.clone()) })
+            .await
+            .unwrap();
+        connect(2)
+            .await
+            .pre_copy_cell_handover(PreCopyCellHandoverRequest {
+                plan: Some(live),
+                peer: peer(1).to_string(),
+                max_rounds: 1,
+                stop_below_bytes: 0,
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    nodes[0]
+        .spawn(async move {
+            let d = serving().await;
+            let closed = stalled_pre_copy(&d, plan.clone()).await.unwrap();
+            assert!(!closed());
+            let mut c = connect(1).await;
+            madsim::time::timeout(
+                Duration::from_secs(10),
+                c.cancel_cell_pre_copy(CancelCellPreCopyRequest { plan: Some(plan.clone()) }),
+            )
+            .await
+            .expect("cancel waited for the peer to read")
+            .unwrap();
+            assert!(closed(), "revoked reader still holds an idle cell");
+            assert!(stalled_pre_copy(&d, plan.clone()).await.is_err());
+            // An entirely new grant must be able to acquire the same cell.
+            c.allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan.clone()) })
+                .await
+                .unwrap();
+            drop(stalled_pre_copy(&d, plan).await.unwrap());
+        })
+        .await
+        .unwrap();
+    let tenant = roots[1].join("cells").join(base32_id::Padded(0).to_string());
+    let stages = nodes[1]
+        .spawn(async move {
+            host_fs::may_block(|| {
+                host_fs::read_dir(&tenant)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".staging-"))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(stages.len(), 2);
+    let failed = stages[0].clone();
+    let healthy = stages[1].clone();
+    host_fs::faults::kill_disk(nodes[1].id(), &failed);
+    madsim::time::sleep(Duration::from_secs(400)).await;
+    host_fs::faults::revive_disk(nodes[1].id(), &failed);
+    nodes[1]
+        .spawn(async move {
+            assert!(host_fs::aio::exists(&failed).await.unwrap());
+            assert!(!host_fs::aio::exists(&healthy).await.unwrap());
+            madsim::time::sleep(Duration::from_secs(100)).await;
+            assert!(!host_fs::aio::exists(&failed).await.unwrap());
+        })
+        .await
+        .unwrap();
+}

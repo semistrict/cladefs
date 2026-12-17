@@ -190,7 +190,7 @@ pub(crate) async fn start(
     transfer: Vec<u8>,
 ) -> Result<Vec<Vec<u8>>, Status> {
     let p = Plan::decode(req.as_ref())?;
-    pre_copy::revoke(d, &p);
+    pre_copy::revoke(d, &p).await;
     if !transfer.is_empty() {
         #[cfg(any(target_os = "linux", madsim))]
         d.ram_exports().bind_plan(&transfer, p.first.tenant, p.key).map_err(errno)?;
@@ -261,7 +261,7 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let b = daemon_bucket_on(d).map_err(errno)?;
     // Serialize with preparation on the source and staging on the target.
     // Every receive holds its first member until its last rename is durable.
-    pre_copy::revoke(d, &p);
+    pre_copy::revoke(d, &p).await;
     let mut locks = Vec::new();
     for m in &p.cells {
         locks.push(target::taking(d, m.cell).await);
@@ -329,6 +329,13 @@ async fn walk(root: &Path, pass: Pass<'_>) -> Result<Vec<u8>, Status> {
     };
     let mut hash = Sha256::new();
     let live = tx.is_some_and(|(_, have)| have.live);
+    if matches!(pass, Pass::Staged) {
+        for name in [super::MARKER, super::MARKER_STAGED, "store.deleted"] {
+            if aio::exists(root.join(name)).await.map_err(failed)? {
+                return Err(Status::data_loss("reserved control file in staged cell"));
+            }
+        }
+    }
     let (directories, documents) = super::list_cell(root, live).await.map_err(failed)?;
     for dir in directories {
         piece(tx, &mut hash, MigrateFileRequest { path: format!("{dir}/"), ..Default::default() })
@@ -376,14 +383,27 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
     let path = cells::managed_cell_dir(pool(d)?, cell).await.map_err(errno)?;
     let have = Have::decode(&req.have, req.live)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
+    let mut revoked = None;
     let hold = if req.live {
-        let (token, epoch) = pre_copy::authorized(d, cell, &req.secret)?;
-        let h = held(&b, cell).await?.head;
-        if h.token != token || h.epoch != epoch || h.transfer.is_some() || h.deleted() || h.shredded
-        {
-            return Err(stale());
-        }
-        let live = cells::pre_copy_hold(d, &path, cell, token, epoch).await.map_err(errno)?;
+        let (token, epoch, mut stop) = pre_copy::authorized(d, cell, &req.secret)?;
+        let acquire = async {
+            let h = held(&b, cell).await?.head;
+            if h.token != token
+                || h.epoch != epoch
+                || h.transfer.is_some()
+                || h.deleted()
+                || h.shredded
+            {
+                return Err(stale());
+            }
+            cells::pre_copy_hold(d, &path, cell, token, epoch).await.map_err(errno)
+        };
+        let live = tokio::select! {
+            biased;
+            _ = stop.changed() => return Err(stale()),
+            result = acquire => result?,
+        };
+        revoked = Some(stop);
         (Some(live), None)
     } else {
         let closed = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
@@ -396,6 +416,8 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
     let versions = peers::formats_for_host(&d.host);
     let tracked = d.peers_work.track();
     drop(d.spawn(async move {
+        // Drop the cell hold before notifying revoke that the reader is gone.
+        let mut revoked = revoked;
         let (_hold, _tracked) = (hold, tracked);
         let send = async {
             tx.send(Ok(CellTailChunk { versions: Some(versions), ..Default::default() }))
@@ -405,7 +427,12 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
             tx.send(Ok(CellTailChunk { digest, ..Default::default() })).await.map_err(|_| stale())
         };
         let limit = if req.live { Duration::from_secs(300) } else { LIMIT };
-        if let Ok(Err(err)) = tokio::time::timeout(limit, send).await {
+        let result = tokio::select! {
+            biased;
+            _ = async { if let Some(stop) = &mut revoked { stop.changed().await } else { std::future::pending().await } } => return,
+            result = tokio::time::timeout(limit, send) => result,
+        };
+        if let Ok(Err(err)) = result {
             // A cancelled receiver has no one left to notify.
             let _ = tx.try_send(Err(err));
         }
@@ -437,10 +464,14 @@ impl Install {
         let mut selected = None;
         for disk in pool.disks() {
             let candidate = at(disk);
-            if scratch.as_ref().is_some_and(|tmp| tmp.parent() == candidate.path.parent())
-                || aio::exists(&candidate.stage).await.map_err(failed)?
-                || aio::exists(&candidate.path).await.map_err(failed)?
-            {
+            let committed = aio::exists(&candidate.stage).await.map_err(failed)?
+                || aio::exists(&candidate.path).await.map_err(failed)?;
+            let staged =
+                scratch.as_ref().is_some_and(|tmp| tmp.parent() == candidate.path.parent());
+            if staged && !committed && !disk.accepts_new_cells() {
+                return Err(Status::resource_exhausted("live copy disk no longer takes cells"));
+            }
+            if committed || staged {
                 if selected.is_some() {
                     return Err(stale());
                 }
@@ -503,8 +534,11 @@ impl Install {
                 .map_err(|_| Status::deadline_exceeded("staging cell tail"))
                 .and_then(std::convert::identity);
             if result.is_err() {
-                target::drop_staged(d.host.local(), &tmp).await.map_err(failed)?;
-                pre_copy::forget(d, m.cell, p.live).await?;
+                if pre_copy::scratch(d, m.cell, p.live).is_some() {
+                    pre_copy::forget(d, m.cell, p.live).await?;
+                } else {
+                    pre_copy::discard(d, &tmp).await?;
+                }
             }
             counts = result?;
             aio::rename(&tmp, &self.stage).await.map_err(failed)?;
@@ -697,6 +731,9 @@ async fn accept(
         }
     }
     if decision.is_none() {
+        if installs.iter().any(|i| !i.disk.accepts_new_cells()) {
+            return Err(Status::resource_exhausted("hand-over disk no longer takes cells"));
+        }
         handover::publish(&*b, p.first, p.group, Decision::Accept).await.map_err(failed)?;
     }
     #[cfg(madsim)]
@@ -776,4 +813,28 @@ pub(crate) async fn confirmed(
         .await?;
     }
     Ok(())
+}
+
+/// Keep a real peer stream open without consuming its first message.
+/// The one-slot channel must unblock on revocation even if no one reads.
+#[cfg(madsim)]
+pub async fn stalled_pre_copy(
+    d: &Arc<Daemon>,
+    plan: CellHandover,
+) -> Result<impl Fn() -> bool + Send + use<>, Status> {
+    let p = Plan::decode(Some(&plan))?;
+    let stream = read(
+        d,
+        ReadCellTailRequest {
+            live: true,
+            tenant: p.first.tenant,
+            cell: p.first.id,
+            secret: p.live.to_vec(),
+            site: peers::site_on(d).to_owned(),
+            have: vec![],
+        },
+    )
+    .await?
+    .into_inner();
+    Ok(move || stream.is_closed())
 }

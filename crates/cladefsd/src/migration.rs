@@ -2365,6 +2365,8 @@ fn staged(path: &Path) -> PathBuf {
 
 /// The target's side: what its peer server does of a migration to it.
 pub(crate) mod handover;
+#[cfg(madsim)]
+pub use handover::stalled_pre_copy;
 pub(super) mod target;
 
 #[cfg(all(test, not(madsim)))]
