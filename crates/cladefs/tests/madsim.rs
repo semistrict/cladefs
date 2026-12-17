@@ -448,8 +448,24 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
     const AUDITED: Duration = Duration::from_secs(3);
     let (bucket, _) = world();
     let (nodes, _roots) = hosts(2, &bucket);
+    // Host 1 stopped as its fork's protocol begins, after ForkCell's trusted read of the parent,
+    // which no parent mid-take passes, as a paused process stops: the parent is taken meanwhile.
+    // The failpoints are the process's, and madsim numbers every simulation's nodes alike: this
+    // simulation's host 1 alone, by its thread.
+    let stopped: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let (simulation, host1) = (std::thread::current().id(), nodes[0].id());
+    let at = stopped.clone();
+    fail::cfg_callback("version::record", move || {
+        let node = madsim::plugin::node();
+        if std::thread::current().id() != simulation || node != host1 {
+            return;
+        }
+        if !at.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            node_local::pause(node);
+        }
+    })
+    .unwrap();
     let (made, making) = futures::channel::oneshot::channel();
-    let (mid_take, taken_mid_way) = futures::channel::oneshot::channel::<()>();
     let writing = nodes[0].spawn(async move {
         let mut daemon = connect(1).await;
         let base = CreateCellRequest {
@@ -466,14 +482,9 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
         let versioning = MakeVersionRequest { tenant: 0, cell: base, keep_last: 0 };
         let version = daemon.make_version(versioning).await.unwrap().into_inner().version;
         daemon.sync_cell(SyncCellRequest { tenant: 0, cell: base }).await.unwrap();
-        let forking = ForkCellRequest { tenant: 0, cell: base, version, ..Default::default() };
-        // A first fork, its making done, so that the version is kept open here, read trusted once,
-        // which no read of a parent mid-take is.
-        let first = daemon.fork_cell(forking.clone()).await.unwrap().into_inner().cell;
-        daemon.sync_cell(SyncCellRequest { tenant: 0, cell: first }).await.unwrap();
         made.send((base, version)).unwrap();
-        taken_mid_way.await.unwrap();
-        // The fork under test: told made, its making waiting the parent's take out.
+        // Told made, its making waiting the parent's take out.
+        let forking = ForkCellRequest { tenant: 0, cell: base, version, ..Default::default() };
         let child = daemon.fork_cell(forking).await.unwrap().into_inner().cell;
         let forked = guest().await;
         forked.open_cell(cladefs::CellId { tenant: 0, id: child }).await.unwrap();
@@ -485,6 +496,9 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
         child
     });
     let (base, version) = making.await.unwrap();
+    while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
     // The parent claimed by a taker that dies before its first state: mid-take for good, until
     // another host's take completes it.
     let id = |id| bucket_cell::layout::CellId { tenant: 0, id };
@@ -505,7 +519,8 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
         require_ordered_lineage: false,
     };
     bucket_cell::head::take(&*bucket, id(base), found, &taking).await.unwrap();
-    mid_take.send(()).unwrap();
+    fail::remove("version::record");
+    node_local::resume(host1);
     let child = writing.await.unwrap();
     let head_of = |cell| {
         let bucket = bucket.clone();
@@ -528,10 +543,12 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
     let losses = host_fs::losses(nodes[0].id());
     restart_host(nodes[0].id()).await;
     // The parent's take completed by another host: the resumed making goes on.
-    if let Err(lost) = try_take(2, base, token + 1).await {
+    if let Err(lost) = manager().spawn(try_take(2, base, token + 1)).await.unwrap() {
         panic!("taking the base {base} onto host 2: {lost}");
     }
-    let read = nodes[0].spawn(async move {
+    // Host 1 as started again: the handle of its run before spawns into none.
+    let restarted = madsim::runtime::Handle::current().get_node(host1).unwrap();
+    let read = restarted.spawn(async move {
         let reader = guest().await;
         reader.open_cell(cladefs::CellId { tenant: 0, id: child }).await?;
         let inherited = reader.read(cladefs::ExtentId { cell: base, sequence: 1 }, 0, 4096).await?;
@@ -541,7 +558,8 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
     match read.await.unwrap() {
         Ok((inherited, own)) => {
             assert_eq!(inherited, block_of(0, 0), "the fork {child} of version {version}");
-            assert_eq!(own, block_of(1, 1), "the fork {child}'s own block, committed before the drain");
+            let committed = "the fork's own block, committed before the drain";
+            assert_eq!(own, block_of(1, 1), "{child}: {committed}");
         }
         Err(errno) => panic!(
             "the fork {child} of version {version}, told made, its making left to the next boot \
