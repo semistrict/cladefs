@@ -404,7 +404,7 @@ mod tests {
                         );
                         prop_assert_eq!(
                             crashed.data_ranges(inode, data.len() as u64).unwrap(),
-                            track.durable_ranges,
+                            track.durable_ranges.as_slice(),
                             "synced file {:?} data_ranges changed after crash",
                             name
                         );
