@@ -508,7 +508,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let uds_src = uds("daxdisk-mig", "src");
             let listen_src = listen(&uds_src, MIG_PORT)?;
             let mem_src = memory_socket("src");
-            let _src_mem = serve_forked_memory(&src_sock, v1, &mem_src)?;
+            let src_mem = serve_forked_memory(&src_sock, v1, &mem_src)?;
             let mut src_fc = Firecracker::spawn(dir, "src", &Vm::api_socket("src"), None, &[])?;
             src_fc.request(
                 "PUT",
@@ -549,6 +549,39 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
             // 3. Test `for_migration` Diff snapshot + abort-safe `Released` -> `Open` + resume.
             src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+            // A post-copy cutover must not persist RAM. Abandon it and take a Diff
+            // against the original base below. The destination needs the dirty pages
+            // from before this cutover as well as the writes after the abort.
+            if cfg!(target_os = "linux") {
+                let state = dir.join("post-copy.state");
+                let request = serde_json::json!({
+                    "snapshot_type": "Full",
+                    "snapshot_path": state,
+                    "for_migration": true,
+                    "post_copy": true,
+                });
+                for (key, value) in [
+                    ("for_migration", serde_json::json!(false)),
+                    ("snapshot_type", serde_json::json!("Diff")),
+                    ("mem_file_path", serde_json::json!(dir.join("unexpected.mem"))),
+                ] {
+                    let mut invalid = request.clone();
+                    invalid[key] = value;
+                    let err = src_fc.request("PUT", "/snapshot/create", &invalid).unwrap_err();
+                    ensure!(err.to_string().contains("Post-copy requires"), "{err:#}");
+                    ensure!(!state.try_exists()?, "invalid post-copy wrote VM state");
+                }
+                src_fc.request("PUT", "/snapshot/create", &request)?;
+                ensure!(state.metadata()?.len() > 0, "missing post-copy VM state");
+                let memory = src_ctrl.call(async |c| {
+                    c.list_versions(ListVersionsRequest {
+                        tenant: src_mem.tenant,
+                        cell: src_mem.id,
+                    })
+                    .await
+                })?;
+                ensure!(memory.versions.is_empty(), "post-copy created a RAM version");
+            }
             let diff1 = dir.join("diff1.mem");
             src_fc.request(
                 "PUT",
