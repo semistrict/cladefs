@@ -164,10 +164,6 @@ struct Inner {
     sparse_denom: u64,
     /// Maximum cached radix-tree nodes retained in `pages`, restored across `abort_staged`.
     max_cached_nodes: usize,
-    /// Minimum block-device format version (`2` or `3`) allowed for future root/node writes:
-    /// initialized from the committed root on recovery so an image that already wrote v3 metadata
-    /// can never downgrade its root header back to v2 (review 453 #2894).
-    min_write_version: u32,
 }
 
 impl Inner {
@@ -493,13 +489,6 @@ enum CommitPayload<'a> {
     Journal { plan: &'a crate::pages::JournalPlan },
 }
 
-/// Block-device format version to write on `device` according to its bucket's storage ratchet.
-/// Devices that do not expose a bucket ratchet fall back conservatively to `OLDEST_STORAGE` (v2).
-fn format_version(device: &dyn Device) -> u32 {
-    let storage = device.storage_version().unwrap_or(formats::gates::OLDEST_STORAGE);
-    format::format_for_storage(storage)
-}
-
 /// The sequence numbers between `minted` and `next` a crash may have left extents at: all of them,
 /// or the first and last [`MAX_ORPHANS_SOUGHT`], as minting starts past a floor that may be far
 /// past `minted`.
@@ -656,7 +645,6 @@ impl BlockDevice {
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
-            min_write_version: 2,
         })
     }
 
@@ -665,7 +653,7 @@ impl BlockDevice {
     async fn recover(device: &dyn Device) -> Result<(Inner, ReclaimState), Error> {
         let block_size = device.block_size() as usize;
         format::check_block_size(block_size)?;
-        let decoded = Root::decode_with_version(&device.root().await.context("reading the root")?)?;
+        let decoded = Root::decode(&device.root().await.context("reading the root")?)?;
         let next = device.next_sequence().await?;
         let floor = device.sequence_floor().await?;
         let mut inner = Inner {
@@ -680,26 +668,14 @@ impl BlockDevice {
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
-            min_write_version: 2,
         };
         let mut reclaim = ReclaimState::default();
-        let Some((root_version, root)) = decoded else {
-            let version = format_version(device);
-            inner.min_write_version = version;
+        let Some(root) = decoded else {
             let made = Root { minted: inner.mint, ..Root::default() };
-            let encoded = made.encode_as(version)?;
+            let encoded = made.encode_checked()?;
             device.commit_root(&encoded).await.context("making the block device")?;
             return Ok((inner, reclaim));
         };
-        if let Some(storage) = device.storage_version() {
-            let allowed = format::format_for_storage(storage);
-            ensure!(
-                root_version <= allowed,
-                "block device root format v{root_version} exceeds bucket storage gate {storage} \
-                 (allows v{allowed})"
-            );
-        }
-        inner.min_write_version = root_version;
         inner.mint = inner.mint.max(root.minted);
         ensure!(inner.mint < u64::MAX, "extent sequence space exhausted");
         let cell = device.cell();
@@ -1831,8 +1807,7 @@ impl BlockDevice {
         };
         let (cell, mut next) = (device.cell(), inner.mint);
         let mint = || mint_extent(cell, &mut next);
-        let version = format_version(device).max(inner.min_write_version);
-        let plan = inner.pages.plan(device, mint, self.options.max_extent_blocks, version).await?;
+        let plan = inner.pages.plan(device, mint, self.options.max_extent_blocks).await?;
         if !device.supports_exact_orphan_scan() {
             ensure!(
                 next.saturating_sub(base_minted) <= MAX_STAGED_SPAN,
@@ -2034,22 +2009,17 @@ impl BlockDevice {
             return Ok(false);
         }
         let device = &**self.device;
-        let version = format_version(device).max(inner.min_write_version);
         let t_plan = crate::Timer::start();
         let mut applied_journal = false;
-        if !changed
-            && inner.staged.is_none()
-            && (version >= 3 || inner.pages.journal_entries().is_empty())
-        {
+        if !changed && inner.staged.is_none() {
             // Capacity-only commit on an otherwise clean device: preserve both the committed
             // radix tree and any committed delta journal without writing new extents (review 452
             // #2892).
-            let empty = inner.pages.empty_plan(version);
+            let empty = inner.pages.empty_plan();
             inner.flush_stats.flushes += 1;
             self.commit_root_inner_async(
                 inner,
                 &[],
-                version,
                 CommitPayload::Tree { plan: &empty, capacity, preserve_journal: true },
                 None,
             )
@@ -2058,22 +2028,20 @@ impl BlockDevice {
             if let Some(cb) = on_durable.take() {
                 cb();
             }
-            inner.min_write_version = inner.min_write_version.max(version);
             applied_journal = true;
         } else if changed && inner.staged.is_none() && capacity.is_none() {
             let (cell, mut next) = (device.cell(), inner.mint);
             let mint = || mint_extent(cell, &mut next);
-            let jplan = inner.pages.plan_journal(mint, self.options.max_extent_blocks, version);
+            let jplan = inner.pages.plan_journal(mint, self.options.max_extent_blocks);
             inner.mint = next;
             if let Some(jplan) = jplan? {
                 let plan_ns = t_plan.elapsed_ns();
                 inner.flush_stats.flushes += 1;
                 inner.flush_stats.journal_flushes += 1;
                 inner.flush_stats.plan_rest_ns += plan_ns;
-                self.commit_journal_root_async(inner, &jplan, version, on_durable.take())
+                self.commit_journal_root_async(inner, &jplan, on_durable.take())
                     .await
                     .context("flushing the block device")?;
-                inner.min_write_version = inner.min_write_version.max(version);
                 let t_apply = crate::Timer::start();
                 inner.pages.apply_journal(jplan);
                 self.tree_epoch.fetch_add(1, Ordering::Release);
@@ -2085,13 +2053,12 @@ impl BlockDevice {
             let mut plan = if changed || !inner.pages.journal_entries().is_empty() {
                 let (cell, mut next) = (device.cell(), inner.mint);
                 let mint = || mint_extent(cell, &mut next);
-                let plan =
-                    inner.pages.plan(device, mint, self.options.max_extent_blocks, version).await;
+                let plan = inner.pages.plan(device, mint, self.options.max_extent_blocks).await;
                 // What it minted is spent, whatever came of it.
                 inner.mint = next;
                 plan?
             } else {
-                inner.pages.empty_plan(version)
+                inner.pages.empty_plan()
             };
             let plan_ns = t_plan.elapsed_ns();
             inner.flush_stats.flushes += 1;
@@ -2103,14 +2070,13 @@ impl BlockDevice {
                 plan.dead.extend(staged.dead.iter().copied());
             }
             if let Err(err) = self
-                .commit_root_async(inner, &plan, version, capacity, on_durable.take())
+                .commit_root_async(inner, &plan, capacity, on_durable.take())
                 .await
                 .context("flushing the block device")
             {
                 inner.staged = staged;
                 return Err(err);
             }
-            inner.min_write_version = inner.min_write_version.max(version);
             if changed || !inner.pages.journal_entries().is_empty() {
                 let t_apply = crate::Timer::start();
                 inner.pages.apply(plan);
@@ -2179,14 +2145,12 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         plan: &Plan,
-        version: u32,
         capacity: Option<u64>,
         on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         self.commit_root_inner_async(
             inner,
             &plan.dead,
-            version,
             CommitPayload::Tree { plan, capacity, preserve_journal: false },
             on_durable,
         )
@@ -2198,13 +2162,11 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         jplan: &crate::pages::JournalPlan,
-        version: u32,
         on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         self.commit_root_inner_async(
             inner,
             &jplan.dead,
-            version,
             CommitPayload::Journal { plan: jplan },
             on_durable,
         )
@@ -2215,7 +2177,6 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         plan_dead: &[ExtentId],
-        version: u32,
         payload: CommitPayload<'_>,
         on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
@@ -2286,7 +2247,7 @@ impl BlockDevice {
                     Some(&plan.entry),
                 ),
             };
-            match Root::encode_parts_as(
+            match Root::encode_parts(
                 inner.mint,
                 dying_slice,
                 dying_list,
@@ -2294,7 +2255,6 @@ impl BlockDevice {
                 journal,
                 skip_mask,
                 extra_journal,
-                version,
             ) {
                 Ok(encoded) => encoded,
                 Err(error) => {

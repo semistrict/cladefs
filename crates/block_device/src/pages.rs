@@ -75,15 +75,9 @@ struct Node {
 }
 
 impl Node {
-    fn empty(
-        block_size: usize,
-        level: u32,
-        index: u64,
-        version: u32,
-        pool: &mut Vec<Box<[u8]>>,
-    ) -> Self {
+    fn empty(block_size: usize, level: u32, index: u64, pool: &mut Vec<Box<[u8]>>) -> Self {
         let mut block = pool.pop().unwrap_or_else(|| vec![0; block_size].into_boxed_slice());
-        format::init_node_block_as(&mut block, level, index, version);
+        format::init_node_block(&mut block, level, index);
         Self { block, live: 0 }
     }
 
@@ -359,7 +353,7 @@ impl NodeLevel {
     }
 
     fn empty(self, index: u64) -> Node {
-        Node::empty(self.block_size, self.level, index, format::FORMAT.oldest, &mut Vec::new())
+        Node::empty(self.block_size, self.level, index, &mut Vec::new())
     }
 }
 
@@ -1576,7 +1570,7 @@ impl Pages {
 
     /// A plan writing no new extents that commits the current tree root as-is: used by
     /// `BlockDevice::flush` when all changes were already written via `BlockDevice::stage`.
-    pub fn empty_plan(&self, format_version: u32) -> Plan {
+    pub fn empty_plan(&self) -> Plan {
         Plan {
             data: Vec::new(),
             owners: Vec::new(),
@@ -1591,7 +1585,6 @@ impl Pages {
             promoted_owners: Vec::new(),
             plan_sparse_ns: 0,
             sparse_chunks: 0,
-            format_version,
         }
     }
 
@@ -2384,19 +2377,17 @@ impl Pages {
     }
 
     /// Attempts to plan a small, in-place commit as a single delta-journal extent without touching
-    /// the radix tree (block device format v3, storage ratchet >= 4).
+    /// the radix tree (block device format v3).
     ///
-    /// Returns `Ok(None)` without minting any extent if the commit is ineligible (format < 3,
-    /// resize/cut, discards, too many dirty blocks or disjoint runs, or exceeding the v3 Root
-    /// journal budget), in which case the caller falls back to [`Pages::plan`] to checkpoint.
+    /// Returns `Ok(None)` without minting any extent if the commit is ineligible (resize/cut,
+    /// discards, too many dirty blocks or disjoint runs, or exceeding the v3 Root journal budget),
+    /// in which case the caller falls back to [`Pages::plan`] to checkpoint.
     pub fn plan_journal(
         &mut self,
         mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
-        format_version: u32,
     ) -> Result<Option<JournalPlan>, Error> {
-        if format_version < 3
-            || self.size != self.committed.size
+        if self.size != self.committed.size
             || self.cut < self.tree.counts[0]
             || !self.holes.is_empty()
             || self.dirty.is_empty()
@@ -2512,12 +2503,7 @@ impl Pages {
             }
             if let Some(ob) = owner_len {
                 data.reserve(ob);
-                format::encode_chunk_owners_into(
-                    self.dirty.keys().copied(),
-                    bs,
-                    format_version,
-                    &mut data,
-                );
+                format::encode_chunk_owners_into(self.dirty.keys().copied(), bs, &mut data);
             }
         } else {
             data.reserve(total_bytes);
@@ -2528,12 +2514,7 @@ impl Pages {
                 data.extend_from_slice(&self.dirty_buf[off..off + bs]);
             }
             if has_owners {
-                format::encode_chunk_owners_into(
-                    self.dirty.keys().copied(),
-                    bs,
-                    format_version,
-                    &mut data,
-                );
+                format::encode_chunk_owners_into(self.dirty.keys().copied(), bs, &mut data);
             }
         }
         Ok(Some(JournalPlan {
@@ -2640,7 +2621,6 @@ impl Pages {
         device: &dyn Device,
         mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
-        format_version: u32,
     ) -> Result<Plan, Error> {
         let (block_size, fanout) = (self.block_size(), self.tree.fanout);
         let n = chunks(self.size, block_size);
@@ -2672,8 +2652,7 @@ impl Pages {
             promoted_chunks,
             &rewritten_chunks,
         )?;
-        let Rebuilt { nodes, top } =
-            self.rebuild(&shape, &mut scratch, &mut mint, &mut layout, format_version)?;
+        let Rebuilt { nodes, top } = self.rebuild(&shape, &mut scratch, &mut mint, &mut layout)?;
         let Layout { data, owners, extents, changed_ranges, .. } = layout;
         let counts = shape.counts;
         scratch.clear_and_trim();
@@ -2693,7 +2672,6 @@ impl Pages {
             promoted_owners,
             plan_sparse_ns,
             sparse_chunks,
-            format_version,
         })
     }
 
@@ -3379,7 +3357,6 @@ impl Pages {
         scratch: &mut PlanScratch,
         mint: &mut impl FnMut() -> Result<ExtentId, Error>,
         layout: &mut Layout,
-        format_version: u32,
     ) -> Result<Rebuilt, Error> {
         let (block_size, fanout) = (self.block_size(), self.tree.fanout);
         let (height, old_height) = (shape.height, shape.old_height);
@@ -3435,7 +3412,7 @@ impl Pages {
                 Some((_, existing)) if shape.contained((level, index)) => {
                     existing.clone_pooled(node_pool)
                 }
-                _ => Node::empty(block_size, level, index, format_version, node_pool),
+                _ => Node::empty(block_size, level, index, node_pool),
             };
             if child_count < fanout as usize {
                 node.clear_range(child_count..fanout as usize);
@@ -3533,7 +3510,7 @@ impl Pages {
             for &(slot, child_pos) in &scratch.patches[patch_range] {
                 node.set(slot, Some(node_ref(child_pos)));
             }
-            format::set_node_version(&mut node.block, format_version);
+            format::stamp_node_version(&mut node.block);
             data.extend_from_slice(&node.block);
             owners.push(Owner::new(level, index));
             nodes.push(((level, index), Some(node)));
@@ -4431,8 +4408,6 @@ pub(crate) struct Plan {
     pub plan_sparse_ns: u64,
     /// Number of live chunks rewritten from sparse extents during planning.
     pub sparse_chunks: u64,
-    /// Block device format version to stamp on written owner trailers.
-    format_version: u32,
 }
 
 impl Plan {
@@ -4480,7 +4455,7 @@ impl Plan {
                 let data = &self.data[first * block_size..][..blocks * block_size];
                 let owners = &self.owners[first..first + blocks];
                 first += blocks;
-                (extent, data, format::encode_owners_as(owners, block_size, self.format_version))
+                (extent, data, format::encode_owners(owners, block_size))
             })
             .collect();
         let writes: Vec<(usize, Range<usize>)> = (extents.iter().enumerate())
