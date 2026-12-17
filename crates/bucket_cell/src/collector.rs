@@ -1900,9 +1900,11 @@ async fn has_references(bucket: &impl Bucket, child: CellId) -> Result<bool, Err
 /// reaching it at any time shows it (a listing of the references whole would not: the clone's
 /// behind its cursor, the version's ahead, retired).
 async fn referenced(bucket: &impl Bucket, cell: CellId) -> Result<BTreeSet<(CellId, u64)>, Error> {
-    let listed = bucket::list_delimited(bucket, &layout::references(cell)).await?.prefixes;
-    let ats = listed.iter().filter_map(|at| layout::referenced_at(cell, at));
-    Ok(ats.map(|at| (cell, at)).collect())
+    let listed = crate::refs::list(bucket, cell).await?;
+    if let Some(unrecognized) = listed.unrecognized {
+        return Err(Error::Lost(format!("unrecognized reference entry {unrecognized}")));
+    }
+    Ok(listed.ats.into_iter().map(|at| (cell, at)).collect())
 }
 
 /// Maximum simulated hold injected under BUGGIFY to widen collector/reader-pin race windows
