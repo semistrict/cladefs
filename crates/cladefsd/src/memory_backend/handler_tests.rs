@@ -853,7 +853,7 @@ fn diff_disk_chunk_reports_exact_offsets_byte_samples_and_caps_samples() {
 /// finished while the watch was waiting to run must be left alone.
 #[tokio::test(start_paused = true)]
 async fn persist_deadline_counts_queue_time_and_spares_a_finished_vm() {
-    let runtime = crate::run::Runtime::current();
+    let runtime = tokio::runtime::Handle::current();
     let limit = Duration::from_secs(60);
     let (done, mut events) = async_mpsc::unbounded_channel();
     let watch = |vm| {

@@ -879,7 +879,7 @@ struct Deadline {
 
 impl Deadline {
     fn arm(
-        runtime: &crate::run::Runtime,
+        runtime: &tokio::runtime::Handle,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] peer: &Peer,
         writer: &Arc<Mutex<UnixStream>>,
         deadline: Duration,
@@ -899,7 +899,7 @@ impl Deadline {
     }
 
     fn watch(
-        runtime: &crate::run::Runtime,
+        runtime: &tokio::runtime::Handle,
         deadline: Duration,
         expire: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<Self> {
