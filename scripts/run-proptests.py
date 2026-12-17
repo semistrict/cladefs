@@ -40,8 +40,14 @@ TEST_FN_RE = re.compile(
 RULE_START_RE = re.compile(r"\b(?:cladefs_)?rust_test\s*\(")
 ATTR_NAME_RE = re.compile(r'\bname\s*=\s*"([^"]+)"')
 ATTR_ISOLATED_RE = re.compile(r"\b(?:isolated|hvf_entitlement)\s*=\s*True\b")
-ATTR_SRCS_RE = re.compile(r"\bsrcs\s*=\s*\[([^\]]*)\]", re.DOTALL)
+ATTR_SRCS_ASSIGN_RE = re.compile(r"\bsrcs\s*=")
+GLOB_CALL_RE = re.compile(r"\bglob\s*\(")
 STRING_LIT_RE = re.compile(r'"([^"]+)"')
+UNEXPANDED_MAKE_VAR_RE = re.compile(r"\$\([^)]+\)")
+LIBTEST_RESULT_RE = re.compile(
+    r"^test result:\s+(\w+)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;",
+    re.MULTILINE,
+)
 
 
 def strip_rust_comments_and_strings(text: str) -> str:
@@ -93,7 +99,6 @@ def strip_rust_comments_and_strings(text: str) -> str:
                 hashes += 1
                 j += 1
             if j < n and text[j] == '"':
-                # Only treat as raw string if not preceded by an identifier character.
                 prev = text[start - 1] if start > 0 else ""
                 if not (prev.isalnum() or prev == "_"):
                     out.append(" " * (j - start + 1))
@@ -135,7 +140,6 @@ def strip_rust_comments_and_strings(text: str) -> str:
             start = i
             j = i + (2 if ch == "b" else 1)
             if j < n and text[j] == "\\":
-                # Escaped char literal: '\x7f', '\u{...}', '\'', etc.
                 k = j + 2
                 while k < n and text[k] not in ("'", "\n") and k - j <= 10:
                     k += 1
@@ -210,8 +214,8 @@ def extract_proptest_fns(source: str) -> set[str]:
     return found - EXCLUDED_TESTS
 
 
-def strip_starlark_comments_and_strings(text: str) -> str:
-    """Replace Starlark `#` comments and quoted strings with spaces, preserving offsets."""
+def _scan_starlark(text: str, blank_strings: bool) -> str:
+    """Replace Starlark `#` comments (and optionally quoted strings) with spaces, keeping offsets."""
     out = []
     i = 0
     n = len(text)
@@ -226,18 +230,24 @@ def strip_starlark_comments_and_strings(text: str) -> str:
             quote = ch
             triple = text[i : i + 3] == quote * 3
             delim = quote * 3 if triple else quote
-            out.append(" " * len(delim))
+            out.append(" " * len(delim) if blank_strings else delim)
             i += len(delim)
             while i < n:
                 if not triple and text[i] == "\\" and i + 1 < n:
-                    out.append("\n" if text[i + 1] == "\n" else "  ")
+                    if blank_strings:
+                        out.append("\n" if text[i + 1] == "\n" else "  ")
+                    else:
+                        out.append(text[i : i + 2])
                     i += 2
                 elif text.startswith(delim, i):
-                    out.append(" " * len(delim))
+                    out.append(" " * len(delim) if blank_strings else delim)
                     i += len(delim)
                     break
                 else:
-                    out.append("\n" if text[i] == "\n" else " ")
+                    if blank_strings:
+                        out.append("\n" if text[i] == "\n" else " ")
+                    else:
+                        out.append(text[i])
                     i += 1
             continue
         out.append(ch)
@@ -245,28 +255,117 @@ def strip_starlark_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
+def _split_top_level_args(code: str, no_strings: str) -> list[tuple[int, int]]:
+    """Split a Starlark call body into `(start, end)` spans of top-level comma-separated args."""
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(no_strings):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            spans.append((start, idx))
+            start = idx + 1
+    if start < len(code):
+        spans.append((start, len(code)))
+    return spans
+
+
+def _parse_srcs_expr(expr: str, expr_no_strings: str) -> tuple[list[str], list[str]]:
+    """Extract literal paths and glob patterns from a Starlark `srcs = ...` expression."""
+    literals: list[str] = []
+    globs: list[str] = []
+    glob_ranges: list[tuple[int, int]] = []
+    for m in GLOB_CALL_RE.finditer(expr_no_strings):
+        open_pos = m.end() - 1
+        close_pos = find_matching_delim(expr_no_strings, open_pos, "(", ")")
+        glob_ranges.append((m.start(), close_pos + 1))
+        inner_code = expr[open_pos + 1 : close_pos]
+        inner_no_str = expr_no_strings[open_pos + 1 : close_pos]
+        # First positional argument to `glob([...], exclude = ...)` is the include list.
+        args = _split_top_level_args(inner_code, inner_no_str)
+        if args:
+            first_start, first_end = args[0]
+            globs.extend(STRING_LIT_RE.findall(inner_code[first_start:first_end]))
+
+    for lit_m in STRING_LIT_RE.finditer(expr):
+        if any(start <= lit_m.start() < end for start, end in glob_ranges):
+            continue
+        literals.append(lit_m.group(1))
+    return literals, globs
+
+
 def parse_build_bazel_tests(build_text: str) -> list[dict[str, object]]:
     """Parse `(cladefs_)?rust_test(...)` invocations in a crate's BUILD.bazel."""
     rules = []
-    cleaned = strip_starlark_comments_and_strings(build_text)
-    for match in RULE_START_RE.finditer(cleaned):
+    no_comments = _scan_starlark(build_text, blank_strings=False)
+    no_strings = _scan_starlark(build_text, blank_strings=True)
+
+    for match in RULE_START_RE.finditer(no_strings):
         open_pos = match.end() - 1
-        close_pos = find_matching_delim(cleaned, open_pos, "(", ")")
-        raw_block = build_text[open_pos + 1 : close_pos]
-        name_m = ATTR_NAME_RE.search(raw_block)
-        if not name_m:
-            continue
-        name = name_m.group(1)
-        isolated = bool(ATTR_ISOLATED_RE.search(raw_block))
+        close_pos = find_matching_delim(no_strings, open_pos, "(", ")")
+        body_code = no_comments[open_pos + 1 : close_pos]
+        body_no_str = no_strings[open_pos + 1 : close_pos]
+
+        name = None
+        isolated = False
         srcs: list[str] = []
-        srcs_m = ATTR_SRCS_RE.search(raw_block)
-        if srcs_m:
-            srcs = STRING_LIT_RE.findall(srcs_m.group(1))
-        rules.append({"name": name, "isolated": isolated, "srcs": srcs})
+        src_globs: list[str] = []
+
+        for arg_start, arg_end in _split_top_level_args(body_code, body_no_str):
+            arg_code = body_code[arg_start:arg_end]
+            arg_no_str = body_no_str[arg_start:arg_end]
+
+            # Match attribute keywords only against comment-free, string-free Starlark.
+            if re.match(r"^\s*name\s*=", arg_no_str):
+                name_m = ATTR_NAME_RE.search(arg_code)
+                if name_m:
+                    name = name_m.group(1)
+            elif re.match(r"^\s*(?:isolated|hvf_entitlement)\s*=", arg_no_str):
+                if ATTR_ISOLATED_RE.search(arg_no_str):
+                    isolated = True
+            elif re.match(r"^\s*srcs\s*=", arg_no_str):
+                eq = arg_no_str.find("=")
+                lits, globs = _parse_srcs_expr(arg_code[eq + 1 :], arg_no_str[eq + 1 :])
+                srcs.extend(lits)
+                src_globs.extend(globs)
+
+        if name is None:
+            continue
+        rules.append({"name": name, "isolated": isolated, "srcs": srcs, "src_globs": src_globs})
     return rules
 
 
-def resolve_bazel_target(crate_dir: Path, rel_path: Path, rules: list[dict[str, object]]) -> str | None:
+def _glob_matches_rel(rel_posix: str, pattern: str) -> bool:
+    """Match a crate-relative POSIX path against a Bazel `glob` pattern (including `**`)."""
+    regex_parts = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern.startswith("**/", i):
+            regex_parts.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            regex_parts.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            regex_parts.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            regex_parts.append("[^/]")
+            i += 1
+        else:
+            regex_parts.append(re.escape(pattern[i]))
+            i += 1
+    regex_parts.append("$")
+    return bool(re.match("".join(regex_parts), rel_posix))
+
+
+def resolve_bazel_target(
+    crate_dir: Path, rel_path: Path, rules: list[dict[str, object]]
+) -> str | None:
     """Resolve a Rust source file inside `crate_dir` to its Bazel test binary label."""
     crate_name = crate_dir.name
     rel_posix = rel_path.as_posix()
@@ -274,7 +373,9 @@ def resolve_bazel_target(crate_dir: Path, rel_path: Path, rules: list[dict[str, 
     chosen = None
     if rel_posix.startswith("tests/"):
         for rule in rules:
-            if rel_posix in rule["srcs"]:
+            if rel_posix in rule["srcs"] or any(
+                _glob_matches_rel(rel_posix, pat) for pat in rule["src_globs"]
+            ):
                 chosen = rule
                 break
     else:
@@ -285,8 +386,10 @@ def resolve_bazel_target(crate_dir: Path, rel_path: Path, rules: list[dict[str, 
                 break
         if chosen is None:
             for rule in rules:
-                if not rule["srcs"] and not str(rule["name"]).endswith(
-                    ("_shuttle_test", "_loom_test", "_fuzz_test")
+                if (
+                    not rule["srcs"]
+                    and not rule["src_globs"]
+                    and not str(rule["name"]).endswith(("_shuttle_test", "_loom_test", "_fuzz_test"))
                 ):
                     chosen = rule
                     break
@@ -297,20 +400,21 @@ def resolve_bazel_target(crate_dir: Path, rel_path: Path, rules: list[dict[str, 
     return f"//crates/{crate_name}:{target_name}"
 
 
-def discover(root: Path = ROOT) -> dict[str, list[str]]:
-    """Discover `{bazel_target: sorted_test_fn_names}` across `root/crates`."""
+def discover(root: Path = ROOT) -> tuple[dict[str, list[str]], list[tuple[str, list[str]]]]:
+    """Discover `({bazel_target: sorted_fns}, [(unresolved_rel_path, sorted_fns)])` across crates."""
     crates_dir = root / "crates"
     discovered: dict[str, set[str]] = {}
+    unresolved: list[tuple[str, list[str]]] = []
     if not crates_dir.is_dir():
-        return {}
+        return {}, []
 
     for crate_dir in sorted(p for p in crates_dir.iterdir() if p.is_dir()):
         build_file = crate_dir / "BUILD.bazel"
-        if not build_file.is_file():
-            continue
-        rules = parse_build_bazel_tests(build_file.read_text(encoding="utf-8"))
-        if not rules:
-            continue
+        rules = (
+            parse_build_bazel_tests(build_file.read_text(encoding="utf-8"))
+            if build_file.is_file()
+            else []
+        )
 
         for sub in ("src", "tests"):
             sub_dir = crate_dir / sub
@@ -322,10 +426,11 @@ def discover(root: Path = ROOT) -> dict[str, list[str]]:
                     continue
                 target = resolve_bazel_target(crate_dir, rs_file.relative_to(crate_dir), rules)
                 if target is None:
+                    unresolved.append((rs_file.relative_to(root).as_posix(), sorted(fns)))
                     continue
                 discovered.setdefault(target, set()).update(fns)
 
-    return {target: sorted(fns) for target, fns in sorted(discovered.items())}
+    return {target: sorted(fns) for target, fns in sorted(discovered.items())}, unresolved
 
 
 def parse_target_meta(xml_text: str) -> tuple[dict[str, str], list[str]]:
@@ -348,20 +453,144 @@ def parse_target_meta(xml_text: str) -> tuple[dict[str, str], list[str]]:
     return target_env, target_args
 
 
-def match_compiled_tests(compiled_names: list[str], fn_names: list[str]) -> list[str]:
-    """Return compiled libtest names whose final path segment is in `fn_names`."""
+def validate_target_env(target: str, target_env: dict[str, str]) -> list[str]:
+    """Return errors for any unexpanded Bazel Make variables (e.g. `$(rootpath ...)`) in `env`."""
+    errors = []
+    for key, val in sorted(target_env.items()):
+        if UNEXPANDED_MAKE_VAR_RE.search(val):
+            errors.append(
+                f"{target}: env {key}={val!r} contains an unexpanded Bazel Make variable; "
+                "run-proptests executes test binaries directly and cannot expand $(...) values"
+            )
+    return errors
+
+
+def match_compiled_tests(
+    compiled_names: list[str], fn_names: list[str]
+) -> tuple[list[str], list[str]]:
+    """Return `(matched_compiled_names, missing_fn_names)` for exact leaf-name matching."""
     wanted = set(fn_names)
-    return [name for name in compiled_names if name.rsplit("::", 1)[-1] in wanted]
+    matched = [name for name in compiled_names if name.rsplit("::", 1)[-1] in wanted]
+    matched_leaves = {name.rsplit("::", 1)[-1] for name in matched}
+    missing = sorted(wanted - matched_leaves)
+    return matched, missing
+
+
+def check_libtest_execution(target: str, name: str, rc: int, out: str) -> str | None:
+    """Verify a single `--exact` libtest invocation actually ran and passed 1 non-ignored test."""
+    if rc != 0:
+        return f"exit {rc}"
+    match = LIBTEST_RESULT_RE.search(out)
+    if match is None:
+        return "missing libtest `test result:` summary line"
+    status, passed, failed, ignored = (
+        match.group(1),
+        int(match.group(2)),
+        int(match.group(3)),
+        int(match.group(4)),
+    )
+    if status != "ok" or failed != 0 or ignored != 0 or passed != 1:
+        return (
+            f"expected 1 passed / 0 failed / 0 ignored for {target} {name}, "
+            f"got status={status!r} passed={passed} failed={failed} ignored={ignored}"
+        )
+    return None
+
+
+def execute_matched_tests(
+    matched: list[tuple[str, str, dict[str, str], str]],
+    cases: int,
+    seed: int,
+    sequential: bool,
+) -> tuple[int, list[tuple[str, str, str, str, str]]]:
+    """Execute `(target, binary, target_env, test_name)` items in parallel and validate results."""
+    lock = threading.Lock()
+    active_pids: set[int] = set()
+    stop_signal: list[int] = []
+
+    def kill_pgid(pid: int) -> None:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        stop_signal.append(signum)
+        for pid in list(active_pids):
+            kill_pgid(pid)
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    def run_one(item: tuple[str, str, dict[str, str], str]) -> tuple[str, str, str | None, str, str]:
+        target, binary, t_env, name = item
+        if stop_signal:
+            return target, name, f"interrupted (signal {stop_signal[0]})", "", ""
+        env = dict(os.environ)
+        for k, v in t_env.items():
+            env.setdefault(k, v)
+        env["PROPTEST_CASES"] = str(cases)
+        env["PROPTEST_RNG_SEED"] = str(seed)
+        env["PROPTEST_DISABLE_FAILURE_PERSISTENCE"] = "1"
+        abs_bin = os.path.abspath(binary)
+        runfiles_main = f"{abs_bin}.runfiles/_main"
+        cwd = runfiles_main if os.path.isdir(runfiles_main) else os.getcwd()
+        proc = subprocess.Popen(
+            [abs_bin, "--exact", "--nocapture", name],
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        with lock:
+            active_pids.add(proc.pid)
+        if stop_signal:
+            kill_pgid(proc.pid)
+        try:
+            out, err = proc.communicate()
+            reason = check_libtest_execution(target, name, proc.returncode, out)
+            return target, name, reason, out, err
+        finally:
+            with lock:
+                active_pids.discard(proc.pid)
+
+    failures: list[tuple[str, str, str, str, str]] = []
+    try:
+        workers = 1 if sequential else max(1, min(len(matched), os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for fut in as_completed([pool.submit(run_one, item) for item in matched]):
+                target, name, reason, out, err = fut.result()
+                if reason is not None:
+                    failures.append((target, name, reason, out, err))
+                    print(f"FAIL {target} {name} ({reason})", flush=True)
+                else:
+                    print(f"PASS {target} {name}", flush=True)
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+    return len(matched) - len(failures), failures
 
 
 def run_proptests(
     discovered: dict[str, list[str]],
+    unresolved: list[tuple[str, list[str]]],
     cases: int,
     seed: int,
     replay_path: Path | None,
     sequential: bool,
     filter_re: re.Pattern[str] | None,
 ) -> int:
+    if unresolved:
+        print("run-proptests: unresolved files containing `proptest!`:", file=sys.stderr)
+        for path, fns in unresolved:
+            print(f"  {path}: {', '.join(fns)}", file=sys.stderr)
+        return 1
+
     if filter_re is not None:
         filtered: dict[str, list[str]] = {}
         for target, fns in discovered.items():
@@ -401,7 +630,10 @@ def run_proptests(
         )
         bins = [line.strip() for line in cquery.stdout.splitlines() if line.strip()]
         if not bins:
-            print(f"run-proptests: skipping {target} (no executable on this platform)", file=sys.stderr)
+            print(
+                f"run-proptests: skipping {target} (not compatible with this platform)",
+                file=sys.stderr,
+            )
             continue
         binary = bins[0]
         if not os.access(binary, os.X_OK):
@@ -415,6 +647,11 @@ def run_proptests(
             check=True,
         )
         t_env, t_args = parse_target_meta(xml_proc.stdout)
+        env_errors = validate_target_env(target, t_env)
+        if env_errors:
+            for err in env_errors:
+                print(f"run-proptests: {err}", file=sys.stderr)
+            return 1
 
         listed = subprocess.run(
             [binary, "--list", "--format", "terse", *t_args],
@@ -427,10 +664,11 @@ def run_proptests(
             for line in listed.stdout.splitlines()
             if line.endswith(": test")
         ]
-        target_matches = match_compiled_tests(compiled, discovered[target])
-        if not target_matches:
+        target_matches, missing = match_compiled_tests(compiled, discovered[target])
+        if missing:
             print(
-                f"run-proptests: {target} matched 0 compiled tests for {discovered[target]}",
+                f"run-proptests: {target} missing compiled proptests {missing} "
+                f"(matched {len(target_matches)} of {len(discovered[target])})",
                 file=sys.stderr,
             )
             return 1
@@ -441,76 +679,14 @@ def run_proptests(
         print("run-proptests: 0 compiled tests matched across all targets", file=sys.stderr)
         return 1
 
-    lock = threading.Lock()
-    active_pids: set[int] = set()
-    stop_signal: list[int] = []
-
-    def kill_pgid(pid: int) -> None:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-    def handle_signal(signum: int, _frame: object) -> None:
-        stop_signal.append(signum)
-        for pid in list(active_pids):
-            kill_pgid(pid)
-
-    signal.signal(signal.SIGINT, handle_signal)
-    signal.signal(signal.SIGTERM, handle_signal)
-
-    def run_one(item: tuple[str, str, dict[str, str], str]) -> tuple[str, str, int, str, str]:
-        target, binary, t_env, name = item
-        if stop_signal:
-            return target, name, 128 + stop_signal[0], "", "interrupted\n"
-        env = dict(os.environ)
-        for k, v in t_env.items():
-            env.setdefault(k, v)
-        env["PROPTEST_CASES"] = str(cases)
-        env["PROPTEST_RNG_SEED"] = str(seed)
-        env["PROPTEST_DISABLE_FAILURE_PERSISTENCE"] = "1"
-        abs_bin = os.path.abspath(binary)
-        runfiles_main = f"{abs_bin}.runfiles/_main"
-        cwd = runfiles_main if os.path.isdir(runfiles_main) else os.getcwd()
-        proc = subprocess.Popen(
-            [abs_bin, "--exact", "--nocapture", name],
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        with lock:
-            active_pids.add(proc.pid)
-        if stop_signal:
-            kill_pgid(proc.pid)
-        try:
-            out, err = proc.communicate()
-            return target, name, proc.returncode, out, err
-        finally:
-            with lock:
-                active_pids.discard(proc.pid)
-
-    workers = 1 if sequential else max(1, min(len(matched), os.cpu_count() or 4))
-    failures = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for fut in as_completed([pool.submit(run_one, item) for item in matched]):
-            target, name, rc, out, err = fut.result()
-            if rc != 0:
-                failures.append((target, name, rc, out, err))
-                print(f"FAIL {target} {name} (exit {rc})", flush=True)
-            else:
-                print(f"PASS {target} {name}", flush=True)
-
-    for target, name, rc, out, err in sorted(failures):
-        print(f"\n=== FAIL {target} {name} (exit {rc}) ===", file=sys.stderr)
+    passed, failures = execute_matched_tests(matched, cases=cases, seed=seed, sequential=sequential)
+    for target, name, reason, out, err in sorted(failures):
+        print(f"\n=== FAIL {target} {name} ({reason}) ===", file=sys.stderr)
         if out:
             sys.stderr.write(out)
         if err:
             sys.stderr.write(err)
 
-    passed = len(matched) - len(failures)
     print(f"run-proptests: {passed}/{len(matched)} passed (cases={cases}, seed={seed})", flush=True)
     return 1 if failures else 0
 
@@ -530,10 +706,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.seed < 0:
         sys.exit("run-proptests: --seed must be >= 0")
 
-    discovered = discover(ROOT)
+    discovered, unresolved = discover(ROOT)
     filter_re = re.compile(args.filter) if args.filter else None
 
     if args.list:
+        if unresolved:
+            print("run-proptests: unresolved files containing `proptest!`:", file=sys.stderr)
+            for path, fns in unresolved:
+                print(f"  {path}: {', '.join(fns)}", file=sys.stderr)
+            return 1
         for target, fns in discovered.items():
             for fn in fns:
                 line = f"{target}\t{fn}"
@@ -543,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
 
     return run_proptests(
         discovered=discovered,
+        unresolved=unresolved,
         cases=args.cases,
         seed=args.seed,
         replay_path=args.replay,
