@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
 # Copyright 2026 The cladefs Authors. All rights reserved.
-# Use of this source code is governed by a BSD-style license that can be
-# found in the LICENSE file.
 #
 # Boots the fused hello guest (gpl/tests/fused_hello.c linked into the unkernel kernel, compiled
 # by wasm2c) and checks it ran to the end.

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
 cladefs overlay on gpl/unkernel's wasm2c host: the SMP unikernel's imports (host networking
 refused, guest fork refused; board 18847). Applies after 0001.
 

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
 cladefs overlay on gpl/unkernel's wasm2c host: a shared linear memory, for an SMP kernel
 (a fused guest's; board 18847). Applied by tools/bazel/unkernel_kernel.bzl's unkernel_w2c_bin.
 
