@@ -453,8 +453,11 @@ async fn interrupted_preparation_fences_late_requests_before_reuse() {
         check_placement(&bucket, &members, Decision::Abort, true).await;
         let mut retry = Vec::new();
         for m in members {
+            // Issue a real reservation with the pre-abort ETag. Repeating
+            // the barrier's identical bytes is an idempotent success, even
+            // on a stale ETag, and tests no outstanding transfer.
             assert!(matches!(
-                head::swap(&*bucket, m.cell, &m.source, m.source.head.clone()).await,
+                handover::prepare(&*bucket, id, std::slice::from_ref(&m)).await,
                 Err(Error::Fenced)
             ));
             let source = head::read(&*bucket, m.cell).await.unwrap().into_held().unwrap().unwrap();

@@ -177,7 +177,7 @@ impl Exports {
             .try_into()
             .map_err(|_| Status::invalid_argument("invalid receiver"))?;
         let (guest, addr, guard) = {
-            let active = self.exports.active.lock().unwrap_or_else(PoisonError::into_inner);
+            let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             let s = active
                 .get(&ticket)
                 .filter(|s| s.backend.tenant == req.tenant)
