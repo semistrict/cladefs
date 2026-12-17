@@ -277,3 +277,96 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
     assert!(!exited.success());
     std::fs::read_to_string(log).unwrap()
 }
+
+/// Hotbed question 738: buckets gated below storage 6 (including pre-ratchet non-empty buckets)
+/// are refused up front by both `cladefsctl` and `cladefsd`, and `ratchet` cannot lower below 6.
+#[test]
+fn refuses_buckets_below_storage_6_and_pre_ratchet() {
+    let dir = tempdir().unwrap();
+    let ctl = Cladefsctl::offline(&[]);
+
+    // 1. Storage-5 bucket (`metadata.json` with storage: 5).
+    let old_dir = dir.path().join("bucket-s5");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(
+        old_dir.join("metadata.json"),
+        r#"{"format":1,"storage":5,"fxfs":66,"storage_versions":[5]}"#,
+    )
+    .unwrap();
+    let old_url = format!("file://{}", old_dir.display());
+    for args in [
+        vec!["format-bucket", &old_url],
+        vec!["formats", &old_url],
+        vec!["ratchet", &old_url],
+        vec!["buckets", &old_url],
+    ] {
+        let p_args: Vec<&Path> = args.iter().map(Path::new).collect();
+        let err = ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse storage 5"));
+        assert!(
+            err.contains("storage is gated at version 5"),
+            "cladefsctl {args:?}: unexpected error: {err}"
+        );
+    }
+
+    // `cladefsd` refuses to boot against the storage-5 bucket.
+    let disk_s5 = dir.path().join("disk-s5");
+    std::fs::create_dir_all(&disk_s5).unwrap();
+    let cfg_s5 = dir.path().join("s5.toml");
+    std::fs::write(
+        &cfg_s5,
+        format!(
+            "[daemon]\ncontrol = \"{}\"\nvms = \"{}\"\ntoken = 1\n\
+             [bucket]\nurl = \"{old_url}\"\n\
+             [[disks]]\npath = \"{}\"\n",
+            dir.path().join("s5.ctrl").display(),
+            dir.path().join("s5.vms").display(),
+            disk_s5.display(),
+        ),
+    )
+    .unwrap();
+    let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let msg = boot_refusal(dir.path(), &cfg_s5, master);
+    assert!(msg.contains("storage is gated at version 5"), "{msg}");
+
+    // 2. Pre-ratchet non-empty bucket (missing `metadata.json` and `formats`).
+    let pre_dir = dir.path().join("bucket-pre");
+    std::fs::create_dir_all(&pre_dir).unwrap();
+    std::fs::write(pre_dir.join("some-object"), b"x").unwrap();
+    let pre_url = format!("file://{}", pre_dir.display());
+    let err = ctl
+        .run(&[Path::new("format-bucket"), Path::new(&pre_url)])
+        .expect_err("format-bucket must refuse pre-ratchet bucket");
+    assert!(err.contains("storage is gated at version 1"), "{err}");
+
+    let disk_pre = dir.path().join("disk-pre");
+    std::fs::create_dir_all(&disk_pre).unwrap();
+    let cfg_pre = dir.path().join("pre.toml");
+    std::fs::write(
+        &cfg_pre,
+        format!(
+            "[daemon]\ncontrol = \"{}\"\nvms = \"{}\"\ntoken = 1\n\
+             [bucket]\nurl = \"{pre_url}\"\n\
+             [[disks]]\npath = \"{}\"\n",
+            dir.path().join("pre.ctrl").display(),
+            dir.path().join("pre.vms").display(),
+            disk_pre.display(),
+        ),
+    )
+    .unwrap();
+    let msg = boot_refusal(dir.path(), &cfg_pre, master);
+    assert!(msg.contains("storage is gated at version 1"), "{msg}");
+
+    // 3. Formatted bucket cannot be ratcheted below 6, and `add-bucket` refuses adding a storage-5 bucket.
+    let root_dir = dir.path().join("bucket-root");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let root_url = format!("file://{}", root_dir.display());
+    ctl.run(&[Path::new("format-bucket"), Path::new(&root_url)]).unwrap();
+    let err = ctl
+        .run(&[Path::new("ratchet"), Path::new(&root_url), Path::new("--storage"), Path::new("5")])
+        .expect_err("ratchet --storage 5 must be refused");
+    assert!(err.contains("cannot ratchet storage backward"), "{err}");
+    let err = ctl
+        .run(&[Path::new("add-bucket"), Path::new(&root_url), Path::new(&old_url)])
+        .expect_err("add-bucket must refuse storage-5 member");
+    assert!(err.contains("storage is gated at version 5"), "{err}");
+}

@@ -171,19 +171,11 @@ pub struct Framing {
 }
 
 impl Framing {
-    /// This build's format, of a cell made at the tests' storage gate ([`crate::testing::paths`]):
-    /// what tests frame with unless their writer's framing says other
-    /// ([`crate::Writer::framing`]).
+    /// This build's format with per-epoch paths: what tests frame with unless their writer's
+    /// framing says other ([`crate::Writer::framing`]).
     #[cfg(any(test, feature = "testing"))]
     pub fn current() -> Self {
-        Self { format: FORMAT.current, paths: crate::testing::paths() }
-    }
-
-    /// Format `format`'s, of a cell of 38's flat keys: what tests of the formats before 39 frame
-    /// with.
-    #[cfg(any(test, feature = "testing"))]
-    pub const fn flat(format: u32) -> Self {
-        Self { format, paths: Paths::FLAT }
+        Self { format: FORMAT.current, paths: Paths::NEW }
     }
 }
 

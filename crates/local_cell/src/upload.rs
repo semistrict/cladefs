@@ -1227,20 +1227,17 @@ pub async fn inspect_for_read_on<D: Dir>(
                 &ring,
             ))
             .await?;
-        // For every layout-39 read (whether or not recovery walked unstated segments past
-        // `found.end`), confirm the head record's object version is unchanged after BOTH the state
-        // listing in `head::read` and the segment walk in `recover_under_from` (doc-33 trusted
-        // read; board 16784, review 928 #5381). If a take claimed the cell in between, retry.
-        if found.of_states() {
-            let still_same = match read.version() {
-                Some(version) => {
-                    cancel.run(bucket_cell::states::unchanged(&*bucket, cell, version)).await?
-                }
-                None => false,
-            };
-            if !still_same {
-                continue;
+        // Confirm the head record's object version is unchanged after BOTH the state listing in
+        // `head::read` and the segment walk in `recover_under_from` (doc-33 trusted read; board
+        // 16784, review 928 #5381). If a take claimed the cell in between, retry.
+        let still_same = match read.version() {
+            Some(version) => {
+                cancel.run(bucket_cell::states::unchanged(&*bucket, cell, version)).await?
             }
+            None => false,
+        };
+        if !still_same {
+            continue;
         }
         // If `recover_under_from` restarted from a newer cold head, restart from that head so the
         // cold state shares a consistent head (review 724 #4456). Of a record of 39, the head it
@@ -1806,15 +1803,7 @@ impl VersionSource {
         let inheriting = self.inheriting(child).await?;
         let sealing = at.sealing.lock().unwrap().clone();
         let checkpointed = at.checkpointed.load(std::sync::atomic::Ordering::Acquire);
-        lifecycle::check_fork_root_storage(
-            &*self.bucket,
-            child.cell,
-            at.version,
-            at.origin,
-            keys::Parents::Held(&sealing),
-            lifecycle::CheckpointHint::State(&at.state),
-        )
-        .await?;
+        let _ = self.bucket.storage_for(child.cell).await?;
         let (saved, spawn, bucket) = (at.clone(), self.spawn.clone(), self.bucket.clone());
         let made = Box::new(move || {
             saved.checkpointed.store(true, std::sync::atomic::Ordering::Release);
@@ -2323,28 +2312,8 @@ impl<D: Dir> Uploader<D> {
         let origin = Origin { parent: cell, at: named.at, epoch: named.epoch };
         let sealing = self.cell().keys().clone();
         let state = writer.version_state(version, named.at);
-        // Enforce the synchronous storage-format ratchet check before creating any child directory
-        // or starting the background fork protocol — including on cache-miss fallback (review 897
-        // #5262, review 902 #5309).
-        let hint = match state.as_ref() {
-            Some(state) => lifecycle::CheckpointHint::State(state),
-            None => lifecycle::CheckpointHint::Ensure,
-        };
-        if let Err(err) = lifecycle::check_fork_root_storage(
-            &*self.bucket,
-            child.cell,
-            version,
-            origin,
-            keys::Parents::Held(&sealing),
-            hint,
-        )
-        .await
-        {
-            let err = match err {
-                bucket_cell::Error::Deleted => Failure::VersionDropped,
-                err => err.into(),
-            };
-            return Err((err, scratch));
+        if let Err(err) = self.bucket.storage_for(child.cell).await {
+            return Err((err.into(), scratch));
         }
         let Some(state) = state else {
             return Ok(LocalForkAttempt::Fallback(scratch));
@@ -4840,7 +4809,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             kind,
             keys: None,
             for_promotion: false,
-            without_states: false,
             wal: self.explicit_wal_id(),
             force_drop_wal: self.options.force_drop_wal,
             require_wal: self.options.require_wal,

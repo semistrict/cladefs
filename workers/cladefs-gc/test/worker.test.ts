@@ -287,4 +287,40 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(usage.measuredUnixMs).not.toBeNull();
 		expect(usage.objects).toBe(2); // note + gc/lease
 	});
+
+	it("refuses buckets gated below storage 6 and pre-ratchet buckets", async () => {
+		// Storage-5 bucket (`metadata.json` with storage: 5).
+		await env.BUCKET.put(
+			"metadata.json",
+			new TextEncoder().encode(
+				JSON.stringify({ format: 1, storage: 5, fxfs: 66, storage_versions: [5] }) + "\n",
+			),
+		);
+		for (const [method, path] of [
+			["GET", "/cells"],
+			["GET", "/dry-run/0/1"],
+			["POST", "/cell/0/1"],
+			["GET", "/usage/0/1"],
+			["GET", "/live/0/1"],
+		] as const) {
+			const res = await SELF.fetch(`http://example.com${path}`, { method, headers: AUTH });
+			expect(res.status).toBe(500);
+			expect(await res.text()).toContain("storage is gated at version 5");
+		}
+
+		// Pre-ratchet non-empty bucket (no `metadata.json` or `formats`).
+		await env.BUCKET.delete("metadata.json");
+		await env.BUCKET.put("some-object", new Uint8Array([1]));
+		for (const [method, path] of [
+			["GET", "/cells"],
+			["GET", "/dry-run/0/1"],
+			["POST", "/cell/0/1"],
+			["GET", "/usage/0/1"],
+			["GET", "/live/0/1"],
+		] as const) {
+			const res = await SELF.fetch(`http://example.com${path}`, { method, headers: AUTH });
+			expect(res.status).toBe(500);
+			expect(await res.text()).toContain("storage is gated at version 1");
+		}
+	});
 });
