@@ -284,7 +284,7 @@ impl Vm {
                     .extra_disks
                     .iter()
                     .map(|d| d.dax_window_bytes)
-                    .sum::<u64>()
+                    .fold(0_u64, u64::saturating_add)
                     .saturating_add(restored_cfg.root_dax_window_bytes),
             )?;
 
@@ -309,7 +309,7 @@ impl Vm {
                 labels: Default::default(),
                 root_dax_window_bytes: restored_cfg.root_dax_window_bytes,
                 balloon: restored_cfg.balloon,
-                nested_virtualization: false,
+                nested_virtualization: cfg!(target_arch = "x86_64") && !restored_kvm.nesting_hidden,
                 memory_backend_socket: restore.memory_backend_socket,
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
                 extra_disks: restored_cfg.extra_disks,
