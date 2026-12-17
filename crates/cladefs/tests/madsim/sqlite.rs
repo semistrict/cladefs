@@ -6,6 +6,7 @@
 
 use super::device::MadsimGuestDevice;
 use super::{CreateCellRequest, Ended, connect, guest, hosts, manager, restart_host, world};
+use block_device::BlockDevice;
 use cladefs::cladefsd::control::proto::CellKind;
 use cladefs::cladefsd::guest::Guest;
 use cladefs::{CellId, Commit};
@@ -48,14 +49,24 @@ fn check(db: &Connection) -> rusqlite::Result<()> {
 async fn read_snapshot(cell: CellId) {
     let g = Arc::new(guest().await);
     g.open_sqlite_cell_read_only(cell).await.unwrap();
-    run(device(&g, cell, true), Options::default(), |db| {
+    let bytes = run(device(&g, cell, true), Options::default(), |db| {
         check(db)?;
         let error = db.execute("DELETE FROM items", []).unwrap_err();
         assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly));
-        Ok(())
+        db.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |row| row.get::<_, u64>(0),
+        )
     })
     .await
     .unwrap();
+    // SQLite can ignore trailing pages. Check the uploaded length independently of its header.
+    let blocks = BlockDevice::open_read_only_async(device(&g, cell, true), Options::default())
+        .await
+        .unwrap();
+    assert_eq!(blocks.size().unwrap(), bytes);
+    drop(blocks);
     Arc::into_inner(g).unwrap().close();
 }
 
