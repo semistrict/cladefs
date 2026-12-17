@@ -34,6 +34,19 @@ commit_tree . gpl tools crates
 
 out="$TEST_TMPDIR/bundle"
 mkdir "$out"
+# A checkout left behind by a branch switch must not override either gitlink.
+for dep in gpl/unkernel gpl/wabt; do
+    pin=$(git rev-parse "HEAD:$dep")
+    echo changed > "$dep/other-source"
+    commit_tree "$dep" other-source
+    if ./gpl/bundle-source.sh "$out"; then
+        echo "accepted a different commit for $dep" >&2
+        exit 1
+    fi
+    test -z "$(ls -A "$out")"
+    git -C "$dep" checkout -q --detach "$pin"
+done
+
 echo stale > "$out/obsolete.tar.gz"
 if ./gpl/bundle-source.sh "$out"; then
     echo "accepted a directory with an unlisted archive" >&2
