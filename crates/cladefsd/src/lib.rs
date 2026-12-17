@@ -163,15 +163,15 @@ pub mod logging;
 pub mod memory;
 pub mod metrics;
 pub mod migration;
-#[cfg(madsim)]
-pub mod post_copy;
-#[cfg(all(target_os = "linux", not(madsim)))]
-pub(crate) mod post_copy;
 mod mounted;
 pub mod otel;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod peer_cred;
 mod pool;
+#[cfg(madsim)]
+pub mod post_copy;
+#[cfg(all(target_os = "linux", not(madsim)))]
+pub(crate) mod post_copy;
 pub mod process;
 pub mod promote;
 mod quota;
