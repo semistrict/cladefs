@@ -357,6 +357,18 @@ mod tests {
             }
         }
 
+        fn allocated_from_ranges(ranges: &[std::ops::Range<u64>]) -> u64 {
+            let block = HOLE_BLOCK as u64;
+            ranges
+                .iter()
+                .map(|r| {
+                    let start_blk = r.start / block;
+                    let end_blk = r.end.div_ceil(block);
+                    end_blk.saturating_sub(start_blk) * block
+                })
+                .sum()
+        }
+
         fn verify_crash_snapshot(
             crashed: &Fs,
             corrupting: bool,
@@ -412,8 +424,17 @@ mod tests {
                 let data = crashed.data(stat.inode).unwrap();
                 prop_assert_eq!(data.len() as u64, stat.len);
 
-                // Every non-zero byte must fall inside a reported `data_ranges` extent.
+                // Every non-zero byte must fall inside a reported `data_ranges` extent, and
+                // `stat.allocated` must match the block count implied by `data_ranges`.
                 let ranges = crashed.data_ranges(stat.inode, stat.len).unwrap();
+                prop_assert_eq!(
+                    stat.allocated,
+                    allocated_from_ranges(&ranges),
+                    "crashed allocated {} disagrees with data_ranges {:?} in {:?}",
+                    stat.allocated,
+                    ranges,
+                    path
+                );
                 for (i, &b) in data.iter().enumerate() {
                     if b != 0 {
                         let off = i as u64;
@@ -540,6 +561,11 @@ mod tests {
                                     let first_block = (offset as u64).div_ceil(HOLE_BLOCK as u64);
                                     let last_block = (end as u64) / (HOLE_BLOCK as u64);
                                     let ranges = fs.data_ranges(inode, cur_len as u64).unwrap();
+                                    prop_assert_eq!(
+                                        fs.stat(inode).unwrap().allocated,
+                                        allocated_from_ranges(&ranges),
+                                        "live allocated disagrees with data_ranges after punch"
+                                    );
                                     for blk in first_block..last_block {
                                         let blk_start = blk * HOLE_BLOCK as u64;
                                         let blk_end = blk_start + HOLE_BLOCK as u64;
@@ -664,8 +690,16 @@ mod tests {
                             dirty_names.clear();
 
                             // Immediately after an fsync barrier, EVERY crash must reproduce the
-                            // entire committed directory and file state verbatim.
+                            // entire committed directory, file bytes, allocation, and sparse
+                            // ranges verbatim.
                             let crashed = fs.crashed(probe_seed, probe_corrupt);
+                            verify_crash_snapshot(
+                                &crashed,
+                                probe_corrupt,
+                                &durable_dir,
+                                &dirty_names,
+                                &files,
+                            )?;
                             let live_list = fs.list(Path::new("")).unwrap();
                             let crashed_list = crashed.list(Path::new("")).unwrap();
                             prop_assert_eq!(crashed_list.len(), live_list.len());
