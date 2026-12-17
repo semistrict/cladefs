@@ -1017,6 +1017,15 @@ hand-over):
    - To **abort** before step 4, reopen the released cell on the paused source VM with
      `PATCH /cladefs/{id}` `{"state": "Open"}` and resume (`PATCH /vm` `{"state": "Resumed"}`).
 
+Storage version 10 adds the taking record for a pending group hand-over. Upgrade all
+readers and writers before advancing a bucket to 10. Each member's home bucket must
+be at 10 before preparation. The reservation preserves the current holder and WAL
+while blocking ordinary takes, including a forced WAL takeover. The first member's
+record carries the group decision until all other placements have been published.
+A missing decision requires recovery from the peer journal. Never infer an abort
+from a timeout. The daemon does not yet expose this group protocol. Advancing the
+ratchet alone does not remove the disk sync in step 3.
+
 ### Transferring live RAM directly between Linux hosts
 
 With the post-copy Firecracker build and two Linux daemons in the same

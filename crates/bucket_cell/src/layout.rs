@@ -148,7 +148,9 @@ pub struct Child {
 /// 41 (board 16957), ungated at `storage` v8 ([`STORAGE_READER_PINS`]): [`Kind::ReaderPin`]
 /// (`<C>refs/<at>/reader-pins/<run>`), expiring per-reader GC pins that keep a read-only open's
 /// snapshot alive in the bucket without modifying the cell's head.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 41);
+/// 42 adds a pending hand-over to the taking record while leaving its current
+/// writer and WAL volume in place until the transfer has been decided.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 42);
 
 /// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
 pub const STORAGE_PROMOTING_HEAD: u32 = 2;
@@ -179,6 +181,9 @@ pub const STORAGE_READER_PINS: u32 = 8;
 /// local segments and authenticated local punch-tail journals (`FALLOC_FL_PUNCH_HOLE`) for
 /// bucket-backed cells' un-uploaded tails (board 17310).
 pub const STORAGE_LOCAL_PUNCH_TAIL: u32 = 9;
+
+/// First storage version whose readers fence pending peer hand-overs.
+pub const STORAGE_TRANSFER: u32 = 10;
 
 /// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
 ///
@@ -223,8 +228,10 @@ pub const FORMAT_STORAGE_V7: u32 = 40;
 
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_READER_PINS {
+    if storage >= STORAGE_TRANSFER {
         FORMAT.current
+    } else if storage >= STORAGE_READER_PINS {
+        41
     } else if storage >= STORAGE_WAL {
         FORMAT_STORAGE_V7
     } else if storage >= STORAGE_EPOCH_STATES {
@@ -497,6 +504,8 @@ pub struct Head {
     /// cold uploads catch up (or on clean close / startup drain). Always `None` on formats <= 39
     /// and on deleted/shredded/unclaimed cells.
     pub wal: Option<[u8; 16]>,
+    /// A pending hand-over. Ordinary takes must wait for its decision.
+    pub transfer: Option<Transfer>,
 }
 
 /// cladefs: host-shared multi-cell fast WAL stream coordinates (`bucket layout` v38, `storage`
@@ -642,10 +651,13 @@ pub(crate) mod v37;
 /// is at version 5, and read through [`Head`].
 pub mod v38;
 
+mod transfer;
 /// Frozen format 39 types (doc-28, board 16717): 3-variant [`Fsync`] (`Ordered`, `Replicated`,
 /// `FastWal`), [`Record`] without `wal: Option<[u8; 16]>`, and [`EpochState`], kept for decoding
 /// existing format 35..=39 objects and encoding format 39 objects on buckets gated at `storage` v6.
 pub(crate) mod v39;
+pub(crate) mod v41;
+pub use transfer::{Decision, Transfer};
 
 /// cladefs: a cell's taking record, format 39+ (doc-33, board 16319; format 40 adds `wal`, board
 /// 16717): its head object, which holds what a take, a deletion, a shred, a key rotation, a
@@ -700,6 +712,8 @@ pub struct Record {
     /// acknowledged commits not yet uploaded to object storage for this cell. Always `None` on
     /// format 39 records and on deleted, shredded, promoting, or unclaimed (`epoch == 0`) records.
     pub wal: Option<[u8; 16]>,
+    /// A pending hand-over. Ordinary takes must wait for its decision.
+    pub transfer: Option<Transfer>,
 }
 
 /// cladefs: the taking record of format 39 as its first writers wrote it, before it named its
@@ -758,6 +772,7 @@ impl Record {
             origin_paths_from: head.origin().and(head.origin_paths).map(|paths| paths.from),
             level: head.level,
             wal: head.wal,
+            transfer: head.transfer.clone(),
         }
     }
 
@@ -773,7 +788,8 @@ impl Record {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let record = match format {
             39 => Self::decode_v39_fields(bytes)?,
-            40 | 41 => decode::<Self>(bytes)?,
+            40 | 41 => decode::<v41::Record>(bytes)?.into(),
+            42 => decode::<Self>(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
@@ -870,6 +886,10 @@ impl Record {
                 ));
             }
         }
+        if let Some(transfer) = &record.transfer {
+            transfer.check(&record)?;
+            transfer.check_cell(cell, record.swaps)?;
+        }
         Ok(record)
     }
 
@@ -895,13 +915,26 @@ impl Record {
     }
 
     /// Encodes `self` for a bucket gated at `storage` (doc-28, board 16717, board 16957): writes
-    /// format 40/41 when `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when
+    /// format 40 through 42 when `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when
     /// `storage == STORAGE_EPOCH_STATES` (refusing `wal.is_some()` or `level == Some(Fsync::Wal)`
     /// with [`crate::Error::FormatGated`]).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if storage >= STORAGE_WAL {
-            let format = format_for_storage(storage);
+        if let Some(transfer) = &self.transfer {
+            if storage < STORAGE_TRANSFER {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_TRANSFER,
+                    gated: storage,
+                });
+            }
+            transfer.check(self)?;
+        }
+        let format = format_for_storage(storage);
+        if storage >= STORAGE_TRANSFER {
             return Ok((format, encode(&Self { format, ..self.clone() })));
+        }
+        if storage >= STORAGE_WAL {
+            return Ok((format, encode(&v41::Record::for_storage(self, format))));
         }
         if storage < STORAGE_EPOCH_STATES {
             return Err(crate::Error::FormatGated {
@@ -969,7 +1002,7 @@ impl EpochState {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let state: Self = match format {
             39 => decode::<v39::EpochState>(bytes)?.into_current(),
-            40 | 41 => decode(bytes)?,
+            40..=42 => decode(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         if (state.epoch, state.n) != (epoch, n) {
@@ -984,7 +1017,7 @@ impl EpochState {
         Ok(state)
     }
 
-    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes format 40/41 when
+    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes format 40 through 42 when
     /// `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::EpochState`]) when `storage ==
     /// STORAGE_EPOCH_STATES`.
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
@@ -1243,6 +1276,14 @@ impl Head {
     /// STORAGE_PROMOTING_HEAD` (refusing `Kind::Disk`), or v35 when `storage < 2` (refusing
     /// `Kind::Disk` or `promoting`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        if self.transfer.is_some() {
+            // No legacy single-object head can represent a pending transfer.
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_TRANSFER,
+                gated: storage.min(STORAGE_SHARED_FAST_WAL),
+            });
+        }
         if self.wal.is_some() || self.level == Some(Fsync::Wal) {
             return Err(crate::Error::FormatGated {
                 family: "storage",
@@ -1376,6 +1417,7 @@ impl Head {
             origin_paths: record.origin_paths_from.map(|from| Paths { from }),
             level: record.level,
             wal: record.wal,
+            transfer: record.transfer,
         }))
     }
 

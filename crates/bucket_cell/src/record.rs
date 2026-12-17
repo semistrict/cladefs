@@ -67,6 +67,9 @@ impl Head {
     /// Whether a writer may take the cell, and if not why: not once it is deleted; nor a fork of
     /// a version not yet made, which holds nothing and may be given up on.
     pub fn writable(&self) -> Result<(), Error> {
+        if self.transfer.is_some() {
+            return Err(Error::Stale);
+        }
         if self.deleted() {
             return Err(Error::Deleted);
         }
@@ -124,7 +127,7 @@ mod tests {
         // Versions before 31 are refused: 31 is where the bucket layout froze (doc-28, board
         // 10038), with every object saying its version and bucket numbers in keys in base 32.
         assert_eq!(FORMAT.oldest, 31);
-        assert_eq!(FORMAT.current, 41);
+        assert_eq!(FORMAT.current, 42);
         for format in [
             1u32, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
             27, 28, 29, 30,
