@@ -36,7 +36,7 @@ if { [[ -z ${CLADEFS_APT_MIRRORS:-} && -z ${CLADEFS_APT_SOURCES:-} ]] || [[ ${CL
         fi
     done
     if [[ ${#missing[@]} -eq 0 ]]; then
-        echo "All requested packages are already installed: $*"
+        echo "All required tools are already installed"
         exit 0
     fi
     set -- "${missing[@]}"
