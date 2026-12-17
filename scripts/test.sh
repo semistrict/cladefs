@@ -54,7 +54,12 @@ if part macos-compile; then
             echo "macos-compile requires an Apple Silicon Mac" >&2
             exit 1
         fi
-        wrapped=$(bazel query 'filter("(_bin|_unsigned)$", kind("rust_(test|binary) rule", //crates/...))')
+        # A plain query also finds Linux-only tests. Asking for them by
+        # label makes Bazel reject the entire build on macOS (review 1366).
+        wrapped=$(bazel cquery 'filter("(_bin|_unsigned)$", kind("rust_(test|binary) rule", //crates/...))' \
+            --output=starlark \
+            --starlark:expr='"" if "IncompatiblePlatformProvider" in providers(target) else "//%s:%s" % (target.label.package, target.label.name)' |
+            grep -v '^$')
         # Don't let a changed wrapper convention silently drop the daemon's
         # ordinary or Shuttle tests, which both broke on macOS (board 17459).
         for daemon_test in cladefsd_test_bin cladefsd_shuttle_test_bin; do
