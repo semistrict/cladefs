@@ -63,6 +63,8 @@ async fn write(cell: CellId) {
     let g = Arc::new(guest().await);
     g.open_sqlite_cell(cell).await.unwrap();
     run(device(&g, cell, false), Options::default(), |db| {
+        // Force xTruncate on the main database through the coroutine before reopening it.
+        db.execute_batch("PRAGMA auto_vacuum = FULL;")?;
         db.execute_batch("BEGIN; CREATE TABLE items(id INTEGER PRIMARY KEY, value, payload);")?;
         for id in 1..=32 {
             db.execute(
@@ -71,6 +73,11 @@ async fn write(cell: CellId) {
             )?;
         }
         db.execute_batch("COMMIT; BEGIN; DELETE FROM items; ROLLBACK;")?;
+        db.execute_batch("CREATE TABLE scratch AS SELECT * FROM items;")?;
+        let pages = || db.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0));
+        let before = pages()?;
+        db.execute_batch("DROP TABLE scratch;")?;
+        assert!(pages()? < before);
         check(db)
     })
     .await
