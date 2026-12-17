@@ -15,7 +15,9 @@ load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
 load(
     "//tools/bazel:unkernel_kernel.bzl",
     "unkernel_dax_kernel",
+    "unkernel_fused_guest",
     "unkernel_kwemu",
+    "unkernel_musl_sysroot",
     "unkernel_w2c_archive",
     "unkernel_w2c_bin",
     "unkernel_wasm2c",
@@ -49,6 +51,14 @@ filegroup(
     name = "cladefs_unkernel_patches",
     srcs = glob(
         ["patches/*.patch"],
+        allow_empty = True,
+    ),
+)
+
+filegroup(
+    name = "cladefs_unkernel_host_patches",
+    srcs = glob(
+        ["patches/host/*.patch"],
         allow_empty = True,
     ),
 )
@@ -100,6 +110,18 @@ filegroup(
             "**/test/**",
             "**/tests/**",
         ],
+    ),
+)
+
+filegroup(
+    name = "unkernel_unikernel_srcs",
+    srcs = glob(
+        [
+            "unkernel/kernel/tools/env.sh",
+            "unkernel/unikernel/**",
+        ],
+        allow_empty = True,
+        exclude = ["**/.git"],
     ),
 )
 
@@ -189,6 +211,75 @@ unkernel_dax_kernel(
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:linux"],
     wasm_ld = ":unkernel_wasm_ld",
+)
+
+# The kernel fused guests link into: unkernel's SMP unikernel (CONFIG_KW_UNIKERNEL, kwdax, kwvsock,
+# XFS; unkernel's unikernel mode builds only with SMP) with cladefs's kwdax patches, and no kwemu
+# (AGENTS.md: unkernel guests are fused Wasm64).
+unkernel_dax_kernel(
+    name = "unkernel-unikernel-smp",
+    check_1tib = True,
+    defconfigs = ["kw_unikernel_smp_defconfig"],
+    extra_patches = [":cladefs_unkernel_patches"],
+    fake_llvm = [":unkernel_fake_llvm"],
+    kit = True,
+    kw_emu_h = "unkernel/include/kw_emu.h",
+    linux_patches = [":unkernel_linux_patches"],
+    out_name = "unikernel-smp",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wasm_ld = ":unkernel_wasm_ld",
+)
+
+filegroup(
+    name = "unikernel-smp-kit",
+    srcs = [":unkernel-unikernel-smp"],
+    output_group = "kit",
+    tags = ["manual"],
+)
+
+# unkernel's wasm64 musl, the libc fused guest programs are compiled and linked against.
+unkernel_musl_sysroot(
+    name = "wasm64-sysroot",
+    srcs = [":unkernel_unikernel_srcs"],
+    kit = ":unikernel-smp-kit",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# The smallest fused guest: a C program, linked into the unikernel and compiled by wasm2c, which
+# fused_hello_test boots.
+unkernel_fused_guest(
+    name = "fused-hello-wasm",
+    srcs = ["tests/fused_hello.c"],
+    kit = ":unikernel-smp-kit",
+    sysroot = ":wasm64-sysroot",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    wasm_ld = ":unkernel_wasm_ld",
+)
+
+unkernel_w2c_bin(
+    name = "fused-hello",
+    bin_name = "fused-hello",
+    host_patches = [":cladefs_unkernel_host_patches"],
+    runtime_srcs = [":unkernel_w2c_runtime_srcs"],
+    shared_memory = True,
+    shards = 16,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+    vmlinux = ":fused-hello-wasm",
+    wasm2c = ":wasm2c",
+)
+
+sh_test(
+    name = "fused_hello_test",
+    size = "small",
+    srcs = ["tests/fused_hello_test.sh"],
+    args = ["$(rootpath :fused-hello)"],
+    data = [":fused-hello"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
 )
 
 alias(

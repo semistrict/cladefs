@@ -17,6 +17,10 @@ Standard Linux kbuild host utilities (`make`, `gcc`, `patch`, `flex`, `bison`, `
 
 _KERNEL_BUILD_DATE = "2026-04-08T00:00:00Z"
 
+def _sh_words(words):
+    """Each word single-quoted for the shell, so that no path or option is split or expanded."""
+    return " ".join(["'" + w.replace("'", "'\\''") + "'" for w in words])
+
 def _rust_lld(ctx):
     """Returns (@rules_rust hermetic gcc-ld/ld.lld, rust_tc.all_files).
 
@@ -215,6 +219,9 @@ def _unkernel_dax_kernel_impl(ctx):
     out_dir = ctx.attr.out_name
     out_vmlinux = ctx.actions.declare_file("out/{}/vmlinux".format(out_dir))
     out_config = ctx.actions.declare_file("out/{}/config".format(out_dir))
+    out_kit = ctx.actions.declare_directory("out/{}/kit".format(out_dir)) if ctx.attr.kit else None
+    if not ctx.attr.kit and not ctx.file.kwemu:
+        fail("{}: a kernel without kwemu runs no program, so it is a unikernel kit (kit = True)".format(ctx.label))
     clang_bin = ctx.file.clang_bin
     tc_root = clang_bin.dirname[:-len("/bin")]
     extra_patch_paths = sorted([f.path for f in ctx.files.extra_patches])
@@ -335,7 +342,7 @@ jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 make_cmd=(make -C "$src" O="$out" ARCH=wasm
     LLVM="$fake_llvm/" REAL_LLVM="$real_llvm/"
     CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc
-    KWEMU="$root/{kwemu}")
+    KWEMU={kwemu})
 
 "${{make_cmd[@]}}" {defconfigs}
 
@@ -363,6 +370,22 @@ if [[ -n "$bad" ]]; then
 fi
 
 "${{make_cmd[@]}}" -j"$jobs" vmlinux
+
+# A unikernel kit: the kernel as one relocatable object, its linker script with room for a fused
+# guest's data before `_end`, and the kernel's UAPI headers for the guest's libc (unkernel's
+# `kernel/build.sh unikernel-base`).
+if [[ "{kit}" == "1" ]]; then
+    kit="$root/{out_kit}"
+    mkdir -p "$kit"
+    python3 "$root/{kit_lds}" "$out/arch/wasm/kernel/vmlinux.lds" "$kit/vmlinux.lds"
+    cp "$out/vmlinux.o" "$kit/vmlinux.o"
+    cp "$out/init/version-timestamp.o" "$kit/version-timestamp.o"
+    if [[ -f "$out/.vmlinux.export.o" ]]; then
+        cp "$out/.vmlinux.export.o" "$kit/vmlinux.export.o"
+    fi
+    "${{make_cmd[@]}}" headers_install INSTALL_HDR_PATH="$work/uapi" >/dev/null
+    cp -R "$work/uapi/include" "$kit/include"
+fi
 
 # Verify the linked vmlinux declares a 1 TiB (16,777,216-page) memory64 import when check_1tib=1.
 if [[ "{check_1tib}" == "1" ]]; then
@@ -452,7 +475,10 @@ cp "$out/.config" "$root/{out_config}"
         wasm_ld = ctx.file.wasm_ld.path,
         status_file = ctx.info_file.path,
         build_date = _KERNEL_BUILD_DATE,
-        kwemu = ctx.file.kwemu.path,
+        kwemu = '"$root/{}"'.format(ctx.file.kwemu.path) if ctx.file.kwemu else "",
+        kit = "1" if ctx.attr.kit else "0",
+        out_kit = out_kit.path if out_kit else "",
+        kit_lds = ctx.file.kit_lds.path,
         defconfigs = defconfigs_str,
         check_1tib = "1" if ctx.attr.check_1tib else "0",
         out_vmlinux = out_vmlinux.path,
@@ -469,12 +495,13 @@ cp "$out/.config" "$root/{out_config}"
                 ctx.file.kernel_archive,
                 ctx.file.kw_emu_h,
                 ctx.file.wasm_ld,
-                ctx.file.kwemu,
+                ctx.file.kit_lds,
                 clang_bin,
                 ctx.info_file,
-            ]
+            ] +
+            ([ctx.file.kwemu] if ctx.file.kwemu else [])
         ),
-        outputs = [out_vmlinux, out_config],
+        outputs = [out_vmlinux, out_config] + ([out_kit] if out_kit else []),
         command = cmd,
         use_default_shell_env = True,
         mnemonic = "UnkernelKernel",
@@ -482,10 +509,11 @@ cp "$out/.config" "$root/{out_config}"
     )
 
     return [
-        DefaultInfo(files = depset([out_vmlinux, out_config])),
+        DefaultInfo(files = depset([out_vmlinux, out_config] + ([out_kit] if out_kit else []))),
         OutputGroupInfo(
             vmlinux = depset([out_vmlinux]),
             config = depset([out_config]),
+            kit = depset([out_kit] if out_kit else []),
         ),
     ]
 
@@ -497,7 +525,16 @@ unkernel_dax_kernel = rule(
         "fake_llvm": attr.label_list(mandatory = True, allow_files = True),
         "kw_emu_h": attr.label(mandatory = True, allow_single_file = True),
         "wasm_ld": attr.label(mandatory = True, allow_single_file = True),
-        "kwemu": attr.label(mandatory = True, allow_single_file = True),
+        # Absent for a unikernel kit, whose guest programs are fused Wasm64 (AGENTS.md: never kwemu).
+        "kwemu": attr.label(allow_single_file = True),
+        "kit": attr.bool(
+            default = False,
+            doc = "Also emit the unikernel link kit (`kit` output group): vmlinux.o, vmlinux.lds, version-timestamp.o, the UAPI headers.",
+        ),
+        "kit_lds": attr.label(
+            default = "//tools/bazel:unkernel_kit_lds.py",
+            allow_single_file = True,
+        ),
         "defconfigs": attr.string_list(default = ["kw_defconfig", "kw_dax.config"]),
         "out_name": attr.string(default = "vmlinux-dax"),
         "check_1tib": attr.bool(default = True),
@@ -514,7 +551,270 @@ unkernel_dax_kernel = rule(
             allow_single_file = True,
         ),
     },
-    doc = "Builds an unkernel Wasm64 Linux kernel (vmlinux) with pinned LLVM/Zig toolchains.",
+    doc = "Builds an unkernel Wasm64 Linux kernel (vmlinux) with pinned LLVM/Zig toolchains, and with `kit`, the unikernel link kit its fused guests link against.",
+)
+
+def _unkernel_musl_sysroot_impl(ctx):
+    out = ctx.actions.declare_directory("out/{}".format(ctx.attr.name))
+    kit = ctx.files.kit
+    if len(kit) != 1 or not kit[0].is_directory:
+        fail("{}: kit must be one unikernel kit directory (an unkernel_dax_kernel's `kit` output group)".format(ctx.label))
+    clang_bin = ctx.file.clang_bin
+    tc_root = clang_bin.dirname[:-len("/bin")]
+
+    cmd = """set -euo pipefail
+root="$PWD"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# build-musl.sh runs inside an unkernel tree: give it the parts it reads, and musl's pinned
+# tarball where its fetch_verified finds it (so it downloads nothing).
+uk="$work/unkernel"
+mkdir -p "$uk/kernel/tools" "$uk/vendor/downloads"
+cp -L "$root/gpl/unkernel/kernel/tools/env.sh" "$uk/kernel/tools/env.sh"
+cp -RL "$root/gpl/unkernel/unikernel" "$uk/unikernel"
+cp -L "$root/{musl_tar}" "$uk/vendor/downloads/musl-{musl_version}.tar.gz"
+
+# The kernel's UAPI headers go in first, so that musl's own POSIX headers win where both exist.
+mkdir -p "$work/out/sysroot/include"
+cp -R "$root/{kit}/include/." "$work/out/sysroot/include/"
+
+export ZIG_GLOBAL_CACHE_DIR="$work/zig-global"
+export ZIG_LOCAL_CACHE_DIR="$work/zig-local"
+export HOME="$work/home"
+mkdir -p "$HOME"
+tc="$root/{tc_root}"
+export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
+CLANG="$tc/bin/clang" LLVM_AR="$tc/bin/llvm-ar" LLVM_RANLIB="$tc/bin/llvm-ranlib" \
+    ZIG="$root/{zig_bin}" KW_UNIKERNEL_OUT="$work/out" JOBS="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}" \
+    bash "$uk/unikernel/musl/build-musl.sh"
+
+# A sysroot missing either piece links programs that fail only once fused.
+for f in lib/libc.a lib/crt0.o lib/libcompiler_rt.a include/kw_unikernel.h include/linux/types.h; do
+    [[ -s "$work/out/sysroot/$f" ]] || {{ echo "wasm64 musl sysroot lacks $f" >&2; exit 1; }}
+done
+cp -R "$work/out/sysroot/." "$root/{out}/"
+""".format(
+        musl_tar = ctx.file.musl_archive.path,
+        musl_version = ctx.attr.musl_version,
+        kit = kit[0].path,
+        tc_root = tc_root,
+        zig_bin = ctx.file.zig_bin.path,
+        out = out.path,
+    )
+
+    ctx.actions.run_shell(
+        inputs = (
+            ctx.files.srcs +
+            ctx.files.llvm_toolchain +
+            ctx.files.zig_toolchain +
+            kit +
+            [ctx.file.musl_archive, clang_bin, ctx.file.zig_bin]
+        ),
+        outputs = [out],
+        command = cmd,
+        use_default_shell_env = True,
+        mnemonic = "UnkernelMusl",
+        progress_message = "Building unkernel's wasm64 musl sysroot ({})".format(ctx.attr.name),
+    )
+
+    return [DefaultInfo(files = depset([out]))]
+
+unkernel_musl_sysroot = rule(
+    implementation = _unkernel_musl_sysroot_impl,
+    attrs = {
+        "srcs": attr.label_list(
+            mandatory = True,
+            allow_files = True,
+            doc = "gpl/unkernel's unikernel/ tree and kernel/tools/env.sh.",
+        ),
+        "kit": attr.label(
+            mandatory = True,
+            doc = "The unikernel kit whose UAPI headers the sysroot takes.",
+        ),
+        "musl_archive": attr.label(
+            default = "@unkernel_musl//:musl.tar.gz",
+            allow_single_file = True,
+        ),
+        # Must match MUSL_VERSION in gpl/unkernel/unikernel/musl/build-musl.sh, which checks the
+        # tarball against its own SHA-256.
+        "musl_version": attr.string(default = "1.2.5"),
+        "llvm_toolchain": attr.label(
+            default = "@unkernel_llvm_toolchain//:all",
+            allow_files = True,
+        ),
+        "clang_bin": attr.label(
+            default = "@unkernel_llvm_toolchain//:bin/clang",
+            allow_single_file = True,
+        ),
+        "zig_toolchain": attr.label(
+            default = "@unkernel_zig//:all",
+            allow_files = True,
+        ),
+        "zig_bin": attr.label(
+            default = "@unkernel_zig//:zig",
+            allow_single_file = True,
+        ),
+    },
+    doc = "Builds unkernel's wasm64 musl sysroot (libc.a, crt0.o, compiler-rt, headers) that fused guest programs link against.",
+)
+
+# Compile flags of unkernel's wasm64 musl (build-musl.sh's WASM_FEATURES), which a guest program
+# must share: Wasm exception handling carries its setjmp/longjmp.
+_WASM64_GUEST_CFLAGS = [
+    "--target=wasm64-unknown-unknown",
+    "-mbulk-memory",
+    "-msimd128",
+    "-mrelaxed-simd",
+    "-mtail-call",
+    "-mextended-const",
+    "-mexception-handling",
+    "-mllvm",
+    "-wasm-enable-sjlj",
+    "-mllvm",
+    "-wasm-use-legacy-eh=false",
+    # The kernel is SMP and links against a shared memory.
+    "-matomics",
+]
+
+# The kernel's own final link (fake-llvm's ld.lld wrapper and arch/wasm's LDFLAGS_vmlinux), with
+# the 1 TiB memory cladefs's kernels take (MAX_MEMORY_WASM64, board 17016).
+_FUSED_LINK_FLAGS = [
+    "-mwasm64",
+    "-no-gc-sections",
+    "--no-merge-data-segments",
+    "--no-entry",
+    "--import-memory",
+    "--shared-memory",
+    # Its objects needn't all declare atomics: unkernel's musl is built without them (rekernel's
+    # unikernel link passes it too).
+    "--no-check-features",
+    "--max-memory=1099511627776",
+    "--import-undefined",
+    "--error-limit=0",
+    "--export-table",
+    "--export=_start",
+    "--export=ret_from_fork",
+    "--export=kw_resume",
+    "--export=wasm_host_irqs",
+    "--export=linux_banner",
+    "--export=_end",
+    "--export=kw_prof",
+    "--export-if-defined=kw_secondary_entry",
+    "--export-if-defined=kw_secondary_resume",
+    "--export-if-defined=__wasm_init_memory_flag",
+    "--export-if-defined=kw_abi_version",
+]
+
+def _unkernel_fused_guest_impl(ctx):
+    out = ctx.actions.declare_file("out/{}.wasm".format(ctx.attr.name))
+    kit = ctx.files.kit
+    sysroot = ctx.files.sysroot
+    if len(kit) != 1 or not kit[0].is_directory:
+        fail("{}: kit must be one unikernel kit directory".format(ctx.label))
+    if len(sysroot) != 1 or not sysroot[0].is_directory:
+        fail("{}: sysroot must be one wasm64 musl sysroot directory".format(ctx.label))
+    clang_bin = ctx.file.clang_bin
+    tc_root = clang_bin.dirname[:-len("/bin")]
+
+    cmd = """set -euo pipefail
+root="$PWD"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+tc="$root/{tc_root}"
+export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
+clang="$tc/bin/clang"
+wasm_ld="$root/{wasm_ld}"
+kit="$root/{kit}"
+sysroot="$root/{sysroot}"
+
+# 1. The program, compiled against the wasm64 musl.
+objs=()
+i=0
+cflags=({cflags})
+copts=({copts})
+for src in {srcs}; do
+    "$clang" "${{cflags[@]}}" ${{copts[@]+"${{copts[@]}}"}} -O2 -pthread -D__linux__ -D__unix__ \\
+        -nostdinc -isystem "$sysroot/include" -c "$root/$src" -o "$work/prog_$i.o"
+    objs+=("$work/prog_$i.o")
+    i=$((i + 1))
+done
+for o in {objects}; do
+    objs+=("$root/$o")
+done
+
+# 2. The program with its runtime as one relocatable object: crt0 (kw_unikernel_entry), musl,
+#    compiler-rt. What it leaves undefined (kw_uk_syscall, ...) the kernel defines.
+"$wasm_ld" -mwasm64 -r "${{objs[@]}}" "$sysroot/lib/crt0.o" \\
+    "$sysroot/lib/libc.a" "$sysroot/lib/libcompiler_rt.a" -o "$work/program.o"
+
+# 3. Every symbol it defines made local but the entry, its constructors deferred to the runner
+#    crt0 calls once the kernel runs it.
+"$root/{localize}" --keep kw_unikernel_entry --runner __uk_run_user_ctors \\
+    "$work/program.o" "$work/program_local.o" "$work/ctors.S"
+"$clang" "${{cflags[@]}}" -c "$work/ctors.S" -o "$work/ctors.o"
+
+# 4. Fused with the kernel.
+export_o=()
+[[ -f "$kit/vmlinux.export.o" ]] && export_o=("$kit/vmlinux.export.o")
+"$wasm_ld" --script="$kit/vmlinux.lds" {link_flags} \\
+    "$kit/vmlinux.o" ${{export_o[@]+"${{export_o[@]}}"}} "$kit/version-timestamp.o" \\
+    "$work/program_local.o" "$work/ctors.o" -o "$root/{out}"
+""".format(
+        tc_root = tc_root,
+        wasm_ld = ctx.file.wasm_ld.path,
+        kit = kit[0].path,
+        sysroot = sysroot[0].path,
+        srcs = _sh_words([f.path for f in ctx.files.srcs]),
+        objects = _sh_words([f.path for f in ctx.files.objects]),
+        cflags = _sh_words(_WASM64_GUEST_CFLAGS),
+        copts = _sh_words(ctx.attr.copts),
+        localize = ctx.executable._localize.path,
+        link_flags = " ".join(_FUSED_LINK_FLAGS),
+        out = out.path,
+    )
+
+    ctx.actions.run_shell(
+        inputs = (
+            ctx.files.srcs + ctx.files.objects + kit + sysroot + ctx.files.llvm_toolchain +
+            [ctx.file.wasm_ld, clang_bin]
+        ),
+        tools = [ctx.executable._localize],
+        outputs = [out],
+        command = cmd,
+        use_default_shell_env = True,
+        mnemonic = "UnkernelFuse",
+        progress_message = "Fusing {} into the unkernel kernel".format(ctx.label.name),
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+unkernel_fused_guest = rule(
+    implementation = _unkernel_fused_guest_impl,
+    attrs = {
+        "srcs": attr.label_list(allow_files = [".c"], doc = "The program's C sources."),
+        "objects": attr.label_list(
+            allow_files = [".o", ".a"],
+            doc = "The program's wasm64 objects or archives, built elsewhere (a Rust program's).",
+        ),
+        "copts": attr.string_list(),
+        "kit": attr.label(mandatory = True, doc = "The unikernel kit (an unkernel_dax_kernel's `kit` group)."),
+        "sysroot": attr.label(mandatory = True, doc = "The wasm64 musl sysroot (unkernel_musl_sysroot)."),
+        "wasm_ld": attr.label(mandatory = True, allow_single_file = True),
+        "llvm_toolchain": attr.label(
+            default = "@unkernel_llvm_toolchain//:all",
+            allow_files = True,
+        ),
+        "clang_bin": attr.label(
+            default = "@unkernel_llvm_toolchain//:bin/clang",
+            allow_single_file = True,
+        ),
+        "_localize": attr.label(
+            default = "//crates/fused_guest:fused-guest-localize",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+    doc = "Links a guest program into the unkernel kernel as one Wasm module (a fused guest; AGENTS.md: never kwemu).",
 )
 
 def _unkernel_wasm2c_impl(ctx):
@@ -771,7 +1071,7 @@ export LD_LIBRARY_PATH="$tc/lib:${{LD_LIBRARY_PATH:-}}"
 cc="$tc/bin/clang"
 jobs="${{CLADEFS_UNKERNEL_JOBS:-$(nproc)}}"
 
-"$root/{wasm2c}" "$root/{vmlinux}" \\
+"$root/{wasm2c}" "$root/{vmlinux}" {wasm2c_flags} \\
     --no-debug-names \\
     --module-name=uk \\
     --num-outputs={shards} \\
@@ -789,6 +1089,11 @@ rt_dir="$root/gpl/wabt/wasm2c"
 inc_dir="$root/gpl/unkernel/unikernel/include"
 simde_dir="$root/gpl/wabt/third_party/simde"
 cp "$root/gpl/unkernel/unikernel/tools/wasm2c-host.c" "$work/wasm2c-host.c"
+chmod u+w "$work/wasm2c-host.c"
+# cladefs's overlays on the host (gpl/patches/host), each applying exactly.
+for p in {host_patches}; do
+    patch --fuzz=0 -s "$work/wasm2c-host.c" < "$root/$p"
+done
 # Expose full DAX linear-memory pages via `memory.size` (so Linux `arch/wasm` sets
 # `wasm_linear_end = dax_total_bytes` for `kwdax` windows at >= 4 GiB) while keeping
 # `mem.size = ram_bytes` so RAM accesses stay on the fast path and DAX accesses fault through
@@ -811,6 +1116,7 @@ base_flags=(
     -ftrivial-auto-var-init=zero
     -DWASM_RT_FIXED_MEMORY_SIZE=1
     -DWASM_RT_SINGLE_THREAD_UNWIND=1
+    {shared_memory_cflags}
     "-I$rt_dir"
     "-I$inc_dir"
     "-I$work"
@@ -863,11 +1169,14 @@ chmod 755 "$root/{out_bin}"
         vmlinux = ctx.file.vmlinux.path,
         shards = ctx.attr.shards,
         out_bin = out_bin.path,
+        wasm2c_flags = "--enable-threads" if ctx.attr.shared_memory else "",
+        shared_memory_cflags = "-DUK_SHARED_MEMORY=1" if ctx.attr.shared_memory else "",
+        host_patches = _sh_words([f.path for f in ctx.files.host_patches]),
     )
 
     ctx.actions.run_shell(
         inputs = depset(
-            direct = ctx.files.runtime_srcs + ctx.files.llvm_toolchain + [
+            direct = ctx.files.runtime_srcs + ctx.files.host_patches + ctx.files.llvm_toolchain + [
                 ctx.file.wasm2c,
                 ctx.file.vmlinux,
                 clang_bin,
@@ -888,6 +1197,15 @@ unkernel_w2c_bin = rule(
     implementation = _unkernel_w2c_bin_impl,
     toolchains = ["@rules_rust//rust:toolchain_type"],
     attrs = {
+        "shared_memory": attr.bool(
+            default = False,
+            doc = "The kernel is SMP and imports a shared memory (a fused guest's): wasm2c --enable-threads, host -DUK_SHARED_MEMORY.",
+        ),
+        "host_patches": attr.label_list(
+            default = [],
+            allow_files = [".patch"],
+            doc = "cladefs's overlays on gpl/unkernel's wasm2c-host.c (gpl/patches/host).",
+        ),
         "vmlinux": attr.label(mandatory = True, allow_single_file = True),
         "wasm2c": attr.label(mandatory = True, allow_single_file = True),
         "runtime_srcs": attr.label_list(mandatory = True, allow_files = True),

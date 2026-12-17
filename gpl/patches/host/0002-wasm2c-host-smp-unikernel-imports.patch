@@ -1,0 +1,45 @@
+cladefs overlay on gpl/unkernel's wasm2c host: the SMP unikernel's imports (host networking
+refused, guest fork refused; board 18847). Applies after 0001.
+
+--- a/unikernel/tools/wasm2c-host.c
++++ b/unikernel/tools/wasm2c-host.c
+@@ -1213,7 +1213,39 @@
+ u32 w2c_unkernel_wasm_cpu_count(struct w2c_unkernel *uk) { (void)uk; return 1; }
+ u32 w2c_unkernel_wasm_cpu_start(struct w2c_unkernel *uk, u32 cpu, u64 idle) { (void)uk; (void)cpu; (void)idle; return (u32)-KW_ENODEV; }
+ void w2c_unkernel_wasm_stack_drop(struct w2c_unkernel *uk, u64 task) { (void)uk; (void)task; }
++
++#ifdef UK_SHARED_MEMORY
++/*
++ * The SMP unikernel's further imports (a fused guest's kernel; cladefs, board 18847).
++ *
++ * hnet is the unikernel's path from a guest's AF_INET/AF_INET6 sockets to the host's own: a
++ * cladefs guest talks to its host over vsock alone, so every hnet call is refused, and a tenant's
++ * guest has no way onto the host's network.
++ */
++#define KW_EACCES 13
++#define KW_ENOSYS 38
++u32 w2c_unkernel_wasm_hnet_claim_port(struct w2c_unkernel *uk, u32 port) { (void)uk; (void)port; return (u32)-KW_EACCES; }
++u32 w2c_unkernel_wasm_hnet_accept(struct w2c_unkernel *uk, u32 hfd, u64 peer, u32 nonblock) { (void)uk; (void)hfd; (void)peer; (void)nonblock; return (u32)-KW_EACCES; }
++u32 w2c_unkernel_wasm_hnet_connect(struct w2c_unkernel *uk, u32 af, u32 type, u64 addr, u32 port_be, u32 nonblock) { (void)uk; (void)af; (void)type; (void)addr; (void)port_be; (void)nonblock; return (u32)-KW_EACCES; }
++u64 w2c_unkernel_wasm_hnet_recv(struct w2c_unkernel *uk, u32 hfd, u64 buf, u64 len, u32 flags) { (void)uk; (void)hfd; (void)buf; (void)len; (void)flags; return (u64)-KW_EACCES; }
++u64 w2c_unkernel_wasm_hnet_send(struct w2c_unkernel *uk, u32 hfd, u64 buf, u64 len, u32 flags) { (void)uk; (void)hfd; (void)buf; (void)len; (void)flags; return (u64)-KW_EACCES; }
++u32 w2c_unkernel_wasm_hnet_poll(struct w2c_unkernel *uk, u64 hfds, u64 events, u64 revents, u32 nfds, u32 timeout_ms) { (void)uk; (void)hfds; (void)events; (void)revents; (void)nfds; (void)timeout_ms; return (u32)-KW_EACCES; }
++u32 w2c_unkernel_wasm_hnet_shutdown(struct w2c_unkernel *uk, u32 hfd, u32 how) { (void)uk; (void)hfd; (void)how; return (u32)-KW_EACCES; }
++u32 w2c_unkernel_wasm_hnet_close(struct w2c_unkernel *uk, u32 hfd) { (void)uk; (void)hfd; return (u32)-KW_EACCES; }
++u32 w2c_unkernel_wasm_hnet_so_error(struct w2c_unkernel *uk, u32 hfd) { (void)uk; (void)hfd; return (u32)-KW_EACCES; }
++void w2c_unkernel_wasm_hnet_wake(struct w2c_unkernel *uk, u32 cpu) { (void)uk; (void)cpu; }
+ 
++/*
++ * A guest program's fork(): rekernel forks the host process with the program's globals mapped
++ * copy-on-write. cladefs's guests don't fork (one program, threads only), so it is refused, and
++ * no region is set up for it.
++ */
++u64 w2c_unkernel_wasm_uk_fork(struct w2c_unkernel *uk, u32 child_cpu, u64 idle_task, u64 child_task, u64 is_child_out) { (void)uk; (void)child_cpu; (void)idle_task; (void)child_task; (void)is_child_out; return (u64)-KW_ENOSYS; }
++u32 w2c_unkernel_wasm_uk_cow_init(struct w2c_unkernel *uk, u64 start, u64 size) { (void)uk; (void)start; (void)size; return 0; }
++void w2c_unkernel_wasm_uk_cpu_dead(struct w2c_unkernel *uk, u32 cpu) { (void)uk; (void)cpu; _exit(0); }
++u32 w2c_unkernel_wasm_uk_cpu_is_dead(struct w2c_unkernel *uk, u32 cpu) { (void)uk; (void)cpu; return 1; }
++#endif
++
+ /* kwemu JIT disabled in pure AOT wasm2c builds (decoded-op tier runs natively) */
+ u32 w2c_unkernel_kw_host_jit_caps(struct w2c_unkernel *uk) { (void)uk; return 0; }
+ u32 w2c_unkernel_kw_host_jit_compile(struct w2c_unkernel *uk, u64 ptr, u64 len, u32 slot, u32 flags) {

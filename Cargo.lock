@@ -1935,6 +1935,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 
 [[package]]
+name = "fused_guest"
+version = "0.1.0"
+
+[[package]]
 name = "fuser"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
