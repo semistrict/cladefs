@@ -473,10 +473,6 @@ impl Places for Layered {
 /// How often recovery starts again before it gives up on a cell as lost.
 const RESTARTS: usize = 64;
 
-/// The ring of a recovery holding no key.
-// Immutable once made: the same for every simulated host of the process.
-static KEYLESS: std::sync::LazyLock<Arc<Ring>> = std::sync::LazyLock::new(Ring::keyless);
-
 /// How many segments' footers recovery reads at once, at most: their keys are known, the head
 /// naming them, so that a recovery reads none it needs not.
 const AT_ONCE: usize = 32;
@@ -758,7 +754,7 @@ type Flight<'a> = Shared<BucketFuture<'a, Result<Option<Arc<State>>, Error>>>;
 impl<'a, B: Bucket> Checkpoints<'a, B> {
     /// Reads checkpoints from `bucket`, keeping the last `keep` read.
     pub(crate) fn new(bucket: &'a B, keep: usize) -> Self {
-        let keys = &**KEYLESS;
+        let keys = Ring::keyless_ref();
         Self { bucket, keep, read: Mutex::default(), listed: None, served: Mutex::default(), keys }
     }
 
@@ -997,11 +993,11 @@ enum CachedAuth {
     /// Decoded unauthenticated (keyless reader); cannot satisfy an encrypted reader.
     Unauthenticated,
     /// MAC-verified under `key_id` whose DEK matches `dek_tag` via SHA-256.
-    #[cfg(any(feature = "full", feature = "wasm-client"))]
+    #[cfg(feature = "full")]
     Keyed { key_id: extent_frame::KeyId, dek_tag: [u8; 32] },
 }
 
-#[cfg(any(feature = "full", feature = "wasm-client"))]
+#[cfg(feature = "full")]
 fn dek_tag(dek: &extent_keys::Secret, cell: CellId, key_id: extent_frame::KeyId) -> [u8; 32] {
     use sha2::{Digest as _, Sha256};
     let mut h = Sha256::new();
@@ -1015,7 +1011,7 @@ fn dek_tag(dek: &extent_keys::Secret, cell: CellId, key_id: extent_frame::KeyId)
 }
 
 impl CachedAuth {
-    #[cfg(any(feature = "full", feature = "wasm-client"))]
+    #[cfg(feature = "full")]
     fn from_decode(
         cell: CellId,
         reader: &dyn extent_frame::Keys,
@@ -1027,7 +1023,7 @@ impl CachedAuth {
         }
     }
 
-    #[cfg(not(any(feature = "full", feature = "wasm-client")))]
+    #[cfg(not(feature = "full"))]
     fn from_decode(
         _cell: CellId,
         _reader: &dyn extent_frame::Keys,
@@ -1040,7 +1036,7 @@ impl CachedAuth {
         if !reader.encrypted() {
             return true;
         }
-        #[cfg(any(feature = "full", feature = "wasm-client"))]
+        #[cfg(feature = "full")]
         if let Self::Keyed { key_id, dek_tag: cached } = self {
             return reader.dek(key_id).is_some_and(|dek| dek_tag(dek, cell, key_id) == cached);
         }
