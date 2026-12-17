@@ -4628,7 +4628,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // (review 916 #5357). Of a making a boot resumed, nothing to open on at once (board
         // 18522): its making waited for likewise, ended whichever way, the cell then taken as its
         // head says, or found none.
-        self.settle_kept_making(&recovering, bucket).await?;
+        let kept = self.settle_kept_making(&recovering, bucket).await?;
         if self.options.require_wal.is_none()
             && let Some(host) = &self.host
             && let Some(unborn) = host.takings.adopt(cell, recovering.bucket())
@@ -4663,6 +4663,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let adopted = self.start_adopted(recovering, options, bucket, (host, unborn));
                 return Box::pin(adopted).await;
             }
+        }
+        // A making kept that this opening did not wait to its end (settled by its own end, left
+        // to the next boot, between the look above and the adoption: hotbed review 1413 #6227):
+        // its record there still, the cell is not taken past it.
+        if kept && Self::keeps_making(&recovering).await? {
+            return Err(bucket_cell::Error::Raced.into());
         }
         // Run conditional-write probing concurrently with read-only head validation and
         // checkpoint/segment recovery so `defer_warm` daemons hide the probe RTTs completely
@@ -5094,12 +5100,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// absence is made durable, once a run, so that no power loss brings back a record a run
     /// before removed and ended before its removal's sync (#6214). Only a take moves a cell past
     /// its making, so every take is behind this.
+    ///
+    /// Whether a making was kept, which the opening, its making ended or not, looks for again
+    /// before its take ([`Shared::keeps_making`]).
     async fn settle_kept_making(
         &self,
         recovering: &Recovering<D>,
         bucket: &Arc<B>,
-    ) -> Result<(), Failure> {
-        let Some(host) = &self.host else { return Ok(()) };
+    ) -> Result<bool, Failure> {
+        let Some(host) = &self.host else { return Ok(false) };
         let (cell, url) = (recovering.cell(), recovering.bucket());
         let synced = host.takings.keeps_none(cell, url);
         let dir = recovering.shared_dir();
@@ -5120,12 +5129,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         };
         let Some(record) = read.map_err(failed)? else {
             host.takings.kept_none(cell, url);
-            return Ok(());
+            return Ok(false);
         };
         let maker = (Arc::clone(bucket), url.map(str::to_owned));
         let kms = Arc::clone(&self.keys.kms);
         let left = (recovering.token(), recovering.has_wal());
-        resume_making(host, (dir, record), maker, kms, self.spawn.clone(), left)
+        resume_making(host, (dir, record), maker, kms, self.spawn.clone(), left)?;
+        Ok(true)
+    }
+
+    /// cladefs: whether the directory of the cell `recovering` recovered keeps a making record
+    /// still: one whose making ended removed it, durably, before ending ([`Ended::ended`]).
+    async fn keeps_making(recovering: &Recovering<D>) -> Result<bool, Failure> {
+        let (cell, dir) = (recovering.cell(), recovering.shared_dir());
+        let read = host_fs::blocking_async(move || crate::making_record::read(&*dir, cell)).await;
+        let kept = read.map_err(|err: anyhow::Error| {
+            Failure::Local(Arc::new(err.context(format!("cell {cell}'s making record"))))
+        })?;
+        Ok(kept.is_some())
     }
 
     /// cladefs: what an unborn cell's plan holds but its head, the opening's own, of the cell
