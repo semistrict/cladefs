@@ -451,10 +451,14 @@ async fn forks_made_on_their_hosts_reach_the_bucket_made_first() {
 /// drain ends within the cluster audit's 3 s, its making kept in its cell's directory; the host
 /// started again on its disk resumes it, which ends once another host's take of the parent does,
 /// and the child, opened there, reads what it inherited and what its guest committed before the
-/// drain. Without the making record, the child opens never (`ENOENT`).
+/// drain. Placed again after its head's create (board 18426), it is made at the later placement:
+/// without the making record, its next opening, of a placement its head does not carry, would not
+/// finish it, and it would stay being made for good.
 #[madsim::test]
 async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
-    use cladefs::cladefsd::control::proto::{CellKind, MakeVersionRequest, SyncCellRequest};
+    use cladefs::cladefsd::control::proto::{
+        CellKind, MakeVersionRequest, PlaceCellRequest, StatCellRequest, SyncCellRequest,
+    };
     /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM.
     const AUDITED: Duration = Duration::from_secs(3);
     let (bucket, _) = world();
@@ -537,10 +541,29 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
         let bucket = bucket.clone();
         async move { bucket_cell::head::get(&*bucket, id(cell)).await.unwrap() }
     };
-    assert!(
-        head_of(child).await.is_none_or(|head| head.forking().is_some()),
-        "the fork was made of a parent mid-take"
-    );
+    // Its head created being made, at the placement it was made at, its protocol waiting out the
+    // parent's take from there.
+    let until = madsim::time::Instant::now() + Duration::from_secs(60);
+    let created = loop {
+        match head_of(child).await {
+            Some(head) => break head,
+            None => assert!(madsim::time::Instant::now() < until, "the fork's head never created"),
+        }
+        madsim::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(created.forking().is_some(), "the fork was made of a parent mid-take: {created:?}");
+    // Board 18426: placed again on its host as its making runs, after its head's create: the later
+    // placement folded into the making's publish, in no head yet, its host's description alone
+    // saying it. The next boot's making publishes at it, the placement no opening fences.
+    let placed = nodes[0].spawn(async move {
+        let mut daemon = connect(1).await;
+        let stat = StatCellRequest { tenant: 0, cell: child };
+        let token = daemon.stat_cell(stat).await.unwrap().into_inner().placement_token + 1;
+        daemon.place_cell(PlaceCellRequest { tenant: 0, cell: child, token }).await.unwrap();
+        token
+    });
+    let placed = placed.await.unwrap();
+    assert!(created.token < placed, "placed again at {placed}, its head at {}", created.token);
     // SIGTERM: drained within the audit's bound, cleanly, its making left to the next boot.
     let drained = nodes[0].spawn(async {
         let daemon = current_daemon().filter(|d| d.serving()).expect("host 1 serves");
@@ -580,6 +603,7 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
     assert_eq!(host_fs::losses(nodes[0].id()), losses, "host 1 started again on its own disk");
     let made = head_of(child).await.expect("the fork's head");
     assert!(!made.deleted() && made.forking().is_none(), "the fork {child}: {made:?}");
+    assert_eq!(made.token, placed, "the fork {child} made at its later placement: {made:?}");
 }
 
 /// cladefs: board 16307: the control RPCs of a VM's boot, each within its budget
