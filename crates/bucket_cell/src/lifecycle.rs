@@ -475,12 +475,6 @@ mod full_ops {
             }
         };
         let refused = match refused {
-            None => check_fork_root_storage(bucket, child, version, origin, keys, checkpoint)
-                .await
-                .err(),
-            refused => refused,
-        };
-        let refused = match refused {
             None => match checkpoint {
                 CheckpointHint::Confirmed if parent_head.is_some() => None,
                 CheckpointHint::State(state) => recovery::checkpoint_at_with(
@@ -543,9 +537,7 @@ mod full_ops {
     /// cladefs: prepares `child`, an ephemeral cell of kind `kind` and wrapped `keys`, to live in
     /// its home bucket (board 14975, board 15005 / review 236):
     ///
-    /// - Requires `bucket.ratchet().storage() >= layout::STORAGE_PROMOTING_HEAD` (`2`), failing
-    ///   hard with [`Error::FormatGated`] until the bucket is ratcheted.
-    /// - Records `promoting: Some(incarnation)` on `child`'s [`Head`] (v36) for both forked and
+    /// - Records `promoting: Some(incarnation)` on `child`'s [`Head`] for both forked and
     ///   standalone cells, fencing non-promotion takes/deletes without overloading
     ///   `token == u64::MAX` and allowing the collector to reap stranded prepared heads (forks and
     ///   standalone cells alike) once `incarnation` is decommissioned.
@@ -563,14 +555,6 @@ mod full_ops {
         incarnation: u64,
         keys: &PromoteKeys,
     ) -> Result<Promoted, Error> {
-        let storage = bucket.storage_for(child).await?;
-        if storage < layout::STORAGE_PROMOTING_HEAD {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_PROMOTING_HEAD,
-                gated: storage,
-            });
-        }
         let check_decommissioned = async || -> Result<bool, Error> {
             // `incarnation == 0` marks a standalone ephemeral cell promoted from a daemon without
             // `CLADEFSD_EPHEMERAL` configured (board 15048, review 241 finding 1247).
@@ -1400,7 +1384,6 @@ mod full_ops {
                 return Err(Error::NotShared(origin.parent));
             }
         }
-        check_fork_root_storage(bucket, child, version, origin, keys, checkpoint).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
         if let Some(inheriting) = &inheriting {
@@ -1475,67 +1458,6 @@ mod full_ops {
             refer(bucket, origin, child, owner).await?;
         }
         Ok(left)
-    }
-
-    /// Refuses forks whose inherited `root` requires a higher `storage` ratchet version than
-    /// `child`'s owning bucket currently allows (doc-28, review 452 #2886, review 453
-    /// #2895/#2896/#2902).
-    ///
-    /// Never trusts a cached parent ratchet (another host may already have written v3), only
-    /// accepts `CheckpointHint::State(state)` when bound to `(origin.parent, origin.at)`, and
-    /// never authorizes a fork on `Error::Lost` unless the parent head confirms the version was
-    /// genuinely deleted or shredded.
-    pub async fn check_fork_root_storage(
-        bucket: &impl Bucket,
-        child: CellId,
-        version: u64,
-        origin: Origin,
-        keys: Parents<'_>,
-        checkpoint: CheckpointHint<'_>,
-    ) -> Result<(), Error> {
-        let child_storage = bucket.storage_for(child).await?;
-        if child_storage >= layout::STORAGE_BLOCK_DEVICE_JOURNAL {
-            return Ok(());
-        }
-        if let CheckpointHint::State(state) = checkpoint
-            && state.cell == origin.parent
-            && state.through == Some(origin.at)
-        {
-            let needed = layout::root_required_storage(state.root.as_deref());
-            if needed > child_storage {
-                return Err(Error::FormatGated { family: "storage", needed, gated: child_storage });
-            }
-            return Ok(());
-        }
-        let classify_lost = async |lost: Error| -> Error {
-            match crate::states::trusted_waiting(bucket, origin.parent).await {
-                Ok(Some(head)) if head.shredded => crate::keys::shredded(origin.parent),
-                Ok(head) => {
-                    let named = head
-                        .as_ref()
-                        .and_then(|h| h.version(version))
-                        .filter(|v| v.at == origin.at && v.epoch == origin.epoch);
-                    if named.is_none() { Error::Deleted } else { lost }
-                }
-                Err(err) => err,
-            }
-        };
-        let ring = match keys.ring(bucket, origin.parent).await {
-            Ok(ring) => ring,
-            Err(lost @ Error::Lost(_)) => return Err(classify_lost(lost).await),
-            Err(err) => return Err(err),
-        };
-        let recovered =
-            match recovery::recover_version(bucket, origin.parent, origin.at, &ring).await {
-                Ok(recovered) => recovered,
-                Err(lost @ Error::Lost(_)) => return Err(classify_lost(lost).await),
-                Err(err) => return Err(err),
-            };
-        let needed = layout::root_required_storage(recovered.state.root.as_deref());
-        if needed > child_storage {
-            return Err(Error::FormatGated { family: "storage", needed, gated: child_storage });
-        }
-        Ok(())
     }
 
     /// The fork being made of the version `version`, of `origin`, to `child`, made, the child's head's
@@ -1696,12 +1618,12 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, check_fork_root_storage,
-    decommission, delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references,
-    fork_claimed, fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version,
-    fork_version_keyed, fork_version_keyed_with, has_ephemeral_reference, place_token,
-    promote_ephemeral, raise_token, refer_ephemeral, referenced_at, resume_claimed,
-    transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
+    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
+    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
+    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
+    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
+    refer_ephemeral, referenced_at, resume_claimed, transfer_promotion, unrefer_ephemeral,
+    unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

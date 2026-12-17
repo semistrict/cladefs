@@ -488,31 +488,30 @@ fn v40_records_convert_and_reader_pins_work_at_write_floor() {
     }
 
     let wal_rec = Record::of(&Head { paths: Paths::NEW, ..head_wal() });
-    let (fmt8, bytes8) = wal_rec.encode_for_storage(layout::STORAGE_READER_PINS).unwrap();
+    let (fmt8, bytes8) =
+        wal_rec.encode_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).unwrap();
     assert_eq!(fmt8, 41);
     assert_eq!(Record::decode(CELL, &bytes8).unwrap().format, 41);
 
     futures::executor::block_on(async {
         let base = crate::testing::SimBucket::new();
-        let v7 = crate::testing::Direct(
-            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_WAL)),
-        );
+        let below = formats::gates::OLDEST_WRITABLE_STORAGE - 1;
+        let v7 = crate::testing::Direct(base.with_ratchet(crate::testing::ratchet_at(below)));
         let err = crate::reader_pin::ReaderPin::acquire(&v7, CELL, 0)
             .await
-            .expect_err("storage v7 must refuse ReaderPin::acquire");
+            .expect_err("storage below write floor must refuse ReaderPin::acquire");
         assert!(
             matches!(
                 err,
-                crate::Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_READER_PINS,
-                    gated: layout::STORAGE_WAL,
-                }
+                crate::Error::Gates(formats::GateError::BelowWriteFloor {
+                    gated,
+                    floor: formats::gates::OLDEST_WRITABLE_STORAGE,
+                }) if gated == below
             ),
-            "unexpected error for storage v7 ReaderPin::acquire: {err:?}"
+            "unexpected error for below-floor ReaderPin::acquire: {err:?}"
         );
         let v8 = crate::testing::Direct(
-            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_READER_PINS)),
+            base.with_ratchet(crate::testing::ratchet_at(formats::gates::OLDEST_WRITABLE_STORAGE)),
         );
         let pin = crate::reader_pin::ReaderPin::acquire(&v8, CELL, 0).await.unwrap();
         assert!(matches!(

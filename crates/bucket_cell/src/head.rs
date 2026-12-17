@@ -25,7 +25,7 @@
 //! second of an object: its swaps are spaced so ([`crate::bucket::Bucket::rewritable`], TASK-690),
 //! each naming all that landed since.
 //!
-//! cladefs: from bucket layout 39 on (doc-33, board 16319; [`layout::STORAGE_EPOCH_STATES`]), the
+//! cladefs: from bucket layout 39 on (doc-33, board 16319; storage v6), the
 //! head object is the cell's taking record ([`layout::Record`]), written only by a take's claim, a
 //! deletion, a shred, a key rotation and a promotion's cutover; its writer's progress is in its
 //! states, and its commits are acknowledged by a GET of the record ([`crate::states`]). A read

@@ -963,36 +963,23 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// Conditionally updates `Record::wal` on `<C>head` to `wal` (board 16717), respecting the
-    /// bucket's rewrite pacing (`Bucket::rewritable`) and `storage >= STORAGE_WAL` ratchet gate.
+    /// bucket's rewrite pacing (`Bucket::rewritable`).
     ///
     /// Returns `Ok(true)` if the head object was swapped, `Ok(false)` if `Record::wal` already
-    /// equaled `wal`, `Err(Error::FormatGated)` if setting `Some(_)` before the bucket is ratcheted
-    /// to storage v7, or `Err(Error::Fenced)` (stopping the writer) if another writer took the
+    /// equaled `wal`, or `Err(Error::Fenced)` (stopping the writer) if another writer took the
     /// cell over.
     pub async fn set_wal(&self, wal: Option<[u8; 16]>) -> Result<bool, Error> {
         if let Some(error) = &self.inner().stopped {
             return Err(error.clone());
         }
-        if let Some(uuid) = wal {
-            if !layout::is_valid_wal_uuid(uuid) {
-                return Err(Error::Corrupt(format!(
-                    "{}: invalid WAL UUIDv7 {}",
-                    self.cell,
-                    layout::format_wal_uuid(uuid)
-                )));
-            }
-            let mut storage = self.storage();
-            if storage < layout::STORAGE_WAL {
-                storage = self.bucket.storage_for(self.cell).await?;
-                self.storage.store(storage, std::sync::atomic::Ordering::Release);
-            }
-            if storage < layout::STORAGE_WAL {
-                return Err(Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_WAL,
-                    gated: storage,
-                });
-            }
+        if let Some(uuid) = wal
+            && !layout::is_valid_wal_uuid(uuid)
+        {
+            return Err(Error::Corrupt(format!(
+                "{}: invalid WAL UUIDv7 {}",
+                self.cell,
+                layout::format_wal_uuid(uuid)
+            )));
         }
         {
             let inner = self.inner();

@@ -5,7 +5,7 @@
 //! cladefs: a cell's per-epoch states, and the reads that count and trust them (doc-33, board
 //! 16319; the spec is specs/bucket's Bucket.tla).
 //!
-//! From bucket layout 39 on ([`layout::STORAGE_EPOCH_STATES`]), a cell's head object is its taking
+//! From bucket layout 39 on (storage v6), a cell's head object is its taking
 //! record ([`Record`]), which no commit writes. What its writer acknowledged is in its states
 //! ([`EpochState`], [`layout::state`]), each a create of a key of its own epoch's, written once,
 //! never conditional on another object. A writer's write, a segment or a state, **counts only
@@ -388,7 +388,10 @@ async fn epochs_beside(
     bucket: &impl Bucket,
     cell: CellId,
 ) -> Option<Result<Vec<u64>, bucket::Refused>> {
-    match bucket.ratchet().storage() >= layout::STORAGE_EPOCH_STATES {
+    /// Storage level that introduced per-epoch state objects (`bucket layout` v39); read-only
+    /// opens on pre-v6 buckets skip the unnecessary epoch-path listing.
+    const LEGACY_EPOCH_STATES_STORAGE: u32 = 6;
+    match bucket.ratchet().storage() >= LEGACY_EPOCH_STATES_STORAGE {
         true => Some(crate::epochs::of(bucket, cell).await),
         false => None,
     }

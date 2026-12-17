@@ -17,7 +17,6 @@ use crate::grants::Grants;
 use crate::grpc::Served;
 use crate::memory;
 use crate::storage;
-use bucket_cell::Bucket as _;
 use bucket_cell::cell::Kind;
 use cladefs_core::Errno;
 use proto::cladefsd_client::CladefsdClient;
@@ -877,14 +876,8 @@ pub(crate) fn saying(errno: Errno, message: String) -> Status {
     status
 }
 
-/// cladefs: checks the requested `fsync` level (doc-12, board 16717), resolving the storage format
-/// gate against the target routed member bucket when taking an existing cell (`target = Some(id)`,
-/// review 916 #5358).
-async fn check_fsync_level(
-    daemon: &Daemon,
-    fsync: i32,
-    target: Option<bucket_cell::layout::CellId>,
-) -> Result<bucket_cell::layout::Fsync, Status> {
+/// cladefs: checks the requested `fsync` level (doc-12, board 16717).
+fn check_fsync_level(daemon: &Daemon, fsync: i32) -> Result<bucket_cell::layout::Fsync, Status> {
     #[allow(deprecated)]
     match FsyncLevel::try_from(fsync) {
         Ok(FsyncLevel::Ordered) => Ok(bucket_cell::layout::Fsync::Ordered),
@@ -901,43 +894,10 @@ async fn check_fsync_level(
                     "FSYNC_LEVEL_WAL requires a durable managed disk".to_owned(),
                 ));
             }
-            check_wal_storage_gate(daemon, target, "FSYNC_LEVEL_WAL").await?;
             Ok(bucket_cell::layout::Fsync::Wal)
         }
         Err(_) => Err(status(Errno::EINVAL)),
     }
-}
-
-/// Fails fast with `FAILED_PRECONDITION` (`ENOTSUP`) when the target bucket's storage format gate
-/// is below `STORAGE_WAL` (7), pointing the operator at `cladefsctl ratchet <URL>` (board 16717,
-/// review 916 #5358).
-async fn check_wal_storage_gate(
-    daemon: &Daemon,
-    target: Option<bucket_cell::layout::CellId>,
-    what: &str,
-) -> Result<(), Status> {
-    let gated = match (target, daemon.bucket.get()) {
-        (Some(cell), Some(bucket)) => match bucket.storage_for_once(cell).await {
-            Ok(storage) => storage,
-            // Defer transient bucket errors to `Shared::start`, which retries and enforces
-            // `bucket.storage_for(cell)` before any `head::take` CAS.
-            Err(_) => return Ok(()),
-        },
-        _ => daemon.host.bucket_host().ratchet().storage(),
-    };
-    let needed = bucket_cell::layout::STORAGE_WAL;
-    if gated < needed {
-        let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
-            .filter(|u| !u.contains('@') && !u.contains('?'))
-            .unwrap_or_else(|| "URL".to_owned());
-        let message = format!(
-            "bucket storage format gate is {gated}, POSIX WAL (FSYNC_LEVEL_WAL) requires storage \
-             version {needed}; run `cladefsctl ratchet {url}` to raise it"
-        );
-        log::warn!("cladefsd: {what}: {message}");
-        return Err(saying(Errno::ENOTSUP, message));
-    }
-    Ok(())
 }
 
 /// The reply to a call that did, or failed with an errno.
@@ -1445,26 +1405,6 @@ async fn commit_staged(
     detached.await.unwrap_or_else(|unfinished| Err(Status::unavailable(unfinished.to_string())))
 }
 
-/// Fails fast with a clear `FAILED_PRECONDITION` (`ENOTSUP`) message and warning log when the
-/// bucket's storage format gate is below `STORAGE_DISK_KIND` (3), pointing the operator at
-/// `cladefsctl ratchet <URL>`.
-fn check_disk_storage_gate(daemon: &Daemon, what: &str) -> Result<(), Status> {
-    let gated = daemon.host.bucket_host().ratchet().storage();
-    let needed = bucket_cell::layout::STORAGE_DISK_KIND;
-    if gated < needed {
-        let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
-            .filter(|u| !u.contains('@') && !u.contains('?'))
-            .unwrap_or_else(|| "URL".to_owned());
-        let message = format!(
-            "bucket storage format gate is {gated}, disk cells require storage version {needed}; \
-             run `cladefsctl ratchet {url}` to raise it"
-        );
-        log::warn!("cladefsd: {what}: {message}");
-        return Err(saying(Errno::ENOTSUP, message));
-    }
-    Ok(())
-}
-
 /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
 /// `block_device::BlockDevice` cell formatted as ext4 or XFS.
 async fn import_disk(
@@ -1478,7 +1418,6 @@ async fn import_disk(
     if options.ephemeral && options.make_version {
         return Err(status(Errno::EINVAL));
     }
-    check_disk_storage_gate(daemon, "importing disk cell")?;
     room_for_a_cell(daemon)?;
     let (disk, staging) = stage_for(daemon, tenant).await?;
     let (made, version) = match cells::import_disk(
@@ -1719,8 +1658,7 @@ impl Cladefsd for Control {
         let upload_interval =
             cells::parse_upload_interval_ms(upload_interval_ms).map_err(status)?;
         room_for_a_cell(&self.daemon)?;
-        let wal_target = (cell != 0).then_some(bucket_cell::layout::CellId { tenant, id: cell });
-        let fsync = check_fsync_level(&self.daemon, fsync, wal_target).await?;
+        let fsync = check_fsync_level(&self.daemon, fsync)?;
         #[allow(deprecated)]
         let kind = match CellKind::try_from(kind) {
             Ok(CellKind::Fxfs) if cell == 0 => {
@@ -1735,10 +1673,7 @@ impl Cladefsd for Control {
             Ok(CellKind::Fxfs) => Kind::Disk,
             Ok(CellKind::Sqlite) => Kind::Sqlite,
             Ok(CellKind::Memory) => Kind::Memory,
-            Ok(CellKind::Disk) => {
-                check_disk_storage_gate(&self.daemon, "creating disk cell")?;
-                Kind::Disk
-            }
+            Ok(CellKind::Disk) => Kind::Disk,
             Err(_) => return Err(status(Errno::EINVAL)),
         };
         let pool = Arc::clone(self.disk_pool()?);
@@ -1993,7 +1928,7 @@ impl Cladefsd for Control {
             fsync,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
-        let fsync = check_fsync_level(&self.daemon, fsync, None).await?;
+        let fsync = check_fsync_level(&self.daemon, fsync)?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
         if ephemeral && persistent == Some(true) {
             return Err(status(Errno::EINVAL));

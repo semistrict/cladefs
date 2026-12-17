@@ -135,70 +135,25 @@ pub struct Child {
 /// 38: [`ActiveWal::shared`] records host-shared multi-cell fast WAL stream coordinates
 /// (`hosts/<incarnation>/wal/<stream_epoch>/<segment>`, `fast wal` v2) ungated at `storage` v5;
 /// version 35..=37 heads decode through frozen `v37::FastWal` (`shared: None`).
-/// 39 (doc-33, board 16319), ungated at `storage` v6 ([`STORAGE_EPOCH_STATES`]): the head object is
+/// 39 (doc-33, board 16319), ungated at `storage` v6: the head object is
 /// the cell's taking record ([`Record`]), which only a take's claim, a deletion, a shred, a key
 /// rotation and a promotion's cutover write; a writer's progress is its per-epoch states
 /// ([`EpochState`], [`state`]), each written once, and its commits are acknowledged by a GET of the
 /// record ([`crate::states`]). Version 31..=38 heads decode through frozen [`v38::Head`] and read as
 /// a record whose progress is the head's own ([`Head::opened_epoch`]).
-/// 40 (board 16717), ungated at `storage` v7 ([`STORAGE_WAL`]): [`Fsync::Wal`] (POSIX WAL, local
+/// 40 (board 16717), ungated at `storage` v7: [`Fsync::Wal`] (POSIX WAL, local
 /// NVMe or attached zonal block storage) and [`Record::wal`] (`Option<[u8; 16]>` RFC 9562 UUIDv7
 /// naming the WAL volume holding un-uploaded commits for this cell); version 39 records decode
 /// through frozen [`v39::Record`] (`wal: None`).
-/// 41 (board 16957), ungated at `storage` v8 ([`STORAGE_READER_PINS`]): [`Kind::ReaderPin`]
+/// 41 (board 16957), ungated at `storage` v8: [`Kind::ReaderPin`]
 /// (`<C>refs/<at>/reader-pins/<run>`), expiring per-reader GC pins that keep a read-only open's
 /// snapshot alive in the bucket without modifying the cell's head.
 pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 41);
-
-/// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
-pub const STORAGE_PROMOTING_HEAD: u32 = 2;
-
-/// Bucket `storage` ratchet version that ungates `bucket layout` v37 ([`crate::cell::Kind::Disk`]).
-pub const STORAGE_DISK_KIND: u32 = 3;
-
-/// Bucket `storage` ratchet version that ungates `block device` v3 (root-indexed delta journal).
-pub const STORAGE_BLOCK_DEVICE_JOURNAL: u32 = 4;
-
-/// Bucket `storage` ratchet version that ungates `bucket layout` v38 ([`ActiveWal::shared`]) and
-/// `fast wal` v2 (host-shared multi-cell fast WAL streams).
-pub const STORAGE_SHARED_FAST_WAL: u32 = 5;
-
-/// Bucket `storage` ratchet version that ungates `bucket layout` v39: the taking [`Record`], the
-/// per-epoch [`EpochState`]s, and acknowledgements by a GET of the record (doc-33, board 16319).
-pub const STORAGE_EPOCH_STATES: u32 = 6;
-
-/// Bucket `storage` ratchet version that ungates `bucket layout` v40 ([`Fsync::Wal`] and
-/// [`Record::wal`] UUIDv7) and `local wal` v1 (board 16717).
-pub const STORAGE_WAL: u32 = 7;
-
-/// Bucket `storage` ratchet version that ungates `bucket layout` v41 ([`Kind::ReaderPin`]
-/// expiring GC pins for read-only opens, board 16957).
-pub const STORAGE_READER_PINS: u32 = 8;
 
 /// Bucket `storage` ratchet version that ungates `cell directory` v21: in-place `Encryption::Sectors`
 /// local segments and authenticated local punch-tail journals (`FALLOC_FL_PUNCH_HOLE`) for
 /// bucket-backed cells' un-uploaded tails (board 17310).
 pub const STORAGE_LOCAL_PUNCH_TAIL: u32 = 9;
-
-/// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
-///
-/// Block-device roots begin with `"CLADEBLK"` followed by a little-endian `u32` format version;
-/// v3+ roots carry the delta journal ungated at [`STORAGE_BLOCK_DEVICE_JOURNAL`]. Older
-/// block-device roots and non-block-device roots require no higher storage gate.
-pub fn root_required_storage(root: Option<&[u8]>) -> u32 {
-    const BLOCK_MAGIC: &[u8; 8] = b"CLADEBLK";
-    const BLOCK_V3: u32 = 3;
-    let Some(bytes) = root else {
-        return formats::gates::OLDEST_STORAGE;
-    };
-    if bytes.len() >= 12 && &bytes[..8] == BLOCK_MAGIC {
-        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if version >= BLOCK_V3 {
-            return STORAGE_BLOCK_DEVICE_JOURNAL;
-        }
-    }
-    formats::gates::OLDEST_STORAGE
-}
 
 /// Bucket layout format 35: the last format whose staged promotion heads lacked [`Head::promoting`]
 /// and overloaded `end == 0 && token == u64::MAX` (read-only compatibility check; board 15005).
@@ -213,7 +168,7 @@ pub(crate) const FORMAT_V35_STAGED: u32 = 35;
 /// bump that forgets to drop the pre-floor arm does not compile.
 pub const fn format_for_storage(storage: u32) -> u32 {
     const _: () = assert!(
-        formats::gates::OLDEST_WRITABLE_STORAGE == STORAGE_READER_PINS
+        formats::gates::OLDEST_WRITABLE_STORAGE == 8
             && formats::gates::CURRENT_STORAGE == STORAGE_LOCAL_PUNCH_TAIL,
         "storage ratchet floor/current moved: update bucket_cell::layout::format_for_storage arms \
          and drop pre-floor encoders"
