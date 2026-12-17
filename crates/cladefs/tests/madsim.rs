@@ -210,7 +210,8 @@ async fn two_daemons_boot_as_hosts_and_one_takes_the_others_cell() {
 /// any moment, before its head lands, as it uploads or after, the collector passing over the
 /// bucket meanwhile: the bucket holds nothing of the cell, or its head with whatever else, never
 /// its segments without it; and a cell whose head landed another host takes, its recovery finding
-/// nothing lost. A cell its host lost before its head is lost (Ordered allows it).
+/// nothing lost. A cell whose host was killed before its head landed is made by that host's next
+/// boot, its making kept on its disk (board 18522), then taken as any.
 #[madsim::test]
 async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
     use madsim::rand::Rng as _;
@@ -287,7 +288,17 @@ async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
                 headless.is_empty(),
                 "round {round}: cell {cell}'s objects {headless:?} are in the bucket, its head not"
             );
-            continue;
+            // Board 18522: told made before its head landed, its making kept on its host's disk,
+            // which that host's next boot resumes: its head lands, no bucket's fault lasting. No seed
+            // reaches this yet, its BUGGIFY hold never outlasting the kill's wait (board 18842).
+            let until = madsim::time::Instant::now() + Duration::from_secs(60);
+            while bucket_cell::head::get(&*bucket, id).await.unwrap().is_none() {
+                assert!(
+                    madsim::time::Instant::now() < until,
+                    "round {round}: cell {cell}, told made, never made by its host's next boot"
+                );
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         let taken = manager.spawn(try_take(2, cell, round + 2)).await.unwrap();
         if let Err(lost) = taken {
