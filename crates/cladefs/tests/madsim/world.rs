@@ -767,6 +767,9 @@ impl Clog {
 #[must_use = "a cut is mended as its hold drops"]
 pub struct Cut {
     cuts: Cuts,
+    /// The network it cut, which it mends: its own, not the runtime current as it drops, which may
+    /// be none by then (review 1383).
+    sim: Arc<madsim::net::NetSim>,
     clogs: Vec<Clog>,
     heals: u64,
 }
@@ -807,7 +810,7 @@ impl Cuts {
             }
             *holds += 1;
         }
-        Cut { cuts: self.clone(), clogs, heals: held.heals }
+        Cut { cuts: self.clone(), sim, clogs, heals: held.heals }
     }
 
     /// The heal's: every cut of `nodes`' network mended, whoever holds it, and every hold made
@@ -832,7 +835,6 @@ impl Drop for Cut {
         if held.heals != self.heals {
             return;
         }
-        let sim = madsim::net::NetSim::current();
         for clog in std::mem::take(&mut self.clogs) {
             let std::collections::btree_map::Entry::Occupied(mut holds) = held.clogs.entry(clog)
             else {
@@ -841,7 +843,7 @@ impl Drop for Cut {
             *holds.get_mut() -= 1;
             if *holds.get() == 0 {
                 holds.remove();
-                clog.set(&sim, false);
+                clog.set(&self.sim, false);
             }
         }
     }
