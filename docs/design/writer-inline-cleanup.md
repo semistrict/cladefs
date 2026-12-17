@@ -28,8 +28,9 @@ The [relocation round](../../crates/local_cell/src/relocations.rs), run by
 the uploader at each checkpoint round, already:
 
 - reads the versions its state names (`writer.versions()`);
-- makes one LIST of `<C>refs/` for the origins other cells hold
-  (`lifecycle::referenced_at`);
+- lists `<C>refs/` for the origins other cells hold, by delimiter, one
+  `<at>/` prefix for each origin (`cleanup::list_refs`; see Listing by
+  prefix, below, for why not key by key);
 - recovers the state at each such `at` once and keeps the keys it reads
   (`Pins`);
 - counts the live bytes of each of the cell's own segments
@@ -93,8 +94,20 @@ fails or retries. Holders that do this today:
 - a version reader: its reference, then the trusted name read again
   ([version-readers.md](version-readers.md)).
 
-Mirror holds, mirror pins and ephemeral references were not checked for this
-design and must be before any code (Staging, step 2).
+The audit (board 18880) read the rest, and each does the same:
+
+- an ephemeral cell's reference: then `states::trusted_waiting`, which
+  refuses and takes the reference back
+  (`lifecycle::fork_ephemeral_with`);
+- a mirror hold: then `states::trusted_waiting` in `mirror::copy`, before any
+  object is copied;
+- a mirror pin: it lives in the mirror's bucket, and the hold or reference it
+  leads to in the cell's own bucket is checked as above.
+
+One holder does not: a version opened through `OpenCell::create_at_version`,
+which `cladefs_fskit` uses, writes no keeper at all, so a pass deletes under
+it today and the writer would sooner (board 18895). Cleanup stays off by
+default until that is fixed.
 
 Three more facts carry the rest:
 
@@ -113,10 +126,24 @@ Three more facts carry the rest:
   garbage. The collector lease goes on fencing passes for what only passes
   do.
 
-One thing the model must settle: a holder handing off to another (a version
-reader's reference to a fork's own) while a listing of `<C>refs/` runs to
-several pages could show neither. A pass has the same exposure today; how it
-is closed there was not checked for this design.
+### Listing by prefix
+
+A holder may hand an origin to another: an ephemeral cell migrates to a new
+incarnation, or is promoted and its reference becomes a fork's. Each writes
+the new key before it retires the old, both under `<C>refs/<at>/`.
+
+A listing key by key that runs to several pages can still show neither: the
+new key is written behind the page already read, the old one retired ahead of
+the page to come (`NoWriterPrefixes.cfg`). So the writer lists `<C>refs/` by
+delimiter, as a pass's `collector::referenced` does: an origin is then one
+entry, `<at>/`, which is never empty during a handoff and so never missing
+(rule `writerPrefixes`, `BucketHandoff.cfg`). A key directly under `refs/`,
+or a prefix that is no `<at>`, deletes nothing that round.
+
+A pass is exposed today where it lists `<C>refs/<at>/` key by key: its
+relisting of an origin with a stale reader pin (board 18881), and its checks
+before abandoning a promotion (board 18894). Each has a reproducer, ignored
+under its task, and neither is fixed by this change.
 
 ## What stays the collector's
 
