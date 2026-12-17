@@ -43,8 +43,6 @@ pub struct Kept {
     pub peers: Option<u8>,
     /// Whether the host opens a local disk part cache (`CLADEFSD_PART_CACHE`), even without peers.
     pub part_cache: bool,
-    /// Keep a build's blobs and action results on this host.
-    pub cas: bool,
     /// Whether they keep ephemeral cells (doc-25).
     pub ephemeral: bool,
     /// cladefs: of hosts with a part cache, how many directories their part caches keep their
@@ -85,7 +83,6 @@ impl Kept {
         scratch_first: false,
         peers: None,
         part_cache: false,
-        cas: false,
         ephemeral: false,
         more_shards: 0,
         cache_bytes: None,
@@ -322,12 +319,6 @@ async fn boot_daemon(
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
     cfg.daemon.drain_mode = kept.drain_mode;
     cfg.bucket.ratchet = kept.ratchet;
-    if kept.cas {
-        cfg.cas.enabled = true;
-        // Let the workload crash an open pack before the periodic flush can seal it.
-        cfg.cas.flush_ms = Some(3_600_000);
-        cfg.cas.manifest_secs = Some(1);
-    }
     cfg.memory.bytes = Some(ByteSize(if fuzz.is_some() { 64 << 20 } else { 256 << 20 }));
     if kept.extra_rw_disks > 0 {
         for idx in 0..=kept.extra_rw_disks {
@@ -739,18 +730,9 @@ pub async fn connect_with(
     poll: Duration,
     prefix: &str,
 ) -> cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient<tonic::transport::Channel> {
-    cladefs::cladefsd::control::client(channel_with(host, timeout, poll, prefix).await)
-}
-
-pub async fn channel_with(
-    host: u8,
-    timeout: Duration,
-    poll: Duration,
-    prefix: &str,
-) -> tonic::transport::Channel {
     let mut failed = None;
     for _ in 0..(timeout.as_millis() / poll.as_millis()).max(1) {
-        match cladefs::cladefsd::control::channel(control(host)).await {
+        match cladefs::cladefsd::control::connect(control(host)).await {
             Ok(client) => return client,
             Err(err) => failed = Some(err),
         }

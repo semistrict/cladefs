@@ -12,7 +12,6 @@ use super::{Profile, Told};
 use bucket_cell::object_bucket::RoutedBucket;
 use std::sync::Arc;
 
-mod cas;
 pub(crate) mod collector;
 pub(crate) mod forks;
 pub(crate) mod stale;

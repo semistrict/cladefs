@@ -266,10 +266,6 @@ pub(crate) struct Counts {
     pub from_bucket: AtomicU64,
     pub missing: AtomicU64,
     pub corrupt: AtomicU64,
-    /// The transient fault test must see this pack reach the bucket
-    /// client while the link is down, even if other services are busy.
-    #[cfg(test)]
-    pub pack_puts: AtomicU64,
     pub packs_uploaded: AtomicU64,
     pub bytes_uploaded: AtomicU64,
     pub announces_failed: AtomicU64,

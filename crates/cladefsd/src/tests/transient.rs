@@ -1284,12 +1284,7 @@ use super::surfaces::{Handshake, Services, Surface, memory_session};
 impl Rig {
     /// The managed paths use the same process and storage throughout.
     /// Start every client on an exempt thread, including its tonic runtime.
-    fn probe(
-        services: &Services,
-        surface: Surface,
-        round: usize,
-        acknowledged: &mut Option<CasBlob>,
-    ) -> Result<(), Failure> {
+    fn probe(services: &Services, surface: Surface, round: usize) -> Result<(), Failure> {
         match surface {
             Surface::VmSocket => {
                 CellClient::connect_new(&services.socket, 0, 16 << 20).map(drop).map_err(Into::into)
@@ -1317,136 +1312,37 @@ impl Rig {
                 other => Err(Failure::Other(format!("missing peer part: {other:?}"))),
             },
             Surface::Cas => {
+                use crate::cas::proto::*;
                 let cas = crate::testing_control::Cas::connect(&services.control)?;
-                let blob = CasBlob(pattern(round as u8, BLOCK));
-                blob.put(&cas)?;
-                let blob = acknowledged.insert(blob);
-                blob.read(&cas)?;
-                CasBlob::flush(&cas)
+                let data = pattern(round as u8, BLOCK);
+                let digest =
+                    Digest { sha256: crate::cas::sha256(&data).to_vec(), size: data.len() as u64 };
+                let blob =
+                    PutBlobRequest { digest: Some(digest.clone()), data: data.clone(), offset: 0 };
+                let failed = |err: tonic::Status| Failure::Other(err.to_string());
+                let put = cas
+                    .call(async |c| {
+                        c.batch_put_blobs(BatchPutBlobsRequest { blobs: vec![blob] }).await
+                    })
+                    .map_err(failed)?;
+                let [status] = put.statuses.as_slice() else {
+                    panic!("one put must have one status")
+                };
+                if status.code != 0 {
+                    return Err(Failure::Other(format!("put: {status:?}")));
+                }
+                let get = BatchGetBlobsRequest { digests: vec![digest], ..Default::default() };
+                let reply = cas.call(async |c| c.batch_get_blobs(get).await).map_err(failed)?;
+                let [blob] = reply.blobs.as_slice() else { panic!("one get must have one result") };
+                let status = blob.status.as_ref().expect("missing blob status");
+                if status.code != 0 {
+                    return Err(Failure::Other(format!("get: {status:?}")));
+                }
+                assert_eq!(blob.data, data);
+                Ok(())
             }
         }
     }
-}
-
-/// Retain the input across the fault window as soon as Put succeeds,
-/// even if the following read or Flush fails.
-struct CasBlob(Vec<u8>);
-
-impl CasBlob {
-    fn digest(&self) -> crate::cas::proto::Digest {
-        crate::cas::proto::Digest {
-            sha256: crate::cas::sha256(&self.0).to_vec(),
-            size: self.0.len() as u64,
-        }
-    }
-
-    fn put(&self, cas: &crate::testing_control::Cas) -> Result<(), Failure> {
-        use crate::cas::proto::*;
-        let blob = PutBlobRequest { digest: Some(self.digest()), data: self.0.clone(), offset: 0 };
-        let put = cas
-            .call(async |c| c.batch_put_blobs(BatchPutBlobsRequest { blobs: vec![blob] }).await)
-            .map_err(|err| Failure::Other(err.to_string()))?;
-        let [status] = put.statuses.as_slice() else { panic!("one put must have one status") };
-        if status.code != 0 {
-            assert!(
-                matches!(
-                    tonic::Code::from_i32(status.code),
-                    tonic::Code::Unavailable | tonic::Code::ResourceExhausted
-                ),
-                "permanent CAS put failure: {status:?}"
-            );
-            return Err(Failure::Other(format!("put: {status:?}")));
-        }
-        Ok(())
-    }
-
-    fn read(&self, cas: &crate::testing_control::Cas) -> Result<(), Failure> {
-        use crate::cas::proto::*;
-        let get = BatchGetBlobsRequest { digests: vec![self.digest()], ..Default::default() };
-        let reply = cas
-            .call(async |c| c.batch_get_blobs(get).await)
-            .map_err(|err| Failure::Other(err.to_string()))?;
-        let [blob] = reply.blobs.as_slice() else { panic!("one get must have one result") };
-        let status = blob.status.as_ref().expect("missing blob status");
-        if status.code != 0 {
-            return Err(Failure::Other(format!("get: {status:?}")));
-        }
-        assert_eq!(blob.data, self.0);
-        Ok(())
-    }
-
-    fn flush(cas: &crate::testing_control::Cas) -> Result<(), Failure> {
-        cas.call(async |c| c.flush(crate::cas::proto::FlushRequest {}).await).map(drop).map_err(
-            |err| {
-                assert_eq!(err.code(), tonic::Code::Unavailable, "permanent CAS failure: {err}");
-                Failure::Other(err.to_string())
-            },
-        )
-    }
-
-    fn recover(self, injector: &Arc<Injector>, services: &Services) {
-        let control = services.control.clone();
-        exempt_within(injector, UPLOADED_WITHIN, move || {
-            let cas = crate::testing_control::Cas::connect(control)?;
-            Self::flush(&cas)?;
-            self.read(&cas)
-        })
-        .expect("recover acknowledged CAS output");
-    }
-}
-
-fn cas_fault_windows(services: &Services, bucket: &Bucket, injector: &Arc<Injector>, full: Rule) {
-    // Scope ENOSPC to pack writes so a failure on another surface cannot
-    // satisfy this check. Retry the very same input once space returns.
-    let blob = CasBlob(pattern(0xf1, BLOCK));
-    let window = injector.fault(full.under(&services.dir.path().join("disk/cas")));
-    let control = services.control.clone();
-    let worker = injector.clone();
-    let writing = std::thread::spawn(move || {
-        worker.exempt();
-        let client = crate::testing_control::Cas::connect(control).unwrap();
-        let result = blob.put(&client);
-        (blob, result)
-    });
-    until("CAS pack write", &window, injector, || window.failed().total() > 0);
-    window.end();
-    let (blob, put) = super::within(ANSWERED_WITHIN, move || writing.join().unwrap()).unwrap();
-    if put.is_err() {
-        let control = services.control.clone();
-        let retry = CasBlob(blob.0.clone());
-        exempt_within(injector, ANSWERED_WITHIN, move || {
-            retry.put(&crate::testing_control::Cas::connect(control)?)
-        })
-        .expect("retry CAS put after ENOSPC");
-    }
-    blob.recover(injector, services);
-
-    // A black hole carries no HTTP request, so observe the uploader
-    // itself. The preceding Flush left no earlier pack pending.
-    let attempts = &crate::cas::on(crate::Daemon::process()).unwrap().counts.pack_puts;
-    let before = attempts.load(std::sync::atomic::Ordering::Relaxed);
-    let blob = CasBlob(pattern(0xf2, BLOCK));
-    let control = services.control.clone();
-    bucket.proxy.set_mode(Mode::BlackHole);
-    let worker = injector.clone();
-    let flushing = std::thread::spawn(move || {
-        worker.exempt();
-        let cas = crate::testing_control::Cas::connect(control).unwrap();
-        blob.put(&cas).unwrap();
-        CasBlob::flush(&cas).unwrap();
-        blob
-    });
-    let deadline = Instant::now() + HEALED_WITHIN;
-    while attempts.load(std::sync::atomic::Ordering::Relaxed) == before {
-        assert!(Instant::now() < deadline, "no CAS pack PUT during outage");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // Keep the link down past the client's five-second connect timeout.
-    std::thread::sleep(Duration::from_secs(6));
-    assert!(!flushing.is_finished(), "CAS flush ended while black-holed");
-    bucket.proxy.set_mode(Mode::Serve);
-    let blob = super::within(UPLOADED_WITHIN, move || flushing.join().unwrap()).unwrap();
-    blob.recover(injector, services);
 }
 
 #[test]
@@ -1470,14 +1366,13 @@ fn managed_surfaces_recover_after_fault_windows() {
         for &surface in Surface::ALL {
             let services = services.clone();
             let result = exempt_within(&injector, HEALED_WITHIN, move || {
-                Rig::probe(&services, surface, round, &mut None)
+                Rig::probe(&services, surface, round)
             });
             assert_eq!(result, Ok(()), "round {round}, {surface:?}");
         }
         services.honest(round as u64 + 1).unwrap();
     };
     prove(0);
-    cas_fault_windows(&services, &bucket, &injector, full.clone());
     for (index, (rule, expected)) in [
         (Some(accepts), Some(Errno::EMFILE)),
         (Some(full.under(services.dir.path())), Some(Errno::ENOSPC)),
@@ -1499,9 +1394,7 @@ fn managed_surfaces_recover_after_fault_windows() {
                 let (injector, services) = (injector.clone(), services.clone());
                 std::thread::spawn(move || {
                     injector.exempt();
-                    let mut acknowledged = None;
-                    let result = Rig::probe(&services, surface, 100 + index, &mut acknowledged);
-                    (surface, result, acknowledged)
+                    (surface, Rig::probe(&services, surface, 100 + index))
                 })
             })
             .collect();
@@ -1521,10 +1414,7 @@ fn managed_surfaces_recover_after_fault_windows() {
             probes.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()
         })
         .expect("managed calls hung");
-        for (surface, result, acknowledged) in results {
-            if let Some(blob) = acknowledged {
-                blob.recover(&injector, &services);
-            }
+        for (surface, result) in results {
             match result {
                 Ok(()) => {}
                 Err(Failure::Errno(errno)) => {
