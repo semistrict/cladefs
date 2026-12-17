@@ -444,7 +444,15 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
     };
     /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM.
     const AUDITED: Duration = Duration::from_secs(3);
-    let (bucket, _) = world();
+    // A bucket that fails nothing, BUGGIFY off: the audit's bound is a healthy bucket's and
+    // network's, as RewindVM's holds are 50 ms at most (`ZOMBIE_HOLD`), while the drain waits for
+    // its own writes, which an outage, or BUGGIFY's holds of up to 8 s, slow (the parent's close
+    // checkpoint: seed 22); and this test's calls are one interleaving of its own, none of which
+    // may be lost to a fault. A making killed mid-way under faults and BUGGIFY, the next boot
+    // resuming it, is `cells_made_on_their_hosts_reach_the_bucket_head_first`'s.
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    bucket_cell::buggify::disable();
     let (nodes, _roots) = hosts(2, &bucket);
     // Host 1 stopped as its fork's protocol begins, after ForkCell's trusted read of the parent,
     // which no parent mid-take passes, as a paused process stops: the parent is taken meanwhile.
