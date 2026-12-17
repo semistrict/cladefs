@@ -826,6 +826,18 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     )?,
                 }),
             )?;
+            if transfer.is_some() {
+                // The verification fault loop reads only the local image. It
+                // must leave unresolved RAM to the post-copy installer.
+                match crate::dax_oracle::query_disk_dax(&dst_sock, disk_src_id, false) {
+                    Err(err)
+                        if err
+                            .downcast_ref::<cladefs::Error>()
+                            .is_some_and(|e| e.errno() == Some(cladefs::Errno::EBUSY)) => {}
+                    Err(err) => return Err(err),
+                    Ok(report) => ensure!(report.mismatched_pages == 0, "dirty restored DAX"),
+                }
+            }
             #[cfg(target_os = "linux")]
             let probe = frozen_vsock(&uds_dst)?;
             dst_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
@@ -841,6 +853,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     })
                     .await
                 })?;
+                crate::dax_oracle::assert_clean_disk_dax(
+                    &dst_sock,
+                    disk_src_id,
+                    "post-copy complete",
+                )?;
                 src_ctrl.call(async |c| {
                     c.end_memory_post_copy(EndMemoryPostCopyRequest {
                         tenant: src_mem.tenant,

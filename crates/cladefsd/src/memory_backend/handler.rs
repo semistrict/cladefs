@@ -1800,6 +1800,13 @@ impl Vm {
             if self.vq_broken.load(Ordering::Acquire) {
                 return Err("direct commit virtqueue failed".into());
             }
+            // Drain every region, including pages the guest never reads.
+            // Do this before the early continues below: a busy disk can
+            // otherwise starve the transfer for the entire drain window.
+            #[cfg(target_os = "linux")]
+            let copied = self.advance_copy()?;
+            #[cfg(not(target_os = "linux"))]
+            let copied = false;
             #[cfg(target_os = "linux")]
             if self.drain_ready_cold_faults()? {
                 continue;
@@ -1895,7 +1902,7 @@ impl Vm {
                 self.handle_swap(req)?;
                 continue;
             }
-            let mut did_work = false;
+            let mut did_work = copied;
             let mut persisted = false;
             if let Some(ctrl) = self.commit_queue_due.take() {
                 self.handle_commit_queue_control(ctrl)?;
@@ -2025,12 +2032,6 @@ impl Vm {
                 }
                 #[cfg(not(target_os = "linux"))]
                 self.serve_window(request)?;
-                did_work = true;
-            }
-            // Give background copying one bounded turn after faults and device
-            // requests, even when the VM keeps a disk queue permanently busy.
-            #[cfg(target_os = "linux")]
-            if self.advance_copy()? {
                 did_work = true;
             }
             if did_work {

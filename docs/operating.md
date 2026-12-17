@@ -1037,7 +1037,11 @@ observe an insecure peer connection can read RAM and the transfer ticket.
    After taking the disks, load the state file with the new Mappings socket,
    disk overrides and vsock override. Resume the destination. Leave the source paused.
 4. Call `WaitMemoryPostCopy` on the destination with its cell and the ticket.
-   Until it succeeds, missing pages depend on the paused source. A lost source or
+   The destination actively copies every region while serving faults, including
+   pages the guest never touches. Block host termination on this wait for every
+   VM and on completion of every disk and SQLite hand-over. Do this before
+   sending SIGTERM to the source daemon. Resume alone is insufficient.
+   Until the wait succeeds, missing pages depend on the paused source. A lost source or
    prolonged peer outage can lose the running VM. A failed wait never authorizes
    resuming the old VM after cutover. Once the wait succeeds, call
    `EndMemoryPostCopy` on the source with its cell and the ticket, then stop it.
