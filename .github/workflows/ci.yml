@@ -223,11 +223,11 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-      - name: Test wasm2c file barriers
+      - name: Test wasm2c file barriers and source bundle
         if: matrix.parts == 'scripts'
         run: |
           git submodule update --init --depth 1 gpl/unkernel
-          bazel test //gpl:fd_disk_test
+          bazel test //gpl:fd_disk_test //gpl:bundle_source_test
       # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
       # fetch. Cache Go modules explicitly via actions/cache (works on both GHA and Hotbed CI).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0

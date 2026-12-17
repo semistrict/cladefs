@@ -75,10 +75,26 @@ On Linux with XFS tools installed, the following test imports a file into XFS, b
 
 ## Bundling Complete Corresponding Source for Distribution
 
-To materialize a single self-contained GPL-2.0 Corresponding Source directory (including the exact pinned upstream Linux 7.3.8 source tree, `gpl/unkernel`, `gpl/wabt`, `gpl/patches`, `gpl/cladefs_unkernel_dax`, `LICENSE`, and a SHA-256 `MANIFEST.txt`):
+Run the bundler from the cladefs commit used for the binaries, with both submodules at
+their pinned commits. Choose a new or empty directory so archives from earlier releases
+cannot get mixed into the bundle.
 
 ```sh
 ./gpl/bundle-source.sh ./dist/gpl-corresponding-source
 ```
 
-Ship or host the resulting archive alongside any distributed `cladefs-unkernel-dax` / `unkernel-fs-hardened` binaries to satisfy GPL-2.0 Section 3 source obligations.
+Ship or host the bundle alongside the distributed helper binaries. It contains the
+cladefs source tree (including Bazel rules, Rust crates and
+overlay patches), both helper dependencies, the pinned Linux source, the license and
+a SHA-256 manifest. The patches and DAX helper source also ship as separate archives.
+
+To restore the source layout from inside the bundle directory, run
+
+```sh
+tar -xzf cladefs-src.tar.gz
+tar -xzf unkernel-src.tar.gz -C cladefs/gpl
+tar -xzf wabt-src.tar.gz -C cladefs/gpl
+```
+
+Run the Bazel commands above from `cladefs/` on Linux. Bazel still fetches its pinned
+toolchains and external sources.

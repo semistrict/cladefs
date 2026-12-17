@@ -10,6 +10,7 @@ load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
 load(
     "//tools/bazel:unkernel_kernel.bzl",
@@ -114,6 +115,13 @@ filegroup(
         allow_empty = True,
         exclude = ["**/.git"],
     ),
+)
+
+sh_test(
+    name = "bundle_source_test",
+    size = "small",
+    srcs = ["tests/bundle_source_test.sh"],
+    data = ["bundle-source.sh"],
 )
 
 cc_test(
