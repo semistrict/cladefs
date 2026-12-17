@@ -299,9 +299,6 @@ pub struct Daemon {
     pub(super) migrations: migration::State,
     /// Active ephemeral-to-bucket promotion state (board 14975).
     pub(super) promotions: promote::State,
-    /// cladefs: versions of disk cells mounted on the host as read-only block devices (board
-    /// 15893).
-    pub(super) mounted: crate::mounted::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
     pub(super) exports: crate::export::State,
     /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
@@ -411,7 +408,6 @@ const _: () = {
             migration_idle,
             migrations,
             promotions,
-            mounted,
             exports,
             #[cfg(not(madsim))]
             fuse,
@@ -488,7 +484,6 @@ const _: () = {
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
         assert_send_sync(promotions);
-        assert_send_sync(mounted);
         assert_send_sync(exports);
         #[cfg(not(madsim))]
         assert_send_sync(fuse);
@@ -577,7 +572,6 @@ impl Daemon {
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
-            mounted: crate::mounted::State::default(),
             exports: crate::export::State::default(),
             #[cfg(not(madsim))]
             fuse: crate::fuse::State::default(),
