@@ -122,7 +122,12 @@ fn bound(h: &head::Held, id: Group) -> Result<&bucket_cell::layout::Transfer, St
     h.head.transfer.as_ref().filter(|t| t.group() == id).ok_or_else(stale)
 }
 
-async fn validate(d: &Daemon, path: &Path, c: CellId, token: u64) -> Result<u64, Status> {
+struct LocalLog {
+    committed: u64,
+    has_wal: bool,
+}
+
+async fn validate(d: &Daemon, path: &Path, c: CellId, token: u64) -> Result<LocalLog, Status> {
     let host = d.host.clone();
     let path = path.to_owned();
     host_fs::blocking_async(move || {
@@ -141,7 +146,13 @@ async fn validate(d: &Daemon, path: &Path, c: CellId, token: u64) -> Result<u64,
         {
             return Err(stale());
         }
-        Ok(r.last_commit_held().or(r.start()).map_or(0, extent_frame::segment::epoch_of))
+        Ok(LocalLog {
+            committed: r
+                .last_commit_held()
+                .or(r.start())
+                .map_or(0, extent_frame::segment::epoch_of),
+            has_wal: r.has_wal(),
+        })
     })
     .await
 }
@@ -160,6 +171,7 @@ pub(crate) async fn start(
     }
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
+    let _preparing = target::taking(d, p.first).await;
     let mut holds = Vec::new();
     let mut members = Vec::new();
     let mut digests = Vec::new();
@@ -167,12 +179,15 @@ pub(crate) async fn start(
         let path = cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?;
         holds.push(cells::hold_cell_alone(d, &path).await.map_err(errno)?);
         let local = validate(d, &path, m.cell, m.source).await?;
-        if m.committed != 0 && local != m.committed {
+        if m.committed != 0 && local.committed != m.committed {
             return Err(Status::data_loss("local log does not contain the quiesced commit"));
         }
         let source = held(&b, m.cell).await?;
         if source.head.token != m.source
             || (source.head.level == Some(Fsync::Wal)) != m.wal.is_some()
+            // As on ordinary reopen, never resurrect a force-dropped WAL
+            // by giving its remaining local files a new volume identity.
+            || (m.wal.is_some() && source.head.wal.is_none() && local.has_wal)
             || source.head.wal.is_some_and(|w| d.wal_for_path(&path).map(|v| v.id()) != Some(w))
         {
             return Err(stale());
@@ -216,8 +231,32 @@ fn holder(key: &[u8], digest: &[u8]) -> Result<u64, Status> {
 pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
     let p = Plan::decode(req.as_ref())?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    handover::publish(&*b, p.first, p.group, Decision::Abort).await.map_err(failed)?;
-    handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
+    // Serialize with preparation on the source and staging on the target.
+    // Every receive holds its first member until its last rename is durable.
+    let _guard = target::taking(d, p.first).await;
+    let anchor = held(&b, p.first).await?;
+    if anchor.head.transfer.is_some() {
+        handover::publish(&*b, p.first, p.group, Decision::Abort).await.map_err(failed)?;
+        handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
+    } else {
+        // A lost abort reply or a failed first prepare. Fence a conditional
+        // write still on its way before authorizing the original writers.
+        use bucket_cell::Bucket as _;
+        for m in &p.cells {
+            let h = held(&b, m.cell).await?.head;
+            if h.transfer.is_some() || h.token != m.source || h.deleted() || h.shredded {
+                return Err(stale());
+            }
+        }
+        b.rewritable(&bucket_cell::layout::head(p.first)).await;
+        head::swap(&*b, p.first, &anchor, anchor.head.clone()).await.map_err(failed)?;
+    }
+    for m in &p.cells {
+        for disk in pool(d)?.disks() {
+            let stage = stage_path(disk, m.cell, p.group);
+            target::drop_staged(d.host.local(), &stage).await.map_err(failed)?;
+        }
+    }
     Ok(())
 }
 
@@ -307,13 +346,17 @@ struct Install {
     path: PathBuf,
 }
 
+fn stage_path(disk: &ManagedDisk, cell: CellId, group: Group) -> PathBuf {
+    let name = format!(".handover-{:032x}-{:016x}", u128::from_le_bytes(group), cell.id);
+    DiskPool::cell_path(disk, cell).with_file_name(name)
+}
+
 impl Install {
     async fn locate(d: &Daemon, m: Placement, group: Group) -> Result<Self, Status> {
         let pool = pool(d)?;
-        let name = format!(".handover-{:032x}-{:016x}", u128::from_le_bytes(group), m.cell.id);
         let at = |disk: &Arc<ManagedDisk>| {
             let path = DiskPool::cell_path(disk, m.cell);
-            let stage = path.with_file_name(&name);
+            let stage = stage_path(disk, m.cell, group);
             Self { disk: disk.clone(), placement: m, stage, path }
         };
         let mut selected = None;
@@ -382,7 +425,7 @@ impl Install {
         }
         aio::sync_dir(self.stage.parent().ok_or_else(invalid)?).await.map_err(failed)?;
         let local = validate(d, &self.stage, m.cell, m.source).await?;
-        if m.committed != 0 && local != m.committed {
+        if m.committed != 0 && local.committed != m.committed {
             return Err(Status::data_loss("staged log lost the quiesced commit"));
         }
         Ok(())

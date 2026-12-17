@@ -1129,7 +1129,9 @@ If a receive times out or the destination restarts, retry the same receive
 with the original plan and digests before opening any cells. After acceptance
 the destination can finish installation from its own disk. To cancel before
 acceptance, stop the destination attempt, call `AbortCellHandover` on the
-source, and wait for success before revoking RAM and reopening source cells.
+source and retry a lost reply with the same plan. Once that succeeds, call
+`AbortCellHandover` on the destination to remove staged files. Revoke the RAM
+export, reopen the source cells and resume. Use a fresh plan for another move.
 An accepted group cannot roll back. If the outcome is ambiguous, leave the
 source paused. Never force-drop the WAL to unblock migration.
 
