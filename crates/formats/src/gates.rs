@@ -91,10 +91,7 @@ pub enum GateError {
     Corrupt(String),
     #[error("format gates: {0}")]
     UnsupportedHeader(#[from] Refused),
-    #[error(
-        "{knob} is gated at version {gated}, which this build cannot use ({supported}); \
-         upgrade this host before joining a ratcheted bucket"
-    )]
+    #[error("{knob} is gated at version {gated}, which this build does not support ({supported})")]
     IncompatibleGate { knob: &'static str, gated: u32, supported: String },
     #[error(
         "cannot ratchet {knob} backward from version {current} to {requested}: \

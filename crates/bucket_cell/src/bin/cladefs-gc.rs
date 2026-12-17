@@ -1507,6 +1507,7 @@ fn main() -> Result<(), String> {
     let runtime = building.build().map_err(|err| format!("a runtime: {err}"))?;
     runtime.block_on(async {
         let own = bucket.own();
+        load_gc_gates(&*own).await?;
         let own_num = match &command {
             Command::Explain { cell, version } => {
                 return explain(&bucket, *cell, *version)
@@ -1530,12 +1531,6 @@ fn main() -> Result<(), String> {
         // cladefs: before anything is written, the probe's object too (board 8511).
         if let Command::DeleteCell { cell, missing: false } = command {
             refuse_missing(&*own, cell).await?;
-        }
-        // Load and validate the bucket's storage format ratchet before writing leases, deletions,
-        // or updated registries so a storage-1 or pre-ratchet bucket stays compatible with older
-        // builds (doc-28, board 15048 / review 241 findings 1243, 1245, 1246; board 15127 #1268).
-        if !matches!(command, Command::Cells { .. } | Command::Usage { .. }) {
-            load_gc_gates(&*own).await?;
         }
         // Read-only commands write nothing, and rely on no condition of a write's (board 8367).
         if !matches!(

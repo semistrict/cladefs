@@ -185,6 +185,13 @@ describe("cladefs-gc Worker + WASM", () => {
 	});
 
 	it("lists cells, dry-runs, and collects stray unreferenced objects in a cell via WASM", async () => {
+		// Seed bucket metadata at the current storage version.
+		await env.BUCKET.put(
+			"metadata.json",
+			new TextEncoder().encode(
+				JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] }) + "\n",
+			),
+		);
 		// Seed a stray segment under cell 0/1 (no head -> dead cell, stray object is garbage).
 		// cladefs keys use 13-char zero-padded base32 IDs (`Padded`).
 		const cellKey =
