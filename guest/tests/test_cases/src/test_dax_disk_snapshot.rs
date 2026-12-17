@@ -447,6 +447,31 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
         }
     }
 
+    // Device dispatch must stay frozen until resume succeeds, even after a failed
+    // resume or a restore directly into Paused. An invalid host vsock command is
+    // closed entirely by the device, without the guest ever running a vCPU.
+    #[cfg(target_os = "linux")]
+    fn frozen_vsock(uds: &Path) -> anyhow::Result<UnixStream> {
+        use std::io::{ErrorKind, Read};
+        let mut stream = UnixStream::connect(uds)?;
+        stream.write_all(b"INVALID\n")?;
+        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let result = stream.read(&mut [0]);
+        ensure!(
+            matches!(&result, Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+            "vsock processed a device event while paused: {result:?}"
+        );
+        Ok(stream)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resumed_vsock(mut stream: UnixStream) -> anyhow::Result<()> {
+        use std::io::Read;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        ensure!(stream.read(&mut [0])? == 0, "expected vsock to close the invalid command");
+        Ok(())
+    }
+
     impl TestDaxDiskLiveMigration {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
@@ -634,7 +659,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             src_fc.request("PATCH", "/cladefs/disk", &serde_json::json!({ "state": "Open" }))?;
             drop(reader);
             drop(stream);
+            #[cfg(target_os = "linux")]
+            let probe = frozen_vsock(&uds_src)?;
             src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
+            #[cfg(target_os = "linux")]
+            resumed_vsock(probe)?;
             let mut stream = src_fc.accept_within(&listen_src, Some(Duration::from_secs(120)))?;
             writeln!(stream, "continue-after-abort")?;
             let mut reader = BufReader::new(stream.try_clone()?);
@@ -706,7 +735,11 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     )?,
                 }),
             )?;
+            #[cfg(target_os = "linux")]
+            let probe = frozen_vsock(&uds_dst)?;
             dst_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
+            #[cfg(target_os = "linux")]
+            resumed_vsock(probe)?;
 
             // Source releases the migrated cell completely after destination starts.
             drop(reader);
