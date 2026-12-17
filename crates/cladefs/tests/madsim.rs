@@ -722,6 +722,9 @@ struct Told {
     forks: Arc<workloads::forks::Forks>,
     /// cladefs: the stale family's episodes (`workloads::stale`, board 14566).
     stale: workloads::stale::Episodes,
+    /// Open version readers and read-only SQLite handles pinned during `workloads::cleanup`,
+    /// verified byte-for-byte against the fault-free bucket in `cleanup::healed` (review 1430 #6256).
+    cleanup: workloads::cleanup::Cleanup,
     /// cladefs: what the run found done that none may ([`violated`]), which fails it once healed.
     found: std::sync::Mutex<Vec<String>>,
     /// cladefs: each extent a writer wrote, and the round whose writer did: a writer mints its

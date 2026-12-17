@@ -235,10 +235,16 @@ pub fn decide_doomed<'a>(
 ) -> Vec<&'a str> {
     let (mut named, mut touched) = counted_sets(cell, &snapshot.counted);
     let keep_recovery = rules().writer_keeps_recovery;
-    for origin in origins.values() {
+    let head = &snapshot.counted.head;
+    for (&at, origin) in origins {
         named.extend(origin.named.iter().cloned());
         if keep_recovery {
             touched.extend(origin.touched.iter().cloned());
+            // Also keep the exact checkpoint at `at` even if it was written (by this writer or a
+            // fork's `recovery::checkpoint_at`) after `origin` was first cached (review 1430 #6254).
+            if let Some(seg_epoch) = head.epoch_of(at) {
+                touched.insert(head.paths.checkpoint(cell, at, seg_epoch));
+            }
         }
     }
     let ended = [Ended::of(&snapshot.counted.head)];
@@ -678,6 +684,29 @@ mod tests {
         assert!(origin_keep.named.is_empty());
         assert!(origin_keep.touched.contains(&ckpt0_key));
         assert!(origin_keep.touched.contains(&s1_key));
+    }
+
+    #[tokio::test]
+    async fn disabled_inline_cleanup_retains_no_uploaded_keys() {
+        use crate::testing::{Direct, SimBucket};
+        let bucket = Arc::new(Direct(SimBucket::new()));
+        crate::lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+        let writer = Writer::open(bucket.clone(), CELL, 1, 1).await.unwrap();
+        writer.set_inline_cleanup(false);
+        assert_eq!(writer.tracked_cleanup_keys(), 0);
+        assert!(writer.cleanup_snapshot().is_none());
+
+        for seq in 1..=5u64 {
+            let ext = extent_device::ExtentId::new(CELL.id, seq);
+            write_commit(&writer, vec![(ext, vec![seq as u8; 4096])], vec![]).await;
+            writer.checkpoint().await.unwrap();
+        }
+        assert_eq!(
+            writer.tracked_cleanup_keys(),
+            0,
+            "disabled inline cleanup must not retain uploaded segment, checkpoint, or state keys"
+        );
+        assert!(writer.cleanup_snapshot().is_none());
     }
 
     #[tokio::test]

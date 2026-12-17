@@ -106,11 +106,11 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     if profile.forks {
         forks::healed(healed).await?;
     }
-    if profile.collector_dies {
-        collector::healed(healed).await?;
-    }
     if profile.cleanup {
         cleanup::healed(healed).await?;
+    }
+    if profile.collector_dies {
+        collector::healed(healed).await?;
     }
     Ok(())
 }

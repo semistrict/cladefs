@@ -96,16 +96,18 @@ struct PinsLoaded {
 }
 
 /// The own-cell keys (`named` and `touched`) the states a cell keeps read, by the segment each is
-/// at, each read once while the uploader runs: a version's state, or a fork's origin's, never
-/// changes.
+/// at, cached along with the writer's checkpoint segment when cached: an origin's logical state
+/// (`named`) never changes, but its recovery path (`touched`) can change if a new checkpoint at or
+/// below `at` appears later (review 1430 #6254).
 #[derive(Default)]
 pub(crate) struct Pins {
-    at: Mutex<HashMap<u64, Arc<OriginKeep>>>,
+    at: Mutex<HashMap<u64, (Option<u64>, Arc<OriginKeep>)>>,
 }
 
 impl Pins {
     /// Loads the own-cell `named` and `touched` sets for every origin in `ats`, reading each
-    /// uncached origin once and evicting origins no longer in `ats`.
+    /// uncached origin once (and refreshing if a newer checkpoint at or below `at` appeared since
+    /// caching) and evicting origins no longer in `ats`.
     async fn of<B: Bucket>(
         &self,
         bucket: &B,
@@ -114,6 +116,7 @@ impl Pins {
         ats: &BTreeSet<u64>,
     ) -> PinsLoaded {
         let cell = writer.cell();
+        let current_cp = counted_head.and_then(|h| h.checkpoint.map(|(cp, _)| cp));
         self.at.lock().unwrap().retain(|at, _| ats.contains(at));
         let mut keeps = BTreeMap::new();
         let mut failed = Vec::new();
@@ -126,7 +129,13 @@ impl Pins {
                 failed.push((at, msg));
                 continue;
             }
-            let known = self.at.lock().unwrap().get(&at).cloned();
+            let known = self.at.lock().unwrap().get(&at).and_then(|(cached_cp, keep)| {
+                // Re-recover if the writer wrote a newer checkpoint after a fallback recovery
+                // cached while `checkpoint < at`, since a checkpoint at or below `at` may now
+                // exist and be required by forks/collectors (review 1430 #6254).
+                let stale = *cached_cp != current_cp && cached_cp.is_none_or(|old| old < at);
+                (!stale).then(|| keep.clone())
+            });
             let keep = match known {
                 Some(keep) => keep,
                 None => {
@@ -139,7 +148,7 @@ impl Pins {
                     match recovered {
                         Ok(keep) => {
                             let keep = Arc::new(keep);
-                            self.at.lock().unwrap().insert(at, keep.clone());
+                            self.at.lock().unwrap().insert(at, (current_cp, keep.clone()));
                             keep
                         }
                         Err(error) => {
@@ -555,6 +564,69 @@ mod tests {
         assert!(
             bucket.head(&s0_key).await.is_ok(),
             "segment {s0_key} kept by a ref written after listing must NOT be deleted"
+        );
+    }
+
+    /// Review 1430 #6254: with one persistent `Pins` instance, if origin `B > A` is first cached
+    /// via checkpoint `A` + segments, then the writer checkpoints `B` (which a fork relies on
+    /// directly) and later checkpoints `C > B`, inline cleanup must keep checkpoint `B` instead of
+    /// deleting it based on the stale cached recovery path.
+    #[tokio::test]
+    async fn pins_refresh_keeps_later_checkpoint_at_kept_origin() {
+        let cell_id: CellId = layout::test_cell(73);
+        let sim = SimBucket::new();
+        let bucket = RaceBucket::new(sim);
+        bucket_cell::lifecycle::create(&*bucket, cell_id, 1).await.unwrap();
+        let writer = Arc::new(Writer::open(bucket.clone(), cell_id, 1, 1).await.unwrap());
+
+        let e1 = ExtentId::new(cell_id.id, 1);
+        let e2 = ExtentId::new(cell_id.id, 2);
+        let e3 = ExtentId::new(cell_id.id, 3);
+
+        // Segment A (s0) + checkpoint A.
+        let _s_a = commit_seg(&writer, vec![(e1, vec![0x11; 4096])], vec![]).await;
+        writer.checkpoint().await.unwrap();
+
+        // Segment B (s1 > A), pinned by a fork ref before checkpoint B exists.
+        let s_b = commit_seg(&writer, vec![(e2, vec![0x22; 4096])], vec![]).await;
+        let child = layout::test_cell(74);
+        let ref_b = layout::reference(cell_id, s_b, child);
+        bucket::create(&*bucket, &ref_b, Vec::new()).await.unwrap();
+        // Publish a state naming B (with checkpoint still at A), then run cleanup with a
+        // persistent `Pins` instance so `Pins` caches `B` via fallback recovery from `A`.
+        writer.state_now().await.unwrap();
+
+        let dir = MemDir::new();
+        let desc = Description { block_size: 4096, capacity: 1 << 24, cell: cell_id };
+        LocalCell::make(&dir, desc, None, None).unwrap();
+        let cell = LocalCell::recover_unmade(dir)
+            .unwrap()
+            .open(crate::Options::default(), crate::Opening::new(cell_id))
+            .unwrap();
+        cell.made().unwrap();
+        let uploads = Budget::new(Limits::UNBOUNDED);
+        let pins = Pins::default();
+        let mode = RoundMode { relocate: false, inline_cleanup: true, take_leftovers: false };
+
+        let budgets = Budgets { uploads: &uploads, fetching: None, cache: None };
+        let _ = round(&cell, &writer, (&bucket, budgets), &pins, None, 0, mode).await.unwrap();
+
+        // Writer now checkpoints B (fork opens via exact checkpoint B), then frees e1/e2, writes
+        // C > B, and checkpoints C.
+        writer.checkpoint().await.unwrap();
+        let ckpt_b = writer.paths().checkpoint(cell_id, s_b, writer.epoch());
+        assert!(bucket.head(&ckpt_b).await.is_ok(), "checkpoint B must exist");
+
+        let _s_c = commit_seg(&writer, vec![(e3, vec![0x33; 4096])], vec![e1, e2]).await;
+        writer.checkpoint().await.unwrap();
+
+        // Run cleanup after C reusing the SAME persistent `Pins` instance: checkpoint B MUST stay!
+        let budgets = Budgets { uploads: &uploads, fetching: None, cache: None };
+        let _ = round(&cell, &writer, (&bucket, budgets), &pins, None, 0, mode).await.unwrap();
+
+        assert!(
+            bucket.head(&ckpt_b).await.is_ok(),
+            "checkpoint B ({ckpt_b}) required by a live fork must NOT be deleted after checkpoint C"
         );
     }
 }

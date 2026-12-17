@@ -1412,6 +1412,8 @@ pub async fn promote_take_writer(
     let writer = Writer::holding(bucket, cell, held, None, ring, bucket_cell::writer::Open::Eager)
         .await?
         .uploading_within(runtime.uploads.clone());
+    // Promotion writers never run checkpoint cleanup rounds; drop tracked keys immediately.
+    writer.set_inline_cleanup(false);
     Ok((writer, ring_hold))
 }
 
@@ -4864,6 +4866,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             false => bucket_cell::writer::Open::Eager,
         };
         let writer = Writer::holding(bucket.clone(), cell, held, before, keys, open).await?;
+        writer.set_inline_cleanup(self.options.inline_cleanup);
         let opened =
             Box::pin(self.opened(writer, bucket, recovering, options, placement, lazy)).await?;
         Ok(Started::Writer(Some(opened)))
@@ -5400,6 +5403,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             bucket_cell::writer::Open::Eager,
         )
         .await?;
+        writer.set_inline_cleanup(self.options.inline_cleanup);
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
         self.took(&writer, placement);
         Ok(writer)

@@ -14,7 +14,39 @@ use crate::{Blocks, Profile, block_of, connect, current_daemon, guest};
 use bucket_cell::layout::{self, CellId, Kind};
 use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
 use madsim::rand::Rng as _;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+
+/// A version reader opened during `during()` and kept alive until `healed()` so every block
+/// (including dropped versions) is verified byte-for-byte on the fault-free bucket where `EIO`
+/// from a deleted object is never masked by transient faults (review 1430 #6256).
+struct PinnedVersion {
+    host: usize,
+    daemon: Weak<cladefs::cladefsd::Daemon>,
+    reader: Arc<cladefs_core::read_only::VersionReader>,
+    cell: CellId,
+    version: u64,
+    before: Blocks,
+}
+
+/// A read-only SQLite guest open kept alive across writer frees and inline cleanup until
+/// `healed()`, where every pinned block is verified byte-for-byte on the fault-free bucket
+/// (review 1430 #6256).
+struct PinnedReadOnly {
+    host: usize,
+    daemon: Weak<cladefs::cladefsd::Daemon>,
+    guest: cladefs::cladefsd::guest::Guest,
+    cell: CellId,
+    pinned: Blocks,
+}
+
+/// Open pinned handles accumulated by `workloads::cleanup::during` and verified + closed in
+/// `workloads::cleanup::healed`.
+#[derive(Default)]
+pub(crate) struct Cleanup {
+    readers: Mutex<Vec<PinnedVersion>>,
+    read_only: Mutex<Vec<PinnedReadOnly>>,
+}
 
 /// Full inline-cleanup attrition profile: writers cleaning up inline while forks, version
 /// readers, read-only opens, frees, large extents, takeovers, drains, and dying collectors run.
@@ -31,20 +63,20 @@ pub(crate) const INLINE_CLEANUP: Profile = Profile {
 };
 
 /// What the inline-cleanup family runs beside a round's writer:
-/// 1. A version reader on another host reading a cut version of `round.cell` byte-for-byte while
-///    the writer frees, checkpoints, and deletes dead data inline (and while versions may be
-///    dropped or the cell taken over).
+/// 1. A version reader on another host keeping a cut version of `round.cell` pinned across
+///    frees, checkpoints, inline cleanup, version drops, and takeovers, then verified
+///    byte-for-byte both mid-flight and against the fault-free bucket in [`healed`].
 /// 2. On even rounds, a SQLite cell whose writer churns, frees, checkpoints, and cleans up inline
-///    while a read-only open on another host holds a `ReaderPin` and reads every pinned extent
-///    byte-for-byte.
+///    while a read-only open on another host holds a `ReaderPin`, kept open until [`healed`]
+///    verifies every pinned block byte-for-byte against the fault-free bucket.
 pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
     let mut tasks = Vec::new();
     let count = round.nodes.len();
     let reader_host = (round.host + 1) % count;
     let handle = madsim::runtime::Handle::current();
 
-    // Task 1: open a version reader on `round.cell` on another host and verify every block
-    // byte-for-byte while the writer cleans up inline.
+    // Task 1: open a version reader on `round.cell` on another host, record it in `told.cleanup`
+    // so it stays pinned through the heal for fault-free verification, and also probe mid-flight.
     let cell = CellId { tenant: 0, id: round.cell };
     let told = round.told.clone();
     let reader_node_id = round.nodes[reader_host].id();
@@ -73,43 +105,32 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
                     return;
                 }
             };
-            // Hold the version reader open across checkpoints, inline cleanup, and possible
-            // version drops / takeovers.
+            // Keep the reader handle alive through the heal so `healed()` verifies every block
+            // without transient bucket faults masking `EIO` from a missing object.
+            told.cleanup.readers.lock().unwrap().push(PinnedVersion {
+                host: reader_host,
+                daemon: Arc::downgrade(&daemon),
+                reader: Arc::clone(&reader),
+                cell,
+                version,
+                before: before.clone(),
+            });
+            // Also probe mid-flight while the writer frees/checkpoints/cleans up inline.
             madsim::time::sleep(hold).await;
             for (sequence, expected) in &before {
                 let extent = cladefs::ExtentId { cell: cell.id, sequence: *sequence };
                 let mut buf = vec![0u8; expected.len()];
-                match reader.read_uncached(extent, 0, &mut buf).await {
-                    Ok(()) => {
-                        if buf != *expected {
-                            crate::violated(
-                                &told,
-                                format!(
-                                    "cleanup: version reader of {cell} v{version} extent \
-                                     {sequence} read mismatched bytes"
-                                ),
-                            );
-                            return;
-                        }
-                    }
-                    Err(errno) => {
-                        // Transient bucket faults during attrition may return EIO/EAGAIN; only
-                        // ENOENT means the pinned object was prematurely deleted.
-                        if errno == cladefs::Errno::ENOENT {
-                            crate::violated(
-                                &told,
-                                format!(
-                                    "cleanup: version reader of {cell} v{version} extent \
-                                     {sequence} got ENOENT while pinned"
-                                ),
-                            );
-                            return;
-                        }
-                        log::info!(
-                            "cleanup: version reader of {cell} v{version} extent {sequence} \
-                             transient error: {errno:?}"
-                        );
-                    }
+                if let Ok(()) = reader.read_uncached(extent, 0, &mut buf).await
+                    && buf != *expected
+                {
+                    crate::violated(
+                        &told,
+                        format!(
+                            "cleanup: version reader of {cell} v{version} extent \
+                             {sequence} read mismatched bytes"
+                        ),
+                    );
+                    return;
                 }
             }
         }));
@@ -168,20 +189,35 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
                 .await;
             let Ok(Some((writer_guest, pinned))) = initial else { return };
 
-            // Reader on another host opens the SQLite cell read-only (creating a `ReaderPin`).
+            // Reader on another host opens the SQLite cell read-only (creating a `ReaderPin`)
+            // and registers it in `told.cleanup.read_only` for fault-free verification in `healed`.
             let Some(ro_node) = madsim::runtime::Handle::current().get_node(ro_node_id) else {
                 return;
             };
+            let pinned_for_ro = pinned.clone();
+            let told_for_ro = told.clone();
             let ro_opened = ro_node
                 .spawn(async move {
+                    let Some(daemon) = current_daemon().filter(|d| d.serving()) else {
+                        return false;
+                    };
                     let g = guest().await;
-                    match g.open_sqlite_cell_read_only(sqlite_cell).await {
-                        Ok(_) => Some(g),
-                        Err(_) => None,
+                    if g.open_sqlite_cell_read_only(sqlite_cell).await.is_err() {
+                        return false;
                     }
+                    told_for_ro.cleanup.read_only.lock().unwrap().push(PinnedReadOnly {
+                        host: ro_host_idx,
+                        daemon: Arc::downgrade(&daemon),
+                        guest: g,
+                        cell: sqlite_cell,
+                        pinned: pinned_for_ro,
+                    });
+                    true
                 })
                 .await;
-            let Ok(Some(ro_guest)) = ro_opened else { return };
+            if !matches!(ro_opened, Ok(true)) {
+                return;
+            }
 
             // Writer frees the pinned blocks and commits new ones so checkpoint rounds + inline
             // cleanup run while the read-only open holds its `ReaderPin`.
@@ -211,51 +247,97 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
                     writer_guest.close();
                 })
                 .await;
-
-            // Read-only open reads every pinned block byte-for-byte.
-            let Some(ro_node) = madsim::runtime::Handle::current().get_node(ro_node_id) else {
-                return;
-            };
-            let _ = ro_node
-                .spawn(async move {
-                    for (seq, expected) in &pinned {
-                        let ext = cladefs::ExtentId { cell: sqlite_cell.id, sequence: *seq };
-                        match ro_guest.read(ext, 0, expected.len() as u64).await {
-                            Ok(got) if got != *expected => {
-                                crate::violated(
-                                    &told,
-                                    format!(
-                                        "cleanup: read-only open of {sqlite_cell} extent {seq} \
-                                         read mismatched bytes"
-                                    ),
-                                );
-                                break;
-                            }
-                            Err(cladefs::Errno::ENOENT) => {
-                                crate::violated(
-                                    &told,
-                                    format!(
-                                        "cleanup: read-only open of {sqlite_cell} extent {seq} \
-                                         got ENOENT while ReaderPin stood"
-                                    ),
-                                );
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    ro_guest.close();
-                })
-                .await;
         }));
     }
 
     tasks
 }
 
-/// Once healed: verify every kept version of `healed.cell` via a fresh version reader on host 1,
-/// reading every extent byte-for-byte.
+/// Once healed (bucket fault-free, all hosts up, BEFORE `collector::healed` fences non-owner
+/// hosts):
+/// 1. Verify every pinned `VersionReader` opened during `during()` (including dropped versions)
+///    byte-for-byte, treating ANY read error (including `EIO` from a missing bucket object) as a
+///    hard failure, then drop the handle to release its reference.
+/// 2. Verify every pinned read-only SQLite open from `during()` byte-for-byte, treating ANY read
+///    error other than `ESTALE` (reader's own monotonic lease expiry) as a hard failure, then
+///    close the handle to release its `ReaderPin`.
+/// 3. Verify every still-named version of `healed.cell` via a fresh version reader on host 1.
 pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
+    let handle = madsim::runtime::Handle::current();
+
+    // 1. Verify all open version readers from `during()` against the fault-free bucket.
+    let pinned_readers = std::mem::take(&mut *healed.told.cleanup.readers.lock().unwrap());
+    for pinned in pinned_readers {
+        let PinnedVersion { host, daemon, reader, cell, version, before } = pinned;
+        let node_id = healed.nodes[host].id();
+        if crate::started_again_since(node_id, &daemon) {
+            drop(reader);
+            continue;
+        }
+        let node = handle.get_node(node_id).unwrap();
+        node.spawn(async move {
+            for (sequence, expected) in &before {
+                let extent = cladefs::ExtentId { cell: cell.id, sequence: *sequence };
+                let mut buf = vec![0u8; expected.len()];
+                reader.read_uncached(extent, 0, &mut buf).await.map_err(|errno| {
+                    format!(
+                        "pinned version reader {cell} v{version} extent {sequence} failed after \
+                         heal: {errno:?}"
+                    )
+                })?;
+                if buf != *expected {
+                    return Err(format!(
+                        "pinned version reader {cell} v{version} extent {sequence} mismatched"
+                    ));
+                }
+            }
+            drop(reader);
+            Ok::<_, String>(())
+        })
+        .await
+        .unwrap()?;
+    }
+
+    // 2. Verify all open read-only SQLite handles from `during()` against the fault-free bucket.
+    let pinned_ro = std::mem::take(&mut *healed.told.cleanup.read_only.lock().unwrap());
+    for pinned in pinned_ro {
+        let PinnedReadOnly { host, daemon, guest, cell, pinned: blocks } = pinned;
+        let node_id = healed.nodes[host].id();
+        if crate::started_again_since(node_id, &daemon) {
+            guest.close();
+            continue;
+        }
+        let node = handle.get_node(node_id).unwrap();
+        node.spawn(async move {
+            for (seq, expected) in &blocks {
+                let ext = cladefs::ExtentId { cell: cell.id, sequence: *seq };
+                match guest.read(ext, 0, expected.len() as u64).await {
+                    Ok(got) if got == *expected => {}
+                    Ok(_) => {
+                        guest.close();
+                        return Err(format!(
+                            "pinned read-only SQLite {cell} extent {seq} mismatched after heal"
+                        ));
+                    }
+                    // Reader pin expired past PIN_LIVE during a long outage: expected halt.
+                    Err(cladefs::Errno::ESTALE) => break,
+                    Err(errno) => {
+                        guest.close();
+                        return Err(format!(
+                            "pinned read-only SQLite {cell} extent {seq} failed after heal: \
+                             {errno:?}"
+                        ));
+                    }
+                }
+            }
+            guest.close();
+            Ok::<_, String>(())
+        })
+        .await
+        .unwrap()?;
+    }
+
+    // 3. Verify every kept version still named on `healed.cell` via a fresh version reader.
     if !healed.profile.versions {
         return Ok(());
     }
@@ -264,7 +346,6 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     if versions.is_empty() {
         return Ok(());
     }
-    let handle = madsim::runtime::Handle::current();
     let owner = handle.get_node(healed.nodes[0].id()).unwrap();
     owner
         .spawn(async move {

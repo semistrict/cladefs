@@ -510,16 +510,35 @@ struct Inner {
     wal_uncertain: bool,
     /// `head.level` observed before this writer's `head::take` (board 17308).
     prior_level: Option<layout::Fsync>,
+    /// Whether this writer tracks in-memory inline cleanup candidates and counted state
+    /// (review 1430 #6255). Disabled when `[bucket].inline_cleanup` is false so production writers
+    /// do not retain uploaded keys unboundedly.
+    track_cleanup: bool,
     /// Exact snapshot of the last layout-39 state both written and counted by `states::count`
     /// (board 18874, rule `writer_counts`).
     counted_state: Option<crate::cleanup::CountedState>,
     /// Own-cell [`layout::CellData`] keys known in memory to this layout-39 writer (from initial
     /// recovery, `states::freeze` predecessor leftovers, and this epoch's writes) not yet deleted
-    /// by inline cleanup (board 18874).
+    /// by inline cleanup (board 18874). Bounded by [`MAX_TRACKED_DATA`] during sustained outages.
     known_data: BTreeSet<String>,
     /// Whether `states::freeze` found predecessor-epoch leftovers awaiting an initial cleanup
     /// pass once this writer's first state counts (board 18874, step 4).
     take_leftovers_pending: bool,
+}
+
+/// Hard upper bound on in-memory inline-cleanup candidate keys per writer (review 1430 #6255).
+/// Bounds RAM during sustained bucket list/delete outages; any excess objects beyond the cap are
+/// reclaimed by the backstop collector.
+const MAX_TRACKED_DATA: usize = 65_536;
+
+impl Inner {
+    /// Records one own-cell data key for inline cleanup when tracking is enabled and below
+    /// [`MAX_TRACKED_DATA`].
+    fn track_data(&mut self, key: String) {
+        if self.track_cleanup && self.known_data.len() < MAX_TRACKED_DATA {
+            self.known_data.insert(key);
+        }
+    }
 }
 
 /// What an acknowledgement names ([`Writer::naming`]): the last segment and the versions cut at
@@ -734,6 +753,7 @@ impl<B: Bucket> Writer<B> {
                 wal: initial_wal,
                 wal_uncertain: false,
                 prior_level,
+                track_cleanup: states,
                 counted_state: initial_counted,
                 known_data,
                 take_leftovers_pending,
@@ -874,7 +894,8 @@ impl<B: Bucket> Writer<B> {
             if let Some(error) = &inner.stopped {
                 return Err(error.clone());
             }
-            if let Some(counted) = pending
+            if inner.track_cleanup
+                && let Some(counted) = pending
                 && inner.counted_state.is_none()
             {
                 inner.counted_state = Some(counted);
@@ -1287,8 +1308,10 @@ impl<B: Bucket> Writer<B> {
                 failpoint!("writer::uploaded");
                 let mut inner = self.inner();
                 if self.states {
-                    inner.known_data.extend(own_keys);
-                    inner.known_data.insert(key);
+                    for own_key in own_keys {
+                        inner.track_data(own_key);
+                    }
+                    inner.track_data(key);
                 }
                 if let Some(pending) = inner.pending.get_mut(&segment) {
                     pending.objects = None;
@@ -1484,7 +1507,7 @@ impl<B: Bucket> Writer<B> {
             return None;
         }
         let mut out = held.clone();
-        if inner.take_leftovers_pending {
+        if inner.track_cleanup && inner.take_leftovers_pending {
             out.take_leftovers = inner.known_data.clone();
         }
         Some(out)
@@ -2016,7 +2039,7 @@ impl<B: Bucket> Writer<B> {
         let n = inner.next_state;
         inner.next_state = n.saturating_add(1);
         if self.states {
-            inner.known_data.insert(layout::state(self.cell, self.epoch, n));
+            inner.track_data(layout::state(self.cell, self.epoch, n));
         }
         n
     }
@@ -2069,7 +2092,7 @@ impl<B: Bucket> Writer<B> {
         let end = next.end;
         next.state = Some((self.epoch, n));
         held.head = next;
-        if self.states && install_counted {
+        if self.states && inner.track_cleanup && install_counted {
             let exact = match extents {
                 Some((captured_end, map)) if captured_end == end => Some(map),
                 _ if inner.state.through.map_or(0, |t| t.saturating_add(1)) == end => {
@@ -2277,7 +2300,7 @@ impl<B: Bucket> Writer<B> {
             inner.cached_spent = None;
             inner.cached_root = None;
             inner.checkpoint = inner.checkpoint.max(Some(through));
-            inner.known_data.insert(checkpoint_key);
+            inner.track_data(checkpoint_key);
         }
         self.write_state(true, |head| head).await?;
         let mut held = self.held.lock().await;
@@ -2486,7 +2509,7 @@ impl<B: Bucket> Writer<B> {
             {
                 let mut inner = self.inner();
                 inner.checkpoint = inner.checkpoint.max(Some(segment));
-                inner.known_data.insert(key);
+                inner.track_data(key);
             }
             self.write_state(false, |head| head).await?;
         } else {
@@ -2517,6 +2540,25 @@ impl<B: Bucket> Writer<B> {
             inner.state.lengths.remove(key);
         }
         Ok(inner.checkpoint)
+    }
+
+    /// Enables or disables in-memory candidate and counted-state tracking for writer inline
+    /// cleanup (review 1430 #6255). Disabling immediately drops all tracked keys so writers with
+    /// inline cleanup off retain zero per-upload memory.
+    pub fn set_inline_cleanup(&self, enabled: bool) {
+        let mut inner = self.inner();
+        inner.track_cleanup = self.states && enabled;
+        if !inner.track_cleanup {
+            inner.known_data.clear();
+            inner.take_leftovers_pending = false;
+            inner.counted_state = None;
+        }
+    }
+
+    /// Number of own-cell data keys currently retained in memory for inline cleanup (testing).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn tracked_cleanup_keys(&self) -> usize {
+        self.inner().known_data.len()
     }
 
     /// Whether this take's [`states::freeze`] observed predecessor-epoch leftovers awaiting an
