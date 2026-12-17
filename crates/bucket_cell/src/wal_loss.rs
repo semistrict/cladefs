@@ -204,7 +204,10 @@ mod tests {
             format!(r#"{{"format":1,"volume":"{uuid}","at":1,"reason":""}}"#),
             format!(r#"{{"format":3,"volume":"{uuid}","at":1,"reason":""}}"#),
             format!(r#"{{"format":2,"volume":"{uuid}","at":1,"reason":"bad\nline"}}"#),
-            format!(r#"{{"format":2,"volume":"{uuid}","at":1,"reason":"{}"}}"#, "x".repeat(MAX_REASON + 1)),
+            format!(
+                r#"{{"format":2,"volume":"{uuid}","at":1,"reason":"{}"}}"#,
+                "x".repeat(MAX_REASON + 1)
+            ),
             format!(r#"{{"format":2,"volume":"not-a-uuid","at":1,"reason":""}}"#),
         ] {
             assert!(decode(ID, bad.as_bytes()).is_err(), "should refuse {bad:?}");

@@ -224,6 +224,27 @@ fn scratch_disks_cannot_bypass_directory_or_legacy_wal_checks() {
     let message = boot_refusal(dir.path(), &config, &master);
     // Board 18528: a scratch disk checks its legacy ring as a durable one does.
     assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
+
+    // Ambiguous legacy rings (both <disk>/wal.sb and <disk>/wal/wal.sb) are refused.
+    std::fs::write(disk.join("wal.sb"), b"legacy").unwrap();
+    let message = boot_refusal(dir.path(), &config, &master);
+    assert!(message.contains("ambiguous legacy WAL layout"), "{message}");
+
+    // Disk-root legacy ring (<disk>/wal.sb alone) is also detected and verified on boot.
+    std::fs::remove_dir_all(disk.join("wal")).unwrap();
+    let message = boot_refusal(dir.path(), &config, &master);
+    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
+
+    // Shared durable volume mode also checks member disks' legacy rings.
+    let shared = dir.path().join("shared");
+    let member = shared.join("disk0");
+    std::fs::create_dir_all(member.join("wal")).unwrap();
+    std::fs::write(member.join("wal/wal.sb"), b"legacy").unwrap();
+    let (mut shared_cfg, _) = build_daemon_config(dir.path(), &member, &[]);
+    shared_cfg.disk.shared_volume_dir = Some(shared);
+    let shared_config = common::write_config(&dir.path().join("shared.toml"), &shared_cfg);
+    let message = boot_refusal(dir.path(), &shared_config, &master);
+    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
 }
 
 fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {

@@ -561,9 +561,9 @@ part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off
 **Irreversible across all tenants.** Fence the old instance and prevent its volume,
 snapshots and clones from ever being mounted by a writer again. Confirm the UUID against
 the volume inventory. A declaration cannot stop a running writer. Upgrade every host
-before declaring loss. Older builds ignore declarations and must stay fenced. Restrict
-writes and deletes under `lost-wal-volumes/` to the recovery operator via bucket IAM and
-exclude it from lifecycle expiry.
+before declaring loss: older builds either ignore declarations or cannot decode v2 JSON
+declarations and must stay fenced. Restrict writes and deletes under `lost-wal-volumes/`
+to the recovery operator via bucket IAM and exclude it from lifecycle expiry.
 
 ```sh
 cladefsctl declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"

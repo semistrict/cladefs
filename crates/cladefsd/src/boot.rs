@@ -38,6 +38,72 @@ pub(super) async fn boot_embedded(
     boot_embedded_with_vars(daemon, config, Vec::new()).await
 }
 
+/// Inspects a canonical disk or shared-volume root for a legacy POSIX WAL ring (`<root>/wal.sb`
+/// or `<root>/wal/wal.sb`), refusing symlinks, cross-device mounts, or ambiguous layouts where
+/// both locations hold a `wal.sb`.
+fn resolve_legacy_wal_dir(
+    label: &str,
+    canonical_root: &std::path::Path,
+    root_dev: u64,
+) -> anyhow::Result<std::path::PathBuf> {
+    let wal_candidate: std::path::PathBuf = canonical_root.join("wal").components().collect();
+    let (canonical_wal, wal_dev) = match host_fs::symlink_metadata(&wal_candidate) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink(),
+                "{label}: legacy WAL directory ({}) cannot be a symlink (H2)",
+                wal_candidate.display(),
+            );
+            let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
+                format!("canonicalizing legacy WAL dir for {label} ({})", wal_candidate.display())
+            })?;
+            let dev = {
+                use host_fs::MetadataExt as _;
+                host_fs::metadata(&cw).with_context(|| format!("stating {}", cw.display()))?.dev()
+            };
+            (cw, Some(dev))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (wal_candidate, None),
+        Err(err) => {
+            return Err(
+                anyhow::Error::new(err).context(format!("stating {}", wal_candidate.display()))
+            );
+        }
+    };
+    anyhow::ensure!(
+        canonical_wal == canonical_root.join("wal") && wal_dev.is_none_or(|d| d == root_dev),
+        "{label}: legacy WAL directory ({}) cannot be on a different filesystem than disk root ({})",
+        canonical_wal.display(),
+        canonical_root.display(),
+    );
+
+    let has_sb = |dir: &std::path::Path| -> anyhow::Result<bool> {
+        let sb = dir.join("wal.sb");
+        match host_fs::symlink_metadata(&sb) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink(),
+                    "{label}: legacy WAL superblock ({}) cannot be a symlink (H2)",
+                    sb.display(),
+                );
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(anyhow::Error::new(err).context(format!("stating {}", sb.display()))),
+        }
+    };
+
+    let root_has_sb = has_sb(canonical_root)?;
+    let subdir_has_sb = wal_dev.is_some() && has_sb(&canonical_wal)?;
+    anyhow::ensure!(
+        !(root_has_sb && subdir_has_sb),
+        "{label}: ambiguous legacy WAL layout — found both {} and {}",
+        canonical_root.join("wal.sb").display(),
+        canonical_wal.join("wal.sb").display(),
+    );
+    if root_has_sb { Ok(canonical_root.to_path_buf()) } else { Ok(canonical_wal) }
+}
+
 async fn open_volume(
     daemon: &Arc<Daemon>,
     root: &std::path::Path,
@@ -287,51 +353,74 @@ pub(super) async fn boot_embedded_with_vars(
         let dir_check = dir.clone();
         let disk_checks: Vec<(String, std::path::PathBuf)> =
             pool.disks().iter().map(|d| (d.id.clone(), d.cells_dir.clone())).collect();
-        let canonical_dir = host_fs::blocking_async(move || -> anyhow::Result<_> {
-            host_fs::create_dir_all(&dir_check).with_context(|| {
-                format!("creating shared durable volume dir {}", dir_check.display())
-            })?;
-            let canonical_dir = host_fs::canonicalize(&dir_check).with_context(|| {
-                format!("canonicalizing shared durable volume dir {}", dir_check.display())
-            })?;
-            let wal_dev = {
-                use host_fs::MetadataExt as _;
-                host_fs::metadata(&canonical_dir)
-                    .with_context(|| format!("stating {}", canonical_dir.display()))?
-                    .dev()
-            };
-            // Reject incompatible placement where `[disk].shared_volume_dir` points to a different
-            // mount/filesystem than the managed disks' `cells/` directories (checking BOTH path
-            // ancestry AND filesystem `st_dev` so nested ephemeral mounts beneath `cells/` are
-            // rejected hard; board 17308, H2).
-            for (disk_id, cells_dir) in disk_checks {
-                host_fs::create_dir_all(&cells_dir).with_context(|| {
-                    format!("creating cells dir for disk {disk_id} ({})", cells_dir.display())
+        let (canonical_dir, shared_legacy, member_legacies) =
+            host_fs::blocking_async(move || -> anyhow::Result<_> {
+                host_fs::create_dir_all(&dir_check).with_context(|| {
+                    format!("creating shared durable volume dir {}", dir_check.display())
                 })?;
-                let canonical_cells = host_fs::canonicalize(&cells_dir).with_context(|| {
-                    format!("canonicalizing cells dir for disk {disk_id} ({})", cells_dir.display())
+                let canonical_dir = host_fs::canonicalize(&dir_check).with_context(|| {
+                    format!("canonicalizing shared durable volume dir {}", dir_check.display())
                 })?;
-                let cells_dev = {
+                let wal_dev = {
                     use host_fs::MetadataExt as _;
-                    host_fs::metadata(&canonical_cells)
-                        .with_context(|| format!("stating {}", canonical_cells.display()))?
+                    host_fs::metadata(&canonical_dir)
+                        .with_context(|| format!("stating {}", canonical_dir.display()))?
                         .dev()
                 };
-                anyhow::ensure!(
-                    canonical_cells.starts_with(&canonical_dir) && cells_dev == wal_dev,
-                    "[disk].shared_volume_dir ({}, dev={wal_dev}) must be on the same filesystem \
-                     and contain managed disk {disk_id} cells directory ({}, dev={cells_dev}): \
-                     durable cell_dir volumes store un-uploaded WAL payloads directly in each \
-                     disk's cells/ directory; mount the durable volume at [[disks]].path (and \
-                     optional local NVMe part-cache via [disk].part_cache_dirs)",
-                    canonical_dir.display(),
-                    canonical_cells.display(),
-                );
-            }
-            Ok(canonical_dir)
-        })
-        .await?;
-        let volume = open_volume(daemon, &canonical_dir, &canonical_dir)
+                let shared_legacy =
+                    resolve_legacy_wal_dir("shared durable volume", &canonical_dir, wal_dev)?;
+                let mut seen_legacies = std::collections::HashSet::from([shared_legacy.clone()]);
+                let mut member_legacies = Vec::new();
+                // Reject incompatible placement where `[disk].shared_volume_dir` points to a
+                // different mount/filesystem than the managed disks' `cells/` directories
+                // (checking BOTH path ancestry AND filesystem `st_dev` so nested ephemeral mounts
+                // beneath `cells/` are rejected hard; board 17308, H2).
+                for (disk_id, cells_dir) in disk_checks {
+                    host_fs::create_dir_all(&cells_dir).with_context(|| {
+                        format!("creating cells dir for disk {disk_id} ({})", cells_dir.display())
+                    })?;
+                    let canonical_cells = host_fs::canonicalize(&cells_dir).with_context(|| {
+                        format!(
+                            "canonicalizing cells dir for disk {disk_id} ({})",
+                            cells_dir.display()
+                        )
+                    })?;
+                    let cells_dev = {
+                        use host_fs::MetadataExt as _;
+                        host_fs::metadata(&canonical_cells)
+                            .with_context(|| format!("stating {}", canonical_cells.display()))?
+                            .dev()
+                    };
+                    anyhow::ensure!(
+                        canonical_cells.starts_with(&canonical_dir) && cells_dev == wal_dev,
+                        "[disk].shared_volume_dir ({}, dev={wal_dev}) must be on the same filesystem \
+                         and contain managed disk {disk_id} cells directory ({}, dev={cells_dev}): \
+                         durable cell_dir volumes store un-uploaded WAL payloads directly in each \
+                         disk's cells/ directory; mount the durable volume at [[disks]].path (and \
+                         optional local NVMe part-cache via [disk].part_cache_dirs)",
+                        canonical_dir.display(),
+                        canonical_cells.display(),
+                    );
+                    if let Some(disk_root) = canonical_cells.parent() {
+                        let member_legacy = resolve_legacy_wal_dir(
+                            &format!("disk {disk_id}"),
+                            disk_root,
+                            cells_dev,
+                        )?;
+                        if seen_legacies.insert(member_legacy.clone()) {
+                            member_legacies.push((disk_id, member_legacy));
+                        }
+                    }
+                }
+                Ok((canonical_dir, shared_legacy, member_legacies))
+            })
+            .await?;
+        for (disk_id, legacy_dir) in &member_legacies {
+            retire_legacy(daemon, legacy_dir).await.with_context(|| {
+                format!("checking legacy WAL of disk {disk_id} at {}", legacy_dir.display())
+            })?;
+        }
+        let volume = open_volume(daemon, &canonical_dir, &shared_legacy)
             .await
             .with_context(|| format!("opening durable volume at {}", canonical_dir.display()))?;
         log::info!(
@@ -343,8 +432,8 @@ pub(super) async fn boot_embedded_with_vars(
     } else {
         // Default per-disk durable volume architecture (boards 16996, 17308): open one
         // `WalVolume` (`volume.sb` + `volume.lock`) at the root of each healthy durable disk,
-        // automatically upgrading any legacy `<disk>/wal/wal.sb` on startup by inheriting its
-        // exact RFC 9562 UUIDv7 once the legacy ring is drained.
+        // automatically upgrading any legacy `<disk>/wal/wal.sb` (or `<disk>/wal.sb`) on startup
+        // by inheriting its exact RFC 9562 UUIDv7 once the legacy ring is drained.
         let mut seen_roots: std::collections::HashMap<std::path::PathBuf, String> =
             std::collections::HashMap::new();
         let mut opened = Vec::with_capacity(pool.disks().len());
@@ -406,46 +495,11 @@ pub(super) async fn boot_embedded_with_vars(
                         canonical_cells.display(),
                         canonical_root.display(),
                     );
-                    let wal_candidate: std::path::PathBuf =
-                        canonical_root.join("wal").components().collect();
-                    let (canonical_wal, wal_dev) = match host_fs::symlink_metadata(&wal_candidate) {
-                        Ok(meta) => {
-                            anyhow::ensure!(
-                                !meta.file_type().is_symlink(),
-                                "disk {disk_id_check}: legacy WAL directory ({}) cannot be a symlink (H2)",
-                                wal_candidate.display(),
-                            );
-                            let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
-                                format!(
-                                    "canonicalizing legacy WAL dir for disk {disk_id_check} ({})",
-                                    wal_candidate.display()
-                                )
-                            })?;
-                            let dev = {
-                                use host_fs::MetadataExt as _;
-                                host_fs::metadata(&cw)
-                                    .with_context(|| format!("stating {}", cw.display()))?
-                                    .dev()
-                            };
-                            (cw, Some(dev))
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            (wal_candidate, None)
-                        }
-                        Err(err) => {
-                            return Err(anyhow::Error::new(err)
-                                .context(format!("stating {}", wal_candidate.display())));
-                        }
-                    };
-                    anyhow::ensure!(
-                        canonical_wal == canonical_root.join("wal")
-                            && wal_dev.is_none_or(|d| d == root_dev),
-                        "disk {disk_id_check}: legacy WAL directory ({}) cannot be on a different \
-                         filesystem than disk root ({})",
-                        canonical_wal.display(),
-                        canonical_root.display(),
-                    );
-                    let legacy_wal_dir = canonical_wal;
+                    let legacy_wal_dir = resolve_legacy_wal_dir(
+                        &format!("disk {disk_id_check}"),
+                        &canonical_root,
+                        root_dev,
+                    )?;
                     Ok((canonical_root, legacy_wal_dir))
                 })
                 .await?;
