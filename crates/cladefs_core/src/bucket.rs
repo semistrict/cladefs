@@ -423,10 +423,11 @@ pub fn add_bucket_on(
 }
 
 /// cladefs: the registry of buckets in the root of the bucket at `url`, if it has one
-/// (`cladefsctl buckets`, TASK-633.9).
+/// (`cladefsctl buckets`, TASK-633.9). Uses an admin handle so inspecting a bucket below the write
+/// floor or with unreadable `storage_versions` keeps working.
 #[cfg(not(madsim))]
 pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
-    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
     on_buckets(bucket_cell::identity::registry(&*bucket))
 }
 
@@ -450,26 +451,29 @@ pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), cra
 
 /// cladefs: the metadata of the bucket at `url`, its storage-version ratchet's gates and the
 /// storage versions it holds objects of, if any (`cladefsctl formats`, doc-28, board 17383).
+/// Uses an admin handle so operators can inspect any bucket, including one refused by boot.
 #[cfg(not(madsim))]
 pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::gates::Metadata>, crate::Error> {
-    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
     on_buckets(bucket_cell::gates::metadata(&*bucket))
 }
 
 /// cladefs: monotonically advances the storage-version ratchet gates in the bucket at `url`
 /// (`cladefsctl ratchet`, doc-28). When `url` is the root bucket of a multi-bucket registry,
-/// spreads the updated gates to every member bucket as well.
+/// spreads the updated gates to every member bucket as well. Uses an admin handle so operators
+/// can raise a bucket currently below this build's write floor.
 #[cfg(not(madsim))]
 pub fn ratchet_bucket(
     url: &str,
     storage: Option<u32>,
     removed_fxfs: Option<u32>,
 ) -> Result<(formats::Gates, bool), crate::Error> {
-    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
     let ratcheted = on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
     let gates = ratcheted.to;
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
-    bucket_cell::Bucket::ratchet(&*bucket).advance(gates).map_err(crate::Error::new)?;
+    crate::host_cell::advance_cached_ratchet_on(crate::Host::process(), url, gates)
+        .map_err(crate::Error::new)?;
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
         let own = match on_buckets(bucket_cell::identity::get(&*bucket))? {
             Some(identity) => identity.number,
@@ -552,6 +556,8 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         Error::Gates(err) => Some(match err {
             formats::GateError::UnsupportedHeader(_)
             | formats::GateError::IncompatibleGate { .. }
+            | formats::GateError::BelowWriteFloor { .. }
+            | formats::GateError::UnreadableStorageVersions { .. }
             | formats::GateError::BeyondBuild { .. } => Errno::ENOTSUP,
             formats::GateError::CannotDowngrade { .. }
             | formats::GateError::Corrupt(_)
@@ -917,10 +923,12 @@ fn build_host_keys_on(
     }
 }
 
-/// cladefs: `host`'s bucket, which the bucket KMS keeps tenants' KEKs in (`[bucket].url`).
+/// cladefs: `host`'s bucket, which the bucket KMS keeps tenants' KEKs in (`[bucket].url`). Uses
+/// the read-only opener so boot KMS verification runs before `[bucket] ratchet = "latest"` settles
+/// a low bucket's gates and read-only opens still reach bucket KMSes on buckets below the write floor.
 fn host_bucket_on(host: &crate::Host) -> Result<Arc<RoutedBucket>, String> {
     let url = crate::host_cell::host_bucket_url_on(host).ok_or("bucket.url names none")?;
-    crate::host_cell::bucket_on(host, &url).map_err(|err| format!("{url}: {err:#}"))
+    crate::host_cell::bucket_readonly_on(host, &url).map_err(|err| format!("{url}: {err:#}"))
 }
 
 enum OwnKmsMode {
@@ -1413,15 +1421,10 @@ pub fn shred_cell_bucket(url: &str, cell: crate::CellId) -> Result<usize, crate:
     use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async move {
-        // Load the target bucket's storage format ratchet before rewriting `cell`'s head so a
-        // storage-1 or pre-ratchet bucket never gets upgraded to v36 (board 15127, review 243
-        // finding 1269).
+        // Validate readability and write floor before rewriting `cell`'s head (board 15127,
+        // board 18791).
         let own = bucket.own();
-        if bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?.is_none() {
-            own.ratchet()
-                .load(bucket_cell::gates::Gates::oldest())
-                .map_err(bucket_cell::Error::from)?;
-        }
+        bucket_cell::gates::load_for_writer(&*own, own.ratchet()).await?;
         shred_cell_in_bucket(&bucket, cell).await
     })
 }

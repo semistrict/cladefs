@@ -497,7 +497,8 @@ pub async fn add_with<E: From<Error>>(
     if found.is_none() && registry_versioned(new).await?.is_some() {
         return Err(Error::Formatted(ROOT).into());
     }
-    let new_gates = crate::gates::get(new).await?;
+    let new_probe = crate::gates::Ratchet::current();
+    let new_gates = crate::gates::load_for_host(new, &new_probe).await?;
     let (entry, registry) = loop {
         let (registry, version) = registry_versioned(root)
             .await?
@@ -588,17 +589,9 @@ pub async fn record_master_key(
         Some(ours) if ours.number != ROOT => return Err(Error::NotRoot(ours.number)),
         _ => {}
     }
-    // Read the root bucket's own `formats` gate rather than trusting an uninitialized handle's
-    // build-current default (board 15048, review 241 finding 1245); pre-ratchet roots stay at
-    // `OLDEST_STORAGE`.
-    let storage = match crate::gates::get(root).await? {
-        Some(gates) => {
-            gates.validate()?;
-            gates.storage
-        }
-        None => formats::gates::OLDEST_STORAGE,
-    };
-    let write_format = layout::format_for_storage(storage);
+    let probe = crate::gates::Ratchet::current();
+    crate::gates::load_for_writer(root, &probe).await?;
+    let write_format = layout::format_for_storage(probe.storage());
     loop {
         let (registry, version) = registry_versioned(root)
             .await?
@@ -639,15 +632,10 @@ pub fn verified(entry: &Entry, found: Option<Identity>) -> Result<Identity, Erro
 /// an interrupted cluster ratchet never receives a v36 registry (board 15127, review 243 #1270).
 #[cfg(feature = "full")]
 pub async fn spread(registry: &Registry, bucket: &impl Bucket) -> Result<(), Error> {
-    let dest_storage = match crate::gates::get(bucket).await? {
-        Some(gates) => {
-            gates.validate()?;
-            gates.storage
-        }
-        None => formats::gates::OLDEST_STORAGE,
-    };
+    let probe = crate::gates::Ratchet::current();
+    crate::gates::load_for_writer(bucket, &probe).await?;
     let mut encoded = registry.clone();
-    encoded.format = layout::format_for_storage(dest_storage);
+    encoded.format = layout::format_for_storage(probe.storage());
     let bytes = layout::encode(&encoded);
     loop {
         match registry_versioned(bucket).await? {

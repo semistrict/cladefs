@@ -439,6 +439,7 @@ mod wasm_api {
     #[wasm_bindgen(js_name = "listCells")]
     pub async fn list_cells(bridge: R2Bridge) -> Result<String, JsValue> {
         let bucket = JsBucket::new(bridge);
+        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let own = own_number(&bucket).await?;
         let mut cells = std::pin::pin!(cell::listed(&bucket));
         let mut out = Vec::new();
@@ -456,6 +457,7 @@ mod wasm_api {
     #[wasm_bindgen(js_name = "readShreddedTenants")]
     pub async fn read_shredded_tenants(bridge: R2Bridge) -> Result<String, JsValue> {
         let bucket = JsBucket::new(bridge);
+        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let shredded: Vec<String> = match events::get(&bucket).await.map_err(err_to_js)? {
             Some(log) => log.shredded_set().into_iter().map(|t| Short(t).to_string()).collect(),
             None => Vec::new(),
@@ -493,13 +495,7 @@ mod wasm_api {
                 ..CollectResult::default()
             });
         }
-        if bucket_cell::gates::load_for_host(&bucket, bucket.ratchet())
-            .await
-            .map_err(err_to_js)?
-            .is_none()
-        {
-            bucket.ratchet().load(bucket_cell::gates::Gates::oldest()).map_err(err_to_js)?;
-        }
+        bucket_cell::gates::load_for_writer(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let holding = Holding { lease: lease_ms as u64, since };
         let shared = Arc::new(bucket_cell::gc_metrics::Shared::<SweepReport>::default());
         let collector =
@@ -541,6 +537,7 @@ mod wasm_api {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let shredded = Arc::new(parse_shredded(shredded_json).map_err(err_to_js)?);
         let bucket = JsBucket::new(bridge);
+        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let own = own_number(&bucket).await?;
         if is_foreign_bucket(own, cell) {
             return to_json(&DryRunResult {
@@ -574,6 +571,7 @@ mod wasm_api {
     pub async fn cell_usage(bridge: R2Bridge, cell_id: &str) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let bucket = JsBucket::new(bridge);
+        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let lease = passed::read(&bucket, cell).await.map_err(err_to_js)?;
         let usage = lease.as_ref().and_then(|l| l.passed.as_ref()).map(|p| &p.usage);
         let total = usage.map(passed::Usage::total);
@@ -598,6 +596,7 @@ mod wasm_api {
     pub async fn live_cell(bridge: R2Bridge, cell_id: &str) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let bucket = JsBucket::new(bridge);
+        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let record = head::live_record(&bucket, cell).await.map_err(err_to_js)?;
         let (live, origin_parent, origin_at) = match record {
             Some(head) => match head.origin() {

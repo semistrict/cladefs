@@ -454,6 +454,11 @@ async fn mirror_with(
     at: u64,
     copies: Option<&MirrorLimiter>,
 ) -> Result<Mirrored, Error> {
+    // Refuse mirroring into or placing a hold in a bucket below this build's write floor before
+    // writing any pin, marker, or hold (board 18791).
+    own.ratchet().check_writable()?;
+    let parent_storage = bucket.storage_for(parent).await?;
+    formats::gates::check_writable_storage(parent_storage)?;
     // Fall back to the routed bucket's host-wide mirror limiter when invoked directly (e.g.
     // collector stale-pin resume, review 318 #1840).
     let copies = copies.or_else(|| bucket.mirrors().and_then(|here| here.limiter()));

@@ -197,7 +197,8 @@ describe("cladefs-gc Worker + WASM", () => {
 		const listed = (await listRes.json()) as { count: number; cells: { id: string }[] };
 		expect(listed.cells.map((c) => c.id)).toContain("0/1");
 
-		// /dry-run/0/1 reports the stray segment as doomed without deleting it.
+		// /dry-run/0/1 reports the stray segment as doomed without deleting it, even on a
+		// pre-ratchet bucket (no metadata.json -> storage 1, below the write floor).
 		const dryRes = await SELF.fetch("http://example.com/dry-run/0/1", { headers: AUTH });
 		expect(dryRes.status).toBe(200);
 		const dry = (await dryRes.json()) as DryRunResult;
@@ -205,6 +206,22 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(dry.doomed.map((d) => d.key)).toContain(cellKey);
 		expect(dry.fenced).toBe(false);
 		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
+
+		// Writing collection refuses a pre-ratchet bucket below this build's write floor.
+		const refusedRes = await SELF.fetch("http://example.com/cell/0/1", {
+			method: "POST",
+			headers: AUTH,
+		});
+		expect(refusedRes.status).toBe(500);
+		const refused = (await refusedRes.json()) as { error: string };
+		expect(refused.error).toContain("below this build's write floor");
+		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
+
+		// Format the bucket's metadata at storage 9 so writing collection can proceed.
+		await env.BUCKET.put(
+			"metadata.json",
+			`${JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] })}\n`,
+		);
 
 		// Queue consumer collects cell 0/1 and deletes the stray segment.
 		let acked = false;

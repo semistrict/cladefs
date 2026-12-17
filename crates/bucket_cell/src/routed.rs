@@ -564,12 +564,13 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         // Retry only transient transport failures while resolving the member bucket; fail fast on
         // permanent errors such as `Error::NoBucket`, corrupt identity, or refusal (board 15199).
         let member = self.resolve_member(number).await?;
-        match crate::gates::get(&*member).await? {
+        let probe = formats::Ratchet::current();
+        match crate::gates::load_for_host(&*member, &probe).await? {
             Some(gates) => {
                 member.ratchet().advance(gates)?;
                 Ok(gates.storage)
             }
-            None => Ok(formats::gates::OLDEST_STORAGE),
+            None => Ok(probe.storage()),
         }
     }
 
@@ -600,13 +601,9 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
                 member
             }
         };
-        match crate::gates::get_once(&*member).await? {
-            Some(gates) => {
-                gates.validate()?;
-                Ok(gates.storage)
-            }
-            None => Ok(formats::gates::OLDEST_STORAGE),
-        }
+        let probe = formats::Ratchet::current();
+        crate::gates::load_once_for_host(&*member, &probe).await?;
+        Ok(probe.storage())
     }
 
     async fn get(&self, key: &str) -> Result<Object, Error> {
