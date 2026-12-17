@@ -1092,15 +1092,18 @@ For **each VM**, use the following sequence with storage 10 on all home buckets.
 2. Prepare fresh memory, pause, capture state with `post_copy` and start the
    RAM export as above. Stop writes to SQLite. **Before releasing each open
    cell**, call `QuiesceCellHandover` on the source with its tenant, ID and
-   current token. Put the returned `committed` value in the corresponding
-   plan entry. Use zero for an already closed cell. This barrier makes the
-   last commit local and lets close skip waiting for upload. Release disks
-   with `PATCH /cladefs/{id}` and close SQLite. Even on cancellation, close
-   and reopen quiesced cells before allowing writes again.
+   current token. Put both `committed` and `writer_epoch` in its plan
+   entry. Use zeros only for a cell that was already closed. If the writer
+   has yet to acquire the cell, retry `EAGAIN` before release. The barrier
+   makes the last commit local and lets close skip waiting for upload.
+   Release disks with `PATCH /cladefs/{id}` and close SQLite. Even on
+   cancellation, close and reopen quiesced cells before allowing writes again.
 3. Save the final plan durably, then pass the RAM ticket and plan to
    `StartCellHandover` on the source. It reserves the group and returns
-   file digests in plan order. Save the digests with the plan. The source
-   must stay paused and its memory export must remain live.
+   file digests in plan order. The closed log must reach at least the
+   quiesced commit. A change of writer invalidates the plan even if the
+   placement token stayed the same and all commits uploaded. Save the
+   digests with the plan. Keep the source paused and its memory export live.
 4. Send that plan, the digests and the source peer address to
    `ReceiveCellHandover` on the destination. The receiver pulls the closed
    cell directories over the peer connection, checks the bytes against the

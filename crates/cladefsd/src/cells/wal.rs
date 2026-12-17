@@ -12,7 +12,7 @@ pub(crate) async fn quiesce_handover(
     daemon: &Arc<Daemon>,
     path: &Path,
     token: u64,
-) -> Result<u64, Errno> {
+) -> Result<(u64, u64), Errno> {
     let open = open_by_connection(daemon, path).ok_or(Errno::ENOENT)?;
     let result = async {
         if !matches!(
@@ -25,8 +25,9 @@ pub(crate) async fn quiesce_handover(
         }
         let cut = open.cut_short().ok_or(Errno::ENOTSUP)?;
         let committed = open.make_local().await?;
+        let writer_epoch = open.writer_epoch().ok_or(Errno::EAGAIN)?;
         cut();
-        Ok(committed)
+        Ok((committed, writer_epoch))
     }
     .await;
     release_or_behind(daemon, open).await?;

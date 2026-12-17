@@ -786,6 +786,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                         target_token: 2,
                         target_wal: vec![],
                         committed: quiesced.committed,
+                        writer_epoch: quiesced.writer_epoch,
                     }],
                 };
                 let started = src_ctrl.call(async |c| {

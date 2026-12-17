@@ -1979,6 +1979,8 @@ message HandoverCell {
   bytes target_wal = 4;
   // QuiesceCellHandover's commit for a live writer, zero for an idle cell.
   uint64 committed = 5;
+  // The live writer's taking. Forward it even for a writer with zero commits.
+  uint64 writer_epoch = 6;
 }
 
 message QuiesceCellHandoverRequest {
@@ -1988,6 +1990,7 @@ message QuiesceCellHandoverRequest {
 }
 message QuiesceCellHandoverResponse {
   uint64 committed = 1;
+  uint64 writer_epoch = 2;
 }
 message StartCellHandoverRequest {
   CellHandover plan = 1;

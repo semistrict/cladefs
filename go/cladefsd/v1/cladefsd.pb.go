@@ -9058,7 +9058,9 @@ type HandoverCell struct {
 	// Destination durable disk's UUIDv7 (16 bytes). Empty for Ordered.
 	TargetWal []byte `protobuf:"bytes,4,opt,name=target_wal,json=targetWal,proto3" json:"target_wal,omitempty"`
 	// QuiesceCellHandover's commit for a live writer, zero for an idle cell.
-	Committed     uint64 `protobuf:"varint,5,opt,name=committed,proto3" json:"committed,omitempty"`
+	Committed uint64 `protobuf:"varint,5,opt,name=committed,proto3" json:"committed,omitempty"`
+	// The live writer's taking. Forward it even for a writer with zero commits.
+	WriterEpoch   uint64 `protobuf:"varint,6,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9128,6 +9130,13 @@ func (x *HandoverCell) GetCommitted() uint64 {
 	return 0
 }
 
+func (x *HandoverCell) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
+	}
+	return 0
+}
+
 type QuiesceCellHandoverRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Tenant        uint64                 `protobuf:"varint,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
@@ -9191,6 +9200,7 @@ func (x *QuiesceCellHandoverRequest) GetSourceToken() uint64 {
 type QuiesceCellHandoverResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Committed     uint64                 `protobuf:"varint,1,opt,name=committed,proto3" json:"committed,omitempty"`
+	WriterEpoch   uint64                 `protobuf:"varint,2,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9228,6 +9238,13 @@ func (*QuiesceCellHandoverResponse) Descriptor() ([]byte, []int) {
 func (x *QuiesceCellHandoverResponse) GetCommitted() uint64 {
 	if x != nil {
 		return x.Committed
+	}
+	return 0
+}
+
+func (x *QuiesceCellHandoverResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
 	}
 	return 0
 }
@@ -10405,20 +10422,22 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\fCellHandover\x12\x16\n" +
 	"\x06secret\x18\x01 \x01(\fR\x06secret\x12\x16\n" +
 	"\x06tenant\x18\x02 \x01(\x04R\x06tenant\x127\n" +
-	"\x05cells\x18\x03 \x03(\v2!.cladefs.cladefsd.v1.HandoverCellR\x05cells\"\xa5\x01\n" +
+	"\x05cells\x18\x03 \x03(\v2!.cladefs.cladefsd.v1.HandoverCellR\x05cells\"\xc8\x01\n" +
 	"\fHandoverCell\x12\x12\n" +
 	"\x04cell\x18\x01 \x01(\x04R\x04cell\x12!\n" +
 	"\fsource_token\x18\x02 \x01(\x04R\vsourceToken\x12!\n" +
 	"\ftarget_token\x18\x03 \x01(\x04R\vtargetToken\x12\x1d\n" +
 	"\n" +
 	"target_wal\x18\x04 \x01(\fR\ttargetWal\x12\x1c\n" +
-	"\tcommitted\x18\x05 \x01(\x04R\tcommitted\"k\n" +
+	"\tcommitted\x18\x05 \x01(\x04R\tcommitted\x12!\n" +
+	"\fwriter_epoch\x18\x06 \x01(\x04R\vwriterEpoch\"k\n" +
 	"\x1aQuiesceCellHandoverRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12!\n" +
-	"\fsource_token\x18\x03 \x01(\x04R\vsourceToken\";\n" +
+	"\fsource_token\x18\x03 \x01(\x04R\vsourceToken\"^\n" +
 	"\x1bQuiesceCellHandoverResponse\x12\x1c\n" +
-	"\tcommitted\x18\x01 \x01(\x04R\tcommitted\"m\n" +
+	"\tcommitted\x18\x01 \x01(\x04R\tcommitted\x12!\n" +
+	"\fwriter_epoch\x18\x02 \x01(\x04R\vwriterEpoch\"m\n" +
 	"\x18StartCellHandoverRequest\x125\n" +
 	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\x12\x1a\n" +
 	"\btransfer\x18\x02 \x01(\fR\btransfer\"5\n" +

@@ -59,6 +59,7 @@ struct Placement {
     cell: CellId,
     source: u64,
     committed: u64,
+    writer_epoch: u64,
     token: u64,
     wal: Option<[u8; 16]>,
 }
@@ -87,7 +88,11 @@ impl Plan {
         let key: [u8; 32] = Sha256::digest(req.encode_to_vec()).into();
         let mut cells = Vec::new();
         for c in &req.cells {
-            if c.cell == 0 || c.source_token == 0 || c.source_token >= c.target_token {
+            if c.cell == 0
+                || c.source_token == 0
+                || c.source_token >= c.target_token
+                || (c.committed != 0 && c.writer_epoch == 0)
+            {
                 return Err(invalid());
             }
             let wal = if c.target_wal.is_empty() {
@@ -103,6 +108,7 @@ impl Plan {
                 cell: CellId { tenant: req.tenant, id: c.cell },
                 source: c.source_token,
                 committed: c.committed,
+                writer_epoch: c.writer_epoch,
                 token: c.target_token,
                 wal,
             });
@@ -125,6 +131,22 @@ fn bound(h: &head::Held, id: Group) -> Result<&bucket_cell::layout::Transfer, St
 struct LocalLog {
     committed: u64,
     has_wal: bool,
+}
+
+impl LocalLog {
+    fn check(&self, m: &Placement) -> Result<(), Status> {
+        // Quiesce is a lower bound on the closed log. Detach drains
+        // outstanding ordered commits and relocation can advance it too.
+        // The source's writer epoch fences intervening takes. The digest
+        // binds the destination to the complete closed log, byte for byte.
+        if self.committed < m.committed {
+            return Err(Status::data_loss(format!(
+                "recovered through commit {}, need quiesced commit {}",
+                self.committed, m.committed
+            )));
+        }
+        Ok(())
+    }
 }
 
 async fn validate(d: &Daemon, path: &Path, c: CellId, token: u64) -> Result<LocalLog, Status> {
@@ -179,11 +201,10 @@ pub(crate) async fn start(
         let path = cells::managed_cell_dir(pool(d)?, m.cell).await.map_err(errno)?;
         holds.push(cells::hold_cell_alone(d, &path).await.map_err(errno)?);
         let local = validate(d, &path, m.cell, m.source).await?;
-        if m.committed != 0 && local.committed != m.committed {
-            return Err(Status::data_loss("local log does not contain the quiesced commit"));
-        }
         let source = held(&b, m.cell).await?;
+        // An intervening take may have the same token, even after force-drop.
         if source.head.token != m.source
+            || (m.writer_epoch != 0 && source.head.epoch != m.writer_epoch)
             || (source.head.level == Some(Fsync::Wal)) != m.wal.is_some()
             // As on ordinary reopen, never resurrect a force-dropped WAL
             // by giving its remaining local files a new volume identity.
@@ -192,6 +213,7 @@ pub(crate) async fn start(
         {
             return Err(stale());
         }
+        local.check(m)?;
         let digest = walk(&path, None).await?;
         let holder = holder(&p.key, &digest)?;
         members.push(Member { cell: m.cell, source, holder, token: m.token, wal: m.wal });
@@ -425,10 +447,7 @@ impl Install {
         }
         aio::sync_dir(self.stage.parent().ok_or_else(invalid)?).await.map_err(failed)?;
         let local = validate(d, &self.stage, m.cell, m.source).await?;
-        if m.committed != 0 && local.committed != m.committed {
-            return Err(Status::data_loss("staged log lost the quiesced commit"));
-        }
-        Ok(())
+        local.check(&m)
     }
 
     async fn pull(

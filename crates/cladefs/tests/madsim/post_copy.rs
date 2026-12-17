@@ -625,7 +625,7 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
 
 use cladefs::cladefsd::control::proto::{
     CellHandover, CellKind, FsyncLevel, HandoverCell, QuiesceCellHandoverRequest,
-    StartCellHandoverRequest,
+    QuiesceCellHandoverResponse, StartCellHandoverRequest,
 };
 
 async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: FsyncLevel) -> u64 {
@@ -634,7 +634,7 @@ async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: Fsy
         let made = client
             .create_cell(CreateCellRequest {
                 token: Some(10),
-                capacity: 64 << 20,
+                capacity: if kind == CellKind::Sqlite { sqlite::CAPACITY } else { 64 << 20 },
                 kind: kind as i32,
                 fsync: level as i32,
                 ..Default::default()
@@ -649,7 +649,23 @@ async fn made_cell(mgr: &madsim::runtime::NodeHandle, kind: CellKind, level: Fsy
     .unwrap()
 }
 
-async fn paused_writer(source: &madsim::runtime::NodeHandle, cell: u64) -> (u64, u64) {
+async fn quiesce(cell: u64) -> QuiesceCellHandoverResponse {
+    let barrier = connect(1)
+        .await
+        .quiesce_cell_handover(QuiesceCellHandoverRequest { tenant: 0, cell, source_token: 10 })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(barrier.committed, 0);
+    assert_ne!(barrier.writer_epoch, 0);
+    barrier
+}
+
+async fn paused_writer(
+    source: &madsim::runtime::NodeHandle,
+    cell: u64,
+    durability: cladefs::Commit,
+) -> (u64, QuiesceCellHandoverResponse) {
     source
         .spawn(async move {
             let g = guest().await;
@@ -658,21 +674,10 @@ async fn paused_writer(source: &madsim::runtime::NodeHandle, cell: u64) -> (u64,
             g.write(cladefs::ExtentId { cell, sequence }, 0, &block_of(77, sequence))
                 .await
                 .unwrap();
-            g.commit(cladefs::Commit::Ordered).await.unwrap();
-            let committed = connect(1)
-                .await
-                .quiesce_cell_handover(QuiesceCellHandoverRequest {
-                    tenant: 0,
-                    cell,
-                    source_token: 10,
-                })
-                .await
-                .unwrap()
-                .into_inner()
-                .committed;
-            assert_ne!(committed, 0);
+            g.commit(durability).await.unwrap();
+            let barrier = quiesce(cell).await;
             g.close();
-            (sequence, committed)
+            (sequence, barrier)
         })
         .await
         .unwrap()
@@ -686,22 +691,25 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     let mgr = manager();
     let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
-    let (_, committed) = paused_writer(&nodes[0], cell).await;
+    let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
     let id = CellId { tenant: 0, id: cell };
     let before = head::read(&*bucket, id).await.unwrap();
     assert!(before.head().unwrap().unwrap().wal.is_some());
+    assert_eq!(before.head().unwrap().unwrap().epoch, barrier.writer_epoch);
     // The placement token alone cannot detect this takeover.
     let forced =
         Taking { holder: 41, token: 10, wal: Some(wal), force_drop_wal: true, ..Taking::default() };
     let after = head::take(&*bucket, id, before, &forced).await.unwrap();
     assert_eq!(after.head.wal, None);
+    assert_ne!(after.head.epoch, barrier.writer_epoch);
     let plan = CellHandover {
         tenant: 0,
         secret: vec![63; 32],
         cells: vec![HandoverCell {
             cell,
             source_token: 10,
-            committed,
+            committed: barrier.committed,
+            writer_epoch: barrier.writer_epoch,
             target_token: 12,
             target_wal: wal.to_vec(),
         }],
@@ -720,6 +728,60 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     assert!(now.transfer.is_none());
 }
 
+// An Ordered writer with every commit uploaded has no WAL attachment to
+// fence a stale plan. Neither the token nor the commit changes on takeover.
+#[madsim::test]
+async fn handover_requires_the_quiesced_writer_even_after_upload() {
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
+    let id = CellId { tenant: 0, id: cell };
+    let plan = CellHandover {
+        tenant: 0,
+        secret: vec![58; 32],
+        cells: vec![HandoverCell {
+            cell,
+            source_token: 10,
+            committed: barrier.committed,
+            writer_epoch: barrier.writer_epoch,
+            target_token: 12,
+            target_wal: vec![],
+        }],
+    };
+    let mut short = plan.clone();
+    short.cells[0].committed = u64::MAX;
+    mgr.spawn(async move {
+        let err = connect(1)
+            .await
+            .start_cell_handover(StartCellHandoverRequest { plan: Some(short), transfer: vec![] })
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("need quiesced commit"), "{err}");
+    })
+    .await
+    .unwrap();
+    let before = head::read(&*bucket, id).await.unwrap();
+    assert_eq!(before.head().unwrap().unwrap().epoch, barrier.writer_epoch);
+    let other = Taking { holder: 42, token: 10, ..Taking::default() };
+    let after = head::take(&*bucket, id, before, &other).await.unwrap();
+    assert_ne!(after.head.epoch, barrier.writer_epoch);
+    assert_eq!(after.head.wal, None);
+    mgr.spawn(async move {
+        let err = connect(1)
+            .await
+            .start_cell_handover(StartCellHandoverRequest { plan: Some(plan), transfer: vec![] })
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("ESTALE"), "{err}");
+    })
+    .await
+    .unwrap();
+    assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
+}
+
 // The manager owns the inventory. Two VMs, each with a disk and SQLite,
 // deliberately exercise both kinds of placement in a single host drain.
 #[madsim::test]
@@ -736,22 +798,43 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
     let mut roster = FinishHostMigrationRequest::default();
     let mut receivers = Vec::new();
     let mut disks = Vec::new();
+    let mut history = None;
     for n in 1..=2u8 {
         let mut plan = CellHandover { tenant: 0, secret: vec![n; 32], cells: Vec::new() };
         for kind in [CellKind::Disk, CellKind::Sqlite] {
             let level = if n == 1 { FsyncLevel::Wal } else { FsyncLevel::Ordered };
             let cell = made_cell(&mgr, kind, level).await;
-            let committed = if kind == CellKind::Disk {
-                let (seq, committed) = paused_writer(&nodes[0], cell).await;
+            let barrier = if kind == CellKind::Disk {
+                let (seq, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
                 disks.push((cell, seq));
-                committed
+                barrier
+            } else if n == 1 {
+                // Carry real SQLite pages, including rollback and truncate,
+                // through the same WAL hand-over as the root disk.
+                let id = CellId { tenant: 0, id: cell };
+                history = Some(id);
+                nodes[0]
+                    .spawn(async move {
+                        madsim::task::spawn_local(async move {
+                            let g = sqlite::seed_database(id).await;
+                            let committed = quiesce(cell).await;
+                            Arc::into_inner(g).unwrap().close();
+                            committed
+                        })
+                        .await
+                        .unwrap()
+                    })
+                    .await
+                    .unwrap()
             } else {
-                0
+                // The other VM also covers an idle, already closed member.
+                QuiesceCellHandoverResponse::default()
             };
             plan.cells.push(HandoverCell {
                 cell,
                 source_token: 10,
-                committed,
+                committed: barrier.committed,
+                writer_epoch: barrier.writer_epoch,
                 target_token: 12,
                 target_wal: if n == 1 { wal.to_vec() } else { vec![] },
             });
@@ -910,7 +993,9 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                 let mut target = connect(2).await;
                 let mut req = ReceiveCellHandoverRequest {
                     plan: Some(plan.clone()),
-                    peer: peer(1).to_string(),
+                    // The accepted WAL group must install without any
+                    // access to the source, including after restart.
+                    peer: if n == 1 { "10.0.0.99:7001".into() } else { peer(1).to_string() },
                     digests,
                 };
                 req.digests[0][0] ^= 1;
@@ -959,6 +1044,9 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
     kill_down(nodes[0].id()).await;
     nodes[1]
         .spawn(async move {
+            madsim::task::spawn_local(sqlite::check_migrated_database(history.unwrap()))
+                .await
+                .unwrap();
             for (cell, sequence) in disks {
                 let g = guest().await;
                 g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();

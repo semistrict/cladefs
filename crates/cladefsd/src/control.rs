@@ -2547,9 +2547,9 @@ impl Cladefsd for Control {
     ) -> Result<Response<QuiesceCellHandoverResponse>, Status> {
         let req = request.into_inner();
         let (_, path) = self.resolve_cell(req.tenant, req.cell).await?;
-        let committed =
+        let (committed, writer_epoch) =
             cells::quiesce_handover(&self.daemon, &path, req.source_token).await.map_err(status)?;
-        Ok(Response::new(QuiesceCellHandoverResponse { committed }))
+        Ok(Response::new(QuiesceCellHandoverResponse { committed, writer_epoch }))
     }
 
     async fn start_cell_handover(

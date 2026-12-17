@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
 
-const CAPACITY: u64 = 16 << 20;
+pub(super) const CAPACITY: u64 = 16 << 20;
 
 fn device(g: &Arc<Guest>, cell: CellId, read_only: bool) -> DeviceHolder {
     DeviceHolder::new(MadsimGuestDevice::new(
@@ -70,7 +70,7 @@ async fn read_snapshot(cell: CellId) {
     Arc::into_inner(g).unwrap().close();
 }
 
-async fn write(cell: CellId) {
+pub(super) async fn seed_database(cell: CellId) -> Arc<Guest> {
     let g = Arc::new(guest().await);
     g.open_sqlite_cell(cell).await.unwrap();
     run(device(&g, cell, false), Options::default(), |db| {
@@ -93,6 +93,18 @@ async fn write(cell: CellId) {
     })
     .await
     .unwrap();
+    g
+}
+
+pub(super) async fn check_migrated_database(cell: CellId) {
+    let g = Arc::new(guest().await);
+    g.open_sqlite_cell(cell).await.unwrap();
+    run(device(&g, cell, false), Options::default(), check).await.unwrap();
+    Arc::into_inner(g).unwrap().close();
+}
+
+async fn write(cell: CellId) {
+    let g = seed_database(cell).await;
     g.commit(Commit::Uploaded).await.unwrap();
 
     // Drop the SQL future at the first pending I/O inside COMMIT. The daemon cannot
