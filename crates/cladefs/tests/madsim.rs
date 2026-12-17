@@ -45,7 +45,7 @@ use cladefs::cladefsd::control::proto::{
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sim_world::*;
@@ -163,6 +163,34 @@ async fn guest() -> cladefs::cladefsd::guest::Guest {
 fn manager() -> madsim::runtime::NodeHandle {
     let handle = madsim::runtime::Handle::current();
     handle.create_node().name("vm manager").ip("10.0.0.100".parse().unwrap()).build()
+}
+
+/// Has the first of `hosts`' nodes to come to `step` stop there, as a host's process stopped does
+/// (a VM stalled, a `SIGSTOP`): what it awaits next it goes on with once resumed, or never, killed.
+/// The node, once one stopped. A fault aimed at the protocol's state, the daemon's own code
+/// running on from where it stood; that it is no BUGGIFY site's is hotbed question 619.
+fn stop_at(
+    step: &'static str,
+    hosts: Vec<madsim::task::NodeId>,
+) -> Arc<Mutex<Option<madsim::task::NodeId>>> {
+    let stopped: Arc<Mutex<Option<madsim::task::NodeId>>> = Arc::default();
+    let at = stopped.clone();
+    // The failpoints are the process's, and madsim numbers every simulation's nodes alike: this
+    // simulation's hosts alone, by its thread.
+    let simulation = std::thread::current().id();
+    let stop = move || {
+        if std::thread::current().id() != simulation {
+            return;
+        }
+        let node = madsim::plugin::node();
+        let mut at = at.lock().unwrap();
+        if at.is_none() && hosts.contains(&node) {
+            node_local::pause(node);
+            *at = Some(node);
+        }
+    };
+    fail::cfg_callback(step, stop).unwrap();
+    stopped
 }
 
 #[madsim::test]

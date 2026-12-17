@@ -188,28 +188,32 @@ async fn interrupted_pin_preserves_numeric_retention() {
         .unwrap();
     let source = cladefs::CellId { tenant, id: cell };
     let before = bucket_cell::states::trusted_waiting(&own, source).await.unwrap().unwrap();
+    // A polling interval can span the entire handoff (seed 202612141267).
+    // Stop before publication, then confirm the durable state independently.
+    let writer = nodes[0].id();
+    let step = "pinned::uploaded";
+    let stopped = stop_at(step, vec![writer]);
     let making = manager.spawn(async move {
         connect(1)
             .await
             .make_version(MakeVersionRequest { tenant, pinned_cell: cell, ..Default::default() })
             .await
     });
-    // Observe the real bucket between requests to its seeded backend.
-    let refs = bucket_cell::layout::references(source);
-    madsim::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if !own.list(&refs).await.unwrap().is_empty()
-                && bucket_cell::states::trusted_waiting(&own, source).await.unwrap().unwrap().end
-                    > before.end
-            {
-                break;
-            }
-            madsim::time::sleep(SCHEDULED_EVERY / 4).await;
+    let reached = madsim::time::timeout(Duration::from_secs(10), async {
+        while stopped.lock().unwrap().is_none() {
+            madsim::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
-    madsim::runtime::Handle::current().kill(nodes[0].id());
+    .await;
+    fail::remove(step);
+    reached.expect("writer did not reach the UUID publication step");
+    assert_eq!(*stopped.lock().unwrap(), Some(writer));
+    let refs = bucket_cell::layout::references(source);
+    assert!(!own.list(&refs).await.unwrap().is_empty());
+    let cut = bucket_cell::states::trusted_waiting(&own, source).await.unwrap().unwrap();
+    assert!(cut.end > before.end);
+    assert_eq!(cut.versions, before.versions);
+    kill_down(writer).await;
     drop(making);
     assert!(bucket_cell::pinned::PinnedVersion::list(&own, source).await.unwrap().is_empty());
     manager
@@ -361,6 +365,25 @@ async fn pinned_version_survives_its_creator() {
     let mut making = manager
         .spawn(async move { connect(1).await.make_version(pin()).await.unwrap().into_inner() });
     assert!(madsim::time::timeout(Duration::from_millis(200), &mut making).await.is_err());
+    // An in-flight UUID must not introduce a numeric name, even locally
+    // before upload. Such a name could survive a crash and displace a snapshot.
+    manager
+        .spawn(async move {
+            let listed = connect(1)
+                .await
+                .list_versions(ListVersionsRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    include_pinned: false,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .versions;
+            assert!(listed.is_empty(), "unexpected numeric versions during upload: {listed:?}");
+        })
+        .await
+        .unwrap();
     faults.set(bucket_cell::faults::Odds::NONE);
     let made = making.await.unwrap();
     assert_eq!(made.version, 0);

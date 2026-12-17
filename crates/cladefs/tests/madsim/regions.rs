@@ -1268,34 +1268,6 @@ const STEPS: [&str; 15] = [
     "mirror::referred",
 ];
 
-/// Has the first of `hosts`' nodes to come to `step` stop there, as a host's process stopped does
-/// (a VM stalled, a `SIGSTOP`): what it awaits next it goes on with once resumed, or never, killed.
-/// The node, once one stopped. A fault aimed at the protocol's state, the daemon's own code
-/// running on from where it stood; that it is no BUGGIFY site's is hotbed question 619.
-fn stop_at(
-    step: &'static str,
-    hosts: Vec<madsim::task::NodeId>,
-) -> Arc<Mutex<Option<madsim::task::NodeId>>> {
-    let stopped: Arc<Mutex<Option<madsim::task::NodeId>>> = Arc::default();
-    let at = stopped.clone();
-    // The failpoints are the process's, and madsim numbers every simulation's nodes alike: this
-    // simulation's hosts alone, by its thread.
-    let simulation = std::thread::current().id();
-    let stop = move || {
-        if std::thread::current().id() != simulation {
-            return;
-        }
-        let node = madsim::plugin::node();
-        let mut at = at.lock().unwrap();
-        if at.is_none() && hosts.contains(&node) {
-            node_local::pause(node);
-            *at = Some(node);
-        }
-    };
-    fail::cfg_callback(step, stop).unwrap();
-    stopped
-}
-
 /// The case (board 14521): three cloud regions, two hosts each. In rounds, a parent made in one
 /// region, a version of it forked by both hosts of another at once, whose mirrors of it race;
 /// then, as the seed and `plan` say: a host of theirs stopped at a step of its mirror, killed

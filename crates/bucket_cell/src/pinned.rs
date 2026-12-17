@@ -181,6 +181,8 @@ impl PinnedVersion {
             return Err(Error::Stale.into());
         }
         upload.await?;
+        // Crash after the epoch state lands, before the UUID is visible.
+        fail::fail_point!("pinned::uploaded");
         // A takeover during upload could have reused this segment number.
         let head = crate::states::trusted_waiting(bucket, parent).await?.ok_or(Error::Stale)?;
         if head.deleted() || head.shredded || head.epoch_of(at) != Some(epoch) {
