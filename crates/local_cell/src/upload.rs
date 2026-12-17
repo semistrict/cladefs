@@ -4459,9 +4459,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             || (uncheckpointed > 0 && no_checkpoint_yet)
             || uncheckpointed_free
             || uncheckpointed_version;
-        if checkpointing && self.checkpoint_unless_cut(writer).await.is_err() {
-            return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
-        }
+        let checkpoint_handoff_safe = if checkpointing {
+            match self.checkpoint_unless_cut(writer).await {
+                Ok(completed) => completed,
+                Err(()) => {
+                    return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
+                }
+            }
+        } else {
+            true
+        };
         // Clean shutdown: all durable local commits are now cold-acknowledged, so
         // clear `Record::wal = None` via CAS before close returns (boards 16717,
         // 17308).
@@ -4478,14 +4485,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
             }
         }
-        // cladefs: having uploaded nothing, nor checkpointed (nor relocated,
-        // which follows a checkpoint), its taking is the next opening's here to go
-        // on from (board 16305): nothing of this one's reached the bucket past
-        // what its head names, which minted no sequence a writer of the same
-        // epoch would mint again.
+        // cladefs: having uploaded nothing, nor run a periodic checkpoint (nor relocated,
+        // which follows one), its taking is the next opening's here to go on from
+        // (board 16305): nothing of this one's reached the bucket past what its head
+        // names, which minted no sequence a writer of the same epoch would mint again.
+        // A close checkpoint that completed and counted (`checkpoint_handoff_safe`)
+        // summarizes only the recovered state into `held.head` without minting segments
+        // or sequences, so keeping the taking avoids a redundant take + epoch bump and
+        // preserves `take_leftovers` across `CreateCell(take)` -> `open_cell` after an
+        // uncheckpointed free or version (board 18874).
         if segments == 0
             && checkpointed == 0
-            && !checkpointing
+            && checkpoint_handoff_safe
             && let Some(host) = &self.host
             && let Some(&token) = self.token.get()
             && let Some(held) = writer.held_for_handoff().await
@@ -5683,7 +5694,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// ([`Uploader::cut_short`]) or its cell enters `DrainMode::Wal` shutdown first
     /// ([`Shared::wal_drains`]; `Err(())` then), so a slow checkpoint PUT never stalls a
     /// foreground VM waiting to reopen the cell or a fast WAL shutdown.
-    async fn checkpoint_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
+    /// Returns `Ok(true)` if the checkpoint completed and counted cleanly (safe for
+    /// same-epoch taking handoff), `Ok(false)` if skipped or failed (do not hand off),
+    /// or `Err(())` if cut short or WAL-draining.
+    async fn checkpoint_unless_cut(&self, writer: &Writer<B>) -> Result<bool, ()> {
         let mut checkpointing = std::pin::pin!(writer.checkpoint());
         let mut wal_drain_rx = self.host.as_ref().map(|h| h.wal_drain_rx());
         loop {
@@ -5699,7 +5713,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             if skip {
                 // Continue clean shutdown, including detaching the durable volume.
-                return Ok(());
+                return Ok(false);
             }
             let drain_changed = async {
                 match wal_drain_rx.as_mut() {
@@ -5715,12 +5729,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let mut drain_changed = std::pin::pin!(drain_changed);
             let cancel = futures::future::select(woken, drain_changed.as_mut());
             match futures::future::select(checkpointing.as_mut(), cancel).await {
-                futures::future::Either::Left((done, _)) => {
-                    if let Err(err) = done {
+                futures::future::Either::Left((done, _)) => match done {
+                    Ok(_) => return Ok(true),
+                    Err(err) => {
                         log::warn!("cladefs: checkpointing cell {}: {err}", writer.cell());
+                        return Ok(false);
                     }
-                    return Ok(());
-                }
+                },
                 futures::future::Either::Right(_) => continue,
             }
         }
