@@ -113,6 +113,14 @@ pub struct Child {
 ///   snapshot alive in the bucket without modifying the cell's head.
 pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 41);
 
+/// Format version range accepted on read for unchanged immutable framed-object footers and
+/// checkpoint appendices (`segment-footer`, `checkpoint-footer`, `checkpoint-appendix`,
+/// `own-extent-footer`), whose wire layout did not change between bucket layouts 31 and 41.
+/// Keeps pre-39 framed data objects readable in place without copying data after a metadata-only
+/// migration to layout 39+ (hotbed question 738).
+pub const DATA_FOOTER_FORMAT: formats::Format =
+    formats::Format { name: FORMAT.name, oldest: 31, current: FORMAT.current };
+
 /// Bucket `storage` ratchet version for `bucket layout` v39: the taking [`Record`], the
 /// per-epoch [`EpochState`]s, and acknowledgements by a GET of the record (doc-33, board 16319).
 pub const STORAGE_EPOCH_STATES: u32 = 6;
@@ -1274,24 +1282,27 @@ pub fn encode_versioned_as<T: Serialize>(value: &T, format: u32) -> Vec<u8> {
     bytes
 }
 
-/// Splits and checks a leading [`FORMAT`] version prefix on `bytes`.
+/// Splits and checks a leading [`DATA_FOOTER_FORMAT`] version prefix on immutable framed-object
+/// footers and checkpoint appendices (`31..=41`).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn check_version(bytes: &[u8]) -> Result<(u32, &[u8]), crate::Error> {
     let (version, rest) =
         bytes.split_first_chunk::<4>().ok_or_else(|| crate::Error::Corrupt("no version".into()))?;
     let format = u32::from_le_bytes(*version);
-    let version = FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
+    let version =
+        DATA_FOOTER_FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
     Ok((version, rest))
 }
 
-/// Decodes a version-prefixed value written by [`encode_versioned`], checking its version against
-/// [`FORMAT`] and refusing trailing bytes (doc-28, board 10038).
+/// Decodes a version-prefixed immutable framed-object footer written by [`encode_versioned`],
+/// checking its version against [`DATA_FOOTER_FORMAT`] (`31..=41`) and refusing trailing bytes
+/// (doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_versioned<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::Error> {
     let (version, rest) = check_version(bytes)?;
     match version {
-        39.. => decode(rest),
-        _ => unreachable!("FORMAT.check enforces oldest..=current"),
+        31.. => decode(rest),
+        _ => unreachable!("DATA_FOOTER_FORMAT.check enforces oldest..=current"),
     }
 }
 
@@ -1350,11 +1361,11 @@ pub fn encode_segment_footer_as(footer: &Footer, format: u32) -> Vec<u8> {
     footer.encode(format)
 }
 
-/// cladefs: decodes a versioned segment footer, checking its version against [`FORMAT`] (doc-28,
-/// board 10038).
+/// cladefs: decodes a versioned segment footer, checking its version against
+/// [`DATA_FOOTER_FORMAT`] (`31..=41`, unchanged across those layouts; doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_segment_footer(bytes: &[u8]) -> Result<Footer, crate::Error> {
-    Ok(Footer::decode(bytes, FORMAT)?)
+    Ok(Footer::decode(bytes, DATA_FOOTER_FORMAT)?)
 }
 
 /// cladefs: the versioned footer of an extent stored on its own (tests only: production callers

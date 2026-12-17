@@ -166,4 +166,59 @@ mod tests {
             );
         });
     }
+
+    /// Unchanged immutable framed-object footers and checkpoint appendices written under layouts
+    /// 31–38 stay readable after a metadata-only migration to layout 39+ (no data copy), while
+    /// versions outside `31..=41` are still refused.
+    #[test]
+    fn immutable_data_footers_stay_readable_from_31_through_current() {
+        let cell = test_cell(5);
+        let seg = crate::layout::Footer {
+            cell,
+            segment: 1,
+            epoch: 2,
+            contents: crate::layout::Contents::default(),
+        };
+        let ext = extent_device::ExtentId::new(cell.id, 9);
+        for version in 31u32..=FORMAT.current {
+            assert_eq!(
+                crate::layout::decode_segment_footer(&crate::layout::encode_segment_footer_as(
+                    &seg, version,
+                )),
+                Ok(seg.clone())
+            );
+            assert_eq!(
+                crate::layout::decode_own_extent_footer(&crate::layout::own_extent_footer_as(
+                    ext, version,
+                )),
+                Ok(ext)
+            );
+            assert_eq!(
+                crate::checkpoint::decode_appendix(&crate::checkpoint::encode_appendix_as(
+                    &[(0, 1, 4096)],
+                    version,
+                )),
+                Ok(vec![(0, 1, 4096)])
+            );
+        }
+        for bad in [30u32, FORMAT.current + 1] {
+            assert!(crate::layout::decode_segment_footer(
+                &crate::layout::encode_segment_footer_as(&seg, bad),
+            )
+            .is_err());
+            assert_eq!(
+                crate::layout::decode_own_extent_footer(&crate::layout::own_extent_footer_as(
+                    ext, bad,
+                )),
+                Err(Error::BucketFormat(bad))
+            );
+            assert_eq!(
+                crate::checkpoint::decode_appendix(&crate::checkpoint::encode_appendix_as(
+                    &[(0, 1, 4096)],
+                    bad,
+                )),
+                Err(Error::BucketFormat(bad))
+            );
+        }
+    }
 }
