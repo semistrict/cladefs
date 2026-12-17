@@ -160,7 +160,7 @@ hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromi
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_ram_survives_source_removal_and_peer_churn
   post_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs retire_only_after_every_peer_has_ram_and_installed_cells
-  migration/handover.rs
+  migration/handover.rs migration/handover/pre_copy.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
   memory_backend/handler/post_copy.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows

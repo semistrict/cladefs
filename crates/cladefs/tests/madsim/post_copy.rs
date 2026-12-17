@@ -1003,10 +1003,9 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                 req.digests[0][0] ^= 1;
                 let installed =
                     target.receive_cell_handover(req.clone()).await.unwrap().into_inner();
-                assert_eq!(
-                    installed,
-                    target.receive_cell_handover(req).await.unwrap().into_inner()
-                );
+                let retry = target.receive_cell_handover(req).await.unwrap().into_inner();
+                assert_eq!(installed.receipt, retry.receipt);
+                assert_eq!((retry.transferred_bytes, retry.reused_bytes), (0, 0));
                 assert!(
                     source
                         .abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan) })
@@ -1060,4 +1059,136 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
         .await
         .unwrap();
     drop(receivers);
+}
+
+// Keep both writers open across the live rounds. The final disk write is
+// deliberately absent from the last round. No earlier image may be installed.
+#[madsim::test]
+async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
+    use cladefs::cladefsd::control::proto::{
+        AllowCellPreCopyRequest, CancelCellPreCopyRequest, PreCopyCellHandoverRequest,
+        ReceiveCellHandoverRequest,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::peers(2) });
+    let mgr = manager();
+    let disk = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
+    let db = made_cell(&mgr, CellKind::Sqlite, FsyncLevel::Wal).await;
+    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
+    let db_id = CellId { tenant: 0, id: db };
+    let disk_id = CellId { tenant: 0, id: disk };
+    let (first, last) = nodes[0]
+        .spawn(async move {
+            madsim::task::spawn_local(async move {
+                let g = guest().await;
+                g.open_cell(disk_id).await.unwrap();
+                let first = g.next_sequence().await.unwrap();
+                g.write(cladefs::ExtentId { cell: disk, sequence: first }, 0, &block_of(28, first))
+                    .await
+                    .unwrap();
+                g.commit(cladefs::Commit::Ordered).await.unwrap();
+                let sqlite = sqlite::seed_database(db_id).await;
+                let mut plan = CellHandover {
+                    tenant: 0,
+                    secret: vec![81; 32],
+                    cells: [disk, db]
+                        .into_iter()
+                        .map(|cell| HandoverCell {
+                            cell,
+                            source_token: 10,
+                            target_token: 12,
+                            target_wal: wal.to_vec(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                };
+                plan.cells.sort_by_key(|c| c.cell);
+                let mut source = connect(1).await;
+                let mut target = connect(2).await;
+                let req = PreCopyCellHandoverRequest {
+                    plan: Some(plan.clone()),
+                    peer: peer(1).to_string(),
+                    max_rounds: 2,
+                    stop_below_bytes: 0,
+                };
+                assert!(target.pre_copy_cell_handover(req.clone()).await.is_err());
+                source
+                    .allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan.clone()) })
+                    .await
+                    .unwrap();
+                let mut wrong = req.clone();
+                wrong.plan.as_mut().unwrap().secret = vec![55; 32];
+                assert!(target.pre_copy_cell_handover(wrong).await.is_err());
+                let once = PreCopyCellHandoverRequest { max_rounds: 1, ..req.clone() };
+                let initial = target.pre_copy_cell_handover(once).await.unwrap().into_inner();
+                assert!(initial.transferred_bytes > 0);
+                let cancel = CancelCellPreCopyRequest { plan: Some(plan.clone()) };
+                source.cancel_cell_pre_copy(cancel.clone()).await.unwrap();
+                target.cancel_cell_pre_copy(cancel).await.unwrap();
+                assert!(target.pre_copy_cell_handover(req.clone()).await.is_err());
+                sqlite::migration_marker(&sqlite, db_id, true).await;
+                source
+                    .allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan.clone()) })
+                    .await
+                    .unwrap();
+                let warm = target.pre_copy_cell_handover(req.clone()).await.unwrap().into_inner();
+                assert_eq!(warm.rounds, 2);
+                assert!(warm.transferred_bytes > 0 && warm.reused_bytes > 0, "{warm:?}");
+                sqlite::migration_marker(&sqlite, db_id, false).await;
+                let last = g.next_sequence().await.unwrap();
+                g.write(cladefs::ExtentId { cell: disk, sequence: last }, 0, &block_of(77, last))
+                    .await
+                    .unwrap();
+                g.commit(cladefs::Commit::Ordered).await.unwrap();
+                for c in &mut plan.cells {
+                    let barrier = quiesce(c.cell).await;
+                    c.writer_epoch = barrier.writer_epoch;
+                    c.committed = barrier.committed;
+                }
+                g.close();
+                Arc::into_inner(sqlite).unwrap().close();
+                let digests = source
+                    .start_cell_handover(StartCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        transfer: vec![],
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .digests;
+                let installed = target
+                    .receive_cell_handover(ReceiveCellHandoverRequest {
+                        plan: Some(plan),
+                        peer: peer(1).to_string(),
+                        digests,
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(installed.reused_bytes > 0 && installed.transferred_bytes > 0);
+                assert!(target.pre_copy_cell_handover(req).await.is_err());
+                (first, last)
+            })
+            .await
+            .unwrap()
+        })
+        .await
+        .unwrap();
+    kill_down(nodes[0].id()).await;
+    nodes[1]
+        .spawn(async move {
+            madsim::task::spawn_local(sqlite::check_migration_marker(db_id)).await.unwrap();
+            let g = guest().await;
+            g.open_cell(disk_id).await.unwrap();
+            for (sequence, tag) in [(first, 28), (last, 77)] {
+                assert!(
+                    g.read(cladefs::ExtentId { cell: disk, sequence }, 0, 4096).await.unwrap()
+                        == block_of(tag, sequence)
+                );
+            }
+            g.close();
+        })
+        .await
+        .unwrap();
 }

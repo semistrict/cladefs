@@ -1089,7 +1089,21 @@ For **each VM**, use the following sequence with storage 10 on all home buckets.
    token. For WAL cells supply the destination disk's WAL UUID from `ListDisks`
    as 16 bytes. Leave it empty for Ordered. Keep secrets, tickets, and receipts
    out of logs. Give the plan to exactly one destination.
-2. Prepare fresh memory, pause, capture state with `post_copy` and start the
+2. **While the VM is running**, call `AllowCellPreCopy` on the source with
+   that plan. Leave `committed` and `writer_epoch` zero for now. Call
+   `PreCopyCellHandover` on the destination with the same plan, the source
+   peer address, `max_rounds` (1–16) and `stop_below_bytes`. Each round makes
+   ordered commits local, then copies new or changed 1 MiB chunks directly
+   from the source. The VM and SQLite can keep writing. The source remains
+   the sole writer and its normal uploads continue.
+
+   A round stops the loop if its new payload is at most the threshold.
+   `transferred_bytes` counts all payload sent in the call. Compare
+   `last_round_bytes` and `reused_bytes` to decide whether to pause, run more
+   rounds or defer the move. Wait for the call to finish before pausing.
+   Pre-copy is optional. Skipping it means sending the full local tail during
+   the pause.
+3. Prepare fresh memory, pause, capture state with `post_copy` and start the
    RAM export as above. Stop writes to SQLite. **Before releasing each open
    cell**, call `QuiesceCellHandover` on the source with its tenant, ID and
    current token. Put both `committed` and `writer_epoch` in its plan
@@ -1098,23 +1112,26 @@ For **each VM**, use the following sequence with storage 10 on all home buckets.
    makes the last commit local and lets close skip waiting for upload.
    Release disks with `PATCH /cladefs/{id}` and close SQLite. Even on
    cancellation, close and reopen quiesced cells before allowing writes again.
-3. Save the final plan durably, then pass the RAM ticket and plan to
+4. Save the final plan durably, then pass the RAM ticket and plan to
    `StartCellHandover` on the source. It reserves the group and returns
    file digests in plan order. The closed log must reach at least the
    quiesced commit. A change of writer invalidates the plan even if the
    placement token stayed the same and all commits uploaded. Save the
    digests with the plan. Keep the source paused and its memory export live.
-4. Send that plan, the digests and the source peer address to
-   `ReceiveCellHandover` on the destination. The receiver pulls the closed
-   cell directories over the peer connection, checks the bytes against the
-   source digests, and syncs the staged files and directory entries. It publishes
+5. Send that plan, the digests and the source peer address to
+   `ReceiveCellHandover` on the destination. The receiver asks for chunks it lacks or whose
+   contents changed, including writes captured at the pause. It removes
+   files that disappeared during upload, verifies the entire reconstructed
+   directory against each closed source digest and syncs it to disk. It publishes
    acceptance once for the group, installs all directories, then settles the
    placements and WAL identities. The source WAL remains authoritative until
    acceptance. The destination holds a durable copy by then. No `SyncCell` or
    `CreateCell` is needed for those disks. Existing bucket data stays in the
-   bucket. The current implementation scans and sends all files still in
-   the local cell directory, including any redundant local segments.
-5. Save the receipt from `ReceiveCellHandover`. Set up `ServePostCopyMemory`,
+   bucket. The hosts skip spare logs and temporary frames. A segment
+   still needed by local recovery can overlap data already uploaded.
+   The receive response reports transferred and reused payload for this
+   attempt. An already completed retry returns the receipt and zero bytes.
+6. Save the receipt from `ReceiveCellHandover`. Set up `ServePostCopyMemory`,
    load the captured state and resume on the destination as above. Wait
    for `WaitMemoryPostCopy` and retain its receiver ID. Keep every paused
    source alive. Skip individual `EndMemoryPostCopy` calls during a host drain.
@@ -1128,6 +1145,14 @@ terminating the source VMs and daemon. An identical retry handles a lost
 reply on the same daemon. A restart loses volatile tickets and RAM. Never
 treat a new, empty daemon as evidence that its predecessor finished.
 
+**To cancel while the VM is still running**, stop scheduling rounds and call
+`CancelCellPreCopy` on the source and then the destination with the original
+plan. This revokes the grant and discards staging without changing the bucket
+head. Live grants and temporary files expire after `[peers].migration_idle_secs`
+of inactivity (five minutes by default) or a daemon restart. Repeat pre-copy
+with a fresh grant before pausing if staging was lost. Use the same secret,
+cell list, tokens and target WALs when filling in the writer barriers.
+
 If a receive times out or the destination restarts, retry the same receive
 with the original plan and digests before opening any cells. After acceptance
 the destination can finish installation from its own disk. To cancel before
@@ -1138,8 +1163,11 @@ export, reopen the source cells and resume. Use a fresh plan for another move.
 An accepted group cannot roll back. If the outcome is ambiguous, leave the
 source paused. Never force-drop the WAL to unblock migration.
 
-The bucket must be reachable for metadata operations. The closed-cell transfer
-and its sync currently happen during the pause. Budget for the full local tail.
+The bucket must be reachable for metadata operations. The pause includes
+reading and hashing the local files, sending changed chunks, checking and
+syncing the destination and switching ownership. A large final write burst,
+dirty guest pages first committed at pause, or lost staging can make this
+expensive. The previous round's byte count is only an estimate.
 RAM transfer continues after resume, so losing the source before the last
 page arrives can lose the running VM. No bound on either interval has been
 established. A normal stop discards live RAM unless you explicitly save it.

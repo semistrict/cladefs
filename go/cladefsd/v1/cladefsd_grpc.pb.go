@@ -103,6 +103,9 @@ const (
 	Cladefsd_StartMemoryPostCopy_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/StartMemoryPostCopy"
 	Cladefsd_ServePostCopyMemory_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/ServePostCopyMemory"
 	Cladefsd_WaitMemoryPostCopy_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/WaitMemoryPostCopy"
+	Cladefsd_AllowCellPreCopy_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/AllowCellPreCopy"
+	Cladefsd_CancelCellPreCopy_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/CancelCellPreCopy"
+	Cladefsd_PreCopyCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/PreCopyCellHandover"
 	Cladefsd_QuiesceCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/QuiesceCellHandover"
 	Cladefsd_StartCellHandover_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/StartCellHandover"
 	Cladefsd_ReceiveCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/ReceiveCellHandover"
@@ -213,6 +216,12 @@ type CladefsdClient interface {
 	ServePostCopyMemory(ctx context.Context, in *ServePostCopyMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error)
 	// Wait for the receiving VM to own every page. A disconnect fails the wait.
 	WaitMemoryPostCopy(ctx context.Context, in *WaitMemoryPostCopyRequest, opts ...grpc.CallOption) (*WaitMemoryPostCopyResponse, error)
+	// While the guest runs, grant access on the source, then pull rounds on the destination.
+	// Use the same plan and secret through cutover, filling in the writer barriers later.
+	AllowCellPreCopy(ctx context.Context, in *AllowCellPreCopyRequest, opts ...grpc.CallOption) (*AllowCellPreCopyResponse, error)
+	// Drop a live grant or disposable staging before quiescence. No head changes.
+	CancelCellPreCopy(ctx context.Context, in *CancelCellPreCopyRequest, opts ...grpc.CallOption) (*CancelCellPreCopyResponse, error)
+	PreCopyCellHandover(ctx context.Context, in *PreCopyCellHandoverRequest, opts ...grpc.CallOption) (*PreCopyCellHandoverResponse, error)
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
@@ -630,6 +639,36 @@ func (c *cladefsdClient) WaitMemoryPostCopy(ctx context.Context, in *WaitMemoryP
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(WaitMemoryPostCopyResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_WaitMemoryPostCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) AllowCellPreCopy(ctx context.Context, in *AllowCellPreCopyRequest, opts ...grpc.CallOption) (*AllowCellPreCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AllowCellPreCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_AllowCellPreCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) CancelCellPreCopy(ctx context.Context, in *CancelCellPreCopyRequest, opts ...grpc.CallOption) (*CancelCellPreCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelCellPreCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_CancelCellPreCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) PreCopyCellHandover(ctx context.Context, in *PreCopyCellHandoverRequest, opts ...grpc.CallOption) (*PreCopyCellHandoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PreCopyCellHandoverResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_PreCopyCellHandover_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1269,6 +1308,12 @@ type CladefsdServer interface {
 	ServePostCopyMemory(context.Context, *ServePostCopyMemoryRequest) (*ServeMemoryResponse, error)
 	// Wait for the receiving VM to own every page. A disconnect fails the wait.
 	WaitMemoryPostCopy(context.Context, *WaitMemoryPostCopyRequest) (*WaitMemoryPostCopyResponse, error)
+	// While the guest runs, grant access on the source, then pull rounds on the destination.
+	// Use the same plan and secret through cutover, filling in the writer barriers later.
+	AllowCellPreCopy(context.Context, *AllowCellPreCopyRequest) (*AllowCellPreCopyResponse, error)
+	// Drop a live grant or disposable staging before quiescence. No head changes.
+	CancelCellPreCopy(context.Context, *CancelCellPreCopyRequest) (*CancelCellPreCopyResponse, error)
+	PreCopyCellHandover(context.Context, *PreCopyCellHandoverRequest) (*PreCopyCellHandoverResponse, error)
 	// With the guest paused, make its last commit local and skip the upload
 	// wait on release. Release and reopen even when cancelling the move.
 	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
@@ -1629,6 +1674,15 @@ func (UnimplementedCladefsdServer) ServePostCopyMemory(context.Context, *ServePo
 func (UnimplementedCladefsdServer) WaitMemoryPostCopy(context.Context, *WaitMemoryPostCopyRequest) (*WaitMemoryPostCopyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method WaitMemoryPostCopy not implemented")
 }
+func (UnimplementedCladefsdServer) AllowCellPreCopy(context.Context, *AllowCellPreCopyRequest) (*AllowCellPreCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AllowCellPreCopy not implemented")
+}
+func (UnimplementedCladefsdServer) CancelCellPreCopy(context.Context, *CancelCellPreCopyRequest) (*CancelCellPreCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelCellPreCopy not implemented")
+}
+func (UnimplementedCladefsdServer) PreCopyCellHandover(context.Context, *PreCopyCellHandoverRequest) (*PreCopyCellHandoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreCopyCellHandover not implemented")
+}
 func (UnimplementedCladefsdServer) QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method QuiesceCellHandover not implemented")
 }
@@ -1982,6 +2036,60 @@ func _Cladefsd_WaitMemoryPostCopy_Handler(srv interface{}, ctx context.Context, 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).WaitMemoryPostCopy(ctx, req.(*WaitMemoryPostCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_AllowCellPreCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AllowCellPreCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).AllowCellPreCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_AllowCellPreCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).AllowCellPreCopy(ctx, req.(*AllowCellPreCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_CancelCellPreCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelCellPreCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).CancelCellPreCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_CancelCellPreCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).CancelCellPreCopy(ctx, req.(*CancelCellPreCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_PreCopyCellHandover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PreCopyCellHandoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).PreCopyCellHandover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_PreCopyCellHandover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).PreCopyCellHandover(ctx, req.(*PreCopyCellHandoverRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3061,6 +3169,18 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "WaitMemoryPostCopy",
 			Handler:    _Cladefsd_WaitMemoryPostCopy_Handler,
+		},
+		{
+			MethodName: "AllowCellPreCopy",
+			Handler:    _Cladefsd_AllowCellPreCopy_Handler,
+		},
+		{
+			MethodName: "CancelCellPreCopy",
+			Handler:    _Cladefsd_CancelCellPreCopy_Handler,
+		},
+		{
+			MethodName: "PreCopyCellHandover",
+			Handler:    _Cladefsd_PreCopyCellHandover_Handler,
 		},
 		{
 			MethodName: "QuiesceCellHandover",

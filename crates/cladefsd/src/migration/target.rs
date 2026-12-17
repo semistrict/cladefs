@@ -1744,6 +1744,7 @@ pub(crate) async fn reap(daemon: Arc<Daemon>, idle: Duration) {
 }
 
 async fn reap_idle(daemon: &Arc<Daemon>, idle: Duration) -> Result<(), Status> {
+    super::handover::reap(daemon, idle).await?;
     reap_idle_with_hook(daemon, idle, || std::future::ready(())).await
 }
 

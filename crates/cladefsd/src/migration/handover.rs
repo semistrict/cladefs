@@ -7,7 +7,7 @@
 //! group. Install before settling: even after a crash no ordinary take can
 //! open an empty cell in place of a WAL that is still being installed.
 
-use super::{PIECE, dirs, files, status, target};
+use super::{PIECE, files, status, target};
 use crate::{
     Daemon, cells,
     control::{proto::CellHandover, status as errno},
@@ -37,6 +37,10 @@ use std::{
 };
 use tonic::Status;
 
+mod pre_copy;
+use pre_copy::{Counts, Have};
+pub(crate) use pre_copy::{PreCopy, allow, cancel, pre_copy, reap};
+
 type Group = [u8; 16];
 type Sender = tokio::sync::mpsc::Sender<Result<CellTailChunk, Status>>;
 pub(crate) type Tail = tokio_stream::wrappers::ReceiverStream<Result<CellTailChunk, Status>>;
@@ -64,6 +68,7 @@ struct Placement {
     wal: Option<[u8; 16]>,
 }
 struct Plan {
+    live: [u8; 32],
     key: [u8; 32],
     group: Group,
     first: CellId,
@@ -114,7 +119,7 @@ impl Plan {
             });
         }
         let first = cells.first().ok_or_else(invalid)?.cell;
-        Ok(Self { key, group: group(&key), first, cells })
+        Ok(Self { live: pre_copy::key(req), key, group: group(&key), first, cells })
     }
 }
 
@@ -185,6 +190,7 @@ pub(crate) async fn start(
     transfer: Vec<u8>,
 ) -> Result<Vec<Vec<u8>>, Status> {
     let p = Plan::decode(req.as_ref())?;
+    pre_copy::revoke(d, &p);
     if !transfer.is_empty() {
         #[cfg(any(target_os = "linux", madsim))]
         d.ram_exports().bind_plan(&transfer, p.first.tenant, p.key).map_err(errno)?;
@@ -214,7 +220,7 @@ pub(crate) async fn start(
             return Err(stale());
         }
         local.check(m)?;
-        let digest = walk(&path, None).await?;
+        let digest = walk(&path, Pass::Source).await?;
         let holder = holder(&p.key, &digest)?;
         members.push(Member { cell: m.cell, source, holder, token: m.token, wal: m.wal });
         digests.push(digest);
@@ -255,7 +261,11 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
     let b = daemon_bucket_on(d).map_err(errno)?;
     // Serialize with preparation on the source and staging on the target.
     // Every receive holds its first member until its last rename is durable.
-    let _guard = target::taking(d, p.first).await;
+    pre_copy::revoke(d, &p);
+    let mut locks = Vec::new();
+    for m in &p.cells {
+        locks.push(target::taking(d, m.cell).await);
+    }
     let anchor = held(&b, p.first).await?;
     if anchor.head.transfer.is_some() {
         handover::publish(&*b, p.first, p.group, Decision::Abort).await.map_err(failed)?;
@@ -274,6 +284,7 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
         head::swap(&*b, p.first, &anchor, anchor.head.clone()).await.map_err(failed)?;
     }
     for m in &p.cells {
+        pre_copy::forget(d, m.cell, p.live).await?;
         for disk in pool(d)?.disks() {
             let stage = stage_path(disk, m.cell, p.group);
             target::drop_staged(d.host.local(), &stage).await.map_err(failed)?;
@@ -285,28 +296,55 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
 // Hash the same canonical sequence at source, in transit and on disk. The
 // trusted control channel conveys the expected digest separately from data.
 async fn piece(
-    tx: Option<&Sender>,
+    tx: Option<(&Sender, &Have)>,
     hash: &mut Sha256,
-    msg: MigrateFileRequest,
+    mut msg: MigrateFileRequest,
 ) -> Result<(), Status> {
     hash.update(msg.encode_length_delimited_to_vec());
-    if let Some(tx) = tx {
-        tx.send(Ok(CellTailChunk { piece: Some(msg), ..Default::default() }))
+    if let Some((tx, have)) = tx {
+        let reused = if have.matches(&msg) {
+            let n = msg.bytes.len() as u32;
+            msg.bytes = Vec::new();
+            n
+        } else {
+            0
+        };
+        tx.send(Ok(CellTailChunk { piece: Some(msg), reused, ..Default::default() }))
             .await
             .map_err(|_| stale())?;
     }
     Ok(())
 }
 
-async fn walk(root: &Path, tx: Option<&Sender>) -> Result<Vec<u8>, Status> {
+enum Pass<'a> {
+    Source,
+    Send(&'a Sender, &'a Have),
+    Staged,
+}
+
+async fn walk(root: &Path, pass: Pass<'_>) -> Result<Vec<u8>, Status> {
+    let tx = match pass {
+        Pass::Send(tx, have) => Some((tx, have)),
+        _ => None,
+    };
     let mut hash = Sha256::new();
-    for dir in dirs(root).await.map_err(failed)? {
+    let live = tx.is_some_and(|(_, have)| have.live);
+    let (directories, documents) = super::list_cell(root, live).await.map_err(failed)?;
+    for dir in directories {
         piece(tx, &mut hash, MigrateFileRequest { path: format!("{dir}/"), ..Default::default() })
             .await?;
     }
-    for (path, len) in files(root).await.map_err(failed)? {
+    for (path, len) in documents {
+        // Include all staged files in the final check, even ones a correct
+        // sender would never send.
+        if !matches!(pass, Pass::Staged) && local_cell::disposable_on_handover(&path) {
+            continue;
+        }
         let full = root.join(&path);
-        let f = aio::File::open(&full).await.map_err(failed)?;
+        let f = match aio::File::open(&full).await {
+            Err(e) if live && e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result.map_err(failed)?,
+        };
         bucket_cell::direct::aio::bypass(&f, &full).await.map_err(failed)?;
         let mut offset = 0;
         loop {
@@ -336,11 +374,24 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
     }
     let cell = CellId { tenant: req.tenant, id: req.cell };
     let path = cells::managed_cell_dir(pool(d)?, cell).await.map_err(errno)?;
-    let hold = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
+    let have = Have::decode(&req.have, req.live)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
-    let h = held(&b, cell).await?;
-    bound(&h, group(&req.secret))?;
-    validate(d, &path, cell, h.head.token).await?;
+    let hold = if req.live {
+        let (token, epoch) = pre_copy::authorized(d, cell, &req.secret)?;
+        let h = held(&b, cell).await?.head;
+        if h.token != token || h.epoch != epoch || h.transfer.is_some() || h.deleted() || h.shredded
+        {
+            return Err(stale());
+        }
+        let live = cells::pre_copy_hold(d, &path, cell, token, epoch).await.map_err(errno)?;
+        (Some(live), None)
+    } else {
+        let closed = cells::hold_cell_alone(d, &path).await.map_err(errno)?;
+        let h = held(&b, cell).await?;
+        bound(&h, group(&req.secret))?;
+        validate(d, &path, cell, h.head.token).await?;
+        (None, Some(closed))
+    };
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let versions = peers::formats_for_host(&d.host);
     let tracked = d.peers_work.track();
@@ -350,10 +401,11 @@ pub(crate) async fn read(d: &Arc<Daemon>, req: ReadCellTailRequest) -> Result<Ta
             tx.send(Ok(CellTailChunk { versions: Some(versions), ..Default::default() }))
                 .await
                 .map_err(|_| stale())?;
-            let digest = walk(&path, Some(&tx)).await?;
+            let digest = walk(&path, Pass::Send(&tx, &have)).await?;
             tx.send(Ok(CellTailChunk { digest, ..Default::default() })).await.map_err(|_| stale())
         };
-        if let Ok(Err(err)) = tokio::time::timeout(LIMIT, send).await {
+        let limit = if req.live { Duration::from_secs(300) } else { LIMIT };
+        if let Ok(Err(err)) = tokio::time::timeout(limit, send).await {
             // A cancelled receiver has no one left to notify.
             let _ = tx.try_send(Err(err));
         }
@@ -374,17 +426,19 @@ fn stage_path(disk: &ManagedDisk, cell: CellId, group: Group) -> PathBuf {
 }
 
 impl Install {
-    async fn locate(d: &Daemon, m: Placement, group: Group) -> Result<Self, Status> {
+    async fn locate(d: &Daemon, m: Placement, p: &Plan) -> Result<Self, Status> {
         let pool = pool(d)?;
         let at = |disk: &Arc<ManagedDisk>| {
             let path = DiskPool::cell_path(disk, m.cell);
-            let stage = stage_path(disk, m.cell, group);
+            let stage = stage_path(disk, m.cell, p.group);
             Self { disk: disk.clone(), placement: m, stage, path }
         };
+        let scratch = pre_copy::scratch(d, m.cell, p.live);
         let mut selected = None;
         for disk in pool.disks() {
             let candidate = at(disk);
-            if aio::exists(&candidate.stage).await.map_err(failed)?
+            if scratch.as_ref().is_some_and(|tmp| tmp.parent() == candidate.path.parent())
+                || aio::exists(&candidate.stage).await.map_err(failed)?
                 || aio::exists(&candidate.path).await.map_err(failed)?
             {
                 if selected.is_some() {
@@ -419,7 +473,8 @@ impl Install {
         p: &Plan,
         peer: &str,
         expected: &[u8],
-    ) -> Result<(), Status> {
+    ) -> Result<Counts, Status> {
+        let mut counts = Counts::default();
         let m = self.placement;
         if aio::exists(&self.path).await.map_err(failed)? {
             return Err(errno(Errno::EEXIST));
@@ -427,27 +482,38 @@ impl Install {
         if aio::exists(&self.stage).await.map_err(failed)? {
             // A retry after a lost response may find a previous staging
             // attempt. A valid store description says nothing about its WAL.
-            if walk(&self.stage, None).await? != expected {
+            if walk(&self.stage, Pass::Staged).await? != expected {
                 return Err(Status::data_loss("staged cell differs from source"));
             }
         } else {
-            let tmp = host_fs::blocking_async(|| DiskPool::staging_path(&self.disk, m.cell.tenant))
-                .await
-                .map_err(errno)?;
-            aio::create_dir(&tmp).await.map_err(failed)?;
-            let result = tokio::time::timeout(LIMIT, self.pull(d, p, peer, expected, &tmp))
+            let tmp = match pre_copy::scratch(d, m.cell, p.live) {
+                Some(tmp) => tmp,
+                None => {
+                    let tmp = host_fs::blocking_async(|| {
+                        DiskPool::staging_path(&self.disk, m.cell.tenant)
+                    })
+                    .await
+                    .map_err(errno)?;
+                    aio::create_dir(&tmp).await.map_err(failed)?;
+                    tmp
+                }
+            };
+            let result = tokio::time::timeout(LIMIT, self.pull(d, p, peer, Some(expected), &tmp))
                 .await
                 .map_err(|_| Status::deadline_exceeded("staging cell tail"))
                 .and_then(std::convert::identity);
             if result.is_err() {
                 target::drop_staged(d.host.local(), &tmp).await.map_err(failed)?;
+                pre_copy::forget(d, m.cell, p.live).await?;
             }
-            result?;
+            counts = result?;
             aio::rename(&tmp, &self.stage).await.map_err(failed)?;
+            pre_copy::forget(d, m.cell, p.live).await?;
         }
         aio::sync_dir(self.stage.parent().ok_or_else(invalid)?).await.map_err(failed)?;
         let local = validate(d, &self.stage, m.cell, m.source).await?;
-        local.check(&m)
+        local.check(&m)?;
+        Ok(counts)
     }
 
     async fn pull(
@@ -455,9 +521,9 @@ impl Install {
         d: &Daemon,
         p: &Plan,
         peer: &str,
-        expected: &[u8],
+        expected: Option<&[u8]>,
         tmp: &Path,
-    ) -> Result<(), Status> {
+    ) -> Result<Counts, Status> {
         use local_cell::{Dir as _, File as _};
         let m = self.placement;
         let (mut client, _channel) = super::client(d, peer).map_err(errno)?;
@@ -467,7 +533,9 @@ impl Install {
                 tenant: m.cell.tenant,
                 cell: m.cell.id,
                 site: peers::site_on(d).to_owned(),
-                secret: p.key.to_vec(),
+                secret: if expected.is_some() { p.key } else { p.live }.to_vec(),
+                live: expected.is_none(),
+                have: pre_copy::hints(d, m.cell, p.live),
             }),
         )
         .await?;
@@ -476,13 +544,17 @@ impl Install {
         let dir = host_fs::blocking_async(|| local_cell::HostDir::new_on(d.host.local(), tmp))
             .await
             .map_err(failed)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut counts = Counts::default();
         let mut hash = Sha256::new();
         let mut pieces = 0..MAX_PIECES;
         loop {
             let chunk = stream.message().await?.ok_or_else(stale)?;
             let Some(msg) = chunk.piece else {
-                if chunk.digest != expected
-                    || hash.finalize().as_slice() != expected
+                if chunk.digest.len() != 32
+                    || chunk.reused != 0
+                    || expected.is_some_and(|digest| chunk.digest != digest)
+                    || (counts.reused == 0 && chunk.digest != hash.finalize().as_slice())
                     || stream.message().await?.is_some()
                 {
                     return Err(Status::data_loss("cell tail digest mismatch"));
@@ -497,12 +569,22 @@ impl Install {
             {
                 return Err(invalid());
             }
-            hash.update(msg.encode_length_delimited_to_vec());
+            if counts.reused == 0 && chunk.reused == 0 {
+                hash.update(msg.encode_length_delimited_to_vec());
+            }
+            seen.insert(msg.path.clone());
+            let n = pre_copy::piece_len(&msg, chunk.reused)?;
+            counts.reused += u64::from(chunk.reused);
+            counts.sent += msg.bytes.len() as u64;
             host_fs::blocking_async(|| {
-                let last = !msg.path.ends_with('/')
-                    && msg.offset.checked_add(msg.bytes.len() as u64) == Some(msg.len);
+                let last = !msg.path.ends_with('/') && msg.offset.checked_add(n) == Some(msg.len);
                 let name = msg.path.clone();
-                target::write(&dir, msg)?;
+                // A reference needs no write, except to reconcile a file's length
+                // on its first piece. Never take its bytes on trust: the closed
+                // manifest below covers the actual reconstructed files.
+                if chunk.reused == 0 || msg.offset == 0 {
+                    target::write(&dir, msg)?;
+                }
                 if last {
                     dir.open(&name, false).map_err(failed)?.sync().map_err(failed)?;
                 }
@@ -510,11 +592,17 @@ impl Install {
             })
             .await?;
         }
+        pre_copy::prune(&dir, &seen).await?;
         drop(dir);
-        if walk(tmp, None).await? != expected {
-            return Err(Status::data_loss("staged cell differs from source"));
+        if let Some(expected) = expected {
+            if walk(tmp, Pass::Staged).await? != expected {
+                return Err(Status::data_loss("staged cell differs from source"));
+            }
+            target::sync_tree(tmp).await.map_err(failed)?;
+        } else {
+            pre_copy::index(d, m.cell, tmp).await?;
         }
-        target::sync_tree(tmp).await.map_err(failed)
+        Ok(counts)
     }
 
     async fn install(&self, d: &Daemon) -> Result<(), Status> {
@@ -545,7 +633,7 @@ pub(crate) async fn receive(
     req: Option<CellHandover>,
     peer: String,
     digests: Vec<Vec<u8>>,
-) -> Result<Vec<u8>, Status> {
+) -> Result<(Vec<u8>, u64, u64), Status> {
     let p = Plan::decode(req.as_ref())?;
     if digests.len() != p.cells.len() || digests.iter().any(|v| v.len() != 32) {
         return Err(invalid());
@@ -553,18 +641,24 @@ pub(crate) async fn receive(
     peers::check_on(d, std::slice::from_ref(&peer)).map_err(errno)?;
     let daemon = d.clone();
     let installed = receipt(&p, &digests);
-    target::to_the_end(d, async move { accept(&daemon, p, &peer, digests).await }).await?;
-    Ok(installed.to_vec())
+    let n = target::to_the_end(d, async move { accept(&daemon, p, &peer, digests).await }).await?;
+    Ok((installed.to_vec(), n.sent, n.reused))
 }
 
-async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digests: Vec<Vec<u8>>) -> Result<(), Status> {
+async fn accept(
+    d: &Arc<Daemon>,
+    p: Plan,
+    peer: &str,
+    digests: Vec<Vec<u8>>,
+) -> Result<Counts, Status> {
+    let mut counts = Counts::default();
     let b = daemon_bucket_on(d).map_err(errno)?;
     let mut guards = Vec::new();
     let mut installs = Vec::new();
     for m in &p.cells {
         let taking = target::taking(d, m.cell).await;
         let reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
-        let install = Install::locate(d, *m, p.group).await?;
+        let install = Install::locate(d, *m, &p).await?;
         let hold = cells::hold_cell_alone(d, &install.path).await.map_err(errno)?;
         guards.push((taking, reservation, hold));
         installs.push(install);
@@ -579,7 +673,7 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digests: Vec<Vec<u8>>) -> 
             }
             validate(d, &i.path, m.cell, m.token).await?;
         }
-        return Ok(());
+        return Ok(counts);
     } else {
         bound(&anchor, p.group)?.decision()
     };
@@ -599,7 +693,7 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digests: Vec<Vec<u8>>) -> 
             return Err(stale());
         }
         if decision.is_none() {
-            i.prepare(d, &p, peer, digest).await?;
+            counts.add(i.prepare(d, &p, peer, digest).await?);
         }
     }
     if decision.is_none() {
@@ -613,7 +707,7 @@ async fn accept(d: &Arc<Daemon>, p: Plan, peer: &str, digests: Vec<Vec<u8>>) -> 
         i.install(d).await?;
     }
     handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
-    Ok(())
+    Ok(counts)
 }
 
 async fn settled(b: &RoutedBucket, m: Placement) -> Result<u64, Status> {

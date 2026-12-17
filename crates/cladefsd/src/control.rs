@@ -2541,6 +2541,31 @@ impl Cladefsd for Control {
         self.listen_for_memory(target, Some((req.peer, req.transfer))).await
     }
 
+    async fn allow_cell_pre_copy(
+        &self,
+        request: Request<AllowCellPreCopyRequest>,
+    ) -> Result<Response<AllowCellPreCopyResponse>, Status> {
+        crate::migration::handover::allow(&self.daemon, request.into_inner().plan).await?;
+        Ok(Response::new(AllowCellPreCopyResponse {}))
+    }
+
+    async fn cancel_cell_pre_copy(
+        &self,
+        request: Request<CancelCellPreCopyRequest>,
+    ) -> Result<Response<CancelCellPreCopyResponse>, Status> {
+        crate::migration::handover::cancel(&self.daemon, request.into_inner().plan).await?;
+        Ok(Response::new(CancelCellPreCopyResponse {}))
+    }
+
+    async fn pre_copy_cell_handover(
+        &self,
+        request: Request<PreCopyCellHandoverRequest>,
+    ) -> Result<Response<PreCopyCellHandoverResponse>, Status> {
+        crate::migration::handover::pre_copy(&self.daemon, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
     async fn quiesce_cell_handover(
         &self,
         request: Request<QuiesceCellHandoverRequest>,
@@ -2566,10 +2591,10 @@ impl Cladefsd for Control {
         request: Request<ReceiveCellHandoverRequest>,
     ) -> Result<Response<ReceiveCellHandoverResponse>, Status> {
         let req = request.into_inner();
-        let receipt =
+        let (receipt, transferred_bytes, reused_bytes) =
             crate::migration::handover::receive(&self.daemon, req.plan, req.peer, req.digests)
                 .await?;
-        Ok(Response::new(ReceiveCellHandoverResponse { receipt }))
+        Ok(Response::new(ReceiveCellHandoverResponse { receipt, transferred_bytes, reused_bytes }))
     }
     async fn abort_cell_handover(
         &self,

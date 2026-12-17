@@ -490,11 +490,14 @@ message ReadCellTailRequest {
   uint64 tenant = 2;
   uint64 cell = 3;
   bytes secret = 4;
+  bool live = 5; // granted by AllowCellPreCopy, never authoritative
+  bytes have = 6; // concatenated SHA-256 fingerprints of staged chunks
 }
 message CellTailChunk {
   Formats versions = 1;
   MigrateFileRequest piece = 2;
   bytes digest = 3;
+  uint32 reused = 4; // length of a matching chunk, no payload
 }
 message CheckCellHandoverRequest {
   string site = 1;

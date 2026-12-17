@@ -127,6 +127,12 @@ service Cladefsd {
   rpc ServePostCopyMemory(ServePostCopyMemoryRequest) returns (ServeMemoryResponse);
   // Wait for the receiving VM to own every page. A disconnect fails the wait.
   rpc WaitMemoryPostCopy(WaitMemoryPostCopyRequest) returns (WaitMemoryPostCopyResponse);
+  // While the guest runs, grant access on the source, then pull rounds on the destination.
+  // Use the same plan and secret through cutover, filling in the writer barriers later.
+  rpc AllowCellPreCopy(AllowCellPreCopyRequest) returns (AllowCellPreCopyResponse);
+  // Drop a live grant or disposable staging before quiescence. No head changes.
+  rpc CancelCellPreCopy(CancelCellPreCopyRequest) returns (CancelCellPreCopyResponse);
+  rpc PreCopyCellHandover(PreCopyCellHandoverRequest) returns (PreCopyCellHandoverResponse);
   // With the guest paused, make its last commit local and skip the upload
   // wait on release. Release and reopen even when cancelling the move.
   rpc QuiesceCellHandover(QuiesceCellHandoverRequest) returns (QuiesceCellHandoverResponse);
@@ -1983,6 +1989,26 @@ message HandoverCell {
   uint64 writer_epoch = 6;
 }
 
+message AllowCellPreCopyRequest {
+  CellHandover plan = 1;
+}
+message AllowCellPreCopyResponse {}
+message CancelCellPreCopyRequest {
+  CellHandover plan = 1;
+}
+message CancelCellPreCopyResponse {}
+message PreCopyCellHandoverRequest {
+  CellHandover plan = 1;
+  string peer = 2; // source
+  uint32 max_rounds = 3; // 1..16
+  uint64 stop_below_bytes = 4; // stop after a round sends at most this many bytes
+}
+message PreCopyCellHandoverResponse {
+  uint32 rounds = 1;
+  uint64 transferred_bytes = 2; // total payload over all rounds
+  uint64 last_round_bytes = 3; // new or changed payload in the last round
+  uint64 reused_bytes = 4; // payload reused in the last round
+}
 message QuiesceCellHandoverRequest {
   uint64 tenant = 1;
   uint64 cell = 2;
@@ -2007,6 +2033,8 @@ message ReceiveCellHandoverRequest {
 message ReceiveCellHandoverResponse {
   // Binds completion to the plan and the exact file digests.
   bytes receipt = 1;
+  uint64 transferred_bytes = 2; // payload pulled by this call
+  uint64 reused_bytes = 3; // payload supplied by pre-copy during this call
 }
 message AbortCellHandoverRequest {
   CellHandover plan = 1;

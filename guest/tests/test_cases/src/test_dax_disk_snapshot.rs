@@ -64,12 +64,13 @@ mod host {
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
-        CellHandover, CreateCellRequest, DropCellRequest, DropVersionsRequest,
-        EndMemoryPostCopyRequest, FinishHostMigrationRequest, GetStatsRequest, HandoverCell,
-        ListCellsRequest, ListVersionsRequest, MakeVersionRequest, MigratedVm, PlaceCellRequest,
-        QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, ResizeCellRequest,
-        ServeMemoryRequest, ServePostCopyMemoryRequest, StartCellHandoverRequest,
-        StartMemoryPostCopyRequest, SyncCellRequest, WaitMemoryPostCopyRequest,
+        AllowCellPreCopyRequest, CellHandover, CreateCellRequest, DropCellRequest,
+        DropVersionsRequest, EndMemoryPostCopyRequest, FinishHostMigrationRequest, GetStatsRequest,
+        HandoverCell, ListCellsRequest, ListVersionsRequest, MakeVersionRequest, MigratedVm,
+        PlaceCellRequest, PreCopyCellHandoverRequest, QuiesceCellHandoverRequest,
+        ReceiveCellHandoverRequest, ResizeCellRequest, ServeMemoryRequest,
+        ServePostCopyMemoryRequest, StartCellHandoverRequest, StartMemoryPostCopyRequest,
+        SyncCellRequest, WaitMemoryPostCopyRequest,
     };
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -716,6 +717,41 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let listen_dst = listen(&uds_dst, MIG_PORT)?;
             let mut dst_fc = Firecracker::spawn(dir, "dst", &Vm::api_socket("dst"), None, &[])?;
 
+            let live_plan = if let Some(peers) = &peers {
+                use std::io::Read as _;
+                let mut secret = vec![0; 32];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
+                let plan = CellHandover {
+                    tenant: disk_src.0,
+                    secret,
+                    cells: vec![HandoverCell {
+                        cell: disk_src.1,
+                        source_token: 1,
+                        target_token: 2,
+                        target_wal: vec![],
+                        committed: 0,
+                        writer_epoch: 0,
+                    }],
+                };
+                src_ctrl.call(async |c| {
+                    c.allow_cell_pre_copy(AllowCellPreCopyRequest { plan: Some(plan.clone()) })
+                        .await
+                })?;
+                let warm = dst_ctrl.call(async |c| {
+                    c.pre_copy_cell_handover(PreCopyCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        peer: peers[0].clone(),
+                        max_rounds: 2,
+                        stop_below_bytes: 0,
+                    })
+                    .await
+                })?;
+                ensure!(warm.rounds == 2 && warm.reused_bytes > 0, "no live disk reuse: {warm:?}");
+                Some(plan)
+            } else {
+                None
+            };
+
             src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap_mig2 = dir.join("mig2.state");
             let diff2 = dir.join("diff2.mem");
@@ -774,21 +810,9 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let handover = if let (Some(quiesced), Some(ticket), Some(peers)) =
                 (quiesced, &transfer, &peers)
             {
-                use std::io::Read as _;
-                let mut secret = vec![0; 32];
-                std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
-                let plan = CellHandover {
-                    tenant: disk_src.0,
-                    secret,
-                    cells: vec![HandoverCell {
-                        cell: disk_src.1,
-                        source_token: 1,
-                        target_token: 2,
-                        target_wal: vec![],
-                        committed: quiesced.committed,
-                        writer_epoch: quiesced.writer_epoch,
-                    }],
-                };
+                let mut plan = live_plan.context("missing live disk plan")?;
+                plan.cells[0].committed = quiesced.committed;
+                plan.cells[0].writer_epoch = quiesced.writer_epoch;
                 let started = src_ctrl.call(async |c| {
                     c.start_cell_handover(StartCellHandoverRequest {
                         plan: Some(plan.clone()),
@@ -804,6 +828,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     })
                     .await
                 })?;
+                ensure!(installed.reused_bytes > 0, "no live disk bytes survived cutover");
                 Some((plan, installed.receipt, peers[1].clone()))
             } else {
                 src_ctrl.call(async |c| {
