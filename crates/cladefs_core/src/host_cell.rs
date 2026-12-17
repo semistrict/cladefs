@@ -80,13 +80,6 @@ pub async fn new_cell_at_on(host: &crate::Host, url: &str, tenant: u64) -> Resul
     new_cell(&*bucket_loaded_on(host, url).await?, tenant).await
 }
 
-/// A new cell of `tenant`'s, of the bucket at `url`, as [`new_cell`] gives it: for a cell whose
-/// object is made before its cell ([`CellOf::Named`]), as the FUSE mount's are. It blocks.
-#[cfg(all(target_os = "linux", not(madsim)))]
-pub async fn new_cell_at(url: &str, tenant: u64) -> Result<CellId, Failure> {
-    new_cell_at_on(crate::Host::process(), url, tenant).await
-}
-
 /// A cell of a new cell of the default tenant's, of a random ID no allocator gave: for tests
 /// that write a cell's objects themselves, as no cell does, or name a fork's child
 /// (`OpenCell::fork_to`).
@@ -118,7 +111,7 @@ pub enum CellOf {
     /// reads, if a version.
     Taken(CellId),
     /// The cell of an ID given, made unless the bucket has it: a new one, its ID the bucket's
-    /// already ([`new_cell_at`]), as the FUSE mount's are, or one a test chose, no allocator's, for
+    /// already ([`new_cell_at_on`]), as the FUSE mount's are, or one a test chose, no allocator's, for
     /// tests that write extents of a cell they name, or take it again.
     Named(CellId),
     /// cladefs: a new cell, its ID its bucket's allocator gave it just now ([`new_cell`]), so that
@@ -163,10 +156,22 @@ pub struct State {
     ratchet: Arc<formats::Ratchet>,
     /// cladefs: shared per-host concurrency limiter across all routed buckets' mirror copies
     /// (board 15097, review 318 #1840).
+    loss_key: Arc<std::sync::OnceLock<extent_keys::Secret>>,
     mirror_limiter: bucket_cell::mirror::MirrorLimiter,
+    /// cladefs: the host's stop, which every bucket it keeps hears (board 18482).
+    stopping: bucket_cell::routed::Stopping,
 }
 
 impl State {
+    /// All URLs opened by this host use the same operator configuration, and hear the host's
+    /// stop (board 18482).
+    pub fn routed(&self, bucket: RoutedBucket) -> RoutedBucket {
+        bucket
+            .with_mirror_limiter(self.mirror_limiter.clone())
+            .with_loss_key(self.loss_key.clone())
+            .with_stopping(self.stopping.clone())
+    }
+
     pub fn new(ratchet: Arc<formats::Ratchet>) -> Self {
         Self {
             buckets: Mutex::new(BucketsState::default()),
@@ -174,7 +179,9 @@ impl State {
             registered: std::sync::OnceLock::new(),
             versions_made: Mutex::new(BTreeMap::new()),
             ratchet,
+            loss_key: Default::default(),
             mirror_limiter: bucket_cell::mirror::MirrorLimiter::default(),
+            stopping: bucket_cell::routed::Stopping::default(),
         }
     }
 
@@ -196,6 +203,14 @@ impl State {
             .get_or_init(|| Arc::new(bucket_cell::object_bucket::Registered::from_env()))
             .clone()
     }
+}
+
+/// cladefs: tells every bucket `host` keeps, and every one it opens from now on, that `host` stops,
+/// as its daemon drains (board 18482): what waits on another host's progress through them, as a
+/// fork's read of a parent another host is taking, gives up from then on, rather than holding the
+/// drain ([`bucket_cell::Bucket::stopping`]).
+pub fn stop_buckets_on(host: &crate::Host) {
+    host.host_cells().stopping.stop();
 }
 
 /// The bucket at `url` in `state`.
@@ -372,7 +387,7 @@ async fn bucket_loaded_in(
         }
         bucket = bucket.with_ratchet(state.ratchet.clone());
     }
-    let routed = Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone()));
+    let routed = Arc::new(state.routed(bucket.routed(resolve)));
     guard.buckets.insert(url.to_owned(), routed.clone());
     guard.gates_loaded.insert(url.to_owned());
     Ok(routed)
@@ -405,8 +420,7 @@ fn bucket_opened_in(
         if state.home_bucket().or_else(host_bucket_url).as_deref() == Some(url) {
             bucket = bucket.with_ratchet(state.ratchet.clone());
         }
-        let routed =
-            Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone()));
+        let routed = Arc::new(state.routed(bucket.routed(resolve)));
         let mut guard = state.buckets.lock().unwrap();
         Ok(guard.buckets.entry(url.to_owned()).or_insert(routed).clone())
     }
@@ -428,7 +442,7 @@ pub fn open_home_bucket_handle_on(
     let resolve = state.registered();
     let bucket =
         resolve.open_url(url).map_err(anyhow::Error::msg)?.with_ratchet(state.ratchet.clone());
-    Ok(Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone())))
+    Ok(Arc::new(state.routed(bucket.routed(resolve))))
 }
 
 /// cladefs: installs an already-validated home bucket handle `bucket` and its `gates` into
@@ -626,14 +640,6 @@ pub fn evict_decoded_on(host: &crate::Host, target: u64) -> u64 {
     evicted
 }
 
-/// cladefs: what the decoded states of the cells this process's buckets keep, or its cells hold
-/// as the maps of the extents they share, hold: each once, however many cells share it
-/// (`bucket_cell::recovery::Decoded::held`, TASK-453).
-#[cfg(all(test, not(madsim)))]
-pub fn decoded_held() -> bucket_cell::recovery::Held {
-    decoded_held_on(crate::Host::process())
-}
-
 /// Makes `bucket` `host`'s of `url`, before any cell naming it opens. For the host's configured
 /// home bucket, leaves `gates_loaded` unset until daemon boot (`load_format_gates`) or an async
 /// loader probes/syncs its `formats` ratchet (review 290 finding 1673).
@@ -656,8 +662,7 @@ pub fn use_bucket(url: &str, bucket: Arc<RoutedBucket>) {
 }
 
 /// cladefs: the URL of `host`'s home bucket: what [`crate::Host::configure`] set (from TOML
-/// `[bucket].url`), else what a unit test set ([`use_host_bucket`]), else `CLADEFSD_BUCKET`
-/// (legacy/tests).
+/// `[bucket].url`), else [`host_bucket_url`] (including the process host outside madsim, board 17751).
 pub fn host_bucket_url_on(host: &crate::Host) -> Option<String> {
     if let Some(url) = host.home_bucket_url() {
         return Some(url);
@@ -666,7 +671,8 @@ pub fn host_bucket_url_on(host: &crate::Host) -> Option<String> {
 }
 
 /// cladefs: the URL of this host's bucket, if it is a host of cladefs's system: what a test made
-/// it ([`use_host_bucket`]), or `CLADEFSD_BUCKET`.
+/// it ([`use_host_bucket`]), then the process host's home bucket outside madsim, then
+/// `CLADEFSD_BUCKET`.
 pub fn host_bucket_url() -> Option<String> {
     #[cfg(test)]
     if let Some(url) = HOST_BUCKET.lock().unwrap().clone() {
@@ -676,6 +682,10 @@ pub fn host_bucket_url() -> Option<String> {
     if let Some(url) = crate::Host::process().home_bucket_url() {
         return Some(url);
     }
+    env_bucket_url()
+}
+
+fn env_bucket_url() -> Option<String> {
     // Unset, or not UTF-8, which no URL is: none.
     node_local::env::var("CLADEFSD_BUCKET").ok().filter(|url| !url.is_empty())
 }
@@ -743,6 +753,7 @@ pub fn keeps_own_bucket(local: &LocalCell<HostDir>) -> bool {
     url.starts_with("file:") && url.trim_end_matches('/').ends_with(OWN_BUCKET)
 }
 
+/// The fencing token configured on `host`, else [`token`] (board 17751).
 pub fn token_on(host: &crate::Host) -> Result<u64, Failure> {
     if let Some(token) = host.configured_token() {
         return Ok(token);
@@ -756,7 +767,7 @@ pub fn token_on(host: &crate::Host) -> Result<u64, Failure> {
 /// first placement's. So the daemon and the cladefs CLI on one host take each other's cells.
 pub fn token() -> Result<u64, Failure> {
     #[cfg(not(madsim))]
-    if let Some(token) = crate::Host::process().configured_token() {
+    if let Some(token) = crate::bucket::process_token() {
         return Ok(token);
     }
     match node_local::env::var_os("CLADEFSD_TOKEN").filter(|token| !token.is_empty()) {
@@ -883,15 +894,6 @@ pub async fn bucket_at_loaded_on(
         Some(url) => Ok(Some(bucket_loaded_on(host, &url).await?)),
         None => Ok(None),
     }
-}
-
-/// The bucket the cell directory at `path` names, if its description is there: as deleting it, or
-/// what of it a deletion that stopped left, goes by. A cell of another format is refused
-/// (`local_cell::Format`), and a description there but unread, or not whole: taken for none, its
-/// cell would be deleted in no bucket, or the daemon's, and left in its own (board 6908).
-#[cfg(all(any(test, feature = "testing"), not(madsim)))]
-pub fn bucket_at(path: &Path) -> anyhow::Result<Option<Arc<RoutedBucket>>> {
-    bucket_at_on(crate::Host::process(), path)
 }
 
 /// The options cells are opened with: their extents hold at most what the guest's device says
@@ -1290,7 +1292,26 @@ async fn learn_taken(
             .map(drop)
     };
     let read = bucket_cell::head::read_unless(bucket, cell, takeable);
-    let read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
+    let mut read = crate::caller::until_gone(read).await.ok_or(Failure::Cancelled)??;
+    if let Err(bucket_cell::Error::WalHeld { wal: held, .. }) = read.head() {
+        use bucket_cell::Bucket as _;
+        if crate::caller::until_gone(bucket.wal_lost(held)).await.ok_or(Failure::Cancelled)?? {
+            // A refusal has no joined state. Re-read, allowing only this UUID.
+            let retry = bucket_cell::head::read_unless(bucket, cell, |head| {
+                bucket_cell::head::check_takeable_for(
+                    cell,
+                    head,
+                    token,
+                    kind,
+                    false,
+                    wal,
+                    head.wal == Some(held),
+                )
+                .map(drop)
+            });
+            read = crate::caller::until_gone(retry).await.ok_or(Failure::Cancelled)??;
+        }
+    }
     Ok(read.head()?.is_some().then_some(read))
 }
 
@@ -1518,11 +1539,6 @@ fn recovering_path(recovering: &Recovering<HostDir>) -> String {
 /// that fails, its error, neither (board 14795).
 pub fn unmade_on(host: &crate::Host, path: &Path) -> std::io::Result<bool> {
     local_cell::unmade_host_on(host.local(), path)
-}
-
-#[cfg(all(any(test, feature = "testing"), not(madsim)))]
-pub fn unmade(path: &Path) -> bool {
-    unmade_on(crate::Host::process(), path).expect("a stat of a cell directory")
 }
 
 /// Removes what a making that failed left at `path` on `host` (for non-bucket-owned temporary or

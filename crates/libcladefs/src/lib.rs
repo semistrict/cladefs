@@ -50,6 +50,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub use cladefs_core::{CellId, CellVersion, Errno, Error, Result};
+#[cfg(unix)]
+pub use cladefs_wire::memory_backend::{PersistedMemory, PersistedMemoryError};
 pub use cladefs_wire::{CellClient, DaemonConnection};
 pub use cladefsd::control::unix_channel;
 pub use cladefsd::embedded::{EmbeddedCell, Kind};
@@ -129,6 +131,7 @@ impl Config {
             cache_cap: None,
             dirty_budget: None,
             placement: Default::default(),
+            durable: false,
             wal_dir: None,
         });
         Self::from_config(config)

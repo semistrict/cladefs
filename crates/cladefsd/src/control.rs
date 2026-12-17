@@ -898,7 +898,7 @@ async fn check_fsync_level(
             if !daemon.has_wal() {
                 return Err(saying(
                     Errno::ENOTSUP,
-                    "FSYNC_LEVEL_WAL requires an open POSIX WAL on this daemon".to_owned(),
+                    "FSYNC_LEVEL_WAL requires a durable managed disk".to_owned(),
                 ));
             }
             check_wal_storage_gate(daemon, target, "FSYNC_LEVEL_WAL").await?;
@@ -1248,12 +1248,7 @@ impl Control {
 
     /// Returns the daemon's managed [`super::disks::DiskPool`], or `ENOTSUP` if unconfigured.
     fn disk_pool(&self) -> Result<&Arc<crate::disks::DiskPool>, Status> {
-        self.daemon.disk_pool().ok_or_else(|| {
-            saying(
-                Errno::ENOTSUP,
-                "no managed disks configured (configure [[disks]] in TOML)".to_owned(),
-            )
-        })
+        disk_pool_of(&self.daemon)
     }
 
     /// Resolves `(tenant, cell)` to its canonical local cell directory across the managed disk
@@ -1264,10 +1259,7 @@ impl Control {
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
         let id = cell_id(tenant, cell)?;
-        let pool = Arc::clone(self.disk_pool()?);
-        let path = cells::blocking(move || pool.find_cell(id)?.ok_or(Errno::ENOENT))
-            .await
-            .map_err(status)?;
+        let path = cells::managed_cell_dir(self.disk_pool()?, id).await.map_err(status)?;
         Ok((id, path))
     }
 
@@ -1279,23 +1271,8 @@ impl Control {
         response: R,
     ) -> Result<Response<R>, Status> {
         let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let result = if drop_only {
-            cells::drop_here_result(&self.daemon, cell_dir).await
-        } else {
-            cells::delete_result(&self.daemon, cell_dir).await
-        };
-        if result.local_removed
-            && let Some(pool) = self.daemon.disk_pool()
-        {
-            pool.forget_cell(id);
-        }
-        let done = match result.outcome {
-            Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(response),
-            Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
-                Err(cells::CellError::from(Errno::ENOENT))
-            }
-            Err(err) => Err(err),
-        };
+        let done =
+            self.daemon.remove_resolved_cell(id, cell_dir, drop_only).await.map(|()| response);
         reply(done)
     }
 
@@ -1307,9 +1284,9 @@ impl Control {
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
         let id = cell_id(tenant, cell)?;
-        let pool = Arc::clone(self.disk_pool()?);
+        let pool = self.disk_pool()?;
         let host = Arc::clone(&self.daemon.host);
-        let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
+        let found = cells::find_managed_cell(pool, id).await.map_err(status)?;
         let path = if let Some(found) = found {
             found
         } else {
@@ -1346,17 +1323,27 @@ async fn stage_for(
     daemon: &Daemon,
     tenant: u64,
 ) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
-    stage_for_cell(daemon, tenant, None).await
+    stage_for_cell(daemon, tenant, bucket_cell::layout::Fsync::Ordered).await
+}
+
+fn pick_for_fsync(
+    daemon: &Daemon,
+    fsync: bucket_cell::layout::Fsync,
+) -> Result<Arc<crate::disks::ManagedDisk>, Status> {
+    disk_pool_of(daemon)?
+        .pick_matching(|disk| {
+            fsync != bucket_cell::layout::Fsync::Wal || daemon.disk_wal(&disk.id).is_some()
+        })
+        .map_err(status)
 }
 
 /// Like [`stage_for`], choosing a managed disk for staging a new cell directory.
 async fn stage_for_cell(
     daemon: &Daemon,
     tenant: u64,
-    _target: Option<cladefs_core::CellId>,
+    fsync: bucket_cell::layout::Fsync,
 ) -> Result<(Arc<crate::disks::ManagedDisk>, PathBuf), Status> {
-    let pool = Arc::clone(disk_pool_of(daemon)?);
-    let disk = pool.pick_disk_preferring(None).map_err(status)?;
+    let disk = pick_for_fsync(daemon, fsync)?;
     let disk_for_stage = Arc::clone(&disk);
     let staging =
         cells::blocking(move || crate::disks::DiskPool::staging_path(&disk_for_stage, tenant))
@@ -1546,8 +1533,8 @@ impl Daemon {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let pool = self.disk_pool().ok_or(Errno::ENOTSUP)?;
+        let cell_dir = cells::managed_cell_dir(pool, cell).await?;
         cells::logical_capacity(self, cell_dir).await
     }
 
@@ -1606,8 +1593,8 @@ impl Daemon {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let pool = self.disk_pool().ok_or(Errno::ENOTSUP)?;
+        let cell_dir = cells::managed_cell_dir(pool, cell).await?;
         let served = MemoryServed {
             socket,
             owner: (Some(uid), Some(gid)),
@@ -1637,8 +1624,8 @@ impl Daemon {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let pool = self.disk_pool().ok_or(Errno::ENOTSUP)?;
+        let cell_dir = cells::managed_cell_dir(pool, cell).await?;
         let served = MemoryServed {
             socket,
             owner: (Some(uid), Some(gid)),
@@ -1657,20 +1644,33 @@ impl Daemon {
         if cell.id == 0 {
             return Err(Errno::EINVAL);
         }
-        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
-        let pool_find = Arc::clone(&pool);
-        let cell_dir =
-            cells::blocking(move || pool_find.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
-        let result = cells::delete_result(self, cell_dir).await;
-        if result.local_removed {
-            pool.forget_cell(cell);
+        let pool = self.disk_pool().ok_or(Errno::ENOTSUP)?;
+        let cell_dir = cells::managed_cell_dir(pool, cell).await?;
+        self.remove_resolved_cell(cell, cell_dir, false).await.map_err(|err| err.errno)
+    }
+
+    async fn remove_resolved_cell(
+        self: &Arc<Self>,
+        id: cladefs_core::CellId,
+        cell_dir: PathBuf,
+        drop_only: bool,
+    ) -> Result<(), cells::CellError> {
+        let result = if drop_only {
+            cells::drop_here_result(self, cell_dir).await
+        } else {
+            cells::delete_result(self, cell_dir).await
+        };
+        if result.local_removed
+            && let Some(pool) = self.disk_pool()
+        {
+            pool.forget_cell(id);
         }
         match result.outcome {
             Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(()),
             Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
-                Err(Errno::ENOENT)
+                Err(cells::CellError::from(Errno::ENOENT))
             }
-            Err(err) => Err(err.errno),
+            Err(err) => Err(err),
         }
     }
 }
@@ -1749,9 +1749,7 @@ impl Cladefsd for Control {
             // or waiting for cold uploads (board 17273).
             self.daemon.yield_wal_drainer(target_id).await;
             let _reserved = pool.reserve_cell(target_id).map_err(status)?;
-            let pool_find = Arc::clone(&pool);
-            let existing =
-                cells::blocking(move || pool_find.find_cell(target_id)).await.map_err(status)?;
+            let existing = cells::find_managed_cell(&pool, target_id).await.map_err(status)?;
             if let Some(existing) = existing {
                 // Serialize unmade classification and cleanup with concurrent `DropCell` /
                 // `DeleteCell` on `existing`, and only remove explicitly marked unmade creations
@@ -1782,7 +1780,27 @@ impl Cladefsd for Control {
             // publish the `UNMADE`-marked directory to `final_path` before opening so the taken
             // `OpenCell` stays parked in `daemon.table` (`Kept`) for zero-RTT `FUSE_LOOKUP` and
             // `FUSE_OPEN` adoption (board 16873).
-            let (disk, staging) = stage_for_cell(&self.daemon, tenant, Some(target_id)).await?;
+            // A take without an explicit level inherits a WAL head. Only a mixed
+            // pool needs this extra read to distinguish placement candidates.
+            // The real take still checks the current head before its CAS.
+            let placement = if fsync == bucket_cell::layout::Fsync::Ordered
+                && self.daemon.has_wal()
+                && pool.disks().iter().any(|disk| self.daemon.disk_wal(&disk.id).is_none())
+            {
+                let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
+                cladefs_core::caller::until_gone(bucket_cell::head::get(
+                    &*bucket,
+                    bucket_cell::layout::CellId { tenant, id: cell },
+                ))
+                .await
+                .ok_or_else(|| Status::cancelled("placement cancelled"))?
+                .map_err(|err| bucket_status("reading the cell's placement requirements", err))?
+                .and_then(|head| head.level)
+                .unwrap_or(fsync)
+            } else {
+                fsync
+            };
+            let (disk, staging) = stage_for_cell(&self.daemon, tenant, placement).await?;
             #[cfg(not(madsim))]
             if kind == Kind::Disk {
                 let final_path = crate::disks::DiskPool::cell_path(&disk, target_id);
@@ -1841,7 +1859,7 @@ impl Cladefsd for Control {
             // cladefs: a new cell, its ID its bucket's allocator's, made in its canonical
             // directory on the host, its head created behind (board 16305, doc-33 "Cells made off
             // the bucket path"): the call waits for no bucket at the Ordered level.
-            let disk = pool.pick_disk().map_err(status)?;
+            let disk = pick_for_fsync(&self.daemon, fsync)?;
             let (path, minted) =
                 cells::new_managed_cell(&self.daemon, &disk, tenant).await.map_err(status)?;
             let asked = (token, kind, upload_interval);
@@ -1858,13 +1876,15 @@ impl Cladefsd for Control {
             pool.register_cell(made, path);
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
-        let (disk, staging) = stage_for(&self.daemon, tenant).await?;
-        let made = match cells::create(
+        let (disk, staging) = stage_for_cell(&self.daemon, tenant, fsync).await?;
+        let made = match cells::create_with_wal(
             &self.daemon,
             staging.clone(),
             capacity,
             cladefs_core::CellId { tenant, id: 0 },
             (token, kind, upload_interval, ephemeral),
+            fsync,
+            false,
         )
         .await
         {
@@ -2008,7 +2028,7 @@ impl Cladefsd for Control {
         let dest_tenant = explicit_tenant.unwrap_or(of.tenant);
         let pool = Arc::clone(self.disk_pool()?);
         if version != 0 && is_ephemeral {
-            let disk = pool.pick_disk().map_err(status)?;
+            let disk = pick_for_fsync(&self.daemon, fsync)?;
             let disk_dir = Arc::clone(&disk);
             let tenant_dir = cells::blocking(move || {
                 crate::disks::DiskPool::ensure_tenant_dir(&disk_dir, dest_tenant)
@@ -2038,7 +2058,7 @@ impl Cladefsd for Control {
             // cladefs: made on the host, in its canonical directory, opened on the version's state
             // as the host holds it, sized and placed as asked, its fork's protocol in the background
             // (board 16305). The first reader publishes protection before the child can use it.
-            let disk = pool.pick_disk().map_err(status)?;
+            let disk = pick_for_fsync(&self.daemon, fsync)?;
             let of_version = (of, version, explicit_tenant);
             let into = (&disk, dest_tenant);
             let asked = (token, capacity);
@@ -2060,7 +2080,7 @@ impl Cladefsd for Control {
         // cladefs: a live fork makes its child on this host in its canonical directory and runs
         // the child's fork bucket protocol in the background, as a version fork does (board
         // 16541): no child head/reference request runs on ForkCell's path.
-        let disk = pool.pick_disk().map_err(status)?;
+        let disk = pick_for_fsync(&self.daemon, fsync)?;
         let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
         let forking = cells::fork_live_local_with_fsync(
             &self.daemon,
@@ -2529,8 +2549,7 @@ impl Cladefsd for Control {
     ) -> Result<Response<ListVersionsResponse>, Status> {
         let ListVersionsRequest { tenant, cell } = request.into_inner();
         let id = cell_id(tenant, cell)?;
-        let pool = Arc::clone(self.disk_pool()?);
-        let found = cells::blocking(move || pool.find_cell(id)).await.map_err(status)?;
+        let found = cells::find_managed_cell(self.disk_pool()?, id).await.map_err(status)?;
         let versions = match found {
             Some(cell_dir) => cells::versions(&self.daemon, cell_dir).await.map_err(status)?,
             None => cells::bucket_versions(&self.daemon, id).await.map_err(cell_status)?,
@@ -2584,6 +2603,57 @@ impl Cladefsd for Control {
         let StatCellRequest { tenant, cell } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         reply(cells::stat(&self.daemon, cell_dir).await.map(stat_response))
+    }
+
+    async fn get_cell_disk_usage(
+        &self,
+        request: Request<GetCellDiskUsageRequest>,
+    ) -> Result<Response<GetCellDiskUsageResponse>, Status> {
+        let GetCellDiskUsageRequest { tenant, cell } = request.into_inner();
+        let (id, path) = self.resolve_cell(tenant, cell).await?;
+        let daemon = Arc::clone(&self.daemon);
+        reply(
+            cells::blocking(move || {
+                let host = daemon.host.local();
+                let failed = |err: std::io::Error| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        Errno::ENOENT
+                    } else {
+                        cells::stat_failed(&path, err)
+                    }
+                };
+                // sync host_fs: cells::blocking runs this check and the synchronous
+                // footprint lookup together off the async worker.
+                if !host_fs::symlink_metadata(&path).map_err(failed)?.file_type().is_dir()
+                    || local_cell::deleting_host(&path).map_err(failed)?
+                    || local_cell::unmade_host_on(host, &path).map_err(failed)?
+                {
+                    return Err(Errno::ENOENT);
+                }
+                let actual = local_cell::host_cell(&path).map_err(|err| {
+                    log::warn!("cladefsd: reading cell {id} for disk usage: {err:#}");
+                    Errno::EIO
+                })?;
+                if actual != id {
+                    return Err(Errno::EIO);
+                }
+                let charged_bytes = local_cell::footprint::charged_on(host, &path, |key| {
+                    daemon
+                        .table
+                        .try_hold(key)
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                })
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        Errno::EBUSY
+                    } else {
+                        failed(err)
+                    }
+                })?;
+                Ok(GetCellDiskUsageResponse { charged_bytes })
+            })
+            .await,
+        )
     }
 
     async fn list_cells(
