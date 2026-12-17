@@ -2337,6 +2337,9 @@ impl Cladefsd for Control {
             }
             let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
             let what = format!("decommissioning host {said}");
+            let auth = bucket_cell::events::authority_writable(&bucket)
+                .await
+                .map_err(|err| bucket_status(&what, err))?;
             let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
                 .await
                 .ok_or_else(|| status(Errno::ECONNABORTED))?
@@ -2345,9 +2348,6 @@ impl Cladefsd for Control {
                 bucket_cell::lifecycle::decommission(&*bucket, &buckets, incarnation, most);
             let done = decommissioning.await.map_err(|err| bucket_status(&what, err))?;
             let bucket_cell::lifecycle::Decommissioned { retired, left } = done;
-            let auth = bucket_cell::events::authority(&bucket)
-                .await
-                .map_err(|err| bucket_status(&what, err))?;
             bucket_cell::events::publish(
                 &*auth,
                 bucket_cell::events::Publish::HostDecommissioned(incarnation),
@@ -2859,10 +2859,11 @@ impl Cladefsd for Control {
         // daemons, publish `PeersUpdated` so other unscoped daemons sharing the bucket converge
         // without fan-out, then apply locally.
         let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-        let authority =
-            cladefs_core::caller::until_gone(bucket_cell::events::resolve_authority(&bucket))
-                .await
-                .ok_or_else(|| status(Errno::ECONNABORTED))?;
+        let authority = cladefs_core::caller::until_gone(
+            bucket_cell::events::resolve_authority_writable(&bucket),
+        )
+        .await
+        .ok_or_else(|| status(Errno::ECONNABORTED))?;
         let published = match authority {
             Ok((auth, number)) => bucket_cell::events::publish(
                 &*auth,

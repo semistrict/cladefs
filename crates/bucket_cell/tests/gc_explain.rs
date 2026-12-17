@@ -398,3 +398,92 @@ fn cli_never_probes_or_publishes_partial_savings() {
         failed("refuses");
     });
 }
+
+#[test]
+fn delete_tenant_refuses_root_below_write_floor_without_half_deleting() {
+    use bucket_cell::s3_server::{BUCKET, S3Server};
+    use formats::gates::{CURRENT_REMOVED_FXFS, Gates, OLDEST_WRITABLE_STORAGE};
+    use std::process::Command;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let floor = OLDEST_WRITABLE_STORAGE;
+        let below = floor - 1;
+        let server = S3Server::start(None);
+        let root_url = format!("s3://{BUCKET}/root");
+        let member_url = format!("s3://{BUCKET}/member");
+        let root = server.bucket("root");
+        let member = server.bucket("member");
+
+        let root_details =
+            bucket_cell::identity::Details { url: Some(root_url.clone()), ..Default::default() };
+        let member_details =
+            bucket_cell::identity::Details { url: Some(member_url.clone()), ..Default::default() };
+        let (_, registry) =
+            bucket_cell::identity::add(&*root, &root_details, &*member, member_details)
+                .await
+                .unwrap();
+        bucket_cell::identity::spread(&registry, &*member).await.unwrap();
+
+        // Create a live cell of tenant 1 in member bucket 2.
+        let cell = CellId { tenant: 1, id: (2u64 << 48) | 1 };
+        lifecycle::create(&*member, cell, 10).await.unwrap();
+        assert!(!bucket_cell::head::get(&*member, cell).await.unwrap().unwrap().deleted());
+
+        // Set root (bucket 1) below the write floor (storage 7) and member (bucket 2) at the
+        // floor (storage 8).
+        let root_meta = bucket_cell::metadata::Metadata::new(
+            Gates { storage: below, removed_fxfs: CURRENT_REMOVED_FXFS },
+            BTreeSet::from([below]),
+        )
+        .encode();
+        root.put(
+            layout::METADATA,
+            bytes::Bytes::from(root_meta),
+            bucket_cell::bucket::PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+        let member_meta = bucket_cell::metadata::Metadata::new(
+            Gates { storage: floor, removed_fxfs: CURRENT_REMOVED_FXFS },
+            BTreeSet::from([floor]),
+        )
+        .encode();
+        member
+            .put(
+                layout::METADATA,
+                bytes::Bytes::from(member_meta),
+                bucket_cell::bucket::PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+
+        let root_before = root.list("").await.unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_cladefs-gc"))
+            .env_clear()
+            .envs(server.options().into_iter().map(|(k, v)| (k.to_ascii_uppercase(), v)))
+            .arg(&member_url)
+            .args(["--delete-tenant", "1"])
+            .output()
+            .unwrap();
+
+        assert!(
+            !output.status.success(),
+            "--delete-tenant must refuse root below floor: {output:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("write floor") && stderr.contains("cladefsctl ratchet"),
+            "stderr must name the write floor and cladefsctl ratchet: {stderr}"
+        );
+        assert_eq!(
+            root.list("").await.unwrap(),
+            root_before,
+            "root bucket objects must remain unchanged"
+        );
+        assert!(
+            !bucket_cell::head::get(&*member, cell).await.unwrap().unwrap().deleted(),
+            "member cell must not be deleted when root events publish is refused"
+        );
+    });
+}

@@ -2822,3 +2822,202 @@ impl Removal<'_> {
         Ok(usize::from(self.head.is_some()))
     }
 }
+
+#[cfg(all(test, feature = "full"))]
+mod tests {
+    use super::*;
+    use crate::object_bucket::ObjectBucket;
+    use crate::routed::{Resolve, RoutedBucket};
+    use crate::sweep::{Mode, Outcome, Sweep};
+    use formats::gates::{CURRENT_REMOVED_FXFS, Gates, OLDEST_WRITABLE_STORAGE};
+    use object_store::memory::InMemory;
+    use std::sync::Arc;
+
+    struct ParentResolver(Arc<ObjectBucket>);
+
+    impl Resolve<ObjectBucket> for ParentResolver {
+        fn open<'a>(
+            &'a self,
+            _: &'a ObjectBucket,
+            number: u16,
+        ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, Error>> {
+            assert_eq!(number, 1, "unexpected bucket number {number}");
+            let parent = self.0.clone();
+            Box::pin(async move {
+                crate::gates::load_once_for_host(&*parent, parent.ratchet()).await?;
+                Ok(parent)
+            })
+        }
+
+        fn loads_gates(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn collector_refuses_retiring_reference_in_parent_below_write_floor_marked_and_unmarked() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let floor = OLDEST_WRITABLE_STORAGE;
+            let below = floor - 1;
+            let parent = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let home = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+
+            let (_, registry) = crate::identity::add(
+                &*parent,
+                &crate::identity::Details::default(),
+                &*home,
+                crate::identity::Details::default(),
+            )
+            .await
+            .unwrap();
+            crate::identity::spread(&registry, &*home).await.unwrap();
+
+            // Create parent cell in bucket 1 with version 10 at segment 1.
+            let parent_cell = layout::test_cell((1u64 << 48) | 1);
+            let ext = extent_device::ExtentId::new(parent_cell.id, 1);
+            let (writer, origin) =
+                crate::testing::versioned(&parent, parent_cell, vec![(ext, vec![7u8; 4096])]).await;
+            writer.checkpoint().await.unwrap();
+            writer.state_now().await.unwrap();
+
+            // 1. Unmarked retirement path: a completed clone (`Made::Clone`, `retires_unmarked() ==
+            // true`) in bucket 2 referring to parent in bucket 1, then deleted.
+            let routed_setup =
+                RoutedBucket::new(home.clone(), Arc::new(ParentResolver(parent.clone())));
+            let child_unmarked = layout::test_cell((2u64 << 48) | 2);
+            crate::testing::fork_version(
+                &routed_setup,
+                child_unmarked,
+                crate::testing::VERSION,
+                origin,
+                20,
+            )
+            .await
+            .unwrap();
+            lifecycle::delete(&routed_setup, child_unmarked, 21, 2).await.unwrap();
+
+            // 2. Marked retirement path: an unfinished fork (`Made::Forking`, `retires_unmarked()
+            // == false`) in bucket 2 with its reference in parent bucket 1, then deleted.
+            let child_marked = layout::test_cell((2u64 << 48) | 3);
+            let marked_ref = layout::reference(parent_cell, origin.at, child_marked);
+            bucket::create(&*parent, &marked_ref, Vec::new()).await.unwrap();
+            let forking = layout::Head::of(
+                crate::record::Made::Forking { origin, version: crate::testing::VERSION },
+                30,
+            );
+            crate::head::birth(&*home, child_marked, forking).await.unwrap();
+            lifecycle::delete(&*home, child_marked, 31, 2).await.unwrap();
+
+            // 3. Another dead deleted cell in bucket 2 with no foreign parent reference, to verify
+            // a sweep reports the two blocked cells and still collects the rest.
+            let child_other = layout::test_cell((2u64 << 48) | 4);
+            lifecycle::create(&*home, child_other, 40).await.unwrap();
+            lifecycle::delete(&*home, child_other, 41, 2).await.unwrap();
+
+            // Now lower parent (bucket 1) to storage 7 and set home (bucket 2) to storage 8.
+            let parent_meta = crate::metadata::Metadata::new(
+                Gates { storage: below, removed_fxfs: CURRENT_REMOVED_FXFS },
+                BTreeSet::from([below]),
+            )
+            .encode();
+            parent
+                .put(
+                    layout::METADATA,
+                    bytes::Bytes::from(parent_meta),
+                    crate::bucket::PutMode::Overwrite,
+                )
+                .await
+                .unwrap();
+            let home_meta = crate::metadata::Metadata::new(
+                Gates { storage: floor, removed_fxfs: CURRENT_REMOVED_FXFS },
+                BTreeSet::from([floor]),
+            )
+            .encode();
+            home.put(
+                layout::METADATA,
+                bytes::Bytes::from(home_meta),
+                crate::bucket::PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+            crate::gates::load_for_writer(&*home, home.ratchet()).await.unwrap();
+
+            // Fresh router so parent bucket 1's gates are loaded at storage 7.
+            let routed =
+                Arc::new(RoutedBucket::new(home.clone(), Arc::new(ParentResolver(parent.clone()))));
+            let parent_before = parent.list("").await.unwrap();
+
+            let err_unmarked = Collector::new()
+                .collect_cell(&*routed, child_unmarked, 100)
+                .await
+                .expect_err("unmarked foreign retirement must refuse parent below write floor");
+            assert_eq!(
+                err_unmarked,
+                Error::Gates(formats::GateError::BelowWriteFloor { gated: below, floor }),
+                "unexpected error for unmarked retirement: {err_unmarked:?}"
+            );
+            assert_eq!(
+                parent.list("").await.unwrap(),
+                parent_before,
+                "unmarked retirement must leave parent bucket unchanged"
+            );
+
+            let err_marked = Collector::new()
+                .collect_cell(&*routed, child_marked, 101)
+                .await
+                .expect_err("marked foreign retirement must refuse parent below write floor");
+            assert_eq!(
+                err_marked,
+                Error::Gates(formats::GateError::BelowWriteFloor { gated: below, floor }),
+                "unexpected error for marked retirement: {err_marked:?}"
+            );
+            assert_eq!(
+                parent.list("").await.unwrap(),
+                parent_before,
+                "marked retirement must leave parent bucket unchanged"
+            );
+
+            // A full sweep over bucket 2 reports both blocked children and still collects
+            // `child_other`, leaving parent bucket 1 untouched.
+            let sweep =
+                Sweep { mode: Mode::Delete, at_once: 1, lease: 60_000, slowest: 4, spawned: false };
+            let mut failed_cells = Vec::new();
+            let mut collected_cells = Vec::new();
+            let swept = sweep
+                .run(&routed, |ran| match &ran.outcome {
+                    Outcome::Failed(err) => failed_cells.push((ran.cell, err.to_string())),
+                    Outcome::Collected(report) if report.removed > 0 => {
+                        collected_cells.push(ran.cell)
+                    }
+                    _ => {}
+                })
+                .await;
+            assert_eq!(
+                swept.failed, 2,
+                "expected both foreign-parent children to fail: {failed_cells:?}"
+            );
+            assert!(
+                failed_cells
+                    .iter()
+                    .any(|(c, err)| *c == child_unmarked && err.contains("write floor")),
+                "expected child_unmarked in failed_cells: {failed_cells:?}"
+            );
+            assert!(
+                failed_cells
+                    .iter()
+                    .any(|(c, err)| *c == child_marked && err.contains("write floor")),
+                "expected child_marked in failed_cells: {failed_cells:?}"
+            );
+            assert!(
+                collected_cells.contains(&child_other),
+                "sweep must still collect unrelated cell {child_other}: {collected_cells:?}"
+            );
+            assert_eq!(
+                parent.list("").await.unwrap(),
+                parent_before,
+                "sweep must leave parent bucket unchanged"
+            );
+        });
+    }
+}

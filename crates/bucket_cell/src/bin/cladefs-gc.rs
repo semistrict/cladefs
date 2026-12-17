@@ -843,7 +843,7 @@ async fn delete_tenant(
     own_num: Option<u16>,
     tenant: u64,
 ) -> Result<(), String> {
-    let auth = bucket_cell::events::authority(bucket)
+    let auth = bucket_cell::events::authority_writable(bucket)
         .await
         .map_err(|err| format!("--delete-tenant: events authority: {err}"))?;
     bucket_cell::events::publish(&*auth, bucket_cell::events::Publish::TenantShredded(tenant))

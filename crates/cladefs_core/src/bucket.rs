@@ -537,6 +537,7 @@ pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errn
         Error::Refused(refused) => Some(match refused.refusal {
             bucket_cell::bucket::Refusal::Denied => Errno::EACCES,
             bucket_cell::bucket::Refusal::NoBucket(_) => Errno::ENOENT,
+            bucket_cell::bucket::Refusal::BelowWriteFloor { .. } => Errno::ENOTSUP,
             bucket_cell::bucket::Refusal::Request | bucket_cell::bucket::Refusal::Unreadable => {
                 Errno::EIO
             }
@@ -1197,8 +1198,8 @@ async fn shred_cell_in_bucket(
     bucket: &RoutedBucket,
     cell: crate::CellId,
 ) -> Result<usize, bucket_cell::Error> {
+    let auth = bucket_cell::events::authority_writable(bucket).await?;
     let removed = bucket_cell::keys::shred(bucket, cell).await?;
-    let auth = bucket_cell::events::authority(bucket).await?;
     bucket_cell::events::publish(&*auth, bucket_cell::events::Publish::CellShredded(cell)).await?;
     Ok(removed)
 }
@@ -1226,12 +1227,12 @@ pub async fn shred_cell_on(
     bucket: &RoutedBucket,
     cell: crate::CellId,
 ) -> Result<(usize, Forgotten), bucket_cell::Error> {
+    let auth = bucket_cell::events::authority_writable(bucket).await?;
     let removed = bucket_cell::keys::shred(bucket, cell).await?;
     let why = bucket_cell::keys::shredded(cell).to_string();
     // Forget locally as soon as the cell's wrapped KEKs are stripped from its head, even if
     // publishing `CellShredded` to the root bucket's `events` object fails (board 15156).
     let forgotten = forget_on(host, keys::Scope::Cell(cell), &why);
-    let auth = bucket_cell::events::authority(bucket).await?;
     bucket_cell::events::publish(&*auth, bucket_cell::events::Publish::CellShredded(cell)).await?;
     Ok((removed, forgotten))
 }
@@ -1439,7 +1440,7 @@ async fn publish_peers_on(
     bucket: &bucket_cell::object_bucket::RoutedBucket,
     addresses: Vec<String>,
 ) -> Result<u64, bucket_cell::Error> {
-    let (auth, number) = bucket_cell::events::resolve_authority(bucket).await?;
+    let (auth, number) = bucket_cell::events::resolve_authority_writable(bucket).await?;
     // The bucket's `formats` first, as this build writes it before any other object of a bucket
     // (board 16149): `events` alone in a new bucket, set up before its first daemon, would make
     // the bucket pass for pre-ratchet to that daemon, pinning storage 1 and refusing disk cells.

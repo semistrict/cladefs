@@ -111,6 +111,29 @@ async fn stored_once(bucket: &impl Bucket) -> Result<Option<Stored>, Error> {
     stored_by(|key| once(bucket, key)).await
 }
 
+/// Checks that a resolved member bucket `member` is at or above this build's write floor
+/// (`OLDEST_WRITABLE_STORAGE`). When `loads_gates` is true and the cached ratchet is below the
+/// floor, re-probes stored gates once so a live ratchet unblocks writes without a restart.
+#[cfg(feature = "full")]
+pub(crate) async fn check_member_writable(
+    member: &impl Bucket,
+    loads_gates: bool,
+) -> Result<(), Error> {
+    if loads_gates {
+        if member.ratchet().storage() < formats::gates::OLDEST_WRITABLE_STORAGE {
+            load_once_for_host(member, member.ratchet()).await?;
+        }
+        formats::gates::check_writable_storage(member.ratchet().storage())?;
+    } else if let Some(stored) = stored_once(member).await? {
+        let gates = stored.validate_readable()?;
+        gates.check_writable()?;
+        member.ratchet().load(gates)?;
+    } else {
+        formats::gates::check_writable_storage(member.ratchet().storage())?;
+    }
+    Ok(())
+}
+
 /// The object at `key` in `bucket`, asked for once: `None` if it has none.
 #[cfg(feature = "full")]
 async fn once(bucket: &impl Bucket, key: &'static str) -> Result<Option<bucket::Object>, Error> {
