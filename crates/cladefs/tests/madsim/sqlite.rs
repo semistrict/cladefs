@@ -56,7 +56,7 @@ async fn read_snapshot(cell: CellId) {
         db.query_row(
             "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
             [],
-            |row| row.get::<_, u64>(0),
+            |row| row.get::<_, i64>(0),
         )
     })
     .await
@@ -65,7 +65,7 @@ async fn read_snapshot(cell: CellId) {
     let blocks = BlockDevice::open_read_only_async(device(&g, cell, true), Options::default())
         .await
         .unwrap();
-    assert_eq!(blocks.size().unwrap(), bytes);
+    assert_eq!(blocks.size().unwrap(), u64::try_from(bytes).unwrap());
     drop(blocks);
     Arc::into_inner(g).unwrap().close();
 }
