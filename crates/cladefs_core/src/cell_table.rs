@@ -227,6 +227,8 @@ pub type Wanted = Arc<dyn Fn() + Send + Sync>;
 enum Claim<C: ?Sized> {
     /// The daemon, to work on it.
     Daemon,
+    /// DeleteCell can cut short the departing writer's final upload.
+    Delete,
     /// The daemon, unless a connection not going writes it, which the daemon then works through.
     DaemonOrWriter,
     /// A connection, to write it.
@@ -419,7 +421,7 @@ impl<C: Writer + ?Sized, S, P> Inner<C, S, P> {
         let (refuses_shared, waits_for_closing) = match claim {
             Claim::Writer(_) => (rules().writers_refuse_shared, rules().writers_wait_for_closing),
             Claim::Mount => (true, true),
-            Claim::Daemon | Claim::DaemonOrWriter => (false, false),
+            Claim::Daemon | Claim::Delete | Claim::DaemonOrWriter => (false, false),
         };
         let open = match self.entries.get(key) {
             Some(Entry::Daemon(open) | Entry::Unheld(open)) if !open.is_closed() => Some(open),
@@ -443,7 +445,7 @@ impl<C: Writer + ?Sized, S, P> Inner<C, S, P> {
                 };
                 (Entry::Writer { connection: connection.clone(), cell, wanted: None }, evicted)
             }
-            Claim::Daemon | Claim::DaemonOrWriter => (Entry::Daemon(open), None),
+            Claim::Daemon | Claim::Delete | Claim::DaemonOrWriter => (Entry::Daemon(open), None),
             Claim::Mount => match open {
                 Open::Kept(kept) => (Entry::Mounted, Some(kept)),
                 Open::Nothing | Open::Shared(_) | Open::Closing(_, _) => (Entry::Mounted, None),
@@ -638,7 +640,27 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
     /// Holds the cell `key` names, for the daemon, as [`CellTable::hold`] does, waiting at most
     /// `wait`: a future, which holds no thread while it waits (TASK-43.6).
     pub async fn hold_async(&self, key: &Path, wait: Duration) -> Result<Hold<C, S, P>, Errno> {
-        match self.claim_async(key, Claim::Daemon, wait).await? {
+        self.daemon_hold(key, Claim::Daemon, wait).await
+    }
+
+    /// Like [`Self::hold_async`], but hurry a going writer even while it still
+    /// holds the path. Connection::drop can await the entire upload before
+    /// releasing that hold, too early for [`Hold::alone`] to hurry it.
+    pub async fn hold_for_delete(
+        &self,
+        key: &Path,
+        wait: Duration,
+    ) -> Result<Hold<C, S, P>, Errno> {
+        self.daemon_hold(key, Claim::Delete, wait).await
+    }
+
+    async fn daemon_hold(
+        &self,
+        key: &Path,
+        claim: Claim<C>,
+        wait: Duration,
+    ) -> Result<Hold<C, S, P>, Errno> {
+        match self.claim_async(key, claim, wait).await? {
             Claimed::Held { .. } => Ok(self.held(key)),
             Claimed::Writer(_) => unreachable!("the daemon's claim got a writer"),
         }
@@ -807,9 +829,9 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         };
         drop(inner);
         drop(refused);
-        // A writer waiting for a going connection has it hurry (TASK-216), without the lock, as
-        // what it calls may take it.
-        if let (Some(wanted), Claim::Writer(_)) = (wanted, claim) {
+        // Reopening and deleting can hurry a going connection (TASK-216,
+        // board 18749). The callback may itself take the table lock.
+        if let (Some(wanted), Claim::Writer(_) | Claim::Delete) = (wanted, claim) {
             wanted();
         }
         tried
@@ -934,7 +956,7 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
         Ok(())
     }
 
-    /// Has `wanted` called as a writer waits for it to let the cell go, its connection going
+    /// Has `wanted` called as a writer or deletion waits for its going connection
     /// (TASK-216): a writer's hold alone, whose connection's cell, closing, may take as long as
     /// its bucket. Nothing for the daemon's.
     pub fn when_wanted(&self, wanted: Wanted) {
@@ -2215,6 +2237,41 @@ mod tests {
         connection: &Arc<Connection>,
     ) -> Result<HeldTaking<Connection, &'static str, &'static str>, Errno> {
         block_on(table.hold_to_write(key, Arc::downgrade(connection), Duration::ZERO))
+    }
+
+    /// Connection::drop keeps the writer hold until the uploader stops. Deletion
+    /// must hurry it before acquiring that hold, while still waiting for release.
+    #[test]
+    fn deletion_hurries_close_under_writer_hold() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let table = Table::new();
+            let key = Path::new("cell");
+            let writer = connection(false);
+            let (held, _) =
+                table.hold_to_write(key, Arc::downgrade(&writer), Duration::ZERO).await.unwrap();
+            let cell = Arc::new("closing");
+            held.open(&cell).unwrap();
+            let hurried = Arc::new(AtomicBool::new(false));
+            let signal = hurried.clone();
+            held.when_wanted(Arc::new(move || signal.store(true, Ordering::Relaxed)));
+            assert_eq!(table.hold_for_delete(key, Duration::MAX).await.err(), Some(Errno::EBUSY));
+            drop((writer, cell));
+            let mut ordinary = Box::pin(table.hold_async(key, Duration::MAX));
+            assert!(futures::poll!(&mut ordinary).is_pending());
+            drop(ordinary);
+            assert!(!hurried.load(Ordering::Relaxed));
+            let mut deletion = Box::pin(table.hold_for_delete(key, Duration::MAX));
+            assert!(futures::poll!(&mut deletion).is_pending());
+            assert!(hurried.load(Ordering::Relaxed));
+            drop(held);
+            let hold = deletion.await.unwrap();
+            let mut alone = Box::pin(hold.alone(Duration::MAX));
+            assert!(futures::poll!(&mut alone).is_pending());
+            table.closed(key);
+            drop(alone.await.unwrap());
+            assert!(table.is_empty());
+        });
     }
 
     /// One waiting for a cell a going holder never lets go gives up once its wait is over.
