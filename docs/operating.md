@@ -236,9 +236,9 @@ Both `cladefsd` and any host process loading `libsqlite_cladefs_ext.so` need rea
 
 ## Running under systemd
 
-`cladefsd` expects a supervisor: a panic under a lock shared beyond one cell aborts the daemon, and
-its VMs' cells open anew once it restarts. [`docs/examples/cladefsd.service`](examples/cladefsd.service)
-is the reference unit. What it configures and why:
+`cladefsd` expects a supervisor because a panic under a lock shared beyond one cell aborts the
+daemon. When systemd restarts `cladefsd`, the VM manager must start new VMs to reopen their
+cells. The [reference unit](examples/cladefsd.service) configures the following settings.
 
 - **`Restart=always`, `RestartSec=2`:** a restart (crash or clean exit) disconnects every VM on the
   host, causing them to exit 158 (`CladefsdLost`) or 160 (`MemoryBackendLost`).
@@ -471,13 +471,12 @@ moving a snapshot, pause and capture the VM, then sync each persistent cell as d
 
 Declare a managed directory durable only if its contents survive host loss and can be
 reattached. Set `durable = true` on each such `[[disks]]` entry **before upgrading**
-hosts that already have WAL cells. An explicit legacy `wal_dir` also declares that disk
-durable, and a shared `[wal].dir` declares all disks on that volume durable. A directory
-without any of these settings accepts only Ordered cells, even if it contains an old
-`volume.sb`. WAL cells on it cannot reopen until the configuration is corrected. A disk with a
-legacy `wal/wal.sb`, durable or not, serves only once the ring passes the upgrade check
-described below. A disk that isn't durable still accepts only Ordered cells afterwards. Never
-remove the old ring to bypass that check.
+hosts that already have WAL cells, or set `[disk].shared_volume_dir` to share one durable
+volume across all managed disks on that filesystem. A directory without either setting accepts
+only Ordered cells, even if it contains an old `volume.sb`. WAL cells on it cannot reopen until
+the configuration is corrected. A disk with a legacy `wal/wal.sb`, durable or not, serves only
+once the ring passes the upgrade check described below. A disk that isn't durable still accepts
+only Ordered cells afterwards. Never remove the old ring to bypass that check.
 
 The caller still chooses the cell's level. New WAL cells and forks require a writable
 durable disk with spare space. Without a durable volume the daemon returns `ENOTSUP`.
@@ -506,16 +505,17 @@ headroom = "16GiB"                # free-space headroom reserved by the disk gov
 
 [disk]
 part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off the durable EBS/PVC
-
-[wal]
 # detach_idle_secs = 2            # optional idle detach grace window (unset: keep head.wal attached while open and writable)
 ```
 
-- **Retired ring controls:** `wal.segment_bytes`, `wal.preallocate_segments`, `wal.max_bytes`, and
-  `wal.reserve_bytes` were retired with the POSIX WAL ring and are explicitly rejected at config
-  validation time; govern durable volume space via `[[disks]].cap` and `[[disks]].headroom`.
-  Separate `[wal].dir` or `[[disks]].wal_dir` mounts outside `[[disks]].path` are also rejected at
-  startup because durable payloads live directly in each disk's `cells/` directory.
+- **Removed legacy `[wal]` config:** the `[wal]` section (`dir`, `loss_key_file`,
+  `detach_idle_secs`, and the retired POSIX WAL ring controls `segment_bytes`,
+  `preallocate_segments`, `max_bytes`, `reserve_bytes`) and `[[disks]].wal_dir` were removed and
+  fail immediately at startup; govern durable volume space via `[[disks]].cap` and
+  `[[disks]].headroom`, and configure shared durable roots or idle detach under `[disk]`
+  (`shared_volume_dir`, `detach_idle_secs`). Separate `[disk].shared_volume_dir` mounts outside
+  `[[disks]].path` are rejected at startup because durable payloads live directly in each disk's
+  `cells/` directory.
 - **Persistent identity (`wal_id`) & legacy upgrade:** on first boot, `cladefsd` writes a
   persistent RFC 9562 UUIDv7 into `<disk>/volume.sb` and holds an exclusive `flock` on
   `<disk>/volume.lock` (plus `<disk>/wal/wal.lock` whenever a legacy `wal.sb` is present so older
@@ -561,24 +561,21 @@ part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off
 **Irreversible across all tenants.** Fence the old instance and prevent its volume,
 snapshots and clones from ever being mounted by a writer again. Confirm the UUID against
 the volume inventory. A declaration cannot stop a running writer. Upgrade every host
-before declaring loss. Older builds ignore declarations and must stay fenced.
-
-Provision a dedicated random 32-byte binary key per cluster. Set `[wal].loss_key_file`
-to its protected path on every daemon and on the operator machine. Keep this key for
-the lifetime of the declarations. Never reuse a KMS key. Restrict writes and deletes
-under `lost-wal-volumes/` to the recovery operator and exclude it from lifecycle expiry.
+before declaring loss: older builds either ignore declarations or cannot decode v2 JSON
+declarations and must stay fenced. Restrict writes and deletes under `lost-wal-volumes/`
+to the recovery operator via bucket IAM and exclude it from lifecycle expiry.
 
 ```sh
-cladefsctl --config /etc/cladefs.toml declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"
+cladefsctl declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"
 ```
 
-The command creates one authenticated object at `lost-wal-volumes/<uuid>` in the
+The command creates one immutable JSON object at `lost-wal-volumes/<uuid>` in the
 formatted root bucket. Its first timestamp and optional reason (up to 512 bytes)
 survive retries. No cell scan is needed. A host refuses to start with a declared-lost
 WAL volume. When another host takes an affected cell, the daemon warns, clears
 the matching attachment in the conditional head write and recovers the uploaded
 state. All later local-only commits may be lost. Placement tokens, storage gates
-and WAL eligibility still apply. An unreadable or unauthenticated declaration
+and WAL eligibility still apply. An unreadable or malformed declaration
 never authorizes takeover. This does not change the storage ratchet.
 
 - **Disaster recovery (`--force-drop-wal`):** if a durable volume is permanently destroyed before
@@ -1114,7 +1111,22 @@ When `[cas].enabled = true`, `cladefsd` serves `cladefs.cas.v1` under its own bu
   until reclaimed, including clean private pages retained across flushes.
   Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero
   (e.g. `max`) so `cladefsd`'s memory governor can proactively swap cold anonymous RAM into zram
-  under pressure, and enable Firecracker's virtio-balloon `free_page_reporting`.
+  under pressure.
+- **Free page reporting: not always on.** With Firecracker's virtio-balloon
+  `free_page_reporting`, the guest reports the memory it frees about 2 s later and Firecracker
+  discards it, so the guest's next touch of each page faults on the host (about 22 µs, against
+  about 2 µs for a fault the guest takes alone). A guest that frees and reuses memory, such as
+  one running builds, pays that on every reuse: one deployment measured 38–40 s, against 4–7 s
+  with reporting off, to touch 6 GiB on a 16 GiB guest. It is untested in cladefs (no
+  measurement in `profiles/`, board 18689), and a DAX guest keeps file data out of its page cache,
+  so what it could give back is mostly memory its workload allocates and frees. Leave reporting
+  off, or keep it paused while the VM works: cladefs's guest kernel (its patch 0021) pauses it
+  when booted with `page_reporting.page_reporting_order=11`, and writing `9` to
+  `/sys/module/page_reporting/parameters/page_reporting_order` in the guest when the VM goes
+  idle reports its free 2 MiB blocks at once (`11` again before work resumes). A kernel without
+  the patch refuses `11` and keeps reporting on. machined's `balloon` still turns reporting on
+  for good. Never use `free_page_hinting`: a hinting round can lose a guest's write (Firecracker's
+  `docs/ballooning.md`).
 - **Linux disk windows.** The memory backend uses `[memory].disk_private_bytes` for reclaim.
   The extent device's `dax_private_max_bytes` field does not set this target.
 - **Apple Silicon disk windows.** libmachine uses the extent device's own `dax_window_size`
@@ -1316,9 +1328,13 @@ cut. Detailed recovery reads more checkpoint data than a normal dry run.
 
 ### Why a drain
 
-`cladefsd` owns its VMs' shared physical memory, open cells, and connections, and hands none of it
-across processes. When `cladefsd` exits, every connected VM exits with `158` (`CladefsdLost`) or
-`160` (`MemoryBackendLost`). Always empty a host before stopping its daemon.
+**Each VM must stay connected to the same `cladefsd` process it started with.** That process
+owns the VM's shared memory, open cells and connections. The VM cannot reconnect after a
+restart, even if the new process uses the same binary and socket path.
+
+Migrate or stop every VM before restarting or upgrading `cladefsd`. If the daemon exits
+unexpectedly, connected Firecracker processes exit with `158` (`CladefsdLost`) or `160`
+(`MemoryBackendLost`). Start new VM processes from their cells or snapshots after recovery.
 
 ### Frozen formats and storage-version ratchets
 
@@ -1380,7 +1396,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 | Format | Versions (this build) | Compatibility & refusal behavior |
 |---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `41` (unfrozen, exact) | Must match: `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` upgrade together. Mismatch refuses `OPEN` (`EPROTONOSUPPORT`). |
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
 | Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |

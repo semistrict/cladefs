@@ -407,8 +407,8 @@ pub enum Failure {
     /// The caller gave up before the cell finished opening (board 14867).
     #[error("the caller gave up")]
     Cancelled,
-    /// A cell configured for `Fsync::Wal` was opened on a host without `[wal].dir` configured
-    /// (board 16717).
+    /// A cell configured for `Fsync::Wal` was opened on a host without a durable managed volume
+    /// configured (board 16717).
     #[error("cell requires a durable managed directory for Fsync::Wal")]
     WalUnavailable,
     /// This host's own: its files, a runtime, the uploader gone, as the error says.
@@ -1001,6 +1001,8 @@ pub async fn create_standalone_ephemeral(
 /// uploader or taking the bucket head (board 16190, review 719 #4430).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectedDurability {
+    /// Whether this state has a published head, as opposed to a local creation plan.
+    pub published: bool,
     /// Last commit epoch acknowledged in the cold bucket (0 if none).
     pub uploaded: u64,
     /// Pending local WAL bytes not yet acknowledged in the cold bucket.
@@ -1009,6 +1011,16 @@ pub struct InspectedDurability {
     pub fsync: bucket_cell::layout::Fsync,
     /// POSIX WAL UUIDv7 currently recorded in `<C>head.wal`, if any (board 16717).
     pub wal: Option<[u8; 16]>,
+}
+
+impl InspectedDurability {
+    /// Does the published bucket state include everything committed locally?
+    pub fn current_in_bucket(&self, committed: u64) -> bool {
+        self.published
+            && self.pending_bytes == 0
+            && self.wal.is_none()
+            && self.uploaded >= committed
+    }
 }
 
 /// Inspects an unborn cell strictly read-only from its host-local `unborn` plan while `claimed`
@@ -1045,7 +1057,7 @@ fn inspect_unborn_plan<D: Dir>(
     let chain = bucket_cell::writer::newborn_of(cell, head.epoch, &unborn.state);
     let cold_uploaded = unborn.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
     let taken_cell = TakenCell::of(head, &unborn.state, chain);
-    claimed.inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded)
+    claimed.inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded, false)
 }
 /// Inspects a closed bucket-backed cell directory strictly read-only without taking its bucket
 /// head, mutating local disk, or fencing an active writer (board 16190, review 719 #4428–#4431,
@@ -1073,6 +1085,21 @@ pub async fn inspect_cancellable_on<D: Dir>(
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<crate::InspectedMetadata, Failure> {
+    inspect_for_read_on(claimed, host, bucket, options, runtime, cancel)
+        .await?
+        .ok_or_else(|| bucket_cell::Error::Stale.into())
+}
+
+/// As [`inspect_cancellable_on`], distinguishing a take still mid-way after the retries
+/// (None) from a stale placement or diverged log. Only the former needs recovery.
+pub async fn inspect_for_read_on<D: Dir>(
+    claimed: crate::ClaimedReadOnly<D>,
+    host: Option<&crate::Host>,
+    bucket: Arc<RoutedBucket>,
+    options: Options,
+    runtime: &Runtime,
+    cancel: Option<BoxFuture<'static, ()>>,
+) -> Result<Option<crate::InspectedMetadata>, Failure> {
     const MAX_INSPECT_RETRIES: usize = 8;
     let mut cancel = Cancel::new(cancel);
     let cell = claimed.cell();
@@ -1099,7 +1126,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
             ))
             .await?;
         cancel.check()?;
-        return Ok(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?);
+        return Ok(Some(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?));
     }
 
     for attempt in 0..MAX_INSPECT_RETRIES {
@@ -1116,7 +1143,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
             {
                 cancel.check()?;
                 return host_fs::blocking_async(|| {
-                    inspect_unborn_plan(&claimed, &unborn, &options)
+                    inspect_unborn_plan(&claimed, &unborn, &options).map(Some)
                 })
                 .await;
             }
@@ -1152,7 +1179,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
                 )?;
                 cancel.check()?;
                 return host_fs::blocking_async(|| {
-                    inspect_unborn_plan(&claimed, &unborn, &options)
+                    inspect_unborn_plan(&claimed, &unborn, &options).map(Some)
                 })
                 .await;
             }
@@ -1174,7 +1201,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
         // yet published its first state, `head::read` can join the new record to a late uncounted
         // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker
         // froze at N; board 16784, review 928 #5380). Wait briefly for the first state to land and
-        // retry, failing with `Stale` if the take stays mid-way.
+        // retry. A cold placement can leave the head here until a writer recovers it.
         if found.mid_take() {
             if attempt + 1 < MAX_INSPECT_RETRIES {
                 cancel
@@ -1183,6 +1210,8 @@ pub async fn inspect_cancellable_on<D: Dir>(
                         Ok::<(), Failure>(())
                     })
                     .await?;
+            } else {
+                return Ok(None);
             }
             continue;
         }
@@ -1229,7 +1258,9 @@ pub async fn inspect_cancellable_on<D: Dir>(
         cancel.check()?;
         let ring = if has_deks { ring } else { ring.for_version(cell) };
         return host_fs::blocking_async(|| {
-            claimed.inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded)
+            claimed
+                .inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded, true)
+                .map(Some)
         })
         .await;
     }
@@ -1914,6 +1945,15 @@ enum Waiting {
     For(Awaited, u64),
 }
 
+/// How much work a closing uploader may leave to its successor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseRequest {
+    /// The next writer can replay the local log.
+    Reopen,
+    /// Deletion can be cancelled. Finish uploading commits even if nobody reopens.
+    Delete,
+}
+
 #[derive(Default)]
 struct Progress {
     /// The last epoch whose acknowledgement the cell recorded on its disk, its write-ahead log let
@@ -1935,6 +1975,7 @@ struct Progress {
     /// Whether, stopping, it stops at once: uploading nothing more, its uploads in flight given up
     /// on, no checkpoint written ([`Uploader::cut_short`]).
     cut: bool,
+    skip_close_checkpoint: bool,
     /// The writer's taking of the cell's head, once it took it.
     taking: Option<Taking>,
     /// The epoch of the cell's last commit the bucket held as its writer took it: uploaded, though
@@ -1952,6 +1993,20 @@ pub struct Versions {
     pub uploaded: Vec<bucket_cell::layout::Version>,
     /// Those its commits cut that the head names not yet, local, by their commits' numbers.
     pub local: Vec<(u64, bucket_cell::layout::NewVersion)>,
+}
+
+impl Versions {
+    /// Combines the versions the head names, `uploaded`, with those its commits cut that it names
+    /// not yet.
+    pub(crate) fn combine(
+        uploaded: Vec<bucket_cell::layout::Version>,
+        local: Vec<(u64, bucket_cell::layout::NewVersion)>,
+    ) -> Versions {
+        let local = (local.into_iter())
+            .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
+            .collect();
+        Versions { uploaded, local }
+    }
 }
 
 /// A writer's taking of its cell's head: with the fencing token it took it with, of the epoch,
@@ -2427,6 +2482,15 @@ impl<D: Dir> Uploader<D> {
         self.shared.writer().map(|writer| writer.storage())
     }
 
+    /// A take recovering an unfinished epoch cannot name its predecessor's versions
+    /// until the first state counts. Ordinary local listings never wait for this.
+    pub async fn recovered_versions(&self) -> Result<Versions, Failure> {
+        if let Some(writer) = self.shared.writer() {
+            writer.settle().await?;
+        }
+        Ok(self.versions())
+    }
+
     /// cladefs: the cell's versions (doc-18, TASK-476): those its cell's head names, uploaded,
     /// as its writer last swapped it, oldest first; then those its commits cut that the head names
     /// not yet, local, each by its commit's number, which [`Remote::uploaded`] waits for. None of a
@@ -2445,7 +2509,7 @@ impl<D: Dir> Uploader<D> {
             let local = self.cell().local_versions(before);
             let after = self.shared.head_acknowledged();
             if before == after {
-                return Self::combine_versions(uploaded, local);
+                return Versions::combine(uploaded, local);
             }
         }
     }
@@ -2466,19 +2530,7 @@ impl<D: Dir> Uploader<D> {
         if before != after {
             return None;
         }
-        Some((Self::combine_versions(uploaded, local), settled))
-    }
-
-    /// Combines the versions the head names, `uploaded`, with those its commits cut that it names
-    /// not yet.
-    fn combine_versions(
-        uploaded: Vec<bucket_cell::layout::Version>,
-        local: Vec<(u64, bucket_cell::layout::NewVersion)>,
-    ) -> Versions {
-        let local = (local.into_iter())
-            .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
-            .collect();
-        Versions { uploaded, local }
+        Some((Versions::combine(uploaded, local), settled))
     }
 
     /// cladefs: drops the versions `ids` names, uploaded or local: the head swapped to name them
@@ -2834,10 +2886,20 @@ impl<D: Dir> Uploader<D> {
     /// checkpoint. Its uploader gone, it does nothing. Stopping as dropping it does otherwise, it
     /// uploads all its cell made durable first, which takes as long as the bucket takes.
     pub fn cut_short(&self) -> impl Fn() + Send + Sync + 'static {
+        let hurry = self.hurry_close();
+        move || hurry(CloseRequest::Reopen)
+    }
+
+    /// Deletion needs no final checkpoint, but may still fail or lose its caller.
+    /// Only a reopening writer may interrupt the upload of durable commits.
+    pub fn hurry_close(&self) -> impl Fn(CloseRequest) + Send + Sync + 'static {
         let shared = Arc::downgrade(&self.shared);
-        move || {
+        move |request| {
             let Some(shared) = shared.upgrade() else { return };
-            shared.progress().cut = true;
+            match request {
+                CloseRequest::Reopen => shared.progress().cut = true,
+                CloseRequest::Delete => shared.progress().skip_close_checkpoint = true,
+            }
             shared.wake.notify_one();
         }
     }
@@ -5567,9 +5629,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
             // Its progress let go before `wal_drains`, which locks it.
-            let cut = self.progress().cut;
+            let (cut, skip) = {
+                let progress = self.progress();
+                (progress.cut, progress.skip_close_checkpoint)
+            };
             if cut || self.wal_drains() {
                 return Err(());
+            }
+            if skip {
+                // Continue clean shutdown, including detaching the durable volume.
+                return Ok(());
             }
             let drain_changed = async {
                 match wal_drain_rx.as_mut() {

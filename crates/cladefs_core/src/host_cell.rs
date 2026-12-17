@@ -156,7 +156,6 @@ pub struct State {
     ratchet: Arc<formats::Ratchet>,
     /// cladefs: shared per-host concurrency limiter across all routed buckets' mirror copies
     /// (board 15097, review 318 #1840).
-    loss_key: Arc<std::sync::OnceLock<extent_keys::Secret>>,
     mirror_limiter: bucket_cell::mirror::MirrorLimiter,
     /// cladefs: the host's stop, which every bucket it keeps hears (board 18482).
     stopping: bucket_cell::routed::Stopping,
@@ -166,10 +165,7 @@ impl State {
     /// All URLs opened by this host use the same operator configuration, and hear the host's
     /// stop (board 18482).
     pub fn routed(&self, bucket: RoutedBucket) -> RoutedBucket {
-        bucket
-            .with_mirror_limiter(self.mirror_limiter.clone())
-            .with_loss_key(self.loss_key.clone())
-            .with_stopping(self.stopping.clone())
+        bucket.with_mirror_limiter(self.mirror_limiter.clone()).with_stopping(self.stopping.clone())
     }
 
     pub fn new(ratchet: Arc<formats::Ratchet>) -> Self {
@@ -179,7 +175,6 @@ impl State {
             registered: std::sync::OnceLock::new(),
             versions_made: Mutex::new(BTreeMap::new()),
             ratchet,
-            loss_key: Default::default(),
             mirror_limiter: bucket_cell::mirror::MirrorLimiter::default(),
             stopping: bucket_cell::routed::Stopping::default(),
         }
@@ -1341,6 +1336,20 @@ pub async fn inspect_on(
     path: &Path,
     keeping: upload::Options,
 ) -> Result<local_cell::InspectedMetadata, Failure> {
+    inspect_with_bucket_on(host, path, keeping)
+        .await?
+        .map(|(meta, _)| meta)
+        .ok_or_else(|| bucket_cell::Error::Stale.into())
+}
+
+/// Keeps the bucket selected by the claimed directory alongside its metadata so a
+/// reader never resolves the directory a second time to decide where to pin.
+/// None means a take remains mid-way and requires recovery.
+pub async fn inspect_with_bucket_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+) -> Result<Option<(local_cell::InspectedMetadata, Arc<RoutedBucket>)>, Failure> {
     crate::caller::until_gone(closed_on(host, path)).await.ok_or(Failure::Cancelled)??;
     let claimed = host_fs::blocking_async(|| -> Result<_, Failure> {
         Ok(LocalCell::claim_read_only(host_dir_on(host, path)?)?)
@@ -1353,15 +1362,16 @@ pub async fn inspect_on(
         .ok_or(Failure::Cancelled)?
         .with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
-    upload::inspect_cancellable_on(
+    let meta = upload::inspect_for_read_on(
         claimed,
         Some(host.local()),
-        bucket,
+        bucket.clone(),
         keeping,
         &runtime,
         crate::caller::cancelled(),
     )
-    .await
+    .await?;
+    Ok(meta.map(|meta| (meta, bucket)))
 }
 
 /// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so

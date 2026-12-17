@@ -38,7 +38,6 @@ pub fn peer(host: u8) -> SocketAddr {
 pub struct Kept {
     /// Simulate an ephemeral first disk on a single or mixed storage host.
     pub scratch_first: bool,
-    pub loss_key: bool,
     /// Of how many hosts, 1 to it, all serving their peers and asking each other: every host given
     /// the same list, itself among them, so that each finds a part's owner the same.
     pub peers: Option<u8>,
@@ -53,20 +52,20 @@ pub struct Kept {
     /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
     /// so that they evict.
     pub cache_bytes: Option<u64>,
-    /// cladefs (board 16717): whether each host mounts a single shared POSIX WAL volume
-    /// (`[wal].dir`) at [`wal_dir`], separate from its local JBOD root so crashes and StatefulSet
-    /// PVC reattachment can be simulated independently.
+    /// cladefs (board 16717): whether each host mounts a shared durable volume
+    /// (`[disk].shared_volume_dir`) at [`wal_dir`], separate from its local JBOD root so crashes
+    /// and StatefulSet PVC reattachment can be simulated independently.
     pub wal: bool,
     /// cladefs (board 16996): additional `ReadWrite` JBOD disks (`disk-1..disk-N`) alongside
     /// `disk-0`, each under its own sibling directory (`<root>/disk0`, `<root>/disk1`, ...) so
-    /// per-disk WALs, single-disk `kill_disk`, and per-disk `stall_disk` faults are completely
+    /// per-disk volumes, single-disk `kill_disk`, and per-disk `stall_disk` faults are completely
     /// isolated from one another.
     pub extra_rw_disks: u8,
-    /// cladefs (board 16996): when `extra_rw_disks > 0` and `wal == false`, mount each disk's WAL
-    /// at a separate top-level PVC directory (`<root>/pvc{i}`) via `[[disks]].wal_dir` so per-disk
-    /// WAL PVCs can be detached and reattached independently across hosts.
+    /// cladefs (board 16996): when `extra_rw_disks > 0` and `wal == false`, mount each durable
+    /// disk at a separate top-level PVC directory (`<root>/pvc{i}`) so per-disk PVCs can be
+    /// detached and reattached independently across hosts.
     pub per_disk_wal_pvcs: bool,
-    /// Optional `[wal].detach_idle_secs` override for tests exercising idle detach while open.
+    /// Optional `[disk].detach_idle_secs` override for tests exercising idle detach while open.
     pub wal_detach_idle_secs: Option<u64>,
     /// Optional `[daemon].drain_mode` override (`Bucket` default, `Wal` for fast SIGTERM).
     pub drain_mode: cladefs_core::config::DrainMode,
@@ -82,7 +81,6 @@ impl Kept {
     /// Nothing more.
     pub const NONE: Self = Self {
         scratch_first: false,
-        loss_key: false,
         peers: None,
         part_cache: false,
         ephemeral: false,
@@ -97,30 +95,28 @@ impl Kept {
         ratchet: cladefs_core::config::RatchetPolicy::Manual,
     };
 
-    /// Host-shared POSIX WAL (`Fsync::Wal`, board 16717).
+    /// Durable volume (`Fsync::Wal`, board 16717).
     pub const fn wal() -> Self {
         Self { wal: true, ..Self::NONE }
     }
 
-    /// Multi-disk JBOD host (`1 + extra` independent `ReadWrite` disks, each with its own
-    /// `<disk>/wal`, board 16996).
+    /// Multi-disk JBOD host (`1 + extra` independent `ReadWrite` durable disks, board 16996).
     pub const fn multi_disk(extra: u8) -> Self {
         Self { extra_rw_disks: extra, ..Self::NONE }
     }
 
-    /// Multi-disk JBOD host with separate per-disk WAL PVC directories (`[[disks]].wal_dir`,
-    /// board 16996).
+    /// Multi-disk JBOD host with separate per-disk PVC directories (`<root>/pvc{i}`, board 16996).
     pub const fn multi_disk_pvc_wals(extra: u8) -> Self {
         Self { extra_rw_disks: extra, per_disk_wal_pvcs: true, ..Self::NONE }
     }
 
-    /// Multi-disk JBOD host forced onto a single shared `[wal].dir` (for comparing single-WAL vs
-    /// per-disk multi-WAL behavior on identical JBOD topologies).
+    /// Multi-disk JBOD host forced onto a single shared `[disk].shared_volume_dir` (for comparing
+    /// single-volume vs per-disk multi-volume behavior on identical JBOD topologies).
     pub const fn multi_disk_shared_wal(extra: u8) -> Self {
         Self { wal: true, extra_rw_disks: extra, ..Self::NONE }
     }
 
-    /// Overrides `[wal].detach_idle_secs` on booted hosts.
+    /// Overrides `[disk].detach_idle_secs` on booted hosts.
     pub const fn with_wal_detach_idle_secs(mut self, secs: u64) -> Self {
         self.wal_detach_idle_secs = Some(secs);
         self
@@ -278,11 +274,6 @@ async fn boot_daemon(
     let mut cfg = Config::default();
     cfg.daemon.vm_socket = Some(root.join("vms.sock"));
     cfg.daemon.token = Some(token);
-    if kept.loss_key {
-        let path = root.join("loss.key");
-        host_fs::may_block(|| host_fs::write(&path, [12u8; 32]).unwrap());
-        cfg.wal.loss_key_file = Some(path);
-    }
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
     cfg.daemon.drain_mode = kept.drain_mode;
@@ -306,7 +297,6 @@ async fn boot_daemon(
                 dirty_budget: None,
                 placement: PlacementSpec::ReadWrite,
                 durable: !kept.scratch_first || idx != 0,
-                wal_dir: None,
             });
         }
     } else {
@@ -323,7 +313,6 @@ async fn boot_daemon(
             dirty_budget: None,
             placement: PlacementSpec::ReadWrite,
             durable: !kept.scratch_first,
-            wal_dir: None,
         });
         for shard in 1..=kept.more_shards {
             cfg.disks.push(DiskEntryConfig {
@@ -337,7 +326,6 @@ async fn boot_daemon(
                 // survive simulated `kill_disk` independently (board 15001, board 15027).
                 placement: PlacementSpec::Drain,
                 durable: true,
-                wal_dir: None,
             });
         }
     }
@@ -351,10 +339,10 @@ async fn boot_daemon(
         cfg.disk.ephemeral_journal = Some(root.join("ephemeral"));
     }
     if kept.wal && kept.extra_rw_disks > 0 {
-        cfg.wal.dir = Some(wal_dir(root));
+        cfg.disk.shared_volume_dir = Some(wal_dir(root));
     }
     if let Some(secs) = kept.wal_detach_idle_secs {
-        cfg.wal.detach_idle_secs = Some(secs);
+        cfg.disk.detach_idle_secs = Some(secs);
     }
     if let Some(peers) = peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
@@ -725,6 +713,130 @@ pub fn wal_dir(root: &Path) -> PathBuf {
     root.with_file_name(format!("{name}-wal"))
 }
 
+/// cladefs: a run's cuts of the simulated network, each counted by the fault windows that hold it.
+/// madsim keeps one set of clogged links and nodes, not who clogged them, so two windows cutting
+/// one link had the first to end mend it for the other: a shifting partition's mending let the VM
+/// manager's take land on a host a stale placement's episode had cut off from it, and the ask
+/// meant for the earlier placement deleted the latest (board 18667). Every window cuts through its
+/// run's `Cuts`, and what it cut is mended as its [`Cut`] drops, unless another window holds it.
+#[derive(Clone, Default)]
+pub struct Cuts(Arc<Mutex<Held>>);
+
+/// What a run's windows hold, and the heal's count, which ends every hold made before it.
+#[derive(Default)]
+struct Held {
+    clogs: std::collections::BTreeMap<Clog, usize>,
+    heals: u64,
+}
+
+/// One cut of madsim's network: a link, one way, or what comes into or goes out of a node.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Clog {
+    Link(madsim::task::NodeId, madsim::task::NodeId),
+    In(madsim::task::NodeId),
+    Out(madsim::task::NodeId),
+}
+
+impl Clog {
+    fn set(self, sim: &madsim::net::NetSim, clogged: bool) {
+        match (self, clogged) {
+            (Clog::Link(from, to), true) => sim.clog_link(from, to),
+            (Clog::Link(from, to), false) => sim.unclog_link(from, to),
+            (Clog::In(node), true) => sim.clog_node_in(node),
+            (Clog::In(node), false) => sim.unclog_node_in(node),
+            (Clog::Out(node), true) => sim.clog_node_out(node),
+            (Clog::Out(node), false) => sim.unclog_node_out(node),
+        }
+    }
+}
+
+/// A fault window's hold on its cuts ([`Cuts`]): each mended as it drops, unless another holds it,
+/// or a heal since mended them all.
+#[must_use = "a cut is mended as its hold drops"]
+pub struct Cut {
+    cuts: Cuts,
+    /// The network it cut, which it mends: its own, not the runtime current as it drops, which may
+    /// be none by then (review 1383).
+    sim: Arc<madsim::net::NetSim>,
+    clogs: Vec<Clog>,
+    heals: u64,
+}
+
+impl Cuts {
+    /// The link from `from` to `to` cut, one way.
+    pub fn link(&self, from: madsim::task::NodeId, to: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::Link(from, to)])
+    }
+
+    /// The links between `a` and `b` cut, both ways.
+    pub fn both_ways(&self, a: madsim::task::NodeId, b: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::Link(a, b), Clog::Link(b, a)])
+    }
+
+    /// Everything coming into `node` cut.
+    pub fn node_in(&self, node: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::In(node)])
+    }
+
+    /// Everything going out of `node` cut.
+    pub fn node_out(&self, node: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::Out(node)])
+    }
+
+    /// `node` cut off, both ways.
+    pub fn node(&self, node: madsim::task::NodeId) -> Cut {
+        self.cut(vec![Clog::In(node), Clog::Out(node)])
+    }
+
+    fn cut(&self, clogs: Vec<Clog>) -> Cut {
+        let sim = madsim::net::NetSim::current();
+        let mut held = self.0.lock().unwrap();
+        for &clog in &clogs {
+            let holds = held.clogs.entry(clog).or_insert(0);
+            if *holds == 0 {
+                clog.set(&sim, true);
+            }
+            *holds += 1;
+        }
+        Cut { cuts: self.clone(), sim, clogs, heals: held.heals }
+    }
+
+    /// The heal's: every cut of `nodes`' network mended, whoever holds it, and every hold made
+    /// before it ended, so that a window aborted at the heal mends nothing after it as it drops.
+    pub fn mend_all(&self, nodes: &[madsim::task::NodeId]) {
+        let sim = madsim::net::NetSim::current();
+        let mut held = self.0.lock().unwrap();
+        held.clogs.clear();
+        held.heals += 1;
+        for &node in nodes {
+            sim.unclog_node(node);
+            for &other in nodes {
+                sim.unclog_link(node, other);
+            }
+        }
+    }
+}
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        let mut held = self.cuts.0.lock().unwrap();
+        if held.heals != self.heals {
+            return;
+        }
+        for clog in std::mem::take(&mut self.clogs) {
+            let std::collections::btree_map::Entry::Occupied(mut holds) = held.clogs.entry(clog)
+            else {
+                unreachable!("a cut held is counted: {clog:?}");
+            };
+            *holds.get_mut() -= 1;
+            if *holds.get() == 0 {
+                holds.remove();
+                clog.set(&self.sim, false);
+            }
+        }
+    }
+}
+
 /// How often the bucket lets a waiting request go ([`bucket_cell::faults::Seeded::schedule`]).
 pub const SCHEDULED_EVERY: Duration = Duration::from_micros(200);
 
@@ -783,4 +895,39 @@ pub fn seeded_bucket(
     let backend = bucket_cell::faults::SeededBackend(seeded.clone());
     let bucket = ObjectBucket::new(Arc::new(backend), "").rewriting_every(every);
     (Arc::new(bucket.unrouted()), seeded.gate())
+}
+
+/// Board 18667: [`Cuts`] are counted: of two windows cutting one link, the first to end mends it
+/// not, the last does; and a heal mends every cut, a hold from before it mending nothing after.
+#[madsim::test]
+async fn cuts_held_by_two_windows_mend_as_the_last_ends() {
+    let handle = madsim::runtime::Handle::current();
+    let from = handle.create_node().name("from").ip("10.9.0.1".parse().unwrap()).build();
+    let to = handle.create_node().name("to").ip("10.9.0.2".parse().unwrap()).build();
+    let at: SocketAddr = "10.9.0.2:7".parse().unwrap();
+    to.spawn(async move {
+        let listener = madsim::net::TcpListener::bind(at).await.unwrap();
+        loop {
+            drop(listener.accept().await.unwrap());
+        }
+    });
+    madsim::time::sleep(Duration::from_millis(10)).await;
+    let reaches = || from.spawn(async move { madsim::net::TcpStream::connect(at).await.is_ok() });
+    let cuts = Cuts::default();
+    assert!(reaches().await.unwrap(), "the link whole at first");
+    let first = cuts.link(from.id(), to.id());
+    let second = cuts.link(from.id(), to.id());
+    assert!(!reaches().await.unwrap(), "the link cut");
+    drop(first);
+    assert!(!reaches().await.unwrap(), "the first window's end mended the second's cut");
+    drop(second);
+    assert!(reaches().await.unwrap(), "the last window's end left the link cut");
+    let before = cuts.link(from.id(), to.id());
+    cuts.mend_all(&[from.id(), to.id()]);
+    assert!(reaches().await.unwrap(), "the heal left the link cut");
+    let after = cuts.link(from.id(), to.id());
+    drop(before);
+    assert!(!reaches().await.unwrap(), "a hold from before the heal mended a cut made after it");
+    drop(after);
+    assert!(reaches().await.unwrap(), "the hold made after the heal left the link cut");
 }

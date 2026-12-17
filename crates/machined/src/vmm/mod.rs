@@ -32,9 +32,11 @@ mod hvf;
 #[cfg(target_os = "linux")]
 pub(crate) mod jail;
 #[cfg(target_os = "linux")]
-mod kvm_mmu;
+pub(crate) mod kvm_mmu;
 #[cfg(target_os = "linux")]
 mod net_linux;
+#[cfg(target_os = "linux")]
+mod vsock_bridge;
 
 /// Maps a `libcladefs::Errno` to the corresponding gRPC [`Status`] without conflating distinct
 /// failure causes (e.g. host memory pressure `ENOMEM` vs disk I/O `EIO`).

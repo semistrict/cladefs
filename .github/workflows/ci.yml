@@ -17,7 +17,7 @@
 # - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
 #   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `shuttle`, and fast
-#   `scripts` (no submodules, no rustup, no redundant firecracker-lock, Coccinelle only when
+#   `scripts` (only unkernel, no rustup, no redundant firecracker-lock, Coccinelle only when
 #   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
 #   on PRs.
 # - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
@@ -223,12 +223,11 @@ jobs:
         uses: ./.github/actions/bazel
         with:
           cache-key: ${{ matrix.cache_key }}
-      - name: Test wasm2c file barriers
+      - name: Test wasm2c file barriers and source bundle
         if: matrix.parts == 'scripts'
         run: |
-          git submodule update --init --depth 1 gpl/rekernel
-          git -C gpl/rekernel submodule update --init --depth 1 unkernel
-          bazel test //gpl:fd_disk_test
+          git submodule update --init --depth 1 gpl/unkernel
+          bazel test //gpl:fd_disk_test //gpl:bundle_source_test
       # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
       # fetch. Cache Go modules explicitly via actions/cache (works on both GHA and Hotbed CI).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -297,8 +296,7 @@ jobs:
       - name: Test wasm2c file barriers on macOS
         if: matrix.parts == 'workspace'
         run: |
-          git submodule update --init --depth 1 gpl/rekernel
-          git -C gpl/rekernel submodule update --init --depth 1 unkernel
+          git submodule update --init --depth 1 gpl/unkernel
           bazel test //gpl:fd_disk_test
       # cladefs: the files a daemon may keep open, as a host's (board 13850): macOS lets a process
       # keep 10,240 (kern.maxfilesperproc), which serves 38 VM processes' connections, fewer than
@@ -501,12 +499,12 @@ jobs:
       - name: scripts/firecracker-series-check.sh
         run: scripts/firecracker-series-check.sh
 
-  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined) for both
+  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined, Firecracker) for both
   # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)
   # with mimalloc so one binary per architecture runs across Ubuntu, Debian, and Fedora Asahi
   # (16 KiB pages) with zero glibc version coupling. Both targets cross-compile on ubuntu-24.04
   # (amd64) so CI never blocks on the single arm64 runner or maintains a separate arm64 Bazel
-  # repo cache; the arm64 binary is smoke-tested under qemu-aarch64-static.
+  # repo cache; arm64 cladefsctl and Firecracker are smoke-tested under qemu-aarch64-static.
   # Runs on full runs: push to main, workflow_dispatch, nightly (skipped on PRs to save ~21
   # runner-min/PR).
   musl-release:
@@ -526,7 +524,7 @@ jobs:
             smoke_runner: ""
           - target: aarch64-unknown-linux-musl
             bazel_config: musl-aarch64
-            packages: qemu-user-static
+            packages: qemu-user-static linux-libc-dev-arm64-cross
             elf_machine: AArch64
             smoke_runner: qemu-aarch64-static
     steps:
@@ -534,34 +532,14 @@ jobs:
         with:
           submodules: true
       - name: Install build and verification tools
-        if: matrix.packages != ''
         uses: ./.github/actions/apt-install
         with:
-          packages: ${{ matrix.packages }}
+          packages: clang libclang-dev binutils libseccomp-dev ${{ matrix.packages }}
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
           cache-key: musl-release-${{ matrix.target }}
       - name: Build and verify static musl binaries
-        run: |
-          source scripts/lib/musl.sh
-          bazel build --config="${{ matrix.bazel_config }}" //:release_bins
-          bins=()
-          for target in //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //crates/bucket_cell:cladefs-gc //crates/machined:machined; do
-            bin="$(bazel cquery --config="${{ matrix.bazel_config }}" --output=files "$target" 2>/dev/null | head -n 1)"
-            [[ -x $bin ]] || { echo "missing binary for $target ($bin)" >&2; exit 1; }
-            bins+=("$bin")
-          done
-          musl_verify_static --require-debug-line "${bins[@]}"
-          for bin in "${bins[@]}"; do
-            readelf -h "$bin" | grep "Machine:.*${{ matrix.elf_machine }}" > /dev/null || {
-              echo "unexpected ELF machine for $bin (expected ${{ matrix.elf_machine }})" >&2
-              readelf -h "$bin" >&2
-              exit 1
-            }
-          done
-          if [[ -n "${{ matrix.smoke_runner }}" ]]; then
-            "${{ matrix.smoke_runner }}" "${bins[1]}" --version
-          else
-            "${bins[1]}" --version
-          fi
+        run: >-
+          bash scripts/release-musl.sh "${{ matrix.bazel_config }}"
+          "${{ matrix.elf_machine }}" "${{ matrix.smoke_runner }}"
