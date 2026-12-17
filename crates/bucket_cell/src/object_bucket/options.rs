@@ -880,7 +880,23 @@ pub(super) fn cloud<V: AsRef<str>>(
             (backend, Some(no_retry), pages, Clock::Served(served), FileCreate::Standard)
         }
         Scheme::MicrosoftAzure => {
-            let azure = configured!(object_store::azure::MicrosoftAzureBuilder).build()?;
+            let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
+            let use_emulator = is_truthy_config(
+                builder
+                    .get_config_value(&object_store::azure::AzureConfigKey::UseEmulator)
+                    .as_deref(),
+            );
+            // `object_store` takes an unreadable value for an absent one.
+            if use_emulator
+                && let Err(err @ std::env::VarError::NotUnicode(_)) =
+                    std::env::var("AZURITE_BLOB_STORAGE_URL")
+            {
+                return Err(object_store::Error::Generic {
+                    store: "cladefs",
+                    source: format!("AZURITE_BLOB_STORAGE_URL: {err}").into(),
+                });
+            }
+            let azure = builder.build()?;
             let (backend, pages) = paged(azure);
             let no_retry: Arc<dyn ObjectStore> = Arc::new(
                 configured!(object_store::azure::MicrosoftAzureBuilder)
