@@ -164,10 +164,8 @@ pub async fn migrate_bucket(bucket: &impl Bucket, options: Options) -> Result<Re
     };
 
     // 2. Bucket-root metadata (`identity`, `buckets`, `objectid/*`).
-    report.identity_migrated =
-        migrate_identity(bucket, target_format, options.dry_run).await?;
-    report.buckets_migrated =
-        migrate_registry(bucket, target_format, options.dry_run).await?;
+    report.identity_migrated = migrate_identity(bucket, target_format, options.dry_run).await?;
+    report.buckets_migrated = migrate_registry(bucket, target_format, options.dry_run).await?;
 
     let objectid_metas = bucket::list(bucket, layout::OBJECTIDS).await?;
     let objectid_results: Vec<bool> = stream::iter(objectid_metas)
@@ -184,10 +182,7 @@ pub async fn migrate_bucket(bucket: &impl Bucket, options: Options) -> Result<Re
     }
 
     // 3. Stream every cell under `tenants/` and migrate its head + small metadata objects.
-    let cells: Vec<CellId> = cell::listed(bucket)
-        .map_err(Error::from)
-        .try_collect()
-        .await?;
+    let cells: Vec<CellId> = cell::listed(bucket).map_err(Error::from).try_collect().await?;
     let mut results = stream::iter(cells)
         .map(|cell| migrate_cell(bucket, cell, storage_to, target_format, options.dry_run))
         .buffer_unordered(concurrency);
@@ -538,7 +533,8 @@ async fn migrate_refs(
                         report.references_migrated += 1;
                         break;
                     }
-                    let bytes = layout::encode(&Reference::of_format(reference.owner, target_format));
+                    let bytes =
+                        layout::encode(&Reference::of_format(reference.owner, target_format));
                     Reference::decode(&bytes)?;
                     match bucket::update(bucket, &meta.key, bytes, &object.meta.version).await? {
                         Updated::Updated(_) => {
@@ -617,7 +613,8 @@ async fn migrate_mirrors(
             let mirror = Mirror::decode(&object.bytes)?;
             // Check raw on-disk header (not `mirror.format`): `Mirror::decode` normalizes v31..=33
             // 4-byte markers to `FORMAT.current`.
-            if states::format_of(&object.bytes).is_some_and(|fmt| fmt >= layout::FORMAT_STORAGE_V6) {
+            if states::format_of(&object.bytes).is_some_and(|fmt| fmt >= layout::FORMAT_STORAGE_V6)
+            {
                 report.metadata_already_39 += 1;
                 break;
             }
@@ -655,9 +652,8 @@ mod tests {
         block_on(async {
             let store = Arc::new(object_store::memory::InMemory::new());
             // Start as a storage-3 bucket (layout 37), like `hotbed-cladefs`.
-            let old_bucket = Arc::new(
-                ObjectBucket::new(store.clone(), "").with_ratchet(ratchet_at(3)),
-            );
+            let old_bucket =
+                Arc::new(ObjectBucket::new(store.clone(), "").with_ratchet(ratchet_at(3)));
             gates::spread(
                 formats::Gates { storage: 3, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS },
                 &*old_bucket,
@@ -702,13 +698,9 @@ mod tests {
             // Seed pre-39 ref, retired, v31 4-byte mirror, and format-31 collector lease.
             let child = layout::test_cell(11);
             let ref_key = layout::reference(live_cell, 0, child);
-            bucket::create(
-                &*old_bucket,
-                &ref_key,
-                layout::encode(&Reference::of_format(55, 31)),
-            )
-            .await
-            .unwrap();
+            bucket::create(&*old_bucket, &ref_key, layout::encode(&Reference::of_format(55, 31)))
+                .await
+                .unwrap();
             let ret_key = layout::retired(live_cell, 0, layout::test_cell(12));
             bucket::create(&*old_bucket, &ret_key, layout::encode(&Retired::of_format(31)))
                 .await
@@ -800,16 +792,20 @@ mod tests {
 
             // Verify every migrated metadata object now has format == target_format (>= 39).
             let expected_fmt = layout::format_for_storage(formats::gates::CURRENT_STORAGE);
-            assert_eq!(identity::get(&*migrator_bucket).await.unwrap().unwrap().format, expected_fmt);
+            assert_eq!(
+                identity::get(&*migrator_bucket).await.unwrap().unwrap().format,
+                expected_fmt
+            );
             assert_eq!(
                 identity::registry(&*migrator_bucket).await.unwrap().unwrap().format,
                 expected_fmt
             );
-            let block_raw = bucket::get(&*migrator_bucket, &layout::objectid_block(1))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(objectid::BlockTaker::decode(&block_raw.bytes).unwrap().format, expected_fmt);
+            let block_raw =
+                bucket::get(&*migrator_bucket, &layout::objectid_block(1)).await.unwrap().unwrap();
+            assert_eq!(
+                objectid::BlockTaker::decode(&block_raw.bytes).unwrap().format,
+                expected_fmt
+            );
             for c in [live_cell, unclaimed_cell, deleted_cell] {
                 let raw = bucket::get(&*migrator_bucket, &layout::head(c)).await.unwrap().unwrap();
                 assert_eq!(states::format_of(&raw.bytes), Some(expected_fmt));
