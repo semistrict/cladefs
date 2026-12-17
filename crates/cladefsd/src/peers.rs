@@ -1705,6 +1705,22 @@ impl proto::peer_server::Peer for Server {
         Ok(Response::new(crate::cas::peer::serve_put_action(&cas, request)?))
     }
 
+    async fn read_guest_ram(
+        &self,
+        request: Request<proto::ReadGuestRamRequest>,
+    ) -> Result<Response<proto::ReadGuestRamResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        {
+            self.daemon.memory_backends.read_ram(req).await.map(Response::new)
+        }
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        Err(Status::unimplemented("requires Linux userfaultfd"))
+    }
+
     async fn migrate_prepare(
         &self,
         request: Request<proto::MigratePrepareRequest>,

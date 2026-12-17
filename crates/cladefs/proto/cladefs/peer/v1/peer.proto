@@ -32,6 +32,10 @@ syntax = "proto3";
 package cladefs.peer.v1;
 
 service Peer {
+  // Read a paused guest RAM range. The initial zero-length request checks the
+  // entire guest layout and binds one receiver before any vCPU can run.
+  rpc ReadGuestRam(ReadGuestRamRequest) returns (ReadGuestRamResponse);
+
   // The stored bytes of a part of an object of the bucket: from this host's memory or part cache,
   // or fetched from the bucket once, however many hosts ask at once, and kept. NOT_FOUND if this
   // host has no such part: the object gone, or holding no part of that number. INVALID_ARGUMENT
@@ -453,3 +457,23 @@ message CasPutActionRequest {
 
 // An action's result kept.
 message CasPutActionResponse {}
+
+message RamRegion {
+  uint64 offset = 1;
+  uint64 size = 2;
+  optional uint64 guest_phys_addr = 3;
+}
+
+message ReadGuestRamRequest {
+  bytes transfer = 1;
+  bytes receiver = 2;
+  string site = 3;
+  uint64 tenant = 4;
+  repeated RamRegion layout = 5;
+  uint64 offset = 6;
+  uint32 length = 7;
+}
+
+message ReadGuestRamResponse {
+  bytes data = 1;
+}

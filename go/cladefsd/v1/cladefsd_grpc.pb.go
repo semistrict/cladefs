@@ -100,6 +100,10 @@ const (
 	Cladefsd_ForkCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/ForkCell"
 	Cladefsd_WarmVersion_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/WarmVersion"
 	Cladefsd_ServeMemory_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/ServeMemory"
+	Cladefsd_StartMemoryPostCopy_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/StartMemoryPostCopy"
+	Cladefsd_ServePostCopyMemory_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/ServePostCopyMemory"
+	Cladefsd_WaitMemoryPostCopy_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/WaitMemoryPostCopy"
+	Cladefsd_EndMemoryPostCopy_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/EndMemoryPostCopy"
 	Cladefsd_DeleteCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
 	Cladefsd_DropCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/DropCell"
 	Cladefsd_ResizeCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/ResizeCell"
@@ -195,6 +199,18 @@ type CladefsdClient interface {
 	// other than the default must be one of the daemon's now, granted (PERMISSION_DENIED, EPERM,
 	// otherwise). ENOTSUP outside Linux.
 	ServeMemory(ctx context.Context, in *ServeMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error)
+	// Export the RAM of one paused Linux Mappings VM after a post_copy snapshot.
+	// Keep the VM paused and alive until WaitMemoryPostCopy succeeds on the target.
+	// These calls transfer volatile RAM only. They do not transfer disk ownership.
+	StartMemoryPostCopy(ctx context.Context, in *StartMemoryPostCopyRequest, opts ...grpc.CallOption) (*StartMemoryPostCopyResponse, error)
+	// Listen for the restored VM on a fresh memory cell. A dedicated RPC prevents
+	// an older daemon from silently serving an empty cell in place of the source.
+	ServePostCopyMemory(ctx context.Context, in *ServePostCopyMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error)
+	// Wait for the receiving VM to own every page. A disconnect fails the wait.
+	WaitMemoryPostCopy(ctx context.Context, in *WaitMemoryPostCopyRequest, opts ...grpc.CallOption) (*WaitMemoryPostCopyResponse, error)
+	// Revoke source access after completion or before resuming an aborted source.
+	// On abort, stop the target first. Never resume both VMs.
+	EndMemoryPostCopy(ctx context.Context, in *EndMemoryPostCopyRequest, opts ...grpc.CallOption) (*EndMemoryPostCopyResponse, error)
 	// Deletes a cell, or a fork, and its branch in the daemon's bucket: its data goes but for what
 	// other cells share of it, which stays until the last of them goes. What was forked from it
 	// lives on.
@@ -566,6 +582,46 @@ func (c *cladefsdClient) ServeMemory(ctx context.Context, in *ServeMemoryRequest
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ServeMemoryResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_ServeMemory_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) StartMemoryPostCopy(ctx context.Context, in *StartMemoryPostCopyRequest, opts ...grpc.CallOption) (*StartMemoryPostCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartMemoryPostCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_StartMemoryPostCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) ServePostCopyMemory(ctx context.Context, in *ServePostCopyMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ServeMemoryResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_ServePostCopyMemory_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) WaitMemoryPostCopy(ctx context.Context, in *WaitMemoryPostCopyRequest, opts ...grpc.CallOption) (*WaitMemoryPostCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(WaitMemoryPostCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_WaitMemoryPostCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) EndMemoryPostCopy(ctx context.Context, in *EndMemoryPostCopyRequest, opts ...grpc.CallOption) (*EndMemoryPostCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EndMemoryPostCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_EndMemoryPostCopy_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1136,6 +1192,18 @@ type CladefsdServer interface {
 	// other than the default must be one of the daemon's now, granted (PERMISSION_DENIED, EPERM,
 	// otherwise). ENOTSUP outside Linux.
 	ServeMemory(context.Context, *ServeMemoryRequest) (*ServeMemoryResponse, error)
+	// Export the RAM of one paused Linux Mappings VM after a post_copy snapshot.
+	// Keep the VM paused and alive until WaitMemoryPostCopy succeeds on the target.
+	// These calls transfer volatile RAM only. They do not transfer disk ownership.
+	StartMemoryPostCopy(context.Context, *StartMemoryPostCopyRequest) (*StartMemoryPostCopyResponse, error)
+	// Listen for the restored VM on a fresh memory cell. A dedicated RPC prevents
+	// an older daemon from silently serving an empty cell in place of the source.
+	ServePostCopyMemory(context.Context, *ServePostCopyMemoryRequest) (*ServeMemoryResponse, error)
+	// Wait for the receiving VM to own every page. A disconnect fails the wait.
+	WaitMemoryPostCopy(context.Context, *WaitMemoryPostCopyRequest) (*WaitMemoryPostCopyResponse, error)
+	// Revoke source access after completion or before resuming an aborted source.
+	// On abort, stop the target first. Never resume both VMs.
+	EndMemoryPostCopy(context.Context, *EndMemoryPostCopyRequest) (*EndMemoryPostCopyResponse, error)
 	// Deletes a cell, or a fork, and its branch in the daemon's bucket: its data goes but for what
 	// other cells share of it, which stays until the last of them goes. What was forked from it
 	// lives on.
@@ -1471,6 +1539,18 @@ func (UnimplementedCladefsdServer) WarmVersion(context.Context, *WarmVersionRequ
 func (UnimplementedCladefsdServer) ServeMemory(context.Context, *ServeMemoryRequest) (*ServeMemoryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ServeMemory not implemented")
 }
+func (UnimplementedCladefsdServer) StartMemoryPostCopy(context.Context, *StartMemoryPostCopyRequest) (*StartMemoryPostCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartMemoryPostCopy not implemented")
+}
+func (UnimplementedCladefsdServer) ServePostCopyMemory(context.Context, *ServePostCopyMemoryRequest) (*ServeMemoryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ServePostCopyMemory not implemented")
+}
+func (UnimplementedCladefsdServer) WaitMemoryPostCopy(context.Context, *WaitMemoryPostCopyRequest) (*WaitMemoryPostCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method WaitMemoryPostCopy not implemented")
+}
+func (UnimplementedCladefsdServer) EndMemoryPostCopy(context.Context, *EndMemoryPostCopyRequest) (*EndMemoryPostCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EndMemoryPostCopy not implemented")
+}
 func (UnimplementedCladefsdServer) DeleteCell(context.Context, *DeleteCellRequest) (*DeleteCellResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteCell not implemented")
 }
@@ -1752,6 +1832,78 @@ func _Cladefsd_ServeMemory_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).ServeMemory(ctx, req.(*ServeMemoryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_StartMemoryPostCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartMemoryPostCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).StartMemoryPostCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_StartMemoryPostCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).StartMemoryPostCopy(ctx, req.(*StartMemoryPostCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_ServePostCopyMemory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ServePostCopyMemoryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).ServePostCopyMemory(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_ServePostCopyMemory_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).ServePostCopyMemory(ctx, req.(*ServePostCopyMemoryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_WaitMemoryPostCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WaitMemoryPostCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).WaitMemoryPostCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_WaitMemoryPostCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).WaitMemoryPostCopy(ctx, req.(*WaitMemoryPostCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_EndMemoryPostCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EndMemoryPostCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).EndMemoryPostCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_EndMemoryPostCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).EndMemoryPostCopy(ctx, req.(*EndMemoryPostCopyRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2711,6 +2863,22 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ServeMemory",
 			Handler:    _Cladefsd_ServeMemory_Handler,
+		},
+		{
+			MethodName: "StartMemoryPostCopy",
+			Handler:    _Cladefsd_StartMemoryPostCopy_Handler,
+		},
+		{
+			MethodName: "ServePostCopyMemory",
+			Handler:    _Cladefsd_ServePostCopyMemory_Handler,
+		},
+		{
+			MethodName: "WaitMemoryPostCopy",
+			Handler:    _Cladefsd_WaitMemoryPostCopy_Handler,
+		},
+		{
+			MethodName: "EndMemoryPostCopy",
+			Handler:    _Cladefsd_EndMemoryPostCopy_Handler,
 		},
 		{
 			MethodName: "DeleteCell",

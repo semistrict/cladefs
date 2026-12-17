@@ -1030,6 +1030,7 @@ struct MemoryServed {
     connect_deadline: Option<std::time::Duration>,
     persist_deadline: Option<std::time::Duration>,
     diff_files: Vec<PathBuf>,
+    source: Option<(String, Vec<u8>)>,
 }
 
 /// Handle to an active `ServeMemory` listener/session started by [`Daemon::serve_memory_cell`].
@@ -1152,13 +1153,14 @@ async fn serve_memory_handle_with_limits(
     // It serves until the VM process goes, and says how that went.
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listening = crate::memory_backend::Listening { listener, socket };
-    let handle = crate::memory_backend::serve_with_diffs_cancellable(
+    let handle = crate::memory_backend::serve_from(
         listening,
         owner,
         embedded,
         limits,
         diffs,
         Some(Arc::clone(&cancel)),
+        served.source,
     );
     Ok(ServedMemory { cancel, handle: Some(handle) })
 }
@@ -1229,6 +1231,43 @@ struct Control {
 }
 
 impl Control {
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    async fn memory_key(&self, tenant: u64, cell: u64) -> Result<PathBuf, Status> {
+        let (_, path) = self.resolve_cell(tenant, cell).await?;
+        cells::blocking(move || Ok(cells::cell_dir_key(&path))).await.map_err(status)
+    }
+
+    async fn listen_for_memory(
+        &self,
+        request: ServeMemoryRequest,
+        source: Option<(String, Vec<u8>)>,
+    ) -> Result<Response<ServeMemoryResponse>, Status> {
+        let ServeMemoryRequest {
+            tenant,
+            cell,
+            socket,
+            persist_deadline_ms,
+            uid,
+            gid,
+            connect_deadline_ms,
+            diff_files,
+        } = request;
+        let socket = input_path(socket)?;
+        let diff_files: Vec<PathBuf> =
+            diff_files.into_iter().map(input_path).collect::<Result<_, _>>()?;
+        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        let millis = |ms: u64| Some(ms).filter(|&ms| ms > 0).map(std::time::Duration::from_millis);
+        let served = MemoryServed {
+            socket,
+            owner: (uid, gid),
+            connect_deadline: millis(connect_deadline_ms),
+            persist_deadline: millis(persist_deadline_ms),
+            diff_files,
+            source,
+        };
+        reply(serve_memory(&self.daemon, tenant, &cell_dir, served).await)
+    }
+
     /// Formats `errno` as a gRPC `Status`, preserving the missing bucket number when `ENOENT` came
     /// from an unrecorded routed bucket (board 14543).
     async fn status_for_cell(
@@ -1601,6 +1640,7 @@ impl Daemon {
             connect_deadline: None,
             persist_deadline: None,
             diff_files: Vec::new(),
+            source: None,
         };
         serve_memory_handle(self, cell.tenant, &cell_dir, served).await
     }
@@ -1632,6 +1672,7 @@ impl Daemon {
             connect_deadline: None,
             persist_deadline: None,
             diff_files: Vec::new(),
+            source: None,
         };
         serve_memory_handle_with_limits(self, cell.tenant, &cell_dir, served, limits).await
     }
@@ -2462,29 +2503,78 @@ impl Cladefsd for Control {
         &self,
         request: Request<ServeMemoryRequest>,
     ) -> Result<Response<ServeMemoryResponse>, Status> {
-        let ServeMemoryRequest {
-            tenant,
-            cell,
-            socket,
-            persist_deadline_ms,
-            uid,
-            gid,
-            connect_deadline_ms,
-            diff_files,
-        } = request.into_inner();
-        let socket = input_path(socket)?;
-        let diff_files: Vec<PathBuf> =
-            diff_files.into_iter().map(input_path).collect::<Result<_, _>>()?;
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let millis = |ms: u64| Some(ms).filter(|&ms| ms > 0).map(std::time::Duration::from_millis);
-        let served = MemoryServed {
-            socket,
-            owner: (uid, gid),
-            connect_deadline: millis(connect_deadline_ms),
-            persist_deadline: millis(persist_deadline_ms),
-            diff_files,
-        };
-        reply(serve_memory(&self.daemon, tenant, &cell_dir, served).await)
+        self.listen_for_memory(request.into_inner(), None).await
+    }
+
+    async fn start_memory_post_copy(
+        &self,
+        request: Request<StartMemoryPostCopyRequest>,
+    ) -> Result<Response<StartMemoryPostCopyResponse>, Status> {
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        {
+            let req = request.into_inner();
+            crate::peers::check_on(&self.daemon, &[]).map_err(status)?;
+            let path = self.memory_key(req.tenant, req.cell).await?;
+            let transfer = self.daemon.memory_backends.start_copy(&path).map_err(status)?;
+            Ok(Response::new(StartMemoryPostCopyResponse { transfer }))
+        }
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        {
+            drop(request);
+            Err(status(Errno::ENOTSUP))
+        }
+    }
+
+    async fn serve_post_copy_memory(
+        &self,
+        request: Request<ServePostCopyMemoryRequest>,
+    ) -> Result<Response<ServeMemoryResponse>, Status> {
+        if !cfg!(all(target_os = "linux", not(madsim))) {
+            return Err(status(Errno::ENOTSUP));
+        }
+        let req = request.into_inner();
+        let target = req.target.ok_or_else(|| status(Errno::EINVAL))?;
+        if !target.diff_files.is_empty() || req.transfer.len() != 32 {
+            return Err(status(Errno::EINVAL));
+        }
+        crate::peers::check_on(&self.daemon, std::slice::from_ref(&req.peer)).map_err(status)?;
+        self.listen_for_memory(target, Some((req.peer, req.transfer))).await
+    }
+
+    async fn wait_memory_post_copy(
+        &self,
+        request: Request<WaitMemoryPostCopyRequest>,
+    ) -> Result<Response<WaitMemoryPostCopyResponse>, Status> {
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        {
+            let req = request.into_inner();
+            let path = self.memory_key(req.tenant, req.cell).await?;
+            self.daemon.memory_backends.wait_copy(&path, &req.transfer).await.map_err(status)?;
+            Ok(Response::new(WaitMemoryPostCopyResponse {}))
+        }
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        {
+            drop(request);
+            Err(status(Errno::ENOTSUP))
+        }
+    }
+
+    async fn end_memory_post_copy(
+        &self,
+        request: Request<EndMemoryPostCopyRequest>,
+    ) -> Result<Response<EndMemoryPostCopyResponse>, Status> {
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        {
+            let req = request.into_inner();
+            let path = self.memory_key(req.tenant, req.cell).await?;
+            self.daemon.memory_backends.end_copy(&path, &req.transfer).map_err(status)?;
+            Ok(Response::new(EndMemoryPostCopyResponse {}))
+        }
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        {
+            drop(request);
+            Err(status(Errno::ENOTSUP))
+        }
     }
 
     async fn delete_cell(

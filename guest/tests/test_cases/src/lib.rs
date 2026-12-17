@@ -275,7 +275,12 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new(
             "dax-disk-live-migration",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskLiveMigration),
+            Box::new(TestDaxDiskLiveMigration { post_copy: false }),
+        ),
+        TestCase::new(
+            "dax-disk-post-copy",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskLiveMigration { post_copy: true }),
         ),
         TestCase::new(
             "dax-disk-fio-powerloss-xfs",

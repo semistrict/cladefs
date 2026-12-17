@@ -117,6 +117,19 @@ service Cladefsd {
   // other than the default must be one of the daemon's now, granted (PERMISSION_DENIED, EPERM,
   // otherwise). ENOTSUP outside Linux.
   rpc ServeMemory(ServeMemoryRequest) returns (ServeMemoryResponse);
+
+  // Export the RAM of one paused Linux Mappings VM after a post_copy snapshot.
+  // Keep the VM paused and alive until WaitMemoryPostCopy succeeds on the target.
+  // These calls transfer volatile RAM only. They do not transfer disk ownership.
+  rpc StartMemoryPostCopy(StartMemoryPostCopyRequest) returns (StartMemoryPostCopyResponse);
+  // Listen for the restored VM on a fresh memory cell. A dedicated RPC prevents
+  // an older daemon from silently serving an empty cell in place of the source.
+  rpc ServePostCopyMemory(ServePostCopyMemoryRequest) returns (ServeMemoryResponse);
+  // Wait for the receiving VM to own every page. A disconnect fails the wait.
+  rpc WaitMemoryPostCopy(WaitMemoryPostCopyRequest) returns (WaitMemoryPostCopyResponse);
+  // Revoke source access after completion or before resuming an aborted source.
+  // On abort, stop the target first. Never resume both VMs.
+  rpc EndMemoryPostCopy(EndMemoryPostCopyRequest) returns (EndMemoryPostCopyResponse);
   // Deletes a cell, or a fork, and its branch in the daemon's bucket: its data goes but for what
   // other cells share of it, which stays until the last of them goes. What was forked from it
   // lives on.
@@ -1903,3 +1916,40 @@ message GetCellDiskUsageResponse {
   // Bytes charged against the disk allowance, including current reserves.
   uint64 charged_bytes = 1;
 }
+
+// The source memory cell currently served by ServeMemory.
+message StartMemoryPostCopyRequest {
+  uint64 tenant = 1;
+  uint64 cell = 2;
+}
+
+message StartMemoryPostCopyResponse {
+  // Private, short-lived capability for this serving of RAM. Keep out of logs.
+  bytes transfer = 1;
+}
+
+message ServePostCopyMemoryRequest {
+  // A fresh memory cell on the target, without diff files.
+  ServeMemoryRequest target = 1;
+  // Source peer address (HOST:PORT) in the same site.
+  string peer = 2;
+  bytes transfer = 3;
+}
+
+message WaitMemoryPostCopyRequest {
+  // The destination memory cell and the transfer it is receiving.
+  uint64 tenant = 1;
+  uint64 cell = 2;
+  bytes transfer = 3;
+}
+
+message WaitMemoryPostCopyResponse {}
+
+message EndMemoryPostCopyRequest {
+  // The source memory cell and the transfer to revoke.
+  uint64 tenant = 1;
+  uint64 cell = 2;
+  bytes transfer = 3;
+}
+
+message EndMemoryPostCopyResponse {}

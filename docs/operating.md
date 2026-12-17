@@ -1017,6 +1017,37 @@ hand-over):
    - To **abort** before step 4, reopen the released cell on the paused source VM with
      `PATCH /cladefs/{id}` `{"state": "Open"}` and resume (`PATCH /vm` `{"state": "Resumed"}`).
 
+### Transferring live RAM directly between Linux hosts
+
+With the post-copy Firecracker build and two Linux daemons in the same
+[peer site](#peer-networking-and-sites), you can replace the memory steps above.
+Disk and SQLite cells still require their own sync and fenced take. Allow time for
+those uploads when planning a drain. Use mTLS for guest data. Anyone able to
+observe an insecure peer connection can read RAM and the transfer ticket.
+
+1. Prepare a fresh, empty memory cell for the same tenant on the destination.
+   Skip the optional memory snapshot. Keep the source `ServeMemory` session open.
+2. Pause the source and send `PUT /snapshot/create` with
+   `{"snapshot_type":"Full","snapshot_path":"vm.state","for_migration":true,"post_copy":true}`.
+   Omit `mem_file_path`. This captures CPU and device state and leaves RAM in the
+   paused VM. Call `StartMemoryPostCopy(tenant, cell)` on its daemon. Treat the
+   returned ticket as a secret. Release the disks as above.
+3. Call `ServePostCopyMemory` on the destination with the new cell's
+   `ServeMemoryRequest`, the source peer address and the ticket. Omit diff files.
+   After taking the disks, load the state file with the new Mappings socket,
+   disk overrides and vsock override. Resume the destination. Leave the source paused.
+4. Call `WaitMemoryPostCopy` on the destination with its cell and the ticket.
+   Until it succeeds, missing pages depend on the paused source. A lost source or
+   prolonged peer outage can lose the running VM. A failed wait never authorizes
+   resuming the old VM after cutover. Once the wait succeeds, call
+   `EndMemoryPostCopy` on the source with its cell and the ticket, then stop it.
+   The transferred pages remain volatile. Only an explicit memory save persists them.
+
+To abort **before taking any disk and before starting the destination**, discard
+the destination listener and cell, revoke the ticket with `EndMemoryPostCopy`,
+reopen the released disks and resume the source. Retry a busy revoke while the
+source remains paused. A new attempt needs a new ticket and a fresh target cell.
+
 ## Host and remote storage interfaces
 
 These interfaces serve different kinds of data. The former Fxfs file-tree mount and its
