@@ -260,10 +260,15 @@ fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries(
             let pin =
                 reader_pin::ReaderPin::acquire(&*bucket, writer.cell(), origin.at).await.unwrap();
             sim.advance(reader_pin::PIN_STALE + u64::from(expired));
+            // Pass 1 reaps an expired reader pin while preserving the origin (passPrefixes,
+            // board 18881); pass 2 then reclaims the origin's bytes once `<C>refs/<at>/` is empty.
             let report = compare(&bucket, &writer, VERSION).await;
-            assert_eq!(report.drop.unwrap().reclaimable_bytes > 0, expired);
+            assert_eq!(report.drop.unwrap().reclaimable_bytes, 0);
             assert_eq!(report.references.iter().any(|r| r.status == "expired"), expired);
             assert_eq!(!sim.keys().contains(&pin.key().to_owned()), expired);
+            let next =
+                bucket_cell::collector::collect_cell(&*bucket, writer.cell(), 82).await.unwrap();
+            assert_eq!(next.deleted_bytes > 0, expired);
         }
         let bucket = Arc::new(Direct(SimBucket::new()));
         let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
@@ -411,6 +416,7 @@ mod handoff {
     enum Transfer {
         Migrate,
         Promote,
+        MirrorPinToFork { child: CellId, run: u64 },
     }
 
     struct Pages {
@@ -424,15 +430,27 @@ mod handoff {
         async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
             let mut first = self.inner.list(prefix).await?;
             let o = self.origin;
-            let child = test_cell(4);
-            let old = layout::ephemeral_reference(o.parent, o.at, 42, child);
+            let (old, mirror_handoff) = match self.transfer {
+                Transfer::Migrate | Transfer::Promote => {
+                    (layout::ephemeral_reference(o.parent, o.at, 42, test_cell(4)), None)
+                }
+                Transfer::MirrorPinToFork { child, run } => {
+                    (layout::pin(o.parent, o.at, run), Some(child))
+                }
+            };
             if prefix == self.split && first.iter().any(|m| m.key == old) {
                 first.retain(|m| m.key != old);
                 match self.transfer {
                     Transfer::Migrate => {
-                        lifecycle::refer_ephemeral(&*self.inner, o, 41, child).await.unwrap();
+                        lifecycle::refer_ephemeral(&*self.inner, o, 41, test_cell(4))
+                            .await
+                            .unwrap();
+                        lifecycle::unrefer_ephemeral(&*self.inner, o, 42, test_cell(4))
+                            .await
+                            .unwrap();
                     }
                     Transfer::Promote => {
+                        let child = test_cell(4);
                         let keys = lifecycle::PromoteKeys {
                             owner: 99,
                             kek: None,
@@ -449,9 +467,20 @@ mod handoff {
                         )
                         .await
                         .unwrap();
+                        lifecycle::unrefer_ephemeral(&*self.inner, o, 42, child).await.unwrap();
+                    }
+                    Transfer::MirrorPinToFork { .. } => {
+                        let child = mirror_handoff.unwrap();
+                        let ref_key = layout::reference(o.parent, o.at, child);
+                        let format = layout::format_for_storage(self.inner.ratchet().storage());
+                        let bytes = layout::encode(&layout::Reference::of_format(1, format));
+                        self.inner
+                            .put(&ref_key, bytes::Bytes::from(bytes), PutMode::Create)
+                            .await
+                            .unwrap();
+                        self.inner.delete(&old).await.unwrap();
                     }
                 }
-                lifecycle::unrefer_ephemeral(&*self.inner, o, 42, child).await.unwrap();
                 first.extend(self.inner.list(prefix).await?.into_iter().filter(|m| m.key == old));
             }
             Ok(first)
@@ -518,7 +547,6 @@ mod handoff {
     }
 
     #[test]
-    #[ignore = "board 18881: collector::active_referenced flat-lists <C>refs/<at>/ and misses a migrating origin across pages"]
     fn stale_pin_relist_preserves_migrating_origin() {
         block_on(async {
             let pages = setup(true, Transfer::Migrate).await;
@@ -541,7 +569,6 @@ mod handoff {
     }
 
     #[test]
-    #[ignore = "board 18881: collector::active_referenced flat-lists <C>refs/<at>/ and misses a promoting origin across pages"]
     fn stale_pin_relist_preserves_promoting_origin() {
         block_on(async {
             let pages = setup(true, Transfer::Promote).await;
@@ -647,7 +674,6 @@ mod handoff {
     // and 42), a live migration 42 -> 41 across pages hides `child`, and abandon marks
     // `child`'s head deleted.
     #[test]
-    #[ignore = "board 18894: collector::abandon flat-lists <C>refs/<at>/ and misses a migrating ephemeral child across pages"]
     fn abandon_promotion_preserves_migrating_ephemeral_child() {
         block_on(async {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
@@ -687,6 +713,171 @@ mod handoff {
                 !head.deleted(),
                 "live migrated child {child}'s staged promotion head was abandoned"
             );
+        });
+    }
+
+    // Board 18894: collector::has_references flat-lists <child>/refs/<at>/ per delimiter prefix
+    // and ignores empty listings; a migrating or promoting ephemeral grandchild across pages hides
+    // itself, letting collect_copy retire the deleted child's mirror reference and delete the copy.
+    #[test]
+    fn has_references_preserves_migrating_and_promoting_grandchild() {
+        block_on(async {
+            for transfer in [Transfer::Migrate, Transfer::Promote] {
+                let sim =
+                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = Arc::new(Direct(sim.clone()));
+                let own = Arc::new(Direct(sim.at(2).own()));
+                let parent = test_cell((1 << 48) | 1);
+                let child = test_cell((2 << 48) | 2);
+                let grandchild = test_cell(4);
+                let (_, origin_p) = image(&bucket, parent, &[VERSION]).await;
+                testing::fork_version(&*bucket, child, VERSION, origin_p, 17).await.unwrap();
+                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin_p.at)
+                    .await
+                    .unwrap();
+                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
+                let child_writer = Writer::open(bucket.clone(), child, 22, 2).await.unwrap();
+                let at_c = testing::versioned_by(&child_writer, Vec::new(), 12).await;
+                child_writer.state_now().await.unwrap();
+                let origin_c = Origin { parent: child, at: at_c, epoch: child_writer.epoch() };
+                lifecycle::refer_ephemeral(&*bucket, origin_c, 42, grandchild).await.unwrap();
+                drop(child_writer);
+                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
+                lifecycle::delete(&*bucket, child, 26, 4).await.unwrap();
+                let pages = Pages {
+                    inner: Arc::clone(&bucket),
+                    origin: origin_c,
+                    split: layout::origin(child, origin_c.at),
+                    transfer,
+                };
+                Collector::new().collect_copy(&pages, &*own, 2, parent).await.unwrap();
+                let child_ref = layout::reference(parent, origin_p.at, child);
+                assert!(
+                    own.0.keys().contains(&child_ref),
+                    "collect_copy retired deleted child's mirror ref {child_ref} under live grandchild handoff"
+                );
+                let marker = layout::mirror(parent, origin_p.at);
+                assert!(
+                    own.0.keys().contains(&marker),
+                    "collect_copy deleted mirror copy marker {marker} under live grandchild handoff"
+                );
+            }
+        });
+    }
+
+    // Board 18894: collector::needing flat-lists <parent>/refs/<at>/ when an origin's state is
+    // lost; a migrating or promoting keeper across pages returns empty so needing returns Ok(None),
+    // letting the pass treat the lost origin as satisfied and delete remaining objects.
+    #[test]
+    fn needing_preserves_migrating_and_promoting_keeper_on_lost_origin() {
+        block_on(async {
+            for transfer in [Transfer::Migrate, Transfer::Promote] {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim.clone()));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
+                let segment = layout::flat::segment(parent, 0, 1);
+                inner
+                    .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
+                    .await
+                    .unwrap();
+                let origin = Origin { parent, at: 1, epoch: 1 };
+                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+                let pages = Pages {
+                    inner: Arc::clone(&inner),
+                    origin,
+                    split: layout::origin(parent, origin.at),
+                    transfer,
+                };
+                let result = bucket_cell::collector::collect_cell(&pages, parent, 81).await;
+                assert!(
+                    matches!(result, Err(bucket_cell::Error::Lost(_))),
+                    "expected Error::Lost for lost origin under live handoff, got {result:?}"
+                );
+                assert!(
+                    inner.0.keys().contains(&segment),
+                    "collector deleted {segment} while lost origin had a live handoff"
+                );
+            }
+        });
+    }
+
+    // Collector::collect_copy flat-lists own under cell.prefix() to decide whether a copy is
+    // unreferenced; a mirror pin -> fork reference handoff (mirror::refer_here + pin release) or
+    // ephemeral migration across pages hides the holder and deletes the entire mirror copy and its
+    // holds in bucket A.
+    #[test]
+    fn collect_copy_preserves_copy_during_mirror_pin_and_ephemeral_handoffs() {
+        block_on(async {
+            let parent = test_cell((1 << 48) | 1);
+            let child = test_cell((2 << 48) | 4);
+
+            // Case 1: mirror pin (`mirror-pins/<run>`) handing off to fork reference (`<child>`).
+            {
+                let sim =
+                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = Arc::new(Direct(sim.clone()));
+                let own = Arc::new(Direct(sim.at(2).own()));
+                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
+                testing::fork_version(&*bucket, child, VERSION, origin, 17).await.unwrap();
+                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
+                    .await
+                    .unwrap();
+                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
+                // Replace the fork ref in `own` with an active mirror pin so Pages simulates
+                // `refer_here` writing `<child>` behind the cursor and releasing the pin ahead.
+                let ref_key = layout::reference(parent, origin.at, child);
+                own.delete(&ref_key).await.unwrap();
+                let pin_key = layout::pin(parent, origin.at, 77);
+                own.put(&pin_key, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
+                let pages = Pages {
+                    inner: Arc::clone(&own),
+                    origin,
+                    split: parent.prefix(),
+                    transfer: Transfer::MirrorPinToFork { child, run: 77 },
+                };
+                Collector::new().collect_copy(&*bucket, &pages, 2, parent).await.unwrap();
+                let marker = layout::mirror(parent, origin.at);
+                assert!(
+                    own.0.keys().contains(&marker),
+                    "collect_copy deleted mirror copy marker {marker} during mirror-pin -> fork handoff"
+                );
+                let holds = bucket.list(&layout::holds(parent, origin.at, 2)).await.unwrap();
+                assert!(
+                    !holds.is_empty(),
+                    "collect_copy deleted mirror holds in parent bucket during mirror-pin -> fork handoff"
+                );
+            }
+
+            // Case 2: ephemeral migration (`42 -> 41`) in `own`.
+            {
+                let sim =
+                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = Arc::new(Direct(sim.clone()));
+                let own = Arc::new(Direct(sim.at(2).own()));
+                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
+                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
+                    .await
+                    .unwrap();
+                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
+                let eph = layout::ephemeral_reference(parent, origin.at, 42, test_cell(4));
+                own.put(&eph, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
+                let pages = Pages {
+                    inner: Arc::clone(&own),
+                    origin,
+                    split: parent.prefix(),
+                    transfer: Transfer::Migrate,
+                };
+                Collector::new().collect_copy(&*bucket, &pages, 2, parent).await.unwrap();
+                let marker = layout::mirror(parent, origin.at);
+                assert!(
+                    own.0.keys().contains(&marker),
+                    "collect_copy deleted mirror copy marker {marker} during ephemeral migration"
+                );
+            }
         });
     }
 }

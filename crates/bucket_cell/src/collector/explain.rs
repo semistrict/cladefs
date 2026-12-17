@@ -429,6 +429,9 @@ impl Collector {
                 return Err(Error::Read("fork traversal exceeds 4096 cells".into()));
             }
             let prefix = layout::references(parent);
+            // flat-refs-list: read-only diagnostic; for `pass.cell`, cross-checked against
+            // `pass.referenced` (from delimiter listing) and `check_cut`; for nested forks
+            // (`parent != pass.cell`), display-only context.
             let listed: BTreeMap<_, _> = bucket::list(bucket, &prefix)
                 .await?
                 .into_iter()
@@ -499,8 +502,6 @@ impl Collector {
                         }
                         if expired {
                             reference.status = "expired";
-                            result.push(reference);
-                            continue;
                         }
                     }
                     Role::Former { cell, format } => return Err(Error::Format { cell, format }),
