@@ -548,8 +548,15 @@ GcApply ==
            nextPins == {p \in pins : p.run \notin gc_reap_runs}
            nextSegs == [segs EXCEPT ![c] = keepSegs]
            nextChildRef == IF c = "child" /\ dead THEN FALSE ELSE child_ref
-           crashedReaped == \E r \in Readers :
-               r_pc[r] = "crashed" /\ r_pin_run[r] > 0 /\ (\A p \in nextPins : p.run # r_pin_run[r])
+           \* Review 1467 finding 6296: witness genuine two-pass crash reclamation — the crashed
+           \* reader's pin was already reaped in an earlier pass (`\A p \in pins : p.run # ...`)
+           \* and this pass deletes that reader's own pinned segment on its cell.
+           crashedReclaimed == \E r \in Readers :
+               /\ r_pc[r] = "crashed"
+               /\ r_pin_run[r] > 0
+               /\ \A p \in pins : p.run # r_pin_run[r]
+               /\ c = r_need_cell[r]
+               /\ r_need_seg[r] \in (segs[c] \ keepSegs)
            recordedDigest ==
                IF gc_saw_new_ref \/ (gc_reap_runs # {}) \/ deletedAny THEN
                    EmptyDigest
@@ -560,7 +567,7 @@ GcApply ==
           /\ child_ref' = nextChildRef
           /\ skip_digest' = [skip_digest EXCEPT ![c] = recordedDigest]
           /\ reaped_fresh_pin' = (reaped_fresh_pin \/ reapingFreshNow)
-          /\ reclaimed_after_crash' = (reclaimed_after_crash \/ (crashedReaped /\ deletedAny))
+          /\ reclaimed_after_crash' = (reclaimed_after_crash \/ crashedReclaimed)
           /\ gc_pc' = "idle"
           /\ gc_cell' = NoCell
           /\ gc_state_end' = 0

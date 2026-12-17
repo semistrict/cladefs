@@ -4,23 +4,17 @@
 # Killer: handoff::abandon_promotion_preserves_migrating_ephemeral_child
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -1795,9 +1795,16 @@
-         // live cell's staged head. Consult the delimiter listing of `<parent>/refs/` instead and
-         // fail closed while `<at>/` holds any keeper (or unrecognized entry).
+@@ -1872,11 +1872,8 @@
+         // direct objects to distinguish `cell`'s own staged clone reference from another live
+         // ephemeral incarnation; if truncated, fail closed and leave the staged head alone.
          if let Some(origin) = head.origin() {
--            let refs = crate::refs::list(bucket, origin.parent).await?;
--            if refs.holds(origin.at) {
+-            let Some(objects) =
+-                crate::refs::list_origin_single_page(bucket, origin.parent, origin.at).await?
+-            else {
 -                return Ok(());
+-            };
 +            let prefix = layout::origin(origin.parent, origin.at);
-+            for meta in bucket::list(bucket, &prefix).await? {
-+                if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
-+                    layout::kind(&meta.key)
-+                    && (parent, at, child) == (origin.parent, origin.at, cell)
-+                    && live_inc != incarnation
-+                    && !lifecycle::decommissioned(bucket, live_inc, origin.parent).await?
-+                {
-+                    return Ok(());
-+                }
-             }
-         }
-         let abandoned = match writes {
++            let objects = bucket::list(bucket, &prefix).await?;
+             for meta in objects {
+                 if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
+                     layout::kind(&meta.key)

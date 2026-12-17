@@ -792,6 +792,18 @@ impl Gate {
         }
     }
 
+    /// Waits for one scheduled turn in [`Gate::schedule`] without rolling per-page request faults
+    /// (review 1467 finding 6294): lets concurrent writes and deletes interleave between
+    /// continuation pages of a flat [`SeededBackend::list`] without restarting the whole listing on
+    /// late-page faults.
+    pub(crate) async fn turn(&self) {
+        let (going, gone) = futures::channel::oneshot::channel();
+        self.waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(going);
+        self.arrived.notify_one();
+        // Let go, or the scheduler gone, which lets every request go.
+        let _ = gone.await;
+    }
+
     /// Waits as a request does, then fails it before it lands, or says what it does after.
     pub(crate) async fn request(&self) -> object_store::Result<Fate> {
         use rand::RngExt as _;
@@ -901,20 +913,28 @@ impl ObjectStore for SeededBackend {
             let prefix = prefix.clone();
             async move {
                 let after = state?;
-                match this.request().await {
-                    Ok(Fate::Answered) => {}
-                    Ok(Fate::FailedAfter) => {
-                        return Some((
-                            futures::stream::once(async {
-                                Err(Gate::failure("landed, then failed"))
-                            })
-                            .boxed(),
-                            None,
-                        ));
+                if after.is_none() {
+                    // Page 1 rolls whole-listing fault injection as non-paged `Seeded::list` does.
+                    match this.request().await {
+                        Ok(Fate::Answered) => {}
+                        Ok(Fate::FailedAfter) => {
+                            return Some((
+                                futures::stream::once(async {
+                                    Err(Gate::failure("landed, then failed"))
+                                })
+                                .boxed(),
+                                None,
+                            ));
+                        }
+                        Err(err) => {
+                            return Some((futures::stream::once(async { Err(err) }).boxed(), None));
+                        }
                     }
-                    Err(err) => {
-                        return Some((futures::stream::once(async { Err(err) }).boxed(), None));
-                    }
+                } else {
+                    // Continuation pages yield through `Gate::schedule` so concurrent mutations
+                    // interleave between pages without causing whole-list retry starvation on
+                    // large prefixes (review 1467 finding 6294).
+                    this.gate.turn().await;
                 }
                 let mut page_stream = match &after {
                     None => this.objects.list(prefix.as_ref()),
@@ -973,13 +993,17 @@ impl PaginatedListStore for SeededBackend {
         let cap = self.0.list_page.unwrap_or(crate::bucket::LIST_PAGE);
         let max = opts.max_keys.unwrap_or(cap).min(cap).max(1);
         let after = opts.page_token.as_deref();
-        let mut common_prefixes = whole.common_prefixes;
-        common_prefixes.sort();
+        // Sort common prefixes by their slash-terminated continuation key (`"{p}/"`) so the sort,
+        // merge, and `page_token` filter share one order (review 1467 finding 6297: bare `"a"` <
+        // `"a-b"` disagrees with `"a-b/"` < `"a/"`).
+        let mut common_prefixes: Vec<(String, Path)> =
+            whole.common_prefixes.into_iter().map(|p| (format!("{p}/"), p)).collect();
+        common_prefixes.sort_by(|a, b| a.0.cmp(&b.0));
         let mut objects = whole.objects;
         objects.sort_by(|a, b| a.location.cmp(&b.location));
         let mut prefixes_it = common_prefixes
             .into_iter()
-            .filter(|p| after.is_none_or(|a| format!("{p}/").as_str() > a))
+            .filter(|(key, _)| after.is_none_or(|a| key.as_str() > a))
             .peekable();
         let mut objects_it = objects
             .into_iter()
@@ -991,12 +1015,12 @@ impl PaginatedListStore for SeededBackend {
         for _ in 0..max {
             let prefix_first = match (prefixes_it.peek(), objects_it.peek()) {
                 (None, None) => break,
-                (Some(p), Some(o)) => format!("{p}/").as_str() < o.location.as_ref(),
+                (Some((key, _)), Some(o)) => key.as_str() < o.location.as_ref(),
                 (p, _) => p.is_some(),
             };
             if prefix_first {
-                let p = prefixes_it.next().unwrap();
-                last = Some(format!("{p}/"));
+                let (key, p) = prefixes_it.next().unwrap();
+                last = Some(key);
                 out_prefixes.push(p);
             } else {
                 let o = objects_it.next().unwrap();

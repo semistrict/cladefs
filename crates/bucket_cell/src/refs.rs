@@ -149,3 +149,27 @@ pub async fn has_any(bucket: &impl Bucket, cell: CellId) -> Result<bool, Refused
         after = Some(next);
     }
 }
+
+/// Lists direct objects under `<parent>/refs/<at>/` in a single atomic delimiter page
+/// (`Page::FIRST`), returning `Ok(None)` (fail closed) whenever the listing spans more than one
+/// page (`listing.next.is_some()`) or reaches [`bucket::LIST_PAGE`] entries (guarding directory
+/// buckets whose `list_delimited` folds multiple pages internally).
+///
+/// Because a non-truncated single-page listing has no continuation cursor across requests, an
+/// ephemeral migration under `<parent>/refs/<at>/` (which writes the new `ephemeral.<inc>.<child>`
+/// before retiring the old) cannot vanish between pages; callers that need to distinguish a staged
+/// clone reference from a live migrating incarnation (such as `collector::abandon`) inspect the
+/// returned direct objects when `Some` and fail closed when `None`.
+pub async fn list_origin_single_page(
+    bucket: &impl Bucket,
+    parent: CellId,
+    at: u64,
+) -> Result<Option<Vec<bucket::Meta>>, Refused> {
+    let prefix = layout::origin(parent, at);
+    let listing = bucket::list_delimited_page(bucket, &prefix, Page::FIRST).await?;
+    let total = listing.objects.len().saturating_add(listing.prefixes.len());
+    if listing.next.is_some() || total >= bucket::LIST_PAGE {
+        return Ok(None);
+    }
+    Ok(Some(listing.objects))
+}

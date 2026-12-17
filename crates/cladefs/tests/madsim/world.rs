@@ -891,11 +891,12 @@ pub fn seeded_bucket(
 ) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
-    // Boards 18881/18894: on half of seeds, paginate both flat `list` and delimited `list_delimited`
-    // at 2 entries per `Gate` turn so multi-page listings interleave with concurrent writes and
-    // deletes as they do on S3/GCS (rather than returning one atomic snapshot of `InMemory`).
+    // Boards 18881/18894 (review 1467 finding 6293): on half of seeds (drawn from the madsim
+    // seed, not RewindVM-only `fires_named`), paginate both flat `list` and delimited
+    // `list_delimited` at 2 entries per `Gate` turn so multi-page listings interleave with
+    // concurrent writes and deletes as they do on S3/GCS.
     let mut seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
-    let paged = bucket_cell::buggify::fires_named("madsim-small-list-pages", 0.5);
+    let paged = madsim::rand::random::<bool>();
     if paged {
         seeded = seeded.with_list_page(2);
     }
@@ -940,4 +941,72 @@ async fn cuts_held_by_two_windows_mend_as_the_last_ends() {
     assert!(!reaches().await.unwrap(), "a hold from before the heal mended a cut made after it");
     drop(after);
     assert!(reaches().await.unwrap(), "the hold made after the heal left the link cut");
+}
+
+/// Review 1467 findings 6293, 6294, 6297: `Seeded::with_list_page` takes multiple `Gate` turns
+/// on flat listings without retry starvation under `ODDS`, and `PaginatedListStore` orders
+/// slash-terminated prefixes consistently so `"a-b/"` is never dropped after `"a/"`.
+#[madsim::test]
+async fn seeded_small_page_lists_paginate_and_complete_under_faults() {
+    use bucket_cell::bucket::{Bucket as _, Page};
+    use object_store::ObjectStoreExt as _;
+
+    // 1. 400-key flat listing under ODDS with 2-key pages takes >= 200 Gate turns and completes.
+    {
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        for i in 0..400u32 {
+            let path = object_store::path::Path::from(format!("cell/k{i:04}"));
+            objects.put(&path, bytes::Bytes::new().into()).await.unwrap();
+        }
+        let seeded = Arc::new(
+            bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), ODDS)
+                .with_list_page(2),
+        );
+        madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
+        let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded));
+        let bucket = ObjectBucket::paged(backend.clone(), Some(backend), "");
+        let start = tokio::time::Instant::now();
+        let listed = bucket_cell::bucket::list(&bucket, "cell/").await.unwrap();
+        assert_eq!(listed.len(), 400);
+        assert!(
+            start.elapsed() >= SCHEDULED_EVERY * 100,
+            "expected multi-page Gate turns, elapsed {:?}",
+            start.elapsed()
+        );
+    }
+
+    // 2. Delimiter pagination at page size 1 preserves both `a-b/` and `a/` across pages.
+    {
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        for key in ["p/a/x", "p/a-b/y"] {
+            let path = object_store::path::Path::from(key);
+            objects.put(&path, bytes::Bytes::new().into()).await.unwrap();
+        }
+        let seeded = Arc::new(
+            bucket_cell::faults::Seeded::new(
+                objects,
+                madsim::rand::random(),
+                bucket_cell::faults::Odds::NONE,
+            )
+            .with_list_page(1),
+        );
+        madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
+        let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded));
+        let bucket = ObjectBucket::paged(backend.clone(), Some(backend), "");
+        let mut prefixes = Vec::new();
+        let mut after: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let page = Page { after: after.as_deref(), max: 1000 };
+            let listing = bucket.list_delimited("p/", page).await.unwrap();
+            pages += 1;
+            prefixes.extend(listing.prefixes);
+            match listing.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, 2, "expected 2 single-entry pages");
+        assert_eq!(prefixes, vec!["p/a-b/".to_owned(), "p/a/".to_owned()]);
+    }
 }

@@ -1254,4 +1254,192 @@ mod handoff {
             }
         });
     }
+
+    // Review #1467 finding 6291: a host crashes after staging promotion head + parent clone ref
+    // and is decommissioned with no migration to another incarnation; child GC must abandon the
+    // staged head and retire the clone ref so parent GC can reclaim the dropped version.
+    #[test]
+    fn abandon_promotion_reclaims_dead_staged_fork_and_parent_data() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (writer, origin) = image(&inner, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            let keys = lifecycle::PromoteKeys {
+                owner: 99,
+                kek: None,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+            };
+            lifecycle::promote_ephemeral(
+                &*inner,
+                child,
+                bucket_cell::cell::Kind::Disk,
+                Some(origin),
+                10,
+                &keys,
+            )
+            .await
+            .unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+            writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+            let checkpoint = inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                        if segment == origin.at)
+                })
+                .unwrap();
+
+            bucket_cell::collector::collect_cell(&*inner, child, 81).await.unwrap();
+            let head = bucket_cell::head::get(&*inner, child).await.unwrap();
+            assert!(
+                head.as_ref().is_none_or(|h| h.deleted()),
+                "dead staged promotion head was not abandoned: {head:?}"
+            );
+            let clone_ref = layout::reference(parent, origin.at, child);
+            assert!(
+                !inner.0.keys().contains(&clone_ref),
+                "dead staged promotion clone ref {clone_ref} was not retired"
+            );
+
+            bucket_cell::collector::collect_cell(&*inner, parent, 82).await.unwrap();
+            assert!(
+                !inner.0.keys().contains(&checkpoint),
+                "dropped parent checkpoint {checkpoint} stayed pinned after dead staged promotion"
+            );
+        });
+    }
+
+    // Review #1467 finding 6292: unrelated dead keepers must not suppress genuine live-cell
+    // Error::Lost, and a zero deletion budget on a lost referred origin must return Error::Lost
+    // rather than silently returning Ok(Report::default()).
+    #[test]
+    fn unrelated_dead_keeper_or_zero_budget_never_suppresses_lost() {
+        block_on(async {
+            // Case 1: live cell missing a required segment + unrelated expired reader pin on
+            // another cut -> must return Err(Error::Lost).
+            {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim.clone()));
+                let cell = test_cell(1);
+                let (_writer, origin) = image(&inner, cell, &[VERSION]).await;
+                reader_pin::ReaderPin::acquire(&*inner, cell, origin.at + 10).await.unwrap();
+                sim.advance(reader_pin::PIN_STALE + 1);
+                // Delete both the live segment and checkpoint so `recover_live` genuinely fails
+                // with `Error::Lost` (a checkpoint alone satisfies `recover_live`).
+                for key in inner.0.keys() {
+                    if matches!(
+                        layout::kind(&key),
+                        layout::Kind::Segment { .. } | layout::Kind::Checkpoint { .. }
+                    ) {
+                        inner.delete(&key).await.unwrap();
+                    }
+                }
+
+                let result = bucket_cell::collector::collect_cell(&*inner, cell, 81).await;
+                assert!(
+                    matches!(result, Err(bucket_cell::Error::Lost(_))),
+                    "live cell loss was suppressed by unrelated stale pin: {result:?}"
+                );
+            }
+
+            // Case 2: lost referred origin + expired pin at that origin under zero deletion
+            // budget -> must return Err(Error::Lost), never Ok(Report::default()).
+            {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim.clone()));
+                let parent = test_cell(1);
+                lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
+                let segment = layout::flat::segment(parent, 0, 1);
+                inner
+                    .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
+                    .await
+                    .unwrap();
+                reader_pin::ReaderPin::acquire(&*inner, parent, 1).await.unwrap();
+                sim.advance(reader_pin::PIN_STALE + 1);
+
+                let collector = Collector::new()
+                    .budget(Some(Arc::new(bucket_cell::collector::Budget::new(Some(0), Some(0)))));
+                let result = collector.collect_cell(&*inner, parent, 81).await;
+                assert!(
+                    matches!(result, Err(bucket_cell::Error::Lost(_))),
+                    "zero deletion budget suppressed lost referred origin: {result:?}"
+                );
+            }
+        });
+    }
+
+    // Review #1467 finding 6295: dead keepers on a mirrored copy (an unretired decommissioned
+    // ephemeral reference or a lone expired reader pin in `own`) must be retired on pass 1 so
+    // pass 2 reclaims the copy and its holds instead of pinning the copy indefinitely.
+    #[test]
+    fn collect_copy_reclaims_after_dead_ephemeral_and_stale_pin() {
+        block_on(async {
+            let parent = test_cell((1 << 48) | 1);
+
+            // Case 1: unretired decommissioned ephemeral reference (`most = 0`) in `own`.
+            {
+                let sim =
+                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = Arc::new(Direct(sim.clone()));
+                let own = Arc::new(Direct(sim.at(2).own()));
+                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
+                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
+                    .await
+                    .unwrap();
+                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
+                let eph = layout::ephemeral_reference(parent, origin.at, 42, test_cell(4));
+                own.put(&eph, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+                lifecycle::decommission(&*own, &BTreeSet::from([1]), 42, 0).await.unwrap();
+                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
+
+                Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
+                assert!(!own.0.keys().contains(&eph), "pass 1 did not retire dead ephemeral {eph}");
+                Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
+                let marker = layout::mirror(parent, origin.at);
+                assert!(
+                    !own.0.keys().contains(&marker),
+                    "pass 2 left mirror copy {marker} pinned after dead ephemeral retirement"
+                );
+                let holds = bucket.list(&layout::holds(parent, origin.at, 2)).await.unwrap();
+                assert!(holds.is_empty(), "pass 2 left mirror holds in parent bucket: {holds:?}");
+            }
+
+            // Case 2: lone expired reader pin in `own`.
+            {
+                let sim =
+                    SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
+                let bucket = Arc::new(Direct(sim.clone()));
+                let own = Arc::new(Direct(sim.at(2).own()));
+                let (_, origin) = image(&bucket, parent, &[VERSION]).await;
+                let mirrored = bucket_cell::mirror::mirror(&*bucket, &*own, 2, parent, origin.at)
+                    .await
+                    .unwrap();
+                assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
+                let pin = reader_pin::ReaderPin::acquire(&*own, parent, origin.at).await.unwrap();
+                let pin_key = pin.key().to_owned();
+                sim.advance(reader_pin::PIN_STALE + 1);
+                lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
+
+                Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
+                assert!(
+                    !own.0.keys().contains(&pin_key),
+                    "pass 1 did not reap stale reader pin {pin_key} on mirror copy"
+                );
+                Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
+                let marker = layout::mirror(parent, origin.at);
+                assert!(
+                    !own.0.keys().contains(&marker),
+                    "pass 2 left mirror copy {marker} pinned after stale reader pin reap"
+                );
+                let holds = bucket.list(&layout::holds(parent, origin.at, 2)).await.unwrap();
+                assert!(holds.is_empty(), "pass 2 left mirror holds in parent bucket: {holds:?}");
+            }
+        });
+    }
 }

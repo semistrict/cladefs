@@ -912,9 +912,9 @@ def madsim_tempfile(path, text):
                     "PID/slot-based directory without `tempfile`/`fastrand`/`getrandom`")
 
 
-FLAT_REFS_LIST_CALL = re.compile(r"\b(?:bucket::list(?:_any)?|\.list)\s*\(")
+FLAT_REFS_LIST_CALL = re.compile(r"(?:\bbucket::list(?:_any)?|\.list(?:_any)?)\s*\(")
 REFS_PREFIX_EXPR = re.compile(r"\blayout::(?:origin|references)\s*\(")
-REFS_PREFIX_BIND = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=\s*.*\blayout::(?:origin|references)\s*\(")
+REFS_LET_BIND = re.compile(r"\blet\s+(?:mut\s+)?(\w+)\s*=")
 AT_PREFIX_ARG = re.compile(r"\bat_prefix\b")
 
 
@@ -935,8 +935,8 @@ def flat_refs_list(path, text):
     recent_vars = {}
     for number, line in outside_tests(lines, TESTS_AND_HARNESSES):
         code = line.split("//", 1)[0]
-        bind = REFS_PREFIX_BIND.search(code)
-        if bind:
+        bind = REFS_LET_BIND.search(code)
+        if bind and REFS_PREFIX_EXPR.search(statement_on(lines, number, bind.start())):
             recent_vars[bind.group(1)] = number
         for call in FLAT_REFS_LIST_CALL.finditer(code):
             stmt = statement_on(lines, number, call.start())
