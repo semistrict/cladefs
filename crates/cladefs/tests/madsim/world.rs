@@ -548,7 +548,7 @@ pub async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
     bucket_cell::Bucket::put(
         &**bucket,
         bucket_cell::layout::FORMATS,
-        crate::formats_v1(gates).into(),
+        formats_v1(gates).into(),
         bucket_cell::bucket::PutMode::Create,
     )
     .await
