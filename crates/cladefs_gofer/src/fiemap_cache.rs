@@ -2309,10 +2309,14 @@ mod tests {
                         let from =
                             std::str::from_utf8(c.sized_bytes().unwrap()).unwrap().to_owned();
                         let to = std::str::from_utf8(c.sized_bytes().unwrap()).unwrap().to_owned();
-                        let Some(src_ino) = self.dir.remove(&from) else {
+                        let Some(&src_ino) = self.dir.get(&from) else {
                             return Ok(Self::err_reply(libc::ENOENT));
                         };
-                        self.dir.insert(to, src_ino);
+                        // POSIX rename(2): if `from` and `to` refer to the same inode, do nothing.
+                        if self.dir.get(&to) != Some(&src_ino) {
+                            self.dir.remove(&from);
+                            self.dir.insert(to, src_ino);
+                        }
                         Ok((MID_RENAME_AT, Vec::new()))
                     }
                     MID_CLOSE => {
