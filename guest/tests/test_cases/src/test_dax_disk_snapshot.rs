@@ -488,7 +488,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             } else {
                 None
             };
-            let (_sockets, src_sock, dst_sock, _src_daemon, _dst_daemon) =
+            let (_sockets, src_sock, dst_sock, mut src_daemon, _dst_daemon) =
                 hosts(test_setup, peers.as_ref())?;
             let src_ctrl = control(&src_sock)?;
             let dst_ctrl = control(&dst_sock)?;
@@ -882,6 +882,13 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
             })?;
 
+            if self.post_copy {
+                // Remove the entire peer before touching cold RAM. A late
+                // request to the source must not be necessary even for pages
+                // that never faulted while the destination was live.
+                src_daemon.kill()?;
+                src_daemon.wait()?;
+            }
             let mut dst_stream =
                 dst_fc.accept_within(&listen_dst, Some(Duration::from_secs(120)))?;
             writeln!(dst_stream, "dst")?;

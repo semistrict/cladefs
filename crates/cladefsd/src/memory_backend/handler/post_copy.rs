@@ -12,7 +12,10 @@ use crate::peers;
 use crate::peers::proto::{RamRegion, ReadGuestRamRequest, ReadGuestRamResponse};
 use tonic::Status;
 
-const CHUNK: u64 = 256 << 10;
+// Keep at most 256 KiB of page payload in flight per guest. Reserve
+// one credit for a fault outside the background sweep.
+const CHUNK: u64 = 64 << 10;
+const READS: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(10);
 type Ticket = [u8; 32];
 
@@ -47,7 +50,7 @@ struct Backend {
 struct Source {
     backend: Arc<Backend>,
     receiver: OnceLock<Ticket>,
-    busy: Arc<tokio::sync::Mutex<()>>,
+    busy: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Clone)]
@@ -96,7 +99,7 @@ impl LiveBackends {
             Arc::new(Source {
                 backend: endpoint.backend.clone(),
                 receiver: OnceLock::new(),
-                busy: Arc::default(),
+                busy: Arc::new(tokio::sync::Semaphore::new(READS)),
             }),
         );
         Ok(ticket.to_vec())
@@ -126,7 +129,8 @@ impl LiveBackends {
         if !Arc::ptr_eq(&source.backend, &live.endpoint.backend) {
             return Err(Errno::ESTALE);
         }
-        let _idle = source.busy.clone().try_lock_owned().map_err(|_| Errno::EBUSY)?;
+        let _idle =
+            source.busy.clone().try_acquire_many_owned(READS as u32).map_err(|_| Errno::EBUSY)?;
         active.remove(&ticket);
         Ok(())
     }
@@ -178,7 +182,7 @@ impl LiveBackends {
             let guard = s
                 .busy
                 .clone()
-                .try_lock_owned()
+                .try_acquire_owned()
                 .map_err(|_| Status::resource_exhausted("RAM read pending"))?;
             (s.backend.guest.clone(), addr, guard)
         };
@@ -215,11 +219,18 @@ struct Pending {
     cursor: usize,
 }
 
+struct Flight {
+    index: usize,
+    start: u64,
+    reply: tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>>,
+}
+
 pub(super) struct Incoming {
     client: peers::Client,
     _channel: peers::PeerChannel,
     request: ReadGuestRamRequest,
     pending: Vec<Pending>,
+    flights: Vec<Flight>,
     region: usize,
     done: tokio::sync::watch::Sender<bool>,
 }
@@ -242,6 +253,7 @@ impl Incoming {
                 offset: 0,
                 length: 0,
             },
+            flights: Vec::with_capacity(READS - 1),
             pending: vm
                 .regions
                 .iter()
@@ -260,57 +272,60 @@ impl Incoming {
             region: 0,
             done,
         };
-        incoming.fetch(&vm.runtime, 0, 0)?;
+        vm.runtime.block_on(Self::fetch(incoming.client.clone(), incoming.request.clone()))?;
         incoming.request.layout.clear();
         Ok(incoming)
     }
 
-    fn fetch(
-        &mut self,
-        runtime: &tokio::runtime::Handle,
-        offset: u64,
-        length: u32,
+    async fn fetch(
+        mut client: peers::Client,
+        request: ReadGuestRamRequest,
     ) -> Result<Vec<u8>, String> {
-        self.request.offset = offset;
-        self.request.length = length;
-        let response = runtime
-            .block_on(async {
-                tokio::time::timeout(TIMEOUT, async {
-                    let mut delay = Duration::from_millis(10);
-                    loop {
-                        match self.client.read_guest_ram(self.request.clone()).await {
-                            // The source stays paused, so a lost response can be retried.
-                            Err(e)
-                                if matches!(
-                                    e.code(),
-                                    tonic::Code::Unavailable | tonic::Code::ResourceExhausted
-                                ) =>
-                            {
-                                tokio::time::sleep(delay).await;
-                                delay = (2 * delay).min(Duration::from_millis(250));
-                            }
-                            response => break response,
-                        }
+        let length = request.length;
+        let response = tokio::time::timeout(TIMEOUT, async {
+            let mut delay = Duration::from_millis(10);
+            loop {
+                match client.read_guest_ram(request.clone()).await {
+                    // The source stays paused, so a lost response can be retried.
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            tonic::Code::Unavailable | tonic::Code::ResourceExhausted
+                        ) =>
+                    {
+                        tokio::time::sleep(delay).await;
+                        delay = (2 * delay).min(Duration::from_millis(250));
                     }
-                })
-                .await
-            })
-            .map_err(|_| "post-copy peer timed out".to_string())?
-            .map_err(|e| format!("post-copy peer: {}", e.code()))?
-            .into_inner();
+                    response => break response,
+                }
+            }
+        })
+        .await
+        .map_err(|_| "post-copy peer timed out".to_string())?
+        .map_err(|e| format!("post-copy peer: {}", e.code()))?
+        .into_inner();
         if response.data.len() != length as usize {
             return Err("wrong post-copy response size".into());
         }
         Ok(response.data)
     }
 
+    fn request_for(&self, r: &GuestRegion, start: u64) -> ReadGuestRamRequest {
+        ReadGuestRamRequest {
+            offset: r.offset + start,
+            length: (r.size as u64 - start).min(CHUNK) as u32,
+            ..self.request.clone()
+        }
+    }
+
     fn next(&mut self) -> Option<(usize, u64)> {
         while let Some(region) = self.pending.get_mut(self.region) {
             while let Some(&copied) = region.copied.get(region.cursor) {
-                if !copied {
-                    return Some((self.region, region.cursor as u64 * CHUNK));
-                }
+                let start = region.cursor as u64 * CHUNK;
                 region.cursor += 1;
+                if !copied {
+                    return Some((self.region, start));
+                }
             }
             self.region += 1;
         }
@@ -329,9 +344,31 @@ impl Vm {
         }
         let start = chunk as u64 * CHUNK;
         let r = &self.regions[index].described;
-        let len = (r.size as u64 - start).min(CHUNK);
-        let address = r.base_host_virt_addr + start;
-        let bytes = incoming.fetch(&self.runtime, r.offset + start, len as u32)?;
+        // Join an outstanding read rather than issue a second one. No
+        // pending response can overwrite a write made after this fault.
+        let bytes = if let Some(i) =
+            incoming.flights.iter().position(|f| (f.index, f.start) == (index, start))
+        {
+            incoming
+                .flights
+                .swap_remove(i)
+                .reply
+                .blocking_recv()
+                .map_err(|_| "post-copy read cancelled".to_owned())??
+        } else {
+            self.runtime.block_on(post_copy::Incoming::fetch(
+                incoming.client.clone(),
+                incoming.request_for(r, start),
+            ))?
+        };
+        self.install_ram(index, start, &bytes)?;
+        Ok(true)
+    }
+
+    fn install_ram(&mut self, index: usize, start: u64, bytes: &[u8]) -> Result<(), String> {
+        let chunk = (start / CHUNK) as usize;
+        let len = bytes.len() as u64;
+        let address = self.regions[index].described.base_host_virt_addr + start;
         // Register each materialized node before ordinary faults can remap
         // over private pages. Missing pages after a discard read as zeros
         // from the fresh destination image until the next explicit persist.
@@ -361,13 +398,45 @@ impl Vm {
             .map_err(|err| format!("installing RAM: {err}"))?;
         }
         self.incoming.as_mut().expect("one installer").pending[index].copied[chunk] = true;
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn advance_copy(&mut self) -> Result<bool, String> {
         let Some(incoming) = &mut self.incoming else { return Ok(false) };
-        if let Some((index, offset)) = incoming.next() {
-            return self.pull_ram(index, offset);
+        // Never wait for speculative network I/O in the fault loop. The
+        // bell wakes an idle guest, so even a paused target drains cold RAM.
+        while incoming.flights.len() < READS - 1 {
+            let Some((index, start)) = incoming.next() else { break };
+            let request = incoming.request_for(&self.regions[index].described, start);
+            let client = incoming.client.clone();
+            let bell = self.bell.clone();
+            let (mut tx, reply) = tokio::sync::oneshot::channel();
+            self.runtime.spawn(async move {
+                tokio::select! {
+                    _ = tx.closed() => (),
+                    response = Incoming::fetch(client, request) => {
+                        if tx.send(response).is_ok() {
+                            bell.ring();
+                        }
+                    }
+                }
+            });
+            incoming.flights.push(Flight { index, start, reply });
+        }
+        for (i, flight) in incoming.flights.iter_mut().enumerate() {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match flight.reply.try_recv() {
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Closed) => return Err("post-copy read cancelled".into()),
+                Ok(result) => {
+                    let flight = incoming.flights.swap_remove(i);
+                    self.install_ram(flight.index, flight.start, &result?)?;
+                    return Ok(true);
+                }
+            }
+        }
+        if !incoming.flights.is_empty() {
+            return Ok(false);
         }
         incoming.done.send_replace(true);
         self.incoming = None;
