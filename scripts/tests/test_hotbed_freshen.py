@@ -16,12 +16,16 @@ class Freshen(unittest.TestCase):
     def test_workspace_launcher(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / ".hotbed").symlink_to(SETUP)
+            # Exercise the actual cgroup read even on runners without cgroup v2.
+            setup = root / ".hotbed"
+            setup.mkdir()
+            (setup / "steps").symlink_to(SETUP / "steps")
+            limit = root / "memory.max"
+            resources = (SETUP / "build-resources.sh").read_text()
+            (setup / "build-resources.sh").write_text(
+                resources.replace("/sys/fs/cgroup/memory.max", str(limit))
+            )
             env = dict(os.environ, HOTBED_BIN=tmp, XDG_CACHE_HOME=f"{tmp}/cache", HOTBED_CI="false")
-            # Model the guest's cgroup independently of the runner's.
-            shell_env = root / "env"
-            shell_env.write_text('read() { limit=$TEST_LIMIT; }\n')
-            env.update(BASH_ENV=str(shell_env), TEST_LIMIT="max")
             fake = root / "bazelisk"
             fake.write_text("""#!/bin/bash
 nproc
@@ -35,7 +39,8 @@ done
             fake.chmod(0o755)
             subprocess.run(["bash", ".hotbed/steps/150-bazelisk.sh"], cwd=root, env=env, check=True)
 
-            def launch(*args, memory=24, **extra):
+            def launch(*args, memory=24, cgroup="max", **extra):
+                limit.write_text(f"{cgroup}\n")
                 return subprocess.check_output(
                     [root / "bazel", *args], cwd="/", text=True,
                     env=dict(env, HOTBED_MEMORY_BYTES=str(memory << 30)) | extra,
@@ -52,7 +57,7 @@ done
                 self.assertIn(f"--output_user_root={tmp}/cache/bazel", lines)
                 self.assertEqual(lines[-len(args):], args)
 
-            self.assertIn("build --jobs=1", launch("build", TEST_LIMIT=str(6 << 30)))
+            self.assertIn("build --jobs=1", launch("build", cgroup=6 << 30))
             for override in [["--jobs=5"], ["--jobs", "5"], ["-j", "5"]]:
                 args = ["--output_base=/tmp/custom", "--host_jvm_args=-Xmx3g", "build", *override]
                 lines = launch(*args)
