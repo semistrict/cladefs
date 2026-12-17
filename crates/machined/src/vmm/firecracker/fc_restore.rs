@@ -98,7 +98,7 @@ impl Vm {
             return cleanup.fail(err).await;
         }
 
-        let host_cpu_res = if meta.kvm.is_some_and(|kvm| kvm.nested()) {
+        let host_cpu_res = if kvm_mmu::Exposure::snapshot_nested(meta.kvm) {
             HostCpu::probe_nested()
         } else if cpu_template::is_template_snapshot(
             &meta.cpu_fingerprint,

@@ -38,8 +38,13 @@ impl Exposure {
         Ok(exposure)
     }
 
+    /// Before the sidecar recorded exposure, x86 guests could see VMX or SVM.
+    pub(crate) fn snapshot_nested(recorded: Option<Self>) -> bool {
+        past_any_bound() && recorded.is_none_or(|exposure| !exposure.nesting_hidden)
+    }
+
     pub(crate) fn nested(self) -> bool {
-        past_any_bound() && !self.nesting_hidden
+        Self::snapshot_nested(Some(self))
     }
 
     fn check_nesting(self) -> Result<(), Status> {
@@ -221,6 +226,12 @@ mod tests {
         let exposure = |w, nesting_hidden| Some(Exposure { dax_window_bytes: w, nesting_hidden });
         for w in small {
             let nested = Exposure::boot(w, true).unwrap();
+            for recorded in [None, exposure(w, false), exposure(w, true)] {
+                assert_eq!(
+                    Exposure::snapshot_nested(recorded),
+                    lazy.check_loaded(recorded, w).unwrap().nested()
+                );
+            }
             assert_eq!(Some(nested), exposure(w, false));
             for host in [&eager, &lazy] {
                 assert_eq!(host.check_loaded(Some(nested), w).unwrap(), nested);
