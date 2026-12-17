@@ -61,7 +61,7 @@ fn ordinary_unit_test() {
 '''
         self.assertEqual(
             RUNNER.extract_proptest_fns(src),
-            {"roundtrip_block", "panics_on_bad", "inline_proptest_wrapper"},
+            ["inline_proptest_wrapper", "panics_on_bad", "roundtrip_block"],
         )
 
     def test_excludes_separately_hunted_hostile_test(self):
@@ -71,7 +71,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     proptest!(|(x in any::<u8>())| { let _ = x; });
 }
 """
-        self.assertEqual(RUNNER.extract_proptest_fns(src), set())
+        self.assertEqual(RUNNER.extract_proptest_fns(src), [])
 
     def test_resolves_standard_isolated_raw_and_integration_targets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -255,6 +255,57 @@ else:
             self.assertEqual(set(failed_names), {"ignored_prop", "zero_prop"})
             self.assertIn("ignored=1", failed_names["ignored_prop"])
             self.assertIn("passed=0", failed_names["zero_prop"])
+
+    def test_glob_exclusions_route_to_explicit_target_and_duplicates_are_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate = root / "crates" / "delta"
+            (crate / "src").mkdir(parents=True)
+            (crate / "tests").mkdir(parents=True)
+            (crate / "BUILD.bazel").write_text(
+                """
+cladefs_rust_test(
+    name = "delta_test",
+    crate = ":delta",
+)
+cladefs_rust_test(
+    name = "delta_glob_test",
+    srcs = glob(["tests/**/*.rs"], exclude = ["tests/special.rs"]),
+)
+cladefs_rust_test(
+    name = "delta_special_test",
+    srcs = ["tests/special.rs"],
+)
+""",
+                encoding="utf-8",
+            )
+            (crate / "src" / "a.rs").write_text(
+                "proptest! { #[test] fn roundtrip(x in any::<u8>()) { let _ = x; } }\n",
+                encoding="utf-8",
+            )
+            (crate / "src" / "b.rs").write_text(
+                "proptest! { #[test] fn roundtrip(x in any::<u8>()) { let _ = x; } }\n",
+                encoding="utf-8",
+            )
+            (crate / "tests" / "special.rs").write_text(
+                "proptest! { #[test] fn special_prop(x in any::<u8>()) { let _ = x; } }\n",
+                encoding="utf-8",
+            )
+
+            discovered, unresolved = RUNNER.discover(root)
+            self.assertEqual(unresolved, [])
+            self.assertEqual(
+                discovered,
+                {
+                    "//crates/delta:delta_special_test": ["special_prop"],
+                    "//crates/delta:delta_test": ["roundtrip", "roundtrip"],
+                },
+            )
+            matched, missing = RUNNER.match_compiled_tests(
+                ["a::roundtrip"], discovered["//crates/delta:delta_test"]
+            )
+            self.assertEqual(matched, ["a::roundtrip"])
+            self.assertEqual(missing, ["roundtrip (expected 2, found 1)"])
 
 
 if __name__ == "__main__":

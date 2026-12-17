@@ -174,13 +174,13 @@ def find_matching_delim(text: str, open_pos: int, open_ch: str, close_ch: str) -
     return n
 
 
-def extract_proptest_fns(source: str) -> set[str]:
-    """Return every Rust test function name driven by `proptest!` in `source`."""
+def extract_proptest_fns(source: str) -> list[str]:
+    """Return every Rust test function name driven by `proptest!` in `source` (preserving duplicates)."""
     cleaned = strip_rust_comments_and_strings(source)
     if "proptest!" not in cleaned:
-        return set()
+        return []
 
-    found: set[str] = set()
+    found: list[str] = []
 
     # 1. Block-form `proptest! { #[test] fn foo(...) { ... } ... }`.
     block_spans: list[tuple[int, int]] = []
@@ -193,7 +193,7 @@ def extract_proptest_fns(source: str) -> set[str]:
         block_spans.append((open_pos, close_pos))
         body = cleaned[open_pos + 1 : close_pos]
         for fn_match in TEST_FN_RE.finditer(body):
-            found.add(fn_match.group(1))
+            found.append(fn_match.group(1))
 
     # 2. Inline `proptest!(...)` inside an enclosing `#[test] fn foo(...) { ... }`.
     inline_positions = [
@@ -209,9 +209,9 @@ def extract_proptest_fns(source: str) -> set[str]:
                 continue
             fn_end = find_matching_delim(cleaned, brace_pos, "{", "}")
             if any(brace_pos < pos < fn_end for pos in inline_positions):
-                found.add(fn_match.group(1))
+                found.append(fn_match.group(1))
 
-    return found - EXCLUDED_TESTS
+    return sorted(fn for fn in found if fn not in EXCLUDED_TESTS)
 
 
 def _scan_starlark(text: str, blank_strings: bool) -> str:
@@ -273,10 +273,12 @@ def _split_top_level_args(code: str, no_strings: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _parse_srcs_expr(expr: str, expr_no_strings: str) -> tuple[list[str], list[str]]:
-    """Extract literal paths and glob patterns from a Starlark `srcs = ...` expression."""
+def _parse_srcs_expr(
+    expr: str, expr_no_strings: str
+) -> tuple[list[str], list[tuple[list[str], list[str]]]]:
+    """Extract literal paths and `(includes, excludes)` glob pairs from a `srcs = ...` expr."""
     literals: list[str] = []
-    globs: list[str] = []
+    globs: list[tuple[list[str], list[str]]] = []
     glob_ranges: list[tuple[int, int]] = []
     for m in GLOB_CALL_RE.finditer(expr_no_strings):
         open_pos = m.end() - 1
@@ -284,11 +286,22 @@ def _parse_srcs_expr(expr: str, expr_no_strings: str) -> tuple[list[str], list[s
         glob_ranges.append((m.start(), close_pos + 1))
         inner_code = expr[open_pos + 1 : close_pos]
         inner_no_str = expr_no_strings[open_pos + 1 : close_pos]
-        # First positional argument to `glob([...], exclude = ...)` is the include list.
         args = _split_top_level_args(inner_code, inner_no_str)
-        if args:
-            first_start, first_end = args[0]
-            globs.extend(STRING_LIT_RE.findall(inner_code[first_start:first_end]))
+        includes: list[str] = []
+        excludes: list[str] = []
+        for idx, (start, end) in enumerate(args):
+            arg_code = inner_code[start:end]
+            arg_no_str = inner_no_str[start:end]
+            if re.match(r"^\s*exclude\s*=", arg_no_str):
+                eq = arg_no_str.find("=")
+                excludes.extend(STRING_LIT_RE.findall(arg_code[eq + 1 :]))
+            elif re.match(r"^\s*include\s*=", arg_no_str):
+                eq = arg_no_str.find("=")
+                includes.extend(STRING_LIT_RE.findall(arg_code[eq + 1 :]))
+            elif idx == 0 and "=" not in arg_no_str:
+                includes.extend(STRING_LIT_RE.findall(arg_code))
+        if includes:
+            globs.append((includes, excludes))
 
     for lit_m in STRING_LIT_RE.finditer(expr):
         if any(start <= lit_m.start() < end for start, end in glob_ranges):
@@ -373,9 +386,12 @@ def resolve_bazel_target(
     chosen = None
     if rel_posix.startswith("tests/"):
         for rule in rules:
-            if rel_posix in rule["srcs"] or any(
-                _glob_matches_rel(rel_posix, pat) for pat in rule["src_globs"]
-            ):
+            in_globs = any(
+                any(_glob_matches_rel(rel_posix, inc) for inc in includes)
+                and not any(_glob_matches_rel(rel_posix, exc) for exc in excludes)
+                for includes, excludes in rule["src_globs"]
+            )
+            if rel_posix in rule["srcs"] or in_globs:
                 chosen = rule
                 break
     else:
@@ -401,9 +417,13 @@ def resolve_bazel_target(
 
 
 def discover(root: Path = ROOT) -> tuple[dict[str, list[str]], list[tuple[str, list[str]]]]:
-    """Discover `({bazel_target: sorted_fns}, [(unresolved_rel_path, sorted_fns)])` across crates."""
+    """Discover `({bazel_target: sorted_fns}, [(unresolved_rel_path, sorted_fns)])` across crates.
+
+    Preserves multiplicity when multiple files/modules in the same target define a property with
+    the same leaf function name, so `match_compiled_tests` catches missing duplicates.
+    """
     crates_dir = root / "crates"
-    discovered: dict[str, set[str]] = {}
+    discovered: dict[str, list[str]] = {}
     unresolved: list[tuple[str, list[str]]] = []
     if not crates_dir.is_dir():
         return {}, []
@@ -428,7 +448,7 @@ def discover(root: Path = ROOT) -> tuple[dict[str, list[str]], list[tuple[str, l
                 if target is None:
                     unresolved.append((rs_file.relative_to(root).as_posix(), sorted(fns)))
                     continue
-                discovered.setdefault(target, set()).update(fns)
+                discovered.setdefault(target, []).extend(sorted(fns))
 
     return {target: sorted(fns) for target, fns in sorted(discovered.items())}, unresolved
 
@@ -468,11 +488,24 @@ def validate_target_env(target: str, target_env: dict[str, str]) -> list[str]:
 def match_compiled_tests(
     compiled_names: list[str], fn_names: list[str]
 ) -> tuple[list[str], list[str]]:
-    """Return `(matched_compiled_names, missing_fn_names)` for exact leaf-name matching."""
-    wanted = set(fn_names)
-    matched = [name for name in compiled_names if name.rsplit("::", 1)[-1] in wanted]
-    matched_leaves = {name.rsplit("::", 1)[-1] for name in matched}
-    missing = sorted(wanted - matched_leaves)
+    """Return `(matched_compiled_names, missing_descriptions)` checking exact leaf multiplicity."""
+    expected_counts: dict[str, int] = {}
+    for fn in fn_names:
+        expected_counts[fn] = expected_counts.get(fn, 0) + 1
+
+    matched: list[str] = []
+    actual_counts: dict[str, int] = {}
+    for name in compiled_names:
+        leaf = name.rsplit("::", 1)[-1]
+        if leaf in expected_counts:
+            matched.append(name)
+            actual_counts[leaf] = actual_counts.get(leaf, 0) + 1
+
+    missing: list[str] = []
+    for fn, expected in sorted(expected_counts.items()):
+        actual = actual_counts.get(fn, 0)
+        if actual < expected:
+            missing.append(fn if expected == 1 else f"{fn} (expected {expected}, found {actual})")
     return matched, missing
 
 
