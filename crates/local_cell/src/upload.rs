@@ -5080,7 +5080,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             .await
         };
         written.map_err(failed)?;
-        Ok(Ended::of(cell, dir))
+        Ok(Ended::of(dir))
     }
 
     /// cladefs: what an unborn cell's plan holds but its head, the opening's own, of the cell
@@ -5748,29 +5748,35 @@ impl Publishing {
 
 /// cladefs: what ends with an unborn cell's making: its making record, removed (board 18522).
 #[derive(Clone)]
-struct Ended(Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>);
+struct Ended(Option<Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>>);
 
 impl Ended {
-    /// Of the making of `cell`, whose record `dir` holds.
-    fn of<D: Dir>(cell: CellId, dir: Arc<D>) -> Self {
+    /// Of the making whose record `dir`, its cell's directory, holds.
+    fn of<D: Dir>(dir: Arc<D>) -> Self {
         Self(Some(Arc::new(move || {
             let dir = Arc::clone(&dir);
-            async move {
-                let removed =
-                    host_fs::blocking_async(move || crate::making_record::remove(&*dir)).await;
-                // Left, it is resumed into finding its making ended, and removed then.
-                if let Err(err) = removed {
-                    log::warn!("cladefs: cell {cell}'s making ended, its record left: {err:#}");
-                }
-            }
-            .boxed()
+            host_fs::blocking_async(move || crate::making_record::remove(&*dir)).boxed()
         })))
     }
 
-    /// The making ended: its record removed.
-    async fn ended(&self) {
-        if let Some(ended) = &self.0 {
-            ended().await;
+    /// The making of `cell` ended: its record removed, durably, before anything takes the cell on
+    /// past its making, as its openings wait for it. A record left would be resumed once the cell
+    /// was opened again, into finding its head at a later epoch, as another's would be, and the
+    /// cell given up for it. So a removal failing, its host's disk in trouble a while, is tried
+    /// again, the making unended meanwhile; [`bucket_cell::Error::Raced`] if `bucket`'s host stops
+    /// first, the making left to its next boot, which finds it ended at its own claim still.
+    async fn ended<B: bucket_cell::Bucket>(
+        &self,
+        bucket: &B,
+        cell: CellId,
+    ) -> Result<(), bucket_cell::Error> {
+        let Some(ended) = &self.0 else { return Ok(()) };
+        let mut tries = 0u32;
+        loop {
+            let Err(err) = ended().await else { return Ok(()) };
+            tries = tries.saturating_add(1);
+            log::warn!("cladefs: cell {cell}'s making ended, its record not removed: {err:#}");
+            bucket_cell::states::wait_out_take(bucket, tries).await?;
         }
     }
 }
@@ -5864,7 +5870,7 @@ fn root_making<B: bucket_cell::Bucket + 'static>(
             }
         };
         // Made, or ended without it: never made again, nor resumed.
-        ended.ended().await;
+        ended.ended(&*bucket, cell).await?;
         Ok(publishing.made(&bucket, cell, created?).await)
     }
     .boxed()
@@ -6024,17 +6030,18 @@ fn fork_making<B: bucket_cell::Bucket + 'static>(
             // Another's: ended without it, nothing given up (board 18522).
             Err(err) if matches!(end, Some(ForkEnd::Moot)) => {
                 log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}; not its");
-                ended.ended().await;
+                ended.ended(&*bucket, cell).await?;
                 Err(err.into())
             }
             Ok(held) => {
+                // Its host stopping first, left to its next boot, which finds it made.
+                ended.ended(&*bucket, cell).await?;
                 if let Some(made) = made {
                     made();
                 }
                 if let Some(hold) = parent_hold {
                     hold.lock().unwrap().take();
                 }
-                ended.ended().await;
                 Ok(publishing.made(&bucket, cell, held).await)
             }
             Err(err) => {
@@ -6055,11 +6062,12 @@ fn fork_making<B: bucket_cell::Bucket + 'static>(
                         version,
                         (holder, planned_token),
                     );
-                    match given_up.await {
-                        Ok(_) => ended.ended().await,
-                        Err(why) => {
-                            log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}")
-                        }
+                    let ended = match given_up.await {
+                        Ok(_) => ended.ended(&*bucket, cell).await,
+                        Err(why) => Err(why),
+                    };
+                    if let Err(why) = ended {
+                        log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}");
                     }
                 };
                 spawn(giving_up.boxed());
@@ -6194,7 +6202,7 @@ fn resume_making<D: Dir, B: bucket_cell::Bucket + 'static>(
     let placement = token.unwrap_or(0).max(head.token);
     let head = Head { token: placement, ..head };
     let publishing = Publishing::resumed(placement);
-    let ended = Ended::of(cell, dir);
+    let ended = Ended::of(dir);
     let raiser = make_raiser(
         Some(Arc::clone(host)),
         Arc::clone(&bucket),

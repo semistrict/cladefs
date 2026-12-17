@@ -217,13 +217,17 @@ pub fn read<D: Dir>(dir: &D, cell: CellId) -> Result<Option<MakingRecord>, Error
     Ok(Some(record))
 }
 
-/// Removes `dir`'s making record, its making ended: unsynced, as one a crash brings back is
-/// resumed into finding its making ended.
+/// Removes `dir`'s making record, its making ended: durably, before anything takes the cell on
+/// past its making. A record a crash brought back once the cell was opened again would be resumed
+/// into finding its head at a later epoch, as another's would be, and the cell given up for it.
+/// Synced if found gone too, as a removal before may have been, its sync lost.
 pub fn remove<D: Dir>(dir: &D) -> Result<(), Error> {
     match dir.remove(MAKING) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        removed => removed.context("removing the cell's making record"),
+        // Gone already: what is left is its removal's sync.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        removed => removed.context("removing the cell's making record")?,
     }
+    dir.sync_dir("").context("syncing the cell's directory, its making record removed")
 }
 
 #[cfg(test)]
@@ -317,17 +321,22 @@ mod tests {
                 let dir = crate::MemDir::serial();
                 dir.fail_after(Some(failing));
                 let synced = write(&dir, &record).is_ok() && dir.sync_dir("").is_ok();
-                let removed = synced && failing % 2 == 1 && remove(&dir).is_ok();
+                // Its removal tried, perhaps failing past its unlink, its sync not done.
+                let removing = synced && failing % 2 == 1;
+                let removed = removing && remove(&dir).is_ok();
                 dir.fail_after(None);
                 let crashed = dir.crash_corrupting(seed);
                 match read(&crashed, CELL) {
                     Ok(Some(found)) => {
                         assert_eq!(found, record, "seed {seed}, failing after {failing}");
+                        // A record removed, then brought back by a crash, is resumed once its cell
+                        // was opened again, its head taken for another's.
+                        assert!(!removed, "seed {seed}: a record removed, back after a crash");
                         whole += 1;
                     }
                     Ok(None) => {
                         assert!(
-                            !synced || removed,
+                            !synced || removing,
                             "seed {seed}: a record synced, its directory too, lost to a crash"
                         );
                         none += 1;
