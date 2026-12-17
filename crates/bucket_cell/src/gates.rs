@@ -51,12 +51,15 @@ impl Stored {
     }
 
     /// Its metadata, or what a move will make of its `formats`: every storage version up to its
-    /// gates', its history unknown.
-    fn metadata(self) -> Metadata {
+    /// gates', its history unknown. Validates legacy `formats` bounds before materializing the
+    /// synthetic `storage_versions` set so an out-of-range storage version (up to `u32::MAX`)
+    /// cannot exhaust memory.
+    fn metadata(self) -> Result<Metadata, Error> {
         match self {
-            Self::Metadata(metadata, _) => metadata,
+            Self::Metadata(metadata, _) => Ok(metadata),
             Self::Formats { gates, .. } => {
-                Metadata::new(gates, (OLDEST_STORAGE..=gates.storage).collect())
+                gates.validate()?;
+                Ok(Metadata::new(gates, (OLDEST_STORAGE..=gates.storage).collect()))
             }
         }
     }
@@ -97,6 +100,7 @@ where
     if moved && let Some(object) = get(layout::METADATA).await? {
         return metadata(object);
     }
+    gates.validate()?;
     Ok(Some(Stored::Formats { gates, moved, version: object.meta.version }))
 }
 
@@ -203,7 +207,7 @@ pub async fn get(bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
 /// `bucket`'s metadata (`cladefsctl formats`), or what its move to [`layout::METADATA`] will make
 /// of its `formats`; `Ok(None)` if it has neither.
 pub async fn metadata(bucket: &impl Bucket) -> Result<Option<Metadata>, Error> {
-    Ok(stored(bucket).await?.map(Stored::metadata))
+    stored(bucket).await?.map(Stored::metadata).transpose()
 }
 
 /// What [`update`] found of a bucket's gates, and left.
@@ -875,6 +879,50 @@ mod tests {
                 Some(old_gates),
                 "unrelated bucket's gates must remain untouched when identity verification fails"
             );
+        });
+    }
+
+    #[test]
+    fn legacy_formats_metadata_refuses_out_of_range_storage_before_materializing() {
+        use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, GateError, OLDEST_STORAGE};
+        block_on(async {
+            // storage = 0 is rejected by decode as Corrupt.
+            let zero_bucket = memory();
+            let zero_gates = Gates { storage: 0, removed_fxfs: CURRENT_REMOVED_FXFS };
+            bucket::create(&zero_bucket, layout::FORMATS, zero_gates.encode()).await.unwrap();
+            assert!(matches!(
+                metadata(&zero_bucket).await,
+                Err(Error::Gates(GateError::Corrupt(_)))
+            ));
+
+            // Supported bounds [OLDEST_STORAGE, CURRENT_STORAGE] succeed and synthesize 1..=storage.
+            for storage in [OLDEST_STORAGE, CURRENT_STORAGE] {
+                let b = memory();
+                let gates = Gates { storage, removed_fxfs: CURRENT_REMOVED_FXFS };
+                bucket::create(&b, layout::FORMATS, gates.encode()).await.unwrap();
+                let loaded = metadata(&b).await.unwrap().expect("metadata present");
+                assert_eq!(loaded.gates(), gates);
+                assert_eq!(loaded.storage_versions, (OLDEST_STORAGE..=storage).collect());
+            }
+
+            // Above CURRENT_STORAGE (including u32::MAX) must be refused by name before
+            // materializing the synthetic set.
+            for above in [CURRENT_STORAGE + 1, u32::MAX] {
+                let future_bucket = memory();
+                let future = Gates { storage: above, removed_fxfs: CURRENT_REMOVED_FXFS };
+                bucket::create(&future_bucket, layout::FORMATS, future.encode()).await.unwrap();
+                let err = metadata(&future_bucket)
+                    .await
+                    .expect_err("legacy formats above CURRENT_STORAGE must refuse");
+                assert!(
+                    matches!(
+                        err,
+                        Error::Gates(GateError::IncompatibleGate { knob: "storage", gated, .. })
+                            if gated == above
+                    ),
+                    "expected IncompatibleGate for storage={above}, got {err:?}"
+                );
+            }
         });
     }
 }

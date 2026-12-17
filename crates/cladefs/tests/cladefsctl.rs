@@ -400,3 +400,27 @@ fn write_floor_and_storage_versions_refuse_boot_while_formats_ratchet_and_readon
     let shown = ctl.run(&[Path::new("formats"), Path::new(&url)]).unwrap();
     assert!(shown.contains(&format!("storage_versions {CURRENT_STORAGE} {future_version}")), "{shown}");
 }
+
+#[test]
+fn formats_refuses_legacy_formats_past_current_storage() {
+    use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, OLDEST_STORAGE};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bucket");
+    std::fs::create_dir_all(&root).unwrap();
+    let url = format!("file://{}/", root.display());
+    let ctl = Cladefsctl { daemon: None, env: Vec::new() };
+    let expected_range = format!("versions {OLDEST_STORAGE} to {CURRENT_STORAGE}");
+
+    for above in [CURRENT_STORAGE + 1, u32::MAX] {
+        let future = formats::Gates { storage: above, removed_fxfs: CURRENT_REMOVED_FXFS };
+        std::fs::write(root.join(bucket_cell::layout::FORMATS), future.encode()).unwrap();
+
+        let err = ctl
+            .run(&[Path::new("formats"), Path::new(&url)])
+            .expect_err("cladefsctl formats must refuse legacy formats past CURRENT_STORAGE");
+        assert!(
+            err.contains(&above.to_string()) && err.contains(&expected_range),
+            "expected refusal naming {above} and {expected_range}, got: {err}"
+        );
+    }
+}
