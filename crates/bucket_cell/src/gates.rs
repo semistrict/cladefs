@@ -115,27 +115,34 @@ async fn stored_once(bucket: &impl Bucket) -> Result<Option<Stored>, Error> {
     stored_by(|key| once(bucket, key)).await
 }
 
-/// Checks that a resolved member bucket `member` is at or above this build's write floor
-/// (`OLDEST_WRITABLE_STORAGE`). When `loads_gates` is true and the cached ratchet is below the
-/// floor, re-probes stored gates once so a live ratchet unblocks writes without a restart.
+/// Holds `member`, a bucket opened before, to this build's write floor
+/// (`OLDEST_WRITABLE_STORAGE`). A level only rises, so a handle whose opening loaded its gates
+/// (`loads_gates`) and holds them at or above the floor is asked nothing. Else its gates are read
+/// again, once, and the write goes by what they say: a bucket ratcheted since it was opened is
+/// written with no restart.
+///
+/// What is read goes into the handle by [`Ratchet::advance`], never stored over it: the answer of
+/// a read that was long in coming, from before a ratchet, lowers nothing a later answer raised
+/// (review 1464), as it would for every other user of the handle.
 #[cfg(feature = "full")]
 pub(crate) async fn check_member_writable(
     member: &impl Bucket,
     loads_gates: bool,
 ) -> Result<(), Error> {
-    if loads_gates {
-        if member.ratchet().storage() < formats::gates::OLDEST_WRITABLE_STORAGE {
-            load_once_for_host(member, member.ratchet()).await?;
-        }
-        formats::gates::check_writable_storage(member.ratchet().storage())?;
-    } else if let Some(stored) = stored_once(member).await? {
-        let gates = stored.validate_readable()?;
-        gates.check_writable()?;
-        member.ratchet().load(gates)?;
-    } else {
-        formats::gates::check_writable_storage(member.ratchet().storage())?;
+    let cached = member.ratchet().storage();
+    if loads_gates && cached >= formats::gates::OLDEST_WRITABLE_STORAGE {
+        return Ok(formats::gates::check_writable_storage(cached)?);
     }
-    Ok(())
+    match stored_once(member).await? {
+        Some(stored) => {
+            let gates = stored.validate_readable()?;
+            gates.check_writable()?;
+            member.ratchet().advance(gates)?;
+            Ok(())
+        }
+        // No gates of its own: at the level its handle holds, a pre-ratchet bucket's the oldest.
+        None => Ok(formats::gates::check_writable_storage(member.ratchet().storage())?),
+    }
 }
 
 /// The object at `key` in `bucket`, asked for once: `None` if it has none.
@@ -924,5 +931,44 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// Gates read again go into a handle by `advance` (review 1464). Two reads of a bucket's
+    /// gates are under way as it is ratcheted twice: the one answered between the two ratchets
+    /// is read last, and must lower nothing the other raised, or the handle's users write the
+    /// older version into a bucket ratcheted past it.
+    #[test]
+    fn an_old_answer_read_late_lowers_no_handle() {
+        use crate::bucket::PutMode;
+        use crate::testing::{Fault, SimBucket, ratchet_at};
+        use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
+        use std::task::{Context, Poll};
+
+        // Opened below the floor, so that each write reads its gates again.
+        let sim = SimBucket::new().with_ratchet(ratchet_at(OLDEST_WRITABLE_STORAGE - 1));
+        let gated = |storage| {
+            let gates = Gates { storage, removed_fxfs: CURRENT_REMOVED_FXFS };
+            crate::Bytes::from(Metadata::new(gates, BTreeSet::from([storage])).encode())
+        };
+        let put = |storage| sim.put(layout::METADATA, gated(storage), PutMode::Overwrite);
+        sim.served(put(OLDEST_WRITABLE_STORAGE)).0.unwrap();
+
+        // Asked and answered at the floor, its answer not yet read.
+        let mut context = Context::from_waker(futures::task::noop_waker_ref());
+        let mut late = std::pin::pin!(check_member_writable(&*sim, true));
+        assert!(late.as_mut().poll(&mut context).is_pending());
+        sim.complete(0, Fault::None);
+
+        // The bucket is ratcheted again, and a second read finds it so.
+        sim.served(put(CURRENT_STORAGE)).0.unwrap();
+        sim.served(check_member_writable(&*sim, true)).0.unwrap();
+        assert_eq!(sim.ratchet().storage(), CURRENT_STORAGE);
+
+        // The first, read now, may write, and lowers nothing.
+        let Poll::Ready(late) = late.as_mut().poll(&mut context) else {
+            panic!("its request was answered")
+        };
+        late.unwrap();
+        assert_eq!(sim.ratchet().storage(), CURRENT_STORAGE);
     }
 }
