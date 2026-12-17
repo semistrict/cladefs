@@ -181,11 +181,8 @@ fn declaring_loss_prevents_reuse_of_the_old_volume() {
     std::fs::create_dir(&disk).unwrap();
     std::fs::create_dir(&root).unwrap();
     let url = format!("file://{}/", root.display());
-    let key = dir.path().join("loss.key");
-    std::fs::write(&key, [42; 32]).unwrap();
     let (mut cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
     cfg.disks[0].durable = true;
-    cfg.wal.loss_key_file = Some(key);
     cfg.bucket.url = Some(url.clone());
     let config = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
     let master = "ab".repeat(32);
@@ -198,8 +195,6 @@ fn declaring_loss_prevents_reuse_of_the_old_volume() {
         id
     });
     ctl.run(&[
-        Path::new("--config"),
-        &config,
         Path::new("declare-wal-lost"),
         Path::new(&url),
         Path::new(&id),

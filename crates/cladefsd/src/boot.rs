@@ -182,12 +182,6 @@ pub(super) async fn boot_embedded_with_vars(
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
     let home = load_home_bucket_metadata(daemon).await?;
-    if let Some(path) = config.wal.loss_key_file.clone() {
-        let key = host_fs::blocking_async(move || bucket_cell::wal_loss::load_key(&path))
-            .await
-            .context("reading [wal].loss_key_file")?;
-        home.bucket.set_loss_key(key)?;
-    }
     cladefs_core::bucket::initialize_kms_on(&daemon.host, home.entry.as_ref())
         .map_err(anyhow::Error::msg)?;
     // Its bucket KMS told the identity boot verified, so that the first key it unwraps, a fork's,
@@ -275,9 +269,9 @@ pub(super) async fn boot_embedded_with_vars(
 
     crate::versions::Versions::recover_on_boot(daemon);
 
-    // Record configured `[wal].detach_idle_secs` (`None` = keep `Record::wal` attached while
+    // Record configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while
     // writable, board 17272).
-    let _ = daemon.wal_detach_idle.set(config.wal.detach_idle_secs.map(Duration::from_secs));
+    let _ = daemon.wal_detach_idle.set(config.disk.detach_idle_secs.map(Duration::from_secs));
     // OnceLock: boot_embedded initializes drain_mode once for this Daemon instance (board 17273).
     let _ = daemon.drain_mode.set(config.daemon.drain_mode);
 
@@ -289,7 +283,7 @@ pub(super) async fn boot_embedded_with_vars(
         Option<std::path::PathBuf>,
         std::path::PathBuf,
         Arc<local_cell::wal_volume::WalVolume>,
-    )> = if let Some(dir) = &config.wal.dir {
+    )> = if let Some(dir) = &config.disk.shared_volume_dir {
         let dir_check = dir.clone();
         let disk_checks: Vec<(String, std::path::PathBuf)> =
             pool.disks().iter().map(|d| (d.id.clone(), d.cells_dir.clone())).collect();
@@ -306,7 +300,7 @@ pub(super) async fn boot_embedded_with_vars(
                     .with_context(|| format!("stating {}", canonical_dir.display()))?
                     .dev()
             };
-            // Reject incompatible legacy placement where `[wal].dir` points to a different
+            // Reject incompatible placement where `[disk].shared_volume_dir` points to a different
             // mount/filesystem than the managed disks' `cells/` directories (checking BOTH path
             // ancestry AND filesystem `st_dev` so nested ephemeral mounts beneath `cells/` are
             // rejected hard; board 17308, H2).
@@ -325,11 +319,11 @@ pub(super) async fn boot_embedded_with_vars(
                 };
                 anyhow::ensure!(
                     canonical_cells.starts_with(&canonical_dir) && cells_dev == wal_dev,
-                    "[wal].dir ({}, dev={wal_dev}) must be on the same filesystem and contain \
-                     managed disk {disk_id} cells directory ({}, dev={cells_dev}): durable \
-                     cell_dir volumes store un-uploaded WAL payloads directly in each disk's \
-                     cells/ directory; mount the durable volume at [[disks]].path (and optional \
-                     local NVMe part-cache via [disk].part_cache_dirs)",
+                    "[disk].shared_volume_dir ({}, dev={wal_dev}) must be on the same filesystem \
+                     and contain managed disk {disk_id} cells directory ({}, dev={cells_dev}): \
+                     durable cell_dir volumes store un-uploaded WAL payloads directly in each \
+                     disk's cells/ directory; mount the durable volume at [[disks]].path (and \
+                     optional local NVMe part-cache via [disk].part_cache_dirs)",
                     canonical_dir.display(),
                     canonical_cells.display(),
                 );
@@ -348,24 +342,18 @@ pub(super) async fn boot_embedded_with_vars(
         vec![(None, None, canonical_dir, volume)]
     } else {
         // Default per-disk durable volume architecture (boards 16996, 17308): open one
-        // `WalVolume` (`volume.sb` + `volume.lock`) at the root of each healthy managed disk,
+        // `WalVolume` (`volume.sb` + `volume.lock`) at the root of each healthy durable disk,
         // automatically upgrading any legacy `<disk>/wal/wal.sb` on startup by inheriting its
         // exact RFC 9562 UUIDv7 once the legacy ring is drained.
-        let custom_wal_dirs: std::collections::HashMap<String, std::path::PathBuf> = config
-            .disks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| {
-                entry.wal_dir.as_ref().map(|dir| (entry.effective_id(i), dir.clone()))
-            })
-            .collect();
         let mut seen_roots: std::collections::HashMap<std::path::PathBuf, String> =
             std::collections::HashMap::new();
         let mut opened = Vec::with_capacity(pool.disks().len());
         for disk in pool.disks() {
-            let eligible = config.disks.iter().enumerate().any(|(i, entry)| {
-                (entry.durable || entry.wal_dir.is_some()) && entry.effective_id(i) == disk.id
-            });
+            let eligible = config
+                .disks
+                .iter()
+                .enumerate()
+                .any(|(i, entry)| entry.durable && entry.effective_id(i) == disk.id);
             let disk_root = disk
                 .cells_dir
                 .parent()
@@ -373,7 +361,6 @@ pub(super) async fn boot_embedded_with_vars(
             let root_check = disk_root.to_path_buf();
             let cells_check = disk.cells_dir.clone();
             let disk_id_check = disk.id.clone();
-            let custom_wal_check = custom_wal_dirs.get(&disk.id).cloned();
             let (canonical_root, legacy_wal_dir) =
                 host_fs::blocking_async(move || -> anyhow::Result<_> {
                     host_fs::create_dir_all(&root_check).with_context(|| {
@@ -419,22 +406,18 @@ pub(super) async fn boot_embedded_with_vars(
                         canonical_cells.display(),
                         canonical_root.display(),
                     );
-                    // Normalize away trailing slashes / `.` so `symlink_metadata` inspects the
-                    // final path component itself rather than traversing a dangling symlink (H2).
-                    let wal_candidate: std::path::PathBuf = custom_wal_check
-                        .unwrap_or_else(|| canonical_root.join("wal"))
-                        .components()
-                        .collect();
+                    let wal_candidate: std::path::PathBuf =
+                        canonical_root.join("wal").components().collect();
                     let (canonical_wal, wal_dev) = match host_fs::symlink_metadata(&wal_candidate) {
                         Ok(meta) => {
                             anyhow::ensure!(
                                 !meta.file_type().is_symlink(),
-                                "disk {disk_id_check}: WAL directory ({}) cannot be a symlink (H2)",
+                                "disk {disk_id_check}: legacy WAL directory ({}) cannot be a symlink (H2)",
                                 wal_candidate.display(),
                             );
                             let cw = host_fs::canonicalize(&wal_candidate).with_context(|| {
                                 format!(
-                                    "canonicalizing wal_dir for disk {disk_id_check} ({})",
+                                    "canonicalizing legacy WAL dir for disk {disk_id_check} ({})",
                                     wal_candidate.display()
                                 )
                             })?;
@@ -455,13 +438,10 @@ pub(super) async fn boot_embedded_with_vars(
                         }
                     };
                     anyhow::ensure!(
-                        (canonical_wal == canonical_root
-                            || canonical_wal == canonical_root.join("wal"))
+                        canonical_wal == canonical_root.join("wal")
                             && wal_dev.is_none_or(|d| d == root_dev),
-                        "disk {disk_id_check}: WAL directory ({}) cannot be separate \
-                         from or on a different filesystem than disk root ({}): durable \
-                         cell_dir volumes store un-uploaded WAL payloads directly in each \
-                         disk's cells/ directory; mount the durable volume at [[disks]].path",
+                        "disk {disk_id_check}: legacy WAL directory ({}) cannot be on a different \
+                         filesystem than disk root ({})",
                         canonical_wal.display(),
                         canonical_root.display(),
                     );
