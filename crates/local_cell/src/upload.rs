@@ -4628,6 +4628,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // (review 916 #5357). Of a making a boot resumed, nothing to open on at once (board
         // 18522): its making waited for likewise, ended whichever way, the cell then taken as its
         // head says, or found none.
+        self.settle_kept_making(&recovering, bucket).await?;
         if self.options.require_wal.is_none()
             && let Some(host) = &self.host
             && let Some(unborn) = host.takings.adopt(cell, recovering.bucket())
@@ -4642,9 +4643,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     return Err(bucket_cell::Error::Stale.into());
                 }
                 let waited = unborn.making.clone().map(|made| match made {
-                    // A resumed making's end, whichever: its head, or none, read by the take
-                    // below, which answers for the cell as the bucket holds it.
-                    Err(_) if resumed => Ok(()),
+                    // A resumed making's end, but one left to the next boot (its host stopping,
+                    // its record kept, the cell to be taken past it by none: hotbed review 1407
+                    // #6212): its head, or none, read by the take below, which answers for the
+                    // cell as the bucket holds it.
+                    Err(err) if resumed && !making_deferred(&err) => Ok(()),
                     made => made.map(drop),
                 });
                 if let Err(err) = cancel.run(waited).await {
@@ -5081,6 +5084,48 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         };
         written.map_err(failed)?;
         Ok(Ended::of(dir))
+    }
+
+    /// cladefs: what an opening does before its take moves the cell `recovering` recovered past
+    /// any making of it (board 18522): a making its directory keeps that no one resumed (its boot's
+    /// resume failed as it read the disk, to be tried again) is resumed now, so that the opening
+    /// waits for it, rather than take the cell from under it at a later epoch, which the making,
+    /// resumed after, would take for another's (hotbed review 1407 #6213); and, none kept, that
+    /// absence is made durable, once a run, so that no power loss brings back a record a run
+    /// before removed and ended before its removal's sync (#6214). Only a take moves a cell past
+    /// its making, so every take is behind this.
+    async fn settle_kept_making(
+        &self,
+        recovering: &Recovering<D>,
+        bucket: &Arc<B>,
+    ) -> Result<(), Failure> {
+        let Some(host) = &self.host else { return Ok(()) };
+        let (cell, url) = (recovering.cell(), recovering.bucket());
+        let synced = host.takings.keeps_none(cell, url);
+        let dir = recovering.shared_dir();
+        let read = {
+            let dir = Arc::clone(&dir);
+            host_fs::blocking_async(move || {
+                use anyhow::Context as _;
+                let record = crate::making_record::read(&*dir, cell)?;
+                if record.is_none() && !synced {
+                    dir.sync_dir("").context("syncing the cell's directory, keeping no making")?;
+                }
+                Ok::<_, anyhow::Error>(record)
+            })
+            .await
+        };
+        let failed = |err: anyhow::Error| {
+            Failure::Local(Arc::new(err.context(format!("cell {cell}'s making record"))))
+        };
+        let Some(record) = read.map_err(failed)? else {
+            host.takings.kept_none(cell, url);
+            return Ok(());
+        };
+        let maker = (Arc::clone(bucket), url.map(str::to_owned));
+        let kms = Arc::clone(&self.keys.kms);
+        let left = (recovering.token(), recovering.has_wal());
+        resume_making(host, (dir, record), maker, kms, self.spawn.clone(), left)
     }
 
     /// cladefs: what an unborn cell's plan holds but its head, the opening's own, of the cell

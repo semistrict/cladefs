@@ -30,7 +30,7 @@ use bucket_cell::head;
 use bucket_cell::keys::Ring;
 use bucket_cell::layout::{CellId, Head};
 use futures::future::{BoxFuture, Shared};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -230,6 +230,11 @@ pub(crate) struct Takings {
     /// The makings not done yet, which a daemon draining waits for ([`Takings::settled`]).
     makings: AtomicUsize,
     settled: event_listener::Event,
+    /// The cells whose directories an opening of this daemon's run found keeping no making record,
+    /// that found absence made durable (board 18522, hotbed review 1407 #6214): a record removed
+    /// by a run before, its removal's sync lost with that run's process, never back once a take
+    /// went past its making. Synced once a run: this run's removals are synced as they are made.
+    kept_none: Mutex<HashSet<Key>>,
 }
 
 /// A making under way, counted until it is done, whatever ends it ([`Takings::making`]).
@@ -339,6 +344,20 @@ impl Takings {
         let Some(Left::Unborn(_)) = left.get(&key) else { return None };
         let Some(Left::Unborn(unborn)) = left.remove(&key) else { return None };
         Some(unborn)
+    }
+
+    /// Whether an opening of this daemon's run found `cell`'s directory, of the bucket `bucket`
+    /// names, keeping no making record, durably ([`Takings::kept_none`]).
+    pub(crate) fn keeps_none(&self, cell: CellId, bucket: Option<&str>) -> bool {
+        let kept = self.kept_none.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.contains(&key(cell, bucket))
+    }
+
+    /// Notes that `cell`'s directory, of the bucket `bucket` names, keeps no making record, its
+    /// absence durable: what a later opening's look for one need not sync again.
+    pub(crate) fn kept_none(&self, cell: CellId, bucket: Option<&str>) {
+        let mut kept = self.kept_none.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.insert(key(cell, bucket));
     }
 
     /// Whether `cell`, of the bucket `bucket` names, is unborn as an opening here left it, for an
