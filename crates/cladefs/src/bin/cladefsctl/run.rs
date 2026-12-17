@@ -69,6 +69,15 @@ impl Command {
     ) -> anyhow::Result<()> {
         use cladefs::cladefsd::control::{self, proto::*};
 
+        // Leave both old fields zero for a pin. An older daemon must
+        // reject the request even when a missing version means live.
+        let select = |cell: u64, selected: bucket_cell::pinned::VersionId| {
+            let (version, pin) = selected.wire();
+            match pin {
+                Some(id) => (0, 0, Some(PinnedVersion { cell, id })),
+                None => (cell, version, None),
+            }
+        };
         let mut daemon = connect_within(timeout, socket, control::connect(socket)).await?;
         macro_rules! call {
             ($what:expr, $method:ident, $request:expr) => {
@@ -163,32 +172,45 @@ impl Command {
                 let made = call!(format!("forking cell {cell}"), fork_cell, request);
                 println!("{}", cladefs::CellId { tenant: made.tenant, id: made.cell });
             }
-            Self::Version { target } => {
-                let cell = target;
-                let request =
-                    MakeVersionRequest { tenant: cell.tenant, cell: cell.id, keep_last: 0 };
+            Self::Version { target: cell, uploaded } => {
+                let request = MakeVersionRequest {
+                    tenant: cell.tenant,
+                    cell: if uploaded { 0 } else { cell.id },
+                    uploaded_cell: if uploaded { cell.id } else { 0 },
+                    keep_last: 0,
+                };
                 let made = call!(format!("making a version of cell {cell}"), make_version, request);
-                println!("{:x}", made.version);
+                let id = bucket_cell::pinned::VersionId::parse(made.version, made.uuid.as_deref())
+                    .context("invalid version returned by daemon")?;
+                println!("{id:x}");
             }
-            Self::Versions { target } => {
-                let cell = target;
-                let request = ListVersionsRequest { tenant: cell.tenant, cell: cell.id };
+            Self::Versions { target: cell } => {
+                let request = ListVersionsRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    include_pinned: true,
+                };
                 let listed =
                     call!(format!("listing the versions of cell {cell}"), list_versions, request);
-                let versions: Vec<_> = listed
-                    .versions
-                    .into_iter()
-                    .map(|Version { id, uploaded, shared }| cladefs::VersionInfo {
-                        id,
-                        uploaded,
-                        shared,
-                    })
-                    .collect();
-                print_versions(&versions);
+                print_versions(&listed.versions)?;
             }
-            Self::DropVersions { target, versions } => {
-                let cell = target;
-                let request = DropVersionsRequest { tenant: cell.tenant, cell: cell.id, versions };
+            Self::DropVersions { target: cell, versions: ids } => {
+                let mut versions = vec![];
+                let mut uuids = vec![];
+                for id in ids {
+                    match id.wire() {
+                        (_, Some(uuid)) => uuids.push(uuid),
+                        (n, None) => versions.push(n),
+                    }
+                }
+                let pinned = (!uuids.is_empty())
+                    .then_some(drop_versions_request::Pinned { cell: cell.id, ids: uuids });
+                let request = DropVersionsRequest {
+                    tenant: cell.tenant,
+                    cell: if pinned.is_some() { 0 } else { cell.id },
+                    versions,
+                    pinned,
+                };
                 call!(format!("dropping versions of cell {cell}"), drop_versions, request);
             }
             Self::Share { target, version, shared } => {
@@ -198,17 +220,19 @@ impl Command {
                 call!(format!("sharing version {version} of cell {cell}"), share_version, request);
             }
             Self::ForkVersion { from, ephemeral, target_tenant } => {
-                let cladefs::CellVersion { tenant, cell, version } = from;
+                let (source, selected) = from;
+                let (cell, version, pinned_version) = select(source.id, selected);
                 let request = ForkCellRequest {
                     version,
-                    tenant,
+                    pinned_version,
+                    tenant: source.tenant,
                     cell,
                     target_tenant,
                     persistent: Some(!ephemeral),
                     ..Default::default()
                 };
                 let made = call!(
-                    format!("forking version {version:x} of cell {cell:x}"),
+                    format!("forking version {selected:x} of cell {source}"),
                     fork_cell,
                     request
                 );
@@ -547,20 +571,28 @@ impl Command {
                 );
                 print!("{}", ephemeral_hosts_lines(&listed.hosts));
             }
-            Self::MountDisk { target: cell, version } => {
-                let request = MountDiskRequest { tenant: cell.tenant, cell: cell.id, version };
+            Self::MountDisk { target: cell, version: selected } => {
+                let (source, version, pinned_version) = select(cell.id, selected);
+                let request =
+                    MountDiskRequest { tenant: cell.tenant, cell: source, pinned_version, version };
                 let mounted = call!(
-                    format!("mounting version {version:x} of cell {cell}"),
+                    format!("mounting version {selected:x} of cell {cell}"),
                     mount_disk,
                     request
                 );
                 println!("{} {}", mounted.device, mounted.size);
             }
-            Self::UnmountDisk { target: cell, version, force } => {
-                let request =
-                    UnmountDiskRequest { tenant: cell.tenant, cell: cell.id, version, force };
+            Self::UnmountDisk { target: cell, version: selected, force } => {
+                let (source, version, pinned_version) = select(cell.id, selected);
+                let request = UnmountDiskRequest {
+                    tenant: cell.tenant,
+                    cell: source,
+                    pinned_version,
+                    version,
+                    force,
+                };
                 call!(
-                    format!("unmounting version {version:x} of cell {cell}"),
+                    format!("unmounting version {selected:x} of cell {cell}"),
                     unmount_disk,
                     request
                 );
@@ -574,8 +606,8 @@ impl Command {
                 for disk in listed.disks {
                     let cell = cladefs::CellId { tenant: disk.tenant, id: disk.cell };
                     println!(
-                        "{cell} {:x} {} {} reads={} bytes_read={} errors={}",
-                        disk.version,
+                        "{cell} {} {} {} reads={} bytes_read={} errors={}",
+                        disk.pinned_version.unwrap_or_else(|| format!("{:x}", disk.version)),
                         disk.device,
                         disk.size,
                         disk.reads,
@@ -584,19 +616,21 @@ impl Command {
                     );
                 }
             }
-            Self::Serve { protocol, target: cell, version, read_only, listen_addr } => {
+            Self::Serve { protocol, target: cell, version: selected, read_only, listen_addr } => {
+                let (source, version, pinned_version) = select(cell.id, selected);
                 macro_rules! serve {
                     ($label:literal, $method:ident, $request:ident) => {{
                         let request = $request {
                             tenant: cell.tenant,
-                            cell: cell.id,
+                            cell: source,
+                            pinned_version,
                             version,
                             read_only,
                             listen_addr,
                         };
                         let label = $label;
                         let exported = call!(
-                            format!("exporting cell {cell} (version {version:x}) over {label}"),
+                            format!("exporting cell {cell} (version {selected:x}) over {label}"),
                             $method,
                             request
                         );
@@ -611,23 +645,36 @@ impl Command {
                 let transport = if tls { "mtls" } else { "tcp" };
                 println!("{address} {mode} {transport}");
             }
-            Self::Stop { protocol, target: cell, version, force } => {
+            Self::Stop { protocol, target: cell, version: selected, force } => {
+                let (source, version, pinned_version) = select(cell.id, selected);
                 let what = |label: &str| {
-                    format!("stopping {label} export of cell {cell} (version {version:x})")
+                    format!("stopping {label} export of cell {cell} (version {selected:x})")
                 };
                 match protocol {
                     Protocol::NineP => {
                         call!(
                             what("9P"),
                             stop9p,
-                            Stop9pRequest { tenant: cell.tenant, cell: cell.id, version, force }
+                            Stop9pRequest {
+                                tenant: cell.tenant,
+                                cell: source,
+                                pinned_version,
+                                version,
+                                force
+                            }
                         );
                     }
                     Protocol::Nfs => {
                         call!(
                             what("NFSv4"),
                             stop_nfs,
-                            StopNfsRequest { tenant: cell.tenant, cell: cell.id, version, force }
+                            StopNfsRequest {
+                                tenant: cell.tenant,
+                                cell: source,
+                                pinned_version,
+                                version,
+                                force
+                            }
                         );
                     }
                 }

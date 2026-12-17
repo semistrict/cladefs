@@ -1333,6 +1333,7 @@ mod linux_main {
         };
         #[allow(deprecated)]
         let grpc_req = proto::ForkCellRequest {
+            pinned_version: None,
             version,
             tenant,
             cell,
@@ -1382,7 +1383,7 @@ mod linux_main {
             Ok(c) => c,
             Err(e) => return transient_reply(e),
         };
-        let grpc_req = proto::MakeVersionRequest { keep_last, tenant, cell };
+        let grpc_req = proto::MakeVersionRequest { uploaded_cell: 0, keep_last, tenant, cell };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.make_version(grpc_req)).await {
             Ok(Ok(resp)) => {
                 let v = resp.into_inner().version;
@@ -1845,6 +1846,7 @@ mod linux_main {
             Err(e) => return transient_reply(e),
         };
         let grpc_req = proto::WarmVersionRequest {
+            pinned_version: None,
             tenant,
             cell,
             version,
@@ -5208,7 +5210,7 @@ mod linux_main {
 
         let result: Option<std::result::Result<(), Status>> = match target_rpc {
             "warm_version" => tokio::select! {
-                r = client.warm_version(proto::WarmVersionRequest {
+                r = client.warm_version(proto::WarmVersionRequest { pinned_version: None,
                     tenant,
                     cell: cell.max(1),
                     version: version.max(1),
@@ -5255,6 +5257,7 @@ mod linux_main {
             "fork" => {
                 #[allow(deprecated)]
                 let freq = proto::ForkCellRequest {
+                    pinned_version: None,
                     version,
                     tenant,
                     cell: cell.max(1),

@@ -49,10 +49,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+pub use bucket_cell::pinned::VersionId;
+pub use cladefs_core::VersionInfo;
 pub use cladefs_core::{CellId, CellVersion, Errno, Error, Result};
 #[cfg(unix)]
 pub use cladefs_wire::memory_backend::{PersistedMemory, PersistedMemoryError};
 pub use cladefs_wire::{CellClient, DaemonConnection};
+pub use cladefsd::VersionSource;
 pub use cladefsd::control::unix_channel;
 pub use cladefsd::embedded::{EmbeddedCell, Kind};
 pub use cladefsd::external::{ExternalDaemon, ExternalHealthWatch, ExternalVmSocketGuard};
@@ -137,6 +140,12 @@ impl Config {
             durable: false,
         });
         Self::from_config(config)
+    }
+
+    /// Renewable reader pin lifetime. Non-default values require storage v10.
+    pub fn reader_pin_timeout_secs(mut self, seconds: std::num::NonZeroU32) -> Self {
+        self.inner.bucket.reader_pin_timeout_secs = Some(seconds);
+        self
     }
 
     /// Cells uploaded to the bucket at `url` (`s3://`, `gs://`, `file://`, ...).
@@ -282,6 +291,53 @@ impl Daemon {
         self.connect()?.open_cell(cell)
     }
 
+    /// Name either a writer commit or the latest complete upload.
+    pub async fn make_version(
+        &self,
+        cell: CellId,
+        source: VersionSource,
+    ) -> Result<VersionId, Error> {
+        let daemon = self.daemon.clone();
+        Ok(self.daemon.run(async move { daemon.make_version(cell, source).await }).await?)
+    }
+
+    pub async fn list_versions(&self, cell: CellId) -> Result<Vec<VersionInfo<VersionId>>, Error> {
+        let daemon = self.daemon.clone();
+        Ok(self.daemon.run(async move { daemon.list_versions(cell, true).await }).await?)
+    }
+
+    pub async fn drop_versions(&self, cell: CellId, ids: Vec<VersionId>) -> Result<(), Error> {
+        let daemon = self.daemon.clone();
+        Ok(self.daemon.run(async move { daemon.drop_versions(cell, ids).await }).await?)
+    }
+
+    /// Open an uploaded version read-only. A drop prevents further opens.
+    pub fn open_at(&self, cell: CellId, id: VersionId) -> Result<CellClient, Error> {
+        self.connect()?.open_at(cell, id)
+    }
+
+    /// Fork a writer version or a pinned version into a managed cell.
+    pub fn fork_at(
+        &self,
+        tenant: u64,
+        cell: CellId,
+        version: VersionId,
+        capacity: u64,
+    ) -> Result<CellClient, Error> {
+        let target = CellId { tenant, id: 0 }.to_string();
+        self.connect()?.open_forked_at(target, cell, version, capacity)
+    }
+
+    pub async fn fork_embedded_at(
+        &self,
+        tenant: u64,
+        cell: CellId,
+        version: VersionId,
+        capacity: u64,
+    ) -> Result<Arc<EmbeddedCell>, Error> {
+        Ok(self.daemon.fork_embedded_at(tenant, cell, version, capacity).await?)
+    }
+
     /// A new managed cell of `tenant`'s, of `capacity` bytes, on a disk the daemon picks, opened
     /// for a device: its ID is the client's ([`CellClient::cell`]).
     pub fn create(&self, tenant: u64, capacity: u64) -> Result<CellClient, Error> {
@@ -406,7 +462,7 @@ impl Daemon {
         gid: u32,
     ) -> std::result::Result<VmSocketGuard, Errno> {
         self.serve_vm_cells(
-            vec![VmCellGrant { version: 0, cell, read_only: false }],
+            vec![VmCellGrant { pinned_version: None, version: 0, cell, read_only: false }],
             socket,
             Some(uid),
             Some(gid),

@@ -102,11 +102,16 @@ impl Guest {
         &self,
         tenant: u64,
         from: cladefs_core::CellId,
-        version: u64,
+        version: impl Into<bucket_cell::pinned::VersionId>,
         capacity: u64,
     ) -> Result<u64, Errno> {
         let target = cladefs_core::CellId { tenant, id: 0 }.to_string();
-        let opening = Opening::ForkOf { tenant: from.tenant, cell: from.id, version, capacity };
+        let opening = Opening::ForkOf {
+            tenant: from.tenant,
+            cell: from.id,
+            version: version.into(),
+            capacity,
+        };
         self.opening(Path::new(&target), opening).await
     }
 
@@ -131,9 +136,14 @@ impl Guest {
     pub async fn open_disk_version(
         &self,
         cell: cladefs_core::CellId,
-        version: u64,
+        version: impl Into<bucket_cell::pinned::VersionId>,
     ) -> Result<u64, Errno> {
-        self.opening(Path::new(&cell.to_string()), Opening::DiskVersion(version)).await
+        use bucket_cell::pinned::VersionId;
+        let how = match version.into() {
+            VersionId::Writer(n) => Opening::DiskVersion(n),
+            VersionId::Pinned(id) => Opening::PinnedVersion(id),
+        };
+        self.opening(Path::new(&cell.to_string()), how).await
     }
 
     /// Opens an existing managed SQLite cell `cell` for writing (`Opening::ExistingSqlite`).

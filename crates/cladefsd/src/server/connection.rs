@@ -1343,7 +1343,10 @@ impl Connection {
         let request = Request::decode(&message).and_then(|request| {
             match &request {
                 // Disk versions have their own grant set, checked before pinning in open().
-                Request::Open { opening: codec::Opening::DiskVersion(_), .. } => {}
+                Request::Open {
+                    opening: codec::Opening::DiskVersion(_) | codec::Opening::PinnedVersion(_),
+                    ..
+                } => {}
                 Request::Open { path, opening: codec::Opening::ReadOnlySqlite, .. } => {
                     self.named(path).map(drop)?;
                 }

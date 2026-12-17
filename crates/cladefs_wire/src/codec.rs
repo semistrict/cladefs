@@ -21,6 +21,7 @@
 
 use crate::wire::*;
 use bucket_cell::cell::Kind;
+use bucket_cell::pinned::VersionId;
 use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::protocol::{
     check_extent_id, check_mapping, check_range_ends, check_root_len, check_stats_text,
@@ -124,6 +125,7 @@ pub enum Opening {
     ReadOnlyDisk,
     /// An uploaded disk version, strictly read-only.
     DiskVersion(u64),
+    PinnedVersion([u8; 16]),
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
     Create(u64, Kind),
@@ -133,15 +135,29 @@ pub enum Opening {
     CreateEphemeral(u64, Kind),
     /// To write, forked from the version `version` of the cell `cell` of `tenant`'s if it doesn't
     /// exist, of `capacity` bytes ([`OPEN_FORK`]): a VM restored from a snapshot.
-    ForkOf { tenant: u64, cell: u64, version: u64, capacity: u64 },
+    ForkOf {
+        tenant: u64,
+        cell: u64,
+        version: VersionId,
+        capacity: u64,
+    },
     /// To write, reopening an existing host-local ephemeral cell in place at its quiesced commit
     /// `committed` ([`OPEN_EPHEMERAL`]): `ENOENT` if missing, `EINVAL` if not ephemeral, `EEXIST`
     /// if the cell ID or latest commit number differs.
-    LocalEphemeral { tenant: u64, cell: u64, committed: u64, capacity: u64 },
+    LocalEphemeral {
+        tenant: u64,
+        cell: u64,
+        committed: u64,
+        capacity: u64,
+    },
     /// To write, reopening an existing host-local ephemeral memory cell in place
     /// ([`OPEN_EPHEMERAL`] | [`OPEN_MEMORY`]): `ENOENT` if missing, `EINVAL` if not an ephemeral
     /// memory cell, `EEXIST` if `cell != 0` and the cell ID differs.
-    ExistingEphemeralMemory { tenant: u64, cell: u64, capacity: u64 },
+    ExistingEphemeralMemory {
+        tenant: u64,
+        cell: u64,
+        capacity: u64,
+    },
 }
 
 /// Where a [`READ`]'s bytes go.
@@ -238,6 +254,7 @@ fn known_flags(kind: u32) -> Result<u32, Errno> {
                 | OPEN_EPHEMERAL
                 | OPEN_DISK
                 | OPEN_READ_ONLY
+                | OPEN_PINNED
         }
         READ => READ_TRANSFER,
         WRITE => cladefs_core::protocol::WRITE_SHARED_FLAGS | WRITE_TRANSFER,
@@ -332,6 +349,11 @@ impl<'a> Request<'a> {
             Request::Open { path, opening, build } => {
                 let path = path.as_os_str().as_bytes();
                 let mut payload = Vec::with_capacity(path.len() + 1 + build.len());
+                if let Opening::PinnedVersion(id)
+                | Opening::ForkOf { version: VersionId::Pinned(id), .. } = opening
+                {
+                    payload.extend_from_slice(id);
+                }
                 payload.extend_from_slice(path);
                 payload.push(0);
                 payload.extend_from_slice(build.as_bytes());
@@ -343,6 +365,10 @@ impl<'a> Request<'a> {
                     Opening::ReadOnlyDisk => {
                         (OPEN_DISK, OpenBody { version: VERSION, ..Default::default() })
                     }
+                    Opening::PinnedVersion(_) => (
+                        OPEN_PINNED | OPEN_READ_ONLY,
+                        OpenBody { version: VERSION, ..Default::default() },
+                    ),
                     Opening::DiskVersion(cell_version) => (
                         OPEN_DISK | OPEN_READ_ONLY,
                         OpenBody {
@@ -385,11 +411,11 @@ impl<'a> Request<'a> {
                         )
                     }
                     Opening::ForkOf { tenant, cell, version, capacity } => (
-                        OPEN_FORK,
+                        OPEN_FORK | flag(matches!(version, VersionId::Pinned(_)), OPEN_PINNED),
                         OpenBody {
                             capacity: *capacity,
                             cell: *cell,
-                            cell_version: *version,
+                            cell_version: version.parts().0,
                             tenant: *tenant,
                             version: VERSION,
                         },
@@ -566,7 +592,28 @@ impl<'a> Request<'a> {
             OPEN => {
                 let body: OpenBody = header.decode_body()?;
                 let OpenBody { capacity, cell, cell_version, tenant, .. } = body;
-                let opening = match flags {
+                let (selected, payload) = if has(OPEN_PINNED) {
+                    if cell_version != 0
+                        || (flags != OPEN_PINNED | OPEN_FORK
+                            && flags != OPEN_PINNED | OPEN_READ_ONLY)
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    let (id, rest) = payload.split_at_checked(16).ok_or(Errno::EINVAL)?;
+                    let id = id.try_into().map_err(|_| Errno::EINVAL)?;
+                    if !bucket_cell::layout::is_valid_uuid_v7(id) {
+                        return Err(Errno::EINVAL);
+                    }
+                    (VersionId::Pinned(id), rest)
+                } else {
+                    (VersionId::Writer(cell_version), payload)
+                };
+                let opening = match flags & !OPEN_PINNED {
+                    OPEN_READ_ONLY => {
+                        unused(&[capacity, cell, tenant])?;
+                        let VersionId::Pinned(id) = selected else { return Err(Errno::EINVAL) };
+                        Opening::PinnedVersion(id)
+                    }
                     0 => {
                         unused(&[capacity, cell, cell_version, tenant])?;
                         Opening::Existing
@@ -619,7 +666,7 @@ impl<'a> Request<'a> {
                         unused(&[cell, cell_version, tenant])?;
                         Opening::CreateEphemeral(capacity, Kind::Disk)
                     }
-                    OPEN_FORK => Opening::ForkOf { tenant, cell, version: cell_version, capacity },
+                    OPEN_FORK => Opening::ForkOf { tenant, cell, version: selected, capacity },
                     OPEN_EPHEMERAL => {
                         Opening::LocalEphemeral { tenant, cell, committed: cell_version, capacity }
                     }
@@ -879,7 +926,7 @@ const MOST_PATH: u64 = 4096 - 1;
 /// that means nothing.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn most_payload(header: &Header) -> u64 {
-    const OPEN_MAX: u64 = MOST_PATH + 1 + MAX_BUILD as u64;
+    const OPEN_MAX: u64 = MOST_PATH + 1 + MAX_BUILD as u64 + 16;
     const ROOT: u64 = cladefs_core::protocol::MAX_ROOT as u64;
     let has = |flag: u32| header.flags & flag != 0;
     let most = match header.kind {
@@ -1891,7 +1938,16 @@ mod tests {
             open(Opening::CreateEphemeral(a, Kind::Sqlite)),
             open(Opening::CreateEphemeral(a, Kind::Memory)),
             open(Opening::CreateEphemeral(a, Kind::Disk)),
-            open(Opening::ForkOf { tenant: c, cell: b, version: d, capacity: a }),
+            open(Opening::ForkOf { tenant: c, cell: b, version: d.into(), capacity: a }),
+            open(Opening::PinnedVersion([0x77, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0])),
+            open(Opening::ForkOf {
+                tenant: c,
+                cell: b,
+                version: VersionId::Pinned([
+                    0x77, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+                ]),
+                capacity: a,
+            }),
             open(Opening::LocalEphemeral { tenant: c, cell: b, committed: d, capacity: a }),
             open(Opening::ExistingEphemeralMemory { tenant: 0, cell: 0, capacity: a }),
             open(Opening::ExistingEphemeralMemory { tenant: c, cell: b.max(1), capacity: a }),
@@ -2207,6 +2263,8 @@ mod tests {
             let message = Message { header, payload: payload.to_vec(), fds: vec![] };
             assert_eq!(Request::decode(&message).err(), Some(Errno::EINVAL), "{kind}, {flags:#x}");
         };
+        refused(OPEN, OPEN_PINNED | OPEN_FORK, b"short");
+        refused(OPEN, OPEN_PINNED | OPEN_READ_ONLY, &[0; 20]);
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");

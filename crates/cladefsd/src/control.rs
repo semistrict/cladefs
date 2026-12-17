@@ -1207,6 +1207,24 @@ fn input_path(path: String) -> Result<PathBuf, Status> {
     Ok(PathBuf::from(path))
 }
 
+use bucket_cell::pinned::VersionId;
+
+fn selected_version(
+    tenant: u64,
+    cell: u64,
+    version: u64,
+    pin: Option<PinnedVersion>,
+) -> Result<(cladefs_core::CellId, VersionId), Status> {
+    let Some(pin) = pin else {
+        return Ok((cell_id(tenant, cell)?, VersionId::Writer(version)));
+    };
+    if cell != 0 || version != 0 {
+        return Err(status(Errno::EINVAL));
+    }
+    let id = bucket_cell::layout::parse_uuid_v7(&pin.id).ok_or_else(|| status(Errno::EINVAL))?;
+    Ok((cell_id(tenant, pin.cell)?, VersionId::Pinned(id)))
+}
+
 /// Validates a `(tenant, cell)` cell identifier from a control RPC (`cell == 0` -> `EINVAL`).
 fn cell_id(tenant: u64, cell: u64) -> Result<cladefs_core::CellId, Status> {
     if cell == 0 {
@@ -1981,6 +1999,7 @@ impl Cladefsd for Control {
         bucket_cell::buggify::maybe_yield("control::fork_cell").await;
         #[allow(deprecated)]
         let ForkCellRequest {
+            pinned_version,
             version,
             tenant: of_tenant,
             cell,
@@ -1992,7 +2011,7 @@ impl Cladefsd for Control {
             capacity,
             fsync,
         } = request.into_inner();
-        let of = cell_id(of_tenant, cell)?;
+        let (of, version) = selected_version(of_tenant, cell, version, pinned_version)?;
         let fsync = check_fsync_level(&self.daemon, fsync, None).await?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
         if ephemeral && persistent == Some(true) {
@@ -2006,7 +2025,7 @@ impl Cladefsd for Control {
             return Err(status(Errno::EINVAL));
         }
         room_for_a_cell(&self.daemon)?;
-        if version == 0 && is_ephemeral {
+        if version == VersionId::Writer(0) && is_ephemeral {
             return Err(status(Errno::EINVAL));
         }
         // cladefs: no placement but its host's holds an ephemeral cell (board 16305).
@@ -2018,7 +2037,7 @@ impl Cladefsd for Control {
         }
         // cladefs: sized in the same call: a persistent fork of a version's alone (board 16305).
         let capacity = capacity.unwrap_or(0);
-        if capacity != 0 && (is_ephemeral || version == 0) {
+        if capacity != 0 && (is_ephemeral || version == VersionId::Writer(0)) {
             return Err(saying(
                 Errno::EINVAL,
                 "a capacity is given a persistent fork of a version alone".to_owned(),
@@ -2027,7 +2046,7 @@ impl Cladefsd for Control {
         let explicit_tenant = target_tenant.filter(|&t| t != 0);
         let dest_tenant = explicit_tenant.unwrap_or(of.tenant);
         let pool = Arc::clone(self.disk_pool()?);
-        if version != 0 && is_ephemeral {
+        if version != VersionId::Writer(0) && is_ephemeral {
             let disk = pick_for_fsync(&self.daemon, fsync)?;
             let disk_dir = Arc::clone(&disk);
             let tenant_dir = cells::blocking(move || {
@@ -2054,7 +2073,7 @@ impl Cladefsd for Control {
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
-        if version != 0 {
+        if version != VersionId::Writer(0) {
             // cladefs: made on the host, in its canonical directory, opened on the version's state
             // as the host holds it, sized and placed as asked, its fork's protocol in the background
             // (board 16305). The first reader publishes protection before the child can use it.
@@ -2104,10 +2123,10 @@ impl Cladefsd for Control {
         request: Request<WarmVersionRequest>,
     ) -> Result<Response<WarmVersionResponse>, Status> {
         bucket_cell::buggify::maybe_yield("control::warm_version").await;
-        let WarmVersionRequest { tenant: of_tenant, cell, version, target_tenant } =
+        let WarmVersionRequest { tenant: of_tenant, cell, pinned_version, version, target_tenant } =
             request.into_inner();
-        let of = cell_id(of_tenant, cell)?;
-        if version == 0 {
+        let (of, version) = selected_version(of_tenant, cell, version, pinned_version)?;
+        if version == VersionId::Writer(0) {
             return Err(status(Errno::EINVAL));
         }
         let explicit_tenant = target_tenant.filter(|&t| t != 0);
@@ -2217,8 +2236,8 @@ impl Cladefsd for Control {
         &self,
         request: Request<MountDiskRequest>,
     ) -> Result<Response<MountDiskResponse>, Status> {
-        let MountDiskRequest { tenant, cell, version } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
+        let MountDiskRequest { tenant, cell, pinned_version, version } = request.into_inner();
+        let (of, version) = selected_version(tenant, cell, version, pinned_version)?;
         // Version 0, none, refused there (`EINVAL`), as UnmountDisk's.
         let mounted = match crate::mounted::mount(&self.daemon, (of, version)).await {
             Ok(mounted) => mounted,
@@ -2234,8 +2253,9 @@ impl Cladefsd for Control {
         &self,
         request: Request<UnmountDiskRequest>,
     ) -> Result<Response<UnmountDiskResponse>, Status> {
-        let UnmountDiskRequest { tenant, cell, version, force } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
+        let UnmountDiskRequest { tenant, cell, pinned_version, version, force } =
+            request.into_inner();
+        let (of, version) = selected_version(tenant, cell, version, pinned_version)?;
         crate::mounted::unmount(&self.daemon, (of, version), force).await.map_err(status)?;
         Ok(Response::new(UnmountDiskResponse {}))
     }
@@ -2247,7 +2267,8 @@ impl Cladefsd for Control {
         let disks = crate::mounted::list(&self.daemon).into_iter().map(|mounted| MountedDisk {
             tenant: mounted.key.0.tenant,
             cell: mounted.key.0.id,
-            version: mounted.key.1,
+            version: mounted.key.1.wire().0,
+            pinned_version: mounted.key.1.wire().1,
             device: mounted.device.to_string_lossy().into_owned(),
             size: mounted.size,
             reads: mounted.reads,
@@ -2261,8 +2282,9 @@ impl Cladefsd for Control {
         &self,
         request: Request<Serve9pRequest>,
     ) -> Result<Response<Serve9pResponse>, Status> {
-        let Serve9pRequest { tenant, cell, version, read_only, listen_addr } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
+        let Serve9pRequest { tenant, cell, pinned_version, version, read_only, listen_addr } =
+            request.into_inner();
+        let (of, version) = selected_version(tenant, cell, version, pinned_version)?;
         let listen = (!listen_addr.is_empty()).then_some(listen_addr);
         let exported = match crate::export::serve(
             &self.daemon,
@@ -2286,8 +2308,8 @@ impl Cladefsd for Control {
         &self,
         request: Request<Stop9pRequest>,
     ) -> Result<Response<Stop9pResponse>, Status> {
-        let Stop9pRequest { tenant, cell, version, force } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
+        let Stop9pRequest { tenant, cell, pinned_version, version, force } = request.into_inner();
+        let (of, version) = selected_version(tenant, cell, version, pinned_version)?;
         crate::export::stop(&self.daemon, (of, version, crate::export::Protocol::NineP), force)
             .await
             .map_err(status)?;
@@ -2303,7 +2325,8 @@ impl Cladefsd for Control {
             .map(|e| Export9p {
                 tenant: e.key.0.tenant,
                 cell: e.key.0.id,
-                version: e.key.1,
+                version: e.key.1.wire().0,
+                pinned_version: e.key.1.wire().1,
                 address: e.address,
                 read_only: e.read_only,
                 tls: e.tls,
@@ -2319,9 +2342,9 @@ impl Cladefsd for Control {
         &self,
         request: Request<ServeNfsRequest>,
     ) -> Result<Response<ServeNfsResponse>, Status> {
-        let ServeNfsRequest { tenant, cell, version, read_only, listen_addr } =
+        let ServeNfsRequest { tenant, cell, pinned_version, version, read_only, listen_addr } =
             request.into_inner();
-        let of = cell_id(tenant, cell)?;
+        let (of, version) = selected_version(tenant, cell, version, pinned_version)?;
         let listen = (!listen_addr.is_empty()).then_some(listen_addr);
         let exported = match crate::export::serve(
             &self.daemon,
@@ -2345,8 +2368,8 @@ impl Cladefsd for Control {
         &self,
         request: Request<StopNfsRequest>,
     ) -> Result<Response<StopNfsResponse>, Status> {
-        let StopNfsRequest { tenant, cell, version, force } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
+        let StopNfsRequest { tenant, cell, pinned_version, version, force } = request.into_inner();
+        let (of, version) = selected_version(tenant, cell, version, pinned_version)?;
         crate::export::stop(&self.daemon, (of, version, crate::export::Protocol::Nfs4), force)
             .await
             .map_err(status)?;
@@ -2362,7 +2385,8 @@ impl Cladefsd for Control {
             .map(|e| ExportNfs {
                 tenant: e.key.0.tenant,
                 cell: e.key.0.id,
-                version: e.key.1,
+                version: e.key.1.wire().0,
+                pinned_version: e.key.1.wire().1,
                 address: e.address,
                 read_only: e.read_only,
                 tls: e.tls,
@@ -2536,30 +2560,35 @@ impl Cladefsd for Control {
         &self,
         request: Request<MakeVersionRequest>,
     ) -> Result<Response<MakeVersionResponse>, Status> {
-        let MakeVersionRequest { keep_last, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let keep_last = Some(keep_last).filter(|&keep| keep > 0);
-        let made = cells::make_version(&self.daemon, cell_dir, keep_last).await;
-        reply(made.map(|version| MakeVersionResponse { version }))
+        let MakeVersionRequest { keep_last, tenant, cell, uploaded_cell } = request.into_inner();
+        let (cell, source) = match (cell, uploaded_cell, keep_last) {
+            (0, source, 0) => (source, crate::VersionSource::Uploaded),
+            (cell, 0, keep) => {
+                (cell, crate::VersionSource::Writer { keep_last: Some(keep).filter(|&k| k > 0) })
+            }
+            _ => return Err(status(Errno::EINVAL)),
+        };
+        let (version, uuid) =
+            self.daemon.make_version(cell_id(tenant, cell)?, source).await.map_err(status)?.wire();
+        Ok(Response::new(MakeVersionResponse { version, uuid }))
     }
 
     async fn list_versions(
         &self,
         request: Request<ListVersionsRequest>,
     ) -> Result<Response<ListVersionsResponse>, Status> {
-        let ListVersionsRequest { tenant, cell } = request.into_inner();
-        let id = cell_id(tenant, cell)?;
-        let found = cells::find_managed_cell(self.disk_pool()?, id).await.map_err(status)?;
-        let versions = match found {
-            Some(cell_dir) => cells::versions(&self.daemon, cell_dir).await.map_err(status)?,
-            None => cells::bucket_versions(&self.daemon, id).await.map_err(cell_status)?,
-        };
+        let ListVersionsRequest { tenant, cell, include_pinned } = request.into_inner();
+        let versions = self
+            .daemon
+            .list_versions(cell_id(tenant, cell)?, include_pinned)
+            .await
+            .map_err(status)?;
         let listed = ListVersionsResponse {
-            versions: (versions.into_iter())
-                .map(|cladefs_core::VersionInfo { id, uploaded, shared }| Version {
-                    id,
-                    uploaded,
-                    shared,
+            versions: versions
+                .into_iter()
+                .map(|v| {
+                    let (id, uuid) = v.id.wire();
+                    Version { id, uuid, uploaded: v.uploaded, shared: v.shared }
                 })
                 .collect(),
         };
@@ -2570,11 +2599,21 @@ impl Cladefsd for Control {
         &self,
         request: Request<DropVersionsRequest>,
     ) -> Result<Response<DropVersionsResponse>, Status> {
-        let DropVersionsRequest { versions, tenant, cell } = request.into_inner();
-        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let dropped =
-            cells::drop_versions(&self.daemon, cell_dir, versions.into_iter().collect()).await;
-        reply(dropped.map(|()| DropVersionsResponse {}))
+        let DropVersionsRequest { versions, tenant, cell, pinned } = request.into_inner();
+        let mut ids: Vec<_> = versions.into_iter().map(VersionId::Writer).collect();
+        let source = if let Some(pin) = pinned {
+            if cell != 0 || pin.ids.is_empty() {
+                return Err(status(Errno::EINVAL));
+            }
+            for id in pin.ids {
+                ids.push(VersionId::parse(0, Some(&id)).ok_or_else(|| status(Errno::EINVAL))?);
+            }
+            pin.cell
+        } else {
+            cell
+        };
+        self.daemon.drop_versions(cell_id(tenant, source)?, ids).await.map_err(status)?;
+        Ok(Response::new(DropVersionsResponse {}))
     }
 
     async fn share_version(
@@ -3243,12 +3282,24 @@ impl Cladefsd for Control {
         for g in cells {
             // A version grant has no live cell ID. A daemon predating version
             // grants must reject it even when it ignores unknown protobuf fields.
-            let id = match (g.cell, g.version_cell, g.version) {
-                (live, 0, 0) => live,
-                (0, source, version) if version != 0 => source,
-                _ => return Err(status(Errno::EINVAL)),
+            let (id, pinned_version) = if let Some(pin) = g.pinned_version {
+                if g.version_cell != 0 {
+                    return Err(status(Errno::EINVAL));
+                }
+                let (cell, version) = selected_version(g.tenant, g.cell, g.version, Some(pin))?;
+                (cell.id, version.parts().1)
+            } else {
+                (
+                    match (g.cell, g.version_cell, g.version) {
+                        (live, 0, 0) => live,
+                        (0, source, version) if version != 0 => source,
+                        _ => return Err(status(Errno::EINVAL)),
+                    },
+                    None,
+                )
             };
             grants.push(crate::VmCellGrant {
+                pinned_version,
                 cell: cladefs_core::CellId { tenant: g.tenant, id },
                 read_only: g.read_only,
                 version: g.version,

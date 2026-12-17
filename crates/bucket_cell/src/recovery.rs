@@ -695,7 +695,9 @@ pub async fn recover_version_with_head(
     let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
     for attempt in 0..RESTARTS {
         let mut touched = BTreeSet::new();
-        let initial_head = (attempt == 0).then_some(head).flatten();
+        // A pin can cover GET-acknowledged segments past the newest epoch state.
+        // Walk that tail before probing its checkpoint, even after deletion.
+        let initial_head = (attempt == 0).then_some(head).flatten().filter(|head| at < head.end);
         match state_at_with_head(&checkpoints, cell, at, &mut touched, false, true, initial_head)
             .await
         {
@@ -2012,7 +2014,7 @@ pub(crate) async fn checkpoint_at_with(
     known_state: Option<&Arc<State>>,
 ) -> Result<(), Error> {
     let fetched;
-    let head = match known_head {
+    let head = match known_head.filter(|head| at < head.end) {
         Some(head) => head,
         None => {
             let Some(head) = crate::states::view_to(bucket, cell, at, &Ring::keyless()).await?

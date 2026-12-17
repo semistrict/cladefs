@@ -806,6 +806,38 @@ pair `PUT /cladefs/{id}` (`"disk": true`, **no `dax_window_size`** — legacy PC
   `Mappings` backend tagged with `pmem_id = "disk"`, and `cladefsd` maps sealed extents into that
   window directly.
 
+#### Create and use a version
+
+Use `cladefsctl version TENANT/CELL` on the writer for a local commit. It returns
+a hexadecimal ID. Run `cladefsctl sync TENANT/CELL` before relying on it from another host.
+
+With storage v10, `--uploaded` names the latest complete upload from any host.
+The writer can stay active. Local changes waiting for upload are excluded.
+There must be at least one uploaded segment of the cell's own (`ENODATA` otherwise).
+
+```sh
+id=$(cladefsctl version --uploaded "$cell")
+cladefsctl versions "$cell"
+cladefsctl fork-version "$cell" "$id"
+cladefsctl drop-versions "$cell" "$id"
+```
+
+The UUIDv7 names a pinned version. It survives deletion of the source cell, reader
+crashes and the writer's `keep_last` policy. Drop it explicitly to release storage.
+A drop blocks new opens. Existing readers and completed forks retain their own references.
+Only the source tenant can use a pinned version. Sharing requires a writer version.
+
+`MakeVersion` takes `uploaded_cell` in place of `cell` for this mode. Set
+`ListVersions.include_pinned` to see both kinds. Pass the UUID and cell together
+in `pinned_version` for fork, warm, disk mount, VM grants and 9P or NFS exports,
+leaving the old cell and version fields zero. `DropVersions.pinned` takes the cell
+and UUIDs. The Rust client accepts either ID through `VersionId` and `open_at`.
+
+For ordinary read-only opens, `[bucket].reader_pin_timeout_secs` sets the renewable
+reader pin lifetime (minimum 10 seconds, default 600). The daemon refreshes at one third
+and stops reading at 90% without confirmation. Custom lifetimes require storage v10.
+Changing the setting has no effect on existing opens or pinned versions.
+
 #### Attach an uploaded disk version read-only
 
 Use `"path_on_host": "<TENANT>/<CELL>@<VERSION>"` on the extent device. Keep
@@ -1352,7 +1384,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   family's frozen `oldest` through `current` (`oldest..=current`), converting on read without
   in-place rewrites.
 - **New versions wait for the ratchet:** each bucket stores a monotonic ratchet in its
-  `metadata.json` (`storage` version `1..=9`, the frozen retired `fxfs` 66, and
+  `metadata.json` (`storage` version `1..=10`, the frozen retired `fxfs` 66, and
   `storage_versions`: every storage version the bucket may hold objects of, shown by
   `cladefsctl formats`). During a rolling upgrade,
   upgraded daemons read all older versions while continuing to write the bucket's current gated
@@ -1399,14 +1431,15 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 | 7 | 40 (+ local wal v1) | `FSYNC_LEVEL_WAL` (`[wal]` host-shared POSIX WAL, `Record::wal`) |
 | 8 | 41 | `Kind::ReaderPin` expiring GC pins for placement-free read-only opens |
 | 9 | 41 (+ cell dir v21) | In-place `Encryption::Sectors` local segments, authenticated local punch-tail journals |
+| 10 | 42 | UUIDv7 pinned versions and custom reader pin timeouts |
 
 **Format compatibility table (frozen vs. unfrozen):**
 
 | Format | Versions (this build) | Compatibility & refusal behavior |
 |---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `43` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
-| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
+| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=42` | Reads 31–42 and writes the layout gated by the `storage` ratchet (`35`–`42`). Refuses `< 31` or `> 42` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |
 | Bucket metadata (`bucket_cell::metadata::FORMAT`) | Frozen `1..=1` | `metadata.json`: gates and `storage_versions`. Unknown fields are read past and kept; a field is added with no version bump. |
 | Bucket events (`bucket_cell::events::FORMAT`) | Frozen `1..=1` | Global control-plane bucket events. |

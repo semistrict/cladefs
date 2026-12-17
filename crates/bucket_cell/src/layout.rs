@@ -148,7 +148,8 @@ pub struct Child {
 /// 41 (board 16957), ungated at `storage` v8 ([`STORAGE_READER_PINS`]): [`Kind::ReaderPin`]
 /// (`<C>refs/<at>/reader-pins/<run>`), expiring per-reader GC pins that keep a read-only open's
 /// snapshot alive in the bucket without modifying the cell's head.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 41);
+/// 42 (storage v10): custom reader pin timeouts and independent UUIDv7 pinned versions.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 42);
 
 /// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
 pub const STORAGE_PROMOTING_HEAD: u32 = 2;
@@ -179,6 +180,9 @@ pub const STORAGE_READER_PINS: u32 = 8;
 /// local segments and authenticated local punch-tail journals (`FALLOC_FL_PUNCH_HOLE`) for
 /// bucket-backed cells' un-uploaded tails (board 17310).
 pub const STORAGE_LOCAL_PUNCH_TAIL: u32 = 9;
+
+/// Per-reader expiry and pinned versions.
+pub const STORAGE_PINNED_VERSIONS: u32 = 10;
 
 /// Minimum `storage` ratchet version required to decode a cell's persisted `root` bytes.
 ///
@@ -223,8 +227,10 @@ pub const FORMAT_STORAGE_V7: u32 = 40;
 
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_READER_PINS {
+    if storage >= STORAGE_PINNED_VERSIONS {
         FORMAT.current
+    } else if storage >= STORAGE_READER_PINS {
+        41
     } else if storage >= STORAGE_WAL {
         FORMAT_STORAGE_V7
     } else if storage >= STORAGE_EPOCH_STATES {
@@ -240,16 +246,23 @@ pub const fn format_for_storage(storage: u32) -> u32 {
     }
 }
 
+#[cfg(feature = "full")]
+pub use new_uuid_v7 as new_wal_uuid_v7;
+pub use {
+    format_uuid as format_wal_uuid, is_valid_uuid_v7 as is_valid_wal_uuid,
+    parse_uuid_v7 as parse_wal_uuid,
+};
+
 /// Returns whether `uuid` carries RFC 9562 UUIDv7 version (`0x7`) and variant (`0b10`) bits.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub const fn is_valid_wal_uuid(uuid: [u8; 16]) -> bool {
+pub const fn is_valid_uuid_v7(uuid: [u8; 16]) -> bool {
     (uuid[6] >> 4) == 0x7 && (uuid[8] >> 6) == 0b10
 }
 
 /// Generates a fresh RFC 9562 UUIDv7 (`48-bit unix_ts_ms | 0x7 | 12-bit rand_a | 0b10 | 62-bit rand_b`)
-/// identifying a POSIX WAL volume (board 16717).
+/// for a WAL volume or pinned version.
 #[cfg(feature = "full")]
-pub fn new_wal_uuid_v7() -> [u8; 16] {
+pub fn new_uuid_v7() -> [u8; 16] {
     #[cfg(madsim)]
     let (mut bytes, ts) = host_fs::sim_uuid_v7_source();
     #[cfg(not(madsim))]
@@ -270,10 +283,10 @@ pub fn new_wal_uuid_v7() -> [u8; 16] {
     bytes
 }
 
-/// Formats a 16-byte WAL UUID in canonical lowercase RFC 9562 hyphenated form
+/// Formats a 16-byte UUID in canonical lowercase RFC 9562 hyphenated form
 /// (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn format_wal_uuid(uuid: [u8; 16]) -> String {
+pub fn format_uuid(uuid: [u8; 16]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(36);
     for (idx, &byte) in uuid.iter().enumerate() {
@@ -293,7 +306,7 @@ pub fn format_wal_uuid(uuid: [u8; 16]) -> String {
 /// Parses a canonical 36-character RFC 9562 hyphenated UUIDv7 string (case-insensitive).
 /// Returns `None` if malformed or if the version/variant bits are not UUIDv7.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn parse_wal_uuid(s: &str) -> Option<[u8; 16]> {
+pub fn parse_uuid_v7(s: &str) -> Option<[u8; 16]> {
     let raw = s.as_bytes();
     if raw.len() != 36 {
         return None;
@@ -497,6 +510,8 @@ pub struct Head {
     /// cold uploads catch up (or on clean close / startup drain). Always `None` on formats <= 39
     /// and on deleted/shredded/unclaimed cells.
     pub wal: Option<[u8; 16]>,
+    /// Full UUIDv7 while a fork of a pinned version is pending. Cleared on publication.
+    pub fork_pin: Option<[u8; 16]>,
 }
 
 /// cladefs: host-shared multi-cell fast WAL stream coordinates (`bucket layout` v38, `storage`
@@ -700,12 +715,15 @@ pub struct Record {
     /// acknowledged commits not yet uploaded to object storage for this cell. Always `None` on
     /// format 39 records and on deleted, shredded, promoting, or unclaimed (`epoch == 0`) records.
     pub wal: Option<[u8; 16]>,
+    /// Full UUIDv7 while a fork of a pinned version is pending. Cleared on publication.
+    pub fork_pin: Option<[u8; 16]>,
 }
 
 /// cladefs: the taking record of format 39 as its first writers wrote it, before it named its
 /// cell's level ([`Record::level`], board 16425): its fields, in order, which a format 39 record's
 /// bytes begin with; frozen, so that a record they wrote is read ([`Record::decode`]).
 pub mod v39_first;
+pub(crate) mod v41;
 
 /// cladefs: what a cell's writer of `epoch` acknowledged, as of its `n`th state, format 39
 /// (doc-33, board 16319): written at [`state`], once, after everything it names was acknowledged;
@@ -758,6 +776,7 @@ impl Record {
             origin_paths_from: head.origin().and(head.origin_paths).map(|paths| paths.from),
             level: head.level,
             wal: head.wal,
+            fork_pin: head.fork_pin,
         }
     }
 
@@ -773,10 +792,17 @@ impl Record {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let record = match format {
             39 => Self::decode_v39_fields(bytes)?,
-            40 | 41 => decode::<Self>(bytes)?,
+            40 | 41 => decode::<v41::Record>(bytes)?.into(),
+            42 => decode::<Self>(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
+        if let Some(id) = record.fork_pin
+            && (!is_valid_uuid_v7(id)
+                || !matches!(record.made, crate::record::Made::Forking { version: 0, .. }))
+        {
+            return corrupt("invalid pinned fork".into());
+        }
         if record.epoch == Head::FINAL.saturating_sub(1) {
             return corrupt(format!("live epoch {} exhausted (adjacent to FINAL)", record.epoch));
         }
@@ -895,13 +921,24 @@ impl Record {
     }
 
     /// Encodes `self` for a bucket gated at `storage` (doc-28, board 16717, board 16957): writes
-    /// format 40/41 when `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when
+    /// formats 40 through 42 when `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when
     /// `storage == STORAGE_EPOCH_STATES` (refusing `wal.is_some()` or `level == Some(Fsync::Wal)`
     /// with [`crate::Error::FormatGated`]).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if storage >= STORAGE_WAL {
+        if storage >= STORAGE_PINNED_VERSIONS {
             let format = format_for_storage(storage);
             return Ok((format, encode(&Self { format, ..self.clone() })));
+        }
+        if self.fork_pin.is_some() {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_PINNED_VERSIONS,
+                gated: storage,
+            });
+        }
+        if storage >= STORAGE_WAL {
+            let format = format_for_storage(storage);
+            return Ok((format, encode(&v41::Record::of(self, format))));
         }
         if storage < STORAGE_EPOCH_STATES {
             return Err(crate::Error::FormatGated {
@@ -969,7 +1006,7 @@ impl EpochState {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let state: Self = match format {
             39 => decode::<v39::EpochState>(bytes)?.into_current(),
-            40 | 41 => decode(bytes)?,
+            40..=42 => decode(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         if (state.epoch, state.n) != (epoch, n) {
@@ -984,7 +1021,7 @@ impl EpochState {
         Ok(state)
     }
 
-    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes format 40/41 when
+    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes formats 40 through 42 when
     /// `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::EpochState`]) when `storage ==
     /// STORAGE_EPOCH_STATES`.
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
@@ -1243,6 +1280,13 @@ impl Head {
     /// STORAGE_PROMOTING_HEAD` (refusing `Kind::Disk`), or v35 when `storage < 2` (refusing
     /// `Kind::Disk` or `promoting`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        if self.fork_pin.is_some() {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_PINNED_VERSIONS,
+                gated: storage,
+            });
+        }
         if self.wal.is_some() || self.level == Some(Fsync::Wal) {
             return Err(crate::Error::FormatGated {
                 family: "storage",
@@ -1376,6 +1420,7 @@ impl Head {
             origin_paths: record.origin_paths_from.map(|from| Paths { from }),
             level: record.level,
             wal: record.wal,
+            fork_pin: record.fork_pin,
         }))
     }
 

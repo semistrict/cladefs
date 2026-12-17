@@ -963,6 +963,7 @@ impl CladefsCellBacking {
             #[allow(deprecated)]
             let fork = client
                 .fork_cell(ForkCellRequest {
+                    pinned_version: None,
                     version,
                     tenant: cell.tenant,
                     cell: cell.id,

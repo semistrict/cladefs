@@ -490,7 +490,14 @@ impl Collector {
                         }
                     }
                     Role::Keeper(Keeper::ReaderPin { .. }) => {
-                        reference.kind = "reader_pin";
+                        reference.kind = if matches!(
+                            crate::layout::pin_key(&meta.key),
+                            Some((_, _, crate::layout::PinKey::Pinned { .. }))
+                        ) {
+                            "pinned_version"
+                        } else {
+                            "reader_pin"
+                        };
                         let expired = reader_pin::stale(bucket, meta);
                         if parent == pass.cell
                             && expired != pass.reapable_reader_pins.contains(&meta.key)

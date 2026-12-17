@@ -233,7 +233,11 @@ impl ExternalDaemon {
             .into_iter()
             .map(|g| ProtoVmCellGrant {
                 tenant: g.cell.tenant,
-                cell: if g.version == 0 { g.cell.id } else { 0 },
+                cell: if g.version == 0 && g.pinned_version.is_none() { g.cell.id } else { 0 },
+                pinned_version: g.pinned_version.map(|id| crate::control::proto::PinnedVersion {
+                    cell: g.cell.id,
+                    id: bucket_cell::layout::format_uuid(id),
+                }),
                 read_only: g.read_only,
                 version: g.version,
                 version_cell: if g.version == 0 { 0 } else { g.cell.id },

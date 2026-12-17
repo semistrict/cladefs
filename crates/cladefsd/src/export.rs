@@ -65,7 +65,7 @@ impl Protocol {
 
 /// Uniquely identifies an active export slot: `(cell, version, protocol)`.
 /// `version == 0` names the live cell; `version != 0` names an immutable version.
-pub(crate) type Key = (CellId, u64, Protocol);
+pub(crate) type Key = (CellId, bucket_cell::pinned::VersionId, Protocol);
 
 /// Summary of an active export returned by [`serve`] and [`list`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,14 +351,15 @@ impl ActiveExport {
 /// Starts (or returns an existing idempotent) remote export for `key`.
 pub(crate) async fn serve(
     daemon: &Arc<Daemon>,
-    key: Key,
+    key: (CellId, impl Into<bucket_cell::pinned::VersionId>, Protocol),
     read_only: bool,
     listen_override: Option<String>,
 ) -> Result<Exported, cells::CellError> {
+    let key: Key = (key.0, key.1.into(), key.2);
     if key.0.id == 0 {
         return Err(Errno::EINVAL.into());
     }
-    let read_only = read_only || key.1 != 0;
+    let read_only = read_only || key.1 != bucket_cell::pinned::VersionId::Writer(0);
     let work = Arc::clone(daemon);
     let cleanup = daemon.cleanup_work.track();
     let task = daemon.spawn(async move {
@@ -397,7 +398,7 @@ async fn serve_held(
         if existing.export.read_only() != read_only {
             return Err(Errno::EBUSY.into());
         }
-        if key.1 != 0 {
+        if key.1 != bucket_cell::pinned::VersionId::Writer(0) {
             let current = cells::pin_version(daemon, (key.0, key.1)).await?;
             if !existing._version.as_ref().is_some_and(|old| Arc::ptr_eq(old, &current)) {
                 return Err(Errno::ESTALE.into());
@@ -419,7 +420,12 @@ async fn serve_held(
 }
 
 /// Stops an active export (`EBUSY` while clients are connected unless `force`).
-pub(crate) async fn stop(daemon: &Arc<Daemon>, key: Key, force: bool) -> Result<(), Errno> {
+pub(crate) async fn stop(
+    daemon: &Arc<Daemon>,
+    key: (CellId, impl Into<bucket_cell::pinned::VersionId>, Protocol),
+    force: bool,
+) -> Result<(), Errno> {
+    let key: Key = (key.0, key.1.into(), key.2);
     if key.0.id == 0 {
         return Err(Errno::EINVAL);
     }
@@ -480,7 +486,7 @@ pub(crate) async fn stop_all(daemon: &Arc<Daemon>) -> usize {
 /// Disconnect only named exports on reader-host retirement.
 pub(crate) async fn stop_versions(daemon: &Arc<Daemon>) {
     for (key, _) in daemon.exports.all() {
-        if key.1 != 0
+        if key.1 != bucket_cell::pinned::VersionId::Writer(0)
             && let Err(err) = stop(daemon, key, true).await
             && err != Errno::ENOENT
         {
@@ -566,7 +572,7 @@ async fn start_now(
     let (default_listen, max_connections, tls_dir) = daemon.exports.protocol_settings(key.2);
     let listen_addr = listen_override.filter(|s| !s.is_empty()).unwrap_or(default_listen);
 
-    let version = if key.1 == 0 {
+    let version = if key.1 == bucket_cell::pinned::VersionId::Writer(0) {
         None
     } else {
         let reader = cells::pin_version(daemon, (key.0, key.1)).await?;
@@ -591,7 +597,12 @@ async fn start_now(
         } else if daemon.disk_pool().is_some() {
             daemon
                 .serve_vm_socket_for_cells(
-                    vec![crate::VmCellGrant { version: 0, cell: key.0, read_only }],
+                    vec![crate::VmCellGrant {
+                        pinned_version: None,
+                        version: 0,
+                        cell: key.0,
+                        read_only,
+                    }],
                     sock.clone(),
                     None,
                     None,
@@ -898,7 +909,7 @@ mod real {
             let mut proc_cfg =
                 W2cDaxProcessConfig::for_vm_socket(helper_path, vm_socket, spec.key.0.to_string());
             proc_cfg.read_only = spec.read_only;
-            proc_cfg.read_only_cell = spec.key.1 != 0;
+            proc_cfg.read_only_cell = spec.key.1 != bucket_cell::pinned::VersionId::Writer(0);
             proc_cfg.initrd = Some(initrd);
             proc_cfg.cmdline = Some(cmdline);
             proc_cfg.memory_mib = u64::from(runtime.memory_mib.unwrap_or(256));

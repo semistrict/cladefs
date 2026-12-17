@@ -347,7 +347,8 @@ async fn forks_made_on_their_hosts_reach_the_bucket_made_first() {
             {
                 return;
             }
-            let versioning = MakeVersionRequest { tenant: 0, cell: base, keep_last: 0 };
+            let versioning =
+                MakeVersionRequest { uploaded_cell: 0, tenant: 0, cell: base, keep_last: 0 };
             let Ok(version) = daemon.make_version(versioning).await else { return };
             let version = version.into_inner().version;
             if daemon.sync_cell(SyncCellRequest { tenant: 0, cell: base }).await.is_err() {
@@ -361,8 +362,12 @@ async fn forks_made_on_their_hosts_reach_the_bucket_made_first() {
             if madsim::rand::thread_rng().gen_bool(0.5) {
                 let after = madsim::rand::thread_rng().gen_range(0..1500);
                 madsim::time::sleep(Duration::from_millis(after)).await;
-                let dropping =
-                    DropVersionsRequest { tenant: 0, cell: base, versions: vec![version] };
+                let dropping = DropVersionsRequest {
+                    pinned: None,
+                    tenant: 0,
+                    cell: base,
+                    versions: vec![version],
+                };
                 let _ = daemon.drop_versions(dropping).await;
             }
             let forked = guest().await;
@@ -486,7 +491,7 @@ async fn boot_within_budgets(level: budgets::Level) {
         // The base, made long before the boots of its forks: versioned, uploaded, shared.
         let base = daemon.create_cell(making(CellKind::Disk, None)).await.unwrap().into_inner();
         let (tenant, cell) = (base.tenant, base.cell);
-        let versioning = MakeVersionRequest { tenant, cell, keep_last: 0 };
+        let versioning = MakeVersionRequest { uploaded_cell: 0, tenant, cell, keep_last: 0 };
         let version = daemon.make_version(versioning).await.unwrap().into_inner().version;
         daemon.sync_cell(SyncCellRequest { tenant, cell }).await.unwrap();
         let sharing = ShareVersionRequest { tenant, cell, version, shared: true };
@@ -569,7 +574,7 @@ async fn versions_answer_while_a_head_change_waits_out_the_bucket() {
     let made = made_rx.await.unwrap().expect("a version made while the bucket is down answers");
     let listed = mgr
         .spawn(async move {
-            let listing = ListVersionsRequest { tenant: 0, cell };
+            let listing = ListVersionsRequest { include_pinned: false, tenant: 0, cell };
             madsim::time::timeout(LOCAL, connect(1).await.list_versions(listing)).await
         })
         .await
@@ -586,7 +591,7 @@ async fn versions_answer_while_a_head_change_waits_out_the_bucket() {
     sharing.await.unwrap().unwrap();
     mgr.spawn(async move {
         connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
-        let listing = ListVersionsRequest { tenant: 0, cell };
+        let listing = ListVersionsRequest { include_pinned: false, tenant: 0, cell };
         let listed = connect(1).await.list_versions(listing).await.unwrap().into_inner().versions;
         let ids: Vec<_> = listed.iter().map(|v| (v.id, v.uploaded, v.shared)).collect();
         assert_eq!(ids, [(named, true, true), (made, true, false)], "healed: {listed:?}");

@@ -47,6 +47,8 @@ pub struct VmCellGrant {
     pub read_only: bool,
     /// Nonzero selects only this uploaded disk version and requires read_only.
     pub version: u64,
+    /// Exact pinned version. Mutually exclusive with a numeric version.
+    pub pinned_version: Option<[u8; 16]>,
 }
 
 /// Guard for a per-VM cell-scoped Unix socket listener started by
@@ -1059,7 +1061,7 @@ impl Daemon {
         gid: Option<u32>,
     ) -> Result<VmSocketGuard, cladefs_core::Errno> {
         self.serve_vm_socket_for_cells(
-            vec![VmCellGrant { version: 0, cell, read_only: false }],
+            vec![VmCellGrant { pinned_version: None, version: 0, cell, read_only: false }],
             socket,
             uid,
             gid,
@@ -1091,11 +1093,18 @@ impl Daemon {
         let tenant = first.cell.tenant;
         let mut seen = std::collections::HashSet::with_capacity(cells.len());
         for grant in &cells {
-            if grant.version != 0 {
+            let version = match (grant.version, grant.pinned_version) {
+                (0, Some(id)) if bucket_cell::layout::is_valid_uuid_v7(id) => {
+                    bucket_cell::pinned::VersionId::Pinned(id)
+                }
+                (id, None) => bucket_cell::pinned::VersionId::Writer(id),
+                _ => return Err(cladefs_core::Errno::EINVAL),
+            };
+            if version != bucket_cell::pinned::VersionId::Writer(0) {
                 if !grant.read_only {
                     return Err(cladefs_core::Errno::EINVAL);
                 }
-                versions.insert(grant.cell, grant.version);
+                versions.insert(grant.cell, version);
             }
             if grant.cell.id == 0 || grant.cell.tenant != tenant || !seen.insert(grant.cell) {
                 return Err(cladefs_core::Errno::EINVAL);

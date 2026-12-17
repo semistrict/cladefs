@@ -515,6 +515,18 @@ impl Daemon {
         from: cladefs_core::CellVersion,
         capacity: u64,
     ) -> Result<Arc<EmbeddedCell>, Errno> {
+        let source = CellId { tenant: from.tenant, id: from.cell };
+        self.fork_embedded_at(tenant, source, from.version.into(), capacity).await
+    }
+
+    /// Fork either a writer version or a UUIDv7 pinned version.
+    pub async fn fork_embedded_at(
+        self: &Arc<Self>,
+        tenant: u64,
+        source: CellId,
+        version: bucket_cell::pinned::VersionId,
+        capacity: u64,
+    ) -> Result<Arc<EmbeddedCell>, Errno> {
         let daemon = Arc::clone(self);
         self.run(async move {
             #[cfg(not(madsim))]
@@ -522,8 +534,15 @@ impl Daemon {
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let disk = pool.pick_disk()?;
             let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
-            let forked = (CellId { tenant: from.tenant, id: from.cell }, from.version);
-            cells::fork_version(&daemon, forked, capacity, (&path, Some(tenant), Some(id))).await?;
+            let forked = (source, version);
+            Box::pin(cells::fork_version_detailed(
+                &daemon,
+                forked,
+                capacity,
+                (&path, Some(tenant), Some(id)),
+            ))
+            .await
+            .map_err(|e| e.errno)?;
             let embedded = embed(&daemon, &path, None, arena_of(&daemon, tenant)?, false).await?;
             pool.register_cell(id, path);
             Ok(embedded)

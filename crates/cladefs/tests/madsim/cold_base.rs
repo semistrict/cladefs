@@ -2014,6 +2014,7 @@ async fn named_reader_survives_remote_drop_and_collection() {
         let mut client = connect(1).await;
         client
             .drop_versions(DropVersionsRequest {
+                pinned: None,
                 tenant: 0,
                 cell: cell.id,
                 versions: vec![version, base.version2],

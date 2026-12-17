@@ -34,7 +34,7 @@ impl Base {
             .into_inner()
             .cell;
         let version = host
-            .make_version(MakeVersionRequest { tenant, cell, keep_last: 0 })
+            .make_version(MakeVersionRequest { uploaded_cell: 0, tenant, cell, keep_last: 0 })
             .await
             .unwrap()
             .into_inner()

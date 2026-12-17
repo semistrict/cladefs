@@ -1019,6 +1019,92 @@ mod surfaces;
 
 mod vsock;
 
+/// Two UUIDs at one cut are independent. Neither an open reader nor a
+/// completed child's lifetime depends on the name after admission.
+#[test]
+fn pinned_versions_survive_overwrite_delete_and_collection() {
+    use crate::cells;
+    use bucket_cell::pinned::VersionId;
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    control(cladefs_core::ephemeral_host::open_on(&daemon.host, &root.join("ephemeral"))).unwrap();
+    let path = root.join("base");
+    let child = root.join("child");
+    let (client, served) = connect(&path, 1 << 24);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+    let extent = ExtentId { cell: cell.id, sequence: 1 };
+    let data = pattern(42, BLOCK);
+    write(&client, extent, 0, &data).unwrap();
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+
+    daemon.block_on(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let version = cells::make_version(daemon, path.clone(), None).await.unwrap();
+        drop(cells::pin_version(daemon, (cell, version)).await.unwrap());
+        let id = daemon.make_version(cell, crate::VersionSource::Uploaded).await.unwrap();
+        let other = daemon.make_version(cell, crate::VersionSource::Uploaded).await.unwrap();
+        assert_ne!(id, other);
+        let mut names = [id, other];
+        names.sort();
+        let pins = || async {
+            daemon
+                .list_versions(cell, true)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|v| v.id)
+                .filter(|v| matches!(v, VersionId::Pinned(_)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pins().await, names);
+        let VersionId::Pinned(uuid) = id else { panic!("expected a UUIDv7") };
+        let refused = daemon.versions.open(daemon, (cell, id), Some(1)).await;
+        assert!(matches!(refused, Err(e) if e.errno == Errno::EACCES));
+        cells::drop_versions(daemon, path.clone(), [version].into()).await.unwrap();
+        let (client, served) = connect(&path, 1 << 24);
+        write(&client, extent, 0, &pattern(82, BLOCK)).unwrap();
+        client.commit(None).unwrap();
+        drop(client);
+        served.join().unwrap();
+        let newer = cells::make_version(daemon, path.clone(), None).await.unwrap();
+        drop(cells::pin_version(daemon, (cell, newer)).await.unwrap());
+        cells::delete(daemon, path).await.unwrap();
+        bucket_cell::collector::collect_cell(&*bucket, cell, 77).await.unwrap();
+        cells::warm_version(daemon, cell, id, None).await.unwrap();
+        let reader = daemon.open_at(cell, id).await.unwrap();
+        let (stream, server) = UnixStream::pair().unwrap();
+        let served =
+            std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
+        let client =
+            CellClient::over(stream, Path::new(&cell.to_string()), Opening::PinnedVersion(uuid))
+                .unwrap();
+        assert_eq!(client.commit(None), Err(Errno::EROFS));
+        cells::fork_version(daemon, (cell, id), 0, (&child, None, None)).await.unwrap();
+        daemon.drop_versions(cell, vec![id]).await.unwrap();
+        assert!(matches!(daemon.open_at(cell, id).await, Err(Errno::ENOENT)));
+        assert_eq!(pins().await, [other]);
+        assert_eq!(daemon.open_at(cell, other).await.unwrap().origin(), reader.origin());
+        daemon.drop_versions(cell, vec![other]).await.unwrap();
+        bucket_cell::collector::collect_cell(&*bucket, cell, 78).await.unwrap();
+        let mut got = vec![0; BLOCK];
+        reader.read_uncached(extent, 0, &mut got).await.unwrap();
+        assert_eq!(got, data);
+        assert_eq!(read(&client, extent, 0, BLOCK).unwrap(), data);
+        drop(client);
+        served.join().unwrap();
+        drop(reader);
+        bucket_cell::collector::collect_cell(&*bucket, cell, 79).await.unwrap();
+        let (copy, served) = connect(&child, 1 << 24);
+        assert_eq!(read(&copy, extent, 0, BLOCK).unwrap(), data);
+        drop(copy);
+        served.join().unwrap();
+    });
+}
+
 /// A VM still holds the shared reader after the writer and mount disappear.
 /// A local cell hold alone cannot keep the collector from deleting its data.
 #[test]
@@ -1044,7 +1130,8 @@ fn named_reader_survives_drop_and_collection() {
         let version = cells::make_version(daemon, path.clone(), None).await.unwrap();
         let key = (cell, version);
         let reader = cells::pin_version(daemon, key).await.unwrap();
-        let scoped = default_tenant().unwrap().scoped_to_cells(vec![], [(cell, version)].into());
+        let scoped =
+            default_tenant().unwrap().scoped_to_cells(vec![], [(cell, version.into())].into());
         let open = |tenant, how| {
             let (stream, server) = UnixStream::pair().unwrap();
             let served = std::thread::spawn(move || serve_connection(server, tenant));
@@ -1308,7 +1395,7 @@ fn a_failed_export_releases_its_slot_socket_and_version() {
     daemon.exports.use_backend(backend.clone());
     control(async {
         let version = crate::cells::make_version(daemon, path.clone(), None).await.unwrap();
-        let key = (cell, version, Protocol::NineP);
+        let key = (cell, version.into(), Protocol::NineP);
         let listen = || Some("127.0.0.1:0".to_owned());
         let listed = || export::list(daemon, Protocol::NineP).iter().any(|e| e.key == key);
         let gone = |path: std::path::PathBuf| async move {

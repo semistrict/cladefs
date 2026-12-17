@@ -78,6 +78,16 @@ pub(super) fn seconds(what: &str, given: &str) -> anyhow::Result<std::time::Dura
     duration.with_context(|| format!("{what} must be a positive number of seconds: {given:?}"))
 }
 
+use bucket_cell::pinned::VersionId;
+fn selected(id: &str) -> anyhow::Result<VersionId> {
+    if let Some(uuid) = bucket_cell::layout::parse_uuid_v7(id) {
+        return Ok(VersionId::Pinned(uuid));
+    }
+    let n = version(id)?;
+    anyhow::ensure!(n != 0, "expected a nonzero version or pinned version UUIDv7");
+    Ok(VersionId::Writer(n))
+}
+
 /// A version's ID, in hexadecimal, as `version` prints it.
 fn version(id: &str) -> anyhow::Result<u64> {
     u64::from_str_radix(id, 16).map_err(|_| anyhow::anyhow!("bad version {id:?}: hexadecimal"))
@@ -177,7 +187,7 @@ fn usage() -> anyhow::Error {
      cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
      cladefsctl fork [--tenant TENANT] TENANT/CELL | \
      cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
-     cladefsctl version TENANT/CELL | cladefsctl versions TENANT/CELL | \
+     cladefsctl version [--uploaded] TENANT/CELL | cladefsctl versions TENANT/CELL | \
      cladefsctl drop-versions TENANT/CELL VERSION... | \
      cladefsctl share TENANT/CELL VERSION | cladefsctl unshare TENANT/CELL VERSION | \
      cladefsctl delete TENANT/CELL | cladefsctl drop TENANT/CELL | \
@@ -278,13 +288,14 @@ pub(super) enum Command {
     /// cladefs: a version made (doc-20).
     Version {
         target: cladefs::CellId,
+        uploaded: bool,
     },
     Versions {
         target: cladefs::CellId,
     },
     DropVersions {
         target: cladefs::CellId,
-        versions: Vec<u64>,
+        versions: Vec<VersionId>,
     },
     /// cladefs: a version shared, or no longer (TASK-395.7).
     Share {
@@ -294,7 +305,7 @@ pub(super) enum Command {
     },
     /// cladefs: a version forked, on any host.
     ForkVersion {
-        from: cladefs::CellVersion,
+        from: (cladefs::CellId, VersionId),
         ephemeral: bool,
         target_tenant: Option<u64>,
     },
@@ -468,12 +479,12 @@ pub(super) enum Command {
     /// (board 15893).
     MountDisk {
         target: cladefs::CellId,
-        version: u64,
+        version: VersionId,
     },
     /// cladefs: a mounted disk detached, even while open if `force` (board 15893).
     UnmountDisk {
         target: cladefs::CellId,
-        version: u64,
+        version: VersionId,
         force: bool,
     },
     /// cladefs: the mounted disks (board 15893).
@@ -482,7 +493,7 @@ pub(super) enum Command {
     Serve {
         protocol: Protocol,
         target: cladefs::CellId,
-        version: u64,
+        version: VersionId,
         read_only: bool,
         listen_addr: String,
     },
@@ -490,7 +501,7 @@ pub(super) enum Command {
     Stop {
         protocol: Protocol,
         target: cladefs::CellId,
-        version: u64,
+        version: VersionId,
         force: bool,
     },
     /// Active exports of this protocol.
@@ -705,11 +716,14 @@ impl Command {
                 Self::Fork { src: parse_cell(src)?, target_tenant: Some(tenant(t)?) }
             }
             ["fork", src] => Self::Fork { src: parse_cell(src)?, target_tenant: None },
-            ["version", cell] => Self::Version { target: target(cell)? },
+            ["version", cell] => Self::Version { target: target(cell)?, uploaded: false },
+            ["version", "--uploaded", cell] => {
+                Self::Version { target: target(cell)?, uploaded: true }
+            }
             ["versions", cell] => Self::Versions { target: target(cell)? },
             ["drop-versions", cell, ref ids @ ..] if !ids.is_empty() => Self::DropVersions {
                 target: target(cell)?,
-                versions: ids.iter().map(|id| version(id)).collect::<anyhow::Result<_>>()?,
+                versions: ids.iter().map(|id| selected(id)).collect::<anyhow::Result<_>>()?,
             },
             ["share", cell, id] => {
                 Self::Share { target: target(cell)?, version: version(id)?, shared: true }
@@ -717,7 +731,7 @@ impl Command {
             ["unshare", cell, id] => {
                 Self::Share { target: target(cell)?, version: version(id)?, shared: false }
             }
-            ["fork-version", ref rest @ ..] => {
+            ["fork-version" | "fork", ref rest @ ..] => {
                 let mut ephemeral = false;
                 let mut target_tenant = None;
                 let mut r = rest;
@@ -736,11 +750,7 @@ impl Command {
                 }
                 let [cell, id] = *r else { bail!(usage()) };
                 let cell = parse_cell(cell)?;
-                let from = cladefs::CellVersion {
-                    tenant: cell.tenant,
-                    cell: cell.id,
-                    version: version(id)?,
-                };
+                let from = (cell, selected(id)?);
                 Self::ForkVersion { from, ephemeral, target_tenant }
             }
             ["delete", cell] => Self::Delete { target: target(cell)? },
@@ -862,13 +872,13 @@ impl Command {
             }
             ["ephemeral-hosts"] => Self::EphemeralHosts,
             ["mount-disk", cell, id] => {
-                Self::MountDisk { target: target(cell)?, version: version(id)? }
+                Self::MountDisk { target: target(cell)?, version: selected(id)? }
             }
             ["unmount-disk", cell, id] => {
-                Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: false }
+                Self::UnmountDisk { target: target(cell)?, version: selected(id)?, force: false }
             }
             ["unmount-disk", "--force", cell, id] => {
-                Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: true }
+                Self::UnmountDisk { target: target(cell)?, version: selected(id)?, force: true }
             }
             ["mounted-disks"] => Self::MountedDisks,
             ["serve-9p", ref rest @ ..] => parse_serve(Protocol::NineP, rest)?,
@@ -925,10 +935,10 @@ fn details(args: &[&str]) -> anyhow::Result<bucket_cell::identity::Details> {
     Ok(details)
 }
 
-fn export_target(args: &[&str]) -> anyhow::Result<(cladefs::CellId, u64)> {
+fn export_target(args: &[&str]) -> anyhow::Result<(cladefs::CellId, VersionId)> {
     match args {
-        [cell] => Ok((parse_cell(cell)?, 0)),
-        [cell, ver] => Ok((parse_cell(cell)?, version(ver)?)),
+        [cell] => Ok((parse_cell(cell)?, VersionId::Writer(0))),
+        [cell, ver] => Ok((parse_cell(cell)?, selected(ver)?)),
         _ => bail!(usage()),
     }
 }

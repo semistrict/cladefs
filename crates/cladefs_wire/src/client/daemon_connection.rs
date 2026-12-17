@@ -92,6 +92,22 @@ impl DaemonConnection {
         self.opening(cell.as_ref(), Opening::DiskVersion(version))
     }
 
+    /// Open an uploaded version on any host without taking its writer.
+    pub fn open_at(
+        self,
+        cell: cladefs_core::CellId,
+        id: bucket_cell::pinned::VersionId,
+    ) -> Result<CellClient, Error> {
+        match id {
+            bucket_cell::pinned::VersionId::Writer(n) => {
+                self.open_disk_version(cell.to_string(), n)
+            }
+            bucket_cell::pinned::VersionId::Pinned(uuid) => {
+                self.opening(Path::new(&cell.to_string()), Opening::PinnedVersion(uuid))
+            }
+        }
+    }
+
     /// Opens an existing managed cell `cell` by its `(tenant, cell)` ID without passing a host
     /// directory (hotbed question 547).
     pub fn open_cell(self, cell: cladefs_core::CellId) -> Result<CellClient, Error> {
@@ -141,7 +157,7 @@ impl DaemonConnection {
         let CellVersion { tenant: from_tenant, cell, version } = from;
         self.opening(
             Path::new(&target),
-            Opening::ForkOf { tenant: from_tenant, cell, version, capacity },
+            Opening::ForkOf { tenant: from_tenant, cell, version: version.into(), capacity },
         )
     }
 
@@ -229,7 +245,26 @@ impl DaemonConnection {
         capacity: u64,
     ) -> Result<CellClient, Error> {
         let CellVersion { tenant, cell, version } = from;
-        self.opening(cell_dir.as_ref(), Opening::ForkOf { tenant, cell, version, capacity })
+        self.open_forked_at(
+            cell_dir,
+            cladefs_core::CellId { tenant, id: cell },
+            version.into(),
+            capacity,
+        )
+    }
+
+    /// Fork a writer version or pinned version into the named directory or managed target.
+    pub fn open_forked_at(
+        self,
+        target: impl AsRef<Path>,
+        from: cladefs_core::CellId,
+        version: bucket_cell::pinned::VersionId,
+        capacity: u64,
+    ) -> Result<CellClient, Error> {
+        self.opening(
+            target.as_ref(),
+            Opening::ForkOf { tenant: from.tenant, cell: from.id, version, capacity },
+        )
     }
 
     /// The cell at `cell_dir`, opened as `opening` says. cladefs: by a daemon of this VM process's

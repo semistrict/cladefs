@@ -5,6 +5,7 @@
 //! Versions, forks and sharing.
 
 use super::*;
+use bucket_cell::pinned::VersionId;
 
 /// The cell a fork forks ([`Here`]), and whether it is open elsewhere: its writer's, live, or
 /// others', rather than opened here.
@@ -86,9 +87,12 @@ pub(crate) fn read_head(
 pub(crate) async fn authorize_cross_tenant_version(
     daemon: &Arc<Daemon>,
     cell: CellId,
-    version: u64,
+    version: impl Into<VersionId>,
     tenant: Option<u64>,
 ) -> Result<(), Errno> {
+    let VersionId::Writer(version) = version.into() else {
+        return if tenant.is_some_and(|t| t != cell.tenant) { Err(Errno::EACCES) } else { Ok(()) };
+    };
     authorize_cross_tenant_version_detailed(daemon, cell, version, tenant)
         .await
         .map(drop)
@@ -143,7 +147,7 @@ pub(crate) async fn upload_pending(
 
 pub(crate) async fn pin_version(
     daemon: &Arc<Daemon>,
-    key: (CellId, u64),
+    key: (CellId, impl Into<VersionId>),
 ) -> Result<Arc<VersionReader>, CellError> {
     daemon.versions.open(daemon, key, None).await
 }
@@ -189,12 +193,13 @@ pub(super) async fn validate_size(reader: &Arc<VersionReader>, capacity: u64) ->
 
 /// Forks the version `version` of `cell` on `daemon`, a VM snapshot's, to a new cell at `path`,
 /// preserving detailed [`CellError`] reasons (review 487 #3072).
-pub(super) async fn fork_version_detailed(
+pub(crate) async fn fork_version_detailed(
     daemon: &Arc<Daemon>,
-    (cell, version): (CellId, u64),
+    (cell, version): (CellId, impl Into<VersionId>),
     capacity: u64,
     (path, tenant, named): (&Path, Option<u64>, Option<CellId>),
 ) -> Result<(), CellError> {
+    let version = version.into();
     if matches!((named, tenant), (Some(child), Some(t)) if t != child.tenant) {
         return Err(Errno::EACCES.into());
     }
@@ -216,10 +221,11 @@ pub(super) async fn fork_version_detailed(
 /// Its future boxed, made in a frame of its own, as [`open_cell_at`]'s (board 16360).
 pub(crate) fn fork_version<'a>(
     daemon: &'a Arc<Daemon>,
-    (cell, version): (CellId, u64),
+    (cell, version): (CellId, impl Into<VersionId>),
     capacity: u64,
     (path, tenant, named): (&'a Path, Option<u64>, Option<CellId>),
 ) -> futures::future::BoxFuture<'a, Result<(), Errno>> {
+    let version = version.into();
     Box::pin(async move {
         fork_version_detailed(daemon, (cell, version), capacity, (path, tenant, named))
             .await
@@ -242,11 +248,12 @@ pub(crate) async fn fork_local(
 /// Like [`fork_local`], setting the forked child's `fsync` durability level (board 16717).
 pub(crate) async fn fork_local_with_fsync(
     daemon: &Arc<Daemon>,
-    (cell, version, tenant): (CellId, u64, Option<u64>),
+    (cell, version, tenant): (CellId, impl Into<VersionId>, Option<u64>),
     (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
     (token, capacity): (Option<u64>, u64),
     fsync: bucket_cell::layout::Fsync,
 ) -> Result<(CellId, PathBuf), CellError> {
+    let version = version.into();
     if tenant.unwrap_or(cell.tenant) != child_tenant {
         return Err(Errno::EACCES.into());
     }
@@ -356,7 +363,7 @@ pub(crate) async fn retire_failed_fork(
 pub(crate) async fn warm_version(
     daemon: &Arc<Daemon>,
     cell: CellId,
-    version: u64,
+    version: impl Into<VersionId>,
     tenant: Option<u64>,
 ) -> Result<bool, CellError> {
     let reader = daemon.versions.open(daemon, (cell, version), tenant).await?;
@@ -389,7 +396,7 @@ pub(crate) fn remove_upload_interval(daemon: &Daemon, path: &Path) {
 pub(crate) async fn fork_ephemeral_of_version_in(
     daemon: &Arc<Daemon>,
     cell: CellId,
-    version: u64,
+    version: impl Into<VersionId>,
     parent_dir: PathBuf,
     tenant: Option<u64>,
 ) -> Result<(CellId, PathBuf), CellError> {
@@ -429,26 +436,35 @@ pub(crate) async fn fork_ephemeral_of_version(
 /// [`open_cell_at`]'s (board 16360).
 pub(crate) fn at_version<'a>(
     daemon: &'a Arc<Daemon>,
-    version: (CellId, u64),
+    version: (CellId, impl Into<VersionId>),
     capacity: u64,
     tenant: Option<u64>,
     path: &'a Path,
     open_cell: &'a Arc<OpenCell>,
     read_only: bool,
 ) -> futures::future::BoxFuture<'a, Result<(), Errno>> {
-    Box::pin(held_at_version(daemon, version, capacity, tenant, path, open_cell, read_only))
+    Box::pin(held_at_version(
+        daemon,
+        (version.0, version.1.into()),
+        capacity,
+        tenant,
+        path,
+        open_cell,
+        read_only,
+    ))
 }
 
 /// [`at_version`]'s check, unboxed.
 pub(super) async fn held_at_version(
     daemon: &Arc<Daemon>,
-    (cell, version): (CellId, u64),
+    (cell, version): (CellId, impl Into<VersionId>),
     capacity: u64,
     tenant: Option<u64>,
     path: &Path,
     open_cell: &Arc<OpenCell>,
     read_only: bool,
 ) -> Result<(), Errno> {
+    let version = version.into();
     // The snapshotted cell itself: its commits uploaded first, the version's among them, as a
     // version is local as it is made and uploaded behind.
     if open_cell.cell() == cell {
@@ -524,7 +540,7 @@ pub(super) async fn held_at_version(
     drop(reader);
     if !matches {
         log::warn!(
-            "cladefsd: refusing a restore of version {version} of {cell} into {}: written since, \
+            "cladefsd: refusing a restore of version {version:x} of {cell} into {}: written since, \
              it holds another state than the snapshot's",
             path.display()
         );

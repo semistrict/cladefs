@@ -285,8 +285,12 @@ A cell's contents as an array of logical blocks backed by extents (`block_device
 _Avoid_: file set (retired 2026-11-21, board 5790), volume
 
 **Version**:
-A read-only state of a bucket-backed cell, made by its writer with a local commit. Other hosts can fork it once it has been uploaded. Only the writer can make or drop versions.
+A named, read-only state of a bucket-backed cell. The writer can name a local commit with a random 64-bit ID, then upload it for other hosts to use. Any host can also name the latest complete upload as a pinned version. Both use the same version operations.
 _Avoid_: checkpoint (recovery's)
+
+**Pinned version**:
+A version named by a UUIDv7 on any host, kept by an independent bucket reference until explicitly dropped. It survives the writer's retention window and cell deletion. It is private to the cell's tenant.
+_Avoid_: checkpoint (recovery's), reader pin (renewable and expiring)
 
 **Version reader** ([board 17046](docs/design/version-readers.md)):
 An authorized handle to one named version. Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open must hold a reference and recheck the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The reference lasts through outstanding reads, mapping teardown and handoff to a fork's own reference. Cached metadata alone grants no access and keeps no objects alive.
@@ -300,7 +304,7 @@ An identity for a group of version readers on one daemon, separate from its reco
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
 
 **Reader pin**:
-A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
+An expiring bucket reference that keeps the uploaded state alive for a read-only open. The reader renews it every third of its lifetime and deletes it on close. The default is ten minutes. Storage v10 allows each reader to choose its own timeout. After a crash the collector reaps it on the bucket clock.
 _Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin under `refs/<at>/pins/`)
 
 **Mounted disk**:

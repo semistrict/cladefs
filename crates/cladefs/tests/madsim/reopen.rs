@@ -748,8 +748,12 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             }
             let (cell, version, _) = run.versions.swap_remove(rng.gen_range(0..run.versions.len()));
             let mut daemon = connect(HOST).await;
-            let dropping =
-                DropVersionsRequest { tenant: cell.tenant, cell: cell.id, versions: vec![version] };
+            let dropping = DropVersionsRequest {
+                pinned: None,
+                tenant: cell.tenant,
+                cell: cell.id,
+                versions: vec![version],
+            };
             match daemon.drop_versions(dropping).await {
                 Ok(_) => Ok(()),
                 Err(status) => Err(format!("dropping {cell}v{version}: {status}")),

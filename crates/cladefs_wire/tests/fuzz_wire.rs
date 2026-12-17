@@ -81,7 +81,12 @@ fn codec_seeds() -> Vec<Vec<u8>> {
         }),
         encode_request_seed(&Request::Open {
             path: PathBuf::from("cell-d"),
-            opening: Opening::ForkOf { tenant: 1, cell: 2, version: 3, capacity: 1 << 20 },
+            opening: Opening::ForkOf {
+                tenant: 1,
+                cell: 2,
+                version: 3u64.into(),
+                capacity: 1 << 20,
+            },
             build: "dev",
         }),
         encode_request_seed(&Request::Read {

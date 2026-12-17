@@ -21,7 +21,161 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
-type Key = (CellId, u64);
+use bucket_cell::pinned::{PinnedVersion, VersionId};
+type Key = (CellId, VersionId);
+
+fn bucket_error(err: bucket_cell::Error) -> CellError {
+    let failure = local_cell::upload::Failure::Bucket(err);
+    CellError {
+        errno: cladefs_core::bucket::errno(&failure).unwrap_or(Errno::EIO),
+        reason: Some(failure.to_string()),
+    }
+}
+
+/// Which state to name. Writer versions can use rolling retention. A pin
+/// taken from the bucket lives until an explicit drop.
+#[derive(Clone, Copy, Debug)]
+pub enum VersionSource {
+    Writer { keep_last: Option<u32> },
+    Uploaded,
+}
+
+impl Daemon {
+    pub async fn make_version(
+        self: &Arc<Self>,
+        cell: CellId,
+        source: VersionSource,
+    ) -> Result<VersionId, Errno> {
+        if let VersionSource::Writer { keep_last } = source {
+            let path =
+                crate::cells::managed_cell_dir(self.disk_pool().ok_or(Errno::ENOTSUP)?, cell)
+                    .await?;
+            return crate::cells::make_version(self, path, keep_last)
+                .await
+                .map(VersionId::Writer)
+                .map_err(|e| e.errno);
+        }
+        let bucket = daemon_bucket_on(self)?;
+        PinnedVersion::check_storage(&*bucket, cell).await.map_err(|e| bucket_error(e).errno)?;
+        let head = bucket_cell::states::trusted_waiting(&*bucket, cell)
+            .await
+            .map_err(|e| bucket_error(e).errno)?
+            .ok_or(Errno::ENOENT)?;
+        let kind = head.kind.unwrap_or(bucket_cell::cell::Kind::Disk);
+        let reader = Box::pin(cladefs_core::ReadOnlyCell::open(
+            self.host.clone(),
+            bucket,
+            cell,
+            kind,
+            None,
+            part_cache(self)?,
+        ))
+        .await
+        .map_err(|e| e.errno().unwrap_or(Errno::EIO))?;
+        let result = reader.pin_version().await;
+        reader.close().await;
+        result.map(|pin| VersionId::Pinned(pin.id)).map_err(|e| e.errno().unwrap_or(Errno::EIO))
+    }
+
+    pub async fn list_versions(
+        self: &Arc<Self>,
+        cell: CellId,
+        include_pinned: bool,
+    ) -> Result<Vec<cladefs_core::VersionInfo<VersionId>>, Errno> {
+        use crate::cells;
+        use cladefs_core::VersionInfo;
+        let found = match self.disk_pool() {
+            Some(pool) => cells::find_managed_cell(pool, cell).await?,
+            None => None,
+        };
+        let versions = match found {
+            Some(path) => cells::versions(self, path).await,
+            None => cells::bucket_versions(self, cell).await.map_err(|e| e.errno),
+        };
+        let pins = if include_pinned {
+            let bucket = daemon_bucket_on(self)?;
+            match PinnedVersion::list(&*bucket, cell).await {
+                Ok(pins) => pins,
+                // A bucket below v10 cannot contain pinned versions.
+                Err(bucket_cell::Error::FormatGated { .. }) => vec![],
+                Err(err) => return Err(bucket_error(err).errno),
+            }
+        } else {
+            vec![]
+        };
+        let versions = match versions {
+            Err(Errno::ENOENT) if !pins.is_empty() => vec![],
+            result => result?,
+        };
+        let mut listed: Vec<_> = versions
+            .into_iter()
+            .map(|v| VersionInfo {
+                id: VersionId::Writer(v.id),
+                uploaded: v.uploaded,
+                shared: v.shared,
+            })
+            .collect();
+        listed.extend(pins.into_iter().map(|pin| VersionInfo {
+            id: VersionId::Pinned(pin.id),
+            uploaded: true,
+            shared: false,
+        }));
+        Ok(listed)
+    }
+
+    pub async fn drop_versions(
+        self: &Arc<Self>,
+        cell: CellId,
+        ids: Vec<VersionId>,
+    ) -> Result<(), Errno> {
+        let mut writer = std::collections::BTreeSet::new();
+        let mut pinned = std::collections::BTreeSet::new();
+        for id in ids {
+            match id {
+                VersionId::Writer(id) => {
+                    writer.insert(id);
+                }
+                VersionId::Pinned(id) if layout::is_valid_uuid_v7(id) => {
+                    pinned.insert(id);
+                }
+                VersionId::Pinned(_) => return Err(Errno::EINVAL),
+            }
+        }
+        let remove = if pinned.is_empty() {
+            None
+        } else {
+            let bucket = daemon_bucket_on(self)?;
+            let mut pins =
+                PinnedVersion::list(&*bucket, cell).await.map_err(|e| bucket_error(e).errno)?;
+            pins.retain(|p| pinned.contains(&p.id));
+            if pins.len() != pinned.len() {
+                return Err(Errno::ENOENT);
+            }
+            Some((bucket, pins))
+        };
+        if !writer.is_empty() || remove.is_none() {
+            let path =
+                crate::cells::managed_cell_dir(self.disk_pool().ok_or(Errno::ENOTSUP)?, cell)
+                    .await?;
+            crate::cells::drop_versions(self, path, writer).await.map_err(|e| e.errno)?;
+        }
+        if let Some((bucket, pins)) = remove {
+            for pin in pins {
+                pin.delete(&*bucket).await.map_err(|e| bucket_error(e).errno)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Open the exact version. A reader acquired before a drop remains usable.
+    pub async fn open_at(
+        self: &Arc<Self>,
+        cell: CellId,
+        id: VersionId,
+    ) -> Result<Arc<VersionReader>, Errno> {
+        self.versions.open(self, (cell, id), None).await.map_err(|e| e.errno)
+    }
+}
 type Slot = Arc<AsyncMutex<Weak<VersionReader>>>;
 
 #[derive(Default)]
@@ -266,10 +420,10 @@ impl Versions {
     pub(super) async fn open(
         &self,
         daemon: &Arc<Daemon>,
-        key: Key,
+        key: (CellId, impl Into<VersionId>),
         tenant: Option<u64>,
     ) -> Result<Arc<VersionReader>, CellError> {
-        self.open_inner(daemon, key, tenant, true).await
+        self.open_inner(daemon, (key.0, key.1.into()), tenant, true).await
     }
 
     /// VM requests name uploaded versions only. A miss cannot force a writer to sync.
@@ -298,9 +452,11 @@ impl Versions {
         // a fresh publication can recover keys without disturbing old readers.
         let existing = weak.upgrade().filter(|reader| !reader.is_halted());
         let (head, origin) =
-            admitted(daemon, key, tenant, sync_local && existing.is_none()).await?;
+            admitted(daemon, key, tenant, sync_local && existing.is_none(), None).await?;
         if let Some(reader) = existing {
-            if reader.origin() != origin || Some(reader.kind()) != head.kind {
+            if reader.origin() != origin
+                || reader.kind() != head.kind.unwrap_or(bucket_cell::cell::Kind::Disk)
+            {
                 return Err(Errno::ESTALE.into());
             }
             if self.retired.load(Ordering::SeqCst) {
@@ -322,14 +478,14 @@ impl Versions {
         let hold = Reference::publish_retrying(daemon, &bucket, &readers, origin).await?;
         // Survey reads the head before listing references. If this check
         // still sees the name, every survey missing it must see our PUT.
-        let (checked, current) = admitted(daemon, key, tenant, false).await?;
+        let (checked, current) = admitted(daemon, key, tenant, false, Some(origin)).await?;
         if origin != current || checked.kind != head.kind {
             return Err(Errno::ESTALE.into());
         }
         let reader = VersionReader::recover(
             daemon.host.clone(),
             bucket,
-            cell,
+            origin,
             version,
             checked,
             part_cache(daemon)?,
@@ -354,6 +510,7 @@ async fn admitted(
     (cell, version): Key,
     tenant: Option<u64>,
     sync_local: bool,
+    expected: Option<Origin>,
 ) -> Result<(Head, Origin), CellError> {
     let foreign = tenant.is_some_and(|t| t != cell.tenant);
     let absent = if foreign { Errno::EACCES } else { Errno::ENOENT };
@@ -364,6 +521,29 @@ async fn admitted(
     {
         return Err(Errno::EACCES.into());
     }
+    if let VersionId::Pinned(id) = version {
+        if foreign {
+            return Err(Errno::EACCES.into());
+        }
+        let bucket = daemon_bucket_on(daemon)?;
+        let head = crate::cells::read_head(&crate::cells::read_trusted(daemon, cell).await?)?
+            .ok_or(absent)?;
+        if head.shredded {
+            return Err(Errno::EACCES.into());
+        }
+        let pin = match expected {
+            Some(origin) => PinnedVersion { origin, id },
+            None => PinnedVersion::find(&*bucket, cell, id)
+                .await
+                .map_err(bucket_error)?
+                .ok_or(absent)?,
+        };
+        if !pin.exists(&*bucket).await.map_err(bucket_error)? {
+            return Err(absent.into());
+        }
+        return Ok((head, pin.origin));
+    }
+    let (version, _) = version.parts();
     let mut head = crate::cells::read_head(&crate::cells::read_trusted(daemon, cell).await?)?;
     if sync_local && !foreign && head.as_ref().and_then(|h| h.version(version)).is_none() {
         crate::cells::upload_pending(daemon, cell, version).await?;

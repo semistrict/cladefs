@@ -109,6 +109,7 @@ pub mod host;
 #[cfg(feature = "full")]
 pub mod host_disk;
 pub mod metadata;
+pub mod pinned;
 pub mod reader_pin;
 pub mod states;
 #[cfg(feature = "full")]

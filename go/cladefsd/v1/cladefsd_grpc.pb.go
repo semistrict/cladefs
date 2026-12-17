@@ -226,7 +226,8 @@ type CladefsdClient interface {
 	// those its head names followed by those made here not yet uploaded. When this host has no local
 	// copy, reads the cell's head in the bucket as of the call and returns the versions it names
 	// (all `uploaded`), taking no placement, fencing no writer, and leaving no copy on this host;
-	// returns NOT_FOUND (ENOENT) if the cell has no live branch in the bucket.
+	// With include_pinned, appends pinned versions in UUID order, even after cell deletion.
+	// Returns NOT_FOUND if neither a live branch nor a requested pinned version exists.
 	ListVersions(ctx context.Context, in *ListVersionsRequest, opts ...grpc.CallOption) (*ListVersionsResponse, error)
 	// Drops versions of a cell. What forks of one inherited stays until they go.
 	DropVersions(ctx context.Context, in *DropVersionsRequest, opts ...grpc.CallOption) (*DropVersionsResponse, error)
@@ -1167,7 +1168,8 @@ type CladefsdServer interface {
 	// those its head names followed by those made here not yet uploaded. When this host has no local
 	// copy, reads the cell's head in the bucket as of the call and returns the versions it names
 	// (all `uploaded`), taking no placement, fencing no writer, and leaving no copy on this host;
-	// returns NOT_FOUND (ENOENT) if the cell has no live branch in the bucket.
+	// With include_pinned, appends pinned versions in UUID order, even after cell deletion.
+	// Returns NOT_FOUND if neither a live branch nor a requested pinned version exists.
 	ListVersions(context.Context, *ListVersionsRequest) (*ListVersionsResponse, error)
 	// Drops versions of a cell. What forks of one inherited stays until they go.
 	DropVersions(context.Context, *DropVersionsRequest) (*DropVersionsResponse, error)

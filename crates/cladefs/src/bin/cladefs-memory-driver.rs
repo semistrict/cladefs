@@ -1570,6 +1570,7 @@ mod imp {
             .with_context(|| format!("connecting to {}", grpc_sock.display()))?;
         let resp = client
             .warm_version(proto::WarmVersionRequest {
+                pinned_version: None,
                 tenant: cid.tenant,
                 cell: cid.id,
                 version: ver,
@@ -1597,6 +1598,7 @@ mod imp {
         #[allow(deprecated)]
         let resp = client
             .fork_cell(proto::ForkCellRequest {
+                pinned_version: None,
                 version: ver,
                 tenant: cid.tenant,
                 cell: cid.id,

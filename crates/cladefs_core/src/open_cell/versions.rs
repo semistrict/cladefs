@@ -40,9 +40,9 @@ pub enum CellSnapshot {
 
 /// cladefs: a version of a cell ([`OpenCell::versions`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VersionInfo {
+pub struct VersionInfo<I = u64> {
     /// Its ID, unique in its cell.
-    pub id: u64,
+    pub id: I,
     /// Whether the cell's head names it: forks of it on other hosts are made then.
     pub uploaded: bool,
     /// Whether forks of it into other tenants' cells are made.

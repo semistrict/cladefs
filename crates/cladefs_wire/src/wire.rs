@@ -541,7 +541,8 @@ const _: () = {
 /// Version 41: OPEN_DISK | OPEN_READ_ONLY names an uploaded version in cell_version.
 /// Version 42: OPEN_DISK alone requests an existing disk for reading. OPENED_SNAPSHOT
 /// tells the client to use non-copying windows for a pinned reader.
-pub const VERSION: u64 = 42;
+/// Version 43: OPEN_PINNED prefixes the path with a UUIDv7.
+pub const VERSION: u64 = 43;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -763,6 +764,8 @@ pub const OPEN_DISK: u32 = 1 << 6;
 /// at its latest uploaded bucket state, taking no placement/fencing token and writing nothing to
 /// the cell's head (board 16957). With [`OPEN_DISK`], selects a nonzero uploaded cell_version.
 pub const OPEN_READ_ONLY: u32 = 1 << 7;
+/// A pinned version for OPEN_FORK or a read-only open.
+pub const OPEN_PINNED: u32 = 1 << 8;
 /// cladefs: [`OpenedBody::flags`] bit indicating the opened cell is host-local ephemeral.
 pub const OPENED_EPHEMERAL: u32 = 1 << 0;
 /// The daemon serves a pinned snapshot with non-copying windows.

@@ -484,6 +484,51 @@ pub fn reader_pin(parent: CellId, at: u64, run: u64) -> String {
     format!("{}{}", reader_pins(parent, at), Padded(run))
 }
 
+/// Layout 42. Keep the timeout in the immutable key so keyless GC needs only LIST.
+#[cfg(feature = "full")]
+pub(crate) fn timed_reader_pin(parent: CellId, at: u64, run: u64, seconds: u32) -> String {
+    format!("{}{seconds}/{}", reader_pins(parent, at), Padded(run))
+}
+
+/// A pinned version never expires. Its exact origin and UUID are immutable.
+pub(crate) fn pinned_version(parent: CellId, at: u64, epoch: u64, id: [u8; 16]) -> String {
+    format!("{}pinned-versions/{}/{}", origin(parent, at), Padded(epoch), format_uuid(id))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PinKey {
+    Reader(u32),
+    // A keyless collector needs only the kind. Readers also use the complete identity.
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
+    Pinned {
+        epoch: u64,
+        id: [u8; 16],
+    },
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn pin_suffix(name: &str) -> Option<PinKey> {
+    if let Some(rest) = name.strip_prefix(READER_PINS) {
+        let (seconds, run) = match rest.split_once('/') {
+            None => (crate::reader_pin::DEFAULT_SECONDS, rest),
+            Some((ttl, run)) => {
+                let seconds = ttl.parse::<u32>().ok()?;
+                if seconds == 0 || ttl != seconds.to_string() {
+                    return None;
+                }
+                (seconds, run)
+            }
+        };
+        number(run)?;
+        return Some(PinKey::Reader(seconds));
+    }
+    let (epoch, uuid) = name.strip_prefix("pinned-versions/")?.split_once('/')?;
+    let epoch = number(epoch)?;
+    let id = parse_uuid_v7(uuid)?;
+    (epoch != 0 && epoch != u64::MAX && uuid == format_uuid(id))
+        .then_some(PinKey::Pinned { epoch, id })
+}
+
 /// cladefs: the legacy v31/v32 single-key mirror hold of `parent`'s version at `at` for `bucket`
 /// in the parent's bucket (`refs/<at>/mirror.<B>`), retained for backwards-compatible decoding and
 /// GC cleanup.
@@ -924,6 +969,14 @@ pub(super) fn number(text: &str) -> Option<u64> {
     base32_id::parse_padded(text)
 }
 
+/// Decode both the legacy and current pin keys. Unknown keys stay conservative keepers.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn pin_key(key: &str) -> Option<(CellId, u64, PinKey)> {
+    let (cell, rest) = in_cell(key)?;
+    let (at, name) = rest.strip_prefix(REFS)?.split_once('/')?;
+    Some((cell, number(at)?, pin_suffix(name)?))
+}
+
 pub fn kind(key: &str) -> Kind {
     let parsed = || -> Option<Kind> {
         if key == IDENTITY {
@@ -985,8 +1038,7 @@ pub fn kind(key: &str) -> Kind {
                     number(run)?;
                     return Some(Kind::Pin { parent: cell, at: number(at)? });
                 }
-                if let Some(run) = name.strip_prefix(READER_PINS) {
-                    number(run)?;
+                if pin_suffix(name).is_some() {
                     return Some(Kind::ReaderPin { parent: cell, at: number(at)? });
                 }
                 if let Some(rest) = name.strip_prefix(MIRROR_HOLDS) {

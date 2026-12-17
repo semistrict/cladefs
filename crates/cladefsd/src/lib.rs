@@ -123,6 +123,7 @@ daemon_surfaces! {
 mod boot;
 pub mod cells;
 mod versions;
+pub use versions::VersionSource;
 /// cladefs: what a simulated daemon's node says as it dies where a daemon's process exits for good
 /// (`std::process::exit`): its simulation starts the node again on it, as a host's supervisor starts
 /// a daemon that exited (board 14567).

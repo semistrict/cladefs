@@ -42,7 +42,7 @@ pub(super) struct Policy {
     /// for any other cell ID or cell creation). Maps each allowed cell ID to its `read_only` flag.
     pub(super) allowed_cells: Option<Arc<HashMap<cladefs_core::CellId, bool>>>,
     // Disjoint from live grants, so a version can never authorize a live open.
-    pub(super) versions: HashMap<cladefs_core::CellId, u64>,
+    pub(super) versions: HashMap<cladefs_core::CellId, bucket_cell::pinned::VersionId>,
     /// When set, connections on this tenant view open an independent read-only view of this
     /// pinned immutable [`cladefs_core::read_only::VersionReader`] (for out-of-process `Serve9p` /
     /// `ServeNfs` exports of named versions).
@@ -391,7 +391,7 @@ impl Tenant {
     pub(crate) fn scoped_to_cells(
         self: &Arc<Self>,
         cells: Vec<(cladefs_core::CellId, PathBuf, bool)>,
-        versions: HashMap<cladefs_core::CellId, u64>,
+        versions: HashMap<cladefs_core::CellId, bucket_cell::pinned::VersionId>,
     ) -> Arc<Self> {
         Arc::new(Self {
             daemon: Arc::clone(&self.daemon),

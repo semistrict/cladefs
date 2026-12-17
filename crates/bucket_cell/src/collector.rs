@@ -1756,7 +1756,7 @@ async fn abandon(
         return Ok(());
     }
     let (Some(origin), Some(id)) = (head.origin(), head.forking()) else { return Ok(()) };
-    if !version_gone(bucket, origin, id).await? {
+    if !version_gone(bucket, origin, id, head.fork_pin).await? {
         return Ok(());
     }
     let abandoned = match writes {
@@ -1771,12 +1771,17 @@ async fn abandon(
 /// that cell's head names it no more, dropped by its writer or ended by a deletion (TASK-476).
 /// cladefs: read trusted (doc-33, rule `states_trusted`): a version is not gone while its cell is
 /// mid-take, a late state of the writer taken over perhaps dropping one its taker carries.
-async fn version_gone(bucket: &impl Bucket, origin: Origin, id: u64) -> Result<bool, Error> {
+async fn version_gone(
+    bucket: &impl Bucket,
+    origin: Origin,
+    id: u64,
+    pin: Option<[u8; 16]>,
+) -> Result<bool, Error> {
     let head = crate::states::trusted(bucket, origin.parent).await?;
     if head.as_ref().is_some_and(|head| !head.trusted()) {
         return Ok(false);
     }
-    let named = head.as_ref().and_then(|head| head.version(id));
+    let named = crate::pinned::named(bucket, head.as_ref(), origin, id, pin).await?;
     Ok(named.is_none_or(|version| version.at != origin.at))
 }
 
@@ -2301,7 +2306,7 @@ async fn lost_is_ok(
         return Ok(false);
     };
     let Some(origin) = record.origin() else { return Ok(false) };
-    let gone = version_gone(bucket, origin, id).await?;
+    let gone = version_gone(bucket, origin, id, record.fork_pin).await?;
     // cladefs: a restore of a version into another cell, being made, recovers through its version's
     // cell's checkpoint at the version, by its key, which the restore writes after its reference,
     // before it makes the restore (`lifecycle::fork_version`): none there yet, it holds nothing,

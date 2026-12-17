@@ -32,6 +32,7 @@ pub struct Host {
     /// Placement fencing token configured from TOML (`daemon.token`), CLI (`--token`), or
     /// `CLADEFSD_TOKEN` (0 = unset).
     token: AtomicU64,
+    pub(crate) pin_timeout: std::sync::OnceLock<bucket_cell::reader_pin::Timeout>,
     /// Filtered KMS environment + TOML `[kms]`/`[buckets.<N>]` overrides (board 15645).
     kms_vars: OnceLock<Arc<extent_keys::kms::Vars>>,
 }
@@ -61,6 +62,7 @@ const _: () = {
             cache,
             collectors,
             token,
+            pin_timeout,
             kms_vars,
         } = h;
         assert_send_sync(weak);
@@ -75,6 +77,7 @@ const _: () = {
         assert_send_sync(cache);
         assert_send_sync(collectors);
         assert_send_sync(token);
+        assert_send_sync(pin_timeout);
         assert_send_sync(kms_vars);
     }
 };
@@ -104,6 +107,7 @@ impl Host {
             cache,
             collectors: crate::collect::Registry::new(),
             token: AtomicU64::new(0),
+            pin_timeout: Default::default(),
             kms_vars: OnceLock::new(),
         })
     }
@@ -126,6 +130,14 @@ impl Host {
         cfg: &cladefs_config::Config,
         extra_vars: impl IntoIterator<Item = (String, String)>,
     ) -> Result<(), String> {
+        let pin_timeout = cfg
+            .bucket
+            .reader_pin_timeout_secs
+            .map(|s| {
+                bucket_cell::reader_pin::Timeout::seconds(s.get())
+                    .ok_or_else(|| "bucket.reader_pin_timeout_secs must be at least 10".to_string())
+            })
+            .transpose()?;
         let extra: Vec<(String, String)> = extra_vars.into_iter().collect();
         let vars = extent_keys::kms::Vars::from_overrides_and_env(
             extra.iter().cloned().chain(cfg.kms_and_bucket_vars()),
@@ -138,6 +150,9 @@ impl Host {
         }
         if let Some(url) = &cfg.bucket.url {
             self.host_cells.set_home_bucket(url.clone());
+        }
+        if let Some(timeout) = pin_timeout {
+            self.pin_timeout.set(timeout).expect("configuration owns the KMS variable slot");
         }
         if let Some(token) = cfg.daemon.token {
             self.token.store(token, Ordering::Relaxed);

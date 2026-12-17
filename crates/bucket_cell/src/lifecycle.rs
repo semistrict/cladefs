@@ -247,6 +247,7 @@ async fn leave_parents(
     bucket: &impl Bucket,
     origin: Origin,
     version: u64,
+    fork_pin: Option<[u8; 16]>,
     child: CellId,
     referred: Referred,
 ) -> Result<(), Error> {
@@ -260,7 +261,7 @@ async fn leave_parents(
     here.create(&key, layout::encode(&layout::Reference::of_format(owner, format))).await?;
     failpoint!("version::rechecked");
     let head = head::get(bucket, origin.parent).await?;
-    let named = head.as_ref().filter(|head| !head.deleted()).and_then(|head| head.version(version));
+    let named = crate::pinned::named(bucket, head.as_ref(), origin, version, fork_pin).await?;
     if named.is_some_and(|named| named.at == origin.at) {
         retire_one(bucket, &key).await?;
     }
@@ -437,11 +438,15 @@ mod full_ops {
     pub async fn fork_ephemeral_with(
         bucket: &impl Bucket,
         child: CellId,
-        version: u64,
+        version: impl Into<crate::pinned::VersionId>,
         origin: Origin,
         (incarnation, keys): (u64, Parents<'_>),
         checkpoint: CheckpointHint<'_>,
     ) -> Result<(), Error> {
+        let (version, fork_pin) = version.into().parts();
+        if fork_pin.is_some() && child.tenant != origin.parent.tenant {
+            return Err(Error::NotShared(origin.parent));
+        }
         write_ephemeral_reference(bucket, origin, incarnation, child).await?;
         failpoint!("ephemeral::referred");
         let cell = origin.parent;
@@ -463,11 +468,11 @@ mod full_ops {
             // bucket-backed, even on a host not yet told of the shred (board 14739).
             Ok(Some(head)) if head.shredded => Some(crate::keys::shredded(cell)),
             Ok(head) => {
-                let named = head.as_ref().and_then(|head| head.version(version));
-                match named.filter(|named| named.at == origin.at && named.epoch == origin.epoch) {
-                    None => Some(Error::Deleted),
-                    Some(named) if crosses && !named.shared => Some(Error::NotShared(cell)),
-                    Some(_) => {
+                match crate::pinned::named(bucket, head.as_ref(), origin, version, fork_pin).await {
+                    Err(error) => Some(error),
+                    Ok(None) => Some(Error::Deleted),
+                    Ok(Some(named)) if crosses && !named.shared => Some(Error::NotShared(cell)),
+                    Ok(Some(_)) => {
                         parent_head = head;
                         None
                     }
@@ -1050,17 +1055,21 @@ mod full_ops {
     pub async fn fork_version_keyed_with(
         bucket: &impl Bucket,
         child: CellId,
-        version: u64,
+        version: impl Into<crate::pinned::VersionId>,
         origin: Origin,
         (owner, inheriting): (u64, Option<&mut crate::keys::Inheriting>),
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
     ) -> Result<(), Error> {
+        let (version, fork_pin) = version.into().parts();
+        if fork_pin.is_some() && child.tenant != origin.parent.tenant {
+            return Err(Error::NotShared(origin.parent));
+        }
         let made = match rules().forks_pending {
             true => Made::Forking { origin, version },
             false => Made::Clone(origin),
         };
-        let head = Head::of(made, owner);
+        let head = Head { fork_pin, ..Head::of(made, owner) };
         let forking = (child, version, origin, head);
         fork_version_from(bucket, forking, inheriting, keys, checkpoint, Start::Create, None)
             .await
@@ -1367,6 +1376,10 @@ mod full_ops {
         live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let owner = head.owner;
+        let fork_pin = head.fork_pin;
+        if fork_pin.is_some() && child.tenant != origin.parent.tenant {
+            return Err(Error::NotShared(origin.parent));
+        }
         failpoint!("version::record");
         // cladefs: BUGGIFY (board 14567, doc-24): the record made long after its caller looked the
         // version up, as a slow network or a paused process makes it, so that the version is
@@ -1466,7 +1479,8 @@ mod full_ops {
             }
             let start = Start::Found(left);
             left = finish_fork(
-                bucket, child, version, origin, keys, start, referred, checkpoint, live_token,
+                bucket, child, version, fork_pin, origin, keys, start, referred, checkpoint,
+                live_token,
             )
             .await?;
         }
@@ -1551,6 +1565,7 @@ mod full_ops {
         bucket: &impl Bucket,
         child: CellId,
         version: u64,
+        fork_pin: Option<[u8; 16]>,
         origin: Origin,
         keys: Parents<'_>,
         start: Start<Read>,
@@ -1576,8 +1591,8 @@ mod full_ops {
             if head.as_ref().is_some_and(|head| head.shredded) {
                 return Err(crate::keys::shredded(cell));
             }
-            let named = head.as_ref().and_then(|head| head.version(version));
-            let named = named.filter(|named| named.at == origin.at && named.epoch == origin.epoch);
+            let named =
+                crate::pinned::named(bucket, head.as_ref(), origin, version, fork_pin).await?;
             if rules().forks_check_versions && named.is_none() {
                 return Err(Error::Deleted);
             }
@@ -1591,7 +1606,7 @@ mod full_ops {
             parent_head = head;
         }
         if let Some(referred) = referred {
-            leave_parents(bucket, origin, version, child, referred).await?;
+            leave_parents(bucket, origin, version, fork_pin, child, referred).await?;
         }
         if cell != child
             && !(matches!(checkpoint, CheckpointHint::Confirmed) && parent_head.is_some())
@@ -1621,7 +1636,10 @@ mod full_ops {
                     let given_up =
                         head::get(bucket, child).await?.is_none_or(|head| head.deleted());
                     let parent = crate::states::trusted_waiting(bucket, cell).await?;
-                    let named = parent.as_ref().and_then(|head| head.version(version)).is_some();
+                    let named =
+                        crate::pinned::named(bucket, parent.as_ref(), origin, version, fork_pin)
+                            .await?
+                            .is_some();
                     return Err(if given_up && !named { Error::Deleted } else { lost });
                 }
                 Err(error) => return Err(error),
@@ -1652,7 +1670,13 @@ mod full_ops {
                     }
                     None => found.token,
                 };
-                let clone = Head { made: Made::Clone(origin), origin_paths, token, ..found };
+                let clone = Head {
+                    made: Made::Clone(origin),
+                    fork_pin: None,
+                    origin_paths,
+                    token,
+                    ..found
+                };
                 Ok(Step::Write(clone, true))
             }
             Some(_) => Ok(Step::Stop(false)),

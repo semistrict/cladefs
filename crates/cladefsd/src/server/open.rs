@@ -243,7 +243,12 @@ impl Connection {
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }
-        if let codec::Opening::DiskVersion(version) = how {
+        let selected = match how {
+            codec::Opening::DiskVersion(n) => Some(bucket_cell::pinned::VersionId::Writer(n)),
+            codec::Opening::PinnedVersion(id) => Some(bucket_cell::pinned::VersionId::Pinned(id)),
+            _ => None,
+        };
+        if let Some(version) = selected {
             let cell: cladefs_core::CellId =
                 path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
             if self.tenant.policy.allowed_cells.is_some() {
@@ -262,7 +267,9 @@ impl Connection {
                 .open_uploaded(self.daemon(), (cell, version))
                 .await
                 .map_err(|e| e.errno)?;
-            if reader.kind() != bucket_cell::cell::Kind::Disk {
+            if matches!(how, codec::Opening::DiskVersion(_))
+                && reader.kind() != bucket_cell::cell::Kind::Disk
+            {
                 return Err(Errno::EINVAL);
             }
             let capacity = reader.info()?.capacity;
@@ -375,6 +382,7 @@ impl Connection {
                     | codec::Opening::ReadOnlySqlite
                     | codec::Opening::ReadOnlyDisk
                     | codec::Opening::DiskVersion(_)
+                    | codec::Opening::PinnedVersion(_)
                     | codec::Opening::LocalEphemeral { .. }
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
                         return Err(Errno::EINVAL);
@@ -788,7 +796,12 @@ impl Connection {
                 }
                 opened
             }
-            (None, codec::Opening::ReadOnlySqlite | codec::Opening::DiskVersion(_)) => {
+            (
+                None,
+                codec::Opening::ReadOnlySqlite
+                | codec::Opening::DiskVersion(_)
+                | codec::Opening::PinnedVersion(_),
+            ) => {
                 return Err(Errno::EINVAL);
             }
             // cladefs: a SQLite VFS's opening, of a SQLite cell alone: a VM's disk or memory would

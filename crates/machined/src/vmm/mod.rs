@@ -59,10 +59,15 @@ fn cell_grants(
     extras: impl ExactSizeIterator<Item = Result<(libcladefs::CellId, bool), Status>>,
 ) -> Result<Vec<libcladefs::VmCellGrant>, Status> {
     let mut grants = Vec::with_capacity(1 + extras.len());
-    grants.push(libcladefs::VmCellGrant { version: 0, cell: root, read_only: false });
+    grants.push(libcladefs::VmCellGrant {
+        pinned_version: None,
+        version: 0,
+        cell: root,
+        read_only: false,
+    });
     for disk in extras {
         let (cell, read_only) = disk?;
-        grants.push(libcladefs::VmCellGrant { version: 0, cell, read_only });
+        grants.push(libcladefs::VmCellGrant { pinned_version: None, version: 0, cell, read_only });
     }
     Ok(grants)
 }

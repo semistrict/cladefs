@@ -8,9 +8,9 @@
 //! head. Instead, it creates a disjoint pin object under `<C>refs/<at>/reader-pins/<run>`,
 //! refreshes it periodically while the open stays alive, and deletes it on close.
 //!
-//! While a pin is fresh (`meta.modified + PIN_STALE >= bucket.now()`), the collector keeps the
+//! The lifetime is in the key, defaulting to ten minutes. A fresh pin keeps the
 //! cell's state at `at` (and the cell's head/state if the cell was deleted). Once a pin goes
-//! unrefreshed past [`PIN_STALE`] (e.g. after a reader host crashes), the collector stops keeping
+//! unrefreshed past its lifetime (e.g. after a reader host crashes), the collector stops keeping
 //! `at` on its behalf and deletes the stale pin.
 
 #[cfg(feature = "full")]
@@ -18,13 +18,55 @@ use crate::Error;
 #[cfg(feature = "full")]
 use crate::bucket::{self, Created, Refused, Updated, Version};
 use crate::bucket::{Bucket, Meta};
+use crate::layout::PinKey;
 #[cfg(feature = "full")]
 use crate::layout::{self, CellId, Reference};
 use std::time::Duration;
 
+/// Legacy and default reader timeout.
+pub const DEFAULT_SECONDS: u32 = 600;
+
+/// One timeout drives both GC and the local renewal deadline.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeout(std::num::NonZeroU32);
+
+impl Timeout {
+    pub fn required_storage(self) -> u32 {
+        if self.0.get() == DEFAULT_SECONDS {
+            crate::layout::STORAGE_READER_PINS
+        } else {
+            crate::layout::STORAGE_PINNED_VERSIONS
+        }
+    }
+
+    /// Leave at least one full second for a bucket that rounds modification
+    /// timestamps down to whole seconds, within the ten percent safety margin.
+    pub fn seconds(seconds: u32) -> Option<Self> {
+        std::num::NonZeroU32::new(seconds).filter(|s| s.get() >= 10).map(Self)
+    }
+
+    pub fn refresh(self) -> Duration {
+        Duration::from_millis(self.millis() / 3)
+    }
+
+    pub fn live_ms(self) -> u64 {
+        self.millis() * 9 / 10
+    }
+
+    fn millis(self) -> u64 {
+        u64::from(self.0.get()) * 1000
+    }
+}
+
+impl Default for Timeout {
+    fn default() -> Self {
+        Self::seconds(DEFAULT_SECONDS).expect("positive default")
+    }
+}
+
 /// How long, in milliseconds by the bucket's clock, a reader pin stands unrefreshed before the
 /// collector considers it stale and reaps it (10 minutes, matching `mirror::PIN_STALE`).
-pub const PIN_STALE: u64 = 10 * 60 * 1000;
+pub const PIN_STALE: u64 = DEFAULT_SECONDS as u64 * 1000;
 
 /// Safety margin subtracted from [`PIN_STALE`] for the reader's local monotonic lease deadline
 /// (1 minute, bounding clock-rate skew and in-flight refresh RPC latency between the reader host
@@ -45,10 +87,14 @@ pub const PIN_LIVE: Duration = Duration::from_millis(PIN_LIVE_MS);
 /// giving two scheduled renewal opportunities plus transient retries within [`PIN_LIVE`]).
 pub const PIN_REFRESH: Duration = Duration::from_millis(PIN_STALE / 3);
 
-/// Whether the reader pin listed in `meta` has gone unrefreshed past [`PIN_STALE`] by `bucket`'s
-/// clock.
+/// Only a renewable reader pin can expire. Use its own timeout on the bucket clock.
 pub fn stale(bucket: &impl Bucket, meta: &Meta) -> bool {
-    meta.modified.saturating_add(PIN_STALE) < bucket.now()
+    match crate::layout::pin_key(&meta.key) {
+        Some((_, _, PinKey::Reader(seconds))) => {
+            meta.modified.saturating_add(u64::from(seconds) * 1000) < bucket.now()
+        }
+        _ => false,
+    }
 }
 
 /// An active expiring GC pin held by one read-only open of a cell at segment `at`.
@@ -69,20 +115,31 @@ impl ReaderPin {
     /// Fails with [`Error::FormatGated`] (`ENOTSUP`) if `cell`'s bucket has not yet ratcheted to
     /// [`layout::STORAGE_READER_PINS`], so older collectors never encounter un-reapable pins.
     pub async fn acquire(bucket: &impl Bucket, cell: CellId, at: u64) -> Result<Self, Error> {
+        Self::acquire_with_timeout(bucket, cell, at, Timeout::default()).await
+    }
+
+    pub async fn acquire_with_timeout(
+        bucket: &impl Bucket,
+        cell: CellId,
+        at: u64,
+        timeout: Timeout,
+    ) -> Result<Self, Error> {
         let storage = bucket.storage_for(cell).await?;
-        if storage < layout::STORAGE_READER_PINS {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_READER_PINS,
-                gated: storage,
-            });
+        let seconds = timeout.0.get();
+        let needed = timeout.required_storage();
+        if storage < needed {
+            return Err(Error::FormatGated { family: "storage", needed, gated: storage });
         }
         let format = layout::format_for_storage(storage);
         for _ in 0..4 {
             #[cfg(feature = "full")]
             crate::buggify::maybe_yield("reader_pin::acquire").await;
             let run = bucket.random_u64();
-            let key = layout::reader_pin(cell, at, run);
+            let key = if seconds == DEFAULT_SECONDS {
+                layout::reader_pin(cell, at, run)
+            } else {
+                layout::timed_reader_pin(cell, at, run, seconds)
+            };
             let bytes = layout::encode(&Reference::of_format(run, format));
             if let Created::Created(version) = bucket::create(bucket, &key, bytes.clone()).await? {
                 #[cfg(feature = "full")]

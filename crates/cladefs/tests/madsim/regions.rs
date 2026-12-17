@@ -910,7 +910,8 @@ async fn delete_on(host: u8, cell: u64) -> bool {
 /// told done.
 async fn drop_on(host: u8, cell: u64, version: u64) -> bool {
     let dropping = || async move {
-        let request = DropVersionsRequest { versions: vec![version], tenant: 0, cell };
+        let request =
+            DropVersionsRequest { pinned: None, versions: vec![version], tenant: 0, cell };
         reach(host).await?.drop_versions(request).await
     };
     let syncing =

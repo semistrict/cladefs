@@ -110,6 +110,7 @@ impl Services {
 
     pub fn finish(self) {
         let request = Stop9pRequest {
+            pinned_version: None,
             tenant: self.alice.tenant,
             cell: self.alice.id,
             version: 0,

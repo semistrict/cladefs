@@ -145,6 +145,135 @@ async fn read_only_deleted_before_state() {
         .unwrap();
 }
 
+/// Create on a remote host during live writes, lose that host, then
+/// recover the cut on a third host past both the writer and pin lifetimes.
+#[madsim::test]
+async fn pinned_version_survives_its_creator() {
+    use cladefs::cladefsd::control::proto::{
+        CellKind, DropVersionsRequest, ListVersionsRequest, MakeVersionRequest,
+        drop_versions_request,
+    };
+    let (bucket, faults, objects) = world_of_objects();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts(3, &bucket);
+    let cell = manager()
+        .spawn(async {
+            let made = connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    capacity: 1 << 24,
+                    kind: CellKind::Sqlite as i32,
+                    token: Some(10),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            cladefs::CellId { tenant: made.tenant, id: made.cell }
+        })
+        .await
+        .unwrap();
+    let extent = cladefs::ExtentId { cell: cell.id, sequence: 1 };
+    let writer = nodes[0]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_sqlite_cell(cell).await.unwrap();
+            g.write(extent, 0, &block_of(1, 1)).await.unwrap();
+            g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            g
+        })
+        .await
+        .unwrap();
+    let uuid = manager()
+        .spawn(async move {
+            let mut client = connect(2).await;
+            assert!(
+                client
+                    .make_version(MakeVersionRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        uploaded_cell: cell.id,
+                        keep_last: 0
+                    })
+                    .await
+                    .is_err()
+            );
+            let made = client
+                .make_version(MakeVersionRequest {
+                    tenant: cell.tenant,
+                    uploaded_cell: cell.id,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(made.version, 0);
+            made.uuid.unwrap()
+        })
+        .await
+        .unwrap();
+    madsim::runtime::Handle::current().kill(nodes[1].id());
+    nodes[0]
+        .spawn(async move {
+            writer.free(extent).await.unwrap();
+            writer.commit(cladefs::Commit::Uploaded).await.unwrap();
+            writer.close();
+        })
+        .await
+        .unwrap();
+    madsim::time::sleep(Duration::from_secs(1200)).await;
+    let own = ObjectBucket::new(objects, "");
+    bucket_cell::collector::Collector::new().collect(&own, 1).await.unwrap();
+    let id = bucket_cell::layout::parse_uuid_v7(&uuid).unwrap();
+    let reader = nodes[2]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_disk_version(cell, cladefs::VersionId::Pinned(id)).await.unwrap();
+            g
+        })
+        .await
+        .unwrap();
+    manager()
+        .spawn(async move {
+            let mut client = connect(3).await;
+            let listed = client
+                .list_versions(ListVersionsRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    include_pinned: true,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(listed.versions.len(), 1);
+            assert_eq!(listed.versions[0].uuid.as_ref(), Some(&uuid));
+            client
+                .drop_versions(DropVersionsRequest {
+                    tenant: cell.tenant,
+                    pinned: Some(drop_versions_request::Pinned { cell: cell.id, ids: vec![uuid] }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    nodes[2]
+        .spawn(async move {
+            assert_eq!(reader.read(extent, 0, 4096).await.unwrap(), block_of(1, 1));
+            assert!(
+                guest()
+                    .await
+                    .open_disk_version(cell, cladefs::VersionId::Pinned(id))
+                    .await
+                    .is_err()
+            );
+            reader.close();
+        })
+        .await
+        .unwrap();
+}
+
 /// Board 16957: read-only SQLite cell opens across multiple hosts alongside an active writer,
 /// concurrent GC passes, background `ReaderPin` refresh, reader-host crash + expiry reaping, and
 /// transient vs. prolonged bucket outages.
@@ -540,6 +669,7 @@ async fn read_only_sqlite_buggify_storm() {
             let mut client = connect(1).await;
             let version = client
                 .make_version(MakeVersionRequest {
+                    uploaded_cell: 0,
                     tenant: root.tenant,
                     cell: root.id,
                     keep_last: 0,

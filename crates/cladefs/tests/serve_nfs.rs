@@ -32,6 +32,7 @@ fn unconfigured_serve_nfs_returns_enotsup_and_empty_list() {
     let err = daemon
         .runtime
         .block_on(daemon.client.serve_nfs(ServeNfsRequest {
+            pinned_version: None,
             tenant: 0,
             cell: 1,
             version: 0,
@@ -44,6 +45,7 @@ fn unconfigured_serve_nfs_returns_enotsup_and_empty_list() {
     let stop_err = daemon
         .runtime
         .block_on(daemon.client.stop_nfs(StopNfsRequest {
+            pinned_version: None,
             tenant: 0,
             cell: 1,
             version: 0,

@@ -738,7 +738,7 @@ fn run_madsim_schedule(input: &[u8], states: &mut StateTrace) {
                             .spawn(async move {
                                 let mut cli = connect(base_owner).await;
                                 let ver = cli
-                                    .make_version(MakeVersionRequest {
+                                    .make_version(MakeVersionRequest { uploaded_cell:0,
                                         tenant: 0,
                                         cell: base_cell,
                                         keep_last: 0,

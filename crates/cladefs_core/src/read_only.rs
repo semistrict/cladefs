@@ -11,8 +11,8 @@
 //! pass can delete objects needed by the snapshot.
 //!
 //! A background task on the host's bucket runtime periodically refreshes the pin (within the
-//! 10-minute bucket-clock TTL) and deletes it on close. The snapshot enforces a local monotonic
-//! lease deadline (`PIN_LIVE`, 9 minutes — a 1-minute safety margin before `PIN_STALE`) and halts
+//! configured bucket-clock lifetime, ten minutes by default) and deletes it on close. The snapshot enforces a local monotonic
+//! lease deadline at 90% of that lifetime and halts
 //! (`ESTALE`) without sending further refreshes if it cannot confirm a renewal in time or if a
 //! refresh observes that the pin was reaped, so reads never observe reclaimed segments.
 
@@ -30,7 +30,7 @@ use bucket_cell::cell::Kind;
 use bucket_cell::keys::{CellKeys, Ring, RingHold};
 use bucket_cell::layout::CellId;
 use bucket_cell::object_bucket::RoutedBucket;
-use bucket_cell::reader_pin::{PIN_LIVE_MS, PIN_REFRESH, ReaderPin};
+use bucket_cell::reader_pin::{PIN_REFRESH, ReaderPin, Timeout};
 use bucket_cell::recovery::State;
 use extent_device::{ExtentId, NoExtent};
 use std::sync::Arc;
@@ -69,18 +69,19 @@ const MAX_EXTENT: u64 = 1 << 30;
 const READ_PIECE: usize = 1 << 20;
 
 /// Local monotonic lease tracking the start of the last confirmed pin write (`acquire` or
-/// `refresh`). Once `now - confirmed >= PIN_LIVE_MS`, the reader halts (`ESTALE`) and refuses to
+/// `refresh`). Once `now - confirmed >= self.timeout.live_ms()`, the reader halts (`ESTALE`) and refuses to
 /// send or accept further refreshes so it can never resurrect a pin the collector has already
 /// decided to reap (review 1006 #5606).
 struct PinLease {
+    timeout: Timeout,
     base: Monotonic,
     /// Milliseconds since `base` when the last confirmed pin write was sent (before the RPC).
     confirmed_ms: AtomicU64,
 }
 
 impl PinLease {
-    fn new(acquired_at: Monotonic) -> Self {
-        Self { base: acquired_at, confirmed_ms: AtomicU64::new(0) }
+    fn new(acquired_at: Monotonic, timeout: Timeout) -> Self {
+        Self { timeout, base: acquired_at, confirmed_ms: AtomicU64::new(0) }
     }
 
     fn elapsed_ms(&self, now: Monotonic) -> u64 {
@@ -90,19 +91,19 @@ impl PinLease {
 
     fn is_expired_at(&self, now: Monotonic) -> bool {
         let confirmed = self.confirmed_ms.load(Ordering::Acquire);
-        self.elapsed_ms(now).saturating_sub(confirmed) >= PIN_LIVE_MS
+        self.elapsed_ms(now).saturating_sub(confirmed) >= self.timeout.live_ms()
     }
 
     fn remaining_at(&self, now: Monotonic) -> Duration {
         let confirmed = self.confirmed_ms.load(Ordering::Acquire);
         let age = self.elapsed_ms(now).saturating_sub(confirmed);
-        Duration::from_millis(PIN_LIVE_MS.saturating_sub(age))
+        Duration::from_millis(self.timeout.live_ms().saturating_sub(age))
     }
 
     fn next_refresh_wait(&self, now: Monotonic) -> Duration {
         let confirmed = self.confirmed_ms.load(Ordering::Acquire);
         let age = Duration::from_millis(self.elapsed_ms(now).saturating_sub(confirmed));
-        PIN_REFRESH.saturating_sub(age).min(self.remaining_at(now))
+        self.timeout.refresh().saturating_sub(age).min(self.remaining_at(now))
     }
 
     /// Accepts a completed refresh only if `done` is still strictly within the previous lease
@@ -110,7 +111,7 @@ impl PinLease {
     /// (captured before the RPC left the host) and returns `true`; otherwise returns `false`.
     fn confirm_refresh(&self, sent: Monotonic, done: Monotonic) -> bool {
         let prev = self.confirmed_ms.load(Ordering::Acquire);
-        if self.elapsed_ms(done).saturating_sub(prev) >= PIN_LIVE_MS {
+        if self.elapsed_ms(done).saturating_sub(prev) >= self.timeout.live_ms() {
             return false;
         }
         let sent_ms = self.elapsed_ms(sent);
@@ -207,6 +208,8 @@ impl BucketSnapshot {
 
 /// Active GC pin lifecycle owned by a [`ReadOnlyCell`].
 struct PinKeeper {
+    origin: Option<bucket_cell::layout::Origin>,
+    bucket: Arc<RoutedBucket>,
     key: String,
     stop: Arc<Notify>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -218,9 +221,11 @@ impl PinKeeper {
         runtime: &tokio::runtime::Handle,
         bucket: Arc<RoutedBucket>,
         mut pin: ReaderPin,
+        origin: Option<bucket_cell::layout::Origin>,
         snapshot: Arc<BucketSnapshot>,
     ) -> Self {
         let key = pin.key().to_owned();
+        let source = bucket.clone();
         let stop = Arc::new(Notify::new());
         let stop_rx = Arc::clone(&stop);
         let incarnation = node_local::Incarnation::now();
@@ -329,7 +334,7 @@ impl PinKeeper {
                 );
             }
         });
-        Self { key, stop, task: Some(task), incarnation }
+        Self { origin, bucket: source, key, stop, task: Some(task), incarnation }
     }
 
     async fn close(mut self) {
@@ -375,17 +380,18 @@ impl VersionReader {
     pub async fn recover(
         host: Arc<crate::Host>,
         bucket: Arc<RoutedBucket>,
-        cell: CellId,
-        version: u64,
+        origin: bucket_cell::layout::Origin,
+        version: bucket_cell::pinned::VersionId,
         head: bucket_cell::layout::Head,
         cache: Option<Arc<bucket_cell::cache::Cache>>,
         protection: Arc<dyn Send + Sync>,
     ) -> Result<Self, Error> {
-        let kind = head.kind.ok_or(Errno::ENOENT)?;
+        let cell = origin.parent;
+        let kind = head.kind.unwrap_or(Kind::Disk);
         let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
         let (source, ring) = local_cell::upload::VersionSource::recover(
             bucket.clone(),
-            cell,
+            origin,
             head,
             version,
             &runtime,
@@ -398,7 +404,7 @@ impl VersionReader {
         }
         let keys = runtime.keys.ring.hold(ring.clone());
         let halt =
-            Halt::new_on(&host, std::path::Path::new(&format!("version:{cell}/{version}")), cell);
+            Halt::new_on(&host, std::path::Path::new(&format!("version:{cell}/{version:x}")), cell);
         // Pair registration with forget_on and on_kms_revoked_on, as in ReadOnlyCell::open.
         std::sync::atomic::fence(Ordering::SeqCst);
         if ring.is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
@@ -406,7 +412,13 @@ impl VersionReader {
         }
         let fetcher =
             crate::bucket::HostFetcher::new_on(&host, bucket, cache).map_err(failure_err)?;
-        let public = match crate::host_cell::version_made_of_on(&host, cell, version) {
+        let local = match version {
+            bucket_cell::pinned::VersionId::Writer(id) => {
+                crate::host_cell::version_made_of_on(&host, cell, id)
+            }
+            bucket_cell::pinned::VersionId::Pinned(_) => None,
+        };
+        let public = match local {
             Some(path) => host_fs::blocking_async(|| crate::cell_dir::public_cells(&path)).await?,
             None => Default::default(),
         };
@@ -687,10 +699,25 @@ impl ReadOnlyCell {
         arena: Option<Arc<Arena>>,
         part_cache: Option<Arc<bucket_cell::cache::Cache>>,
     ) -> Result<Self, Error> {
+        let timeout = host.pin_timeout.get().copied().unwrap_or_default();
+        Self::open_with_timeout(host, bucket, cell, expected_kind, arena, part_cache, timeout).await
+    }
+
+    /// Open the latest uploaded state with a renewable reader pin of the given lifetime.
+    pub async fn open_with_timeout(
+        host: Arc<crate::Host>,
+        bucket: Arc<RoutedBucket>,
+        cell: CellId,
+        expected_kind: Kind,
+        arena: Option<Arc<Arena>>,
+        part_cache: Option<Arc<bucket_cell::cache::Cache>>,
+        timeout: Timeout,
+    ) -> Result<Self, Error> {
         if crate::bucket::is_forgotten_on(&host, cell) {
             return Err(Errno::EACCES.into());
         }
-        if !Self::supported(&bucket, cell).await? {
+        let required = timeout.required_storage();
+        if bucket.storage_for(cell).await.map_err(bucket_err)? < required {
             return Err(Errno::ENOTSUP.into());
         }
         let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
@@ -767,7 +794,9 @@ impl ReadOnlyCell {
             };
             let pin_and_lease = if let Some((pin_cell, at)) = pin_target {
                 let acquired_at = Monotonic::now();
-                let pin = ReaderPin::acquire(&*bucket, pin_cell, at).await.map_err(bucket_err)?;
+                let pin = ReaderPin::acquire_with_timeout(&*bucket, pin_cell, at, timeout)
+                    .await
+                    .map_err(bucket_err)?;
                 // Widen the pin -> post-pin `states::read_trusted` window under simulation.
                 bucket_cell::buggify::maybe_yield("read_only::after_pin").await;
                 if bucket_cell::buggify!(0.3) {
@@ -808,7 +837,7 @@ impl ReadOnlyCell {
                         && bucket_cell::head::unchanged(Some(&found), Some(now))
                 });
                 let version_same = !found.of_states() || read.version() == after.version();
-                let lease = PinLease::new(acquired_at);
+                let lease = PinLease::new(acquired_at, timeout);
                 if !(head_same && version_same) || lease.is_expired_at(Monotonic::now()) {
                     bucket_cell::buggify::probe("read_only_open_retried");
                     // Preserve the open error. An unreleased pin expires with its lease.
@@ -873,6 +902,10 @@ impl ReadOnlyCell {
                 None => (None, None),
             };
 
+            let origin = recovered.end().checked_sub(1).and_then(|at| {
+                let epoch = recovered.head.as_ref()?.epoch_of(at)?;
+                Some(bucket_cell::layout::Origin { parent: cell, at, epoch })
+            });
             let used: u64 = recovered.state.extents.values().map(|loc| loc.len).sum();
             let min_cap = crate::pages::page_size().max(u64::from(crate::OpenCell::BLOCK_SIZE));
             let capacity = recovered.state.capacity.unwrap_or(used).max(used).max(min_cap);
@@ -884,7 +917,13 @@ impl ReadOnlyCell {
                 pin_lost: AtomicBool::new(false),
             });
             let pin_keeper = pin.map(|p| {
-                PinKeeper::start(&runtime.handle, Arc::clone(&bucket), p, Arc::clone(&snapshot))
+                PinKeeper::start(
+                    &runtime.handle,
+                    Arc::clone(&bucket),
+                    p,
+                    origin,
+                    Arc::clone(&snapshot),
+                )
             });
             bucket_cell::buggify::probe("read_only_opened");
 
@@ -920,6 +959,22 @@ impl ReadOnlyCell {
 
     pub fn kind(&self) -> Kind {
         self.kind
+    }
+
+    /// Keep this exact uploaded state until its UUID is explicitly deleted.
+    /// Only a cut of this cell can become the origin of another fork.
+    pub async fn pin_version(&self) -> Result<bucket_cell::pinned::PinnedVersion, Error> {
+        self.check_live()?;
+        let keeper = self.pin.as_ref().ok_or(Errno::ENODATA)?;
+        let origin = keeper.origin.ok_or(Errno::ENODATA)?;
+        let pin = bucket_cell::pinned::PinnedVersion::publish(&*keeper.bucket, origin)
+            .await
+            .map_err(bucket_err)?;
+        if let Err(err) = self.check_live() {
+            pin.delete(&*keeper.bucket).await.map_err(bucket_err)?;
+            return Err(err.into());
+        }
+        Ok(pin)
     }
 
     pub fn pin_key(&self) -> Option<&str> {

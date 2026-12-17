@@ -35,6 +35,7 @@ pub mod testing {
     pub use cladefsd::testing_control::{Cas, Control, control_path};
 }
 
+pub use bucket_cell::pinned::VersionId;
 /// A DAX window's second stage in a guest's memory that its VMM maps, Hypervisor.framework's
 /// (board 13069).
 #[cfg(target_os = "macos")]

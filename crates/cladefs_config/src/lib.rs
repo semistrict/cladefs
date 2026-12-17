@@ -235,6 +235,9 @@ pub struct DaemonConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BucketConfig {
+    /// Lifetime of a renewable reader pin in seconds. Minimum 10, default 600.
+    #[serde(default)]
+    pub reader_pin_timeout_secs: Option<std::num::NonZeroU32>,
     /// Home bucket URL (`s3://...`, `gs://...`, `az://...`, `file:///...`, `memory:///...`).
     #[serde(default)]
     pub url: Option<String>,

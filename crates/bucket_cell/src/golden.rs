@@ -569,6 +569,67 @@ fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
     });
 }
 
+/// A crashed v9 reader and a v10 reader at the same cut have separate
+/// deadlines. Neither can cause the collector to expire a pinned version.
+#[test]
+fn pinned_version_upgrade_and_reader_deadlines() {
+    use crate::pinned::PinnedVersion;
+    use crate::reader_pin::{self, ReaderPin, Timeout};
+    use crate::testing::{Direct, SimBucket, ratchet_at};
+    let origin = head_forking().origin().unwrap();
+    let record = Record::of(&Head {
+        made: Made::Forking { origin, version: 0 },
+        fork_pin: Some(GOLDEN_WAL_UUID),
+        paths: Paths::NEW,
+        ..head_forking()
+    });
+    assert!(matches!(
+        record.encode_for_storage(9),
+        Err(crate::Error::FormatGated { needed: 10, .. })
+    ));
+    let (_, bytes) = record.encode_for_storage(10).unwrap();
+    assert_eq!(Record::decode(CELL, &bytes).unwrap().fork_pin, Some(GOLDEN_WAL_UUID));
+    for invalid in [
+        Record { fork_pin: Some([0; 16]), ..record.clone() },
+        Record { made: Made::Root, ..record.clone() },
+        Record { made: Made::Forking { origin, version: 1 }, ..record },
+    ] {
+        assert!(Record::decode(CELL, &invalid.encode()).is_err());
+    }
+    futures::executor::block_on(async {
+        let base = SimBucket::new();
+        let old = Direct(base.with_ratchet(ratchet_at(9)));
+        let current = Direct(base.with_ratchet(ratchet_at(10)));
+        let timeout = Timeout::seconds(3600).unwrap();
+        let legacy = ReaderPin::acquire(&old, PARENT, origin.at).await.unwrap();
+        assert!(matches!(
+            ReaderPin::acquire_with_timeout(&old, PARENT, origin.at, timeout).await,
+            Err(crate::Error::FormatGated { needed: 10, .. })
+        ));
+        assert!(matches!(
+            PinnedVersion::publish(&old, origin).await,
+            Err(crate::Error::FormatGated { needed: 10, .. })
+        ));
+        let timed =
+            ReaderPin::acquire_with_timeout(&current, PARENT, origin.at, timeout).await.unwrap();
+        let permanent = PinnedVersion::publish(&current, origin).await.unwrap();
+        base.advance(601_000);
+        let refs = crate::bucket::list(&current, &layout::references(PARENT)).await.unwrap();
+        assert_eq!(refs.len(), 3);
+        for meta in &refs {
+            assert_eq!(reader_pin::stale(&current, meta), meta.key == legacy.key());
+        }
+        base.advance(3_600_000);
+        for meta in &refs {
+            assert_eq!(
+                reader_pin::stale(&current, meta),
+                meta.key == legacy.key() || meta.key == timed.key()
+            );
+        }
+        assert_eq!(PinnedVersion::list(&current, PARENT).await.unwrap(), [permanent]);
+    });
+}
+
 /// The record of `head`, a cell made of 39: every epoch's objects under its own path.
 fn record(head: Head) -> Vec<u8> {
     Record::of(&Head { paths: Paths::NEW, origin_paths: Some(Paths::NEW), ..head }).encode()
@@ -731,6 +792,8 @@ fn grammar_keys() -> Vec<String> {
         layout::legacy_pin(PARENT, 7),
         layout::pin(PARENT, 7, 0x2a),
         layout::reader_pin(PARENT, 7, 0x2a),
+        layout::timed_reader_pin(PARENT, 7, 0x2a, 3600),
+        layout::pinned_version(PARENT, 7, 2, GOLDEN_WAL_UUID),
         layout::legacy_hold(PARENT, 7, 0x1234),
         layout::hold(PARENT, 7, 0x1234, 0x2a),
         layout::mirror(PARENT, 7),
@@ -757,6 +820,14 @@ impl formats::golden::Family for BucketLayout {
         vec![
             ("head-root", record(Head { opened: Some(1), ..head_root() })),
             ("head-forking", record(head_forking())),
+            (
+                "head-pinned-fork",
+                record(Head {
+                    made: Made::Forking { origin: head_forking().origin().unwrap(), version: 0 },
+                    fork_pin: Some(GOLDEN_WAL_UUID),
+                    ..head_forking()
+                }),
+            ),
             ("head-clone", record(head_clone())),
             ("head-promoting", record(head_promoting())),
             ("head-disk", record(Head { opened: Some(1), ..head_disk() })),
@@ -928,7 +999,7 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(39)),
             },
-            40 | 41 => Self::read_as(case, bytes, Some(version)),
+            40..=42 => Self::read_as(case, bytes, Some(version)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -946,12 +1017,13 @@ impl formats::golden::Family for BucketLayout {
             37 => layout::v37::Head::fingerprint(),
             38 => layout::v38::Head::fingerprint(),
             39 => layout::v39::Record::fingerprint(),
-            40 | 41 => Record::fingerprint(),
+            40 | 41 => layout::v41::Record::fingerprint(),
+            42 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
             31..=33 => layout::v33::Mirror::fingerprint(),
-            34..=41 => Mirror::fingerprint(),
+            34..=42 => Mirror::fingerprint(),
             _ => return None,
         };
         let states = match version {
@@ -1000,7 +1072,11 @@ impl BucketLayout {
             | "head-made"
             | "head-wal"
             | "head-wal-attached"
+            | "head-pinned-fork"
             | "head-wal-clear" => match crate::states::format_of(bytes) {
+                Some(40 | 41) => fmt(Record::decode(CELL, bytes).map(|record| {
+                    format!("{:#?}", layout::v41::Record::of(&record, record.format))
+                })),
                 Some(39..) => fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}"))),
                 _ => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
             },

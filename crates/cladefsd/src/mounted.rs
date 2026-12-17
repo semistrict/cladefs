@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A version, by its cell and its number: what names a mounted disk.
-pub(crate) type Key = (CellId, u64);
+pub(crate) type Key = (CellId, bucket_cell::pinned::VersionId);
 
 /// The bytes of a sector, which a block device's size is counted in: a mounted disk's image is a
 /// whole number of them.
@@ -387,14 +387,18 @@ impl Disk {
 /// Whether `key` names a version: version 0 is none, `EINVAL`.
 fn named(key: Key) -> Result<(), Errno> {
     match key.1 {
-        0 => Err(Errno::EINVAL),
+        bucket_cell::pinned::VersionId::Writer(0) => Err(Errno::EINVAL),
         _ => Ok(()),
     }
 }
 
 /// Mounts the version `key` on `daemon`, as the module says: its block device once it is there,
 /// or the one it was mounted on already.
-pub(crate) async fn mount(daemon: &Arc<Daemon>, key: Key) -> Result<Mounted, cells::CellError> {
+pub(crate) async fn mount(
+    daemon: &Arc<Daemon>,
+    key: (CellId, impl Into<bucket_cell::pinned::VersionId>),
+) -> Result<Mounted, cells::CellError> {
+    let key: Key = (key.0, key.1.into());
     named(key)?;
     let work = Arc::clone(daemon);
     let cleanup = daemon.cleanup_work.track();
@@ -457,7 +461,12 @@ async fn mount_held(
 /// Unmounts the version `key`'s disk on `daemon`: `EBUSY` while something claims its block device,
 /// unless `force`; `ENOENT` if it isn't mounted; and what else its detach failed with, its disk
 /// kept, mounted still, for an unmount to try again (hotbed review 500 #3136).
-pub(crate) async fn unmount(daemon: &Arc<Daemon>, key: Key, force: bool) -> Result<(), Errno> {
+pub(crate) async fn unmount(
+    daemon: &Arc<Daemon>,
+    key: (CellId, impl Into<bucket_cell::pinned::VersionId>),
+    force: bool,
+) -> Result<(), Errno> {
+    let key: Key = (key.0, key.1.into());
     named(key)?;
     let work = Arc::clone(daemon);
     let cleanup = daemon.cleanup_work.track();

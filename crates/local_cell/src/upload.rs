@@ -764,6 +764,7 @@ pub enum LocalForkAttempt {
 /// child's opening makes it ([`First::Fork`], board 16305): what the version's uploader holds of
 /// the version, which the child opens on with no request, and gives the child's head.
 pub struct LocalFork {
+    fork_pin: Option<[u8; 16]>,
     child: Child,
     version: u64,
     origin: Origin,
@@ -1668,6 +1669,7 @@ pub use host_fs::blocking;
 /// cladefs: a version of its cell a cell is at, and the segment its cell's head names
 /// it at (TASK-476): its forks fork the version, which its cell's head must name still.
 struct AtVersion {
+    fork_pin: Option<[u8; 16]>,
     origin: Origin,
     version: u64,
     /// cladefs: its cell's state at the version, decoded: what an ephemeral cell forked from it
@@ -1697,22 +1699,20 @@ pub struct VersionSource {
 impl AtVersion {
     async fn recover<B: bucket_cell::Bucket>(
         bucket: &Arc<B>,
-        cell: CellId,
+        origin: Origin,
         head: Head,
-        id: u64,
+        selected: bucket_cell::pinned::VersionId,
         host: &keys::Host,
     ) -> Result<(Arc<Self>, Recovered, Arc<Ring>), Failure> {
-        let Some(version) = head.version(id).copied() else {
-            return Err(Failure::VersionDropped);
-        };
-        let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
+        let cell = origin.parent;
+        let (id, fork_pin) = selected.parts();
         let cell_keys = CellKeys::of(cell, &head, host.kms.clone());
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
         let recovering = bucket_cell::recovery::recover_version_with_head(
             &**bucket,
             cell,
             Some(&head),
-            version.at,
+            origin.at,
             &keys,
         );
         let (recovered, exact_checkpoint) = recovering.await?;
@@ -1722,6 +1722,7 @@ impl AtVersion {
         let keys = keys.for_version(cell);
         let state = (recovered.layer.clone()).unwrap_or_else(|| Arc::new(recovered.state.clone()));
         let at_version = AtVersion {
+            fork_pin,
             origin,
             version: id,
             sealing: std::sync::Mutex::new(sealing),
@@ -1736,13 +1737,13 @@ impl AtVersion {
 impl VersionSource {
     pub async fn recover(
         bucket: Arc<RoutedBucket>,
-        cell: CellId,
+        origin: Origin,
         head: Head,
-        id: u64,
+        id: bucket_cell::pinned::VersionId,
         runtime: &Runtime,
         protection: Arc<dyn Send + Sync>,
     ) -> Result<(Self, Arc<Ring>), Failure> {
-        let (at, _, ring) = AtVersion::recover(&bucket, cell, head, id, &runtime.keys).await?;
+        let (at, _, ring) = AtVersion::recover(&bucket, origin, head, id, &runtime.keys).await?;
         let handle = runtime.handle.clone();
         let spawn: Spawn = Arc::new(move |future| {
             handle.spawn(future);
@@ -1759,6 +1760,13 @@ impl VersionSource {
     pub fn origin(&self) -> Origin {
         self.at.origin
     }
+    pub fn selected(&self) -> bucket_cell::pinned::VersionId {
+        match self.at.fork_pin {
+            Some(id) => bucket_cell::pinned::VersionId::Pinned(id),
+            None => bucket_cell::pinned::VersionId::Writer(self.at.version),
+        }
+    }
+
     pub fn version(&self) -> u64 {
         self.at.version
     }
@@ -1783,7 +1791,7 @@ impl VersionSource {
         let forking = lifecycle::fork_version_keyed_with(
             &*self.bucket,
             child.cell,
-            at.version,
+            self.selected(),
             at.origin,
             (child.owner, Some(&mut inheriting)),
             keys,
@@ -1821,6 +1829,7 @@ impl VersionSource {
             mirror_wanted(&spawn, &bucket, child.cell, saved.origin);
         });
         Ok(LocalFork {
+            fork_pin: at.fork_pin,
             child,
             version: at.version,
             origin: at.origin,
@@ -1854,7 +1863,7 @@ impl VersionSource {
         let forking = lifecycle::fork_ephemeral_with(
             &*self.bucket,
             child.cell,
-            at.version,
+            self.selected(),
             at.origin,
             (incarnation, keys::Parents::Held(&sealing)),
             hint,
@@ -2358,6 +2367,7 @@ impl<D: Dir> Uploader<D> {
             mirror_wanted(&spawn, &bucket, child.cell, origin);
         });
         Ok(LocalForkAttempt::Local(LocalFork {
+            fork_pin: None,
             child,
             version,
             origin,
@@ -4984,6 +4994,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ) -> Result<Started<B>, Failure> {
         let cell = recovering.cell();
         let LocalFork {
+            fork_pin,
             child,
             version,
             origin,
@@ -5025,6 +5036,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             false => bucket_cell::record::Made::Clone(origin),
         };
         let planned = Head {
+            fork_pin,
             epoch: 1,
             holder,
             token: placement,
@@ -5692,8 +5704,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         head: Head,
         id: u64,
     ) -> Result<(Recovered, Arc<Ring>), Failure> {
+        let version = head.version(id).ok_or(Failure::VersionDropped)?;
+        let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
         let (at_version, recovered, keys) =
-            AtVersion::recover(bucket, cell, head, id, &self.keys).await?;
+            AtVersion::recover(bucket, origin, head, id.into(), &self.keys).await?;
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
     }

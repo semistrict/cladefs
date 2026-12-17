@@ -643,7 +643,8 @@ impl Plan {
         let mut dropped = Err(None);
         for host in (0..hosts).map(|at| (self.writer + at) % hosts) {
             dropped = ask(host as u8 + 1, move |mut daemon| async move {
-                let dropping = DropVersionsRequest { versions: vec![version], tenant: 0, cell };
+                let dropping =
+                    DropVersionsRequest { pinned: None, versions: vec![version], tenant: 0, cell };
                 daemon.drop_versions(dropping).await.map(drop)
             })
             .await;

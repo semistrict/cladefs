@@ -17,13 +17,18 @@ pub(super) fn ephemeral_hosts_lines(
     hosts.iter().map(line).collect()
 }
 
-/// Prints `versions`, one a line: its ID, in hexadecimal, and whether it is uploaded and shared.
-pub(super) fn print_versions(versions: &[cladefs::VersionInfo]) {
-    for cladefs::VersionInfo { id, uploaded, shared } in versions {
-        let uploaded = if *uploaded { "uploaded" } else { "local" };
-        let shared = if *shared { " shared" } else { "" };
+/// One version per line, using the same ID syntax as fork and drop.
+pub(super) fn print_versions(
+    versions: &[cladefs::cladefsd::control::proto::Version],
+) -> anyhow::Result<()> {
+    for version in versions {
+        let id = bucket_cell::pinned::VersionId::parse(version.id, version.uuid.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("invalid version returned by daemon"))?;
+        let uploaded = if version.uploaded { "uploaded" } else { "local" };
+        let shared = if version.shared { " shared" } else { "" };
         println!("{id:x} {uploaded}{shared}");
     }
+    Ok(())
 }
 
 /// cladefs: what a daemon forgot of a tenant's or a cell's keys, one `name value` a line
@@ -373,6 +378,7 @@ pub(super) struct Export {
     tenant: u64,
     cell: u64,
     version: u64,
+    pinned_version: Option<String>,
     address: String,
     read_only: bool,
     tls: bool,
@@ -390,6 +396,7 @@ macro_rules! export_row {
                     tenant: e.tenant,
                     cell: e.cell,
                     version: e.version,
+                    pinned_version: e.pinned_version,
                     address: e.address,
                     read_only: e.read_only,
                     tls: e.tls,
@@ -415,6 +422,7 @@ pub(super) fn print_exports(exports: Vec<impl Into<Export>>, json: bool) -> anyh
                     "tenant": e.tenant,
                     "cell": e.cell,
                     "version": e.version,
+                    "pinned_version": e.pinned_version,
                     "address": e.address,
                     "read_only": e.read_only,
                     "tls": e.tls,
@@ -432,8 +440,13 @@ pub(super) fn print_exports(exports: Vec<impl Into<Export>>, json: bool) -> anyh
             let mode = if e.read_only { "ro" } else { "rw" };
             let transport = if e.tls { "mtls" } else { "tcp" };
             println!(
-                "{cell} {:x} {} {mode} {transport} conns={} tx={} rx={} errors={}",
-                e.version, e.address, e.connections, e.bytes_sent, e.bytes_received, e.errors
+                "{cell} {} {} {mode} {transport} conns={} tx={} rx={} errors={}",
+                e.pinned_version.unwrap_or_else(|| format!("{:x}", e.version)),
+                e.address,
+                e.connections,
+                e.bytes_sent,
+                e.bytes_received,
+                e.errors
             );
         }
     }

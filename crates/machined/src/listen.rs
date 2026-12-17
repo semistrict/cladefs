@@ -722,6 +722,7 @@ mod external_tests {
         );
         let too_many: Vec<_> = (1..=65u64)
             .map(|id| libcladefs::VmCellGrant {
+                pinned_version: None,
                 version: 0,
                 cell: libcladefs::CellId { tenant: 0, id },
                 read_only: false,
@@ -738,6 +739,7 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![libcladefs::VmCellGrant {
+                        pinned_version: None,
                         version: 0,
                         cell: libcladefs::CellId { tenant: 0, id: 0 },
                         read_only: false,
@@ -755,8 +757,14 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![
-                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
                         libcladefs::VmCellGrant {
+                            pinned_version: None,
+                            version: 0,
+                            cell: rw_cell,
+                            read_only: false
+                        },
+                        libcladefs::VmCellGrant {
+                            pinned_version: None,
                             version: 0,
                             cell: libcladefs::CellId { tenant: 7, id: ro_cell.id },
                             read_only: true,
@@ -775,8 +783,18 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![
-                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
-                        libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: true },
+                        libcladefs::VmCellGrant {
+                            pinned_version: None,
+                            version: 0,
+                            cell: rw_cell,
+                            read_only: false
+                        },
+                        libcladefs::VmCellGrant {
+                            pinned_version: None,
+                            version: 0,
+                            cell: rw_cell,
+                            read_only: true
+                        },
                     ],
                     vm_sock_dir.join("dup.sock"),
                     None,
@@ -790,7 +808,12 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant {
+                        pinned_version: None,
+                        version: 0,
+                        cell: rw_cell,
+                        read_only: false
+                    }],
                     Path::new("relative.sock"),
                     None,
                     None,
@@ -803,7 +826,12 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant {
+                        pinned_version: None,
+                        version: 0,
+                        cell: rw_cell,
+                        read_only: false
+                    }],
                     vm_sock_dir.join("../escape.sock"),
                     None,
                     None,
@@ -816,7 +844,12 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant {
+                        pinned_version: None,
+                        version: 0,
+                        cell: rw_cell,
+                        read_only: false
+                    }],
                     vm_sock_dir.join("pid0.sock"),
                     None,
                     None,
@@ -830,6 +863,7 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![libcladefs::VmCellGrant {
+                        pinned_version: None,
                         version: 0,
                         cell: libcladefs::CellId { tenant: 0, id: 0xdead_beef },
                         read_only: false,
@@ -849,6 +883,7 @@ mod external_tests {
             ext_client
                 .serve_vm_cells(
                     vec![libcladefs::VmCellGrant {
+                        pinned_version: None,
                         version: 7,
                         cell: version_cell,
                         read_only: false
@@ -868,10 +903,25 @@ mod external_tests {
         let guard = ext_client
             .serve_vm_cells(
                 vec![
-                    libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false },
-                    libcladefs::VmCellGrant { version: 0, cell: ro_cell, read_only: true },
+                    libcladefs::VmCellGrant {
+                        pinned_version: None,
+                        version: 0,
+                        cell: rw_cell,
+                        read_only: false,
+                    },
+                    libcladefs::VmCellGrant {
+                        pinned_version: None,
+                        version: 0,
+                        cell: ro_cell,
+                        read_only: true,
+                    },
                     // No placement on this host. Serving the socket must not open a live cell.
-                    libcladefs::VmCellGrant { version: 7, cell: version_cell, read_only: true },
+                    libcladefs::VmCellGrant {
+                        pinned_version: None,
+                        version: 7,
+                        cell: version_cell,
+                        read_only: true,
+                    },
                 ],
                 &vm_sock,
                 None,
@@ -887,7 +937,12 @@ mod external_tests {
         assert_eq!(
             ext_client
                 .serve_vm_cells(
-                    vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
+                    vec![libcladefs::VmCellGrant {
+                        pinned_version: None,
+                        version: 0,
+                        cell: rw_cell,
+                        read_only: false
+                    }],
                     &vm_sock,
                     None,
                     None,
@@ -945,7 +1000,12 @@ mod external_tests {
         let wrong_pid_sock = vm_sock_dir.join("vm2.c");
         let wrong_guard = ext_client
             .serve_vm_cells(
-                vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
+                vec![libcladefs::VmCellGrant {
+                    pinned_version: None,
+                    version: 0,
+                    cell: rw_cell,
+                    read_only: false,
+                }],
                 &wrong_pid_sock,
                 None,
                 None,
@@ -978,7 +1038,12 @@ mod external_tests {
         let drain_sock = vm_sock_dir.join("vm3.c");
         let drain_guard = ext_client
             .serve_vm_cells(
-                vec![libcladefs::VmCellGrant { version: 0, cell: rw_cell, read_only: false }],
+                vec![libcladefs::VmCellGrant {
+                    pinned_version: None,
+                    version: 0,
+                    cell: rw_cell,
+                    read_only: false,
+                }],
                 &drain_sock,
                 None,
                 None,

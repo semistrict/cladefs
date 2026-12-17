@@ -148,7 +148,8 @@ service Cladefsd {
   // those its head names followed by those made here not yet uploaded. When this host has no local
   // copy, reads the cell's head in the bucket as of the call and returns the versions it names
   // (all `uploaded`), taking no placement, fencing no writer, and leaving no copy on this host;
-  // returns NOT_FOUND (ENOENT) if the cell has no live branch in the bucket.
+  // With include_pinned, appends pinned versions in UUID order, even after cell deletion.
+  // Returns NOT_FOUND if neither a live branch nor a requested pinned version exists.
   rpc ListVersions(ListVersionsRequest) returns (ListVersionsResponse);
   // Drops versions of a cell. What forks of one inherited stays until they go.
   rpc DropVersions(DropVersionsRequest) returns (DropVersionsResponse);
@@ -436,6 +437,9 @@ message MountDiskRequest {
   uint64 cell = 2;
   // The version (must be non-zero).
   uint64 version = 3;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 4;
 }
 
 // A version mounted as a read-only block device.
@@ -456,6 +460,9 @@ message UnmountDiskRequest {
   uint64 version = 3;
   // Detaches it even while something claims its block device (a filesystem mounted on it).
   bool force = 4;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 5;
 }
 
 // A mounted disk detached.
@@ -487,6 +494,7 @@ message MountedDisk {
   uint64 bytes_read = 7;
   // Requests failed: reads the version failed, and requests other than reads (writes refused).
   uint64 errors = 8;
+  optional string pinned_version = 9;
 }
 
 // A Kind::Disk cell or version to export remotely over 9P2000.L (board 16073).
@@ -501,6 +509,9 @@ message Serve9pRequest {
   bool read_only = 4;
   // Optional bind address override (`HOST:PORT`, e.g. `127.0.0.1:0`); defaults to [serve_9p].listen.
   string listen_addr = 5;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 6;
 }
 
 // A live 9P2000.L export endpoint.
@@ -523,6 +534,9 @@ message Stop9pRequest {
   uint64 version = 3;
   // Force stop even while clients are connected.
   bool force = 4;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 5;
 }
 
 // A 9P2000.L export stopped.
@@ -558,6 +572,7 @@ message Export9p {
   uint64 bytes_received = 9;
   // Connection or bridge errors observed.
   uint64 errors = 10;
+  optional string pinned_version = 11;
 }
 
 // A Kind::Disk cell or version to export remotely over NFSv4 (board 16074).
@@ -572,6 +587,9 @@ message ServeNfsRequest {
   bool read_only = 4;
   // Optional bind address override (`HOST:PORT`, e.g. `127.0.0.1:0`); defaults to [serve_nfs].listen.
   string listen_addr = 5;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 6;
 }
 
 // A live NFSv4 export endpoint.
@@ -594,6 +612,9 @@ message StopNfsRequest {
   uint64 version = 3;
   // Force stop even while clients are connected.
   bool force = 4;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 5;
 }
 
 // An NFSv4 export stopped.
@@ -629,6 +650,7 @@ message ExportNfs {
   uint64 bytes_received = 9;
   // Connection or bridge errors observed.
   uint64 errors = 10;
+  optional string pinned_version = 11;
 }
 
 // A live migration of an ephemeral cell to begin. The target daemon chooses its own managed JBOD
@@ -1032,6 +1054,9 @@ message ForkCellRequest {
   reserved "fast_wal";
   // What its guest's fsync waits for.
   FsyncLevel fsync = 16;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 17;
 }
 
 // Schedules best-effort background Stage 2 hydration of a version into this host's PartCache
@@ -1046,6 +1071,9 @@ message WarmVersionRequest {
   // Optional target tenant for cross-tenant shared version access checks (0 / unset inherits
   // `tenant`).
   optional uint64 target_tenant = 4;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 5;
 }
 
 // Result of a best-effort WarmVersion request.
@@ -1144,8 +1172,19 @@ message PlaceCellRequest {
 // The cell placed.
 message PlaceCellResponse {}
 
+// Select a pinned version instead of the live cell or a writer version.
+// Both top-level cell and version must be zero so older servers fail closed.
+message PinnedVersion {
+  uint64 cell = 1;
+  // Canonical UUIDv7.
+  string id = 2;
+}
+
 // Makes a version of a cell.
 message MakeVersionRequest {
+  // Instead of cell, set uploaded_cell to pin its latest complete upload on any host.
+  // Requires storage v10, cell = 0 and keep_last = 0. Only an explicit drop removes it.
+  uint64 uploaded_cell = 6;
   reserved 1, 3;
   // If not 0, how many versions of the cell to keep, this one the newest: the rest are dropped
   // once the head names it.
@@ -1158,12 +1197,16 @@ message MakeVersionRequest {
 
 // The version made.
 message MakeVersionResponse {
+  // Exactly one of uuid (pinned) and version (writer) is set.
+  optional string uuid = 2;
   // Its ID, unique in its cell.
   uint64 version = 1;
 }
 
 // Lists the versions of a cell.
 message ListVersionsRequest {
+  // Older clients expect every ID to fit in a uint64. Opt in to UUIDs.
+  bool include_pinned = 4;
   reserved 1;
   // The cell's tenant.
   uint64 tenant = 2;
@@ -1173,6 +1216,8 @@ message ListVersionsRequest {
 
 // A version of a cell.
 message Version {
+  // A pinned version has a UUIDv7, id = 0 and uploaded = true.
+  optional string uuid = 4;
   // Its ID.
   uint64 id = 1;
   // Whether the cell's head names it: forks of it are made on any host then.
@@ -1190,6 +1235,13 @@ message ListVersionsResponse {
 
 // Drops versions of a cell.
 message DropVersionsRequest {
+  // For UUIDs set pinned.cell instead of cell. A pre-v10 daemon must reject
+  // this request before it can drop any writer versions.
+  message Pinned {
+    uint64 cell = 1;
+    repeated string ids = 2;
+  }
+  Pinned pinned = 5;
   reserved 1;
   // The versions to drop.
   repeated uint64 versions = 2;
@@ -1830,6 +1882,9 @@ message VmCellGrant {
   // Source cell ID for a version grant. Both version_cell and version must
   // be nonzero, with cell zero. For a live grant leave both zero.
   uint64 version_cell = 5;
+  // Select an immutable pinned version instead of a live cell or writer version.
+  // Leave cell and version zero so older daemons reject this request.
+  PinnedVersion pinned_version = 6;
 }
 
 // Initial request for ServeVmCells. Sent once on the request stream; keeping the request stream

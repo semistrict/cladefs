@@ -214,7 +214,14 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     let version = source
         .control
         .call(async |client| {
-            client.make_version(MakeVersionRequest { tenant: 0, cell: base.id, keep_last: 0 }).await
+            client
+                .make_version(MakeVersionRequest {
+                    uploaded_cell: 0,
+                    tenant: 0,
+                    cell: base.id,
+                    keep_last: 0,
+                })
+                .await
         })
         .map(|response| response.version)
         .unwrap();
@@ -323,7 +330,14 @@ fn forked(extents: u64) -> Forked {
     let version = source
         .control
         .call(async |client| {
-            client.make_version(MakeVersionRequest { tenant: 0, cell: base.id, keep_last: 0 }).await
+            client
+                .make_version(MakeVersionRequest {
+                    uploaded_cell: 0,
+                    tenant: 0,
+                    cell: base.id,
+                    keep_last: 0,
+                })
+                .await
         })
         .map(|response| response.version)
         .unwrap();
