@@ -5159,10 +5159,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// cladefs: whether the directory of the cell `recovering` recovered keeps a making record
-    /// still: one whose making ended removed it, durably, before ending ([`Ended::ended`]).
+    /// still: one whose making ended removed it, durably, before ending ([`Ended::ended`]). Found
+    /// gone, its absence is synced before the take goes on: a removal whose sync failed, its
+    /// making settled with it (left to the next boot), is not brought back by a power loss once
+    /// the cell is taken past it (hotbed review 1416).
     async fn keeps_making(recovering: &Recovering<D>) -> Result<bool, Failure> {
         let (cell, dir) = (recovering.cell(), recovering.shared_dir());
-        let read = host_fs::blocking_async(move || crate::making_record::read(&*dir, cell)).await;
+        let read = host_fs::blocking_async(move || {
+            use anyhow::Context as _;
+            let record = crate::making_record::read(&*dir, cell)?;
+            if record.is_none() {
+                dir.sync_dir("").context("syncing the cell's directory, keeping no making")?;
+            }
+            Ok::<_, anyhow::Error>(record)
+        })
+        .await;
         let kept = read.map_err(|err: anyhow::Error| {
             Failure::Local(Arc::new(err.context(format!("cell {cell}'s making record"))))
         })?;
