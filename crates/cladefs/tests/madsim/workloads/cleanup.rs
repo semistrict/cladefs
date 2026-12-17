@@ -12,10 +12,38 @@
 use super::{Healed, Round};
 use crate::{Blocks, Profile, block_of, connect, current_daemon, guest};
 use bucket_cell::layout::{self, CellId, Kind};
+use bucket_cell::object_bucket::ZOMBIE_HOLD;
 use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
 use madsim::rand::Rng as _;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+
+/// Exact virtual-time upper bound for a checkpoint + inline cleanup round under BUGGIFY:
+/// checkpoint create (`ZOMBIE_HOLD`) + state create (`ZOMBIE_HOLD`) + `before_list_refs` (2 s)
+/// + `before_delete` (2 s) + `before_delete_batch` (5 s) + slack (matching `madsim/wal.rs`).
+const CLEANUP_WITHIN: Duration = Duration::from_secs(2 * ZOMBIE_HOLD.as_secs() + 2 + 2 + 5 + 5);
+
+/// Exact virtual-time upper bound for a clean read-only close to finish an in-flight pin refresh
+/// (`BUGGIFY_HOLD` 2 s + `ZOMBIE_HOLD` 8 s) and delete its `ReaderPin` on a fault-free bucket.
+const PIN_RELEASE_WITHIN: Duration = Duration::from_secs(ZOMBIE_HOLD.as_secs() + 2 + 5);
+
+/// Exact virtual-time upper bound for a clean writer close (shutdown checkpoint + state create
+/// under `ZOMBIE_HOLD`) to finish releasing its cell table hold.
+const CLOSE_WITHIN: Duration = Duration::from_secs(2 * ZOMBIE_HOLD.as_secs() + 5);
+
+async fn count_reader_pins(
+    bucket: &bucket_cell::object_bucket::RoutedBucket,
+    cell: CellId,
+) -> usize {
+    bucket_cell::bucket::list(bucket, &layout::references(cell))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(
+            |m| matches!(layout::kind(&m.key), Kind::ReaderPin { parent, .. } if parent == cell),
+        )
+        .count()
+}
 
 /// A version reader opened during `during()` and kept alive until `healed()` so every block
 /// (including dropped versions) is verified byte-for-byte on the fault-free bucket where `EIO`
@@ -304,7 +332,9 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
             continue;
         }
         let node = handle.get_node(node_id).unwrap();
+        let bucket = healed.bucket.clone();
         node.spawn(async move {
+            let mut expired = false;
             for (seq, expected) in &blocks {
                 let ext = cladefs::ExtentId { cell: cell.id, sequence: *seq };
                 match guest.read(ext, 0, expected.len() as u64).await {
@@ -316,7 +346,10 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
                         ));
                     }
                     // Reader pin expired past PIN_LIVE during a long outage: expected halt.
-                    Err(cladefs::Errno::ESTALE) => break,
+                    Err(cladefs::Errno::ESTALE) => {
+                        expired = true;
+                        break;
+                    }
                     Err(errno) => {
                         guest.close();
                         return Err(format!(
@@ -326,7 +359,22 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
                     }
                 }
             }
+            let pins_before = if expired { 0 } else { count_reader_pins(&*bucket, cell).await };
             guest.close();
+            // Verify clean close on a surviving host actually deletes its ReaderPin on the
+            // fault-free bucket before `collector::healed` fences non-owner hosts.
+            if !expired && pins_before > 0 {
+                let deadline = madsim::time::Instant::now() + PIN_RELEASE_WITHIN;
+                while count_reader_pins(&*bucket, cell).await >= pins_before {
+                    if madsim::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "clean close of read-only SQLite {cell} did not release its ReaderPin \
+                             within {PIN_RELEASE_WITHIN:?}"
+                        ));
+                    }
+                    madsim::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
             Ok::<_, String>(())
         })
         .await
@@ -434,10 +482,12 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
                 g.free(old).await.unwrap();
                 g.commit(cladefs::Commit::Uploaded).await.unwrap();
             }
-            // Wait for at least one inline cleanup round on host 1 to delete dead objects.
+            // Wait for at least one inline cleanup round on host 1 to delete dead objects,
+            // bounded by the BUGGIFY hold envelope (`CLEANUP_WITHIN`).
             let daemon = current_daemon().unwrap();
-            for _ in 0..100 {
-                if daemon.host().local().upload_metrics().cleanup_deleted_objects > 0 {
+            let deadline = madsim::time::Instant::now() + CLEANUP_WITHIN;
+            while daemon.host().local().upload_metrics().cleanup_deleted_objects == 0 {
+                if madsim::time::Instant::now() >= deadline {
                     break;
                 }
                 madsim::time::sleep(Duration::from_millis(50)).await;
@@ -447,14 +497,20 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
                 stats.cleanup_deleted_objects > 0,
                 "host 1 inline cleanup must delete dead data without a collector: {stats:?}"
             );
-            g.close();
+            // Leave an uncheckpointed free durable in the bucket before host 1 dies, so host 2's
+            // `CreateCell(take)` runs a close checkpoint and must hand off epoch 2 (with epoch 1's
+            // freeze leftovers) to `open_cell` rather than bumping to epoch 3 (board 18874).
+            let last_ext = cladefs::ExtentId { cell: cell_id, sequence: 81 };
+            g.write(last_ext, 0, &block_of(1, 81)).await.unwrap();
+            g.commit(cladefs::Commit::Uploaded).await.unwrap();
+            g.free(last_ext).await.unwrap();
+            g.commit(cladefs::Commit::Uploaded).await.unwrap();
         })
         .await
         .unwrap();
 
-    // Wait briefly for host 1's clean close to finish flushing its final state before takeover
-    // (without calling `sync_cell`, which would open an extra empty epoch on host 1).
-    madsim::time::sleep(Duration::from_millis(500)).await;
+    // Crash host 1 so no close checkpoint or zombie state PUT runs after takeover.
+    let _ = node_local::kill(nodes[0].id()).await;
 
     // Record epoch 1's state keys before takeover.
     let epoch1_states: Vec<String> =
@@ -462,8 +518,8 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
     assert!(!epoch1_states.is_empty(), "epoch 1 must have written at least one state");
 
     // Host 2 takes over the cell (token 2), writes anchor 2, churns & frees so its first state
-    // counts and take-leftovers + checkpoint cleanup run (including across the `CreateCell` ->
-    // `open_cell` same-epoch handoff on host 2).
+    // counts and take-leftovers + checkpoint cleanup run across the `CreateCell` -> `open_cell`
+    // same-epoch handoff on host 2.
     mgr.spawn(crate::take(2, cell_id, 2)).await.unwrap();
     let anchor2 = block_of(2, 200);
     let anchor2_clone = anchor2.clone();
@@ -489,8 +545,9 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
                 g.commit(cladefs::Commit::Uploaded).await.unwrap();
             }
             let daemon = current_daemon().unwrap();
-            for _ in 0..100 {
-                if daemon.host().local().upload_metrics().cleanup_deleted_objects > 0 {
+            let deadline = madsim::time::Instant::now() + CLEANUP_WITHIN;
+            while daemon.host().local().upload_metrics().cleanup_deleted_objects == 0 {
+                if madsim::time::Instant::now() >= deadline {
                     break;
                 }
                 madsim::time::sleep(Duration::from_millis(50)).await;
@@ -507,14 +564,25 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
             let got2 = g.read(a2, 0, 4096).await.unwrap();
             assert_eq!(got2, anchor2_clone);
             g.close();
+            let close_deadline = madsim::time::Instant::now() + CLOSE_WITHIN;
+            while !daemon.held().open.is_empty() {
+                assert!(
+                    madsim::time::Instant::now() < close_deadline,
+                    "host 2 cell close did not complete within {CLOSE_WITHIN:?}"
+                );
+                madsim::time::sleep(Duration::from_millis(50)).await;
+            }
         })
         .await
         .unwrap();
 
-    madsim::time::sleep(Duration::from_millis(500)).await;
-
-    // Verify epoch 1's superseded state keys were cleared by host 2's take-leftovers cleanup
-    // with zero collector passes.
+    // Verify host 2 stayed in epoch 2 across `CreateCell(take)` -> `open_cell` and cleared
+    // epoch 1's superseded state keys with zero collector passes.
+    let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
+    assert_eq!(
+        head.epoch, 2,
+        "CreateCell(take) -> open_cell must hand off epoch 2 rather than bumping epoch"
+    );
     let remaining_states: Vec<String> =
         bucket_cell::testing::states(&*bucket, cell).await.into_iter().map(|m| m.key).collect();
     for old_state in &epoch1_states {
@@ -528,7 +596,6 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
     // Verify no non-head, non-current-epoch dead state objects remain, and that cold recovery
     // reads both anchors intact.
     let listed = bucket_cell::bucket::list(&*bucket, &cell.prefix()).await.unwrap();
-    let head = bucket_cell::head::get(&*bucket, cell).await.unwrap().unwrap();
     let head_epoch = head.epoch;
     let old_epoch_states: Vec<&str> = listed
         .iter()
