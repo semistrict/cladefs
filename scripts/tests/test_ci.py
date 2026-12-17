@@ -662,6 +662,28 @@ class Ci(unittest.TestCase):
         self.assertIn("Guest\n# kernels and VMs boot on GitHub's runners too, as they have KVM",
                       CI.read_text())
 
+    def test_opt_in_macos_compile_follows_rust_pr_paths_only(self):
+        for files, expected in [
+            (["crates/cladefs_wire/src/wire.rs"], True),
+            (["crates/cladefsd/src/tests/soak.rs", "crates/cladefsd/BUILD.bazel"], True),
+            (["crates/cladefsd/src/memory_backend/shuttle_tests.rs"], True),
+            (["Cargo.lock"], True),
+            (["tools/bazel/rust.bzl"], True),
+            (["crates/local_cell/README.md", "crates/local_cell/mutants.sh"], False),
+            (["guest/linux/config", "go/go.mod"], False),
+        ]:
+            with self.subTest(files=files):
+                default = CI_MATRIX.compute("pull_request", files)
+                enabled = CI_MATRIX.compute("pull_request", files, macos_compile=True)
+                self.assertEqual(enabled.pop("macos"), [
+                    {"name": "compile", "parts": "macos-compile", "cache_key": "macos-compile"}
+                ] if expected else [])
+                self.assertEqual(default.pop("macos"), [])
+                self.assertEqual(enabled, default)
+        for event in ("push", "schedule", "workflow_dispatch"):
+            self.assertEqual(CI_MATRIX.compute(event, [], macos_compile=True),
+                             CI_MATRIX.compute(event, []))
+
     def test_macos_runs_what_compiles_for_macos(self):
         """TASK-149.20.2: macOS is skipped on pull_request, runs full Bazel workspace + guest on
         push to main and workflow_dispatch, and madsim + shuttle nightly in nightly.yml."""
@@ -1028,7 +1050,7 @@ class BazelAction(unittest.TestCase):
     def test_every_linux_bazel_job_links_with_the_actions_lld_alone(self):
         """.bazelrc's Linux exec links (rules_rust's process_wrapper, proc-macros, build scripts)
         take the system's lld, `--host_linkopt=-fuse-ld=lld`: the action every Bazel job runs
-        installs it on Linux, and no job does on its own, so none can forget it. Nightly's
+        installs it on Linux. Standalone guest kernel builds also need lld. Nightly's
         hand-mutants did, and failed every night at its first link (board 17457)."""
         self.assertIn("build:linux --host_linkopt=-fuse-ld=lld", (ROOT / ".bazelrc").read_text())
         action = (ROOT / ".github" / "actions" / "bazel" / "action.yml").read_text()
@@ -1044,7 +1066,18 @@ class BazelAction(unittest.TestCase):
         self.assertLess(step.start(), action.index("install-bazelisk.sh"))
         # Query-only is `scripts`, the job that runs `bazel query` alone, and no other.
         self.assertIn('if [[ $CACHE_KEY == scripts ]]; then\n          query_only=true', action)
-        listed = [(path, words) for path, words in package_lists() if "lld" in words]
+        kernel_tools = []
+        listed = []
+        for path, words in package_lists():
+            if "dwarves" in words:
+                self.assertIn("lld", words, path)
+                kernel_tools.append(path)
+            elif "lld" in words:
+                listed.append((path, words))
+        self.assertEqual(kernel_tools, [
+            ".github/actions/guest-host/action.yml",
+            ".github/workflows/release.yml",
+        ])
         self.assertEqual(listed, [(".github/actions/bazel/action.yml", ["lld"])])
         for event in ("push", "pull_request"):
             for entry in CI_MATRIX.compute(event, ["crates/cladefs/src/lib.rs"])["linux"]:

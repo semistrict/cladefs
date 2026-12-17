@@ -142,6 +142,10 @@ Giving a tenant its own VM socket, for the VM manager to put in the tenant's jai
 **Tenant scope**:
 The path and access a VM socket may use while the daemon holds the cell for writing. An authorized cell is a name checked against that socket's grant.
 
+**Confinement** (`crates/confine`, board 17799):
+What a host process that parses a tenant's input does to itself once its files are open: every thread held for good to its role's seccomp allowlist (no path, no connection, no other process). Also what its spawner does to it: no environment but diagnostics, no descriptor not handed over, no new privileges, death with its parent. The gofer and the export helpers are confined. `--unconfined` is a test's opt-out. A helper's `SandboxMode` says whether it confines itself, or on macOS enters Seatbelt.
+_Avoid_: jail (the VM manager's per-VM chroot and user)
+
 **Physical memory**:
 The daemon's memory, in arenas of shared memory, from which every cached and mapped page comes.
 _Avoid_: PMM, page pool
@@ -173,7 +177,9 @@ One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterr
 
 **Governor**:
 What bounds the daemon's one memory budget, which every cache of its holds under; and, the disk
-governor, what bounds each host disk's: the open cells first, the part cache what they leave.
+governor, what bounds each host disk's: the open cells first, the part cache what they leave. A
+daemon given its memory (`[memory].bytes`) is governed as within an allowance that never changes,
+its work's bounds (uploads, dirty pages) scaled to it: its fixed budget (`FixedBudget`).
 
 **Host disk**:
 A filesystem the daemon keeps cell directories or the part cache on, one however many of its directories are
@@ -315,6 +321,10 @@ A `Kind::Disk` cell (live writable or read-only, or an immutable read-only versi
 **NFS export**:
 A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
 
+**Fused guest**:
+An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest programs it runs (`cladefs-lisafsd`, `cladefs-9pd`, `cladefs-nfsd`), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
+_Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest (what it replaces)
+
 **Shared version**:
 A version other tenants' cells may fork.
 _Avoid_: public (public is a base's)
@@ -365,12 +375,12 @@ What a version's next fork will read, as its tenant's newest recordings say: eve
 A cell's one record that changes: what made it, its keys, who writes it, the commit it ends at, and its versions, one object swapped in place, conditional on the version its writer last saw (doc-27). Taking it is taking the cell. From bucket layout 39 (storage 6, doc-33) the object is the cell's **taking record** alone, and "head" in code (`layout::Head`) is a reader's view of it: the record joined with its newest **state**. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **WAL volume** holding un-uploaded `Fsync::Wal` commits.
 
 **WAL loss declaration**:
-An immutable, authenticated root bucket object at `lost-wal-volumes/<uuid>` authorizing
+An immutable root bucket object at `lost-wal-volumes/<uuid>` authorizing
 all cells attached to that WAL volume to recover from their uploaded state. The operator
 must fence the old writer and volume first.
 
 **WAL volume**:
-A managed disk explicitly configured as durable (`local_cell::wal_volume::WalVolume`) carrying an exclusive `volume.lock` and persistent RFC 9562 UUIDv7 in `volume.sb` (auto-upgraded on startup from a legacy `<disk>/wal/wal.sb` superblock) whose **cell directories** hold un-uploaded `Fsync::Wal` commits until acknowledged in the bucket (boards 17271, 17308). Setting `[wal].dir` shares one WAL volume identity across disks. Legacy frozen `local wal` v1 (`local_cell::posix_wal`) is read-only for backward compatibility. See [WAL volumes](docs/operating.md#posix-wal).
+A managed disk explicitly configured as durable (`local_cell::wal_volume::WalVolume`) carrying an exclusive `volume.lock` and persistent RFC 9562 UUIDv7 in `volume.sb` (auto-upgraded on startup from a legacy `<disk>/wal/wal.sb` superblock) whose **cell directories** hold un-uploaded `Fsync::Wal` commits until acknowledged in the bucket (boards 17271, 17308). Setting `[disk].shared_volume_dir` shares one WAL volume identity across disks. Legacy frozen `local wal` v1 (`local_cell::posix_wal`) is read-only for backward compatibility. See [WAL volumes](docs/operating.md#posix-wal).
 _Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), durable volume, local log (a cell directory's per-cell commit log)
 
 **Taking record**:

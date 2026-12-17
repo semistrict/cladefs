@@ -1058,6 +1058,7 @@ dependencies = [
  "bucket_cell",
  "cladefs_config",
  "cladefs_core",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -1101,6 +1102,7 @@ dependencies = [
  "bucket_cell",
  "cladefs_core",
  "cladefs_fs",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -1157,6 +1159,7 @@ dependencies = [
  "cladefs_core",
  "cladefs_lisafs_guest",
  "cladefs_wire",
+ "confine",
  "extent_device",
  "futures",
  "fuzz_engine",
@@ -1241,6 +1244,7 @@ dependencies = [
  "cladefs_proto",
  "cladefs_wire",
  "cladefsd",
+ "confine",
  "event-listener",
  "extent_device",
  "extent_frame",
@@ -1367,6 +1371,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
+]
+
+[[package]]
+name = "confine"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2928,6 +2939,7 @@ dependencies = [
  "cladefs_core",
  "cladefsd",
  "clap",
+ "confine",
  "futures",
  "libc",
  "libcladefs",
@@ -5380,6 +5392,7 @@ name = "unkernel_host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "confine",
  "fuzz_engine",
  "libc",
  "log",
