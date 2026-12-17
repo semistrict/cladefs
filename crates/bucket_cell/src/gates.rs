@@ -564,7 +564,14 @@ mod tests {
                 ratchet(&pre_ratchet, Some(CURRENT_STORAGE), None).await.map(drop),
             ] {
                 assert!(
-                    matches!(res, Err(Error::Gates(formats::GateError::IncompatibleGate { knob: "storage", gated: 1, .. }))),
+                    matches!(
+                        res,
+                        Err(Error::Gates(formats::GateError::IncompatibleGate {
+                            knob: "storage",
+                            gated: 1,
+                            ..
+                        }))
+                    ),
                     "pre-ratchet bucket must be refused, got {res:?}"
                 );
             }
@@ -572,9 +579,13 @@ mod tests {
             assert!(bucket::get(&pre_ratchet, layout::METADATA).await.unwrap().is_none());
 
             let old_bucket = memory();
-            bucket::create(&old_bucket, layout::METADATA, Metadata::new(at(5), BTreeSet::from([5])).encode())
-                .await
-                .unwrap();
+            bucket::create(
+                &old_bucket,
+                layout::METADATA,
+                Metadata::new(at(5), BTreeSet::from([5])).encode(),
+            )
+            .await
+            .unwrap();
             for res in [
                 ensure_formatted(&old_bucket).await.map(drop),
                 load_for_host(&old_bucket, &probe).await.map(drop),
@@ -584,18 +595,33 @@ mod tests {
                 ratchet(&old_bucket, Some(CURRENT_STORAGE), None).await.map(drop),
             ] {
                 assert!(
-                    matches!(res, Err(Error::Gates(formats::GateError::IncompatibleGate { knob: "storage", gated: 5, .. }))),
+                    matches!(
+                        res,
+                        Err(Error::Gates(formats::GateError::IncompatibleGate {
+                            knob: "storage",
+                            gated: 5,
+                            ..
+                        }))
+                    ),
                     "storage-5 bucket must be refused, got {res:?}"
                 );
             }
             // identity::format and identity::add also refuse pre-ratchet and storage-5 buckets.
             assert!(matches!(
                 identity::format(&pre_ratchet, &identity::Details::default()).await,
-                Err(Error::Gates(formats::GateError::IncompatibleGate { knob: "storage", gated: 1, .. }))
+                Err(Error::Gates(formats::GateError::IncompatibleGate {
+                    knob: "storage",
+                    gated: 1,
+                    ..
+                }))
             ));
             assert!(matches!(
                 identity::format(&old_bucket, &identity::Details::default()).await,
-                Err(Error::Gates(formats::GateError::IncompatibleGate { knob: "storage", gated: 5, .. }))
+                Err(Error::Gates(formats::GateError::IncompatibleGate {
+                    knob: "storage",
+                    gated: 5,
+                    ..
+                }))
             ));
             let good_root = memory();
             identity::format(&good_root, &identity::Details::default()).await.unwrap();
@@ -607,7 +633,11 @@ mod tests {
                     identity::Details { url: Some("memory:///old".into()), ..Default::default() },
                 )
                 .await,
-                Err(Error::Gates(formats::GateError::IncompatibleGate { knob: "storage", gated: 5, .. }))
+                Err(Error::Gates(formats::GateError::IncompatibleGate {
+                    knob: "storage",
+                    gated: 5,
+                    ..
+                }))
             ));
 
             // Empty: what it is formatted at alone.

@@ -914,15 +914,7 @@ impl Collector {
                 }
             }
         };
-        let survey = survey(
-            bucket,
-            cell,
-            taken.epoch,
-            Writes::Some,
-            listed,
-            false,
-            &self.shredded,
-        );
+        let survey = survey(bucket, cell, taken.epoch, Writes::Some, listed, false, &self.shredded);
         let Some(pass) = survey.await? else {
             return Ok((Report::default(), None));
         };
@@ -1186,15 +1178,8 @@ impl Collector {
             cell.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&cell.tenant);
         #[cfg(feature = "full")]
         let listing = listed.as_ref().map(|first| first.digest);
-        let surveyed = survey(
-            bucket,
-            cell,
-            epoch,
-            Writes::None,
-            listed,
-            shredded_cell,
-            &self.shredded,
-        );
+        let surveyed =
+            survey(bucket, cell, epoch, Writes::None, listed, shredded_cell, &self.shredded);
         Ok(Some(DrySurvey {
             epoch,
             #[cfg(feature = "full")]
@@ -1329,9 +1314,16 @@ async fn survey(
             reapable_reader_pins = reapable;
             saw_new_ref = new_ref;
             let by = KeptBy::Referred;
-            keep_origins(bucket, (&checkpoints, record.as_ref()), &mut live, &referenced, by, shredded)
-                .await
-                .map(|()| referenced)
+            keep_origins(
+                bucket,
+                (&checkpoints, record.as_ref()),
+                &mut live,
+                &referenced,
+                by,
+                shredded,
+            )
+            .await
+            .map(|()| referenced)
         }
         Err(error) => Err(error),
     };
@@ -1352,8 +1344,7 @@ async fn survey(
     // (board 15005, review 236 findings 1218-1219).
     let forking_elsewhere = record.as_ref().is_some_and(|record| {
         !record.deleted()
-            && (forked_from(record).is_some_and(|from| from != cell)
-                || record.promoting.is_some())
+            && (forked_from(record).is_some_and(|from| from != cell) || record.promoting.is_some())
     });
     // If `referenced()` relisted an origin absent from `first_listing`, `listed.digest`
     // reflects the pre-reference state; recording it would let a later unmarked removal of

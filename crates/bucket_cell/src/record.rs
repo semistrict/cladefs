@@ -152,7 +152,10 @@ mod tests {
 
             let expected = Error::Format { cell, format: 38 };
             assert_eq!(crate::head::get(&bucket, cell).await, Err(expected.clone()));
-            assert_eq!(crate::head::read(&bucket, cell).await.unwrap().head(), Err(expected.clone()));
+            assert_eq!(
+                crate::head::read(&bucket, cell).await.unwrap().head(),
+                Err(expected.clone())
+            );
             assert_eq!(crate::head::paths(&bucket, cell).await, Err(expected.clone()));
             assert_eq!(crate::states::trusted(&bucket, cell).await, Err(expected.clone()));
             assert_eq!(crate::states::read_trusted(&bucket, cell).await.unwrap_err(), expected);
@@ -202,10 +205,12 @@ mod tests {
             );
         }
         for bad in [30u32, FORMAT.current + 1] {
-            assert!(crate::layout::decode_segment_footer(
-                &crate::layout::encode_segment_footer_as(&seg, bad),
-            )
-            .is_err());
+            assert!(
+                crate::layout::decode_segment_footer(&crate::layout::encode_segment_footer_as(
+                    &seg, bad
+                ),)
+                .is_err()
+            );
             assert_eq!(
                 crate::layout::decode_own_extent_footer(&crate::layout::own_extent_footer_as(
                     ext, bad,

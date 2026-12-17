@@ -302,7 +302,8 @@ fn refuses_buckets_below_storage_6_and_pre_ratchet() {
         vec!["buckets", &old_url],
     ] {
         let p_args: Vec<&Path> = args.iter().map(Path::new).collect();
-        let err = ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse storage 5"));
+        let err =
+            ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse storage 5"));
         assert!(
             err.contains("storage is gated at version 5"),
             "cladefsctl {args:?}: unexpected error: {err}"
@@ -329,7 +330,8 @@ fn refuses_buckets_below_storage_6_and_pre_ratchet() {
         vec!["buckets", &pre_url],
     ] {
         let p_args: Vec<&Path> = args.iter().map(Path::new).collect();
-        let err = ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse pre-ratchet"));
+        let err =
+            ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse pre-ratchet"));
         assert!(
             err.contains("storage is gated at version 1"),
             "cladefsctl {args:?}: unexpected error: {err}"
