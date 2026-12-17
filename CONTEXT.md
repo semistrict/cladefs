@@ -173,7 +173,9 @@ One the daemon killed that has not exited `KILLED_EXITING` after, as in uninterr
 
 **Governor**:
 What bounds the daemon's one memory budget, which every cache of its holds under; and, the disk
-governor, what bounds each host disk's: the open cells first, the part cache what they leave.
+governor, what bounds each host disk's: the open cells first, the part cache what they leave. A
+daemon given its memory (`[memory].bytes`) is governed as within an allowance that never changes,
+its work's bounds (uploads, dirty pages) scaled to it: its fixed budget (`FixedBudget`).
 
 **Host disk**:
 A filesystem the daemon keeps cell directories or the part cache on, one however many of its directories are
@@ -394,7 +396,7 @@ To become a cell's writer by swapping its head to the next epoch; that swap is t
 _Avoid_: lease, acquire
 
 **Unborn cell**:
-A cell made on its host (CreateCell's, a VM's new cell, ForkCell's **local fork**) whose head its **making** creates in the background, in its final form, claimed by its first writer (doc-33 "Cells made off the bucket path"); for a local fork the making is the fork's protocol, its child opened at once on the version's state as the host holds it. Nothing of it is uploaded before its head is made. Closed before then, it stays on its host, its commits in its local log, and its next opening there **adopts** it, waiting for nothing (`local_cell`'s takings, board 16305).
+A cell made on its host (CreateCell's, a VM's new cell, ForkCell's **local fork**) whose head its **making** creates in the background, in its final form, claimed by its first writer (doc-33 "Cells made off the bucket path"); for a local fork the making is the fork's protocol, its child opened at once on the version's state as the host holds it. Nothing of it is uploaded before its head is made. Closed before then, it stays on its host, its commits in its local log, and its next opening there **adopts** it, waiting for nothing (`local_cell`'s takings, board 16305). Its daemon gone with the making under way (a crash, a drain timed out on it), a local fork whose head was created being made is finished by its child's next opening, from its head and its version (`lifecycle::resume_claimed`, board 17659); one whose head was not created yet is lost with its host, as the Ordered level allows.
 _Avoid_: pending cell, draft; created (say made: its head is created by its making)
 
 **Epoch**:
