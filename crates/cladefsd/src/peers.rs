@@ -1713,11 +1713,11 @@ impl proto::peer_server::Peer for Server {
         if req.site != self.site {
             return Err(Status::failed_precondition("different peer sites"));
         }
-        #[cfg(all(target_os = "linux", not(madsim)))]
+        #[cfg(any(target_os = "linux", madsim))]
         {
-            self.daemon.memory_backends.read_ram(req).await.map(Response::new)
+            self.daemon.ram_exports().read_ram(req).await.map(Response::new)
         }
-        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        #[cfg(not(any(target_os = "linux", madsim)))]
         Err(Status::unimplemented("requires Linux userfaultfd"))
     }
 

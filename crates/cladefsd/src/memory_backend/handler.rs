@@ -1556,7 +1556,7 @@ impl Vm {
             vm.bell.clone(),
             vm.tenant.memory_arena().clone(),
             #[cfg(target_os = "linux")]
-            post_copy::Endpoint::new(&vm),
+            post_copy::Endpoint::for_vm(&vm),
         ));
         {
             let writer = vm.writer.lock().unwrap();

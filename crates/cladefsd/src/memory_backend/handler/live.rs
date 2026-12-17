@@ -13,7 +13,7 @@ pub(crate) struct LiveBackends {
     #[cfg(target_os = "linux")]
     pub(super) diagnostics: disk_metrics::Diagnostics,
     #[cfg(target_os = "linux")]
-    pub(super) exports: post_copy::Exports,
+    pub(crate) exports: post_copy::Exports,
     pub(super) next_id: AtomicU64,
     pub(super) entries: Mutex<HashMap<PathBuf, LiveBackendHandle>>,
 }
