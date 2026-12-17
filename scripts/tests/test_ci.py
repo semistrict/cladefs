@@ -904,6 +904,14 @@ class AptInstall(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y coccinelle clang\n")
 
+        # A warm image can reduce a mixed request to just Coccinelle.
+        status, _, _, asked = self.install(
+            UBUNTU_COM, packages=("coccinelle", "clang"),
+            tools={"dpkg-query": '[[ $3 == clang ]] && echo "install ok installed"'},
+            env={"CLADEFS_APT_CHECK_INSTALLED": "1"})
+        self.assertEqual(status, 0)
+        self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y coccinelle\n")
+
     def test_names_that_dont_resolve_are_dropped_so_apt_waits_on_none(self):
         """2026-11-11: no ubuntu.com name resolved on GitHub's runners for hours."""
         status, out, mirrors, asked = self.install(FALLBACKS)
