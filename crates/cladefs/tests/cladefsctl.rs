@@ -283,7 +283,8 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
 #[test]
 fn refuses_buckets_below_storage_6_and_pre_ratchet() {
     let dir = tempfile::tempdir().unwrap();
-    let ctl = Cladefsctl { daemon: None, env: Vec::new() };
+    let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.to_owned())] };
 
     // 1. Storage-5 bucket (`metadata.json` with storage: 5).
     let old_dir = dir.path().join("bucket-s5");
@@ -313,7 +314,6 @@ fn refuses_buckets_below_storage_6_and_pre_ratchet() {
     std::fs::create_dir_all(&disk_s5).unwrap();
     let (cfg_s5, _) = build_daemon_config(dir.path(), &disk_s5, &[("CLADEFSD_BUCKET", &old_url)]);
     let cfg_s5_path = common::write_config(&dir.path().join("s5.toml"), &cfg_s5);
-    let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let msg = boot_refusal(dir.path(), &cfg_s5_path, master);
     assert!(msg.contains("storage is gated at version 5"), "{msg}");
 

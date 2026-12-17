@@ -456,6 +456,11 @@ impl Made {
         let dir = tempfile::tempdir().unwrap();
         // The host the base is made on, and its version: another's than the one measured.
         let elsewhere = gated(objects, storage);
+        let bucket_gates = formats::Gates {
+            storage: storage.unwrap_or(formats::gates::CURRENT_STORAGE),
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        };
+        bucket_cell::gates::spread(bucket_gates, &*elsewhere.own()).await.unwrap();
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
         // Test harness scratch directories outside the simulation.

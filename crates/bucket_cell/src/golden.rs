@@ -57,8 +57,18 @@ fn every_object_kind_refuses_other_versions_and_trailing_bytes() {
             BucketLayout::read_as(name, &trailing, None).is_err(),
             "{name}: trailing byte was accepted"
         );
-        // Older and newer versions refused before decoding the rest.
-        for wrong in [FORMAT.oldest - 1, FORMAT.current + 1] {
+        // Older and newer versions refused before decoding the rest. Unchanged immutable framed
+        // data footers stay readable from `DATA_FOOTER_FORMAT.oldest` (31) so metadata-only
+        // migrations need no data copy; all metadata objects require `FORMAT.oldest` (39).
+        let oldest = match name {
+            "segment-footer"
+            | "checkpoint-footer"
+            | "checkpoint-appendix"
+            | "own-extent-footer"
+            | "evidence-footer" => crate::layout::DATA_FOOTER_FORMAT.oldest,
+            _ => FORMAT.oldest,
+        };
+        for wrong in [oldest - 1, FORMAT.current + 1] {
             let mut changed = bytes.clone();
             changed[..4].copy_from_slice(&wrong.to_le_bytes());
             let err = BucketLayout::read_as(name, &changed, None)
