@@ -159,30 +159,38 @@ impl PinnedVersion {
         Ok(gated)
     }
 
-    /// Stage the keeper before handing off the writer's version. The
-    /// handoff verifies the exact cut and removes the temporary name.
-    /// An interrupted attempt stays invisible and can be fenced by GC.
+    /// Protect an anonymous writer cut while it uploads. The writer
+    /// publishes its epoch state before the UUID can become visible.
     #[cfg(feature = "full")]
     pub async fn from_writer<E: From<Error>>(
         bucket: &impl Bucket,
-        parent: CellId,
-        cut: layout::Version,
-        release: impl Future<Output = Result<(), E>>,
+        origin: Origin,
+        upload: impl Future<Output = Result<(), E>>,
     ) -> Result<Self, E> {
-        let origin = Origin { parent, at: cut.at, epoch: cut.epoch };
         let pin = Self::stage(bucket, origin).await?;
-        // Another writer may have taken the cell during upload. Only a
-        // trusted head read after staging proves this exact cut survived.
+        // A collector reads the state before listing keepers. If a newer
+        // state was already visible before this PUT, the cut might already
+        // have been collected, unless an existing version still protects it.
+        let Origin { parent, at, epoch } = origin;
         let head = crate::states::trusted_waiting(bucket, parent).await?.ok_or(Error::Stale)?;
-        if head.deleted() || head.shredded || head.version(cut.id) != Some(&cut) {
+        if head.deleted()
+            || head.shredded
+            || (head.end > at.saturating_add(1)
+                && !head.versions.iter().any(|v| v.at == at && v.epoch == epoch))
+        {
             return Err(Error::Stale.into());
         }
-        release.await?;
+        upload.await?;
+        // A takeover during upload could have reused this segment number.
+        let head = crate::states::trusted_waiting(bucket, parent).await?.ok_or(Error::Stale)?;
+        if head.deleted() || head.shredded || head.epoch_of(at) != Some(epoch) {
+            return Err(Error::Stale.into());
+        }
         pin.commit(bucket).await?;
         Ok(pin)
     }
 
-    /// The writer protects this origin until the keeper is durable.
+    /// A staged keeper protects its origin but is invisible to clients.
     #[cfg(feature = "full")]
     pub(crate) async fn stage(bucket: &impl Bucket, origin: Origin) -> Result<Self, Error> {
         let storage = Self::check_storage(bucket, origin.parent).await?;
@@ -198,7 +206,7 @@ impl PinnedVersion {
         }
     }
 
-    /// Publish only after the handoff from the writer.
+    /// Publish only after verifying the uploaded segment.
     /// A collector may already have fenced a stalled creator with an empty object.
     #[cfg(feature = "full")]
     pub(crate) async fn commit(self, bucket: &impl Bucket) -> Result<(), Error> {

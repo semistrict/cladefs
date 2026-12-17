@@ -1318,17 +1318,22 @@ impl<D: Dir> LocalCell<D> {
     /// take too: none lands between the check and the commit. Returns the commit's number: the
     /// version is local until the bucket acknowledges it ([`LocalCell::local_versions`]).
     pub async fn commit_version(&self, cut: NewVersion, quiescent: bool) -> Result<u64, Error> {
-        self.commit_version_inner(cut, quiescent, None).await
+        self.commit_version_inner(Some(cut), quiescent).await.map(|(commit, _)| commit)
+    }
+
+    /// Seal the current commit at a segment boundary for a UUID. Its
+    /// footer and WAL contain no numeric name, even on crash replay.
+    pub async fn commit_pin(&self) -> Result<(u64, bucket_cell::layout::Origin), Error> {
+        self.commit_version_inner(None, true).await
     }
 
     async fn commit_version_inner(
         &self,
-        cut: NewVersion,
+        cut: Option<NewVersion>,
         quiescent: bool,
-        explicit_capacity: Option<u64>,
-    ) -> Result<u64, Error> {
+    ) -> Result<(u64, bucket_cell::layout::Origin), Error> {
         let committing = self.acquire_committing().await?;
-        let epoch = {
+        let (epoch, origin) = {
             let mut state = self.between_writes(&committing).await?;
             if quiescent && !state.uncommitted.is_quiet() {
                 bail!(NotQuiescent);
@@ -1337,20 +1342,22 @@ impl<D: Dir> LocalCell<D> {
                 return Err(anyhow::Error::new(NotQuiescent)
                     .context("its guest filled a segment since its last commit"));
             }
-            let cut_in =
-                crate::upload::blocking(|| self.cut_in(&mut state, cut, explicit_capacity));
+            let origin = state.segments.open_origin();
+            let cut_in = crate::upload::blocking(|| self.cut_in(&mut state, cut));
             if let Err(error) = &cut_in
                 && !is_transient_io(error)
             {
                 state.fail(error);
             }
             cut_in.context("committing the extent store's version")?;
-            state.epoch
+            (state.epoch, origin)
         };
-        self.cuts.lock().unwrap().insert(epoch, cut);
+        if let Some(cut) = cut {
+            self.cuts.lock().unwrap().insert(epoch, cut);
+        }
         failpoint!("version::committed");
         self.flush().await?;
-        Ok(epoch)
+        Ok((epoch, origin))
     }
 
     /// cladefs: the versions its commits cut whose commits are later than `uploaded`, the number of

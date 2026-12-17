@@ -960,6 +960,16 @@ impl<F: File> Segments<F> {
         self.tracked.get(&number).map_or(0, |segment| segment.len)
     }
 
+    /// The identity stamped on the open segment when a version closes it.
+    /// A cut is permitted only with no full segments awaiting closure.
+    pub fn open_origin(&self) -> bucket_cell::layout::Origin {
+        bucket_cell::layout::Origin {
+            parent: self.chain.cell(),
+            epoch: self.chain.epoch(),
+            at: self.next_bucket_segment(),
+        }
+    }
+
     /// cladefs: the next bucket segment number this cell's chain will stamp on its open segment
     /// when it closes, used by fast WAL large-extent pre-upload (doc-29).
     pub fn next_bucket_segment(&self) -> u64 {

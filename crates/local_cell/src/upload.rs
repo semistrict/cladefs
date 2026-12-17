@@ -2258,6 +2258,23 @@ impl<D: Dir> Uploader<D> {
         self.version_source().local_fork(child).await
     }
 
+    /// Protect the exact sealed segment before waiting for its upload.
+    /// Acknowledgement alone can leave the published epoch state behind.
+    pub async fn pin_version(
+        &self,
+        commit: u64,
+        origin: Origin,
+    ) -> Result<bucket_cell::pinned::PinnedVersion, Failure> {
+        let writer = self.shared.born_writer().await?.ok_or(Failure::VersionDropped)?;
+        let uploaded = self.uploaded(commit);
+        bucket_cell::pinned::PinnedVersion::from_writer(self.bucket(), origin, async {
+            uploaded.await?;
+            writer.state_now().await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// cladefs: pins a live fork's scratch version `version` in `pending_drops.held` before the
     /// scratch version is committed under the admission lock so neither a concurrent
     /// `MakeVersion(keep_last)` nor an explicit `DropVersions` can prune or drop it while

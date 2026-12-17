@@ -145,6 +145,110 @@ async fn read_only_deleted_before_state() {
         .unwrap();
 }
 
+/// Kill the writer after its version reaches the bucket but before the
+/// UUID is published. Recovery must never count an interrupted pin as
+/// one of the user's last two numeric snapshots (review 1417).
+#[madsim::test]
+async fn interrupted_pin_preserves_numeric_retention() {
+    use cladefs::cladefsd::control::proto::{CellKind, ListVersionsRequest, MakeVersionRequest};
+    let (bucket, faults, objects) = world_of_objects();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts(2, &bucket);
+    let manager = manager();
+    let own = ObjectBucket::new(objects, "");
+    let (tenant, cell, first) = manager
+        .spawn(async {
+            let mut one = connect(1).await;
+            let made = one
+                .create_cell(CreateCellRequest {
+                    capacity: 1 << 24,
+                    kind: CellKind::Disk as i32,
+                    token: Some(10),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let (tenant, cell) = (made.tenant, made.cell);
+            let first = one
+                .make_version(MakeVersionRequest {
+                    tenant,
+                    cell,
+                    keep_last: 2,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .version;
+            one.sync_cell(SyncCellRequest { tenant, cell }).await.unwrap();
+            (tenant, cell, first)
+        })
+        .await
+        .unwrap();
+    let source = cladefs::CellId { tenant, id: cell };
+    let before = bucket_cell::states::trusted_waiting(&own, source).await.unwrap().unwrap();
+    let making = manager.spawn(async move {
+        connect(1)
+            .await
+            .make_version(MakeVersionRequest { tenant, pinned_cell: cell, ..Default::default() })
+            .await
+    });
+    // Observe the real bucket between requests to its seeded backend.
+    let refs = bucket_cell::layout::references(source);
+    madsim::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !own.list(&refs).await.unwrap().is_empty()
+                && bucket_cell::states::trusted_waiting(&own, source).await.unwrap().unwrap().end
+                    > before.end
+            {
+                break;
+            }
+            madsim::time::sleep(SCHEDULED_EVERY / 4).await;
+        }
+    })
+    .await
+    .unwrap();
+    madsim::runtime::Handle::current().kill(nodes[0].id());
+    drop(making);
+    assert!(bucket_cell::pinned::PinnedVersion::list(&own, source).await.unwrap().is_empty());
+    manager
+        .spawn(async move {
+            let mut two = connect(2).await;
+            two.create_cell(CreateCellRequest {
+                tenant,
+                cell,
+                token: Some(11),
+                capacity: 1 << 24,
+                kind: CellKind::Disk as i32,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let second = two
+                .make_version(MakeVersionRequest {
+                    tenant,
+                    cell,
+                    keep_last: 2,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .version;
+            two.sync_cell(SyncCellRequest { tenant, cell }).await.unwrap();
+            let listed = two
+                .list_versions(ListVersionsRequest { tenant, cell, include_pinned: true })
+                .await
+                .unwrap()
+                .into_inner()
+                .versions;
+            assert_eq!(listed.into_iter().map(|v| v.id).collect::<Vec<_>>(), [first, second]);
+        })
+        .await
+        .unwrap();
+}
+
 /// A writer cut includes ordered commits still waiting for upload. A
 /// bucket-only host cannot substitute an older cut. Kill the writer and
 /// recover the exact pinned root on a third host after collection.

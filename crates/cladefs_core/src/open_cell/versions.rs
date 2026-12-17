@@ -167,17 +167,19 @@ impl OpenCell {
     ) -> Result<u64, Error> {
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
         let version = bucket_cell::layout::NewVersion { id, keep_last };
-        admitted.local().commit_version(version, quiescent).await.map_err(|err| match err
-            .is::<NotQuiescent>(
-        ) {
-            true => Error::new(anyhow::Error::new(Errno::EBUSY).context(err)),
-            false => Error::new(err),
-        })
+        admitted.local().commit_version(version, quiescent).await.map_err(Self::cut_error)
     }
 
-    /// A live fork and a pinned version both take over protection of the
-    /// same kind of writer cut. Reserve its temporary ID before committing
-    /// so rolling retention and explicit drops cannot race the handoff.
+    fn cut_error(err: anyhow::Error) -> Error {
+        if err.is::<NotQuiescent>() {
+            Error::new(anyhow::Error::new(Errno::EBUSY).context(err))
+        } else {
+            Error::new(err)
+        }
+    }
+
+    /// Reserve a live fork's temporary ID before committing so rolling
+    /// retention and explicit drops cannot race the handoff.
     pub(super) async fn scratch_version(
         &self,
         admitted: &Admitted<'_>,
@@ -227,17 +229,12 @@ impl OpenCell {
         let bucket = self.bucket().as_ref();
         let parent = self.cell();
         PinnedVersion::check_storage(bucket, parent).await.map_err(Error::new)?;
-        let (id, commit, scratch) = self.scratch_version(&admitted, true).await?;
-        self.uploaded(commit).await?;
-        let cut =
-            uploader.versions().uploaded.into_iter().find(|v| v.id == id).ok_or(Errno::ESTALE)?;
-        let pin = PinnedVersion::from_writer(
-            bucket,
-            parent,
-            cut,
-            uploader.drop_held_scratch_version(scratch),
-        )
-        .await?;
+        let (commit, origin) = self
+            .at_rest(&admitted, async {
+                admitted.local().commit_pin().await.map_err(Self::cut_error)
+            })
+            .await?;
+        let pin = uploader.pin_version(commit, origin).await?;
         Ok(VersionId::Pinned(pin.id))
     }
 

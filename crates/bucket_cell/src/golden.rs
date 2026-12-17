@@ -633,13 +633,8 @@ fn pinned_version_upgrade_and_reader_deadlines() {
         permanent.delete(&current).await.unwrap();
         assert!(matches!(permanent.commit(&current).await, Err(crate::Error::Deleted)));
         // The former writer no longer has a name covering this origin.
-        let stale = PinnedVersion::from_writer(
-            &current,
-            PARENT,
-            layout::Version { id: 1, at: origin.at, epoch: origin.epoch, shared: false },
-            async { Ok::<_, crate::Error>(()) },
-        )
-        .await;
+        let stale =
+            PinnedVersion::from_writer(&current, origin, async { Ok::<_, crate::Error>(()) }).await;
         assert!(matches!(stale, Err(crate::Error::Stale)));
         let orphan = PinnedVersion::stage(&current, origin).await.unwrap();
         assert!(orphan.retire_if_unpublished(&current).await.unwrap());

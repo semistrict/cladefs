@@ -337,9 +337,8 @@ fn abandoned_publication_and_interrupted_drop_match_dry_run_and_leave_only_the_f
         let sim = SimBucket::new().with_ratchet(testing::ratchet_at(10));
         let bucket = Arc::new(Direct(sim.clone()));
         let cell = test_cell(1);
-        let (writer, _) = block_on(image(&bucket, cell, &[VERSION]));
-        let cut = writer.versions()[0];
-        let published = block_on(PinnedVersion::from_writer(&*bucket, cell, cut, async {
+        let (writer, origin) = block_on(image(&bucket, cell, &[VERSION]));
+        let published = block_on(PinnedVersion::from_writer(&*bucket, origin, async {
             if dropped { Ok(()) } else { Err(Error::Stale) }
         }));
         if dropped {
@@ -388,13 +387,11 @@ fn uuid_estimates_match_collection_after_the_last_name_is_removed() {
         block_on(async {
             let cell = test_cell(1);
             let bucket = Arc::new(Direct(SimBucket::new().with_ratchet(testing::ratchet_at(10))));
-            let (writer, _) = image(&bucket, cell, &[VERSION]).await;
-            let cut = writer.versions()[0];
-            let first =
-                PinnedVersion::from_writer(&*bucket, cell, cut, async { Ok::<_, Error>(()) })
-                    .await
-                    .unwrap();
-            let second = PinnedVersion::from_writer(&*bucket, cell, cut, async {
+            let (writer, origin) = image(&bucket, cell, &[VERSION]).await;
+            let first = PinnedVersion::from_writer(&*bucket, origin, async { Ok::<_, Error>(()) })
+                .await
+                .unwrap();
+            let second = PinnedVersion::from_writer(&*bucket, origin, async {
                 writer.drop_versions(&BTreeSet::from([VERSION])).await
             })
             .await
@@ -524,11 +521,9 @@ fn cli_never_probes_or_publishes_partial_savings() {
         assert_eq!(bucket.list("").await.unwrap(), unchanged);
         assert_eq!(writes(), before);
 
-        let pin = PinnedVersion::from_writer(&*bucket, cell, writer.versions()[0], async {
-            Ok::<_, Error>(())
-        })
-        .await
-        .unwrap();
+        let pin = PinnedVersion::from_writer(&*bucket, origin, async { Ok::<_, Error>(()) })
+            .await
+            .unwrap();
         let uuid = layout::format_uuid(pin.id);
         let start = writes();
         let result = predict(&uuid, &[]);

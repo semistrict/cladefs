@@ -455,33 +455,18 @@ impl<D: Dir> LocalCell<D> {
     pub(super) fn cut_in(
         &self,
         state: &mut State<D::File>,
-        cut: NewVersion,
-        explicit_capacity: Option<u64>,
+        cut: Option<NewVersion>,
     ) -> Result<(), Error> {
-        if let Some(target) = explicit_capacity {
-            let block_size = self.block_size as u64;
-            ensure!(target >= block_size, "a capacity of {target} is less than a block");
-            state.space.check_capacity(target)?;
-        }
         // Reserve the next open segment on disk BEFORE mutating any cut/window/capacity state so
         // a transient OS error creating it leaves the cell completely untouched (review 245).
         let prepared = state.segments.prepare_next(&*self.dir)?;
         let epoch = state.epoch + 1;
         state.trim_kept(epoch);
-        state.segments.close_for_version(cut);
-        let next_sequence = state.next_sequence;
-        // A capacity set since the last commit, or explicitly replayed in the same version commit
-        // (review 899 #5304).
-        let mut capacity = state.uncommitted.take_capacity();
-        if let Some(target) = explicit_capacity {
-            state.space.set_capacity(target);
-            if let Some(granted) = state.granted.as_mut() {
-                granted.ceiling = granted.ceiling.min(target);
-            }
-            Self::regrant(state);
-            state.space.clear_staged_capacity(None);
-            capacity = Some(target);
+        if let Some(cut) = cut {
+            state.segments.close_for_version(cut);
         }
+        let next_sequence = state.next_sequence;
+        let capacity = state.uncommitted.take_capacity();
         let records = state.segments.record_cut(epoch, capacity, &state.extents, next_sequence)?;
         self.committed(state, epoch, records, Some(prepared))
     }
