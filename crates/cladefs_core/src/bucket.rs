@@ -1392,11 +1392,11 @@ pub fn shred_tenant_bucket_on(
         .kms_vars()
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
-    let shredded = local_cell::upload::block_on(async {
+    let shredded = on_buckets(async {
         use bucket_cell::Bucket as _;
         let own = bucket.own();
         bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?;
-        shred_buckets(&bucket, &vars, tenant, SHRED_WITHIN).await
+        Ok(shred_buckets(&bucket, &vars, tenant, SHRED_WITHIN).await)
     })?;
     let (destroyed, ()) = finish_tenant_shred(
         tenant,
