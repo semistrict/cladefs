@@ -216,7 +216,7 @@ fn ephemeral_cells_migrate_live_between_hosts() {
         .call(async |client| {
             client
                 .make_version(MakeVersionRequest {
-                    uploaded_cell: 0,
+                    pinned_cell: 0,
                     tenant: 0,
                     cell: base.id,
                     keep_last: 0,
@@ -332,7 +332,7 @@ fn forked(extents: u64) -> Forked {
         .call(async |client| {
             client
                 .make_version(MakeVersionRequest {
-                    uploaded_cell: 0,
+                    pinned_cell: 0,
                     tenant: 0,
                     cell: base.id,
                     keep_last: 0,

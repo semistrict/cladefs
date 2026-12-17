@@ -145,8 +145,9 @@ async fn read_only_deleted_before_state() {
         .unwrap();
 }
 
-/// Create on a remote host during live writes, lose that host, then
-/// recover the cut on a third host past both the writer and pin lifetimes.
+/// A writer cut includes ordered commits still waiting for upload. A
+/// bucket-only host cannot substitute an older cut. Kill the writer and
+/// recover the exact pinned root on a third host after collection.
 #[madsim::test]
 async fn pinned_version_survives_its_creator() {
     use cladefs::cladefsd::control::proto::{
@@ -218,7 +219,12 @@ async fn pinned_version_survives_its_creator() {
         })
         .await
         .unwrap();
-    let uuid = manager
+    let pin = move || MakeVersionRequest {
+        tenant: cell.tenant,
+        pinned_cell: cell.id,
+        ..Default::default()
+    };
+    manager
         .spawn(async move {
             connect(1)
                 .await
@@ -232,39 +238,38 @@ async fn pinned_version_survives_its_creator() {
                 .unwrap();
             let mut client = connect(2).await;
             assert!(
-                client
-                    .make_version(MakeVersionRequest {
-                        tenant: cell.tenant,
-                        cell: cell.id,
-                        uploaded_cell: cell.id,
-                        keep_last: 0
-                    })
-                    .await
-                    .is_err()
+                client.make_version(MakeVersionRequest { cell: cell.id, ..pin() }).await.is_err()
             );
-            let made = client
-                .make_version(MakeVersionRequest {
-                    tenant: cell.tenant,
-                    uploaded_cell: cell.id,
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .into_inner();
-            assert_eq!(made.version, 0);
-            made.uuid.unwrap()
+            let wrong_host = client.make_version(pin()).await.unwrap_err();
+            assert_eq!(wrong_host.code(), tonic::Code::NotFound);
         })
         .await
         .unwrap();
-    madsim::runtime::Handle::current().kill(nodes[1].id());
+
+    faults.set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let writer = nodes[0]
+        .spawn(async move {
+            writer.commit_root(cladefs::Commit::Ordered, b"current").await.unwrap();
+            writer
+        })
+        .await
+        .unwrap();
+    let mut making = manager
+        .spawn(async move { connect(1).await.make_version(pin()).await.unwrap().into_inner() });
+    assert!(madsim::time::timeout(Duration::from_millis(200), &mut making).await.is_err());
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let made = making.await.unwrap();
+    assert_eq!(made.version, 0);
+    let uuid = made.uuid.unwrap();
     nodes[0]
         .spawn(async move {
             writer.free(extent).await.unwrap();
-            writer.commit(cladefs::Commit::Uploaded).await.unwrap();
+            writer.commit_root(cladefs::Commit::Uploaded, b"later").await.unwrap();
             writer.close();
         })
         .await
         .unwrap();
+    madsim::runtime::Handle::current().kill(nodes[0].id());
     madsim::time::sleep(Duration::from_secs(1200)).await;
     let own = ObjectBucket::new(objects, "");
     bucket_cell::collector::Collector::new().collect(&own, 1).await.unwrap();
@@ -316,6 +321,7 @@ async fn pinned_version_survives_its_creator() {
     assert!(matches!(head.made, bucket_cell::record::Made::Clone(origin) if origin.parent == cell));
     nodes[2]
         .spawn(async move {
+            assert_eq!(reader.root().await.unwrap(), b"current");
             assert_eq!(reader.read(extent, 0, 4096).await.unwrap(), block_of(1, 1));
             assert!(guest().await.open_at(cell, cladefs::VersionId::Pinned(id)).await.is_err());
             reader.close();
@@ -719,7 +725,7 @@ async fn read_only_sqlite_buggify_storm() {
             let mut client = connect(1).await;
             let version = client
                 .make_version(MakeVersionRequest {
-                    uploaded_cell: 0,
+                    pinned_cell: 0,
                     tenant: root.tenant,
                     cell: root.id,
                     keep_last: 0,

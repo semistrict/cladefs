@@ -32,56 +32,19 @@ fn bucket_error(err: bucket_cell::Error) -> CellError {
     }
 }
 
-/// Which state to name. Writer versions can use rolling retention. A pin
-/// taken from the bucket lives until an explicit drop.
-#[derive(Clone, Copy, Debug)]
-pub enum VersionSource {
-    Writer { keep_last: Option<u32> },
-    Uploaded,
-}
-
 impl Daemon {
-    pub async fn make_version(
-        self: &Arc<Self>,
-        cell: CellId,
-        source: VersionSource,
-    ) -> Result<VersionId, Errno> {
-        self.make_version_detailed(cell, source).await.map_err(|err| err.errno)
+    /// Cut the writer's current commit and wait for its durable UUID.
+    pub async fn make_version(self: &Arc<Self>, cell: CellId) -> Result<VersionId, Errno> {
+        self.make_version_detailed(cell).await.map_err(|err| err.errno)
     }
 
     pub(crate) async fn make_version_detailed(
         self: &Arc<Self>,
         cell: CellId,
-        source: VersionSource,
     ) -> Result<VersionId, CellError> {
-        if let VersionSource::Writer { keep_last } = source {
-            let path =
-                crate::cells::managed_cell_dir(self.disk_pool().ok_or(Errno::ENOTSUP)?, cell)
-                    .await?;
-            return crate::cells::make_version(self, path, keep_last).await.map(VersionId::Writer);
-        }
-        let bucket = daemon_bucket_on(self)?;
-        PinnedVersion::check_storage(&*bucket, cell).await.map_err(bucket_error)?;
-        let head = bucket_cell::states::trusted_waiting(&*bucket, cell)
-            .await
-            .map_err(bucket_error)?
-            .ok_or(Errno::ENOENT)?;
-        let kind = head.kind.unwrap_or(bucket_cell::cell::Kind::Disk);
-        let reader = Box::pin(cladefs_core::ReadOnlyCell::open(
-            self.host.clone(),
-            bucket,
-            cell,
-            kind,
-            None,
-            part_cache(self)?,
-        ))
-        .await
-        .map_err(|err| error_of(format_args!("opening {cell} to pin its latest upload"), err))?;
-        let result = reader.pin_version().await;
-        reader.close().await;
-        result
-            .map(|pin| VersionId::Pinned(pin.id))
-            .map_err(|err| error_of(format_args!("pinning the latest upload of {cell}"), err))
+        let path =
+            crate::cells::managed_cell_dir(self.disk_pool().ok_or(Errno::ENOTSUP)?, cell).await?;
+        crate::cells::make_pinned_version(self, path).await
     }
 
     pub async fn list_versions(
@@ -193,7 +156,7 @@ impl Daemon {
         cell: CellId,
         id: VersionId,
     ) -> Result<Arc<VersionReader>, Errno> {
-        self.versions.open(self, (cell, id), None).await.map_err(|e| e.errno)
+        Box::pin(self.versions.open(self, (cell, id), None)).await.map_err(|e| e.errno)
     }
 }
 type Slot = Arc<AsyncMutex<Weak<VersionReader>>>;

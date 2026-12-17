@@ -219,61 +219,7 @@ impl OpenCell {
             };
             host_cell::may_fork_into(self.cell(), uploader, cell.tenant)?;
             let keeping = opening.keeping.clone();
-            // Serialize scratch-version reservation and commit with `drop_versions` / `make_version`
-            // (`versions_ops.read`, matching `make_version`'s `versions_ops` -> `opening` lock
-            // order) and pin the scratch ID in `pending_drops.held` BEFORE `LocalCell` publishes
-            // the cut so neither a concurrent `MakeVersion(keep_last)` nor an explicit
-            // `DropVersions` can prune or race it during commit/upload (review 897 #5259/#5260,
-            // review 902 #5307/#5308).
-            let committed: Result<
-                Result<
-                    (u64, local_cell::upload::ScratchVersionHold),
-                    (Error, local_cell::upload::ScratchVersionHold),
-                >,
-                Error,
-            > = {
-                let _versions_ops = self.versions_ops.read(&self.halt).await?;
-                if quiescent {
-                    self.at_rest(&admitted, async {
-                        self.within_versions(None).await?;
-                        let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
-                        let scratch = uploader.hold_scratch_version(id).map_err(Error::from)?;
-                        match self.commit_version_with_id(&admitted, id, None, true).await {
-                            Ok(()) => Ok(Ok((id, scratch))),
-                            Err(err) if err.errno() == Some(Errno::EBUSY) => {
-                                scratch.discard_uncommitted();
-                                Err(err)
-                            }
-                            Err(err) => Ok(Err((err, scratch))),
-                        }
-                    })
-                    .await
-                } else {
-                    // Serialize scratch-version admission with `make_version` and quiescent forks
-                    // so writer forks cannot bypass `MAX_VERSIONS` (board 15830, review 460 #2932).
-                    let _opening = self.opening.write(&self.halt).await?;
-                    self.within_versions(None).await?;
-                    let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
-                    let scratch = uploader.hold_scratch_version(id).map_err(Error::from)?;
-                    match self.commit_version_with_id(&admitted, id, None, false).await {
-                        Ok(()) => Ok(Ok((id, scratch))),
-                        Err(err) => Ok(Err((err, scratch))),
-                    }
-                }
-            };
-            let (id, scratch) = match committed? {
-                Ok(committed) => committed,
-                Err((err, scratch)) => {
-                    if let Err(drop_err) = uploader.drop_held_scratch_version(scratch).await {
-                        log::error!(
-                            "cladefs: live fork of {:?} failed while committing scratch version, \
-                             undo drop failed: {drop_err}",
-                            self.cell(),
-                        );
-                    }
-                    return Err(err);
-                }
-            };
+            let (id, _, scratch) = self.scratch_version(&admitted, quiescent).await?;
             let uploaded = async {
                 self.make_uploaded().await?;
                 failpoint!("fork::uploaded");

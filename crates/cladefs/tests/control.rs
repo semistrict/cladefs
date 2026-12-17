@@ -463,10 +463,43 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
 
     // Host A's active writer was not fenced and can still commit and sync.
     let extent3 = cladefs::ExtentId { cell: cell.id, sequence: 3 };
-    vm_a_live
-        .write(extent3, 0, &[cladefs::VolatileSlice::from(&pattern(43)[..])])
-        .unwrap();
+    vm_a_live.write(extent3, 0, &[cladefs::VolatileSlice::from(&pattern(43)[..])]).unwrap();
+    // A pinned version must come from the writer and include a commit
+    // that has only been ordered. Neither a sync nor closing the VM should
+    // be necessary for the other host to read that exact state.
+    let pin = |host: &mut Daemon| {
+        host.runtime.block_on(host.client.make_version(MakeVersionRequest {
+            tenant: cell.tenant,
+            pinned_cell: cell.id,
+            ..Default::default()
+        }))
+    };
+    assert_eq!(failure(pin(&mut host_b)), (Code::NotFound, Errno::ENOENT));
+    assert_eq!(failure(pin(&mut host_a)), (Code::FailedPrecondition, Errno::EBUSY));
+    vm_a_live.commit_ordered(Some(b"current")).unwrap();
+    let made = pin(&mut host_a).unwrap().into_inner();
+    assert_eq!(made.version, 0);
+    let uuid = made.uuid.unwrap();
+    let id = bucket_cell::layout::parse_uuid_v7(&uuid).unwrap();
+    assert_eq!(host_b.list_versions(cell).unwrap(), listed, "temporary writer name leaked");
     vm_a_live.commit(Some(b"after-list")).unwrap();
+    let pinned = cladefs::DaemonConnection::connect(&host_b.vms)
+        .unwrap()
+        .open_at(cell, cladefs::VersionId::Pinned(id))
+        .unwrap();
+    assert_eq!(pinned.root().unwrap(), b"current");
+    host_b
+        .runtime
+        .block_on(host_b.client.drop_versions(DropVersionsRequest {
+            tenant: cell.tenant,
+            pinned: Some(drop_versions_request::Pinned { cell: cell.id, ids: vec![uuid] }),
+            ..Default::default()
+        }))
+        .unwrap();
+    let mut bytes = vec![0; pattern(43).len()];
+    pinned.read(extent3, 0, &mut [cladefs::VolatileSliceMut::from(&mut bytes[..])]).unwrap();
+    assert_eq!(bytes, pattern(43));
+    drop(pinned);
     drop(vm_a_live);
     host_a.wait_closed(cell);
     host_a.sync(cell).unwrap();

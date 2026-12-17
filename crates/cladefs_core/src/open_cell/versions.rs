@@ -158,13 +158,13 @@ impl OpenCell {
     /// cladefs: commits a version with a caller-chosen `id` (used by [`Self::fork_live_local`] so
     /// the scratch ID is pinned in `pending_drops.held` before `LocalCell` makes it listable;
     /// review 902 #5308).
-    pub(super) async fn commit_version_with_id(
+    async fn commit_version_with_id(
         &self,
         admitted: &Admitted<'_>,
         id: u64,
         keep_last: Option<u32>,
         quiescent: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
         let version = bucket_cell::layout::NewVersion { id, keep_last };
         admitted.local().commit_version(version, quiescent).await.map_err(|err| match err
@@ -172,8 +172,73 @@ impl OpenCell {
         ) {
             true => Error::new(anyhow::Error::new(Errno::EBUSY).context(err)),
             false => Error::new(err),
-        })?;
-        Ok(())
+        })
+    }
+
+    /// A live fork and a pinned version both take over protection of the
+    /// same kind of writer cut. Reserve its temporary ID before committing
+    /// so rolling retention and explicit drops cannot race the handoff.
+    pub(super) async fn scratch_version(
+        &self,
+        admitted: &Admitted<'_>,
+        quiescent: bool,
+    ) -> Result<(u64, u64, local_cell::upload::ScratchVersionHold), Error> {
+        let uploader = admitted.uploader().ok_or(Errno::ENOTSUP)?;
+        let committed = {
+            // Same lock order as make_version. Release both before upload.
+            let _versions_ops = self.versions_ops.read(&self.halt).await?;
+            let cut = async {
+                self.within_versions(None).await?;
+                let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
+                let scratch = uploader.hold_scratch_version(id).map_err(Error::from)?;
+                match self.commit_version_with_id(admitted, id, None, quiescent).await {
+                    Ok(commit) => Ok(Ok((id, commit, scratch))),
+                    Err(err) if err.errno() == Some(Errno::EBUSY) => {
+                        scratch.discard_uncommitted();
+                        Err(err)
+                    }
+                    Err(err) => Ok(Err((err, scratch))),
+                }
+            };
+            if quiescent {
+                self.at_rest(admitted, cut).await?
+            } else {
+                let _opening = self.opening.write(&self.halt).await?;
+                cut.await?
+            }
+        };
+        match committed {
+            Ok(cut) => Ok(cut),
+            Err((err, scratch)) => {
+                if let Err(undo) = uploader.drop_held_scratch_version(scratch).await {
+                    log::error!("cladefs: undoing failed version cut on {}: {undo}", self.cell());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Cut the writer's current state at rest. Wait for that exact commit,
+    /// even if the writer advances while its upload is in flight.
+    pub async fn make_pinned_version(&self) -> Result<bucket_cell::pinned::VersionId, Error> {
+        use bucket_cell::pinned::{PinnedVersion, VersionId};
+        let admitted = self.admit(Changing::Versions)?;
+        let uploader = admitted.uploader().ok_or(Errno::ENOTSUP)?;
+        let bucket = self.bucket().as_ref();
+        let parent = self.cell();
+        PinnedVersion::check_storage(bucket, parent).await.map_err(Error::new)?;
+        let (id, commit, scratch) = self.scratch_version(&admitted, true).await?;
+        self.uploaded(commit).await?;
+        let cut =
+            uploader.versions().uploaded.into_iter().find(|v| v.id == id).ok_or(Errno::ESTALE)?;
+        let pin = PinnedVersion::from_writer(
+            bucket,
+            parent,
+            cut,
+            uploader.drop_held_scratch_version(scratch),
+        )
+        .await?;
+        Ok(VersionId::Pinned(pin.id))
     }
 
     /// cladefs: the versions of the cell, oldest first: those its head names, uploaded,

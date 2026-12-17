@@ -774,6 +774,21 @@ pub(crate) async fn make_version(
     .await
 }
 
+/// Use the same active writer or exclusive opening as a numeric version.
+/// A host with only bucket access cannot establish the current commit.
+pub(crate) async fn make_pinned_version(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+) -> Result<VersionId, CellError> {
+    with_cell_detailed(daemon, &path, async |open_cell| {
+        open_cell
+            .make_pinned_version()
+            .await
+            .map_err(|err| error_of(format_args!("pinning a version of {}", path.display()), err))
+    })
+    .await
+}
+
 /// cladefs: the versions of the cell at `path` on `daemon` ([`OpenCell::versions`]).
 pub(crate) async fn versions(
     daemon: &Arc<Daemon>,

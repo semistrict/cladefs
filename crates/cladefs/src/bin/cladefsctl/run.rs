@@ -172,11 +172,11 @@ impl Command {
                 let made = call!(format!("forking cell {cell}"), fork_cell, request);
                 println!("{}", cladefs::CellId { tenant: made.tenant, id: made.cell });
             }
-            Self::Version { target: cell, uploaded } => {
+            Self::Version { target: cell } => {
                 let request = MakeVersionRequest {
                     tenant: cell.tenant,
-                    cell: if uploaded { 0 } else { cell.id },
-                    uploaded_cell: if uploaded { cell.id } else { 0 },
+                    cell: cell.id,
+                    pinned_cell: 0,
                     keep_last: 0,
                 };
                 let made = call!(format!("making a version of cell {cell}"), make_version, request);

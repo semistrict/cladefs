@@ -2560,20 +2560,24 @@ impl Cladefsd for Control {
         &self,
         request: Request<MakeVersionRequest>,
     ) -> Result<Response<MakeVersionResponse>, Status> {
-        let MakeVersionRequest { keep_last, tenant, cell, uploaded_cell } = request.into_inner();
-        let (cell, source) = match (cell, uploaded_cell, keep_last) {
-            (0, source, 0) => (source, crate::VersionSource::Uploaded),
-            (cell, 0, keep) => {
-                (cell, crate::VersionSource::Writer { keep_last: Some(keep).filter(|&k| k > 0) })
+        let MakeVersionRequest { keep_last, tenant, cell, pinned_cell } = request.into_inner();
+        let id = match (cell, pinned_cell, keep_last) {
+            (0, source, 0) if source != 0 => self
+                .daemon
+                .make_version_detailed(cell_id(tenant, source)?)
+                .await
+                .map_err(cell_status)?,
+            (source, 0, keep) if source != 0 => {
+                let (_, path) = self.resolve_cell(tenant, source).await?;
+                VersionId::Writer(
+                    cells::make_version(&self.daemon, path, Some(keep).filter(|&k| k > 0))
+                        .await
+                        .map_err(cell_status)?,
+                )
             }
             _ => return Err(status(Errno::EINVAL)),
         };
-        let (version, uuid) = self
-            .daemon
-            .make_version_detailed(cell_id(tenant, cell)?, source)
-            .await
-            .map_err(cell_status)?
-            .wire();
+        let (version, uuid) = id.wire();
         Ok(Response::new(MakeVersionResponse { version, uuid }))
     }
 

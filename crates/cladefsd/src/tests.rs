@@ -1019,7 +1019,7 @@ mod surfaces;
 
 mod vsock;
 
-/// Two UUIDs at one cut are independent. Neither an open reader nor a
+/// Two writer cuts of the same contents are independent. Neither an open reader nor a
 /// completed child's lifetime depends on the name after admission.
 #[test]
 fn pinned_versions_survive_overwrite_delete_and_collection() {
@@ -1037,17 +1037,27 @@ fn pinned_versions_survive_overwrite_delete_and_collection() {
     let extent = ExtentId { cell: cell.id, sequence: 1 };
     let data = pattern(42, BLOCK);
     write(&client, extent, 0, &data).unwrap();
-    client.commit(None).unwrap();
+    let busy = control(Box::pin(cells::make_pinned_version(daemon, path.clone())));
+    assert!(matches!(busy, Err(e) if e.errno == Errno::EBUSY));
+    client.commit_ordered(None).unwrap();
+    let id = control(Box::pin(cells::make_pinned_version(daemon, path.clone()))).unwrap();
+    let other = control(Box::pin(cells::make_pinned_version(daemon, path.clone()))).unwrap();
+    assert_ne!(id, other);
+    // The application holds the writer open. The version must already be
+    // readable without sync, a numeric alias, or a writer close.
+    let snapshot = daemon.block_on(daemon.open_at(cell, id)).unwrap();
+    let mut observed = vec![0; BLOCK];
+    daemon.block_on(snapshot.read_uncached(extent, 0, &mut observed)).unwrap();
+    assert_eq!(observed, data);
+    drop(snapshot);
     drop(client);
     served.join().unwrap();
 
-    daemon.block_on(async {
+    daemon.block_on(Box::pin(async {
         let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-        let version = cells::make_version(daemon, path.clone(), None).await.unwrap();
+        let version = cells::make_version(daemon, path.clone(), Some(1)).await.unwrap();
         drop(cells::pin_version(daemon, (cell, version)).await.unwrap());
-        let id = daemon.make_version(cell, crate::VersionSource::Uploaded).await.unwrap();
-        let other = daemon.make_version(cell, crate::VersionSource::Uploaded).await.unwrap();
-        assert_ne!(id, other);
+        assert_eq!(cells::versions(daemon, path.clone()).await.unwrap().len(), 1);
         let mut names = [id, other];
         names.sort();
         let pins = || async {
@@ -1094,7 +1104,12 @@ fn pinned_versions_survive_overwrite_delete_and_collection() {
         daemon.drop_versions(cell, vec![id]).await.unwrap();
         assert!(matches!(daemon.open_at(cell, id).await, Err(Errno::ENOENT)));
         assert_eq!(pins().await, [other]);
-        assert_eq!(daemon.open_at(cell, other).await.unwrap().origin(), reader.origin());
+        let second = daemon.open_at(cell, other).await.unwrap();
+        assert_ne!(second.origin(), reader.origin());
+        let mut same = vec![0; BLOCK];
+        second.read_uncached(extent, 0, &mut same).await.unwrap();
+        assert_eq!(same, data);
+        drop(second);
         daemon.drop_versions(cell, vec![id, other]).await.unwrap();
         bucket_cell::collector::collect_cell(&*bucket, cell, 78).await.unwrap();
         let mut got = vec![0; BLOCK];
@@ -1109,7 +1124,7 @@ fn pinned_versions_survive_overwrite_delete_and_collection() {
         assert_eq!(read(&copy, extent, 0, BLOCK).unwrap(), data);
         drop(copy);
         served.join().unwrap();
-    });
+    }));
 }
 
 /// A VM still holds the shared reader after the writer and mount disappear.

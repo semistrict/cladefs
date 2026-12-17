@@ -159,23 +159,30 @@ impl PinnedVersion {
         Ok(gated)
     }
 
-    /// Transfer protection from a live reader. A delayed keeper PUT can
-    /// finish after its lease expires. Only a successful check after the PUT
-    /// can expose the UUID, and only while GC has not fenced this attempt.
+    /// Stage the keeper before handing off the writer's version. The
+    /// handoff verifies the exact cut and removes the temporary name.
+    /// An interrupted attempt stays invisible and can be fenced by GC.
     #[cfg(feature = "full")]
-    pub async fn publish<E>(
+    pub async fn from_writer<E: From<Error>>(
         bucket: &impl Bucket,
-        origin: Origin,
-        check_live: impl FnOnce() -> Result<(), E>,
-        map_error: impl Fn(Error) -> E,
+        parent: CellId,
+        cut: layout::Version,
+        release: impl Future<Output = Result<(), E>>,
     ) -> Result<Self, E> {
-        let pin = Self::stage(bucket, origin).await.map_err(&map_error)?;
-        check_live()?;
-        pin.commit(bucket).await.map_err(map_error)?;
+        let origin = Origin { parent, at: cut.at, epoch: cut.epoch };
+        let pin = Self::stage(bucket, origin).await?;
+        // Another writer may have taken the cell during upload. Only a
+        // trusted head read after staging proves this exact cut survived.
+        let head = crate::states::trusted_waiting(bucket, parent).await?.ok_or(Error::Stale)?;
+        if head.deleted() || head.shredded || head.version(cut.id) != Some(&cut) {
+            return Err(Error::Stale.into());
+        }
+        release.await?;
+        pin.commit(bucket).await?;
         Ok(pin)
     }
 
-    /// The caller holds an admitted reader for this origin through publication.
+    /// The writer protects this origin until the keeper is durable.
     #[cfg(feature = "full")]
     pub(crate) async fn stage(bucket: &impl Bucket, origin: Origin) -> Result<Self, Error> {
         let storage = Self::check_storage(bucket, origin.parent).await?;
@@ -191,7 +198,7 @@ impl PinnedVersion {
         }
     }
 
-    /// Once the keeper is durable, recheck the reader lease before deciding.
+    /// Publish only after the handoff from the writer.
     /// A collector may already have fenced a stalled creator with an empty object.
     #[cfg(feature = "full")]
     pub(crate) async fn commit(self, bucket: &impl Bucket) -> Result<(), Error> {

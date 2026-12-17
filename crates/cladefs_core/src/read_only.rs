@@ -208,8 +208,6 @@ impl BucketSnapshot {
 
 /// Active GC pin lifecycle owned by a [`ReadOnlyCell`].
 struct PinKeeper {
-    origin: Option<bucket_cell::layout::Origin>,
-    bucket: Arc<RoutedBucket>,
     key: String,
     stop: Arc<Notify>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -221,11 +219,9 @@ impl PinKeeper {
         runtime: &tokio::runtime::Handle,
         bucket: Arc<RoutedBucket>,
         mut pin: ReaderPin,
-        origin: Option<bucket_cell::layout::Origin>,
         snapshot: Arc<BucketSnapshot>,
     ) -> Self {
         let key = pin.key().to_owned();
-        let source = bucket.clone();
         let stop = Arc::new(Notify::new());
         let stop_rx = Arc::clone(&stop);
         let incarnation = node_local::Incarnation::now();
@@ -334,7 +330,7 @@ impl PinKeeper {
                 );
             }
         });
-        Self { origin, bucket: source, key, stop, task: Some(task), incarnation }
+        Self { key, stop, task: Some(task), incarnation }
     }
 
     async fn close(mut self) {
@@ -908,10 +904,6 @@ impl ReadOnlyCell {
                 None => (None, None),
             };
 
-            let origin = recovered.end().checked_sub(1).and_then(|at| {
-                let epoch = recovered.head.as_ref()?.epoch_of(at)?;
-                Some(bucket_cell::layout::Origin { parent: cell, at, epoch })
-            });
             let used: u64 = recovered.state.extents.values().map(|loc| loc.len).sum();
             let min_cap = crate::pages::page_size().max(u64::from(crate::OpenCell::BLOCK_SIZE));
             let capacity = recovered.state.capacity.unwrap_or(used).max(used).max(min_cap);
@@ -923,13 +915,7 @@ impl ReadOnlyCell {
                 pin_lost: AtomicBool::new(false),
             });
             let pin_keeper = pin.map(|p| {
-                PinKeeper::start(
-                    &runtime.handle,
-                    Arc::clone(&bucket),
-                    p,
-                    origin,
-                    Arc::clone(&snapshot),
-                )
+                PinKeeper::start(&runtime.handle, Arc::clone(&bucket), p, Arc::clone(&snapshot))
             });
             bucket_cell::buggify::probe("read_only_opened");
 
@@ -965,21 +951,6 @@ impl ReadOnlyCell {
 
     pub fn kind(&self) -> Kind {
         self.kind
-    }
-
-    /// Keep this exact uploaded state until its UUID is explicitly deleted.
-    /// Only a cut of this cell can become the origin of another fork.
-    pub async fn pin_version(&self) -> Result<bucket_cell::pinned::PinnedVersion, Error> {
-        self.check_live()?;
-        let keeper = self.pin.as_ref().ok_or(Errno::ENODATA)?;
-        let origin = keeper.origin.ok_or(Errno::ENODATA)?;
-        bucket_cell::pinned::PinnedVersion::publish(
-            &*keeper.bucket,
-            origin,
-            || self.check_live().map_err(Error::from),
-            bucket_err,
-        )
-        .await
     }
 
     pub fn pin_key(&self) -> Option<&str> {

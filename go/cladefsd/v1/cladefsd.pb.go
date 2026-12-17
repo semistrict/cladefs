@@ -15,8 +15,8 @@
 // VM may as well be of one tenant, or of none, on the daemon's own VM socket. Grants are not kept
 // across restarts of the daemon: the caller grants again.
 //
-// A version is a named state of a cell, made by its writer as one local commit (MakeVersion) and
-// uploaded behind. Forks are made of versions, on any number of hosts at once, each making only
+// A version is a named state of a cell, cut by its writer at the current commit (MakeVersion).
+// A pinned version waits for upload before it returns. Forks are made of versions, on any number of hosts at once, each making only
 // its child's record, so that a restore on one host changes nothing another sees.
 //
 // A VM snapshot makes a version of each of the VM's cells, which its file names by tenant, cell
@@ -4398,9 +4398,10 @@ func (x *PinnedVersion) GetId() string {
 // Makes a version of a cell.
 type MakeVersionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Instead of cell, set uploaded_cell to pin its latest complete upload on any host.
-	// Requires storage v10, cell = 0 and keep_last = 0. Only an explicit drop removes it.
-	UploadedCell uint64 `protobuf:"varint,6,opt,name=uploaded_cell,json=uploadedCell,proto3" json:"uploaded_cell,omitempty"`
+	// For a UUIDv7, set pinned_cell to the source cell on the writer and
+	// leave cell and keep_last zero. Requires storage v10. The pin remains
+	// until explicitly dropped. Older servers reject the zero cell.
+	PinnedCell uint64 `protobuf:"varint,7,opt,name=pinned_cell,json=pinnedCell,proto3" json:"pinned_cell,omitempty"`
 	// If not 0, how many versions of the cell to keep, this one the newest: the rest are dropped
 	// once the head names it.
 	KeepLast uint32 `protobuf:"varint,2,opt,name=keep_last,json=keepLast,proto3" json:"keep_last,omitempty"`
@@ -4442,9 +4443,9 @@ func (*MakeVersionRequest) Descriptor() ([]byte, []int) {
 	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{60}
 }
 
-func (x *MakeVersionRequest) GetUploadedCell() uint64 {
+func (x *MakeVersionRequest) GetPinnedCell() uint64 {
 	if x != nil {
-		return x.UploadedCell
+		return x.PinnedCell
 	}
 	return 0
 }
@@ -9292,12 +9293,13 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x11PlaceCellResponse\"3\n" +
 	"\rPinnedVersion\x12\x12\n" +
 	"\x04cell\x18\x01 \x01(\x04R\x04cell\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\tR\x02id\"\x8e\x01\n" +
-	"\x12MakeVersionRequest\x12#\n" +
-	"\ruploaded_cell\x18\x06 \x01(\x04R\fuploadedCell\x12\x1b\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\"\x9f\x01\n" +
+	"\x12MakeVersionRequest\x12\x1f\n" +
+	"\vpinned_cell\x18\a \x01(\x04R\n" +
+	"pinnedCell\x12\x1b\n" +
 	"\tkeep_last\x18\x02 \x01(\rR\bkeepLast\x12\x16\n" +
 	"\x06tenant\x18\x04 \x01(\x04R\x06tenant\x12\x12\n" +
-	"\x04cell\x18\x05 \x01(\x04R\x04cellJ\x04\b\x01\x10\x02J\x04\b\x03\x10\x04\"Q\n" +
+	"\x04cell\x18\x05 \x01(\x04R\x04cellJ\x04\b\x01\x10\x02J\x04\b\x03\x10\x04J\x04\b\x06\x10\aR\ruploaded_cell\"Q\n" +
 	"\x13MakeVersionResponse\x12\x17\n" +
 	"\x04uuid\x18\x02 \x01(\tH\x00R\x04uuid\x88\x01\x01\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\x04R\aversionB\a\n" +

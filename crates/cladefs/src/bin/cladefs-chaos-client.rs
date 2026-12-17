@@ -1383,7 +1383,7 @@ mod linux_main {
             Ok(c) => c,
             Err(e) => return transient_reply(e),
         };
-        let grpc_req = proto::MakeVersionRequest { uploaded_cell: 0, keep_last, tenant, cell };
+        let grpc_req = proto::MakeVersionRequest { pinned_cell: 0, keep_last, tenant, cell };
         match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, client.make_version(grpc_req)).await {
             Ok(Ok(resp)) => {
                 let v = resp.into_inner().version;

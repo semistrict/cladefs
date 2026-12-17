@@ -182,7 +182,7 @@ fn usage() -> anyhow::Error {
      cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
      cladefsctl fork [--tenant TENANT] TENANT/CELL | \
      cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
-     cladefsctl version [--uploaded] TENANT/CELL | cladefsctl versions TENANT/CELL | \
+     cladefsctl version TENANT/CELL | cladefsctl versions TENANT/CELL | \
      cladefsctl drop-versions TENANT/CELL VERSION... | \
      cladefsctl share TENANT/CELL VERSION | cladefsctl unshare TENANT/CELL VERSION | \
      cladefsctl delete TENANT/CELL | cladefsctl drop TENANT/CELL | \
@@ -283,7 +283,6 @@ pub(super) enum Command {
     /// cladefs: a version made (doc-20).
     Version {
         target: cladefs::CellId,
-        uploaded: bool,
     },
     Versions {
         target: cladefs::CellId,
@@ -711,10 +710,7 @@ impl Command {
                 Self::Fork { src: parse_cell(src)?, target_tenant: Some(tenant(t)?) }
             }
             ["fork", src] => Self::Fork { src: parse_cell(src)?, target_tenant: None },
-            ["version", cell] => Self::Version { target: target(cell)?, uploaded: false },
-            ["version", "--uploaded", cell] => {
-                Self::Version { target: target(cell)?, uploaded: true }
-            }
+            ["version", cell] => Self::Version { target: target(cell)? },
             ["versions", cell] => Self::Versions { target: target(cell)? },
             ["drop-versions", cell, ref ids @ ..] if !ids.is_empty() => Self::DropVersions {
                 target: target(cell)?,

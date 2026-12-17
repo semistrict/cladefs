@@ -343,6 +343,20 @@ impl EmbeddedCell {
         cladefs_fs::OpenCellDevice::holding_cached(self.open_cell().clone(), self.clone())
     }
 
+    /// Cut a pinned version on the embedded writer and wait for upload.
+    pub async fn make_pinned_version(
+        &self,
+    ) -> Result<cladefs_core::CellVersion<bucket_cell::pinned::VersionId>, Errno> {
+        let open_cell = self.open_cell().clone();
+        let id = open_cell.cell();
+        let version = self
+            .daemon
+            .run(async move { open_cell.make_pinned_version().await })
+            .await
+            .map_err(|err| err.errno().unwrap_or(Errno::EIO))?;
+        Ok(cladefs_core::CellVersion { tenant: id.tenant, cell: id.id, version })
+    }
+
     /// Makes an immutable version of this embedded cell ([`OpenCell::make_version`]), returning
     /// its [`cladefs_core::CellVersion`] for forking.
     pub async fn make_version(

@@ -632,14 +632,15 @@ fn pinned_version_upgrade_and_reader_deadlines() {
         assert_eq!(PinnedVersion::list(&current, PARENT).await.unwrap(), [permanent]);
         permanent.delete(&current).await.unwrap();
         assert!(matches!(permanent.commit(&current).await, Err(crate::Error::Deleted)));
-        let expired = PinnedVersion::publish(
+        // The former writer no longer has a name covering this origin.
+        let stale = PinnedVersion::from_writer(
             &current,
-            origin,
-            || Err(crate::Error::Stale),
-            std::convert::identity,
+            PARENT,
+            layout::Version { id: 1, at: origin.at, epoch: origin.epoch, shared: false },
+            async { Ok::<_, crate::Error>(()) },
         )
         .await;
-        assert!(matches!(expired, Err(crate::Error::Stale)));
+        assert!(matches!(stale, Err(crate::Error::Stale)));
         let orphan = PinnedVersion::stage(&current, origin).await.unwrap();
         assert!(orphan.retire_if_unpublished(&current).await.unwrap());
         assert!(matches!(orphan.commit(&current).await, Err(crate::Error::Deleted)));

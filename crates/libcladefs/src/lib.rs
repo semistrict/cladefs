@@ -55,7 +55,6 @@ pub use cladefs_core::{CellId, CellVersion, Errno, Error, Result};
 #[cfg(unix)]
 pub use cladefs_wire::memory_backend::{PersistedMemory, PersistedMemoryError};
 pub use cladefs_wire::{CellClient, DaemonConnection};
-pub use cladefsd::VersionSource;
 pub use cladefsd::control::unix_channel;
 pub use cladefsd::embedded::{EmbeddedCell, Kind};
 pub use cladefsd::external::{ExternalDaemon, ExternalHealthWatch, ExternalVmSocketGuard};
@@ -291,14 +290,11 @@ impl Daemon {
         self.connect()?.open_cell(cell)
     }
 
-    /// Name either a writer commit or the latest complete upload.
-    pub async fn make_version(
-        &self,
-        cell: CellId,
-        source: VersionSource,
-    ) -> Result<VersionId, Error> {
+    /// Pin the current commit on the writer. Returns a UUIDv7 only after
+    /// that commit is durable in the bucket. Uncommitted changes block the cut.
+    pub async fn make_version(&self, cell: CellId) -> Result<VersionId, Error> {
         let daemon = self.daemon.clone();
-        Ok(self.daemon.run(async move { daemon.make_version(cell, source).await }).await?)
+        Ok(self.daemon.run(async move { daemon.make_version(cell).await }).await?)
     }
 
     /// List writer versions and pinned versions of this cell.

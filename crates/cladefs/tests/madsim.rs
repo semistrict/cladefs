@@ -348,7 +348,7 @@ async fn forks_made_on_their_hosts_reach_the_bucket_made_first() {
                 return;
             }
             let versioning =
-                MakeVersionRequest { uploaded_cell: 0, tenant: 0, cell: base, keep_last: 0 };
+                MakeVersionRequest { pinned_cell: 0, tenant: 0, cell: base, keep_last: 0 };
             let Ok(version) = daemon.make_version(versioning).await else { return };
             let version = version.into_inner().version;
             if daemon.sync_cell(SyncCellRequest { tenant: 0, cell: base }).await.is_err() {
@@ -491,7 +491,7 @@ async fn boot_within_budgets(level: budgets::Level) {
         // The base, made long before the boots of its forks: versioned, uploaded, shared.
         let base = daemon.create_cell(making(CellKind::Disk, None)).await.unwrap().into_inner();
         let (tenant, cell) = (base.tenant, base.cell);
-        let versioning = MakeVersionRequest { uploaded_cell: 0, tenant, cell, keep_last: 0 };
+        let versioning = MakeVersionRequest { pinned_cell: 0, tenant, cell, keep_last: 0 };
         let version = daemon.make_version(versioning).await.unwrap().into_inner().version;
         daemon.sync_cell(SyncCellRequest { tenant, cell }).await.unwrap();
         let sharing = ShareVersionRequest { tenant, cell, version, shared: true };

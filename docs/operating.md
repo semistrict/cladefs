@@ -808,19 +808,18 @@ pair `PUT /cladefs/{id}` (`"disk": true`, **no `dax_window_size`** — legacy PC
 
 #### Create and use a version
 
-Use `cladefsctl version TENANT/CELL` on the writer for a local commit. It returns
-a hexadecimal ID. Run `cladefsctl sync TENANT/CELL` before relying on it from another host.
+Ask the writer for a version. It captures the current committed state, including
+commits waiting for upload. If there are uncommitted changes, commit them first
+or the request fails with `EBUSY`. A host with only bucket access cannot create a version.
 
-With storage v10, `--uploaded` names the latest complete upload from any host.
-The writer can stay active. Local changes waiting for upload are excluded.
-There must be at least one uploaded segment of the cell's own (`ENODATA` otherwise).
+On storage v10, call `make_version(cell)` on the Rust daemon client or send
+`MakeVersion` with `tenant` and `pinned_cell`, leaving `cell` and `keep_last` zero.
+The call waits for the exact commit to reach the bucket and returns its UUIDv7.
+Writes committed after the cut belong to later versions, even during a slow upload.
 
-```sh
-id=$(cladefsctl version --uploaded "$cell")
-cladefsctl versions "$cell"
-cladefsctl fork-version "$cell" "$id"
-cladefsctl drop-versions "$cell" "$id"
-```
+The existing numeric `MakeVersion` request with `cell` and the
+`cladefsctl version TENANT/CELL` command return after the same writer cut is
+durable locally. Use `SyncCell` before relying on a numeric version from another host.
 
 The UUIDv7 names a pinned version. It survives deletion of the source cell, reader
 crashes and the writer's `keep_last` policy. Drop it explicitly to release storage.
@@ -829,10 +828,9 @@ restore the UUID. Existing readers and completed forks retain their own referenc
 A fork from a UUID waits for its own reference before returning, so you can drop
 the UUID as soon as the fork succeeds. These forks keep the reference in the
 source bucket even when a mirror exists.
-Only the source tenant can use a pinned version. Sharing requires a writer version.
+Only the source tenant can use a pinned version. Sharing requires a numeric version.
 
-`MakeVersion` takes `uploaded_cell` in place of `cell` for this mode. Set
-`ListVersions.include_pinned` to see both kinds. Pass the UUID and cell together
+Set `ListVersions.include_pinned` to see both kinds. Pass the UUID and cell together
 in `pinned_version` for fork, warm, disk mount, VM grants and 9P or NFS exports,
 leaving the old cell and version fields zero. `DropVersions.pinned` takes the cell
 and UUIDs. The Rust client accepts either ID through `VersionId` and `open_at`.

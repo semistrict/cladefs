@@ -285,11 +285,11 @@ A cell's contents as an array of logical blocks backed by extents (`block_device
 _Avoid_: file set (retired 2026-11-21, board 5790), volume
 
 **Version**:
-A named, read-only state of a bucket-backed cell. The writer can name a local commit with a random 64-bit ID, then upload it for other hosts to use. Any host can also name the latest complete upload as a pinned version. Both use the same version operations.
+A named, read-only state of a bucket-backed cell. Only its writer cuts a version, at the current commit. Numeric versions used by VM snapshots can upload asynchronously. A pinned version waits for its commit to reach the bucket.
 _Avoid_: checkpoint (recovery's)
 
 **Pinned version**:
-A version named by a UUIDv7 on any host, kept by an independent bucket reference until explicitly dropped. It survives the writer's retention window and cell deletion. It is private to the cell's tenant.
+A version the writer names with a UUIDv7 and any host can open. Its bucket reference lasts until explicitly dropped. It survives the writer's retention window and cell deletion. It is private to the cell's tenant.
 _Avoid_: checkpoint (recovery's), reader pin (renewable and expiring)
 
 **Version reader** ([board 17046](docs/design/version-readers.md)):

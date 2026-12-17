@@ -176,12 +176,8 @@ impl Daemon {
 
     /// Makes a version of `from` (`MakeVersion`), and returns it.
     pub fn version(&mut self, from: CellId) -> Result<cladefs::CellVersion, tonic::Status> {
-        let request = MakeVersionRequest {
-            uploaded_cell: 0,
-            tenant: from.tenant,
-            cell: from.id,
-            keep_last: 0,
-        };
+        let request =
+            MakeVersionRequest { pinned_cell: 0, tenant: from.tenant, cell: from.id, keep_last: 0 };
         let version = self.runtime.block_on(self.client.make_version(request))?.into_inner();
         Ok(cladefs::CellVersion { tenant: from.tenant, cell: from.id, version: version.version })
     }

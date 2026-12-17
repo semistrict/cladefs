@@ -163,7 +163,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 crate::dax_oracle::assert_clean_disk_dax(&src, cell, "before MakeVersion")?;
                 let made = ctrl.call(async |c| {
                     c.make_version(MakeVersionRequest {
-                        uploaded_cell: 0,
+                        pinned_cell: 0,
                         tenant: cell.tenant,
                         cell: cell.id,
                         keep_last: 0,

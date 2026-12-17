@@ -15,8 +15,8 @@
 // VM may as well be of one tenant, or of none, on the daemon's own VM socket. Grants are not kept
 // across restarts of the daemon: the caller grants again.
 //
-// A version is a named state of a cell, made by its writer as one local commit (MakeVersion) and
-// uploaded behind. Forks are made of versions, on any number of hosts at once, each making only
+// A version is a named state of a cell, cut by its writer at the current commit (MakeVersion).
+// A pinned version waits for upload before it returns. Forks are made of versions, on any number of hosts at once, each making only
 // its child's record, so that a restore on one host changes nothing another sees.
 //
 // A VM snapshot makes a version of each of the VM's cells, which its file names by tenant, cell
@@ -216,11 +216,9 @@ type CladefsdClient interface {
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
 	MakePublic(ctx context.Context, in *MakePublicRequest, opts ...grpc.CallOption) (*MakePublicResponse, error)
-	// Makes a version of a cell: a name for its state as of its last commit, with nothing
-	// open on it (FAILED_PRECONDITION, EBUSY, otherwise), as with its guest's filesystem frozen. It
-	// is one commit on this host, durable once this returns, and asks nothing of the daemon's
-	// bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
-	// version on any host (ForkCell's `version`, a VM snapshot's restores).
+	// Cut the current commit on the writer. Uncommitted changes fail with
+	// FAILED_PRECONDITION (EBUSY). A pinned version waits for that exact cut
+	// to reach the bucket. Legacy numeric versions upload asynchronously.
 	MakeVersion(ctx context.Context, in *MakeVersionRequest, opts ...grpc.CallOption) (*MakeVersionResponse, error)
 	// Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
 	// those its head names followed by those made here not yet uploaded. When this host has no local
@@ -1158,11 +1156,9 @@ type CladefsdServer interface {
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
 	MakePublic(context.Context, *MakePublicRequest) (*MakePublicResponse, error)
-	// Makes a version of a cell: a name for its state as of its last commit, with nothing
-	// open on it (FAILED_PRECONDITION, EBUSY, otherwise), as with its guest's filesystem frozen. It
-	// is one commit on this host, durable once this returns, and asks nothing of the daemon's
-	// bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
-	// version on any host (ForkCell's `version`, a VM snapshot's restores).
+	// Cut the current commit on the writer. Uncommitted changes fail with
+	// FAILED_PRECONDITION (EBUSY). A pinned version waits for that exact cut
+	// to reach the bucket. Legacy numeric versions upload asynchronously.
 	MakeVersion(context.Context, *MakeVersionRequest) (*MakeVersionResponse, error)
 	// Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
 	// those its head names followed by those made here not yet uploaded. When this host has no local
