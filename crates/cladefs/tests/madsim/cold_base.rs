@@ -2085,9 +2085,7 @@ async fn named_reader_recovers_after_disk_order_changes() {
             .get(&old)
             .is_some_and(|h| h.decommissioned && h.references == 0)
         {
-            assert!(
-                bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty()
-            );
+            assert!(bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty());
             return;
         }
         madsim::time::sleep(Duration::from_millis(250)).await;

@@ -1675,8 +1675,8 @@ pub use full_ops::{
     decommission, delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references,
     fork_claimed, fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version,
     fork_version_keyed, fork_version_keyed_with, has_ephemeral_reference, place_token,
-    promote_ephemeral, raise_token, refer_ephemeral, resume_claimed,
-    transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
+    promote_ephemeral, raise_token, refer_ephemeral, resume_claimed, transfer_promotion,
+    unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

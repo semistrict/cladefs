@@ -456,7 +456,10 @@ mod tests {
         fn head(&self, key: &str) -> impl Future<Output = Result<Meta, BucketError>> + Send {
             self.inner.head(key)
         }
-        fn list(&self, prefix: &str) -> impl Future<Output = Result<Vec<Meta>, BucketError>> + Send {
+        fn list(
+            &self,
+            prefix: &str,
+        ) -> impl Future<Output = Result<Vec<Meta>, BucketError>> + Send {
             self.inner.list(prefix)
         }
         async fn list_delimited(
@@ -499,9 +502,8 @@ mod tests {
         frees: Vec<ExtentId>,
     ) -> u64 {
         let batch = SegmentBuilder::from(Commit { extents, frees, ..Commit::default() });
-        let framed = batch
-            .close(&mut writer.chain())
-            .frame_as(writer.keys().encrypting(), writer.framing());
+        let framed =
+            batch.close(&mut writer.chain()).frame_as(writer.keys().encrypting(), writer.framing());
         let at = writer.add_segment(framed).unwrap();
         writer.upload(at).await.unwrap();
         writer.acknowledge().await.unwrap();

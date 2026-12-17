@@ -99,9 +99,7 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
             let reader = match daemon.open_version_reader(cell, version).await {
                 Ok(reader) => reader,
                 Err(errno) => {
-                    log::info!(
-                        "cleanup: version reader for {cell} v{version} refused: {errno:?}"
-                    );
+                    log::info!("cleanup: version reader for {cell} v{version} refused: {errno:?}");
                     return;
                 }
             };
@@ -161,8 +159,7 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
             let sqlite_cell = CellId { tenant: made.tenant, id: made.cell };
 
             // Writer writes 3 blocks and commits Uploaded.
-            let Some(writer_node) =
-                madsim::runtime::Handle::current().get_node(writer_node_id)
+            let Some(writer_node) = madsim::runtime::Handle::current().get_node(writer_node_id)
             else {
                 return;
             };
@@ -221,8 +218,7 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
 
             // Writer frees the pinned blocks and commits new ones so checkpoint rounds + inline
             // cleanup run while the read-only open holds its `ReaderPin`.
-            let Some(writer_node) =
-                madsim::runtime::Handle::current().get_node(writer_node_id)
+            let Some(writer_node) = madsim::runtime::Handle::current().get_node(writer_node_id)
             else {
                 return;
             };
@@ -351,10 +347,9 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         .spawn(async move {
             let daemon = current_daemon().ok_or_else(|| "host 1 has no daemon".to_owned())?;
             for (version, before) in versions {
-                let reader = daemon
-                    .open_version_reader(cell, version)
-                    .await
-                    .map_err(|errno| format!("healed version reader {cell} v{version}: {errno:?}"))?;
+                let reader = daemon.open_version_reader(cell, version).await.map_err(|errno| {
+                    format!("healed version reader {cell} v{version}: {errno:?}")
+                })?;
                 for (sequence, expected) in &before {
                     let extent = cladefs::ExtentId { cell: cell.id, sequence: *sequence };
                     let mut buf = vec![0u8; expected.len()];
@@ -462,11 +457,8 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
     madsim::time::sleep(Duration::from_millis(500)).await;
 
     // Record epoch 1's state keys before takeover.
-    let epoch1_states: Vec<String> = bucket_cell::testing::states(&*bucket, cell)
-        .await
-        .into_iter()
-        .map(|m| m.key)
-        .collect();
+    let epoch1_states: Vec<String> =
+        bucket_cell::testing::states(&*bucket, cell).await.into_iter().map(|m| m.key).collect();
     assert!(!epoch1_states.is_empty(), "epoch 1 must have written at least one state");
 
     // Host 2 takes over the cell (token 2), writes anchor 2, churns & frees so its first state
@@ -509,7 +501,8 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
                 "host 2 inline cleanup must delete predecessor leftovers & dead data: {stats:?}"
             );
             // Verify both anchors read back byte-for-byte on host 2.
-            let got1 = g.read(cladefs::ExtentId { cell: cell_id, sequence: 1 }, 0, 4096).await.unwrap();
+            let got1 =
+                g.read(cladefs::ExtentId { cell: cell_id, sequence: 1 }, 0, 4096).await.unwrap();
             assert_eq!(got1, anchor1);
             let got2 = g.read(a2, 0, 4096).await.unwrap();
             assert_eq!(got2, anchor2_clone);
@@ -522,11 +515,8 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
 
     // Verify epoch 1's superseded state keys were cleared by host 2's take-leftovers cleanup
     // with zero collector passes.
-    let remaining_states: Vec<String> = bucket_cell::testing::states(&*bucket, cell)
-        .await
-        .into_iter()
-        .map(|m| m.key)
-        .collect();
+    let remaining_states: Vec<String> =
+        bucket_cell::testing::states(&*bucket, cell).await.into_iter().map(|m| m.key).collect();
     for old_state in &epoch1_states {
         assert!(
             !remaining_states.contains(old_state),

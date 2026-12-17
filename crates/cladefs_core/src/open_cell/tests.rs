@@ -369,12 +369,8 @@ async fn create_at_version_holds_keeper_against_drop_and_gc() {
 
     let ver_path = dir.path().join("version");
     let vid = base.uploaded_version_at(&ver_path).await.unwrap();
-    let version = Opening::here(ArenaChoice::BypassCache)
-        .unwrap()
-        .for_host()
-        .open(&ver_path)
-        .await
-        .unwrap();
+    let version =
+        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&ver_path).await.unwrap();
     assert_eq!(read(&version, extent, 0, BLOCK).await.unwrap(), bytes);
 
     // Drop the version, free its extent, checkpoint past it, and run a collector pass while

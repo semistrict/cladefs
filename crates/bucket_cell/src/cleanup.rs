@@ -368,7 +368,10 @@ mod tests {
         };
         let parsed = parse_refs_listing(CELL, &listing);
         assert_eq!(parsed.ats, BTreeSet::from([0]));
-        assert_eq!(parsed.unrecognized.as_deref(), Some(format!("{refs}unknown-direct-key").as_str()));
+        assert_eq!(
+            parsed.unrecognized.as_deref(),
+            Some(format!("{refs}unknown-direct-key").as_str())
+        );
 
         // Malformed `<at>` prefix (not padded base32, base32 overflow, or wrong cell).
         for bad in [
@@ -494,12 +497,8 @@ mod tests {
             ],
         };
         let doomed = decide_doomed(CELL, &snapshot, &BTreeMap::new());
-        let mut expected = vec![
-            dead_seg.as_str(),
-            dead_ckpt.as_str(),
-            dead_state.as_str(),
-            prev_state.as_str(),
-        ];
+        let mut expected =
+            vec![dead_seg.as_str(), dead_ckpt.as_str(), dead_state.as_str(), prev_state.as_str()];
         expected.sort_unstable();
         assert_eq!(doomed, expected);
     }
@@ -545,9 +544,8 @@ mod tests {
     ) -> u64 {
         use crate::batch::{Commit, SegmentBuilder};
         let batch = SegmentBuilder::from(Commit { extents, frees, ..Commit::default() });
-        let framed = batch
-            .close(&mut writer.chain())
-            .frame_as(writer.keys().encrypting(), writer.framing());
+        let framed =
+            batch.close(&mut writer.chain()).frame_as(writer.keys().encrypting(), writer.framing());
         let at = writer.add_segment(framed).unwrap();
         writer.upload(at).await.unwrap();
         writer.acknowledge().await.unwrap();
@@ -561,9 +559,8 @@ mod tests {
         let Some(snapshot) = writer.cleanup_snapshot() else {
             return Ok(CleanupResult::default());
         };
-        let listed = list_refs(bucket, writer.cell())
-            .await
-            .map_err(|err| Error::Read(err.to_string()))?;
+        let listed =
+            list_refs(bucket, writer.cell()).await.map_err(|err| Error::Read(err.to_string()))?;
         if listed.unrecognized.is_some() {
             return Ok(CleanupResult::default());
         }
@@ -707,6 +704,81 @@ mod tests {
             "disabled inline cleanup must not retain uploaded segment, checkpoint, or state keys"
         );
         assert!(writer.cleanup_snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn recovery_and_handoff_respect_cleanup_cap_and_disable_flag() {
+        use crate::testing::{Direct, SimBucket};
+        let bucket = Arc::new(Direct(SimBucket::new()));
+        crate::lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+        let w1 = Writer::open(bucket.clone(), CELL, 1, 1).await.unwrap();
+        let e1 = extent_device::ExtentId::new(CELL.id, 1);
+        write_commit(&w1, vec![(e1, vec![0x11; 4096])], vec![]).await;
+        w1.checkpoint().await.unwrap();
+        drop(w1);
+
+        let kms = crate::keys::testing::host_kms();
+        let cap = crate::states::MAX_CLEANUP_CANDIDATES;
+        let overflow: BTreeSet<String> =
+            (0..cap + 32).map(|n| layout::state(CELL, 1, n as u64)).collect();
+
+        // Disabled up front: neither freeze/recovery nor handoff leftovers allocate tracked keys.
+        let read = crate::head::read(&*bucket, CELL).await.unwrap();
+        let taking = crate::head::Taking { holder: 2, token: 2, ..crate::head::Taking::default() };
+        let (mut held, keys) =
+            crate::keys::taking(&*bucket, &kms, CELL, read, taking).await.unwrap();
+        let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await.unwrap();
+        held.take_leftovers = overflow.clone();
+        let disabled = Writer::holding_with_cleanup(
+            bucket.clone(),
+            CELL,
+            held,
+            None,
+            ring,
+            crate::writer::Open::Eager,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(disabled.tracked_cleanup_keys(), 0);
+        assert!(!disabled.has_take_leftovers());
+        drop(disabled);
+
+        // Enabled: recovery, freeze leftovers, and handoff all enforce MAX_CLEANUP_CANDIDATES.
+        let read = crate::head::read(&*bucket, CELL).await.unwrap();
+        let taking = crate::head::Taking { holder: 3, token: 3, ..crate::head::Taking::default() };
+        let (mut held, keys) =
+            crate::keys::taking(&*bucket, &kms, CELL, read, taking).await.unwrap();
+        let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await.unwrap();
+        held.take_leftovers = overflow;
+        let enabled = Writer::holding_with_cleanup(
+            bucket.clone(),
+            CELL,
+            held,
+            None,
+            ring.clone(),
+            crate::writer::Open::Eager,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(enabled.tracked_cleanup_keys(), cap);
+        assert!(enabled.has_take_leftovers());
+
+        let handed = enabled.held_for_handoff().await.unwrap();
+        assert!(handed.take_leftovers.len() <= cap);
+        let reopened = Writer::holding_with_cleanup(
+            bucket.clone(),
+            CELL,
+            handed,
+            None,
+            ring,
+            crate::writer::Open::Eager,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(reopened.tracked_cleanup_keys() <= cap);
     }
 
     #[tokio::test]

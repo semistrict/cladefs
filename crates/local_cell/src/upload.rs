@@ -1409,11 +1409,18 @@ pub async fn promote_take_writer(
     let (held, cell_keys) = keys::taking(&*bucket, &runtime.keys.kms, cell, read, taking).await?;
     let ring = keys::ring(&*bucket, &cell_keys, cell, &held.head, true).await?;
     let ring_hold = runtime.keys.ring.hold(ring.clone());
-    let writer = Writer::holding(bucket, cell, held, None, ring, bucket_cell::writer::Open::Eager)
-        .await?
-        .uploading_within(runtime.uploads.clone());
-    // Promotion writers never run checkpoint cleanup rounds; drop tracked keys immediately.
-    writer.set_inline_cleanup(false);
+    // Promotion writers never run checkpoint cleanup rounds; skip tracking keys up front.
+    let writer = Writer::holding_with_cleanup(
+        bucket,
+        cell,
+        held,
+        None,
+        ring,
+        bucket_cell::writer::Open::Eager,
+        false,
+    )
+    .await?
+    .uploading_within(runtime.uploads.clone());
     Ok((writer, ring_hold))
 }
 
@@ -4865,8 +4872,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             true => bucket_cell::writer::Open::Lazy,
             false => bucket_cell::writer::Open::Eager,
         };
-        let writer = Writer::holding(bucket.clone(), cell, held, before, keys, open).await?;
-        writer.set_inline_cleanup(self.options.inline_cleanup);
+        let writer = Writer::holding_with_cleanup(
+            bucket.clone(),
+            cell,
+            held,
+            before,
+            keys,
+            open,
+            self.options.inline_cleanup,
+        )
+        .await?;
         let opened =
             Box::pin(self.opened(writer, bucket, recovering, options, placement, lazy)).await?;
         Ok(Started::Writer(Some(opened)))
@@ -5394,16 +5409,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             freed: None,
         };
         let keys = unborn.keys.clone();
-        let writer = Writer::holding(
+        let writer = Writer::holding_with_cleanup(
             bucket.clone(),
             cell,
             held,
             Some(before),
             keys,
             bucket_cell::writer::Open::Eager,
+            self.options.inline_cleanup,
         )
         .await?;
-        writer.set_inline_cleanup(self.options.inline_cleanup);
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
         self.took(&writer, placement);
         Ok(writer)

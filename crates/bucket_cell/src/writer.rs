@@ -526,17 +526,23 @@ struct Inner {
     take_leftovers_pending: bool,
 }
 
-/// Hard upper bound on in-memory inline-cleanup candidate keys per writer (review 1430 #6255).
-/// Bounds RAM during sustained bucket list/delete outages; any excess objects beyond the cap are
-/// reclaimed by the backstop collector.
-const MAX_TRACKED_DATA: usize = 65_536;
+/// Hard upper bound on in-memory inline-cleanup candidate keys per writer (review 1430 #6255,
+/// review 1443 #6276). Bounds RAM during recovery, handoff, and sustained bucket outages; any
+/// excess objects beyond the cap are reclaimed by the backstop collector.
+const MAX_TRACKED_DATA: usize = states::MAX_CLEANUP_CANDIDATES;
+
+fn insert_bounded(set: &mut BTreeSet<String>, key: String) {
+    if set.len() < MAX_TRACKED_DATA {
+        set.insert(key);
+    }
+}
 
 impl Inner {
     /// Records one own-cell data key for inline cleanup when tracking is enabled and below
     /// [`MAX_TRACKED_DATA`].
     fn track_data(&mut self, key: String) {
-        if self.track_cleanup && self.known_data.len() < MAX_TRACKED_DATA {
-            self.known_data.insert(key);
+        if self.track_cleanup {
+            insert_bounded(&mut self.known_data, key);
         }
     }
 }
@@ -619,10 +625,26 @@ impl<B: Bucket> Writer<B> {
     pub async fn holding(
         bucket: Arc<B>,
         cell: CellId,
+        held: Held,
+        before: Option<Recovered>,
+        keys: Arc<Ring>,
+        open: Open,
+    ) -> Result<Self, Error> {
+        Self::holding_with_cleanup(bucket, cell, held, before, keys, open, true).await
+    }
+
+    /// Like [`Writer::holding`], specifying up front whether this writer will run inline cleanup
+    /// (`track_cleanup`) so disabled writers skip collecting freeze, handoff, and recovery keys
+    /// altogether, and enabled writers enforce [`MAX_TRACKED_DATA`] across all initial sources
+    /// (review 1443 #6276).
+    pub async fn holding_with_cleanup(
+        bucket: Arc<B>,
+        cell: CellId,
         mut held: Held,
         before: Option<Recovered>,
         keys: Arc<Ring>,
         open: Open,
+        track_cleanup: bool,
     ) -> Result<Self, Error> {
         // Its take's steps boxed, the freeze, the recovery and the first state (board 16360): each
         // holds a walk or a recovery of the cell's objects, which inline would make this future,
@@ -644,7 +666,7 @@ impl<B: Bucket> Writer<B> {
         let mut freeze_leftovers = BTreeSet::new();
         if opens_later {
             let states::Frozen { head: mut frozen, footers, leftovers } =
-                Box::pin(states::freeze(&*bucket, cell, &held, &keys)).await?;
+                Box::pin(states::freeze(&*bucket, cell, &held, &keys, track_cleanup)).await?;
             if frozen.fast_wal.is_some() || frozen.level == Some(layout::Fsync::FastWal) {
                 return Err(Error::Corrupt(format!(
                     "{cell}: cell state names Fast WAL (doc-29, hotbed question 711), which has \
@@ -685,39 +707,55 @@ impl<B: Bucket> Writer<B> {
         let dropped = inherited_dropped.clone();
         let initial_wal = held.head.wal;
         let prior_level = held.prior_level;
+        let track_cleanup = states && track_cleanup;
         let mut known_data = BTreeSet::new();
         let mut take_leftovers_pending = false;
         let mut initial_counted = None;
         let handed_leftovers = std::mem::take(&mut held.take_leftovers);
-        if states {
+        if track_cleanup {
             let own_data = |key: &str| {
                 layout::cell_of(key) == Some(cell)
                     && matches!(layout::kind(key).role(), layout::Role::CellData(_))
             };
+            if !freeze_leftovers.is_empty() {
+                for key in freeze_leftovers {
+                    if own_data(&key) {
+                        insert_bounded(&mut known_data, key);
+                    }
+                }
+                take_leftovers_pending = !known_data.is_empty();
+            }
+            if !handed_leftovers.is_empty() {
+                for key in handed_leftovers {
+                    if own_data(&key) {
+                        insert_bounded(&mut known_data, key);
+                    }
+                }
+                take_leftovers_pending = !known_data.is_empty();
+            }
             for loc in state.extents.values() {
+                if known_data.len() >= MAX_TRACKED_DATA {
+                    break;
+                }
                 if own_data(&loc.key) {
-                    known_data.insert(loc.key.to_string());
+                    insert_bounded(&mut known_data, loc.key.to_string());
                 }
             }
             for key in touched {
-                if own_data(&key) {
-                    known_data.insert(key);
+                if known_data.len() >= MAX_TRACKED_DATA {
+                    break;
                 }
-            }
-            if !freeze_leftovers.is_empty() {
-                known_data.extend(freeze_leftovers);
-                take_leftovers_pending = true;
-            }
-            if !handed_leftovers.is_empty() {
-                known_data.extend(handed_leftovers);
-                take_leftovers_pending = true;
+                if own_data(&key) {
+                    insert_bounded(&mut known_data, key);
+                }
             }
             // Same-epoch clean-close handoff (`!opens_later`): `held.head` was already counted
             // by the previous writer of `epoch` and `state` matches `held.head.end`.
-            if !opens_later && let Some((of, n)) = held.head.state
+            if !opens_later
+                && let Some((of, n)) = held.head.state
                 && of == epoch
             {
-                known_data.insert(layout::state(cell, of, n));
+                insert_bounded(&mut known_data, layout::state(cell, of, n));
                 initial_counted = Some(crate::cleanup::CountedState {
                     head: held.head.clone(),
                     extents: state.extents.clone(),
@@ -753,7 +791,7 @@ impl<B: Bucket> Writer<B> {
                 wal: initial_wal,
                 wal_uncertain: false,
                 prior_level,
-                track_cleanup: states,
+                track_cleanup,
                 counted_state: initial_counted,
                 known_data,
                 take_leftovers_pending,
@@ -798,15 +836,14 @@ impl<B: Bucket> Writer<B> {
         };
         let put =
             futures::FutureExt::shared(Box::pin(put) as futures::future::BoxFuture<'static, _>);
-        let mut pending_counted = prepared
-            .extents
-            .as_ref()
-            .filter(|(end, _)| *end == prepared.next.end)
-            .map(|(_, extents)| {
-                let mut head = prepared.next.clone();
-                head.state = Some((self.epoch, n));
-                crate::cleanup::CountedState { head, extents: extents.clone() }
-            });
+        let mut pending_counted =
+            prepared.extents.as_ref().filter(|(end, _)| *end == prepared.next.end).map(
+                |(_, extents)| {
+                    let mut head = prepared.next.clone();
+                    head.state = Some((self.epoch, n));
+                    crate::cleanup::CountedState { head, extents: extents.clone() }
+                },
+            );
         // `first_state` has not yet been counted by `states::count`: hold `pending_counted` in
         // `First` until `count_first` confirms the GET (rule `writer_counts`).
         let install_now = !rules().writer_counts;
@@ -884,11 +921,8 @@ impl<B: Bucket> Writer<B> {
     /// meanwhile, another of its GETs finding it taken over, whose answer then came first (review
     /// 739; specs/bucket's `Ready` where a GET's answer applies). Under the lock that stops it.
     fn count_first(&self, first: &First) -> Result<(), Error> {
-        let pending = first
-            .pending_counted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let pending =
+            first.pending_counted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         {
             let mut inner = self.inner();
             if let Some(error) = &inner.stopped {
@@ -1268,11 +1302,8 @@ impl<B: Bucket> Writer<B> {
         span.set_count(trace::EXTENTS, own.len() as u64);
         let bytes = framed.len + own.iter().map(|(_, body)| body.len).sum::<u64>();
         span.set_count(trace::BYTES, bytes);
-        let own_keys: Vec<String> = if self.states {
-            own.iter().map(|(key, _)| key.clone()).collect()
-        } else {
-            Vec::new()
-        };
+        let own_keys: Vec<String> =
+            if self.states { own.iter().map(|(key, _)| key.clone()).collect() } else { Vec::new() };
         let creates = futures::stream::iter(own).map(|(key, body)| async move {
             let check = |bytes: &[u8]| {
                 extent_frame::check(bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))

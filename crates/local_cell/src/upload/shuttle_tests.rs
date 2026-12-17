@@ -467,8 +467,9 @@ fn inline_cleanup_vs_close_or_drain(cut: bool) -> Result<(), String> {
         let record = shuttle::future::block_on(bucket_cell::head::get(&*bucket, CELL))
             .map_err(|err| format!("head: {err}"))?
             .ok_or("no head")?;
-        let recovered = shuttle::future::block_on(bucket_cell::recover(&*bucket, CELL, record.origin()))
-            .map_err(|err| format!("recover: {err}"))?;
+        let recovered =
+            shuttle::future::block_on(bucket_cell::recover(&*bucket, CELL, record.origin()))
+                .map_err(|err| format!("recover: {err}"))?;
         for (extent, data) in &added {
             let loc = recovered
                 .state
@@ -628,7 +629,5 @@ fn inline_cleanup_vs_handoff_and_takeover() -> Result<(), String> {
 /// without losing data or wedging either writer.
 #[test]
 fn inline_cleanup_against_handoff_and_takeover() {
-    explore(RandomScheduler::new(runs() / 2), || {
-        inline_cleanup_vs_handoff_and_takeover().unwrap()
-    });
+    explore(RandomScheduler::new(runs() / 2), || inline_cleanup_vs_handoff_and_takeover().unwrap());
 }

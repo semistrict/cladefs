@@ -523,10 +523,16 @@ mod handoff {
         block_on(async {
             let pages = setup(true, Transfer::Migrate).await;
             let cell = pages.origin.parent;
-            let checkpoint = pages.inner.0.keys().into_iter().find(|key| {
-                matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+            let checkpoint = pages
+                .inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
                     if segment == pages.origin.at)
-            }).unwrap();
+                })
+                .unwrap();
             bucket_cell::collector::collect_cell(&pages, cell, 81).await.unwrap();
             assert!(pages.inner.0.keys().contains(&checkpoint), "lost {checkpoint}");
             // A new pass must still recover the origin through its surviving reference.
@@ -540,10 +546,16 @@ mod handoff {
         block_on(async {
             let pages = setup(true, Transfer::Promote).await;
             let cell = pages.origin.parent;
-            let checkpoint = pages.inner.0.keys().into_iter().find(|key| {
-                matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+            let checkpoint = pages
+                .inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
                     if segment == pages.origin.at)
-            }).unwrap();
+                })
+                .unwrap();
             bucket_cell::collector::collect_cell(&pages, cell, 81).await.unwrap();
             assert!(pages.inner.0.keys().contains(&checkpoint), "lost {checkpoint}");
             bucket_cell::collector::collect_cell(&*pages.inner, cell, 82).await.unwrap();
@@ -568,7 +580,8 @@ mod handoff {
     fn referenced_at_includes_migrating_origin() {
         block_on(async {
             let pages = setup(false, Transfer::Migrate).await;
-            let held = bucket_cell::cleanup::list_refs(&pages, pages.origin.parent).await.unwrap().ats;
+            let held =
+                bucket_cell::cleanup::list_refs(&pages, pages.origin.parent).await.unwrap().ats;
             assert!(held.contains(&pages.origin.at));
         });
     }
@@ -670,7 +683,10 @@ mod handoff {
             };
             bucket_cell::collector::collect_cell(&pages, child, 81).await.unwrap();
             let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
-            assert!(!head.deleted(), "live migrated child {child}'s staged promotion head was abandoned");
+            assert!(
+                !head.deleted(),
+                "live migrated child {child}'s staged promotion head was abandoned"
+            );
         });
     }
 }

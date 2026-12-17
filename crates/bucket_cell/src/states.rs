@@ -224,8 +224,14 @@ async fn place_down(
     Ok((None, skipped))
 }
 
+/// Hard upper bound on in-memory inline-cleanup candidate keys accumulated during `freeze`,
+/// recovery, handoff, or uploads (review 1430 #6255, review 1443 #6276). Any excess objects beyond
+/// the cap are reclaimed by the backstop collector.
+pub const MAX_CLEANUP_CANDIDATES: usize = 65_536;
+
 /// The place of the newest state of `cell`'s writer of `epoch`, if it wrote one: its highest
-/// numbered, listed. When `seen` is given, also records every state key listed for `epoch`.
+/// numbered, listed. When `seen` is given, also records up to [`MAX_CLEANUP_CANDIDATES`] state
+/// keys listed for `epoch`.
 async fn place_of(
     bucket: &impl Bucket,
     cell: CellId,
@@ -240,6 +246,7 @@ async fn place_of(
         {
             if let Some(seen) = seen.as_deref_mut()
                 && by == epoch
+                && seen.len() < MAX_CLEANUP_CANDIDATES
             {
                 seen.insert(meta.key.clone());
             }
@@ -753,6 +760,7 @@ pub async fn freeze(
     cell: CellId,
     claimed: &crate::head::Held,
     keys: &Ring,
+    collect_leftovers: bool,
 ) -> Result<Frozen, Error> {
     let taking = |record: &Record| (record.epoch, record.holder);
     let (mut version, mut record) = (claimed.version().clone(), Record::of(&claimed.head));
@@ -763,7 +771,7 @@ pub async fn freeze(
             bucket,
             cell,
             (&version, &record),
-            Some(&mut leftovers),
+            collect_leftovers.then_some(&mut leftovers),
         )
         .await?
         {
@@ -782,8 +790,15 @@ pub async fn freeze(
         let Joined::Head(base) = Head::joined(cell, record, newest)? else {
             return Err(Error::Fenced);
         };
-        let (head, footers) =
-            walked_reading(bucket, cell, base, keys, false, Some(&mut leftovers)).await?;
+        let (head, footers) = walked_reading(
+            bucket,
+            cell,
+            base,
+            keys,
+            false,
+            collect_leftovers.then_some(&mut leftovers),
+        )
+        .await?;
         // Keep only predecessor-epoch (`epoch < claimed_epoch`) states and segments.
         leftovers.retain(|key| match layout::kind(key) {
             Kind::State { cell: of, epoch, .. } | Kind::Segment { cell: of, epoch, .. } => {
@@ -830,6 +845,7 @@ async fn walk(
         {
             if let Some(seen) = seen_segments.as_deref_mut()
                 && paths.per_epoch(epoch)
+                && seen.len() < MAX_CLEANUP_CANDIDATES
             {
                 seen.insert(meta.key.clone());
             }
