@@ -165,6 +165,23 @@ const CACHES: [&str; 9] = [
 ];
 
 impl Peaks {
+    fn finish(&mut self, mut read: impl FnMut() -> String) {
+        // Stats are atomically replaced by a single writer. The first change
+        // may have been sampled before stop, the second must be newer. Even
+        // idle daemons publish process stats as their CPU time advances.
+        let mut previous = read();
+        for _ in 0..2 {
+            loop {
+                let next = read();
+                if !next.is_empty() && next != previous {
+                    previous = next;
+                    break;
+                }
+            }
+        }
+        self.observe(&previous);
+    }
+
     fn observe(&mut self, lines: &str) {
         if let Some(held) = field(lines, "uploads:", "max-held") {
             self.uploads = self.uploads.max(held);
@@ -205,7 +222,12 @@ fn rereading_one_spike_does_not_make_it_sustained() {
         peaks.observe(&lines);
     }
     assert!(past("writing", &peaks, &budget).is_empty());
-    peaks.observe(&format!("memory: {trimmed}\nsustained: {spike}"));
+    // At shutdown a poll already underway can still publish a safe reading.
+    let pending = format!("{lines}\nuploads: max-held=1");
+    let last = format!("memory: {trimmed}\nsustained: {spike}");
+    let mut reads = [&lines, &lines, &pending, &pending, &last].into_iter();
+    peaks.finish(|| reads.next().unwrap().clone());
+    assert_eq!(peaks.caches_line, spike);
     assert_eq!(past("writing", &peaks, &budget).len(), 1);
 }
 
@@ -235,20 +257,20 @@ impl Watch {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // A short restart can finish before the first window reaches the stats file.
-            // Include the last publication even if the watcher missed its final poll.
             let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
+            peaks.finish(|| {
+                assert!(
+                    Instant::now() < deadline,
+                    "no fresh governor stats in {}",
+                    stats.display()
+                );
+                std::thread::sleep(Duration::from_millis(50));
                 match std::fs::read_to_string(&stats) {
-                    Ok(lines) => peaks.observe(&lines),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(lines) => lines,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
                     Err(err) => panic!("reading {}: {err}", stats.display()),
                 }
-                if !peaks.caches_line.is_empty() || Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            });
             peaks
         });
         Self { stop, thread: Some(thread) }
