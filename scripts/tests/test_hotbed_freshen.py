@@ -17,7 +17,7 @@ class Freshen(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / ".hotbed").symlink_to(SETUP)
-            env = dict(os.environ, HOTBED_BIN=tmp, XDG_CACHE_HOME=tmp, HOTBED_CI="false")
+            env = dict(os.environ, HOTBED_BIN=tmp, XDG_CACHE_HOME=f"{tmp}/cache", HOTBED_CI="false")
             # Model the guest's cgroup independently of the runner's.
             shell_env = root / "env"
             shell_env.write_text('read() { limit=$TEST_LIMIT; }\n')
@@ -49,7 +49,7 @@ done
                 self.assertEqual(int(lines[0]), jobs)
                 self.assertIn(f"build --jobs={jobs}", lines)
                 self.assertIn("startup --host_jvm_args=-Xmx2g", lines)
-                self.assertIn(f"--output_user_root={tmp}/bazel", lines)
+                self.assertIn(f"--output_user_root={tmp}/cache/bazel", lines)
                 self.assertEqual(lines[-len(args):], args)
 
             self.assertIn("build --jobs=1", launch("build", TEST_LIMIT=str(6 << 30)))
@@ -61,7 +61,7 @@ done
                 self.assertFalse(any("--output_user_root" in line for line in lines))
             for bypass in [dict(HOTBED_CI="true"), dict(CLADEFS_BAZEL_RESOURCES_SET="1")]:
                 self.assertEqual(launch("build", **bypass),
-                                 [str(cpus), f"--output_user_root={tmp}/bazel", "build"])
+                                 [str(cpus), f"--output_user_root={tmp}/cache/bazel", "build"])
 
     def test_freshen_reuses_one_server_and_stops_on_failure(self):
         # Exercise the actual step without a nested Bazel server. A failed
