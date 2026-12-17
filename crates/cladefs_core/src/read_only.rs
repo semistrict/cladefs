@@ -1544,28 +1544,25 @@ mod tests {
 
     #[tokio::test]
     async fn read_only_open_refuses_pre_39_cell_head() {
-        let host = Arc::new(crate::Host::isolated());
-        let kms_dir = tempfile::tempdir().unwrap();
-        let kms = Arc::new(extent_keys::kms::LocalKms::open(kms_dir.path()).unwrap());
-        kms.create(0).unwrap();
-        let kms: Arc<dyn extent_keys::kms::Kms> = kms;
-        let _runtime = crate::bucket::runtime_for_test_on(&host, kms);
-        let mem = Arc::new(object_store::memory::InMemory::new());
-        let own = Arc::new(ObjectBucket::new(mem, ""));
-        bucket_cell::gates::ensure_formatted(&*own).await.unwrap();
-        let bucket = Arc::new(RoutedBucket::unrouted(own));
+        let (host, bucket, _kms) = setup_bucket_and_host().await;
 
-        let cell = CellId { tenant: 0, id: 999 };
-        let mut old_head =
-            bucket_cell::layout::Record::of(&bucket_cell::layout::Head::of(
-                bucket_cell::record::Made::Own,
-                7,
-            ))
-            .encode();
+        let cell = CellId { tenant: 0, id: (1 << 48) | 999 };
+        let mut old_head = bucket_cell::layout::Record::of(&bucket_cell::layout::Head::of(
+            bucket_cell::record::Made::Own,
+            7,
+        ))
+        .encode();
         old_head[..4].copy_from_slice(&38u32.to_le_bytes());
         bucket_cell::bucket::create(&*bucket, &layout::head(cell), old_head).await.unwrap();
 
-        let err = ReadOnlyCell::open(host, bucket, cell, Kind::Sqlite, None, None).await.unwrap_err();
-        assert_eq!(err.errno(), Errno::ENOTSUP, "format-38 head must be refused with ENOTSUP: {err:?}");
+        let err = match ReadOnlyCell::open(host, bucket, cell, Kind::Sqlite, None, None).await {
+            Ok(_) => panic!("format-38 head must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.errno(),
+            Some(Errno::ENOTSUP),
+            "format-38 head must be refused with ENOTSUP: {err:?}"
+        );
     }
 }

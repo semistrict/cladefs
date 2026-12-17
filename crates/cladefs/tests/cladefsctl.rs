@@ -282,8 +282,8 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
 /// are refused up front by both `cladefsctl` and `cladefsd`, and `ratchet` cannot lower below 6.
 #[test]
 fn refuses_buckets_below_storage_6_and_pre_ratchet() {
-    let dir = tempdir().unwrap();
-    let ctl = Cladefsctl::offline(&[]);
+    let dir = tempfile::tempdir().unwrap();
+    let ctl = Cladefsctl { daemon: None, env: Vec::new() };
 
     // 1. Storage-5 bucket (`metadata.json` with storage: 5).
     let old_dir = dir.path().join("bucket-s5");
@@ -311,21 +311,10 @@ fn refuses_buckets_below_storage_6_and_pre_ratchet() {
     // `cladefsd` refuses to boot against the storage-5 bucket.
     let disk_s5 = dir.path().join("disk-s5");
     std::fs::create_dir_all(&disk_s5).unwrap();
-    let cfg_s5 = dir.path().join("s5.toml");
-    std::fs::write(
-        &cfg_s5,
-        format!(
-            "[daemon]\ncontrol = \"{}\"\nvms = \"{}\"\ntoken = 1\n\
-             [bucket]\nurl = \"{old_url}\"\n\
-             [[disks]]\npath = \"{}\"\n",
-            dir.path().join("s5.ctrl").display(),
-            dir.path().join("s5.vms").display(),
-            disk_s5.display(),
-        ),
-    )
-    .unwrap();
+    let (cfg_s5, _) = build_daemon_config(dir.path(), &disk_s5, &[("CLADEFSD_BUCKET", &old_url)]);
+    let cfg_s5_path = common::write_config(&dir.path().join("s5.toml"), &cfg_s5);
     let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let msg = boot_refusal(dir.path(), &cfg_s5, master);
+    let msg = boot_refusal(dir.path(), &cfg_s5_path, master);
     assert!(msg.contains("storage is gated at version 5"), "{msg}");
 
     // 2. Pre-ratchet non-empty bucket (missing `metadata.json` and `formats`).
@@ -333,27 +322,25 @@ fn refuses_buckets_below_storage_6_and_pre_ratchet() {
     std::fs::create_dir_all(&pre_dir).unwrap();
     std::fs::write(pre_dir.join("some-object"), b"x").unwrap();
     let pre_url = format!("file://{}", pre_dir.display());
-    let err = ctl
-        .run(&[Path::new("format-bucket"), Path::new(&pre_url)])
-        .expect_err("format-bucket must refuse pre-ratchet bucket");
-    assert!(err.contains("storage is gated at version 1"), "{err}");
+    for args in [
+        vec!["format-bucket", &pre_url],
+        vec!["formats", &pre_url],
+        vec!["ratchet", &pre_url],
+        vec!["buckets", &pre_url],
+    ] {
+        let p_args: Vec<&Path> = args.iter().map(Path::new).collect();
+        let err = ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse pre-ratchet"));
+        assert!(
+            err.contains("storage is gated at version 1"),
+            "cladefsctl {args:?}: unexpected error: {err}"
+        );
+    }
 
     let disk_pre = dir.path().join("disk-pre");
     std::fs::create_dir_all(&disk_pre).unwrap();
-    let cfg_pre = dir.path().join("pre.toml");
-    std::fs::write(
-        &cfg_pre,
-        format!(
-            "[daemon]\ncontrol = \"{}\"\nvms = \"{}\"\ntoken = 1\n\
-             [bucket]\nurl = \"{pre_url}\"\n\
-             [[disks]]\npath = \"{}\"\n",
-            dir.path().join("pre.ctrl").display(),
-            dir.path().join("pre.vms").display(),
-            disk_pre.display(),
-        ),
-    )
-    .unwrap();
-    let msg = boot_refusal(dir.path(), &cfg_pre, master);
+    let (cfg_pre, _) = build_daemon_config(dir.path(), &disk_pre, &[("CLADEFSD_BUCKET", &pre_url)]);
+    let cfg_pre_path = common::write_config(&dir.path().join("pre.toml"), &cfg_pre);
+    let msg = boot_refusal(dir.path(), &cfg_pre_path, master);
     assert!(msg.contains("storage is gated at version 1"), "{msg}");
 
     // 3. Formatted bucket cannot be ratcheted below 6, and `add-bucket` refuses adding a storage-5 bucket.

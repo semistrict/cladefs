@@ -426,16 +426,23 @@ pub fn add_bucket_on(
 /// (`cladefsctl buckets`, TASK-633.9).
 #[cfg(not(madsim))]
 pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
+    use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    on_buckets(bucket_cell::identity::registry(&*bucket))
+    on_buckets(async {
+        let own = bucket.own();
+        bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?;
+        bucket_cell::identity::registry(&*bucket).await
+    })
 }
 
 /// Authorize abandoning the unuploaded tail of all cells naming this volume.
 #[cfg(not(madsim))]
 pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), crate::Error> {
+    use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async {
         let root = bucket.own();
+        bucket_cell::gates::load_for_host(&*root, root.ratchet()).await?;
         if bucket_cell::identity::get(&*root)
             .await?
             .is_none_or(|identity| identity.number != bucket_cell::identity::ROOT)
@@ -452,8 +459,13 @@ pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), cra
 /// storage versions it holds objects of, if any (`cladefsctl formats`, doc-28, board 17383).
 #[cfg(not(madsim))]
 pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::gates::Metadata>, crate::Error> {
+    use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    on_buckets(bucket_cell::gates::metadata(&*bucket))
+    on_buckets(async {
+        let own = bucket.own();
+        bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?;
+        bucket_cell::gates::metadata(&*bucket).await
+    })
 }
 
 /// cladefs: monotonically advances the storage-version ratchet gates in the bucket at `url`
@@ -1380,8 +1392,12 @@ pub fn shred_tenant_bucket_on(
         .kms_vars()
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
-    let shredded =
-        local_cell::upload::block_on(shred_buckets(&bucket, &vars, tenant, SHRED_WITHIN))?;
+    let shredded = local_cell::upload::block_on(async {
+        use bucket_cell::Bucket as _;
+        let own = bucket.own();
+        bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?;
+        shred_buckets(&bucket, &vars, tenant, SHRED_WITHIN).await
+    })?;
     let (destroyed, ()) = finish_tenant_shred(
         tenant,
         &shredded,
