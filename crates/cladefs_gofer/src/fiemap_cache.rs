@@ -1647,7 +1647,6 @@ mod tests {
         struct SimBlock {
             phys: u64,
             unwritten: bool,
-            shared: bool,
         }
 
         #[derive(Clone, Debug)]
@@ -1681,8 +1680,6 @@ mod tests {
             files: HashMap<u64, SimFile>,
             dir: HashMap<String, u64>,
             fds: HashMap<Fdid, SimFd>,
-            sibling_ino: u64,
-            shared_ino: u64,
             max_msg: u32,
         }
 
@@ -1696,8 +1693,6 @@ mod tests {
                     files: HashMap::new(),
                     dir: HashMap::new(),
                     fds: HashMap::new(),
-                    sibling_ino: 0,
-                    shared_ino: 0,
                     max_msg,
                 };
                 // Root dir FD = 1.
@@ -1713,9 +1708,9 @@ mod tests {
                 xfs.disk.lock().unwrap()[p3 as usize..p3 as usize + (BLOCK / 2) as usize]
                     .fill(0x33);
                 let mut b_unshared = BTreeMap::new();
-                b_unshared.insert(0, SimBlock { phys: p0, unwritten: false, shared: false });
-                b_unshared.insert(2, SimBlock { phys: p2, unwritten: true, shared: false });
-                b_unshared.insert(3, SimBlock { phys: p3, unwritten: false, shared: false });
+                b_unshared.insert(0, SimBlock { phys: p0, unwritten: false });
+                b_unshared.insert(2, SimBlock { phys: p2, unwritten: true });
+                b_unshared.insert(3, SimBlock { phys: p3, unwritten: false });
                 let mut truth_unshared = vec![0u8; (3 * BLOCK + BLOCK / 2) as usize];
                 truth_unshared[0..BLOCK as usize].fill(0x11);
                 truth_unshared[(3 * BLOCK) as usize..].fill(0x33);
@@ -1737,15 +1732,14 @@ mod tests {
                 let s1 = xfs.alloc_phys(0x55);
                 let s2 = xfs.alloc_phys(0x66);
                 let mut b_shared = BTreeMap::new();
-                b_shared.insert(0, SimBlock { phys: s0, unwritten: false, shared: true });
-                b_shared.insert(1, SimBlock { phys: s1, unwritten: false, shared: false });
-                b_shared.insert(2, SimBlock { phys: s2, unwritten: false, shared: true });
+                b_shared.insert(0, SimBlock { phys: s0, unwritten: false });
+                b_shared.insert(1, SimBlock { phys: s1, unwritten: false });
+                b_shared.insert(2, SimBlock { phys: s2, unwritten: false });
                 let mut truth_shared = vec![0u8; (3 * BLOCK) as usize];
                 truth_shared[0..BLOCK as usize].fill(0x44);
                 truth_shared[BLOCK as usize..(2 * BLOCK) as usize].fill(0x55);
                 truth_shared[(2 * BLOCK) as usize..(3 * BLOCK) as usize].fill(0x66);
                 let ino1 = xfs.alloc_ino();
-                xfs.shared_ino = ino1;
                 xfs.files.insert(
                     ino1,
                     SimFile {
@@ -1758,13 +1752,13 @@ mod tests {
                 );
                 xfs.dir.insert(NAMES[1].to_owned(), ino1);
 
-                // Reflink sibling sharing blocks s0 & s2. Unlinking this sibling clears `shared`
-                // on `ino1` while keeping `ino1.cow_fork_active` intact.
+                // Reflink sibling sharing blocks s0 & s2. Once all directory links and open FDs to
+                // `ino2` are gone, `is_phys_shared` naturally drops to false while keeping
+                // `ino1.cow_fork_active` intact (matching Linux XFS behavior).
                 let ino2 = xfs.alloc_ino();
-                xfs.sibling_ino = ino2;
                 let mut b_sib = BTreeMap::new();
-                b_sib.insert(0, SimBlock { phys: s0, unwritten: false, shared: true });
-                b_sib.insert(2, SimBlock { phys: s2, unwritten: false, shared: true });
+                b_sib.insert(0, SimBlock { phys: s0, unwritten: false });
+                b_sib.insert(2, SimBlock { phys: s2, unwritten: false });
                 let mut truth_sib = vec![0u8; (3 * BLOCK) as usize];
                 truth_sib[0..BLOCK as usize].fill(0x44);
                 truth_sib[(2 * BLOCK) as usize..(3 * BLOCK) as usize].fill(0x66);
@@ -1832,6 +1826,29 @@ mod tests {
                 (MID_ERROR, w.into_vec())
             }
 
+            fn is_phys_shared(&self, phys: u64) -> bool {
+                // Derive sharing from all currently live inodes (directory entries and open FDs)
+                // so unlinking or renaming over a sibling with an open descriptor or extra hard
+                // link keeps its physical blocks marked shared until every reference drops.
+                let mut live_inos: std::collections::BTreeSet<u64> =
+                    self.dir.values().copied().collect();
+                for fd in self.fds.values() {
+                    live_inos.insert(fd.ino);
+                }
+                let mut owners = 0usize;
+                for ino in live_inos {
+                    if let Some(f) = self.files.get(&ino)
+                        && f.blocks.values().any(|b| b.phys == phys)
+                    {
+                        owners += 1;
+                        if owners > 1 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+
             fn truncate_file(&mut self, ino: u64, new_size: u64) {
                 let clamped = new_size.min(MAX_FILE_BYTES);
                 let Some(file) = self.files.get(&ino) else {
@@ -1842,8 +1859,8 @@ mod tests {
                 if clamped < old_size && !clamped.is_multiple_of(BLOCK) {
                     let partial_blk = clamped / BLOCK;
                     if let Some(sb) = file.blocks.get(&partial_blk) {
-                        old_partial =
-                            Some((partial_blk, sb.phys, sb.shared || file.cow_fork_active));
+                        let shared = self.is_phys_shared(sb.phys);
+                        old_partial = Some((partial_blk, sb.phys, shared || file.cow_fork_active));
                     }
                 }
                 let relocated_phys = old_partial.and_then(|(_, phys, cow)| {
@@ -1860,7 +1877,6 @@ mod tests {
                         if cow {
                             file.cow_fork_active = true;
                             sb.phys = relocated_phys.unwrap();
-                            sb.shared = false;
                         }
                         if !sb.unwritten {
                             let tail_start = (clamped % BLOCK) as usize;
@@ -1904,28 +1920,27 @@ mod tests {
                                 .get_mut(&ino)
                                 .unwrap()
                                 .blocks
-                                .insert(blk, SimBlock { phys: p, unwritten: false, shared: false });
+                                .insert(blk, SimBlock { phys: p, unwritten: false });
                             p
                         }
                         Some((sb, _)) if sb.unwritten => {
                             // Converting unwritten -> written: allocate fresh zeroed block so stale
                             // poison bytes remain at old phys.
+                            let shared = self.is_phys_shared(sb.phys);
                             let p = self.alloc_phys(0);
                             let file = self.files.get_mut(&ino).unwrap();
-                            if sb.shared {
+                            if shared {
                                 file.cow_fork_active = true;
                             }
-                            file.blocks
-                                .insert(blk, SimBlock { phys: p, unwritten: false, shared: false });
+                            file.blocks.insert(blk, SimBlock { phys: p, unwritten: false });
                             p
                         }
-                        Some((sb, cow_active)) if sb.shared || cow_active => {
+                        Some((sb, cow_active)) if self.is_phys_shared(sb.phys) || cow_active => {
                             // CoW or speculative CoW fork relocation: old phys keeps stale bytes!
                             let p = self.copy_to_fresh_phys(sb.phys);
                             let file = self.files.get_mut(&ino).unwrap();
                             file.cow_fork_active = true;
-                            file.blocks
-                                .insert(blk, SimBlock { phys: p, unwritten: false, shared: false });
+                            file.blocks.insert(blk, SimBlock { phys: p, unwritten: false });
                             p
                         }
                         Some((sb, _)) => sb.phys,
@@ -1970,10 +1985,11 @@ mod tests {
                                 // ZERO_RANGE replaces full block with a fresh unwritten block
                                 // poisoned with `POISON_UNWRITTEN`.
                                 let p = self.alloc_phys(POISON_UNWRITTEN);
-                                self.files.get_mut(&ino).unwrap().blocks.insert(
-                                    blk,
-                                    SimBlock { phys: p, unwritten: true, shared: false },
-                                );
+                                self.files
+                                    .get_mut(&ino)
+                                    .unwrap()
+                                    .blocks
+                                    .insert(blk, SimBlock { phys: p, unwritten: true });
                             }
                         } else {
                             let existing = self.files.get(&ino).and_then(|f| {
@@ -1982,14 +1998,11 @@ mod tests {
                             if let Some((sb, cow_active)) = existing
                                 && !sb.unwritten
                             {
-                                let target_phys = if sb.shared || cow_active {
+                                let target_phys = if self.is_phys_shared(sb.phys) || cow_active {
                                     let p = self.copy_to_fresh_phys(sb.phys);
                                     let file = self.files.get_mut(&ino).unwrap();
                                     file.cow_fork_active = true;
-                                    file.blocks.insert(
-                                        blk,
-                                        SimBlock { phys: p, unwritten: false, shared: false },
-                                    );
+                                    file.blocks.insert(blk, SimBlock { phys: p, unwritten: false });
                                     p
                                 } else {
                                     sb.phys
@@ -2022,7 +2035,7 @@ mod tests {
                                 .get_mut(&ino)
                                 .unwrap()
                                 .blocks
-                                .insert(blk, SimBlock { phys: p, unwritten: true, shared: false });
+                                .insert(blk, SimBlock { phys: p, unwritten: true });
                         }
                     }
                     if !keep_size {
@@ -2186,7 +2199,7 @@ mod tests {
                                 if sb.unwritten {
                                     flags |= FIEMAP_EXTENT_UNWRITTEN;
                                 }
-                                if sb.shared {
+                                if self.is_phys_shared(sb.phys) {
                                     flags |= FIEMAP_EXTENT_SHARED;
                                 }
                                 Some(FiemapExtentWire {
@@ -2286,18 +2299,8 @@ mod tests {
                         let mut c = Cursor::new(payload);
                         let name =
                             std::str::from_utf8(c.sized_bytes().unwrap()).unwrap().to_owned();
-                        let Some(removed_ino) = self.dir.remove(&name) else {
+                        if self.dir.remove(&name).is_none() {
                             return Ok(Self::err_reply(libc::ENOENT));
-                        };
-                        // Unlinking the reflink sibling drops refcounts on `shared_ino` to 1 so
-                        // FIEMAP stops reporting `FIEMAP_EXTENT_SHARED`, while `cow_fork_active`
-                        // remains intact (matching Linux XFS behavior).
-                        if removed_ino == self.sibling_ino
-                            && let Some(shared) = self.files.get_mut(&self.shared_ino)
-                        {
-                            for sb in shared.blocks.values_mut() {
-                                sb.shared = false;
-                            }
                         }
                         Ok((MID_UNLINK_AT, Vec::new()))
                     }
@@ -2309,14 +2312,7 @@ mod tests {
                         let Some(src_ino) = self.dir.remove(&from) else {
                             return Ok(Self::err_reply(libc::ENOENT));
                         };
-                        if let Some(replaced) = self.dir.insert(to, src_ino)
-                            && replaced == self.sibling_ino
-                            && let Some(shared) = self.files.get_mut(&self.shared_ino)
-                        {
-                            for sb in shared.blocks.values_mut() {
-                                sb.shared = false;
-                            }
-                        }
+                        self.dir.insert(to, src_ino);
                         Ok((MID_RENAME_AT, Vec::new()))
                     }
                     MID_CLOSE => {

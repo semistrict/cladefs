@@ -100,8 +100,15 @@ impl InFlight {
     /// cladefs: the governor allows it `bytes` at most, a payload's at least (board 8465).
     pub fn govern(&self, bytes: u64) {
         let bytes = bytes.max(crate::wire::MAX_PAYLOAD);
-        if self.governed.swap(bytes, Ordering::Relaxed) < bytes {
+        let prev = self.governed.swap(bytes, Ordering::Relaxed);
+        if prev < bytes {
             self.changed();
+        } else if prev > bytes
+            && let Some(within) = &self.within
+        {
+            // Lowering a member's budget can shrink its effective reserved share
+            // (`reserved.min(budget)`), freeing shared pool room for waiting sibling borrowers.
+            within.changed();
         }
     }
 
@@ -154,9 +161,14 @@ impl InFlight {
         self.changed();
     }
 
-    /// Tells those waiting within its budget that there may be enough.
+    /// Tells those waiting within its budget that there may be enough. When this pool is a member
+    /// of a shared parent pool, also wakes waiters on the parent because reducing a member's
+    /// budget can shrink its effective reserved share and admit waiting sibling borrowers.
     pub fn changed(&self) {
         self.less.notify(usize::MAX);
+        if let Some(within) = &self.within {
+            within.less.notify(usize::MAX);
+        }
     }
 
     /// Holds `bytes` more, within its budget or not: what the daemon queued for a VM process, which
@@ -397,9 +409,38 @@ mod proptests {
         prop::collection::vec(op, 1..=64)
     }
 
+    struct BudgetModel {
+        default_bytes: u64,
+        override_budget: Option<u64>,
+        governed: u64,
+    }
+
+    impl BudgetModel {
+        fn new(default_bytes: u64) -> Self {
+            Self { default_bytes, override_budget: None, governed: u64::MAX }
+        }
+
+        fn set_override(&mut self, bytes: Option<u64>) {
+            self.override_budget = bytes.filter(|&b| b != 0);
+        }
+
+        fn govern(&mut self, bytes: u64) {
+            self.governed = bytes.max(crate::wire::MAX_PAYLOAD);
+        }
+
+        fn effective_root(&self) -> u64 {
+            self.override_budget.unwrap_or(self.default_bytes).min(self.governed)
+        }
+
+        fn effective_member(&self, parent_budget: u64) -> u64 {
+            self.effective_root().min((parent_budget / 2).max(crate::wire::MAX_PAYLOAD))
+        }
+    }
+
     struct TenantSlot {
         pool: Arc<InFlight>,
         default: Arc<AtomicU64>,
+        budget_model: BudgetModel,
         reserved: u64,
         held_model: u64,
         peak_model: u64,
@@ -418,9 +459,11 @@ mod proptests {
         fut: Pin<Box<dyn Future<Output = ()>>>,
     }
 
-    /// Pure reference predicate matching [`InFlight::try_take_within`].
+    /// Pure independent reference predicate matching [`InFlight::try_take_within`], using only
+    /// model-tracked budgets and held counts (never reading back `pool.budget()` / `parent.held()`).
     fn model_can_take_within(
-        parent: &InFlight,
+        parent_budget: u64,
+        parent_held: u64,
         tenants: &[Option<TenantSlot>],
         idx: usize,
         bytes: u64,
@@ -429,15 +472,13 @@ mod proptests {
             return false;
         };
         let own = slot.held_model;
-        let own_budget = slot.pool.budget();
+        let own_budget = slot.budget_model.effective_member(parent_budget);
         let own_after = own.saturating_add(bytes);
         if own != 0 && own_after > own_budget {
             return false;
         }
-        let total_held = parent.held();
-        let total_budget = parent.budget();
         if own_after <= slot.reserved {
-            total_held == 0 || total_held.saturating_add(bytes) <= total_budget
+            parent_held == 0 || parent_held.saturating_add(bytes) <= parent_budget
         } else {
             let mut other_kept: u64 = 0;
             for (j, other) in tenants.iter().enumerate() {
@@ -445,13 +486,14 @@ mod proptests {
                     continue;
                 }
                 if let Some(o) = other {
-                    let member_reserved = o.reserved.min(o.pool.budget());
+                    let other_budget = o.budget_model.effective_member(parent_budget);
+                    let member_reserved = o.reserved.min(other_budget);
                     other_kept =
                         other_kept.saturating_add(member_reserved.saturating_sub(o.held_model));
                 }
             }
-            total_held == 0
-                || total_held.saturating_add(bytes).saturating_add(other_kept) <= total_budget
+            parent_held == 0
+                || parent_held.saturating_add(bytes).saturating_add(other_kept) <= parent_budget
         }
     }
 
@@ -465,6 +507,7 @@ mod proptests {
             let num_tenants = init_tenants.len();
             let parent_default_atom = Arc::new(AtomicU64::new(parent_default));
             let parent = Arc::new(InFlight::made(DefaultBudget::Shared(Arc::clone(&parent_default_atom))));
+            let mut parent_budget_model = BudgetModel::new(parent_default);
             let mut parent_held_model: u64 = 0;
             let mut parent_peak_model: u64 = 0;
 
@@ -480,6 +523,7 @@ mod proptests {
                     Some(TenantSlot {
                         pool,
                         default,
+                        budget_model: BudgetModel::new(default_bytes),
                         reserved,
                         held_model: 0,
                         peak_model: 0,
@@ -507,16 +551,22 @@ mod proptests {
                         };
                         let own_before = slot.held_model;
                         let total_before = parent_held_model;
-                        let expected = model_can_take_within(&parent, &tenants, idx, bytes);
-                        let own_budget = slot.pool.budget();
-                        let total_budget = parent.budget();
+                        let total_budget = parent_budget_model.effective_root();
+                        let own_budget = slot.budget_model.effective_member(total_budget);
+                        let expected = model_can_take_within(
+                            total_budget,
+                            parent_held_model,
+                            &tenants,
+                            idx,
+                            bytes,
+                        );
                         let other_kept: u64 = tenants
                             .iter()
                             .enumerate()
                             .filter(|&(j, _)| j != idx)
                             .filter_map(|(_, o)| o.as_ref())
                             .fold(0u64, |acc, o| {
-                                let mr = o.reserved.min(o.pool.budget());
+                                let mr = o.reserved.min(o.budget_model.effective_member(total_budget));
                                 acc.saturating_add(mr.saturating_sub(o.held_model))
                             });
 
@@ -575,7 +625,13 @@ mod proptests {
                         let Some(slot) = &tenants[idx] else {
                             continue;
                         };
-                        let expected_now = model_can_take_within(&parent, &tenants, idx, bytes);
+                        let expected_now = model_can_take_within(
+                            parent_budget_model.effective_root(),
+                            parent_held_model,
+                            &tenants,
+                            idx,
+                            bytes,
+                        );
                         let arc = Arc::clone(&slot.pool);
                         let mut fut: Pin<Box<dyn Future<Output = ()>>> =
                             Box::pin(async move { arc.take(bytes).await });
@@ -611,7 +667,13 @@ mod proptests {
                         if parent_held_model.checked_add(bytes).is_none() && parent_held_model == 0 {
                             continue;
                         }
-                        let expected_now = model_can_take_within(&parent, &tenants, t_idx, bytes);
+                        let expected_now = model_can_take_within(
+                            parent_budget_model.effective_root(),
+                            parent_held_model,
+                            &tenants,
+                            t_idx,
+                            bytes,
+                        );
                         if waiters[widx].fut.as_mut().poll(&mut cx).is_ready() {
                             prop_assert!(expected_now, "waiter resolved despite model refusing");
                             waiters.swap_remove(widx);
@@ -655,31 +717,37 @@ mod proptests {
                     }
                     MultiOp::SetTenantBudget { tenant, budget } => {
                         let idx = tenant % num_tenants;
-                        if let Some(slot) = &tenants[idx] {
+                        if let Some(slot) = tenants[idx].as_mut() {
                             slot.pool.set_budget(budget);
+                            slot.budget_model.set_override(budget);
                         }
                     }
                     MultiOp::SetParentBudget { budget } => {
                         parent.set_budget(budget);
+                        parent_budget_model.set_override(budget);
                     }
                     MultiOp::SetParentDefault { bytes } => {
                         parent_default_atom.store(bytes, Ordering::Relaxed);
                         parent.changed();
+                        parent_budget_model.default_bytes = bytes;
                     }
                     MultiOp::SetTenantDefault { tenant, bytes } => {
                         let idx = tenant % num_tenants;
-                        if let Some(slot) = &tenants[idx] {
+                        if let Some(slot) = tenants[idx].as_mut() {
                             slot.default.store(bytes, Ordering::Relaxed);
                             slot.pool.changed();
+                            slot.budget_model.default_bytes = bytes;
                         }
                     }
                     MultiOp::GovernParent { bytes } => {
                         parent.govern(bytes);
+                        parent_budget_model.govern(bytes);
                     }
                     MultiOp::GovernTenant { tenant, bytes } => {
                         let idx = tenant % num_tenants;
-                        if let Some(slot) = &tenants[idx] {
+                        if let Some(slot) = tenants[idx].as_mut() {
                             slot.pool.govern(bytes);
+                            slot.budget_model.govern(bytes);
                         }
                     }
                     MultiOp::DropTenant { tenant } => {
@@ -727,6 +795,7 @@ mod proptests {
                         tenants[idx] = Some(TenantSlot {
                             pool,
                             default,
+                            budget_model: BudgetModel::new(default_bytes),
                             reserved,
                             held_model: 0,
                             peak_model: 0,
@@ -735,7 +804,9 @@ mod proptests {
                     }
                 }
 
-                // Exact conservation invariants after every operation.
+                // Exact conservation and independent budget invariants after every operation.
+                let expected_parent_budget = parent_budget_model.effective_root();
+                prop_assert_eq!(parent.budget(), expected_parent_budget);
                 let sum_permits: u64 = permits.iter().map(|p| p.bytes).sum();
                 prop_assert_eq!(parent.held(), parent_held_model);
                 prop_assert_eq!(parent.held(), sum_permits);
@@ -748,6 +819,10 @@ mod proptests {
                             .filter(|p| p.tenant_idx == i)
                             .map(|p| p.bytes)
                             .sum();
+                        prop_assert_eq!(
+                            slot.pool.budget(),
+                            slot.budget_model.effective_member(expected_parent_budget)
+                        );
                         prop_assert_eq!(slot.pool.held(), slot.held_model);
                         prop_assert_eq!(slot.pool.held(), tenant_permits);
                         prop_assert_eq!(slot.pool.peak(), slot.peak_model);
@@ -793,6 +868,7 @@ mod proptests {
             ),
         ) {
             let root = InFlight::made(DefaultBudget::Fixed(default_bytes));
+            let mut budget_model = BudgetModel::new(default_bytes);
             let mut held_model = 0u64;
             let mut peak_model = 0u64;
             let mut permits: Vec<u64> = Vec::new();
@@ -805,12 +881,14 @@ mod proptests {
                             // Keep finite held bytes so subsequent additions check budget cap.
                             continue;
                         }
-                        let expected = held_model == 0 || held_model.saturating_add(bytes) <= root.budget();
+                        let expected_budget = budget_model.effective_root();
+                        let expected =
+                            held_model == 0 || held_model.saturating_add(bytes) <= expected_budget;
                         let got = root.try_take_root(bytes);
                         prop_assert_eq!(got, expected);
                         if got {
                             if held_model > 0 {
-                                prop_assert!(held_model + bytes <= root.budget());
+                                prop_assert!(held_model + bytes <= expected_budget);
                             }
                             held_model += bytes;
                             peak_model = peak_model.max(held_model);
@@ -827,9 +905,17 @@ mod proptests {
                             held_model -= bytes;
                         }
                     }
-                    2 => root.set_budget((arg != 0).then_some(arg)),
-                    _ => root.govern(arg),
+                    2 => {
+                        let ov = (arg != 0).then_some(arg);
+                        root.set_budget(ov);
+                        budget_model.set_override(ov);
+                    }
+                    _ => {
+                        root.govern(arg);
+                        budget_model.govern(arg);
+                    }
                 }
+                prop_assert_eq!(root.budget(), budget_model.effective_root());
                 prop_assert_eq!(root.held(), held_model);
                 prop_assert_eq!(root.peak(), peak_model);
                 prop_assert_eq!(permits.iter().copied().sum::<u64>(), held_model);
@@ -840,5 +926,55 @@ mod proptests {
             }
             prop_assert_eq!(root.held(), 0);
         }
+    }
+
+    /// Regression for review #1440 (#6273): reducing a sibling tenant's budget override, shared
+    /// default, or governor cap shrinks its effective reserved share and must wake waiting
+    /// sibling borrowers parked on the parent pool.
+    #[test]
+    fn sibling_budget_cut_wakes_waiting_borrower() {
+        let m = crate::wire::MAX_PAYLOAD;
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. Cut via `set_budget(Some(..))`.
+        let parent = Arc::new(InFlight::made(DefaultBudget::Fixed(m)));
+        let tenant_a = InFlight::within(&parent, DefaultBudget::Fixed(m), 0);
+        let b_default = Arc::new(AtomicU64::new(m));
+        let tenant_b = InFlight::within(&parent, DefaultBudget::Shared(Arc::clone(&b_default)), m);
+
+        assert!(tenant_a.try_take_within(&parent, 1));
+        let mut fut = Box::pin(tenant_a.take(1));
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        tenant_b.set_budget(Some(1));
+        assert!(fut.as_mut().poll(&mut cx).is_ready());
+        tenant_a.sub(2);
+
+        // 2. Cut via shared default + `changed()`.
+        tenant_b.set_budget(None);
+        assert!(tenant_a.try_take_within(&parent, 1));
+        let mut fut2 = Box::pin(tenant_a.take(1));
+        assert!(fut2.as_mut().poll(&mut cx).is_pending());
+        b_default.store(1, Ordering::Relaxed);
+        tenant_b.changed();
+        assert!(fut2.as_mut().poll(&mut cx).is_ready());
+        tenant_a.sub(2);
+
+        // 3. Cut via `govern(..)`.
+        // Parent = 3m -> half-parent cap is 1.5m; B reserves 1.5m, A holds m, C holds 1 ->
+        // A borrowing m/2 needs total m + 1 + m/2 + 1.5m = 3m + 1 > 3m (parks).
+        // Governing B down to m drops B's effective reservation from 1.5m to m and wakes A.
+        let parent3 = Arc::new(InFlight::made(DefaultBudget::Fixed(3 * m)));
+        let a3 = InFlight::within(&parent3, DefaultBudget::Fixed(3 * m), 0);
+        let b3 = InFlight::within(&parent3, DefaultBudget::Fixed(3 * m), 3 * m);
+        let c3 = InFlight::within(&parent3, DefaultBudget::Fixed(m), 0);
+        assert!(a3.try_take_within(&parent3, m));
+        assert!(c3.try_take_within(&parent3, 1));
+        let mut fut3 = Box::pin(a3.take(m / 2));
+        assert!(fut3.as_mut().poll(&mut cx).is_pending());
+        b3.govern(m);
+        assert!(fut3.as_mut().poll(&mut cx).is_ready());
+        a3.sub(m + m / 2);
+        c3.sub(1);
     }
 }
