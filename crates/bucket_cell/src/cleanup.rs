@@ -140,9 +140,9 @@ pub struct OriginKeep {
 ///
 /// Refuses any `at >= head.end` conservatively so cleanup never acts on an origin outside the
 /// counted state's view.
-pub async fn recover_origin<B: Bucket>(
+pub async fn recover_origin<B: Bucket, W: Bucket>(
     bucket: &B,
-    writer: &Writer<B>,
+    writer: &Writer<W>,
     head: &Head,
     at: u64,
 ) -> Result<OriginKeep, Error> {
@@ -273,9 +273,9 @@ pub async fn before_list_refs() {
 
 /// Deletes every candidate key that [`decide_doomed`] marks dead, removing only successfully
 /// deleted batches from `writer`'s in-memory candidate set so any failed batch retries next round.
-pub async fn delete_doomed<B: Bucket>(
+pub async fn delete_doomed<B: Bucket, W: Bucket>(
     bucket: &B,
-    writer: &Writer<B>,
+    writer: &Writer<W>,
     snapshot: &CleanupSnapshot,
     origins: &BTreeMap<u64, Arc<OriginKeep>>,
 ) -> CleanupResult {

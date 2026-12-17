@@ -499,7 +499,7 @@ mod handoff {
         }
     }
 
-    async fn setup(relist: bool, transfer: Transfer) -> Pages {
+    async fn setup_with_writer(relist: bool, transfer: Transfer) -> (Writer<Direct>, Pages) {
         let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
         let inner = Arc::new(Direct(sim.clone()));
         let cell = test_cell(1);
@@ -510,7 +510,11 @@ mod handoff {
         sim.advance(reader_pin::PIN_STALE + 1);
         writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
         let split = if relist { layout::origin(cell, origin.at) } else { layout::references(cell) };
-        Pages { inner, origin, split, transfer }
+        (writer, Pages { inner, origin, split, transfer })
+    }
+
+    async fn setup(relist: bool, transfer: Transfer) -> Pages {
+        setup_with_writer(relist, transfer).await.1
     }
 
     #[test]
@@ -547,7 +551,6 @@ mod handoff {
     }
 
     #[test]
-    #[ignore = "board 18883: lifecycle::referenced_at skips reader pins and unrecognized keepers under <C>refs/"]
     fn referenced_at_includes_pins_and_unrecognized_keepers() {
         block_on(async {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
@@ -556,18 +559,72 @@ mod handoff {
             reader_pin::ReaderPin::acquire(&bucket, cell, 1).await.unwrap();
             let unknown = format!("{}future", layout::origin(cell, 2));
             bucket.put(&unknown, bytes::Bytes::new(), PutMode::Create).await.unwrap();
-            let held = lifecycle::referenced_at(&bucket, cell).await.unwrap();
+            let held = bucket_cell::cleanup::list_refs(&bucket, cell).await.unwrap().ats;
             assert_eq!(held, BTreeSet::from([1, 2]));
         });
     }
 
     #[test]
-    #[ignore = "board 18883: lifecycle::referenced_at flat-lists <C>refs/ and misses a migrating origin across pages"]
     fn referenced_at_includes_migrating_origin() {
         block_on(async {
             let pages = setup(false, Transfer::Migrate).await;
-            let held = lifecycle::referenced_at(&pages, pages.origin.parent).await.unwrap();
+            let held = bucket_cell::cleanup::list_refs(&pages, pages.origin.parent).await.unwrap().ats;
             assert!(held.contains(&pages.origin.at));
+        });
+    }
+
+    /// Board 18874 / TLA+ rule `writerPrefixes`: a writer inline cleanup round over a paged
+    /// `<C>refs/` listing must list by delimiter so a concurrent ephemeral migration or promotion
+    /// across pages never hides the origin and deletes its checkpoint or data.
+    #[test]
+    fn writer_inline_cleanup_preserves_migrating_and_promoting_origins() {
+        block_on(async {
+            for transfer in [Transfer::Migrate, Transfer::Promote] {
+                let (writer, pages) = setup_with_writer(false, transfer).await;
+                let cell = pages.origin.parent;
+                let checkpoint = pages
+                    .inner
+                    .0
+                    .keys()
+                    .into_iter()
+                    .find(|key| {
+                        matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                            if segment == pages.origin.at)
+                    })
+                    .unwrap();
+                let snapshot = writer.cleanup_snapshot().expect("writer state is counted");
+                assert!(snapshot.has_potential_doomed(cell));
+                let listed = bucket_cell::cleanup::list_refs(&pages, cell).await.unwrap();
+                assert!(
+                    listed.unrecognized.is_none(),
+                    "unexpected unrecognized ref: {:?}",
+                    listed.unrecognized
+                );
+                let mut keep_ats = listed.ats;
+                keep_ats.extend(snapshot.counted.head.versions.iter().map(|v| v.at));
+                let mut origins = BTreeMap::new();
+                for at in keep_ats {
+                    let keep = bucket_cell::cleanup::recover_origin(
+                        &pages,
+                        &writer,
+                        &snapshot.counted.head,
+                        at,
+                    )
+                    .await
+                    .unwrap();
+                    origins.insert(at, Arc::new(keep));
+                }
+                bucket_cell::cleanup::delete_doomed(&pages, &writer, &snapshot, &origins).await;
+                assert!(
+                    pages.inner.0.keys().contains(&checkpoint),
+                    "writer inline cleanup deleted live origin checkpoint {checkpoint}"
+                );
+                let recovered =
+                    bucket_cell::recover(&*pages.inner, test_cell(4), Some(pages.origin))
+                        .await
+                        .unwrap();
+                assert_eq!(recovered.state.extents.len(), 4);
+            }
         });
     }
 
