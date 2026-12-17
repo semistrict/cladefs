@@ -1,0 +1,215 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-17-forkcell-probes",
+  "recorded_at": "2026-12-17T09:25:11Z",
+  "kind": "profile",
+  "title": "ForkCell phases in eight fresh processes at the failing revision",
+  "tags": [
+    "forkcell",
+    "hotbed",
+    "latency"
+  ],
+  "source": {
+    "commit": "8a574d8a4aa9cc9f47d48eabed222f60217afc39",
+    "branch": "main",
+    "dirty": true,
+    "board_task": 18812,
+    "baseline_id": "2026-12-17-forkcell-ci"
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "AMD EPYC",
+    "cpus": 32,
+    "filesystem": "tmpfs",
+    "isolated_bench": false,
+    "build_config": "bazel fastbuild"
+  },
+  "command": "hotbed run --arch amd64 --mem 8G -- bash -ec 'bazel build //crates/cladefs:latency_budget_test; bazel test //crates/cladefs:latency_budget_test --runs_per_test=8 --test_output=all --nocache_test_results --test_env=CLADEFS_ISOLATED_NOCAPTURE=1 --local_test_jobs=1'\nfor t in 1797499510000 1797499515000 1797499520000 1797499525000 1797499535000 1797499540000 1797499545000 1797499550000; do hotbed profile --node vultr-ord-b92f --from \"$t\" --to \"$((t+4999))\" --json --limit 500 | jq '[.data.stacks[] | select(.comm | startswith(\"fc_vcpu \")) | .samples | tonumber] | add'; done",
+  "cases": [
+    {
+      "suite": "latency-budget",
+      "name": "ForkCell",
+      "parameters": {
+        "level": "ordered",
+        "budget_ms": 100
+      },
+      "metrics": [
+        {
+          "name": "wall",
+          "value": 12521.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            15743,
+            52140,
+            8949,
+            11615,
+            11902,
+            13140,
+            13251,
+            11801
+          ]
+        },
+        {
+          "name": "process_cpu",
+          "value": 15457.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            14563,
+            36228,
+            11787,
+            15341,
+            15145,
+            17636,
+            16340,
+            15573
+          ]
+        },
+        {
+          "name": "block_bytes",
+          "value": 0.0,
+          "unit": "B",
+          "direction": "informational",
+          "samples": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "longest_1ms_sleep",
+          "value": 1095.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            2036,
+            8743,
+            1094,
+            1082,
+            1096,
+            1126,
+            1085,
+            1087
+          ]
+        },
+        {
+          "name": "version_open_and_validate",
+          "value": 6316.5,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            8487,
+            25137,
+            4838,
+            6386,
+            6247,
+            6176,
+            6886,
+            5880
+          ]
+        },
+        {
+          "name": "child_setup",
+          "value": 403.5,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            293,
+            276,
+            168,
+            481,
+            496,
+            561,
+            389,
+            418
+          ]
+        },
+        {
+          "name": "child_open",
+          "value": 3974.5,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            4828,
+            9476,
+            2665,
+            3236,
+            3646,
+            4432,
+            4303,
+            3566
+          ]
+        },
+        {
+          "name": "finish_and_dispatch_close",
+          "value": 218.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            198,
+            3998,
+            147,
+            209,
+            206,
+            301,
+            227,
+            245
+          ]
+        },
+        {
+          "name": "outside_local_fork",
+          "value": 1558.0,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            1937,
+            13253,
+            1131,
+            1303,
+            1307,
+            1670,
+            1446,
+            1692
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "hotbed",
+      "name": "host-cpu",
+      "parameters": {
+        "host_cpus": 48,
+        "hz": 20,
+        "interval_ms": 5000
+      },
+      "metrics": [
+        {
+          "name": "vcpu_samples_per_interval",
+          "value": 3265.0,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            4224,
+            3969,
+            3310,
+            3373,
+            3057,
+            3212,
+            3198,
+            3220
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Apply 18488.patch from https://hotbed.semistrict.com/board/18625 first. Command board-18812-i4yh. Guest CPU count. Process CPU and block bytes cover all threads. The sentinel sleep may straddle the call. Phase boundaries use cumulative times in fork_local_with_fsync. Outside includes transport and probe overhead. These are diagnostic observations under different load, with no optimization or speedup implied. Values are medians. Each worker sample count covers the five-second interval containing that boot\u2019s reader log and includes retained Firecracker vCPU stacks across all VMs."
+}

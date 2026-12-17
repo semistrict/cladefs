@@ -1,0 +1,75 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-17-forkcell-ci",
+  "recorded_at": "2026-12-17T08:41:19Z",
+  "kind": "profile",
+  "title": "ForkCell budget miss on a shared Vultr worker",
+  "tags": [
+    "forkcell",
+    "hotbed",
+    "latency"
+  ],
+  "source": {
+    "commit": "8a574d8a4aa9cc9f47d48eabed222f60217afc39",
+    "branch": "main",
+    "dirty": false,
+    "board_task": 18812,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "linux",
+    "kernel": "unknown",
+    "cpu_model": "unknown",
+    "cpus": 48,
+    "filesystem": "tmpfs",
+    "isolated_bench": false,
+    "build_config": "bazel fastbuild"
+  },
+  "command": "hotbed output ci-ci-test-rpc-cpdl --from 290 --to 313\nhotbed profile ci-ci-test-rpc-cpdl --from 1797496875000 --to 1797496884999 --limit 10000 --json\nfor t in 1797496870000 1797496875000 1797496880000; do hotbed profile --node vultr-ord-b92f --from \"$t\" --to \"$((t+4999))\" --json --limit 500 | jq '[.data.stacks[] | select(.comm | startswith(\"fc_vcpu \")) | .samples | tonumber] | add'; done",
+  "cases": [
+    {
+      "suite": "latency-budget",
+      "name": "ForkCell",
+      "parameters": {
+        "level": "ordered",
+        "budget_ms": 100
+      },
+      "metrics": [
+        {
+          "name": "wall",
+          "value": 133240.59,
+          "unit": "us",
+          "direction": "informational",
+          "samples": [
+            133240.59
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "hotbed",
+      "name": "host-cpu",
+      "parameters": {
+        "host_cpus": 48,
+        "hz": 20,
+        "interval_ms": 5000
+      },
+      "metrics": [
+        {
+          "name": "vcpu_samples_per_interval",
+          "value": 4078,
+          "unit": "count",
+          "direction": "informational",
+          "samples": [
+            3919,
+            4570,
+            4078
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "CI ci-7c098d8d/test-2. Zero spacing waits. The reader log at 08:41:19.042536 UTC falls in the middle interval. Eighteen other CladeFS commands overlapped that interval. CPU count is for the worker. The retained Firecracker vCPU stacks are a lower bound across all VMs. Node totals also include guest profiles. Only three of 24 command samples in that interval retained stack references, none attributable to ForkCell. No per-call scheduling or blocking data. Values are medians."
+}
