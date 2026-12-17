@@ -1082,27 +1082,101 @@ pub fn run_directed(
             return Err(io::Error::other("chain_b CoW write at 0 kept shared physical block"));
         }
 
-        // MAP_SHARED CoW writes (NO msync!) into chain_d while reading fan_0 via PTE-sized windows
-        // (<= 1 MiB) so chain_b/fan_0/chain_d never mix order-9 PMD and order-0 PTE entries on
-        // the same shared 2 MiB block (board 18945, Linux 6.18 fs/dax.c:459).
+        // MAP_SHARED CoW writes (NO msync!) into chain_d while keeping a live read mapping on
+        // fan_0. Each VMA is <= 1 MiB (PTE-only) so chain_b/fan_0/chain_d never mix order-9 PMD
+        // and order-0 PTE entries on the same shared 2 MiB block (board 18945, fs/dax.c:459).
         if cfg.enable_mmap {
-            let mut full_probe = vec![0u8; PMD];
-            mmap_read_pte_chunked(&fans[0].1, 0, &mut full_probe)?;
-            if full_probe[..64] != orig[..64] {
-                return Err(io::Error::other("fan_0 mmap read mismatch before chain_d CoW"));
-            }
+            // Keep live read mappings on fan_0 across chain_d's CoW writes to catch stale PTEs or
+            // cross-mapping CoW bleed before unmapping.
+            let fan_lo = MmapSlice::new(&fans[0].1, 0, MIB, false)?;
+            let fan_hi = MmapSlice::new(&fans[0].1, MIB, MIB, false)?;
+            let mut probe_lo = vec![0u8; MIB];
+            let mut probe_hi = vec![0u8; MIB];
+            fan_lo.read_into(&mut probe_lo);
+            fan_hi.read_into(&mut probe_hi);
+            check_bytes(
+                "fan_0 live lo before CoW",
+                &fans[0].1,
+                0,
+                &probe_lo,
+                &orig[..MIB],
+                "case 1a",
+            )?;
+            check_bytes(
+                "fan_0 live hi before CoW",
+                &fans[0].1,
+                MIB,
+                &probe_hi,
+                &orig[MIB..PMD],
+                "case 1a",
+            )?;
 
-            // Pre-fault read to establish shared PTE mappings before CoW writes.
-            let mut tmp = vec![0u8; large_len];
-            mmap_read_pte_chunked(&f_d, 0, &mut tmp)?;
+            // Live writable PTE mappings on chain_d: pre-fault read, CoW-write without msync, then
+            // re-read BOTH chain_d and fan_0 while all mappings remain live.
+            let mut d_lo = MmapSlice::new(&f_d, 0, MIB, true)?;
+            let mut d_hi = MmapSlice::new(&f_d, MIB, large_len - MIB, true)?;
+            let mut d_buf_lo = vec![0u8; MIB];
+            let mut d_buf_hi = vec![0u8; large_len - MIB];
+            d_lo.read_into(&mut d_buf_lo);
+            d_hi.read_into(&mut d_buf_hi);
+            check_bytes("chain_d live lo before CoW", &f_d, 0, &d_buf_lo, &orig[..MIB], "case 1a")?;
+            check_bytes(
+                "chain_d live hi before CoW",
+                &f_d,
+                MIB,
+                &d_buf_hi,
+                &orig[MIB..large_len],
+                "case 1a",
+            )?;
+
             for &(off, len, tag) in
                 &[(0usize, 128usize, 0x1020u64), (MIB + 123, 256, 0x1021), (PMD - 64, 192, 0x1022)]
             {
                 let buf = make_payload(len, tag, off);
-                // msync_mode = 2: deliberately skip msync to test DAX dirty tracking on CoW faults.
-                mmap_write_pte_chunked(&f_d, off, &buf, 2)?;
+                if off < MIB {
+                    d_lo.write_at(off, &buf);
+                } else {
+                    d_hi.write_at(off - MIB, &buf);
+                }
                 report.mmap_writes += 1;
             }
+
+            let exp_d = &expected["directed/chain_d.bin"];
+            d_lo.read_into(&mut d_buf_lo);
+            d_hi.read_into(&mut d_buf_hi);
+            check_bytes("chain_d live lo after CoW", &f_d, 0, &d_buf_lo, &exp_d[..MIB], "case 1a")?;
+            check_bytes(
+                "chain_d live hi after CoW",
+                &f_d,
+                MIB,
+                &d_buf_hi,
+                &exp_d[MIB..large_len],
+                "case 1a",
+            )?;
+            fan_lo.read_into(&mut probe_lo);
+            fan_hi.read_into(&mut probe_hi);
+            check_bytes(
+                "fan_0 live lo after CoW",
+                &fans[0].1,
+                0,
+                &probe_lo,
+                &orig[..MIB],
+                "case 1a",
+            )?;
+            check_bytes(
+                "fan_0 live hi after CoW",
+                &fans[0].1,
+                MIB,
+                &probe_hi,
+                &orig[MIB..PMD],
+                "case 1a",
+            )?;
+
+            // Deliberately drop without msync to verify DAX dirty tracking on CoW faults.
+            drop(d_hi);
+            drop(d_lo);
+            drop(fan_hi);
+            drop(fan_lo);
         } else {
             for &(off, len, tag) in
                 &[(0usize, 128usize, 0x1020u64), (MIB + 123, 256, 0x1021), (PMD - 64, 192, 0x1022)]
@@ -1133,8 +1207,8 @@ pub fn run_directed(
 
         // Case 1b: Dedicated 2 MiB PMD-aligned shared read + PMD CoW downgrade (no msync!).
         // Isolated from PTE-mapped siblings because of board 18945 (fs/dax.c:459): `pmd_src` and
-        // `pmd_cow` are never PTE-mapped after `pmd_src` faults an order-9 PMD folio; they are
-        // verified via `pread` and host-side oracles instead.
+        // `pmd_cow` are never PTE-mapped on still-shared tail pages after `pmd_src` faults an
+        // order-9 PMD folio; post-CoW full-file checks use `pread` and host-side oracles.
         let p_pmd_src = dir.join("pmd_src.bin");
         let p_pmd_cow = dir.join("pmd_cow.bin");
         let pmd_orig = make_payload(PMD, 0x1030, 0);
@@ -1149,17 +1223,57 @@ pub fn run_directed(
             let src_map = MmapSlice::new_pmd_aligned(&f_pmd_src, PMD, false)?;
             let mut probe = vec![0u8; PMD];
             src_map.read_into(&mut probe);
-            if probe[..64] != pmd_orig[..64] {
-                return Err(io::Error::other("pmd_src PMD read mismatch before pmd_cow CoW"));
-            }
+            check_bytes(
+                "pmd_src live PMD before CoW",
+                &f_pmd_src,
+                0,
+                &probe,
+                &pmd_orig,
+                "case 1b",
+            )?;
             let mut cow_map = MmapSlice::new_pmd_aligned(&f_pmd_cow, PMD, true)?;
             cow_map.read_into(&mut probe);
-            for &(off, len, tag) in
-                &[(0usize, 128usize, 0x1031u64), (MIB + 123, 256, 0x1032), (PMD - 64, 64, 0x1033)]
-            {
+            check_bytes(
+                "pmd_cow live PMD before CoW",
+                &f_pmd_cow,
+                0,
+                &probe,
+                &pmd_orig,
+                "case 1b",
+            )?;
+            let pmd_writes =
+                [(0usize, 128usize, 0x1031u64), (MIB + 123, 256, 0x1032), (PMD - 64, 64, 0x1033)];
+            for &(off, len, tag) in &pmd_writes {
                 let buf = make_payload(len, tag, off);
                 cow_map.write_at(off, &buf);
                 report.mmap_writes += 1;
+            }
+            // While both PMD mappings remain live:
+            // 1. Re-read ALL 2 MiB of `src_map` (still PMD-mapped) to catch any CoW bleed.
+            src_map.read_into(&mut probe);
+            check_bytes("pmd_src live PMD after CoW", &f_pmd_src, 0, &probe, &pmd_orig, "case 1b")?;
+            // 2. Re-read the 3 CoW-allocated private pages directly through `cow_map` to verify
+            //    the live mapping reflects every write (still-shared tail pages are not PTE-faulted
+            //    through `cow_map` due to board 18945, fs/dax.c:459; `pread` verifies all 2 MiB).
+            let exp_pmd_cow = &expected["directed/pmd_cow.bin"];
+            let mut page_buf = [0u8; PAGE];
+            for &page_off in &[0usize, MIB, PMD - PAGE] {
+                // SAFETY: `page_off + PAGE <= PMD == cow_map.len`, `cow_map.delta == 0`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        cow_map.base.add(page_off),
+                        page_buf.as_mut_ptr(),
+                        PAGE,
+                    );
+                }
+                check_bytes(
+                    "pmd_cow live CoW page after CoW",
+                    &f_pmd_cow,
+                    page_off,
+                    &page_buf,
+                    &exp_pmd_cow[page_off..page_off + PAGE],
+                    "case 1b",
+                )?;
             }
             // Deliberately drop without msync to verify DAX dirty tracking on PMD CoW downgrade.
             drop(cow_map);
@@ -1206,9 +1320,18 @@ pub fn run_directed(
         report.ficloneranges += 3;
 
         // Verify partial-block unaligned length fails cleanly with EINVAL.
-        let bad = ficlonerange(&f_src, 0, 1234, &f_dst, 0);
-        if bad.is_ok() {
-            return Err(io::Error::other("FICLONERANGE accepted unaligned mid-file length 1234"));
+        match ficlonerange(&f_src, 0, 1234, &f_dst, 0) {
+            Ok(()) => {
+                return Err(io::Error::other(
+                    "FICLONERANGE accepted unaligned mid-file length 1234",
+                ));
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(err) => {
+                return Err(io::Error::other(format!(
+                    "FICLONERANGE unaligned length 1234 returned unexpected error (expected EINVAL): {err}"
+                )));
+            }
         }
 
         let cow_patch = make_payload(80, 0x2003, 0);
@@ -1511,13 +1634,20 @@ pub fn run_directed(
         let orig_rd = Arc::new(orig);
         let stop_rd = Arc::clone(&stop);
         let errs_rd = Arc::clone(&reader_errs);
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let reader_iters = Arc::new(AtomicUsize::new(0));
+        let cloner_iters = Arc::new(AtomicUsize::new(0));
         let enable_mmap = cfg.enable_mmap;
 
+        let start_rd = Arc::clone(&start);
+        let iters_rd = Arc::clone(&reader_iters);
         let reader = std::thread::spawn(move || {
             let Ok(f) = File::open(&p_a_rd) else {
                 errs_rd.fetch_add(1, Ordering::Relaxed);
+                start_rd.wait();
                 return;
             };
+            start_rd.wait();
             let mut buf = vec![0u8; PAGE];
             let mut step = 0usize;
             while !stop_rd.load(Ordering::Acquire) {
@@ -1538,6 +1668,7 @@ pub fn run_directed(
                     return;
                 }
                 step += 1;
+                iters_rd.fetch_add(1, Ordering::Release);
             }
         });
 
@@ -1546,11 +1677,15 @@ pub fn run_directed(
         let p_a_churn = p_a.clone();
         let stop_churn = Arc::clone(&stop);
         let errs_churn = Arc::clone(&reader_errs);
+        let start_churn = Arc::clone(&start);
+        let iters_churn = Arc::clone(&cloner_iters);
         let cloner = std::thread::spawn(move || {
             let Ok(src) = File::open(&p_a_churn) else {
                 errs_churn.fetch_add(1, Ordering::Relaxed);
+                start_churn.wait();
                 return;
             };
+            start_churn.wait();
             let mut iter = 0usize;
             while !stop_churn.load(Ordering::Acquire) && iter < 24 {
                 let tmp = dir_churn.join(format!("conc_tmp_{iter}.bin"));
@@ -1569,12 +1704,19 @@ pub fn run_directed(
                     return;
                 }
                 iter += 1;
+                iters_churn.fetch_add(1, Ordering::Release);
             }
         });
 
         let p_b_wr = p_b.clone();
+        let start_b = Arc::clone(&start);
+        let rd_iters_b = Arc::clone(&reader_iters);
+        let cl_iters_b = Arc::clone(&cloner_iters);
+        let errs_b = Arc::clone(&reader_errs);
         let writer_b = std::thread::spawn(move || -> io::Result<usize> {
-            let f = open_rw(&p_b_wr)?;
+            let f = open_rw(&p_b_wr);
+            start_b.wait();
+            let f = f?;
             let mut count = 0usize;
             for p in (0..64usize).step_by(2) {
                 let off = p * PAGE;
@@ -1586,18 +1728,37 @@ pub fn run_directed(
                 } else {
                     f.write_all_at(&buf, off as u64)?;
                 }
+                if p == 32 {
+                    // Ensure reader and cloner both make real progress while writers are mid-way.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while (rd_iters_b.load(Ordering::Acquire) == 0
+                        || cl_iters_b.load(Ordering::Acquire) == 0)
+                        && errs_b.load(Ordering::Acquire) == 0
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                } else if p % 8 == 0 {
+                    std::thread::yield_now();
+                }
             }
             f.sync_all()?;
             Ok(count)
         });
 
         let p_c_wr = p_c.clone();
+        let start_c = Arc::clone(&start);
         let writer_c = std::thread::spawn(move || -> io::Result<()> {
-            let f = open_rw(&p_c_wr)?;
+            let f = open_rw(&p_c_wr);
+            start_c.wait();
+            let f = f?;
             for p in (1..64usize).step_by(2) {
                 let off = p * PAGE;
                 let buf = make_payload(512 - 17, 0x7200 + p as u64, off + 17);
                 f.write_all_at(&buf, (off + 17) as u64)?;
+                if p % 8 == 1 {
+                    std::thread::yield_now();
+                }
             }
             f.sync_all()?;
             Ok(())
@@ -1606,6 +1767,8 @@ pub fn run_directed(
         let mmap_count =
             writer_b.join().map_err(|_| io::Error::other("conc writer_b panicked"))??;
         writer_c.join().map_err(|_| io::Error::other("conc writer_c panicked"))??;
+        let reader_during_writers = reader_iters.load(Ordering::Acquire);
+        let cloner_during_writers = cloner_iters.load(Ordering::Acquire);
         stop.store(true, Ordering::Release);
         reader.join().map_err(|_| io::Error::other("conc reader panicked"))?;
         cloner.join().map_err(|_| io::Error::other("conc cloner panicked"))?;
@@ -1615,6 +1778,12 @@ pub fn run_directed(
         if errs != 0 {
             return Err(io::Error::other(format!(
                 "concurrent reflink stress hit {errs} reader/cloner errors"
+            )));
+        }
+        if reader_during_writers == 0 || cloner_during_writers == 0 {
+            return Err(io::Error::other(format!(
+                "concurrent reflink stress workers made no progress during writers: \
+                 reader_iters={reader_during_writers} cloner_iters={cloner_during_writers}"
             )));
         }
         drop(f_a);

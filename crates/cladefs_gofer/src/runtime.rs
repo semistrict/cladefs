@@ -299,18 +299,37 @@ impl GoferVm {
     /// cell for journal-replay recovery.
     #[cfg(test)]
     pub(crate) fn kill_unclean(self) -> Result<()> {
-        let pid = self.vm.pid();
+        use std::os::fd::AsRawFd as _;
+
         drop(self.dax_reader);
-        // SAFETY: Signals the helper subprocess owned by this test VM.
-        let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+        // Signal via the helper's pidfd rather than a numeric PID so the concurrent reaper cannot
+        // cause PID reuse to target an unrelated process.
+        // SAFETY: `self.vm.pidfd()` is a live pidfd owned by `self.vm`; `siginfo` is NULL and
+        // `flags` is 0 per `pidfd_send_signal(2)`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.vm.pidfd().as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
         if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ESRCH) {
-                return Err(err).context("SIGKILL cladefs-unkernel-dax");
-            }
+            return Err(io::Error::last_os_error())
+                .context("pidfd_send_signal(SIGKILL) cladefs-unkernel-dax");
         }
-        // Reap the killed helper via `stop()` (which observes exit and cleans up pipes/threads).
-        let _ = self.vm.stop();
+        // Reap the killed helper via `stop()` and verify it actually died from SIGKILL rather than
+        // exiting earlier on its own.
+        let exit =
+            self.vm.stop().context("reaping killed cladefs-unkernel-dax")?.ok_or_else(|| {
+                anyhow::anyhow!("cladefs-unkernel-dax missing exit status after SIGKILL")
+            })?;
+        let expected_code = 128u32 + u32::try_from(libc::SIGKILL).expect("SIGKILL fits in u32");
+        anyhow::ensure!(
+            matches!(exit.kind, unkernel_host::ExitKind::Fatal) && exit.code == expected_code,
+            "expected SIGKILL termination (Fatal/{expected_code}), got {exit:?}"
+        );
         Ok(())
     }
 }

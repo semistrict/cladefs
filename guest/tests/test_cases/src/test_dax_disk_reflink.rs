@@ -503,43 +503,104 @@ mod guest {
         }
     }
 
-    fn spawn_background_reflink_churn() {
+    struct BgChurnHandle {
+        iters: Vec<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+        first_err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    }
+
+    impl BgChurnHandle {
+        fn check_err(&self) {
+            if let Some(err) = self.first_err.lock().unwrap().as_ref() {
+                panic!("background reflink churn failed: {err}");
+            }
+        }
+
+        fn wait_for_progress(&self, min_iters_per_worker: usize, timeout: Duration) {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                self.check_err();
+                if self
+                    .iters
+                    .iter()
+                    .all(|c| c.load(std::sync::atomic::Ordering::Acquire) >= min_iters_per_worker)
+                {
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let counts: Vec<usize> = self
+                        .iters
+                        .iter()
+                        .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                        .collect();
+                    panic!(
+                        "timed out waiting for background reflink churn workers to reach \
+                         {min_iters_per_worker} iterations (counts={counts:?})"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    fn spawn_background_reflink_churn() -> BgChurnHandle {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
         const FICLONE: u32 = 0x4004_9409;
         fs::create_dir_all(BG_DIR).unwrap();
+        let first_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let mut iters = Vec::new();
         for worker in 0..2usize {
+            let counter = Arc::new(AtomicUsize::new(0));
+            iters.push(Arc::clone(&counter));
+            let err_slot = Arc::clone(&first_err);
             std::thread::spawn(move || {
                 let src_path = format!("{BG_DIR}/bg_src_{worker}.bin");
                 let dst_path = format!("{BG_DIR}/bg_dst_{worker}.bin");
                 let mut iter = 0u64;
                 let mut buf = vec![0x55u8; 4 << 20];
                 loop {
-                    let seed_byte = ((iter as u8).wrapping_mul(29).wrapping_add(worker as u8)) | 1;
-                    buf.fill(seed_byte);
-                    if let Ok(src) = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&src_path)
-                        && src.write_all_at(&buf, 0).is_ok()
-                        && let Ok(dst) = OpenOptions::new()
+                    let step = (|| -> std::io::Result<()> {
+                        let seed_byte =
+                            ((iter as u8).wrapping_mul(29).wrapping_add(worker as u8)) | 1;
+                        buf.fill(seed_byte);
+                        let src = OpenOptions::new()
                             .read(true)
                             .write(true)
                             .create(true)
                             .truncate(true)
-                            .open(&dst_path)
-                    {
+                            .open(&src_path)?;
+                        src.write_all_at(&buf, 0)?;
+                        let dst = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&dst_path)?;
                         // SAFETY: Valid open descriptors; `FICLONE` takes `src_fd` by value.
-                        let _ =
+                        let rc =
                             unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+                        if rc != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
                         let patch = [seed_byte ^ 0xff; 64 * 1024];
-                        let _ = dst.write_all_at(&patch, ((iter % 32) as u64) * 4096);
-                        let _ = dst.sync_data();
+                        dst.write_all_at(&patch, ((iter % 32) as u64) * 4096)?;
+                        dst.sync_data()?;
+                        Ok(())
+                    })();
+                    if let Err(err) = step {
+                        let mut guard = err_slot.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(format!("worker {worker} iter {iter}: {err}"));
+                        }
+                        return;
                     }
+                    counter.fetch_add(1, Ordering::Release);
                     iter = iter.wrapping_add(1);
                 }
             });
         }
+        BgChurnHandle { iters, first_err }
     }
 
     impl Test for TestDaxDiskReflink {
@@ -615,8 +676,8 @@ mod guest {
                     // SAFETY: Plain `sync(2)` to push round 2 fsynced data through XFS.
                     unsafe { libc::sync() };
 
-                    spawn_background_reflink_churn();
-                    std::thread::sleep(Duration::from_millis(250));
+                    let bg_churn = spawn_background_reflink_churn();
+                    bg_churn.wait_for_progress(2, Duration::from_secs(30));
 
                     let mut conn = crate::reconnect::exchange(
                         || try_vsock_connect(CRASH_PORT),
@@ -627,7 +688,8 @@ mod guest {
                     conn.flush().unwrap();
                     // Wait for host SIGKILL while background reflink/CoW threads keep running.
                     loop {
-                        std::thread::sleep(Duration::from_secs(1));
+                        bg_churn.check_err();
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                 }
                 "verify" => {
