@@ -6,7 +6,7 @@
 //! checks on Linux.
 //!
 //! When `MachineSpec.cpu_template` is empty (`""`), `machined` boots Firecracker in host
-//! passthrough mode, hiding only hardware virtualization on x86_64 ([`no_nested_x86_template`]),
+//! passthrough mode, by default hiding hardware virtualization on x86_64 ([`no_nested_x86_template`]),
 //! and enforces an exact raw host CPU fingerprint match on `RestoreMachine`.
 //! When a portable template is selected (e.g. `"auto"`, `"x86-64-v3"`, `"x86-64-v2"`, `"armv8.0"`,
 //! or a Firecracker static template such as `"T2A"` / `"V1N1"`), `machined`:
@@ -335,10 +335,14 @@ impl HostCpu {
 
     /// Resolves `requested` against this host, validates host compatibility, and builds the
     /// Firecracker CPU configuration and fingerprint.
-    pub(crate) fn resolve_and_check(&self, requested: CpuTemplate) -> Result<ResolvedCpu, Status> {
+    pub(crate) fn resolve_and_check(
+        &self,
+        requested: CpuTemplate,
+        nested: bool,
+    ) -> Result<ResolvedCpu, Status> {
         let template = requested.resolve_for_arch(&self.arch)?;
         if template == CpuTemplate::None {
-            let fc_config = if self.arch == "x86_64" {
+            let fc_config = if self.arch == "x86_64" && !nested {
                 FirecrackerCpuConfig::Custom(no_nested_x86_template())
             } else {
                 FirecrackerCpuConfig::Passthrough
@@ -708,7 +712,7 @@ const EXT1_ECX_SVM: u32 = 1 << 2;
 /// enable neither unless its CPUID has it. A guest's nested guest creates its VM's shadow MMU,
 /// and KVM then allocates ~10 bytes a page of every memslot at once (`rmap`, `write_count`): ~26
 /// GiB for a 10 TiB DAX window, which neither cladefsd's governor nor the VM's cgroup bounds.
-/// machined offers Linux guests no nested virtualization (`checks::plan`).
+/// Only explicit, bounded nested guests bypass this mask (`checks::plan`).
 ///
 /// Leaves 0x1 and 0x80000001 are in every x86_64 CPU's CPUID, so Firecracker always finds them;
 /// their KVM flags are 0 (neither is indexed by subleaf).
@@ -1042,7 +1046,9 @@ mod tests {
     #[test]
     fn host_passthrough_hides_only_hardware_virtualization() {
         let x86 = host("x86_64");
-        let resolved = x86.resolve_and_check(CpuTemplate::None).unwrap();
+        let nested = x86.resolve_and_check(CpuTemplate::None, true).unwrap();
+        assert_eq!(nested.fc_config, FirecrackerCpuConfig::Passthrough);
+        let resolved = x86.resolve_and_check(CpuTemplate::None, false).unwrap();
         assert_eq!(resolved.fingerprint, x86.raw_fingerprint, "restores still match the host");
         assert_eq!(resolved.template_name, None);
         let FirecrackerCpuConfig::Custom(config) = resolved.fc_config else {
@@ -1069,7 +1075,7 @@ mod tests {
         assert_eq!(changed, expected);
 
         let arm = host("aarch64");
-        let resolved = arm.resolve_and_check(CpuTemplate::None).unwrap();
+        let resolved = arm.resolve_and_check(CpuTemplate::None, false).unwrap();
         assert_eq!(resolved.fc_config, FirecrackerCpuConfig::Passthrough);
         assert_eq!(resolved.fingerprint, arm.raw_fingerprint);
     }

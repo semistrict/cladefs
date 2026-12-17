@@ -841,7 +841,8 @@ impl Vm {
         } else {
             HostCpu::probe_with_kvm()?
         };
-        let resolved_cpu = host_cpu.resolve_and_check(plan.cpu_template)?;
+        let resolved_cpu =
+            host_cpu.resolve_and_check(plan.cpu_template, spec.nested_virtualization)?;
         let cpu_fingerprint = resolved_cpu.fingerprint;
         let cpu_template_name = resolved_cpu.template_name;
         let fc_cpu_config = resolved_cpu.fc_config;
@@ -937,7 +938,8 @@ impl Vm {
             memory_bytes,
             std::iter::once(dax_bytes).chain(resolved_extras.iter().map(|&(_, _, win)| win)),
         )?;
-        kvm_mmu::host().check_windows(total_dax_bytes)?;
+        let kvm = kvm_mmu::Exposure::boot(total_dax_bytes, spec.nested_virtualization)?;
+        kvm_mmu::host().check(kvm)?;
 
         jail::require_isolation_privileges()?;
 
@@ -1375,7 +1377,7 @@ impl Vm {
             cpu_fingerprint,
             cpu_template_name,
             root_cell,
-            kvm_mmu::Exposure { dax_window_bytes: total_dax_bytes, nesting_hidden: true },
+            kvm,
             attached_extras,
             has_network,
             caller_memory_backend,
@@ -1784,7 +1786,7 @@ impl Vm {
                     .extra_disks
                     .iter()
                     .map(|d| d.dax_window_bytes)
-                    .sum::<u64>()
+                    .fold(0_u64, u64::saturating_add)
                     .saturating_add(restored_cfg.root_dax_window_bytes),
             )?;
 
@@ -1809,7 +1811,7 @@ impl Vm {
                 labels: Default::default(),
                 root_dax_window_bytes: restored_cfg.root_dax_window_bytes,
                 balloon: restored_cfg.balloon,
-                nested_virtualization: false,
+                nested_virtualization: cfg!(target_arch = "x86_64") && !restored_kvm.nesting_hidden,
                 memory_backend_socket: restore.memory_backend_socket,
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
                 extra_disks: restored_cfg.extra_disks,
