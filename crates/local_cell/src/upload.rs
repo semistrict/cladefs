@@ -49,7 +49,7 @@ mod encrypted;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 
-use crate::takings::{Kept, Plan, Unborn};
+use crate::takings::{Kept, Opens, Plan, Unborn};
 use crate::{Dir, DirHold, HeldParts, LocalCell, Opening, Recovering, relocations};
 use bucket_cell::cache::Cache;
 use bucket_cell::fetch::Budget;
@@ -1054,10 +1054,11 @@ fn inspect_unborn_plan<D: Dir>(
         options.volume.as_ref().map(|v| v.id()),
         true,
     )?;
-    let chain = bucket_cell::writer::newborn_of(cell, head.epoch, &unborn.state);
-    let cold_uploaded = unborn.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
-    let taken_cell = TakenCell::of(head, &unborn.state, chain);
-    claimed.inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded, false)
+    let Opens { state, keys, .. } = unborn.opens()?;
+    let chain = bucket_cell::writer::newborn_of(cell, head.epoch, state);
+    let cold_uploaded = state.last_commit.map_or(0, extent_frame::segment::epoch_of);
+    let taken_cell = TakenCell::of(head, state, chain);
+    claimed.inspect_local(state.clone(), &taken_cell, keys, cold_uploaded, false)
 }
 /// Inspects a closed bucket-backed cell directory strictly read-only without taking its bucket
 /// head, mutating local disk, or fencing an active writer (board 16190, review 719 #4428–#4431,
@@ -1130,6 +1131,14 @@ pub async fn inspect_for_read_on<D: Dir>(
     }
 
     for attempt in 0..MAX_INSPECT_RETRIES {
+        // cladefs: of a making a boot resumed (board 18522), no plan to inspect at once: the cell
+        // as its head says, once its making made it.
+        if let Some(unborn) = host.and_then(|host| host.takings.peek_unborn(cell, claimed.bucket()))
+            && unborn.opens.is_none()
+        {
+            cancel.run(unborn.making.clone().map(|_| Ok::<_, Failure>(()))).await?;
+            continue;
+        }
         // Snapshot whether this host currently holds a local unborn plan BEFORE reading the
         // bucket head so a delayed 404 racing with background making settlement triggers a retry
         // instead of falsely returning `NoCell` (review 853 #4996).
@@ -3737,8 +3746,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 Some(Ok(writer)) => Some(writer),
                 Some(Err(err)) => {
                     // Its commits, an earlier opening's among them, handed to the daemon, whose
-                    // drain waits for them: this uploader stops (hotbed review 712 #4413).
+                    // drain waits for them: this uploader stops (hotbed review 712 #4413). Not of
+                    // a making left to the next boot (board 18522), which hands them over then.
                     if let Some(host) = &self.host
+                        && !making_deferred(&err)
                         && self.cell().wal_bytes().map_or(true, |bytes| bytes > 0)
                     {
                         host.takings.tell_unuploaded(self.cell().description().cell);
@@ -4614,26 +4625,33 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // adopted, opened at once on what that opening left (board 16305). When upgrading an
         // unborn `Ordered` cell to `Fsync::Wal`, wait for its head creation to land and fall
         // through to `head::take` so `head.level = Some(Fsync::Wal)` is durably persisted
-        // (review 916 #5357).
+        // (review 916 #5357). Of a making a boot resumed, nothing to open on at once (board
+        // 18522): its making waited for likewise, ended whichever way, the cell then taken as its
+        // head says, or found none.
         if self.options.require_wal.is_none()
             && let Some(host) = &self.host
             && let Some(unborn) = host.takings.adopt(cell, recovering.bucket())
         {
-            if self.options.fsync == bucket_cell::layout::Fsync::Wal
-                && unborn.head.level != Some(bucket_cell::layout::Fsync::Wal)
+            let resumed = unborn.opens.is_none();
+            if resumed
+                || (self.options.fsync == bucket_cell::layout::Fsync::Wal
+                    && unborn.head.level != Some(bucket_cell::layout::Fsync::Wal))
             {
                 if placement < unborn.token.load(std::sync::atomic::Ordering::Acquire) {
                     host.takings.leave(unborn, false);
                     return Err(bucket_cell::Error::Stale.into());
                 }
-                match cancel.run(unborn.making.clone()).await {
-                    Ok(_) => {}
-                    Err(err) => {
-                        if unborn.making.peek().is_none() {
-                            host.takings.leave(unborn, false);
-                        }
-                        return Err(err);
+                let waited = unborn.making.clone().map(|made| match made {
+                    // A resumed making's end, whichever: its head, or none, read by the take
+                    // below, which answers for the cell as the bucket holds it.
+                    Err(_) if resumed => Ok(()),
+                    made => made.map(drop),
+                });
+                if let Err(err) = cancel.run(waited).await {
+                    if unborn.making.peek().is_none() {
+                        host.takings.leave(unborn, false);
                     }
+                    return Err(err);
                 }
             } else {
                 if let Some(p) = probe.take() {
@@ -4842,7 +4860,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// ([`Started::Making`]): uploading waits for it, so that nothing of the cell reaches the bucket
     /// before its head (the spec's `recordBeforeUpload`).
     ///
-    /// At the Ordered level a host lost before the head lands loses the cell, as Ordered allows.
+    /// Its making kept in its directory first ([`crate::making_record`], board 18522): a host
+    /// whose daemon stops before the head lands, drained, killed or crashed, makes it as it boots
+    /// again; at the Ordered level, a cell is lost with its host's disk alone.
     async fn start_root(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -4853,19 +4873,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let cell = recovering.cell();
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
-        let level = if self.options.fsync == bucket_cell::layout::Fsync::Wal {
-            if storage < bucket_cell::layout::STORAGE_WAL {
-                return Err(bucket_cell::Error::FormatGated {
-                    family: "storage",
-                    needed: bucket_cell::layout::STORAGE_WAL,
-                    gated: storage,
-                }
-                .into());
-            }
-            Some(bucket_cell::layout::Fsync::Wal)
-        } else {
-            None
-        };
+        let level = self.unborn_level(storage)?;
         // cladefs: claimed in its create, its first claim's epoch opened (doc-33: `opened` = 1), so
         // that a taker going on from it walks what its maker uploaded before any state of its.
         let planned = Head {
@@ -4883,66 +4891,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
         let head = Head { fast_wal: None, ..head };
         let (state, _) = bucket_cell::writer::newborn(cell, head.epoch);
-        let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
-        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let confirmed_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let making = {
-            let (bucket, head, token, published, confirmed_token) = (
-                bucket.clone(),
-                head.clone(),
-                token.clone(),
-                published.clone(),
-                confirmed_token.clone(),
-            );
-            async move {
-                // cladefs: BUGGIFY (board 16305): the head created long after the cell opened, as
-                // a slow bucket makes it, so that its commits, its close and the collector's passes
-                // race it.
-                if upload_site(4789, 0.2) {
-                    bucket_cell::buggify::hold(Duration::from_secs(2)).await;
-                }
-                published.store(true, std::sync::atomic::Ordering::SeqCst);
-                let head = Head { token: token.load(std::sync::atomic::Ordering::SeqCst), ..head };
-                let held = lifecycle::create_taken(&*bucket, cell, head).await?;
-                confirmed_token.fetch_max(held.head.token, std::sync::atomic::Ordering::Release);
-                // Best-effort post-create raise: NEVER fail making after the head landed
-                // (review 862 finding 5061); returning `Ok(held)` lets `Takings::settle` hand the
-                // landed head and desired token to the retrying background raiser.
-                match made_at_token(&bucket, cell, held.clone(), &token).await {
-                    Ok(raised) => {
-                        confirmed_token
-                            .fetch_max(raised.head.token, std::sync::atomic::Ordering::Release);
-                        Ok(raised)
-                    }
-                    // Head already landed; leave token raise to `Takings::settle`'s retrying raiser.
-                    Err(_) => Ok(held),
-                }
-            }
-        };
-        let bucket_url = recovering.bucket().map(str::to_owned);
-        let raiser = make_raiser(
-            self.host.clone(),
-            Arc::clone(bucket),
-            self.spawn.clone(),
-            (cell, bucket_url.clone()),
-        );
+        let ended = self.record_making(&recovering, (&head, storage), (None, false)).await?;
+        let publishing = Publishing::at(placement);
+        let making = root_making(bucket.clone(), cell, head.clone(), publishing.clone(), ended);
+        let planned = self.plan(&recovering, bucket, (head, publishing), None);
         let planned = Plan {
-            cell,
-            bucket: bucket_url,
-            head,
-            keys,
-            state,
-            layer: None,
-            parent_hold: None,
-            token,
-            initial_token: placement,
-            published,
-            confirmed_token,
-            raiser,
+            opens: Some(Opens { keys, state, layer: None }),
             // A cell of its own, made of no parent: nothing of its making waits on another's take.
             deleting: tokio::sync::watch::channel(false).0,
+            ..planned
         };
-        let (unborn, begin) = self.plan_unborn(planned, making.boxed());
+        let (unborn, begin) = plan_unborn(self.host.clone(), self.spawn.clone(), planned, making);
         self.open_unborn(recovering, options, storage, &unborn, placement).await?;
         begin();
         Ok(Started::Making(unborn))
@@ -4958,6 +4917,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// nothing of the child reaches the bucket before its head is made (`recordBeforeUpload`). A
     /// fork that fails (its version dropped meanwhile) gives its child up in the bucket, and fails
     /// its uploading: the child's commits are refused (`EIO`), none promised past the daemon.
+    /// Its making kept in its directory first, as a root's ([`Shared::start_root`]).
     async fn start_fork(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -4987,19 +4947,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
-        let level = if self.options.fsync == bucket_cell::layout::Fsync::Wal {
-            if storage < bucket_cell::layout::STORAGE_WAL {
-                return Err(bucket_cell::Error::FormatGated {
-                    family: "storage",
-                    needed: bucket_cell::layout::STORAGE_WAL,
-                    gated: storage,
-                }
-                .into());
-            }
-            Some(bucket_cell::layout::Fsync::Wal)
-        } else {
-            None
-        };
+        let level = self.unborn_level(storage)?;
         // Claimed in its create, as a root made here is ([`Shared::start_root`]). Being made until
         // its fork is, as a fork of the bucket's path is (`forks_pending`, board 16688: this path
         // left the rule out, which turned off then changed nothing).
@@ -5021,142 +4969,32 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let head = Head { fast_wal: None, ..head };
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
         let base = bucket_cell::recovery::forked(state.clone(), cell);
-        let token = Arc::new(std::sync::atomic::AtomicU64::new(placement));
-        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let confirmed_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let fork = Some((version, origin));
+        let ended = self.record_making(&recovering, (&head, storage), (fork, true)).await?;
         let (deleting, deleted) = tokio::sync::watch::channel(false);
-        let making = {
-            let parent_hold = parent_hold.clone();
-            let (bucket, head, token, published, confirmed_token) = (
-                bucket.clone(),
-                head.clone(),
-                token.clone(),
-                published.clone(),
-                confirmed_token.clone(),
-            );
-            let (spawn, host) = (self.spawn.clone(), self.host.clone());
-            async move {
-                let _release = release;
-                // cladefs: BUGGIFY (board 16305): the fork's protocol long after its child opened,
-                // so that the child's commits, its close, the version's drop and the collector's
-                // passes race it.
-                if upload_site(4928, 0.2) {
-                    bucket_cell::buggify::hold(Duration::from_secs(2)).await;
-                }
-                // The same, for a native test: a ForkCell failing on a loaded host, its child
-                // still unborn as it is deleted (board 17917).
-                fail::fail_point!("upload::making_fork");
-                let planned_token = token.load(std::sync::atomic::Ordering::Acquire);
-                let head = Head { token: planned_token, ..head };
-                let parents = keys::Parents::Held(&sealing);
-                let hint = match checkpointed {
-                    true => lifecycle::CheckpointHint::Confirmed,
-                    false => lifecycle::CheckpointHint::State(&state),
-                };
-                let forking = (cell, version, origin);
-                let forked = lifecycle::fork_claimed_with_token(
-                    &*bucket,
-                    forking,
-                    head,
-                    parents,
-                    hint,
-                    Some((&published, &token)),
-                    Some(deleted),
-                )
-                .await;
-                // Once `fork_claimed_with_token` returns (whether `Ok` or `Err`), the child no
-                // longer depends on the parent's scratch version remaining named in the parent's
-                // head; drop the hold now so the parent queues its background drop immediately
-                // (board 16541).
-                drop(_release);
-                match forked {
-                    Ok(held) => {
-                        made();
-                        if let Some(hold) = parent_hold {
-                            hold.lock().unwrap().take();
-                        }
-                        confirmed_token
-                            .fetch_max(held.head.token, std::sync::atomic::Ordering::Release);
-                        // Best-effort post-create raise: NEVER fail making after the fork head
-                        // landed (review 862 finding 5061); returning `Ok(held)` lets
-                        // `Takings::settle` hand the landed head and desired token to the retrying
-                        // background raiser.
-                        match made_at_token(&bucket, cell, held.clone(), &token).await {
-                            Ok(raised) => {
-                                confirmed_token.fetch_max(
-                                    raised.head.token,
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                Ok(raised)
-                            }
-                            // Head already landed; leave token raise to `Takings::settle`'s retrying raiser.
-                            Err(_) => Ok(held),
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}");
-                        // Its child given up in the bucket in a task of its own, the drain waiting
-                        // for it: the failure fails the child's uploading now, its commits refused
-                        // from here on, however long the bucket takes to end what the fork made
-                        // (hotbed review 701 #4349). Only while its record is being made: a fork
-                        // made since by another, a taker's, is left (board 16393).
-                        let counted = host.as_ref().map(crate::takings::Takings::making);
-                        let giving_up = async move {
-                            let _counted = counted;
-                            let owner = child.owner;
-                            let deleted = lifecycle::give_up_fork(
-                                &*bucket,
-                                cell,
-                                owner,
-                                version,
-                                (holder, planned_token),
-                            );
-                            if let Err(why) = deleted.await {
-                                log::warn!(
-                                    "cladefs: leaving cell {cell}, whose fork failed: {why}"
-                                );
-                            }
-                        };
-                        spawn(giving_up.boxed());
-                        // Preserve the typed bucket error so callers (e.g.
-                        // `cladefsd::cells::unuploadable` and `OpenCell::uploading`) see `EROFS`
-                        // rather than generic `EIO` and stop retrying permanently given-up forks
-                        // (board 16816). `Error::NoCell` (parent deleted or absent) also ends the
-                        // child permanently via `give_up_fork`, so report it as `Error::Deleted`.
-                        let typed = match err {
-                            bucket_cell::Error::NoCell => bucket_cell::Error::Deleted,
-                            other => other,
-                        };
-                        Err(Failure::Local(Arc::new(anyhow::Error::new(typed).context(format!(
-                            "cell {cell}: its fork of version {version:x} failed"
-                        )))))
-                    }
-                }
-            }
+        let publishing = Publishing::at(placement);
+        let forking = Forking {
+            version,
+            origin,
+            parents: ForkParents::Held(sealing),
+            hint: match checkpointed {
+                true => ForkHint::Confirmed,
+                false => ForkHint::State(state),
+            },
+            made: Some(made),
+            release,
+            parent_hold: parent_hold.clone(),
         };
-        let bucket_url = recovering.bucket().map(str::to_owned);
-        let raiser = make_raiser(
-            self.host.clone(),
-            Arc::clone(bucket),
-            self.spawn.clone(),
-            (cell, bucket_url.clone()),
+        let making = fork_making(
+            (bucket.clone(), self.host.clone(), self.spawn.clone()),
+            (cell, child.owner, head.clone()),
+            (publishing.clone(), deleted, ended),
+            forking,
         );
-        let planned = Plan {
-            cell,
-            bucket: bucket_url,
-            head,
-            keys,
-            state: base.state,
-            layer: base.layer,
-            parent_hold,
-            token,
-            initial_token: placement,
-            published,
-            confirmed_token,
-            raiser,
-            deleting,
-        };
-        let (unborn, begin) = self.plan_unborn(planned, making.boxed());
+        let planned = self.plan(&recovering, bucket, (head, publishing), parent_hold);
+        let opens = Opens { keys, state: base.state, layer: base.layer };
+        let planned = Plan { opens: Some(opens), deleting, ..planned };
+        let (unborn, begin) = plan_unborn(self.host.clone(), self.spawn.clone(), planned, making);
         self.open_unborn(recovering, options, storage, &unborn, placement).await?;
         begin();
         Ok(Started::Making(unborn))
@@ -5195,54 +5033,77 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         Ok(Started::Making(unborn))
     }
 
-    /// cladefs: an unborn cell as `planned`, made by `making` once what this returns begins it: in
-    /// a task of its own, which outlives any opening of the cell, so that the next opening here
-    /// adopts it ([`crate::takings::Takings::adopt`]); counted until done, which a
-    /// daemon draining waits for ([`crate::Host::makings_settled`]).
-    fn plan_unborn(
+    /// cladefs: the level an unborn cell's head is made at, of a bucket at `storage`: `Fsync::Wal`'s
+    /// if its uploader's options say so (refused below the storage version that has it), else none.
+    fn unborn_level(&self, storage: u32) -> Result<Option<bucket_cell::layout::Fsync>, Failure> {
+        if self.options.fsync != bucket_cell::layout::Fsync::Wal {
+            return Ok(None);
+        }
+        if storage < bucket_cell::layout::STORAGE_WAL {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_WAL,
+                gated: storage,
+            }
+            .into());
+        }
+        Ok(Some(bucket_cell::layout::Fsync::Wal))
+    }
+
+    /// cladefs: keeps the making of the cell `recovering` recovered, its head planned as `head` at
+    /// its bucket's storage version, of the fork of `fork`'s version if a local fork's child, in
+    /// its directory, durably before its caller is told it is made (board 18522): its entries
+    /// synced here if the directory is `made` already (a local fork's child's, made before it
+    /// opens); else by making it, which removes its `unmade` after (a root's, made once it opened),
+    /// so that a crash leaves either a directory unmade, reaped as any, or a whole record. Returns
+    /// what removes it once the making ends.
+    async fn record_making(
         &self,
-        planned: Plan,
-        making: BoxFuture<'static, Result<head::Held, Failure>>,
-    ) -> (Arc<Unborn>, impl FnOnce() + use<D, B>) {
-        let key = (planned.cell, planned.bucket.clone());
-        let (made, done) = futures::channel::oneshot::channel();
-        let dropped = || Err(Failure::msg("its head's making was dropped"));
-        // Its sender dropped: its making dropped, which is its failure.
-        let shared = done.map(move |done| done.unwrap_or_else(|_| dropped())).boxed().shared();
-        let unborn = Arc::new(Unborn::new(planned, shared.clone()));
-        let (host, spawn) = (self.host.clone(), self.spawn.clone());
-        let begin = move || {
-            let counted = host.as_ref().map(crate::takings::Takings::making);
-            // Its spans, and its waits for the bucket, the opening's: the call's that made the cell,
-            // while it is in flight (board 16307).
-            let making = bucket_cell::trace::Parent::current().around(making);
-            spawn(
-                async move {
-                    let _counted = counted;
-                    let result = making.await;
-                    if let Err(ref err) = result
-                        && let Some(host) = &host
-                        && host.wal_draining()
-                    {
-                        // Failed unborn creation during `DrainMode::Wal` shutdown must never
-                        // disappear silently when `_counted` drops (H3).
-                        host.record_wal_drain_failure(format!(
-                            "unborn cell head creation failed during WAL drain: {err}"
-                        ));
-                    }
-                    // Its openings gone, nothing waits for it: dropped, it says so.
-                    let _ = made.send(result);
-                    // Done, for whichever opening waits for it, or none
-                    // ([`crate::takings::Takings::settle`]).
-                    let _ = shared.await;
-                    if let Some(host) = &host {
-                        host.takings.settle(key);
-                    }
-                }
-                .boxed(),
-            );
+        recovering: &Recovering<D>,
+        (head, storage): (&Head, u32),
+        (fork, made): (Option<(u64, bucket_cell::layout::Origin)>, bool),
+    ) -> Result<Ended, Failure> {
+        let cell = recovering.cell();
+        let failed = |err: anyhow::Error| {
+            Failure::Local(Arc::new(err.context(format!("cell {cell}'s making record"))))
         };
-        (unborn, begin)
+        let record =
+            crate::making_record::MakingRecord::of(cell, (head, storage), fork).map_err(failed)?;
+        let dir = recovering.shared_dir();
+        let written = {
+            let dir = Arc::clone(&dir);
+            host_fs::blocking_async(move || {
+                use anyhow::Context as _;
+                crate::making_record::write(&*dir, &record)?;
+                if made {
+                    dir.sync_dir("").context("syncing the cell's directory")?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+        };
+        written.map_err(failed)?;
+        Ok(Ended::of(cell, dir))
+    }
+
+    /// cladefs: what an unborn cell's plan holds but its head, the opening's own, of the cell
+    /// `recovering` recovered, its head planned as `head` and published as `publishing` says.
+    fn plan(
+        &self,
+        recovering: &Recovering<D>,
+        bucket: &Arc<B>,
+        (head, publishing): (Head, Publishing),
+        parent_hold: Option<crate::takings::ParentHold>,
+    ) -> Plan {
+        let cell = recovering.cell();
+        let url = recovering.bucket().map(str::to_owned);
+        let raiser = make_raiser(
+            self.host.clone(),
+            Arc::clone(bucket),
+            self.spawn.clone(),
+            (cell, url.clone()),
+        );
+        publishing.plan((cell, url), head, raiser, parent_hold)
     }
 
     /// cladefs: opens the cell `recovering` recovered as `unborn`, made here, says it is, at the
@@ -5257,16 +5118,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         placement: u64,
     ) -> Result<(), Failure> {
         let cell = unborn.cell;
+        let Opens { state, layer, keys } = unborn.opens()?;
         recovering.with_bucket_storage(storage);
         let head = Head { token: placement.max(unborn.head.token), ..unborn.head.clone() };
-        let chain = bucket_cell::writer::newborn_of(cell, head.epoch, &unborn.state);
-        let taken = TakenCell::of(head, &unborn.state, chain);
+        let chain = bucket_cell::writer::newborn_of(cell, head.epoch, state);
+        let taken = TakenCell::of(head, state, chain);
         if recovering.has_wal() && !recovering.follows(&taken) {
             return Err(bucket_cell::Error::Diverged.into());
         }
         let (cache, held) = (self.options.cache.clone(), self.options.held.clone());
-        let (state, layer, keys) =
-            (unborn.state.clone(), unborn.layer.clone(), unborn.keys.clone());
+        let (state, layer, keys) = (state.clone(), layer.clone(), keys.clone());
         let opening = Opening { state, layer, taken: Some(taken), cache, keys: keys.clone(), held };
         let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal
             || unborn.head.level == Some(bucket_cell::layout::Fsync::Wal);
@@ -5324,14 +5185,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             held = lifecycle::raise_token(&**bucket, cell, held, placement).await?;
         }
         self.keys.kms.refill(cell);
+        let Opens { state, layer, keys } = unborn.opens()?;
         let before = Recovered {
-            state: unborn.state.clone(),
+            state: state.clone(),
             head: None,
             touched: BTreeSet::new(),
-            layer: unborn.layer.clone(),
+            layer: layer.clone(),
             freed: None,
         };
-        let keys = unborn.keys.clone();
+        let keys = keys.clone();
         let writer = Writer::holding(
             bucket.clone(),
             cell,
@@ -5517,13 +5379,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// failing, as at [`Shared::fail`].
     fn unborn_failed(&self, err: Failure) {
         if let Some(cell) = self.cell.get() {
-            log::error!("cladefs: making cell {}'s head: {err}", cell.description().cell);
+            let cell = cell.description().cell;
+            // Left to the next boot, its host stopping (board 18522): no failure of the drain's.
+            if making_deferred(&err) {
+                log::info!(
+                    "cladefs: cell {cell}'s head not made, its making left to the next boot"
+                );
+            } else {
+                log::error!("cladefs: making cell {cell}'s head: {err}");
+            }
             if let Some(host) = &self.host
                 && host.wal_draining()
+                && !making_deferred(&err)
             {
                 host.record_wal_drain_failure(format!(
-                    "making cell {}'s head failed during WAL drain: {err}",
-                    cell.description().cell
+                    "making cell {cell}'s head failed during WAL drain: {err}"
                 ));
             }
         }
@@ -5795,6 +5665,465 @@ enum AckOutcome {
     WaitingForFraming,
     /// Local WAL start-file update failed with a transient OS error; retry after backoff.
     RetryLater,
+}
+
+/// cladefs: what an unborn cell's making publishes its head with (review 862 findings 5059,
+/// 5060): the placement token its head is to carry, raised by a `PlaceCell` meanwhile; whether it
+/// entered its publish, past which a raise waits for it; and the token its head was confirmed at.
+#[derive(Clone)]
+struct Publishing {
+    token: Arc<std::sync::atomic::AtomicU64>,
+    published: Arc<std::sync::atomic::AtomicBool>,
+    confirmed_token: Arc<std::sync::atomic::AtomicU64>,
+    initial_token: u64,
+}
+
+impl Publishing {
+    /// Of a making planned at the placement token `token`.
+    fn at(token: u64) -> Self {
+        Self {
+            token: Arc::new(std::sync::atomic::AtomicU64::new(token)),
+            published: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            confirmed_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            initial_token: token,
+        }
+    }
+
+    /// The plan of the unborn cell `key` names, its head planned as `head`, published so, raised
+    /// by `raiser` once made, holding `parent_hold`: what an opening adopting it opens on none yet,
+    /// nor any deletion told.
+    fn plan(
+        self,
+        (cell, bucket): crate::takings::Key,
+        head: Head,
+        raiser: Option<crate::takings::Raiser>,
+        parent_hold: Option<crate::takings::ParentHold>,
+    ) -> Plan {
+        Plan {
+            cell,
+            bucket,
+            head,
+            opens: None,
+            parent_hold,
+            token: self.token,
+            initial_token: self.initial_token,
+            published: self.published,
+            confirmed_token: self.confirmed_token,
+            raiser,
+            deleting: tokio::sync::watch::channel(false).0,
+        }
+    }
+
+    /// The head `held` its making made, raised to the token a `PlaceCell` asked meanwhile:
+    /// best-effort, never failing the making once its head landed (review 862 finding 5061), its
+    /// raise left then to `Takings::settle`'s retrying raiser.
+    async fn made<B: bucket_cell::Bucket>(
+        &self,
+        bucket: &Arc<B>,
+        cell: CellId,
+        held: head::Held,
+    ) -> head::Held {
+        let confirmed = |held: &head::Held| {
+            (self.confirmed_token).fetch_max(held.head.token, std::sync::atomic::Ordering::Release);
+        };
+        confirmed(&held);
+        match made_at_token(bucket, cell, held.clone(), &self.token).await {
+            Ok(raised) => {
+                confirmed(&raised);
+                raised
+            }
+            // Its head landed: the raise left to `Takings::settle`'s retrying raiser, which the
+            // token's being above the head's starts (review 862 finding 5061).
+            Err(_) => held,
+        }
+    }
+}
+
+/// cladefs: what ends with an unborn cell's making: its making record, removed (board 18522).
+#[derive(Clone)]
+struct Ended(Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>);
+
+impl Ended {
+    /// Of the making of `cell`, whose record `dir` holds.
+    fn of<D: Dir>(cell: CellId, dir: Arc<D>) -> Self {
+        Self(Some(Arc::new(move || {
+            let dir = Arc::clone(&dir);
+            async move {
+                let removed =
+                    host_fs::blocking_async(move || crate::making_record::remove(&*dir)).await;
+                // Left, it is resumed into finding its making ended, and removed then.
+                if let Err(err) = removed {
+                    log::warn!("cladefs: cell {cell}'s making ended, its record left: {err:#}");
+                }
+            }
+            .boxed()
+        })))
+    }
+
+    /// The making ended: its record removed.
+    async fn ended(&self) {
+        if let Some(ended) = &self.0 {
+            ended().await;
+        }
+    }
+}
+
+/// cladefs: whether `err`, an unborn cell's making's, leaves it to be resumed rather than ended:
+/// its host stopping as it waited out another host's take of its parent mid-way
+/// ([`lifecycle::fork_claimed_with_token`]'s `Raced`, board 18522). Its record kept, nothing given
+/// up: the next boot resumes it.
+pub(crate) fn making_deferred(err: &Failure) -> bool {
+    matches!(err, Failure::Bucket(bucket_cell::Error::Raced))
+}
+
+/// cladefs: the head `planned` of `cell` as its making finds it, created already, its create's
+/// answer lost or its making resumed (board 18522): held, if still the claim it was planned with;
+/// [`bucket_cell::Error::Deleted`] if deleted; [`bucket_cell::Error::Fenced`] if another's, taken
+/// since or of another making, which ends this one without it.
+async fn made_before<B: bucket_cell::Bucket>(
+    bucket: &Arc<B>,
+    cell: CellId,
+    planned: &Head,
+) -> Result<head::Held, bucket_cell::Error> {
+    let read = head::read(&**bucket, cell).await?;
+    match read.head()? {
+        None => Err(bucket_cell::Error::NoCell),
+        Some(found) if found.deleted() => Err(bucket_cell::Error::Deleted),
+        Some(found)
+            if (found.epoch, found.holder, found.owner)
+                == (planned.epoch, planned.holder, planned.owner) =>
+        {
+            read.into_held()?.ok_or(bucket_cell::Error::NoCell)
+        }
+        Some(_) => Err(bucket_cell::Error::Fenced),
+    }
+}
+
+/// cladefs: the making of a root cell made here, `cell`, its head planned as `head` (board 16305):
+/// its head created, at the token `publishing` says, then its making record removed (`ended`).
+fn root_making<B: bucket_cell::Bucket + 'static>(
+    bucket: Arc<B>,
+    cell: CellId,
+    head: Head,
+    publishing: Publishing,
+    ended: Ended,
+) -> BoxFuture<'static, Result<head::Held, Failure>> {
+    async move {
+        // cladefs: BUGGIFY (board 16305): the head created long after the cell opened, as a slow
+        // bucket makes it, so that its commits, its close and the collector's passes race it.
+        if upload_site(4789, 0.2) {
+            bucket_cell::buggify::hold(Duration::from_secs(2)).await;
+        }
+        publishing.published.store(true, std::sync::atomic::Ordering::SeqCst);
+        let token = publishing.token.load(std::sync::atomic::Ordering::SeqCst);
+        let head = Head { token: token.max(head.token), ..head };
+        let created = match lifecycle::create_taken(&*bucket, cell, head.clone()).await {
+            // Created before: its answer lost, or its making resumed after its host's daemon
+            // stopped (board 18522).
+            Err(bucket_cell::Error::IdTaken(_)) => made_before(&bucket, cell, &head).await,
+            created => created,
+        };
+        // Made, or ended without it: never made again, nor resumed.
+        ended.ended().await;
+        Ok(publishing.made(&bucket, cell, created?).await)
+    }
+    .boxed()
+}
+
+/// cladefs: the keys a local fork's protocol authenticates its version's checkpoint under: its
+/// cell's, as the host holding its version holds them; or as its head gives them, of a making
+/// resumed (board 18522).
+enum ForkParents {
+    Held(Arc<Ring>),
+    Kms(Arc<keys::CachingKms>),
+}
+
+/// cladefs: what a local fork's protocol knows of its version's checkpoint
+/// ([`lifecycle::CheckpointHint`]).
+enum ForkHint {
+    Confirmed,
+    State(Arc<bucket_cell::State>),
+    Ensure,
+}
+
+/// cladefs: the version a local fork's protocol forks, and what it holds of its parent's while it
+/// runs (board 16305): none of a making resumed.
+struct Forking {
+    version: u64,
+    origin: bucket_cell::layout::Origin,
+    parents: ForkParents,
+    hint: ForkHint,
+    /// What the version's uploader does once the fork is made.
+    made: Option<Box<dyn FnOnce() + Send>>,
+    /// A live fork's scratch version, held until the protocol is done (board 16541).
+    release: Option<ScratchVersionHold>,
+    parent_hold: Option<crate::takings::ParentHold>,
+}
+
+/// cladefs: the making of a local fork's child made here, `cell`, of `owner`'s, its head planned
+/// as `head` (board 16305): the fork's protocol ([`lifecycle::fork_claimed_with_token`]), its head
+/// published at the token `publishing` says, given up if its child is deleted meanwhile
+/// (`deleted`), then its making record removed (`ended`). A fork refused (its version dropped)
+/// gives its child up in the bucket, in a task of its own, its record removed once it did; one its
+/// host stops before it could end (its parent mid-take) is left as far as it went, for the host's
+/// next boot to resume ([`making_deferred`], board 18522).
+fn fork_making<B: bucket_cell::Bucket + 'static>(
+    (bucket, host, spawn): (Arc<B>, Option<Arc<crate::Host>>, Spawn),
+    (cell, owner, head): (CellId, u64, Head),
+    (publishing, deleted, ended): (Publishing, tokio::sync::watch::Receiver<bool>, Ended),
+    forking: Forking,
+) -> BoxFuture<'static, Result<head::Held, Failure>> {
+    async move {
+        let Forking { version, origin, parents, hint, made, release, parent_hold } = forking;
+        // cladefs: BUGGIFY (board 16305): the fork's protocol long after its child opened, so that
+        // the child's commits, its close, the version's drop and the collector's passes race it.
+        if upload_site(4928, 0.2) {
+            bucket_cell::buggify::hold(Duration::from_secs(2)).await;
+        }
+        // The same, for a native test: a ForkCell failing on a loaded host, its child still unborn
+        // as it is deleted (board 17917).
+        fail::fail_point!("upload::making_fork");
+        let planned_token = publishing.token.load(std::sync::atomic::Ordering::Acquire);
+        let head = Head { token: planned_token.max(head.token), ..head };
+        let parents = match &parents {
+            ForkParents::Held(sealing) => keys::Parents::Held(sealing),
+            ForkParents::Kms(kms) => keys::Parents::Kms(kms, None),
+        };
+        let hint = match &hint {
+            ForkHint::Confirmed => lifecycle::CheckpointHint::Confirmed,
+            ForkHint::State(state) => lifecycle::CheckpointHint::State(state),
+            ForkHint::Ensure => lifecycle::CheckpointHint::Ensure,
+        };
+        let live = (&*publishing.published, &*publishing.token);
+        let forked = lifecycle::fork_claimed_with_token(
+            &*bucket,
+            (cell, version, origin),
+            head.clone(),
+            parents,
+            hint,
+            Some(live),
+            Some(deleted),
+        )
+        .await;
+        match &forked {
+            // Left to the host's next boot: its scratch version, if a live fork's, kept as its
+            // parent names it, dropped by none, for the fork resumed to find (board 18677).
+            Err(bucket_cell::Error::Raced) => {
+                if let Some(release) = release {
+                    release.discard_uncommitted();
+                }
+                log::info!(
+                    "cladefs: forking version {version:x} to cell {cell}: its host stops, its \
+                     parent's take mid-way; left to its next boot"
+                );
+                return Err(bucket_cell::Error::Raced.into());
+            }
+            // Once its protocol returned, the child depends no more on the parent's scratch
+            // version staying named in the parent's head: dropped now, so that the parent queues
+            // its drop at once (board 16541).
+            _ => drop(release),
+        }
+        match forked {
+            Ok(held) => {
+                if let Some(made) = made {
+                    made();
+                }
+                if let Some(hold) = parent_hold {
+                    hold.lock().unwrap().take();
+                }
+                ended.ended().await;
+                Ok(publishing.made(&bucket, cell, held).await)
+            }
+            Err(err) => {
+                log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}");
+                // Its child given up in the bucket in a task of its own, the drain waiting for it:
+                // the failure fails the child's uploading now, its commits refused from here on,
+                // however long the bucket takes to end what the fork made (hotbed review 701
+                // #4349). Only while its record is being made: a fork made since by another, a
+                // taker's, is left (board 16393). Its making record removed once it is.
+                let counted = host.as_ref().map(crate::takings::Takings::making);
+                let holder = head.holder;
+                let giving_up = async move {
+                    let _counted = counted;
+                    let given_up = lifecycle::give_up_fork(
+                        &*bucket,
+                        cell,
+                        owner,
+                        version,
+                        (holder, planned_token),
+                    );
+                    match given_up.await {
+                        Ok(_) => ended.ended().await,
+                        Err(why) => {
+                            log::warn!("cladefs: leaving cell {cell}, whose fork failed: {why}")
+                        }
+                    }
+                };
+                spawn(giving_up.boxed());
+                // Preserve the typed bucket error so callers (e.g. `cladefsd::cells::unuploadable`
+                // and `OpenCell::uploading`) see `EROFS` rather than generic `EIO` and stop
+                // retrying permanently given-up forks (board 16816). `Error::NoCell` (parent
+                // deleted or absent) also ends the child permanently via `give_up_fork`, so report
+                // it as `Error::Deleted`.
+                let typed = match err {
+                    bucket_cell::Error::NoCell => bucket_cell::Error::Deleted,
+                    other => other,
+                };
+                Err(Failure::Local(Arc::new(
+                    anyhow::Error::new(typed)
+                        .context(format!("cell {cell}: its fork of version {version:x} failed")),
+                )))
+            }
+        }
+    }
+    .boxed()
+}
+
+/// cladefs: an unborn cell as `planned`, made by `making` once what this returns begins it: in a
+/// task of its own on `spawn`, which outlives any opening of the cell, so that the next opening on
+/// `host` adopts it ([`crate::takings::Takings::adopt`]); counted until done, which a daemon
+/// draining waits for ([`crate::Host::makings_settled`]).
+fn plan_unborn(
+    host: Option<Arc<crate::Host>>,
+    spawn: Spawn,
+    planned: Plan,
+    making: BoxFuture<'static, Result<head::Held, Failure>>,
+) -> (Arc<Unborn>, impl FnOnce()) {
+    let key = (planned.cell, planned.bucket.clone());
+    let (made, done) = futures::channel::oneshot::channel();
+    let dropped = || Err(Failure::msg("its head's making was dropped"));
+    // Its sender dropped: its making dropped, which is its failure.
+    let shared = done.map(move |done| done.unwrap_or_else(|_| dropped())).boxed().shared();
+    let unborn = Arc::new(Unborn::new(planned, shared.clone()));
+    let begin = move || {
+        let counted = host.as_ref().map(crate::takings::Takings::making);
+        // Its spans, and its waits for the bucket, the opening's: the call's that made the cell,
+        // while it is in flight (board 16307).
+        let making = bucket_cell::trace::Parent::current().around(making);
+        spawn(
+            async move {
+                let _counted = counted;
+                let result = making.await;
+                if let Err(ref err) = result
+                    && !making_deferred(err)
+                    && let Some(host) = &host
+                    && host.wal_draining()
+                {
+                    // Failed unborn creation during `DrainMode::Wal` shutdown must never
+                    // disappear silently when `_counted` drops (H3); one left to the next boot,
+                    // its record kept, is no failure (board 18522).
+                    host.record_wal_drain_failure(format!(
+                        "unborn cell head creation failed during WAL drain: {err}"
+                    ));
+                }
+                // Its openings gone, nothing waits for it: dropped, it says so.
+                let _ = made.send(result);
+                // Done, for whichever opening waits for it, or none
+                // ([`crate::takings::Takings::settle`]).
+                let _ = shared.await;
+                if let Some(host) = &host {
+                    host.takings.settle(key);
+                }
+            }
+            .boxed(),
+        );
+    };
+    (unborn, begin)
+}
+
+/// cladefs: resumes the making of the cell `recovering` recovered, made on its host, if its
+/// directory keeps one ([`crate::making_record`], board 18522): what a boot does of every cell
+/// directory holding a making record, its making's task on `runtime`, its head in `bucket`, the
+/// bucket its description names. Whether it kept one. Resumed once: a cell unborn here already is
+/// left as it is.
+pub async fn resume_making_on<D: Dir>(
+    recovering: Recovering<D>,
+    bucket: Arc<RoutedBucket>,
+    runtime: &Runtime,
+) -> Result<bool, Failure> {
+    let cell = recovering.cell();
+    let Some(host) = recovering.host().cloned() else {
+        return Err(Failure::msg(format!("cell {cell}'s making resumed on no host")));
+    };
+    let dir = recovering.shared_dir();
+    let read = {
+        let dir = Arc::clone(&dir);
+        host_fs::blocking_async(move || crate::making_record::read(&*dir, cell)).await
+    };
+    let failed = |err: anyhow::Error| {
+        Failure::Local(Arc::new(err.context(format!("cell {cell}'s making record"))))
+    };
+    let Some(record) = read.map_err(failed)? else { return Ok(false) };
+    let (url, token) = (recovering.bucket().map(str::to_owned), recovering.token());
+    // Its claim on the directory let go of: the openings that wait for the making take it.
+    drop(recovering);
+    let handle = runtime.handle.clone();
+    let spawn: Spawn = Arc::new(move |task| drop(handle.spawn(task)));
+    let kms = runtime.keys.kms.clone();
+    resume_making(&host, (dir, record), (bucket, url), kms, spawn, token)?;
+    Ok(true)
+}
+
+/// cladefs: resumes the making `record` keeps of the cell made here whose directory `dir` is, its
+/// host's daemon stopped before it ended, drained, killed or crashed (board 18522): on `host`, in
+/// its bucket `bucket` (named `url`, as its description names it), its keys of `kms`, its making's
+/// task on `spawn`. The cell is unborn again, as an opening closed before its making ended leaves
+/// one, but with nothing to open on at once ([`crate::takings::Unborn::opens`]): its next opening
+/// waits for its making, then takes it as any opening does, its local log recovered on. Its making
+/// done, its taking is kept and its commits uploaded ([`crate::takings::Takings::on_unuploaded`]).
+/// Its head is created at the greater of the token planned and `token`, its placement's since.
+fn resume_making<D: Dir, B: bucket_cell::Bucket + 'static>(
+    host: &Arc<crate::Host>,
+    (dir, record): (Arc<D>, crate::making_record::MakingRecord),
+    (bucket, url): (Arc<B>, Option<String>),
+    kms: Arc<keys::CachingKms>,
+    spawn: Spawn,
+    token: Option<u64>,
+) -> Result<(), Failure> {
+    let cell = record.cell;
+    if host.takings.unborn(cell, url.as_deref()) {
+        return Ok(());
+    }
+    let head = record.head().map_err(|err| {
+        Failure::Local(Arc::new(err.context(format!("cell {cell}'s making record"))))
+    })?;
+    let placement = token.unwrap_or(0).max(head.token);
+    let head = Head { token: placement, ..head };
+    let publishing = Publishing::at(placement);
+    let ended = Ended::of(cell, dir);
+    let raiser = make_raiser(
+        Some(Arc::clone(host)),
+        Arc::clone(&bucket),
+        spawn.clone(),
+        (cell, url.clone()),
+    );
+    let mut planned = publishing.clone().plan((cell, url), head.clone(), raiser, None);
+    let making = match record.fork {
+        None => root_making(bucket, cell, head, publishing, ended),
+        Some(fork) => {
+            let (deleting, deleted) = tokio::sync::watch::channel(false);
+            planned.deleting = deleting;
+            let forking = Forking {
+                version: fork.version,
+                origin: fork.origin,
+                parents: ForkParents::Kms(kms),
+                hint: ForkHint::Ensure,
+                made: None,
+                release: None,
+                parent_hold: None,
+            };
+            let owner = head.owner;
+            let maker = (bucket, Some(Arc::clone(host)), spawn.clone());
+            fork_making(maker, (cell, owner, head), (publishing, deleted, ended), forking)
+        }
+    };
+    log::info!("cladefs: cell {cell}'s making, left as its host's daemon stopped, resumed");
+    let (unborn, begin) = plan_unborn(Some(Arc::clone(host)), spawn, planned, making);
+    // Its commits, any its log holds, uploaded once it is made: the daemon told, as of a making
+    // done with no opening of it here.
+    host.takings.leave(unborn, true);
+    begin();
+    Ok(())
 }
 
 /// Raises a freshly created `held` head until it carries at least the current value of `token`,

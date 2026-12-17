@@ -18,6 +18,11 @@
 //!   opening at once ([`Takings::adopt`]). A making done with no opening of the cell keeps its
 //!   taking; its commits left behind, the host's daemon is told to upload them
 //!   ([`Takings::on_unuploaded`]).
+//!
+//! What this keeps is in memory alone, but for an unborn cell's making, which its maker keeps in
+//! its cell's directory too ([`crate::making_record`], board 18522): a boot of the host resumes it
+//! (`upload::resume_making`), an unborn cell with nothing to open on at once ([`Unborn::opens`]),
+//! whose next opening waits for its making, then takes it as any opening does.
 
 use crate::upload::Failure;
 use bucket_cell::State;
@@ -53,13 +58,9 @@ pub(crate) struct Unborn {
     /// Its head as planned, in the form its making creates it in, claimed by its first writer
     /// (epoch, holder, kind, keys), its token as of its planning.
     pub(crate) head: Head,
-    /// Its keys, under which it is read and written.
-    pub(crate) keys: Arc<Ring>,
-    /// The state its writer opens on, as recovered before any segment of its own: a new root's,
-    /// or a fork's origin's, inherited.
-    pub(crate) state: State,
-    /// The decoded state its extents' map shares, a fork's origin's.
-    pub(crate) layer: Option<Arc<State>>,
+    /// What an opening adopting it opens on at once, with no request: none of a making a boot
+    /// resumed ([`crate::making_record`]), whose openings wait for its making, then take it.
+    pub(crate) opens: Option<Opens>,
     pub(crate) parent_hold: Option<ParentHold>,
     /// The placement token its head carries before anything of it is uploaded: its planned head's,
     /// raised as an opening of a later placement adopts it (PlaceCell since).
@@ -88,14 +89,23 @@ pub(crate) struct Unborn {
     unuploaded: AtomicBool,
 }
 
+/// What an opening adopting an unborn cell opens on at once ([`Unborn::opens`]).
+pub(crate) struct Opens {
+    /// Its keys, under which it is read and written.
+    pub(crate) keys: Arc<Ring>,
+    /// The state its writer opens on, as recovered before any segment of its own: a new root's,
+    /// or a fork's origin's, inherited.
+    pub(crate) state: State,
+    /// The decoded state its extents' map shares, a fork's origin's.
+    pub(crate) layer: Option<Arc<State>>,
+}
+
 /// What an unborn cell opens on, as its maker planned it ([`Unborn`]'s fields but its making).
 pub(crate) struct Plan {
     pub(crate) cell: CellId,
     pub(crate) bucket: Option<String>,
     pub(crate) head: Head,
-    pub(crate) keys: Arc<Ring>,
-    pub(crate) state: State,
-    pub(crate) layer: Option<Arc<State>>,
+    pub(crate) opens: Option<Opens>,
     pub(crate) parent_hold: Option<ParentHold>,
     pub(crate) token: Arc<AtomicU64>,
     pub(crate) initial_token: u64,
@@ -106,14 +116,23 @@ pub(crate) struct Plan {
 }
 
 impl Unborn {
+    /// What an opening adopting it opens on at once: refused of a making a boot resumed, which
+    /// opens once made ([`Unborn::opens`]), as `upload`'s `start` has it.
+    pub(crate) fn opens(&self) -> Result<&Opens, crate::upload::Failure> {
+        self.opens.as_ref().ok_or_else(|| {
+            crate::upload::Failure::msg(format!(
+                "cell {}: its making resumed, it opens once made",
+                self.cell
+            ))
+        })
+    }
+
     pub(crate) fn new(plan: Plan, making: Making) -> Self {
         let Plan {
             cell,
             bucket,
             head,
-            keys,
-            state,
-            layer,
+            opens,
             parent_hold,
             token,
             initial_token,
@@ -127,9 +146,7 @@ impl Unborn {
             cell,
             bucket,
             head,
-            keys,
-            state,
-            layer,
+            opens,
             parent_hold,
             token,
             initial_token,
