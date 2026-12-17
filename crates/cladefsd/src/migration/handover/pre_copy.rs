@@ -19,6 +19,7 @@ const MAX_HAVE: usize = 96 * 1024 * 32; // fit a single gRPC request
 pub(crate) struct PreCopy {
     grants: Mutex<HashMap<CellId, Grant>>,
     scratch: Mutex<HashMap<CellId, Scratch>>,
+    pulls: Mutex<HashMap<Key, watch::Sender<()>>>,
 }
 
 struct Grant {
@@ -34,7 +35,6 @@ struct Scratch {
     path: PathBuf,
     have: Vec<u8>,
     retiring: bool,
-    stop: watch::Sender<()>,
     at: Instant,
 }
 
@@ -165,13 +165,10 @@ pub(super) async fn forget(d: &Daemon, cell: CellId, key: Key) -> Result<(), Sta
 pub(crate) async fn cancel(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<(), Status> {
     let p = Plan::decode(req.as_ref())?;
     revoke(d, &p).await;
-    {
-        let scratch = d.migrations.pre_copy.scratch.lock().unwrap();
-        for m in &p.cells {
-            if let Some(s) = scratch.get(&m.cell).filter(|s| s.key == p.live) {
-                s.stop.send_replace(());
-            }
-        }
+    let stop = d.migrations.pre_copy.pulls.lock().unwrap().get(&p.live).cloned();
+    if let Some(stop) = stop {
+        stop.send_replace(());
+        stop.closed().await;
     }
     for m in p.cells {
         let _taking = target::taking(d, m.cell).await;
@@ -205,6 +202,19 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     }
 }
 
+// Register the entire request before its first await. A cancellation can
+// arrive before a directory exists or between two members of a round.
+struct Pull {
+    daemon: Arc<Daemon>,
+    key: Key,
+}
+
+impl Drop for Pull {
+    fn drop(&mut self) {
+        self.daemon.migrations.pre_copy.pulls.lock().unwrap().remove(&self.key);
+    }
+}
+
 pub(crate) async fn pre_copy(
     d: &Arc<Daemon>,
     req: PreCopyCellHandoverRequest,
@@ -214,14 +224,25 @@ pub(crate) async fn pre_copy(
         return Err(invalid());
     }
     peers::check_on(d, std::slice::from_ref(&req.peer)).map_err(errno)?;
-    let daemon = d.clone();
+    let (signal, mut stop) = watch::channel(());
+    {
+        let mut pulls = d.migrations.pre_copy.pulls.lock().unwrap();
+        let std::collections::hash_map::Entry::Vacant(slot) = pulls.entry(p.live) else {
+            return Err(Status::already_exists("live copy already running"));
+        };
+        slot.insert(signal);
+    }
+    let pull = Pull { daemon: d.clone(), key: p.live };
     target::to_the_end(d, async move {
-        let d = &daemon;
+        let d = &pull.daemon;
         let mut result = PreCopyCellHandoverResponse::default();
         for round in 1..=req.max_rounds {
             let mut counts = Counts::default();
             for &m in &p.cells {
                 let _taking = target::taking(d, m.cell).await;
+                if stop.has_changed().map_err(|_| stale())? {
+                    return Err(stale());
+                }
                 let _reservation = pool(d)?.reserve_cell(m.cell).map_err(errno)?;
                 let install = Install::locate(d, m, &p).await?;
                 if aio::exists(&install.path).await.map_err(failed)?
@@ -250,14 +271,12 @@ pub(crate) async fn pre_copy(
                                 path: tmp.clone(),
                                 have: Vec::new(),
                                 retiring: false,
-                                stop: watch::channel(()).0,
                                 at: Instant::now(),
                             },
                         );
                         tmp
                     }
                 };
-                let mut stop = state.scratch.lock().unwrap().get(&m.cell).ok_or_else(stale)?.stop.subscribe();
                 let pulled = tokio::select! {
                     biased;
                     _ = stop.changed() => Err(stale()),

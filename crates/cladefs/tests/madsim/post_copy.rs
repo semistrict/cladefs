@@ -1507,3 +1507,65 @@ async fn cancelling_an_unread_stream_releases_the_writer_and_idle_cleanup_retrie
         .await
         .unwrap();
 }
+
+// Delay initial disk selection, before scratch exists. Destination-only
+// cancellation must stop the whole call even while the source still grants it.
+#[madsim::test]
+async fn cancel_during_destination_setup_prevents_the_next_round() {
+    use cladefs::cladefsd::control::proto::{
+        AllowCellPreCopyRequest, CancelCellPreCopyRequest, PreCopyCellHandoverRequest,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
+    let mgr = manager();
+    let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
+    let plan = CellHandover {
+        tenant: 0,
+        secret: vec![73; 32],
+        cells: vec![HandoverCell {
+            cell,
+            source_token: 10,
+            target_token: 12,
+            ..Default::default()
+        }],
+    };
+    let grant = AllowCellPreCopyRequest { plan: Some(plan.clone()) };
+    mgr.spawn(async move {
+        connect(1).await.allow_cell_pre_copy(grant).await.unwrap();
+        connect(2).await;
+    })
+    .await
+    .unwrap();
+    let request = PreCopyCellHandoverRequest {
+        plan: Some(plan.clone()),
+        peer: peer(1).to_string(),
+        max_rounds: 2,
+        stop_below_bytes: 0,
+    };
+    let initial = request.clone();
+    let cells = roots[1].join("cells");
+    host_fs::faults::stall_disk(nodes[1].id(), &cells);
+    let copying = mgr.spawn(async move { connect(2).await.pre_copy_cell_handover(initial).await });
+    madsim::time::sleep(Duration::from_secs(2)).await;
+    assert!(!copying.is_finished());
+    let stopping = mgr.spawn(async move {
+        connect(2)
+            .await
+            .cancel_cell_pre_copy(CancelCellPreCopyRequest { plan: Some(plan) })
+            .await
+            .unwrap();
+    });
+    madsim::time::sleep(Duration::from_secs(2)).await;
+    host_fs::faults::unstall_disk(nodes[1].id(), &cells);
+    stopping.await.unwrap();
+    assert!(copying.await.unwrap().is_err(), "cancelled setup ran through cutover");
+    let retry = mgr
+        .spawn(async move {
+            connect(2).await.pre_copy_cell_handover(request).await.unwrap().into_inner()
+        })
+        .await
+        .unwrap();
+    assert_eq!(retry.rounds, 2);
+    assert!(retry.transferred_bytes > 0 && retry.reused_bytes > 0);
+}
