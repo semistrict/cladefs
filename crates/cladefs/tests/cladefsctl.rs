@@ -235,14 +235,21 @@ fn scratch_disks_cannot_bypass_directory_or_legacy_wal_checks() {
     let message = boot_refusal(dir.path(), &config, &master);
     assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
 
-    // Shared durable volume mode also checks member disks' legacy rings.
+    // Shared durable volume mode also checks member disks' legacy rings and rejects redirected
+    // `cells` symlinks that would otherwise hide them.
     let shared = dir.path().join("shared");
     let member = shared.join("disk0");
+    let redirected = shared.join("data/cells");
     std::fs::create_dir_all(member.join("wal")).unwrap();
+    std::fs::create_dir_all(&redirected).unwrap();
     std::fs::write(member.join("wal/wal.sb"), b"legacy").unwrap();
     let (mut shared_cfg, _) = build_daemon_config(dir.path(), &member, &[]);
     shared_cfg.disk.shared_volume_dir = Some(shared);
     let shared_config = common::write_config(&dir.path().join("shared.toml"), &shared_cfg);
+    std::os::unix::fs::symlink(&redirected, member.join("cells")).unwrap();
+    let message = boot_refusal(dir.path(), &shared_config, &master);
+    assert!(message.contains("cells directory"), "{message}");
+    std::fs::remove_file(member.join("cells")).unwrap();
     let message = boot_refusal(dir.path(), &shared_config, &master);
     assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
 }

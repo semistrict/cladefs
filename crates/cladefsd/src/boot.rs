@@ -376,21 +376,47 @@ pub(super) async fn boot_embedded_with_vars(
                 // (checking BOTH path ancestry AND filesystem `st_dev` so nested ephemeral mounts
                 // beneath `cells/` are rejected hard; board 17308, H2).
                 for (disk_id, cells_dir) in disk_checks {
+                    let disk_root = cells_dir.parent().ok_or_else(|| {
+                        anyhow::anyhow!("managed disk {disk_id} has no root directory")
+                    })?;
+                    host_fs::create_dir_all(disk_root).with_context(|| {
+                        format!("creating root dir for disk {disk_id} ({})", disk_root.display())
+                    })?;
                     host_fs::create_dir_all(&cells_dir).with_context(|| {
                         format!("creating cells dir for disk {disk_id} ({})", cells_dir.display())
                     })?;
+                    let canonical_disk_root =
+                        host_fs::canonicalize(disk_root).with_context(|| {
+                            format!(
+                                "canonicalizing root dir for disk {disk_id} ({})",
+                                disk_root.display()
+                            )
+                        })?;
                     let canonical_cells = host_fs::canonicalize(&cells_dir).with_context(|| {
                         format!(
                             "canonicalizing cells dir for disk {disk_id} ({})",
                             cells_dir.display()
                         )
                     })?;
-                    let cells_dev = {
+                    let (disk_root_dev, cells_dev) = {
                         use host_fs::MetadataExt as _;
-                        host_fs::metadata(&canonical_cells)
-                            .with_context(|| format!("stating {}", canonical_cells.display()))?
-                            .dev()
+                        (
+                            host_fs::metadata(&canonical_disk_root)
+                                .with_context(|| format!("stating {}", canonical_disk_root.display()))?
+                                .dev(),
+                            host_fs::metadata(&canonical_cells)
+                                .with_context(|| format!("stating {}", canonical_cells.display()))?
+                                .dev(),
+                        )
                     };
+                    anyhow::ensure!(
+                        canonical_cells.starts_with(&canonical_disk_root)
+                            && cells_dev == disk_root_dev,
+                        "disk {disk_id}: cells directory ({}, dev={cells_dev}) must reside on the \
+                         same filesystem inside disk root ({}, dev={disk_root_dev}) (H2)",
+                        canonical_cells.display(),
+                        canonical_disk_root.display(),
+                    );
                     anyhow::ensure!(
                         canonical_cells.starts_with(&canonical_dir) && cells_dev == wal_dev,
                         "[disk].shared_volume_dir ({}, dev={wal_dev}) must be on the same filesystem \
@@ -401,15 +427,13 @@ pub(super) async fn boot_embedded_with_vars(
                         canonical_dir.display(),
                         canonical_cells.display(),
                     );
-                    if let Some(disk_root) = canonical_cells.parent() {
-                        let member_legacy = resolve_legacy_wal_dir(
-                            &format!("disk {disk_id}"),
-                            disk_root,
-                            cells_dev,
-                        )?;
-                        if seen_legacies.insert(member_legacy.clone()) {
-                            member_legacies.push((disk_id, member_legacy));
-                        }
+                    let member_legacy = resolve_legacy_wal_dir(
+                        &format!("disk {disk_id}"),
+                        &canonical_disk_root,
+                        disk_root_dev,
+                    )?;
+                    if seen_legacies.insert(member_legacy.clone()) {
+                        member_legacies.push((disk_id, member_legacy));
                     }
                 }
                 Ok((canonical_dir, shared_legacy, member_legacies))

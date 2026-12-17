@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_valid_declaration_for_this_volume_authorizes_loss() {
+    fn only_an_intact_declaration_for_this_volume_authorizes_loss() {
         let mut other = ID;
         other[15] ^= 1;
         for n in [0, 1, MAX_REASON - 1, MAX_REASON, MAX_REASON + 1] {
