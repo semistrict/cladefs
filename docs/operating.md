@@ -236,9 +236,9 @@ Both `cladefsd` and any host process loading `libsqlite_cladefs_ext.so` need rea
 
 ## Running under systemd
 
-`cladefsd` expects a supervisor: a panic under a lock shared beyond one cell aborts the daemon, and
-its VMs' cells open anew once it restarts. [`docs/examples/cladefsd.service`](examples/cladefsd.service)
-is the reference unit. What it configures and why:
+`cladefsd` expects a supervisor because a panic under a lock shared beyond one cell aborts the
+daemon. When systemd restarts `cladefsd`, the VM manager must start new VMs to reopen their
+cells. The [reference unit](examples/cladefsd.service) configures the following settings.
 
 - **`Restart=always`, `RestartSec=2`:** a restart (crash or clean exit) disconnects every VM on the
   host, causing them to exit 158 (`CladefsdLost`) or 160 (`MemoryBackendLost`).
@@ -1114,7 +1114,22 @@ When `[cas].enabled = true`, `cladefsd` serves `cladefs.cas.v1` under its own bu
   until reclaimed, including clean private pages retained across flushes.
   Size each VM's cgroup for guest RAM + private pages together, leave `memory.swap.max` non-zero
   (e.g. `max`) so `cladefsd`'s memory governor can proactively swap cold anonymous RAM into zram
-  under pressure, and enable Firecracker's virtio-balloon `free_page_reporting`.
+  under pressure.
+- **Free page reporting: not always on.** With Firecracker's virtio-balloon
+  `free_page_reporting`, the guest reports the memory it frees about 2 s later and Firecracker
+  discards it, so the guest's next touch of each page faults on the host (about 22 µs, against
+  about 2 µs for a fault the guest takes alone). A guest that frees and reuses memory, such as
+  one running builds, pays that on every reuse: one deployment measured 38–40 s, against 4–7 s
+  with reporting off, to touch 6 GiB on a 16 GiB guest. It is untested in cladefs (no
+  measurement in `profiles/`, board 18689), and a DAX guest keeps file data out of its page cache,
+  so what it could give back is mostly memory its workload allocates and frees. Leave reporting
+  off, or keep it paused while the VM works: cladefs's guest kernel (its patch 0021) pauses it
+  when booted with `page_reporting.page_reporting_order=11`, and writing `9` to
+  `/sys/module/page_reporting/parameters/page_reporting_order` in the guest when the VM goes
+  idle reports its free 2 MiB blocks at once (`11` again before work resumes). A kernel without
+  the patch refuses `11` and keeps reporting on. machined's `balloon` still turns reporting on
+  for good. Never use `free_page_hinting`: a hinting round can lose a guest's write (Firecracker's
+  `docs/ballooning.md`).
 - **Linux disk windows.** The memory backend uses `[memory].disk_private_bytes` for reclaim.
   The extent device's `dax_private_max_bytes` field does not set this target.
 - **Apple Silicon disk windows.** libmachine uses the extent device's own `dax_window_size`
@@ -1316,9 +1331,13 @@ cut. Detailed recovery reads more checkpoint data than a normal dry run.
 
 ### Why a drain
 
-`cladefsd` owns its VMs' shared physical memory, open cells, and connections, and hands none of it
-across processes. When `cladefsd` exits, every connected VM exits with `158` (`CladefsdLost`) or
-`160` (`MemoryBackendLost`). Always empty a host before stopping its daemon.
+**Each VM must stay connected to the same `cladefsd` process it started with.** That process
+owns the VM's shared memory, open cells and connections. The VM cannot reconnect after a
+restart, even if the new process uses the same binary and socket path.
+
+Migrate or stop every VM before restarting or upgrading `cladefsd`. If the daemon exits
+unexpectedly, connected Firecracker processes exit with `158` (`CladefsdLost`) or `160`
+(`MemoryBackendLost`). Start new VM processes from their cells or snapshots after recovery.
 
 ### Frozen formats and storage-version ratchets
 
@@ -1380,7 +1399,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 | Format | Versions (this build) | Compatibility & refusal behavior |
 |---|---|---|
-| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `41` (unfrozen, exact) | Must match: `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` upgrade together. Mismatch refuses `OPEN` (`EPROTONOSUPPORT`). |
+| VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
 | Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |
