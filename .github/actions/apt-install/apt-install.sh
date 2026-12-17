@@ -105,4 +105,10 @@ fi
 ubuntu=(-o "Dir::Etc::SourceList=$sources" -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0)
 # An index no mirror serves fails the update, not an install from indices stale or absent after it.
 sudo apt-get "${ubuntu[@]}" update -o APT::Update::Error-Mode=any
+# The guest rules use spatch without OCaml scripts. On Noble, following
+# recommendations pulls in the OCaml compiler and development libraries.
+# Keep apt's defaults for every other transaction, including mixed requests.
+if [[ $# == 1 && $1 == coccinelle ]]; then
+    set -- --no-install-recommends "$@"
+fi
 sudo apt-get "${ubuntu[@]}" install -y "$@"
