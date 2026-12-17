@@ -1377,7 +1377,7 @@ mod full_ops {
                 return Err(Error::NotShared(origin.parent));
             }
         }
-        let _ = bucket.storage_for(child).await?;
+        bucket.storage_for(child).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
         if let Some(inheriting) = &inheriting {

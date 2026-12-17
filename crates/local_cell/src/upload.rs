@@ -1803,7 +1803,7 @@ impl VersionSource {
         let inheriting = self.inheriting(child).await?;
         let sealing = at.sealing.lock().unwrap().clone();
         let checkpointed = at.checkpointed.load(std::sync::atomic::Ordering::Acquire);
-        let _ = self.bucket.storage_for(child.cell).await?;
+        self.bucket.storage_for(child.cell).await?;
         let (saved, spawn, bucket) = (at.clone(), self.spawn.clone(), self.bucket.clone());
         let made = Box::new(move || {
             saved.checkpointed.store(true, std::sync::atomic::Ordering::Release);
