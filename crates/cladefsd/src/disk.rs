@@ -734,8 +734,14 @@ async fn lag_share_tracks_pressure_through_partial_recovery() {
     let mut errors = std::collections::HashSet::new();
     // Enter below 20 spare, recover through the band and leave at 25.
     // With 22 spare there is still no room for a tenant backlog.
+    // What takes the disk here is no allotment's: writes pledged on the disk itself, as the
+    // default tenant's cells' are, which `share` takes off first. Not its WAL bytes, which each
+    // look counts anew from the WAL volumes on it (`refresh_host_disk_wal_bytes`).
+    let mut pledged = 0;
     for (used, share) in [(78, None), (81, Some(0)), (78, Some(0)), (75, None)] {
-        disk.wal.set(used);
+        disk.cells.pledge(pledged, false);
+        disk.cells.pledge(used, true);
+        pledged = used;
         govern_disks(&daemon, std::slice::from_ref(disk), config, &mut errors).await;
         assert!(errors.is_empty());
         assert_eq!(disk.under_pressure(), share.is_some());
