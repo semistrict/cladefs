@@ -456,6 +456,13 @@ impl Made {
         let dir = tempfile::tempdir().unwrap();
         // The host the base is made on, and its version: another's than the one measured.
         let elsewhere = gated(objects, storage);
+        // Format the bucket's gates before writing base objects so `host()`'s `new_cell` sees a
+        // bucket gated at `storage` rather than an unformatted pre-ratchet bucket.
+        let initial = formats::gates::Gates {
+            storage: storage.unwrap_or(formats::gates::CURRENT_STORAGE),
+            ..formats::gates::Gates::current()
+        };
+        bucket_cell::gates::spread(initial, &*elsewhere).await.unwrap();
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
         // Test harness scratch directories outside the simulation.
@@ -721,35 +728,16 @@ async fn bucket_lifecycle_by_phase() {
 /// checkpoint without re-probing, tightening cold copy-open to 2 in 2 and cold/warm fork to 4 in 4
 /// (board 15940).
 ///
-/// cladefs: of layout 38 (storage 5), whose heads hold their progress. Board 16480's trusted read
-/// of a version opened (doc-33, Trusting a state) is the cold copy-open's read of the base's head,
-/// one GET of a 38 head, read once (board 16428).
-#[tokio::test(flavor = "multi_thread")]
-async fn restores_ask_the_bucket_what_the_protocol_needs() {
-    let costs = restore_costs(bucket_cell::layout::STORAGE_SHARED_FAST_WAL).await;
-    assert_eq!(
-        costs,
-        [
-            ("cold copy-open", (2, 2)),
-            ("cold fork", (4, 4)),
-            ("cold fork-open", (3, 3)),
-            ("warm fork", (4, 4)),
-            ("warm fork-open", (2, 2)),
-        ]
-    );
-}
-
-/// [`restores_ask_the_bucket_what_the_protocol_needs`] of layout 39 (storage 6), as doc-33 costs
-/// it (Readers, Costs; board 16633): a version's trusted read is the base's record read and its
-/// epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states listed,
-/// then the newest state read and the record read again at once: 5 requests in 3 round trips,
-/// where 38's head was one GET. So the cold copy-open reads that, then the checkpoint the state
-/// names, 6 in 4 (6 in 5 before board 16633, the record read again after the state's GET), and a
-/// fork 8 in 6 (8 in 7). A fork's first open, its record never claimed, has no state to look for:
-/// one CAS ("a warm fork's open stays at today's two round trips").
+/// Restore round-trip costs at the write floor (`OLDEST_WRITABLE_STORAGE`, layout 41), as doc-33
+/// costs it (Readers, Costs; board 16633): a version's trusted read is the base's record read and
+/// its epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states
+/// listed, then the newest state read and the record read again at once: 5 requests in 3 round
+/// trips. So the cold copy-open reads that, then the checkpoint the state names, 6 in 4, and a
+/// fork 8 in 6. A fork's first open, its record never claimed, has no state to look for: one CAS
+/// ("a warm fork's open stays at today's two round trips").
 #[tokio::test(flavor = "multi_thread")]
 async fn restores_of_layout_39_ask_the_bucket_what_doc_33_costs() {
-    let costs = restore_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
+    let costs = restore_costs(formats::gates::OLDEST_WRITABLE_STORAGE).await;
     assert_eq!(
         costs,
         [
@@ -872,8 +860,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         (del_asked.down, del_unw_asked.down)
     };
 
-    use bucket_cell::layout::{STORAGE_EPOCH_STATES, STORAGE_SHARED_FAST_WAL};
-    for storage in [STORAGE_SHARED_FAST_WAL, STORAGE_EPOCH_STATES] {
+    for storage in [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE] {
         let (written_small, unwritten_small) = measure(64, storage).await;
         let (written_large, unwritten_large) = measure(512, storage).await;
         assert_eq!(

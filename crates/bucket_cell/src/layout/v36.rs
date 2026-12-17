@@ -56,40 +56,4 @@ impl Head {
             ..super::Head::default()
         }
     }
-
-    pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
-        let kind = match head.kind {
-            Some(kind) => Some(crate::cell::KindV1::try_from_current(kind)?),
-            None => None,
-        };
-        let replication = match &head.replication {
-            Some(r) => Some(v39::Replication::try_from_current(r)?),
-            None => None,
-        };
-        let fast_wal = match &head.fast_wal {
-            Some(fw) => Some(v37::FastWal::try_from_current(fw)?),
-            None => None,
-        };
-        Some(Self {
-            format: super::FORMAT_STORAGE_V2,
-            owner: head.owner,
-            made: head.made,
-            kind,
-            keks: head.keks.clone(),
-            shredded: head.shredded,
-            deks: head.deks.clone(),
-            inherited: head.inherited.clone(),
-            epoch: head.epoch,
-            holder: head.holder,
-            token: head.token,
-            end: head.end,
-            swaps: head.swaps,
-            runs: head.runs.clone(),
-            checkpoint: head.checkpoint,
-            versions: head.versions.clone(),
-            replication,
-            fast_wal,
-            promoting: head.promoting,
-        })
-    }
 }

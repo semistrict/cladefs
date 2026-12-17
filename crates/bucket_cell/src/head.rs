@@ -338,10 +338,6 @@ pub struct Taking {
     /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
     /// and sets the real placement token.
     pub for_promotion: bool,
-    /// True for a taker that writes no states. Every attempt to claim a record of 39,
-    /// including each CAS retry, returns [`Error::Format`] before writing anything
-    /// (board 16378, review 706).
-    pub without_states: bool,
     /// cladefs (format 40, board 16717): RFC 9562 UUIDv7 of this host's POSIX WAL volume, if any.
     /// When the cell's head names `wal = Some(W)`, only a taker presenting `wal == Some(W)` (or
     /// setting [`Self::force_drop_wal`]) may take it over.
@@ -381,7 +377,6 @@ impl std::fmt::Debug for Taking {
             .field("kind", &self.kind)
             .field("keys", &self.keys)
             .field("for_promotion", &self.for_promotion)
-            .field("without_states", &self.without_states)
             .field("wal", &self.wal.map(layout::format_wal_uuid))
             .field("force_drop_wal", &self.force_drop_wal)
             .field("require_wal", &self.require_wal.map(layout::format_wal_uuid))
@@ -718,57 +713,41 @@ pub(crate) async fn take_cancellable(
         };
         let mut next =
             Head { epoch, holder: take_holder, token, kind, wal: next_wal, level, ..head.clone() };
-        // cladefs: a claim of a record of 39+ (doc-33), the bucket ratcheted to it or the cell's
-        // head one already.
+        // cladefs: every take writes a taking record (`bucket layout` 41, doc-33, board 18791),
+        // converting any existing layout-38 or older head on take.
         let Some(storage) = race(cancel, bucket.storage_for(cell)).await else { return Ok(None) };
         let storage = storage?;
-        if level == Some(layout::Fsync::Wal) && storage < layout::STORAGE_WAL {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_WAL,
-                gated: storage,
-            });
-        }
-        let claim = storage >= layout::STORAGE_EPOCH_STATES || head.of_states();
-        if claim && taking.without_states {
-            return Err(Error::Format { cell, format: layout::format_for_storage(storage) });
-        }
+        formats::gates::check_writable_storage(storage)?;
         // Whether its writer opens the taking lazily after the claim.
         #[cfg(feature = "full")]
         let mut opens_later = false;
-        if claim {
-            next.format = layout::format_for_storage(storage.max(if head.format >= 40 {
-                layout::STORAGE_WAL
-            } else {
-                layout::STORAGE_EPOCH_STATES
-            }));
-            // What a 38 head named, kept whole in the record until a state of 39 lands; its
-            // epochs before the claim's keep their flat keys, the claim's on are under their own
-            // paths (doc-33, Keys).
-            if !head.of_states() {
-                next.legacy =
-                    head.opened_epoch().map(|opened| layout::EpochState::of(&head, opened, 0));
-                next.paths = layout::Paths { from: epoch };
-            } else if head.state.is_some() {
-                next.legacy = None;
-            }
-            let first = head.opened_epoch().is_none() && !taking.for_promotion;
-            // A record taken before names the epoch it opened, its legacy, or a state: none of
-            // them, its states are gone, never a cell to open at its first segment (review 721).
-            if first && head.of_states() && head.epoch > 0 {
-                return Err(Error::Corrupt(format!(
-                    "{cell}: a record of epoch {} naming no epoch opened, nor any state",
-                    head.epoch
-                )));
-            }
-            if first {
-                // A cell never opened, nothing to carry: its first claim opens it at once.
-                next.opened = Some(epoch);
-            } else {
-                #[cfg(feature = "full")]
-                {
-                    opens_later = !taking.for_promotion;
-                }
+        next.format = layout::format_for_storage(storage);
+        // What a 38 head named, kept whole in the record until a state of 39+ lands; its epochs
+        // before the claim's keep their flat keys, the claim's on are under their own paths
+        // (doc-33, Keys).
+        if !head.of_states() {
+            next.legacy =
+                head.opened_epoch().map(|opened| layout::EpochState::of(&head, opened, 0));
+            next.paths = layout::Paths { from: epoch };
+        } else if head.state.is_some() {
+            next.legacy = None;
+        }
+        let first = head.opened_epoch().is_none() && !taking.for_promotion;
+        // A record taken before names the epoch it opened, its legacy, or a state: none of
+        // them, its states are gone, never a cell to open at its first segment (review 721).
+        if first && head.of_states() && head.epoch > 0 {
+            return Err(Error::Corrupt(format!(
+                "{cell}: a record of epoch {} naming no epoch opened, nor any state",
+                head.epoch
+            )));
+        }
+        if first {
+            // A cell never opened, nothing to carry: its first claim opens it at once.
+            next.opened = Some(epoch);
+        } else {
+            #[cfg(feature = "full")]
+            {
+                opens_later = !taking.for_promotion;
             }
         }
         // cladefs: naming what it named, its versions among them (rule `versions_carried`,
@@ -880,42 +859,56 @@ async fn write(
     // A head that failed to decode stopped its writer before ([`Read::head`]'s `?`): none here is
     // a head not there.
     let found_head = found.head.as_ref().ok().and_then(Option::as_ref);
-    let bytes = match as_record(&next, found_head, storage) {
-        true => {
-            // A claim's progress is its writer's to freeze and state, none of the record's.
-            if let Some(found) = found_head.filter(|found| found.of_states())
-                && (found.epoch == next.epoch || next.deleted())
-            {
-                unprogressed(cell, found, &next).map_err(Unwritten::FormatGated)?;
-            }
-            // A record names the paths of its epochs: a claim converting a head of 38 gave them;
-            // only an offline move of an epoch's objects lowers them (board 16396), nothing
-            // raises them.
-            let raised = found_head
-                .is_some_and(|found| found.of_states() && next.paths.from > found.paths.from);
-            if next.paths == layout::Paths::FLAT || raised {
-                return Err(Unwritten::FormatGated(Error::Corrupt(format!(
-                    "{cell}: a record of 39 naming no paths of its epochs (doc-33, Keys)"
-                ))));
-            }
-            let record_storage = if found_head.is_some_and(|found| found.format >= 40) {
-                storage.max(layout::STORAGE_WAL)
-            } else {
-                storage.max(layout::STORAGE_EPOCH_STATES)
+    // Convert any legacy v31..=v38 head written through `change_leaving` (delete, shred, key
+    // rotation, place_token, fork finish) into a taking `Record` keeping its flat-key epochs intact
+    // (board 18791).
+    if let Some(found) = found_head.filter(|found| !found.of_states())
+        && next.paths == layout::Paths::FLAT
+    {
+        if next.deleted() {
+            next.legacy =
+                found.opened_epoch().map(|opened| layout::EpochState::of(found, opened, 0));
+            next.paths = layout::Paths {
+                from: found.epoch.saturating_add(1).min(Head::FINAL.saturating_sub(2)),
             };
-            let (format, bytes) = Record::of(&next)
-                .encode_for_storage(record_storage)
-                .map_err(Unwritten::FormatGated)?;
-            next.format = format;
-            bytes
+        } else if found.epoch == 0 {
+            next.paths = layout::Paths::NEW;
+        } else {
+            if next.epoch == found.epoch {
+                next.epoch = found
+                    .epoch
+                    .checked_add(1)
+                    .filter(|&e| e < Head::FINAL.saturating_sub(1))
+                    .ok_or_else(|| {
+                        Unwritten::FormatGated(Error::Corrupt(format!(
+                            "{cell}: head epoch exhausted converting legacy head"
+                        )))
+                    })?;
+            }
+            next.legacy =
+                found.opened_epoch().map(|opened| layout::EpochState::of(found, opened, 0));
+            next.paths = layout::Paths { from: next.epoch };
         }
-        false => {
-            let (format, bytes) =
-                next.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
-            next.format = format;
-            bytes
-        }
-    };
+    }
+    // A claim's progress is its writer's to freeze and state, none of the record's.
+    if let Some(found) = found_head.filter(|found| found.of_states())
+        && (found.epoch == next.epoch || next.deleted())
+    {
+        unprogressed(cell, found, &next).map_err(Unwritten::FormatGated)?;
+    }
+    // A record names the paths of its epochs: a claim converting a head of 38 gave them;
+    // only an offline move of an epoch's objects lowers them (board 16396), nothing
+    // raises them.
+    let raised =
+        found_head.is_some_and(|found| found.of_states() && next.paths.from > found.paths.from);
+    if next.paths == layout::Paths::FLAT || raised {
+        return Err(Unwritten::FormatGated(Error::Corrupt(format!(
+            "{cell}: a record of 39+ naming no paths of its epochs (doc-33, Keys)"
+        ))));
+    }
+    let (format, bytes) =
+        Record::of(&next).encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
+    next.format = format;
     let key = layout::head(cell);
     let version = match rules().head_swap {
         true => {
@@ -938,16 +931,7 @@ async fn write(
     })
 }
 
-/// cladefs: whether `next`, written over `found`, if any, is a record of 39 (doc-33): a record
-/// written over one of 39, or of a bucket ratcheted to it, unless it keeps a 38 head's format (a
-/// change of a 38 head that is no claim, nothing rewritten in place; a host of a lower ratchet
-/// writes no 39).
-fn as_record(next: &Head, found: Option<&Head>, storage: u32) -> bool {
-    found.is_some_and(Head::of_states)
-        || (next.format >= 39 && storage >= layout::STORAGE_EPOCH_STATES)
-}
-
-/// cladefs: refuses a write of a record of 39 that changes progress, which states alone hold
+/// cladefs: refuses a write of a record of 39+ that changes progress, which states alone hold
 /// (doc-33): what a swap of a 38 head's would have named, lost; but the versions a deletion gives
 /// up.
 fn unprogressed(cell: CellId, found: &Head, next: &Head) -> Result<(), Error> {
@@ -974,20 +958,9 @@ pub(crate) async fn birth(
 ) -> Result<Held, Unwritten> {
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
     let mut head = as_made(Head { swaps: 0, ..head }, storage);
-    let bytes = match as_record(&head, None, storage) {
-        true => {
-            let (format, bytes) =
-                born_record_for_storage(&head, storage).map_err(Unwritten::FormatGated)?;
-            head.format = format;
-            bytes
-        }
-        false => {
-            let (format, bytes) =
-                head.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
-            head.format = format;
-            bytes
-        }
-    };
+    let (format, bytes) =
+        born_record_for_storage(&head, storage).map_err(Unwritten::FormatGated)?;
+    head.format = format;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {
             head,
@@ -1002,17 +975,12 @@ pub(crate) async fn birth(
 }
 
 /// cladefs: `head` as a making at `storage` creates it, and its maker's writer keys its objects
-/// (doc-33, Keys): a record of 39+, every epoch's objects under its own path
-/// ([`layout::Paths::NEW`]); a head of 38 or older, as it is. Its maker's writer holds what its
-/// create writes, whether the create is this host's [`birth`] or a making's behind it (board
-/// 16305): keyed otherwise, its objects are where no reader of its record looks.
+/// (doc-33, Keys): a taking record, every epoch's objects under its own path
+/// ([`layout::Paths::NEW`]). Its maker's writer holds what its create writes, whether the create
+/// is this host's [`birth`] or a making's behind it (board 16305): keyed otherwise, its objects
+/// are where no reader of its record looks.
 pub fn as_made(head: Head, storage: u32) -> Head {
-    match as_record(&head, None, storage) {
-        true => {
-            Head { format: layout::format_for_storage(storage), paths: layout::Paths::NEW, ..head }
-        }
-        false => head,
-    }
+    Head { format: layout::format_for_storage(storage), paths: layout::Paths::NEW, ..head }
 }
 
 /// cladefs: the format and bytes of the record a cell's making creates of `head` at `storage`

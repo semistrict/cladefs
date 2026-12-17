@@ -4840,7 +4840,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             kind,
             keys: None,
             for_promotion: false,
-            without_states: false,
             wal: self.explicit_wal_id(),
             force_drop_wal: self.options.force_drop_wal,
             require_wal: self.options.require_wal,

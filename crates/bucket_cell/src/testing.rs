@@ -757,15 +757,11 @@ impl Bucket for Direct {
     }
 }
 
-/// cladefs: the keys of the epochs of a cell made in a bucket at the tests' storage gate
-/// ([`crate::object_bucket::default_ratchet`]): every epoch's under its own path from 6 on, a cell
-/// made of 39; format 38's flat below (doc-33, Keys). Tests of a cell their writer or head names
-/// key it by that's paths instead ([`crate::Writer::paths`], [`layout::Head::paths`]).
+/// cladefs: the keys of the epochs of a cell made by this build (every epoch under its own path,
+/// [`layout::Paths::NEW`]; doc-33, Keys). Tests of a cell their writer or head names key it by
+/// that's paths instead ([`crate::Writer::paths`], [`layout::Head::paths`]).
 pub fn paths() -> layout::Paths {
-    match crate::object_bucket::default_ratchet().storage() >= layout::STORAGE_EPOCH_STATES {
-        true => layout::Paths::NEW,
-        false => layout::Paths::FLAT,
-    }
+    layout::Paths::NEW
 }
 
 /// cladefs: the objects of every state of `cell`'s, of every epoch's path, sorted by their epochs

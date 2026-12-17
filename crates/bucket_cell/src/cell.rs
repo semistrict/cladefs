@@ -77,15 +77,6 @@ impl KindV1 {
             Self::Memory => Kind::Memory,
         }
     }
-
-    pub(crate) fn try_from_current(kind: Kind) -> Option<Self> {
-        match kind {
-            Kind::RemovedFxfs => Some(Self::Fxfs),
-            Kind::Sqlite => Some(Self::Sqlite),
-            Kind::Memory => Some(Self::Memory),
-            Kind::Disk => None,
-        }
-    }
 }
 
 /// cladefs: every cell of `bucket` with an object under its prefix, in the order of their keys:
@@ -215,7 +206,6 @@ mod tests {
         assert_eq!(Kind::RemovedFxfs.name(), "fxfs");
         assert_eq!(Kind::named("fxfs"), Some(Kind::RemovedFxfs));
         assert_eq!(KindV1::Fxfs.into_current(), Kind::RemovedFxfs);
-        assert_eq!(KindV1::try_from_current(Kind::RemovedFxfs), Some(KindV1::Fxfs));
         assert_eq!(layout::encode(&Kind::RemovedFxfs), layout::encode(&KindV1::Fxfs));
     }
 }

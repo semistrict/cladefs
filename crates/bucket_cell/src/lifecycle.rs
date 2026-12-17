@@ -632,7 +632,7 @@ mod full_ops {
             Some(mut found)
                 if found.promoting.is_some()
                     || (found.end == 0
-                        && found.format <= layout::FORMAT_STORAGE_V1
+                        && found.format <= layout::FORMAT_V35_STAGED
                         && found.token == u64::MAX) =>
             {
                 found.promoting = Some(incarnation);
@@ -688,7 +688,7 @@ mod full_ops {
             Some(found)
                 if found.owner != owner
                     || (found.promoting.is_none()
-                        && !(found.format <= layout::FORMAT_STORAGE_V1
+                        && !(found.format <= layout::FORMAT_V35_STAGED
                             && found.token == u64::MAX)) =>
             {
                 Ok(Step::Stop(false))
@@ -1762,7 +1762,7 @@ pub(crate) async fn abandon_promotion(
 /// operator force-delete; board 15048 #1254, board 15127 #1275).
 fn ended(mut head: Head, holder: u64) -> Head {
     let staged_promotion = head.promoting.is_some()
-        || (head.end == 0 && head.format <= layout::FORMAT_STORAGE_V1 && head.token == u64::MAX);
+        || (head.end == 0 && head.format <= layout::FORMAT_V35_STAGED && head.token == u64::MAX);
     if staged_promotion && let crate::record::Made::Clone(origin) = head.made {
         head.made = crate::record::Made::Forking { origin, version: 0 };
     }

@@ -200,43 +200,27 @@ pub fn root_required_storage(root: Option<&[u8]>) -> u32 {
     formats::gates::OLDEST_STORAGE
 }
 
-/// Bucket layout format written when a bucket's `storage` ratchet is still at version 1 (doc-28).
-pub const FORMAT_STORAGE_V1: u32 = 35;
-
-/// Bucket layout format written when a bucket's `storage` ratchet is still at version 2 (doc-28).
-pub const FORMAT_STORAGE_V2: u32 = 36;
-
-/// Bucket layout format written when a bucket's `storage` ratchet is at version 3 or 4 (doc-28).
-pub const FORMAT_STORAGE_V3: u32 = 37;
-
-/// Bucket layout format written when a bucket's `storage` ratchet is at version 5 (doc-28): heads
-/// of [`v38::Head`], acknowledged by their swaps.
-pub const FORMAT_STORAGE_V5: u32 = 38;
-
-/// Bucket layout format written when a bucket's `storage` ratchet is at version 6 (doc-28): taking
-/// records of [`v39::Record`] and per-epoch [`v39::EpochState`]s without [`Record::wal`].
-pub const FORMAT_STORAGE_V6: u32 = 39;
-
-/// Bucket layout format written when a bucket's `storage` ratchet is at version 7 (doc-28):
-/// `Fsync::Wal` / `Record::wal`, without `Kind::ReaderPin`.
-pub const FORMAT_STORAGE_V7: u32 = 40;
+/// Bucket layout format 35: the last format whose staged promotion heads lacked [`Head::promoting`]
+/// and overloaded `end == 0 && token == u64::MAX` (read-only compatibility check; board 15005).
+pub(crate) const FORMAT_V35_STAGED: u32 = 35;
 
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
+///
+/// Both writable storage levels (`OLDEST_WRITABLE_STORAGE` = 8 and `CURRENT_STORAGE` = 9) write
+/// bucket layout 41 (`FORMAT.current`). When a future storage version introduces a new bucket
+/// layout format, add the new arm for `CURRENT_STORAGE`, keep the previous arm for
+/// `OLDEST_WRITABLE_STORAGE`, drop any older arm, and update the `const` assertion below so a
+/// bump that forgets to drop the pre-floor arm does not compile.
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_READER_PINS {
-        FORMAT.current
-    } else if storage >= STORAGE_WAL {
-        FORMAT_STORAGE_V7
-    } else if storage >= STORAGE_EPOCH_STATES {
-        FORMAT_STORAGE_V6
-    } else if storage >= STORAGE_SHARED_FAST_WAL {
-        FORMAT_STORAGE_V5
-    } else if storage >= STORAGE_DISK_KIND {
-        FORMAT_STORAGE_V3
-    } else if storage >= STORAGE_PROMOTING_HEAD {
-        FORMAT_STORAGE_V2
-    } else {
-        FORMAT_STORAGE_V1
+    const _: () = assert!(
+        formats::gates::OLDEST_WRITABLE_STORAGE == STORAGE_READER_PINS
+            && formats::gates::CURRENT_STORAGE == STORAGE_LOCAL_PUNCH_TAIL,
+        "storage ratchet floor/current moved: update bucket_cell::layout::format_for_storage arms \
+         and drop pre-floor encoders"
+    );
+    match storage {
+        formats::gates::OLDEST_WRITABLE_STORAGE..=formats::gates::CURRENT_STORAGE => FORMAT.current,
+        _ => FORMAT.current,
     }
 }
 
@@ -393,8 +377,8 @@ pub struct Origin {
 /// cell's: no writer takes it again. Heads are never deleted, but with a dead cell
 /// ([`Head::removable`]).
 ///
-/// Never encoded as it is: a writer writes a [`v38::Head`] ([`Head::encode_for_storage`]) or a
-/// [`Record`] and its states ([`Record::of`], [`EpochState::of`]).
+/// Never encoded as it is: a writer writes a [`Record`] and its states ([`Record::of`],
+/// [`EpochState::of`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Head {
     /// The format of the cell's objects ([`FORMAT`]), first, so that a reader of any format reads
@@ -624,27 +608,23 @@ pub(crate) mod v31;
 /// Frozen format 32 head types, kept for decoding existing version 32 heads (doc-28, doc-29).
 pub(crate) mod v32;
 
-/// Frozen format 35 head type, kept for reading existing v35 heads and encoding heads on buckets
-/// whose `storage` ratchet is still at version 1 (doc-28, board 15005).
+/// Frozen format 35 head type, kept for reading existing v35 heads (doc-28, board 15005).
 pub(crate) mod v35;
 
-/// Frozen format 36 head type, kept for reading existing v36 heads and encoding heads on buckets
-/// whose `storage` ratchet is still at version 2 (doc-28, before `Kind::Disk` at storage v3).
+/// Frozen format 36 head type, kept for reading existing v36 heads (doc-28).
 pub(crate) mod v36;
 
-/// Frozen format 37 head and fast-WAL types, kept for reading existing v35..=v37 heads and
-/// encoding heads on buckets whose `storage` ratchet is at version 3 or 4 (doc-28, before
-/// `ActiveWal::shared` at storage v5).
+/// Frozen format 37 head and fast-WAL types, kept for reading existing v35..=v37 heads (doc-28).
 pub(crate) mod v37;
 
 /// Frozen format 38 head (doc-28): the one object a cell's head was before 39 split it into the
-/// taking [`Record`] and per-epoch [`EpochState`]s, written still on buckets whose `storage` ratchet
-/// is at version 5, and read through [`Head`].
+/// taking [`Record`] and per-epoch [`EpochState`]s, kept for reading existing v38 heads through
+/// [`Head`].
 pub mod v38;
 
 /// Frozen format 39 types (doc-28, board 16717): 3-variant [`Fsync`] (`Ordered`, `Replicated`,
 /// `FastWal`), [`Record`] without `wal: Option<[u8; 16]>`, and [`EpochState`], kept for decoding
-/// existing format 35..=39 objects and encoding format 39 objects on buckets gated at `storage` v6.
+/// existing format 35..=39 objects.
 pub(crate) mod v39;
 
 /// cladefs: a cell's taking record, format 39+ (doc-33, board 16319; format 40 adds `wal`, board
@@ -894,28 +874,12 @@ impl Record {
         Ok(first.naming(level))
     }
 
-    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 16717, board 16957): writes
-    /// format 40/41 when `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::Record`]) when
-    /// `storage == STORAGE_EPOCH_STATES` (refusing `wal.is_some()` or `level == Some(Fsync::Wal)`
-    /// with [`crate::Error::FormatGated`]).
+    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
+    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`] and encodes at [`format_for_storage`].
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if storage >= STORAGE_WAL {
-            let format = format_for_storage(storage);
-            return Ok((format, encode(&Self { format, ..self.clone() })));
-        }
-        if storage < STORAGE_EPOCH_STATES {
-            return Err(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_EPOCH_STATES,
-                gated: storage,
-            });
-        }
-        let v39 = v39::Record::try_from_current(self).ok_or(crate::Error::FormatGated {
-            family: "storage",
-            needed: STORAGE_WAL,
-            gated: storage,
-        })?;
-        Ok((FORMAT_STORAGE_V6, encode(&v39)))
+        formats::gates::check_writable_storage(storage)?;
+        let format = format_for_storage(storage);
+        Ok((format, encode(&Self { format, ..self.clone() })))
     }
 
     /// Encodes `self` at [`FORMAT.current`] (test/testing helper only; production writers must
@@ -984,27 +948,12 @@ impl EpochState {
         Ok(state)
     }
 
-    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes format 40/41 when
-    /// `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::EpochState`]) when `storage ==
-    /// STORAGE_EPOCH_STATES`.
+    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
+    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`] and encodes at [`format_for_storage`].
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if storage >= STORAGE_WAL {
-            let format = format_for_storage(storage);
-            return Ok((format, encode(&Self { format, ..self.clone() })));
-        }
-        if storage < STORAGE_EPOCH_STATES {
-            return Err(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_EPOCH_STATES,
-                gated: storage,
-            });
-        }
-        let v39 = v39::EpochState::try_from_current(self).ok_or(crate::Error::FormatGated {
-            family: "storage",
-            needed: STORAGE_WAL,
-            gated: storage,
-        })?;
-        Ok((FORMAT_STORAGE_V6, encode(&v39)))
+        formats::gates::check_writable_storage(storage)?;
+        let format = format_for_storage(storage);
+        Ok((format, encode(&Self { format, ..self.clone() })))
     }
 
     /// Encodes `self` at [`FORMAT.current`] (test/testing helper only; production writers must
@@ -1236,78 +1185,6 @@ impl Head {
         Ok(head)
     }
 
-    /// Encodes `self` as a head of format 38 or older, one object holding its progress, for a
-    /// bucket whose `storage` ratchet is at `storage` (doc-28, board 15005); never a record of 39,
-    /// which [`Record::of`] encodes: writes v38 when `storage >= STORAGE_SHARED_FAST_WAL`, v37 when `storage >=
-    /// STORAGE_DISK_KIND` (refusing `ActiveWal::shared`), v36 when `storage >=
-    /// STORAGE_PROMOTING_HEAD` (refusing `Kind::Disk`), or v35 when `storage < 2` (refusing
-    /// `Kind::Disk` or `promoting`).
-    pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if self.wal.is_some() || self.level == Some(Fsync::Wal) {
-            return Err(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_WAL,
-                gated: storage,
-            });
-        }
-        if storage >= STORAGE_SHARED_FAST_WAL {
-            let head = v38::Head::try_of(self).ok_or(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_EPOCH_STATES,
-                gated: storage,
-            })?;
-            return Ok((FORMAT_STORAGE_V5, encode(&head)));
-        }
-        if self
-            .fast_wal
-            .as_ref()
-            .and_then(|fw| fw.active.as_ref())
-            .is_some_and(|a| a.shared.is_some())
-        {
-            return Err(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_SHARED_FAST_WAL,
-                gated: storage,
-            });
-        }
-        if storage >= STORAGE_DISK_KIND {
-            let head = v37::Head::try_from_current(self).ok_or(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_SHARED_FAST_WAL,
-                gated: storage,
-            })?;
-            return Ok((FORMAT_STORAGE_V3, encode(&head)));
-        }
-        if self.kind == Some(crate::cell::Kind::Disk) {
-            return Err(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_DISK_KIND,
-                gated: storage,
-            });
-        }
-        if storage >= STORAGE_PROMOTING_HEAD {
-            let head = v36::Head::try_from_current(self).ok_or(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_DISK_KIND,
-                gated: storage,
-            })?;
-            return Ok((FORMAT_STORAGE_V2, encode(&head)));
-        }
-        if self.promoting.is_some() {
-            return Err(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_PROMOTING_HEAD,
-                gated: storage,
-            });
-        }
-        let head = v35::Head::try_from_current(self).ok_or(crate::Error::FormatGated {
-            family: "storage",
-            needed: STORAGE_DISK_KIND,
-            gated: storage,
-        })?;
-        Ok((FORMAT_STORAGE_V1, encode(&head)))
-    }
-
     /// Whether the cell was deleted: no writer takes it again.
     pub fn deleted(&self) -> bool {
         self.epoch == Self::FINAL
@@ -1400,7 +1277,7 @@ impl Head {
         }
         let staged = self.end == 0
             && (self.promoting.is_some()
-                || (self.format <= FORMAT_STORAGE_V1 && self.token == u64::MAX));
+                || (self.format <= FORMAT_V35_STAGED && self.token == u64::MAX));
         if self.deleted() {
             self.runs.last().map(|&(_, epoch)| epoch)
         } else if self.epoch == 0 || staged {
@@ -1636,13 +1513,6 @@ impl Retired {
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         }
     }
-}
-
-/// `head` as a bucket before the ratchet to 39 holds it, a head of format 38 holding its
-/// progress ([`v38::Head`]): what tests write raw.
-#[cfg(any(test, feature = "testing"))]
-pub fn encode_head(head: &Head) -> Vec<u8> {
-    encode(&v38::Head::try_of(head).expect("a head of 38 names no fast WAL v3 stream"))
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {

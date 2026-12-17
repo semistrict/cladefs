@@ -2156,38 +2156,45 @@ pub async fn rotate(
         keks.get(&dek.kek)
             .ok_or_else(|| Error::Corrupt(format!("cell {cell}'s DEK under a KEK not read")))
     };
-    let rewrapped = lifecycle::change(bucket, cell, Start::Read, |found| {
-        let mut found = found.ok_or(Error::NoCell)?;
-        if found.shredded {
-            return Err(shredded(cell));
-        }
-        if found.keks.iter().any(|had| had.generation >= generation) {
-            return Err(Error::Corrupt(format!(
-                "cell {cell} has a KEK of generation {generation} or later"
-            )));
-        }
-        let rewrap = |dek: &Dek| {
-            let was = unwrap_dek(kek_of(dek)?, cell, dek)?;
-            Ok::<_, Error>(wrap_dek((&secret, generation), cell, dek.generation, &was))
-        };
-        let rewrap_inherited = |had: &InheritedDek| {
-            let was = unwrap_inherited(kek_of(&had.dek)?, cell, had)?;
-            let of = had.cell;
-            Ok::<_, Error>(wrap_inherited(
-                (&secret, generation),
-                cell,
-                of,
-                had.dek.generation,
-                &was,
-            ))
-        };
-        let rewraps = !(found.deks.is_empty() && found.inherited.is_empty());
-        found.deks = found.deks.iter().map(rewrap).collect::<Result<_, _>>()?;
-        found.inherited = found.inherited.iter().map(rewrap_inherited).collect::<Result<_, _>>()?;
-        found.keks.push(kek.clone());
-        Ok(Step::Write(found, rewraps))
-    })
-    .await?;
+    let ((rewrapped, converted_legacy), left) =
+        head::change_leaving(bucket, cell, Start::Read, |found| {
+            let mut found = found.ok_or(Error::NoCell)?;
+            if found.shredded {
+                return Err(shredded(cell));
+            }
+            if found.keks.iter().any(|had| had.generation >= generation) {
+                return Err(Error::Corrupt(format!(
+                    "cell {cell} has a KEK of generation {generation} or later"
+                )));
+            }
+            let converted_legacy = !found.of_states() && found.epoch > 0;
+            let rewrap = |dek: &Dek| {
+                let was = unwrap_dek(kek_of(dek)?, cell, dek)?;
+                Ok::<_, Error>(wrap_dek((&secret, generation), cell, dek.generation, &was))
+            };
+            let rewrap_inherited = |had: &InheritedDek| {
+                let was = unwrap_inherited(kek_of(&had.dek)?, cell, had)?;
+                let of = had.cell;
+                Ok::<_, Error>(wrap_inherited(
+                    (&secret, generation),
+                    cell,
+                    of,
+                    had.dek.generation,
+                    &was,
+                ))
+            };
+            let rewraps = !(found.deks.is_empty() && found.inherited.is_empty());
+            found.deks = found.deks.iter().map(rewrap).collect::<Result<_, _>>()?;
+            found.inherited =
+                found.inherited.iter().map(rewrap_inherited).collect::<Result<_, _>>()?;
+            found.keks.push(kek.clone());
+            Ok(Step::Write(found, (rewraps, converted_legacy)))
+        })
+        .await?;
+    if converted_legacy && let Some(converted) = left.head()? {
+        let state = layout::EpochState::of(&converted, converted.epoch, 0);
+        crate::states::create(bucket, cell, &state).await?;
+    }
     kms.made(cell, None, &kek, Arc::new(secret), (tenancy, asked));
     Ok((generation, rewrapped))
 }

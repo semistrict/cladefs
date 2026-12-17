@@ -31,20 +31,6 @@ impl FastWal {
             }),
         }
     }
-
-    pub(crate) fn try_from_current(fw: &super::FastWal) -> Option<Self> {
-        let fsync = v39::Fsync::try_from_current(fw.fsync)?;
-        let active = match &fw.active {
-            Some(a) => {
-                if a.shared.is_some() {
-                    return None;
-                }
-                Some(ActiveWal { epoch: a.epoch, bucket: a.bucket.clone() })
-            }
-            None => None,
-        };
-        Some(Self { fsync, active })
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
@@ -94,37 +80,5 @@ impl Head {
             promoting: self.promoting,
             ..super::Head::default()
         }
-    }
-
-    pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
-        let replication = match &head.replication {
-            Some(r) => Some(v39::Replication::try_from_current(r)?),
-            None => None,
-        };
-        let fast_wal = match &head.fast_wal {
-            Some(fw) => Some(FastWal::try_from_current(fw)?),
-            None => None,
-        };
-        Some(Self {
-            format: super::FORMAT_STORAGE_V3,
-            owner: head.owner,
-            made: head.made,
-            kind: head.kind,
-            keks: head.keks.clone(),
-            shredded: head.shredded,
-            deks: head.deks.clone(),
-            inherited: head.inherited.clone(),
-            epoch: head.epoch,
-            holder: head.holder,
-            token: head.token,
-            end: head.end,
-            swaps: head.swaps,
-            runs: head.runs.clone(),
-            checkpoint: head.checkpoint,
-            versions: head.versions.clone(),
-            replication,
-            fast_wal,
-            promoting: head.promoting,
-        })
     }
 }

@@ -102,10 +102,13 @@ mod tests {
     /// it, whatever follows, which this format doesn't read (TASK-141.2, TASK-165.3).
     #[test]
     fn heads_of_other_formats_are_refused() {
-        let head = Head { format: 38, ..Head::of(Made::Own, 7) };
-        let bytes = crate::layout::encode_head(&head);
+        let (_, bytes) = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 38)
+            .into_iter()
+            .find(|(name, _)| name == "head-root")
+            .expect("frozen v38 head-root case");
         assert_eq!(&bytes[..4], &38u32.to_le_bytes());
-        assert_eq!(Head::decode(test_cell(3), &bytes), Ok(head.clone()));
+        let head = Head::decode(test_cell(3), &bytes).unwrap();
+        assert_eq!(head.format, 38);
         // A record of 39+ alone is no head: refused by its format, read only with its states.
         let record = crate::layout::Record::of(&head).encode();
         assert_eq!(
