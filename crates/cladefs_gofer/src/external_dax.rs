@@ -1668,7 +1668,7 @@ mod tests {
         let disk_size = num_hps * host_ps;
         let vm_sock = crate::test_vm_socket();
         let conn = DaemonConnection::connect(vm_sock).unwrap();
-        let client = Arc::new(conn.create_disk_cell(0, disk_size * 2).unwrap());
+        let client = Arc::new(conn.create_cell(0, disk_size * 2).unwrap());
         let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
         let blocks = Arc::new(
             BlockDevice::open(
@@ -1817,7 +1817,7 @@ mod tests {
         let disk_size = num_hps * host_ps;
         let vm_sock = crate::test_vm_socket();
         let conn = DaemonConnection::connect(vm_sock).unwrap();
-        let client = Arc::new(conn.create_disk_cell(0, disk_size * 2).unwrap());
+        let client = Arc::new(conn.create_cell(0, disk_size * 2).unwrap());
         let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
         let blocks = Arc::new(
             BlockDevice::open(
@@ -1951,7 +1951,7 @@ mod scenarios {
 #[cfg(test)]
 fn scenario_disk() -> ExternalDaxDisk {
     let conn = DaemonConnection::connect(crate::test_vm_socket()).unwrap();
-    let client = Arc::new(conn.create_disk_cell(0, scenarios::SIZE * 2).unwrap());
+    let client = Arc::new(conn.create_cell(0, scenarios::SIZE * 2).unwrap());
     let dev = DaemonDevice::new(Arc::clone(&client)).unwrap();
     let blocks = BlockDevice::open(
         DeviceHolder::new(dev),

@@ -1219,6 +1219,7 @@ impl W2cProcessVm {
 
         let child = spawn_tied_to_process(cmd)
             .with_context(|| format!("spawning wasm2c helper {}", binary_path.display()))?;
+        let child = StartingChild(Some(child));
         let pid = i32::try_from(child.id()).context("helper PID overflows pid_t")?;
 
         let exit_monitor = ExitMonitor::new();
@@ -1262,7 +1263,7 @@ impl W2cProcessVm {
         let reaper_thread = thread::Builder::new()
             .name("cladefs-w2c-reaper".into())
             .spawn(move || {
-                reap_child(child, pid, ex_reaper, q_reaper);
+                reap_child(child.into_child(), pid, ex_reaper, q_reaper);
             })
             .context("spawning cladefs-w2c-reaper thread")?;
 
@@ -1426,6 +1427,33 @@ fn drain_output(rd: OwnedFd, sink: Option<ConsoleSink>) {
     }
 }
 
+/// Own the helper until the reaper actually starts. A failed thread spawn
+/// drops its closure, including this guard (board 17766).
+struct StartingChild(Option<Child>);
+
+impl StartingChild {
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("starting child").id()
+    }
+
+    fn into_child(mut self) -> Child {
+        self.0.take().expect("starting child")
+    }
+}
+
+impl Drop for StartingChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if let Err(err) = child.kill() {
+                log::warn!("stopping helper {} after startup failure: {err}", child.id());
+            }
+            if let Err(err) = child.wait() {
+                log::error!("reaping helper {} after startup failure: {err}", child.id());
+            }
+        }
+    }
+}
+
 fn reap_child(
     mut child: Child,
     pid: libc::pid_t,
@@ -1513,11 +1541,50 @@ mod tests {
 
     #[test]
     fn send_nosigpipe_returns_epipe_without_killing_host() {
+        // A concurrent fork (e.g. the sandbox test) can hold the peer past drop, even
+        // with CLOEXEC. Run alone so the close is final and only this child risks SIGPIPE.
+        const CHILD: &str = "CLADEFS_TEST_NOSIGPIPE_CHILD";
+        const SURVIVED: i32 = 42;
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            // A filter matching zero tests would also exit successfully.
+            assert_eq!(status.code(), Some(SURVIVED), "SIGPIPE probe exited with {status}");
+            return;
+        }
+
+        // Rust normally ignores SIGPIPE, which would mask a missing MSG_NOSIGNAL or
+        // SO_NOSIGPIPE. A signal mask inherited across exec can also hide that bug.
+        // SAFETY: Only the isolated probe changes the disposition. Initialize the
+        // signal set before using it to unblock SIGPIPE on the sending thread.
+        unsafe {
+            assert_ne!(libc::signal(libc::SIGPIPE, libc::SIG_DFL), libc::SIG_ERR);
+            let mut set = std::mem::zeroed();
+            assert_eq!(libc::sigemptyset(&mut set), 0);
+            assert_eq!(libc::sigaddset(&mut set, libc::SIGPIPE), 0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()), 0);
+        }
         let (host, peer) = create_vsock_socketpair().unwrap();
         drop(peer);
         let rc = send_nosigpipe(host.as_raw_fd(), b"ping");
         assert_eq!(rc, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPIPE));
+        std::process::exit(SURVIVED);
+    }
+
+    #[test]
+    fn failed_start_reaps_the_helper_even_when_the_reaper_never_runs() {
+        let child = StartingChild(Some(Command::new("/bin/sleep").arg("60").spawn().unwrap()));
+        let pid = i32::try_from(child.id()).unwrap();
+        let reaper = move || child.into_child();
+        drop(reaper);
+        // SAFETY: wait only for this child, without blocking or borrowing a status buffer.
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(result, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ECHILD));
     }
 
     #[test]

@@ -43,17 +43,41 @@ async fn open_volume(
     root: &std::path::Path,
     legacy: &std::path::Path,
 ) -> anyhow::Result<Arc<local_cell::wal_volume::WalVolume>> {
-    let legacy_bucket = || -> anyhow::Result<_> {
+    tokio::select! {
+        biased;
+        _ = crate::drain::started(daemon) => anyhow::bail!("draining during volume open"),
+        opened = local_cell::wal_volume::WalVolume::open_with_bucket(root, Some(legacy), legacy_bucket(daemon)) => opened,
+    }
+}
+
+/// Retires the legacy ring a disk that isn't durable may hold, once the bucket holds every
+/// commit in it, as [`open_volume`] does a durable disk's, without making the disk a volume
+/// (board 18528). The daemon keeps the ring, and so its `wal.lock`, in `Daemon::legacy_rings`.
+async fn retire_legacy(daemon: &Arc<Daemon>, legacy: &std::path::Path) -> anyhow::Result<()> {
+    let Some(ring) = local_cell::wal_volume::LegacyRing::lock(legacy).await? else {
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        _ = crate::drain::started(daemon) => anyhow::bail!("draining during legacy WAL check"),
+        retired = ring.verify_and_retire(legacy_bucket(daemon)) => retired?,
+    }
+    daemon.legacy_rings.lock().unwrap().push(ring);
+    Ok(())
+}
+
+fn legacy_bucket(
+    daemon: &Arc<Daemon>,
+) -> impl FnOnce() -> anyhow::Result<(
+    Arc<bucket_cell::routed::RoutedBucket>,
+    Arc<bucket_cell::keys::CachingKms>,
+)> + '_ {
+    move || {
         let bucket = crate::storage::daemon_bucket_on(daemon)
             .map_err(|err| anyhow::anyhow!("opening home bucket for legacy WAL: {err}"))?;
         let kms = cladefs_core::bucket::kms_on(&daemon.host)
             .map_err(|err| anyhow::anyhow!("opening KMS for legacy WAL: {err}"))?;
         Ok((bucket, kms))
-    };
-    tokio::select! {
-        biased;
-        _ = crate::drain::started(daemon) => anyhow::bail!("draining during volume open"),
-        opened = local_cell::wal_volume::WalVolume::open_with_bucket(root, Some(legacy), legacy_bucket) => opened,
     }
 }
 
@@ -158,6 +182,12 @@ pub(super) async fn boot_embedded_with_vars(
     // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
     // keys under a different KMS than the bucket recorded at format/add time.
     let home = load_home_bucket_metadata(daemon).await?;
+    if let Some(path) = config.wal.loss_key_file.clone() {
+        let key = host_fs::blocking_async(move || bucket_cell::wal_loss::load_key(&path))
+            .await
+            .context("reading [wal].loss_key_file")?;
+        home.bucket.set_loss_key(key)?;
+    }
     cladefs_core::bucket::initialize_kms_on(&daemon.host, home.entry.as_ref())
         .map_err(anyhow::Error::msg)?;
     // Its bucket KMS told the identity boot verified, so that the first key it unwraps, a fork's,
@@ -333,6 +363,9 @@ pub(super) async fn boot_embedded_with_vars(
             std::collections::HashMap::new();
         let mut opened = Vec::with_capacity(pool.disks().len());
         for disk in pool.disks() {
+            let eligible = config.disks.iter().enumerate().any(|(i, entry)| {
+                (entry.durable || entry.wal_dir.is_some()) && entry.effective_id(i) == disk.id
+            });
             let disk_root = disk
                 .cells_dir
                 .parent()
@@ -443,6 +476,16 @@ pub(super) async fn boot_embedded_with_vars(
                     canonical_root.display()
                 );
             }
+            if !eligible {
+                retire_legacy(daemon, &legacy_wal_dir).await.with_context(|| {
+                    format!(
+                        "checking legacy WAL of disk {} at {}",
+                        disk.id,
+                        legacy_wal_dir.display()
+                    )
+                })?;
+                continue;
+            }
             let volume =
                 open_volume(daemon, &canonical_root, &legacy_wal_dir).await.with_context(|| {
                     format!(
@@ -466,6 +509,21 @@ pub(super) async fn boot_embedded_with_vars(
         }
         opened
     };
+    for (_, _, root, volume) in &opened_wals {
+        use bucket_cell::Bucket as _;
+        let id = volume.id();
+        let lost = tokio::select! {
+            biased;
+            _ = crate::drain::started(daemon) => anyhow::bail!("draining during WAL loss lookup"),
+            result = startup_meta_read(|| home.bucket.wal_lost(id), "checking WAL loss declaration") => result?,
+        };
+        anyhow::ensure!(
+            !lost,
+            "WAL volume {} at {} was declared lost and must never be reused",
+            bucket_cell::layout::format_wal_uuid(id),
+            root.display()
+        );
+    }
     {
         let daemon = Arc::clone(daemon);
         host_fs::blocking_async(move || daemon.set_wals(opened_wals)).await;

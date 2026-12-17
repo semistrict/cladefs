@@ -6,11 +6,11 @@
 
 use super::{Arenas, CellHolding, ExtentInfo, OpenCell, VersionInfo, Whose};
 use crate::cell_dir;
-use crate::dax::WindowChanges;
 use crate::error::{Errno, Error, Result};
-use crate::halt::{CellMutex, CellRwLock, Halt};
+use crate::halt::{CellRwLock, Halt};
 use crate::host_cell::{self, CellOf};
 use crate::pages::Arena;
+use crate::window_slot::WindowSlot;
 use bucket_cell::cell::Kind;
 use bucket_cell::layout::CellId;
 use bucket_cell::trace;
@@ -670,12 +670,11 @@ impl OpenCell {
             local,
             bucket,
             path: path.to_owned(),
-            dax: CellMutex::new("dax", None),
+            window: WindowSlot::open(),
             uploader,
             keys: None,
             opening: CellRwLock::new("opening", ()),
             versions_ops: CellRwLock::new("versions_ops", ()),
-            changes: CellMutex::new("changes", WindowChanges::default()),
             flush_turns: Default::default(),
             window_freed: Default::default(),
             halt,
@@ -1009,15 +1008,5 @@ impl OpenCell {
         path: impl AsRef<Path>,
     ) -> Result<Option<Arc<bucket_cell::object_bucket::RoutedBucket>>, Error> {
         host_cell::bucket_at_on(host, path.as_ref()).map_err(Error::new)
-    }
-
-    /// cladefs: the bucket the description of the cell directory at `path` names, which its cell is
-    /// kept in, if its description is there: what deleting it deletes its cell in. An open cell of
-    /// another format is refused (`local_cell::Format`).
-    #[cfg(not(madsim))]
-    pub fn bucket_at(
-        path: impl AsRef<Path>,
-    ) -> Result<Option<Arc<bucket_cell::object_bucket::RoutedBucket>>, Error> {
-        Self::bucket_at_on(crate::Host::process(), path)
     }
 }

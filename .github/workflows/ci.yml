@@ -14,7 +14,7 @@
 # - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
 #   `firecracker-series`) are path-gated via `changes` outputs and never block `test` on the
 #   critical path.
-# - Rust PRs run one warm Bazel `unit` job (`//crates/...`, FUSE excluded), one unified Bazel
+# - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
 #   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
 #   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `shuttle`, and fast
 #   `scripts` (no submodules, no rustup, no redundant firecracker-lock, Coccinelle only when
@@ -108,9 +108,11 @@ jobs:
           echo "AFTER=$AFTER" >> "$GITHUB_ENV"
 
           # A whole-tree run (workflow_dispatch, schedule) brings no commits to compare.
+          # Check the PR's merge result against its base. Its raw head can
+          # still name an older submodule inherited from the branch point.
           fc_moved=()
           if [[ $EVENT_NAME =~ ^(push|pull_request)$ &&
-                $(git rev-parse "$BEFORE:vendor/firecracker") != $(git rev-parse "$AFTER:vendor/firecracker") ]]; then
+                $(git rev-parse "$BEFORE:vendor/firecracker") != $(git rev-parse "$GITHUB_SHA:vendor/firecracker") ]]; then
             fc_moved=(--firecracker-moved)
           fi
 
@@ -137,7 +139,7 @@ jobs:
       - name: vendor/firecracker is ahead of the base's
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/firecracker-forward.sh "$BEFORE" "$AFTER"
+        run: scripts/firecracker-forward.sh "$BEFORE" "$GITHUB_SHA"
 
   # board 10216: fast check that vendor/firecracker.lock matches Cargo resolution whenever Cargo
   # manifests, locks, or vendor/firecracker change (runs in parallel with test so it never stalls
@@ -207,6 +209,8 @@ jobs:
       - name: Install the build's tools
         if: matrix.packages != ''
         uses: ./.github/actions/apt-install
+        env:
+          CLADEFS_LIBCLANG_FOR_BINDGEN: ${{ matrix.parts == 'firecracker' }}
         with:
           packages: ${{ matrix.packages }}
       # The workspace/unit ext4 disk imports stream a tar into `mke2fs -d -`, which e2fsprogs reads
@@ -341,6 +345,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
+      # /dev/shm defaults to half of guest-visible RAM. Leave room for
+      # kernel reservations above the 24 GiB scratch check (board 17832).
+      HOTBED_VM_MEMORY: 56G
       CLADEFS_SOAK_SECS: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -350,10 +357,29 @@ jobs:
           cache-key: soak
       - name: Give the soak's files room
         run: |
-          sudo mkdir -p /mnt/tmp
-          sudo chown "$USER" /mnt/tmp
-          echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
-          df -h /mnt
+          # Hotbed's /mnt is the workspace F_DISK. Its syncs can stall every
+          # writer even with a healthy bucket (boards 17830, 17832).
+          if [[ ${HOTBED_CI:-} == true ]]; then
+            scratch=/dev/shm
+            df -hT "$scratch"
+            if [[ $(stat -f -c %T "$scratch") != tmpfs ]]; then
+              echo "soak: host lacks RAM-backed scratch at $scratch" >&2
+              exit 1
+            fi
+            # Five writers at 6 GiB / 4 / 0.4 each put 18.75 GiB in the
+            # file bucket alone. Local cells and pending uploads also need room.
+            available=$(df -B1 --output=avail "$scratch" | tail -1)
+            if (( available < 24 * 1024 * 1024 * 1024 )); then
+              echo "soak: host needs at least 24 GiB free on $scratch" >&2
+              exit 1
+            fi
+          else
+            scratch=/mnt/tmp
+            sudo mkdir -p "$scratch"
+            sudo chown "$USER" "$scratch"
+            df -h "$scratch"
+          fi
+          echo "TMPDIR=$scratch" >> "$GITHUB_ENV"
       # Optimized with debug checks kept (board 7056).
       - name: The daemon against a degraded bucket, five minutes
         run: |
@@ -461,6 +487,8 @@ jobs:
           submodules: true
       - name: Install the build's tools
         uses: ./.github/actions/apt-install
+        env:
+          CLADEFS_LIBCLANG_FOR_BINDGEN: 'true'
         with:
           packages: clang libclang-dev libseccomp-dev
       # The series' history, down to the upstream release it is on (vendor/firecracker.base, by
@@ -473,12 +501,12 @@ jobs:
       - name: scripts/firecracker-series-check.sh
         run: scripts/firecracker-series-check.sh
 
-  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined) for both
+  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc, machined, Firecracker) for both
   # x86-64 and arm64, built hermetically via Bazel (`--config=musl-*` + `toolchains_musl` + LLD)
   # with mimalloc so one binary per architecture runs across Ubuntu, Debian, and Fedora Asahi
   # (16 KiB pages) with zero glibc version coupling. Both targets cross-compile on ubuntu-24.04
   # (amd64) so CI never blocks on the single arm64 runner or maintains a separate arm64 Bazel
-  # repo cache; the arm64 binary is smoke-tested under qemu-aarch64-static.
+  # repo cache; arm64 cladefsctl and Firecracker are smoke-tested under qemu-aarch64-static.
   # Runs on full runs: push to main, workflow_dispatch, nightly (skipped on PRs to save ~21
   # runner-min/PR).
   musl-release:
@@ -498,7 +526,7 @@ jobs:
             smoke_runner: ""
           - target: aarch64-unknown-linux-musl
             bazel_config: musl-aarch64
-            packages: qemu-user-static
+            packages: qemu-user-static linux-libc-dev-arm64-cross
             elf_machine: AArch64
             smoke_runner: qemu-aarch64-static
     steps:
@@ -506,34 +534,14 @@ jobs:
         with:
           submodules: true
       - name: Install build and verification tools
-        if: matrix.packages != ''
         uses: ./.github/actions/apt-install
         with:
-          packages: ${{ matrix.packages }}
+          packages: clang libclang-dev binutils libseccomp-dev ${{ matrix.packages }}
       - name: Bazel
         uses: ./.github/actions/bazel
         with:
           cache-key: musl-release-${{ matrix.target }}
       - name: Build and verify static musl binaries
-        run: |
-          source scripts/lib/musl.sh
-          bazel build --config="${{ matrix.bazel_config }}" //:release_bins
-          bins=()
-          for target in //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //crates/bucket_cell:cladefs-gc //crates/machined:machined; do
-            bin="$(bazel cquery --config="${{ matrix.bazel_config }}" --output=files "$target" 2>/dev/null | head -n 1)"
-            [[ -x $bin ]] || { echo "missing binary for $target ($bin)" >&2; exit 1; }
-            bins+=("$bin")
-          done
-          musl_verify_static --require-debug-line "${bins[@]}"
-          for bin in "${bins[@]}"; do
-            readelf -h "$bin" | grep "Machine:.*${{ matrix.elf_machine }}" > /dev/null || {
-              echo "unexpected ELF machine for $bin (expected ${{ matrix.elf_machine }})" >&2
-              readelf -h "$bin" >&2
-              exit 1
-            }
-          done
-          if [[ -n "${{ matrix.smoke_runner }}" ]]; then
-            "${{ matrix.smoke_runner }}" "${bins[1]}" --version
-          else
-            "${bins[1]}" --version
-          fi
+        run: >-
+          bash scripts/release-musl.sh "${{ matrix.bazel_config }}"
+          "${{ matrix.elf_machine }}" "${{ matrix.smoke_runner }}"

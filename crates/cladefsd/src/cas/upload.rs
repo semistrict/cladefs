@@ -428,21 +428,6 @@ impl Uploads {
         self.kicked.notify_one();
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_max_action_bytes(&self, bytes: u64) {
-        self.max_action_bytes.store(bytes, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_action_bytes(&self) -> u64 {
-        self.progress.lock().unwrap().pending_bytes
-    }
-
-    #[cfg(test)]
-    pub(crate) fn writing_actions(&self) -> usize {
-        self.progress.lock().unwrap().writing_count
-    }
-
     /// Says how far packs and results are done, as `progress`, whose lock its caller holds, says:
     /// so that two outcomes are said in their order, never a later one's before an earlier one's
     /// (review 509 finding 3216).
@@ -1429,9 +1414,7 @@ async fn repack(
             cas.evict_for_write_locked(false, false)
                 .await
                 .map_err(|status| std::io::Error::other(status.message().to_owned()))?;
-            let pack = cas.store.pack_of(records, reservation.total()).await?;
-            // Commit the reservation. Its byte count is already accounted for.
-            let _ = reservation.commit();
+            let pack = cas.store.pack_of(records, reservation).await?;
             cas.learn_pack(&pack);
             Some(pack)
         }
