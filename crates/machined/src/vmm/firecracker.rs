@@ -836,7 +836,9 @@ impl Vm {
             return Err(Status::cancelled("machine startup cancelled"));
         }
         let plan = checks::plan(&ctx.images, &spec)?;
-        let host_cpu = if plan.cpu_template == CpuTemplate::None {
+        let host_cpu = if spec.nested_virtualization {
+            HostCpu::probe_nested()?
+        } else if plan.cpu_template == CpuTemplate::None {
             HostCpu::probe_cpuinfo_only()?
         } else {
             HostCpu::probe_with_kvm()?
@@ -1488,7 +1490,9 @@ impl Vm {
             return Err(err);
         }
 
-        let host_cpu_res = if cpu_template::is_template_snapshot(
+        let host_cpu_res = if meta.kvm.is_some_and(|kvm| kvm.nested()) {
+            HostCpu::probe_nested()
+        } else if cpu_template::is_template_snapshot(
             &meta.cpu_fingerprint,
             meta.cpu_template.as_deref(),
         ) {
@@ -1811,7 +1815,7 @@ impl Vm {
                 labels: Default::default(),
                 root_dax_window_bytes: restored_cfg.root_dax_window_bytes,
                 balloon: restored_cfg.balloon,
-                nested_virtualization: cfg!(target_arch = "x86_64") && !restored_kvm.nesting_hidden,
+                nested_virtualization: restored_kvm.nested(),
                 memory_backend_socket: restore.memory_backend_socket,
                 cpu_template: restored_cpu_template.clone().unwrap_or_default(),
                 extra_disks: restored_cfg.extra_disks,
@@ -2049,6 +2053,12 @@ impl Vm {
     }
 
     pub(crate) async fn snapshot(&self, cmd: SnapshotCmd) -> Result<SnapshotReply, Status> {
+        // Firecracker does not save KVM_GET_NESTED_STATE. Even a paused vCPU may be in L2.
+        if self.kvm.nested() {
+            return Err(Status::failed_precondition(
+                "Firecracker cannot snapshot a guest with nested virtualization enabled",
+            ));
+        }
         if !cmd.memory_path.is_empty() {
             return Err(Status::unimplemented(
                 "Linux Firecracker VMs with backend-served pmem DAX require a ServeMemory \

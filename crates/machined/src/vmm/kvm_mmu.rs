@@ -38,8 +38,12 @@ impl Exposure {
         Ok(exposure)
     }
 
+    pub(crate) fn nested(self) -> bool {
+        past_any_bound() && !self.nesting_hidden
+    }
+
     fn check_nesting(self) -> Result<(), Status> {
-        if !self.nesting_hidden && self.dax_window_bytes > EAGER_RMAP_WINDOWS && past_any_bound() {
+        if self.nested() && self.dax_window_bytes > EAGER_RMAP_WINDOWS {
             return Err(Status::failed_precondition(format!(
                 "{} bytes of DAX windows exceed the {EAGER_RMAP_WINDOWS} byte limit for nested \
                  virtualization: KVM may allocate ~10 bytes of host memory per page",
