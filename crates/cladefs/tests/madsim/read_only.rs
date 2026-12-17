@@ -150,13 +150,14 @@ async fn read_only_deleted_before_state() {
 #[madsim::test]
 async fn pinned_version_survives_its_creator() {
     use cladefs::cladefsd::control::proto::{
-        CellKind, DropVersionsRequest, ListVersionsRequest, MakeVersionRequest,
+        CellKind, DropVersionsRequest, ListVersionsRequest, MakeVersionRequest, PinnedVersion,
         drop_versions_request,
     };
     let (bucket, faults, objects) = world_of_objects();
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts(3, &bucket);
-    let cell = manager()
+    let manager = manager();
+    let cell = manager
         .spawn(async {
             let made = connect(1)
                 .await
@@ -184,8 +185,51 @@ async fn pinned_version_survives_its_creator() {
         })
         .await
         .unwrap();
-    let uuid = manager()
+    let writer_id = manager
         .spawn(async move {
+            let mut client = connect(1).await;
+            let id = client
+                .make_version(MakeVersionRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .version;
+            client.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }).await.unwrap();
+            id
+        })
+        .await
+        .unwrap();
+    nodes[2]
+        .spawn(async move {
+            let strict = guest().await;
+            assert_eq!(
+                strict.open_disk_version(cell, writer_id).await,
+                Err(cladefs::Errno::EINVAL)
+            );
+            strict.close();
+            let view = guest().await;
+            view.open_at(cell, writer_id).await.unwrap();
+            assert_eq!(view.read(extent, 0, 4096).await.unwrap(), block_of(1, 1));
+            view.close();
+        })
+        .await
+        .unwrap();
+    let uuid = manager
+        .spawn(async move {
+            connect(1)
+                .await
+                .drop_versions(DropVersionsRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    versions: vec![writer_id],
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
             let mut client = connect(2).await;
             assert!(
                 client
@@ -228,12 +272,12 @@ async fn pinned_version_survives_its_creator() {
     let reader = nodes[2]
         .spawn(async move {
             let g = guest().await;
-            g.open_disk_version(cell, cladefs::VersionId::Pinned(id)).await.unwrap();
+            g.open_at(cell, cladefs::VersionId::Pinned(id)).await.unwrap();
             g
         })
         .await
         .unwrap();
-    manager()
+    let child = manager
         .spawn(async move {
             let mut client = connect(3).await;
             let listed = client
@@ -247,6 +291,15 @@ async fn pinned_version_survives_its_creator() {
                 .into_inner();
             assert_eq!(listed.versions.len(), 1);
             assert_eq!(listed.versions[0].uuid.as_ref(), Some(&uuid));
+            let child = client
+                .fork_cell(ForkCellRequest {
+                    tenant: cell.tenant,
+                    pinned_version: Some(PinnedVersion { cell: cell.id, id: uuid.clone() }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
             client
                 .drop_versions(DropVersionsRequest {
                     tenant: cell.tenant,
@@ -255,19 +308,16 @@ async fn pinned_version_survives_its_creator() {
                 })
                 .await
                 .unwrap();
+            cladefs::CellId { tenant: child.tenant, id: child.cell }
         })
         .await
         .unwrap();
+    let head = bucket_cell::head::get(&own, child).await.unwrap().unwrap();
+    assert!(matches!(head.made, bucket_cell::record::Made::Clone(origin) if origin.parent == cell));
     nodes[2]
         .spawn(async move {
             assert_eq!(reader.read(extent, 0, 4096).await.unwrap(), block_of(1, 1));
-            assert!(
-                guest()
-                    .await
-                    .open_disk_version(cell, cladefs::VersionId::Pinned(id))
-                    .await
-                    .is_err()
-            );
+            assert!(guest().await.open_at(cell, cladefs::VersionId::Pinned(id)).await.is_err());
             reader.close();
         })
         .await

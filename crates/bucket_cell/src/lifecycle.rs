@@ -176,7 +176,14 @@ async fn refer(
     origin: Origin,
     child: CellId,
     owner: u64,
+    fork_pin: Option<[u8; 16]>,
 ) -> Result<Referred, Error> {
+    // Mirror collection knows only the writer's version list. A UUID can
+    // outlive both that list and the parent, so keep its child at source.
+    if fork_pin.is_some() {
+        refer_in_parent(bucket, origin, child, owner).await?;
+        return Ok(Referred { owner, here: false });
+    }
     let key = layout::reference(origin.parent, origin.at, child);
     if let Some(here) = bucket.mirrors()
         && here.marked(origin.parent, origin.at).await?
@@ -247,7 +254,6 @@ async fn leave_parents(
     bucket: &impl Bucket,
     origin: Origin,
     version: u64,
-    fork_pin: Option<[u8; 16]>,
     child: CellId,
     referred: Referred,
 ) -> Result<(), Error> {
@@ -261,7 +267,7 @@ async fn leave_parents(
     here.create(&key, layout::encode(&layout::Reference::of_format(owner, format))).await?;
     failpoint!("version::rechecked");
     let head = head::get(bucket, origin.parent).await?;
-    let named = crate::pinned::named(bucket, head.as_ref(), origin, version, fork_pin).await?;
+    let named = head.as_ref().filter(|head| !head.deleted()).and_then(|head| head.version(version));
     if named.is_some_and(|named| named.at == origin.at) {
         retire_one(bucket, &key).await?;
     }
@@ -1426,7 +1432,7 @@ mod full_ops {
         let refers_first = refers && !rules().clones_record_first;
         let mut referred = None;
         if refers_first {
-            referred = Some(refer(bucket, origin, child, owner).await?);
+            referred = Some(refer(bucket, origin, child, owner, fork_pin).await?);
             failpoint!("version::referred");
         }
         // A head found that refused the fork.
@@ -1474,7 +1480,7 @@ mod full_ops {
                 crate::buggify::hold(FORK_HOLD).await;
             }
             if refers && !refers_first {
-                referred = Some(refer(bucket, origin, child, owner).await?);
+                referred = Some(refer(bucket, origin, child, owner, fork_pin).await?);
                 failpoint!("version::referred");
             }
             let start = Start::Found(left);
@@ -1486,7 +1492,7 @@ mod full_ops {
         }
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
-            refer(bucket, origin, child, owner).await?;
+            refer(bucket, origin, child, owner, fork_pin).await?;
         }
         Ok(left)
     }
@@ -1605,8 +1611,10 @@ mod full_ops {
             }
             parent_head = head;
         }
-        if let Some(referred) = referred {
-            leave_parents(bucket, origin, version, fork_pin, child, referred).await?;
+        if let Some(referred) = referred
+            && fork_pin.is_none()
+        {
+            leave_parents(bucket, origin, version, child, referred).await?;
         }
         if cell != child
             && !(matches!(checkpoint, CheckpointHint::Confirmed) && parent_head.is_some())

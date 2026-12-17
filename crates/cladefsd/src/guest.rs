@@ -133,17 +133,21 @@ impl Guest {
     }
 
     /// Open an uploaded version through the VM wire without placing its cell.
-    pub async fn open_disk_version(
+    pub async fn open_at(
         &self,
         cell: cladefs_core::CellId,
         version: impl Into<bucket_cell::pinned::VersionId>,
     ) -> Result<u64, Errno> {
-        use bucket_cell::pinned::VersionId;
-        let how = match version.into() {
-            VersionId::Writer(n) => Opening::DiskVersion(n),
-            VersionId::Pinned(id) => Opening::PinnedVersion(id),
-        };
-        self.opening(Path::new(&cell.to_string()), how).await
+        self.opening(Path::new(&cell.to_string()), Opening::Version(version.into())).await
+    }
+
+    /// Require an uploaded disk version.
+    pub async fn open_disk_version(
+        &self,
+        cell: cladefs_core::CellId,
+        version: u64,
+    ) -> Result<u64, Errno> {
+        self.opening(Path::new(&cell.to_string()), Opening::DiskVersion(version)).await
     }
 
     /// Opens an existing managed SQLite cell `cell` for writing (`Opening::ExistingSqlite`).

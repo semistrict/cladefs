@@ -490,6 +490,23 @@ pub(crate) fn timed_reader_pin(parent: CellId, at: u64, run: u64, seconds: u32) 
     format!("{}{seconds}/{}", reader_pins(parent, at), Padded(run))
 }
 
+/// Outside refs so a terminal decision cannot retain any cell data.
+pub(crate) fn version_decisions(cell: CellId) -> String {
+    format!("{}versions/", cell.prefix())
+}
+
+pub(crate) fn version_decision(cell: CellId, at: u64, epoch: u64, id: [u8; 16]) -> String {
+    format!("{}{}/{}/{}", version_decisions(cell), Padded(at), Padded(epoch), format_uuid(id))
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn decision_key(key: &str) -> Option<(CellId, u64, u64, [u8; 16])> {
+    let (cell, rest) = in_cell(key)?;
+    let (at, name) = rest.strip_prefix("versions/")?.split_once('/')?;
+    let PinKey::Pinned { epoch, id } = pinned_suffix(name)? else { return None };
+    Some((cell, number(at)?, epoch, id))
+}
+
 /// A pinned version never expires. Its exact origin and UUID are immutable.
 pub(crate) fn pinned_version(parent: CellId, at: u64, epoch: u64, id: [u8; 16]) -> String {
     format!("{}pinned-versions/{}/{}", origin(parent, at), Padded(epoch), format_uuid(id))
@@ -498,12 +515,7 @@ pub(crate) fn pinned_version(parent: CellId, at: u64, epoch: u64, id: [u8; 16]) 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PinKey {
     Reader(u32),
-    // A keyless collector needs only the kind. Readers also use the complete identity.
-    #[cfg_attr(not(feature = "full"), allow(dead_code))]
-    Pinned {
-        epoch: u64,
-        id: [u8; 16],
-    },
+    Pinned { epoch: u64, id: [u8; 16] },
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -512,8 +524,11 @@ pub(crate) fn pin_suffix(name: &str) -> Option<PinKey> {
         let (seconds, run) = match rest.split_once('/') {
             None => (crate::reader_pin::DEFAULT_SECONDS, rest),
             Some((ttl, run)) => {
+                // A malformed TTL is an unknown keeper and must never authorize expiration.
                 let seconds = ttl.parse::<u32>().ok()?;
-                if seconds == 0 || ttl != seconds.to_string() {
+                if crate::reader_pin::Timeout::seconds(seconds).is_none()
+                    || ttl != seconds.to_string()
+                {
                     return None;
                 }
                 (seconds, run)
@@ -522,7 +537,12 @@ pub(crate) fn pin_suffix(name: &str) -> Option<PinKey> {
         number(run)?;
         return Some(PinKey::Reader(seconds));
     }
-    let (epoch, uuid) = name.strip_prefix("pinned-versions/")?.split_once('/')?;
+    pinned_suffix(name.strip_prefix("pinned-versions/")?)
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn pinned_suffix(name: &str) -> Option<PinKey> {
+    let (epoch, uuid) = name.split_once('/')?;
     let epoch = number(epoch)?;
     let id = parse_uuid_v7(uuid)?;
     (epoch != 0 && epoch != u64::MAX && uuid == format_uuid(id))
@@ -709,6 +729,10 @@ pub enum Kind {
         parent: CellId,
         at: u64,
     },
+    /// Publication or permanent retirement of a UUID.
+    VersionDecision {
+        cell: CellId,
+    },
     /// cladefs: an expiring GC pin of a read-only open of `parent` at `at` ([`reader_pin`],
     /// board 16957): keeps `parent`'s state at `at` while refreshed within
     /// [`crate::reader_pin::PIN_STALE`], and is reaped by the collector once stale.
@@ -894,6 +918,7 @@ impl Kind {
             | Self::Decommissioned { .. }
             | Self::Wal { .. }
             | Self::SharedWal { .. }
+            | Self::VersionDecision { .. }
             | Self::Made { .. } => Role::External,
             Self::Unknown => Role::Unknown,
         }
@@ -916,6 +941,7 @@ impl Kind {
             Self::Retired { .. } => "retired",
             Self::Pin { .. } => "pin",
             Self::ReaderPin { .. } => "reader-pin",
+            Self::VersionDecision { .. } => "version-decision",
             Self::Hold { .. } => "hold",
             Self::Mirror { .. } => "mirror",
             Self::Ephemeral { .. } => "ephemeral",
@@ -942,6 +968,7 @@ pub fn owner(key: &str) -> Option<CellId> {
         | Kind::Head { cell, .. }
         | Kind::Wal { cell, .. }
         | Kind::State { cell, .. }
+        | Kind::VersionDecision { cell }
         | Kind::Made { cell }
         | Kind::Reference { parent: cell, .. }
         | Kind::Retired { parent: cell, .. }
@@ -1021,6 +1048,10 @@ pub fn kind(key: &str) -> Kind {
             }
             // cladefs: no other: the marks of mark-only passes went (board 10545).
             return None;
+        }
+        if rest.starts_with("versions/") {
+            decision_key(key)?;
+            return Some(Kind::VersionDecision { cell });
         }
         // A reference's key, or its mark's, the rest after their prefixes alike.
         let fork = |rest: &str| -> Option<(CellId, u64, CellId)> {

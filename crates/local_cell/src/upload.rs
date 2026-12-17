@@ -1804,7 +1804,9 @@ impl VersionSource {
         }
         at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         inheriting.made();
-        mirror_wanted(&self.spawn, &self.bucket, child.cell, at.origin);
+        if at.fork_pin.is_none() {
+            mirror_wanted(&self.spawn, &self.bucket, child.cell, at.origin);
+        }
         Ok(())
     }
 
@@ -1813,6 +1815,9 @@ impl VersionSource {
         let at = &self.at;
         if at.fork_pin.is_some() && at.origin.parent.tenant != child.cell.tenant {
             return Err(bucket_cell::Error::NotShared(at.origin.parent).into());
+        }
+        if at.fork_pin.is_some() {
+            bucket_cell::pinned::PinnedVersion::check_storage(&*self.bucket, child.cell).await?;
         }
         let inheriting = self.inheriting(child).await?;
         let sealing = at.sealing.lock().unwrap().clone();
@@ -1829,7 +1834,9 @@ impl VersionSource {
         let (saved, spawn, bucket) = (at.clone(), self.spawn.clone(), self.bucket.clone());
         let made = Box::new(move || {
             saved.checkpointed.store(true, std::sync::atomic::Ordering::Release);
-            mirror_wanted(&spawn, &bucket, child.cell, saved.origin);
+            if saved.fork_pin.is_none() {
+                mirror_wanted(&spawn, &bucket, child.cell, saved.origin);
+            }
         });
         Ok(LocalFork {
             fork_pin: at.fork_pin,
@@ -5018,16 +5025,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
-        // An off-host fork must be recoverable before the caller can
-        // observe the new child, even while its first PUT is pending.
-        if fork_pin.is_some() && storage < bucket_cell::layout::STORAGE_PINNED_VERSIONS {
-            return Err(bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_PINNED_VERSIONS,
-                gated: storage,
-            }
-            .into());
-        }
         let level = if self.options.fsync == bucket_cell::layout::Fsync::Wal {
             if storage < bucket_cell::layout::STORAGE_WAL {
                 return Err(bucket_cell::Error::FormatGated {

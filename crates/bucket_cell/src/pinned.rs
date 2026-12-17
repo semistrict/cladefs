@@ -6,9 +6,7 @@
 //! only the key. A fork keeps the complete UUID in its pending record so it
 //! can recheck that same name after a crash, even with several pins at one cut.
 
-use crate::layout::{self, Origin};
-#[cfg(feature = "full")]
-use crate::layout::{CellId, PinKey};
+use crate::layout::{self, CellId, Origin, PinKey};
 use crate::{Bucket, Error, bucket};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -66,11 +64,43 @@ impl PinnedVersion {
         layout::pinned_version(parent, at, epoch, self.id)
     }
 
-    pub async fn exists(self, bucket: &impl Bucket) -> Result<bool, Error> {
-        Ok(bucket::head(bucket, &self.key()).await?.is_some())
+    fn decision(self) -> String {
+        let Origin { parent, at, epoch } = self.origin;
+        layout::version_decision(parent, at, epoch, self.id)
     }
 
-    #[cfg(feature = "full")]
+    pub(crate) fn keeper(key: &str) -> Option<Self> {
+        let (parent, at, PinKey::Pinned { epoch, id }) = layout::pin_key(key)? else { return None };
+        let pin = Self { origin: Origin { parent, at, epoch }, id };
+        (pin.key() == key).then_some(pin)
+    }
+
+    // LIST may have missed a concurrent publication. Only the conditional
+    // decision below authorizes deletion, never the listing alone.
+    pub(crate) fn abandoned(
+        self,
+        bucket: &impl Bucket,
+        meta: &bucket::Meta,
+        objects: &std::collections::BTreeMap<String, bucket::Meta>,
+    ) -> bool {
+        match objects.get(&self.decision()) {
+            Some(name) => name.size == 0,
+            None => meta.modified.saturating_add(crate::reader_pin::PIN_STALE) < bucket.now(),
+        }
+    }
+
+    pub(crate) async fn retire_if_unpublished(self, bucket: &impl Bucket) -> Result<bool, Error> {
+        Self::check_storage(bucket, self.origin.parent).await?;
+        Ok(matches!(
+            bucket::create(bucket, &self.decision(), Vec::new()).await?,
+            bucket::Created::Created(_)
+        ))
+    }
+
+    pub async fn exists(self, bucket: &impl Bucket) -> Result<bool, Error> {
+        Ok(bucket::head(bucket, &self.decision()).await?.is_some_and(|meta| meta.size == 1))
+    }
+
     pub async fn check_storage(bucket: &impl Bucket, cell: CellId) -> Result<u32, Error> {
         let gated = bucket.storage_for(cell).await?;
         let needed = layout::STORAGE_PINNED_VERSIONS;
@@ -80,9 +110,25 @@ impl PinnedVersion {
         Ok(gated)
     }
 
+    /// Transfer protection from a live reader. A delayed keeper PUT can
+    /// finish after its lease expires. Only a successful check after the PUT
+    /// can expose the UUID, and only while GC has not fenced this attempt.
+    #[cfg(feature = "full")]
+    pub async fn publish<E>(
+        bucket: &impl Bucket,
+        origin: Origin,
+        check_live: impl FnOnce() -> Result<(), E>,
+        map_error: impl Fn(Error) -> E,
+    ) -> Result<Self, E> {
+        let pin = Self::stage(bucket, origin).await.map_err(&map_error)?;
+        check_live()?;
+        pin.commit(bucket).await.map_err(map_error)?;
+        Ok(pin)
+    }
+
     /// The caller holds an admitted reader for this origin through publication.
     #[cfg(feature = "full")]
-    pub async fn publish(bucket: &impl Bucket, origin: Origin) -> Result<Self, Error> {
+    pub(crate) async fn stage(bucket: &impl Bucket, origin: Origin) -> Result<Self, Error> {
         let storage = Self::check_storage(bucket, origin.parent).await?;
         let pin = Self { origin, id: layout::new_uuid_v7() };
         let value =
@@ -96,17 +142,31 @@ impl PinnedVersion {
         }
     }
 
+    /// Once the keeper is durable, recheck the reader lease before deciding.
+    /// A collector may already have fenced a stalled creator with an empty object.
+    #[cfg(feature = "full")]
+    pub(crate) async fn commit(self, bucket: &impl Bucket) -> Result<(), Error> {
+        match bucket::create(bucket, &self.decision(), vec![1]).await? {
+            bucket::Created::Created(_) => Ok(()),
+            bucket::Created::Exists(_) => Err(Error::Deleted),
+        }
+    }
+
     #[cfg(feature = "full")]
     pub async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Vec<Self>, Error> {
         Self::check_storage(bucket, cell).await?;
         let mut pins = std::collections::BTreeMap::new();
-        for meta in bucket::list(bucket, &layout::references(cell)).await? {
-            if let Some((parent, at, PinKey::Pinned { epoch, id })) = layout::pin_key(&meta.key) {
+        for meta in bucket::list(bucket, &layout::version_decisions(cell)).await? {
+            if meta.size == 0 {
+                continue;
+            }
+            if let Some((parent, at, epoch, id)) = layout::decision_key(&meta.key) {
                 let origin = Origin { parent, at, epoch };
                 let pin = Self { id, origin };
                 if parent != cell
                     || at == u64::MAX
-                    || pin.key() != meta.key
+                    || meta.size != 1
+                    || pin.decision() != meta.key
                     || pins.insert(id, pin).is_some()
                 {
                     return Err(Error::Corrupt(format!(
@@ -130,6 +190,10 @@ impl PinnedVersion {
     #[cfg(feature = "full")]
     pub async fn delete(self, bucket: &impl Bucket) -> Result<(), Error> {
         Self::check_storage(bucket, self.origin.parent).await?;
+        // An old in-flight create must never republish a dropped UUID.
+        let decision = self.decision();
+        bucket.rewritable(&decision).await;
+        bucket::overwrite(bucket, &decision, Default::default()).await?;
         Ok(bucket::delete(bucket, &self.key()).await?)
     }
 }
@@ -152,6 +216,9 @@ pub(crate) async fn named(
             epoch: origin.epoch,
             shared: false,
         }));
+    }
+    if head.deleted() {
+        return Ok(None);
     }
     Ok(head.version(version).copied().filter(|v| v.at == origin.at && v.epoch == origin.epoch))
 }

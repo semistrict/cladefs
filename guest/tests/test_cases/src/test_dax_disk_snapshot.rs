@@ -163,6 +163,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 crate::dax_oracle::assert_clean_disk_dax(&src, cell, "before MakeVersion")?;
                 let made = ctrl.call(async |c| {
                     c.make_version(MakeVersionRequest {
+                        uploaded_cell: 0,
                         tenant: cell.tenant,
                         cell: cell.id,
                         keep_last: 0,
@@ -188,6 +189,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             ensure!(make(&mut writer)? != first, "writer did not advance");
             ctrl.call(async |c| {
                 c.drop_versions(DropVersionsRequest {
+                    pinned: None,
                     tenant: cell.tenant,
                     cell: cell.id,
                     versions: vec![first],
@@ -561,7 +563,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 }),
             )?;
             let versions = src_ctrl.call(async |c| {
-                c.list_versions(ListVersionsRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+                c.list_versions(ListVersionsRequest {
+                    include_pinned: true,
+                    tenant: disk_src.0,
+                    cell: disk_src.1,
+                })
+                .await
             })?;
             ensure!(
                 versions.versions.is_empty(),
@@ -690,7 +697,12 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             dst_fc.kill()?;
 
             let dst_versions = dst_ctrl.call(async |c| {
-                c.list_versions(ListVersionsRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+                c.list_versions(ListVersionsRequest {
+                    include_pinned: true,
+                    tenant: disk_src.0,
+                    cell: disk_src.1,
+                })
+                .await
             })?;
             ensure!(
                 dst_versions.versions.is_empty(),

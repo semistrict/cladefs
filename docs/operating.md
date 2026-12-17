@@ -824,7 +824,11 @@ cladefsctl drop-versions "$cell" "$id"
 
 The UUIDv7 names a pinned version. It survives deletion of the source cell, reader
 crashes and the writer's `keep_last` policy. Drop it explicitly to release storage.
-A drop blocks new opens. Existing readers and completed forks retain their own references.
+A drop blocks new opens and leaves one empty marker so a delayed request cannot
+restore the UUID. Existing readers and completed forks retain their own references.
+A fork from a UUID waits for its own reference before returning, so you can drop
+the UUID as soon as the fork succeeds. These forks keep the reference in the
+source bucket even when a mirror exists.
 Only the source tenant can use a pinned version. Sharing requires a writer version.
 
 `MakeVersion` takes `uploaded_cell` in place of `cell` for this mode. Set

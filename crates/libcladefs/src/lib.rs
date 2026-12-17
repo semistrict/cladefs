@@ -301,11 +301,13 @@ impl Daemon {
         Ok(self.daemon.run(async move { daemon.make_version(cell, source).await }).await?)
     }
 
+    /// List writer versions and pinned versions of this cell.
     pub async fn list_versions(&self, cell: CellId) -> Result<Vec<VersionInfo<VersionId>>, Error> {
         let daemon = self.daemon.clone();
         Ok(self.daemon.run(async move { daemon.list_versions(cell, true).await }).await?)
     }
 
+    /// Remove version names without invalidating readers already admitted.
     pub async fn drop_versions(&self, cell: CellId, ids: Vec<VersionId>) -> Result<(), Error> {
         let daemon = self.daemon.clone();
         Ok(self.daemon.run(async move { daemon.drop_versions(cell, ids).await }).await?)

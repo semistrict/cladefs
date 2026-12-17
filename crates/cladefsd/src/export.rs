@@ -2178,7 +2178,11 @@ mod shuttle_tests {
         shuttle::check_random(
             || {
                 let state = Arc::new(State::default());
-                let key = (CellId { tenant: 1, id: 2 }, 0, Protocol::NineP);
+                let key = (
+                    CellId { tenant: 1, id: 2 },
+                    bucket_cell::pinned::VersionId::Writer(0),
+                    Protocol::NineP,
+                );
                 let (stopping, held) = block_on(state.hold(key, true)).unwrap();
                 let restart = {
                     let state = state.clone();

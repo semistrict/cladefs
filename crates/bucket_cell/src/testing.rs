@@ -1145,7 +1145,7 @@ pub async fn uncollected(bucket: &impl Bucket) -> Vec<String> {
             | Kind::Kek { .. }
             | Kind::Retired { .. } => true,
             // cladefs: a host's tombstone, for good (board 8519).
-            Kind::Decommissioned { .. } => true,
+            Kind::Decommissioned { .. } | Kind::VersionDecision { .. } => true,
             // cladefs: as its mirror's copy says ([`uncollected_copies`]).
             Kind::Hold { .. } => true,
             // cladefs: fast WAL objects are managed by fast-WAL tombstones, never cold GC (doc-29).

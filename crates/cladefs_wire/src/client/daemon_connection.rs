@@ -98,14 +98,7 @@ impl DaemonConnection {
         cell: cladefs_core::CellId,
         id: bucket_cell::pinned::VersionId,
     ) -> Result<CellClient, Error> {
-        match id {
-            bucket_cell::pinned::VersionId::Writer(n) => {
-                self.open_disk_version(cell.to_string(), n)
-            }
-            bucket_cell::pinned::VersionId::Pinned(uuid) => {
-                self.opening(Path::new(&cell.to_string()), Opening::PinnedVersion(uuid))
-            }
-        }
+        self.opening(Path::new(&cell.to_string()), Opening::Version(id))
     }
 
     /// Opens an existing managed cell `cell` by its `(tenant, cell)` ID without passing a host

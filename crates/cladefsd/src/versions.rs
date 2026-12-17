@@ -170,9 +170,7 @@ impl Daemon {
             let bucket = daemon_bucket_on(self)?;
             let mut pins = PinnedVersion::list(&*bucket, cell).await.map_err(bucket_error)?;
             pins.retain(|p| pinned.contains(&p.id));
-            if pins.len() != pinned.len() {
-                return Err(Errno::ENOENT.into());
-            }
+            // A retry after a partial drop only needs the remaining names.
             Some((bucket, pins))
         };
         if !writer.is_empty() || remove.is_none() {

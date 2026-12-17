@@ -142,7 +142,7 @@ fn v31_v32_v33_mirrors_decode_as_marked() {
 #[test]
 fn every_object_kind_refuses_other_versions_and_trailing_bytes() {
     for (name, bytes) in BucketLayout::write() {
-        if name == "keys" || name == "evidence-units" {
+        if name == "version-decision-key" || name == "keys" || name == "evidence-units" {
             continue;
         }
         // Trailing byte refused.
@@ -607,12 +607,15 @@ fn pinned_version_upgrade_and_reader_deadlines() {
             Err(crate::Error::FormatGated { needed: 10, .. })
         ));
         assert!(matches!(
-            PinnedVersion::publish(&old, origin).await,
+            PinnedVersion::stage(&old, origin).await,
             Err(crate::Error::FormatGated { needed: 10, .. })
         ));
         let timed =
             ReaderPin::acquire_with_timeout(&current, PARENT, origin.at, timeout).await.unwrap();
-        let permanent = PinnedVersion::publish(&current, origin).await.unwrap();
+        let permanent = PinnedVersion::stage(&current, origin).await.unwrap();
+        assert!(PinnedVersion::list(&current, PARENT).await.unwrap().is_empty());
+        permanent.commit(&current).await.unwrap();
+        assert!(!permanent.retire_if_unpublished(&current).await.unwrap());
         base.advance(601_000);
         let refs = crate::bucket::list(&current, &layout::references(PARENT)).await.unwrap();
         assert_eq!(refs.len(), 3);
@@ -627,6 +630,20 @@ fn pinned_version_upgrade_and_reader_deadlines() {
             );
         }
         assert_eq!(PinnedVersion::list(&current, PARENT).await.unwrap(), [permanent]);
+        permanent.delete(&current).await.unwrap();
+        assert!(matches!(permanent.commit(&current).await, Err(crate::Error::Deleted)));
+        let expired = PinnedVersion::publish(
+            &current,
+            origin,
+            || Err(crate::Error::Stale),
+            std::convert::identity,
+        )
+        .await;
+        assert!(matches!(expired, Err(crate::Error::Stale)));
+        let orphan = PinnedVersion::stage(&current, origin).await.unwrap();
+        assert!(orphan.retire_if_unpublished(&current).await.unwrap());
+        assert!(matches!(orphan.commit(&current).await, Err(crate::Error::Deleted)));
+        assert!(PinnedVersion::list(&current, PARENT).await.unwrap().is_empty());
     });
 }
 
@@ -858,6 +875,10 @@ impl formats::golden::Family for BucketLayout {
             ("checkpoint-appendix", checkpoint::encode_appendix(&[(8, 4, 4096), (9, 4, 8192)])),
             ("evidence-footer", layout::encode(&evidence_footer())),
             ("evidence-units", layout::encode(&evidence_units())),
+            (
+                "version-decision-key",
+                layout::version_decision(PARENT, 7, 2, GOLDEN_WAL_UUID).into_bytes(),
+            ),
             ("keys", grammar_keys().join("\n").into_bytes()),
         ]
     }
@@ -1113,6 +1134,18 @@ impl BucketLayout {
             "evidence-footer" => fmt(evidence::Footer::decode(bytes).map(|f| format!("{f:#?}"))),
             "evidence-units" => {
                 fmt(layout::decode::<Vec<Unit>>(bytes).map(|units| format!("{units:#?}")))
+            }
+            "version-decision-key" => {
+                let key = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
+                let kind = layout::kind(key);
+                if !matches!(kind, Kind::VersionDecision { .. }) {
+                    return Err("invalid version decision".into());
+                }
+                Ok(format!(
+                    "{key} => {kind:?} (owner={:?}, routed={:?})",
+                    layout::owner(key),
+                    layout::routed_to(key)
+                ))
             }
             "keys" => {
                 let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;

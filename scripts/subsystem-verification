@@ -24,13 +24,15 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   gcs/read.rs gcs/write.rs gcs_server.rs golden.rs head.rs heap.rs host.rs host_disk.rs
   identity.rs key_records.rs keys.rs layout.rs
   layout/keys.rs layout/v31.rs layout/v32.rs layout/v33.rs layout/v35.rs layout/v36.rs layout/v37.rs
-  layout/v38.rs layout/v39.rs layout/v39_first.rs
+  layout/v38.rs layout/v39.rs layout/v39_first.rs layout/v41.rs
   lib.rs lifecycle.rs local.rs lru.rs mirror.rs object.rs
   object_bucket.rs
   object_bucket/errors.rs object_bucket/options.rs object_bucket/probe.rs
   object_bucket/s3_multipart.rs object_bucket/stats.rs
   objectid.rs passed.rs peer.rs reader_pin.rs record.rs recovery.rs routed.rs
   s3_server.rs states.rs sweep.rs testing.rs trace.rs waits.rs wal.rs writer.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/read_only.rs pinned_version_survives_its_creator
+  pinned.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   bin/cladefs-gc-fill.rs
 e2e //crates/bucket_cell:gc_explain_test bucket_cell/tests/gc_explain.rs cli_never_probes_or_publishes_partial_savings

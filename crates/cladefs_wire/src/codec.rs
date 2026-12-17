@@ -125,7 +125,8 @@ pub enum Opening {
     ReadOnlyDisk,
     /// An uploaded disk version, strictly read-only.
     DiskVersion(u64),
-    PinnedVersion([u8; 16]),
+    /// Read any cell kind at an uploaded version.
+    Version(VersionId),
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
     Create(u64, Kind),
@@ -135,29 +136,15 @@ pub enum Opening {
     CreateEphemeral(u64, Kind),
     /// To write, forked from the version `version` of the cell `cell` of `tenant`'s if it doesn't
     /// exist, of `capacity` bytes ([`OPEN_FORK`]): a VM restored from a snapshot.
-    ForkOf {
-        tenant: u64,
-        cell: u64,
-        version: VersionId,
-        capacity: u64,
-    },
+    ForkOf { tenant: u64, cell: u64, version: VersionId, capacity: u64 },
     /// To write, reopening an existing host-local ephemeral cell in place at its quiesced commit
     /// `committed` ([`OPEN_EPHEMERAL`]): `ENOENT` if missing, `EINVAL` if not ephemeral, `EEXIST`
     /// if the cell ID or latest commit number differs.
-    LocalEphemeral {
-        tenant: u64,
-        cell: u64,
-        committed: u64,
-        capacity: u64,
-    },
+    LocalEphemeral { tenant: u64, cell: u64, committed: u64, capacity: u64 },
     /// To write, reopening an existing host-local ephemeral memory cell in place
     /// ([`OPEN_EPHEMERAL`] | [`OPEN_MEMORY`]): `ENOENT` if missing, `EINVAL` if not an ephemeral
     /// memory cell, `EEXIST` if `cell != 0` and the cell ID differs.
-    ExistingEphemeralMemory {
-        tenant: u64,
-        cell: u64,
-        capacity: u64,
-    },
+    ExistingEphemeralMemory { tenant: u64, cell: u64, capacity: u64 },
 }
 
 /// Where a [`READ`]'s bytes go.
@@ -349,7 +336,7 @@ impl<'a> Request<'a> {
             Request::Open { path, opening, build } => {
                 let path = path.as_os_str().as_bytes();
                 let mut payload = Vec::with_capacity(path.len() + 1 + build.len());
-                if let Opening::PinnedVersion(id)
+                if let Opening::Version(VersionId::Pinned(id))
                 | Opening::ForkOf { version: VersionId::Pinned(id), .. } = opening
                 {
                     payload.extend_from_slice(id);
@@ -365,10 +352,13 @@ impl<'a> Request<'a> {
                     Opening::ReadOnlyDisk => {
                         (OPEN_DISK, OpenBody { version: VERSION, ..Default::default() })
                     }
-                    Opening::PinnedVersion(_) => (
-                        OPEN_PINNED | OPEN_READ_ONLY,
-                        OpenBody { version: VERSION, ..Default::default() },
-                    ),
+                    Opening::Version(id) => {
+                        let (cell_version, pin) = id.parts();
+                        (
+                            OPEN_READ_ONLY | flag(pin.is_some(), OPEN_PINNED),
+                            OpenBody { version: VERSION, cell_version, ..Default::default() },
+                        )
+                    }
                     Opening::DiskVersion(cell_version) => (
                         OPEN_DISK | OPEN_READ_ONLY,
                         OpenBody {
@@ -611,8 +601,10 @@ impl<'a> Request<'a> {
                 let opening = match flags & !OPEN_PINNED {
                     OPEN_READ_ONLY => {
                         unused(&[capacity, cell, tenant])?;
-                        let VersionId::Pinned(id) = selected else { return Err(Errno::EINVAL) };
-                        Opening::PinnedVersion(id)
+                        if selected == VersionId::Writer(0) {
+                            return Err(Errno::EINVAL);
+                        }
+                        Opening::Version(selected)
                     }
                     0 => {
                         unused(&[capacity, cell, cell_version, tenant])?;
@@ -1940,7 +1932,10 @@ mod tests {
             open(Opening::CreateEphemeral(a, Kind::Memory)),
             open(Opening::CreateEphemeral(a, Kind::Disk)),
             open(Opening::ForkOf { tenant: c, cell: b, version: d.into(), capacity: a }),
-            open(Opening::PinnedVersion([0x77, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0])),
+            open(Opening::Version(VersionId::Writer(a.max(1)))),
+            open(Opening::Version(VersionId::Pinned([
+                0x77, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+            ]))),
             open(Opening::ForkOf {
                 tenant: c,
                 cell: b,

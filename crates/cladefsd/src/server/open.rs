@@ -245,7 +245,7 @@ impl Connection {
         }
         let selected = match how {
             codec::Opening::DiskVersion(n) => Some(bucket_cell::pinned::VersionId::Writer(n)),
-            codec::Opening::PinnedVersion(id) => Some(bucket_cell::pinned::VersionId::Pinned(id)),
+            codec::Opening::Version(id) => Some(id),
             _ => None,
         };
         if let Some(version) = selected {
@@ -382,7 +382,7 @@ impl Connection {
                     | codec::Opening::ReadOnlySqlite
                     | codec::Opening::ReadOnlyDisk
                     | codec::Opening::DiskVersion(_)
-                    | codec::Opening::PinnedVersion(_)
+                    | codec::Opening::Version(_)
                     | codec::Opening::LocalEphemeral { .. }
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
                         return Err(Errno::EINVAL);
@@ -800,7 +800,7 @@ impl Connection {
                 None,
                 codec::Opening::ReadOnlySqlite
                 | codec::Opening::DiskVersion(_)
-                | codec::Opening::PinnedVersion(_),
+                | codec::Opening::Version(_),
             ) => {
                 return Err(Errno::EINVAL);
             }

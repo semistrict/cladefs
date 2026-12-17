@@ -1338,6 +1338,18 @@ impl Remembered {
                 let (referenced, reapable, new_ref) =
                     active_referenced(bucket, cell, objects, raw_referenced).await?;
                 reapable_reader_pins = reapable;
+                if matches!(writes, Writes::Some)
+                    && let Some(objects) = objects
+                {
+                    for meta in objects.values() {
+                        if let Some(pin) = crate::pinned::PinnedVersion::keeper(&meta.key)
+                            && pin.abandoned(bucket, meta, objects)
+                            && pin.retire_if_unpublished(bucket).await?
+                        {
+                            reapable_reader_pins.insert(meta.key.clone());
+                        }
+                    }
+                }
                 saw_new_ref = new_ref;
                 let by = KeptBy::Referred;
                 let view = record.as_ref().filter(|record| record.of_states());
@@ -1919,7 +1931,11 @@ const READER_PIN_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
 #[deny(clippy::wildcard_enum_match_arm)]
 fn has_stale_reader_pins(bucket: &impl Bucket, objects: &BTreeMap<String, Meta>) -> bool {
     objects.iter().any(|(key, meta)| match layout::kind(key).role() {
-        Role::Keeper(Keeper::ReaderPin { .. }) => crate::reader_pin::stale(bucket, meta),
+        Role::Keeper(Keeper::ReaderPin { .. }) => {
+            crate::reader_pin::stale(bucket, meta)
+                || crate::pinned::PinnedVersion::keeper(&meta.key)
+                    .is_some_and(|pin| pin.abandoned(bucket, meta, objects))
+        }
         Role::Keeper(
             Keeper::Fork { .. }
             | Keeper::Ephemeral { .. }
@@ -2040,7 +2056,10 @@ async fn active_referenced(
                     reapable.insert(key.to_owned());
                 }
             }
-            if origin_active {
+            // A live reader may have handed off to a UUID (or the UUID to
+            // a child) behind the flat LIST cursor. Reap stale keys now,
+            // but let a subsequent delimiter listing prove the cut is unused.
+            if origin_active || bucket.storage_for(cell).await? >= layout::STORAGE_PINNED_VERSIONS {
                 active.insert((parent, at));
             }
         } else {
@@ -2197,6 +2216,11 @@ async fn needing(
                 }
             }
             Role::Keeper(Keeper::ReaderPin { .. }) => {
+                if let Some(pin) = crate::pinned::PinnedVersion::keeper(&meta.key)
+                    && !pin.exists(bucket).await?
+                {
+                    continue;
+                }
                 if !crate::reader_pin::stale(bucket, &meta) {
                     return Ok(Some(format!("reader pin {}", meta.key)));
                 }

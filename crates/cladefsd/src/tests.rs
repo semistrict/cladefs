@@ -1083,16 +1083,19 @@ fn pinned_versions_survive_overwrite_delete_and_collection() {
         let (stream, server) = UnixStream::pair().unwrap();
         let served =
             std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
-        let client =
-            CellClient::over(stream, Path::new(&cell.to_string()), Opening::PinnedVersion(uuid))
-                .unwrap();
+        let client = CellClient::over(
+            stream,
+            Path::new(&cell.to_string()),
+            Opening::Version(VersionId::Pinned(uuid)),
+        )
+        .unwrap();
         assert_eq!(client.commit(None), Err(Errno::EROFS));
         cells::fork_version(daemon, (cell, id), 0, (&child, None, None)).await.unwrap();
         daemon.drop_versions(cell, vec![id]).await.unwrap();
         assert!(matches!(daemon.open_at(cell, id).await, Err(Errno::ENOENT)));
         assert_eq!(pins().await, [other]);
         assert_eq!(daemon.open_at(cell, other).await.unwrap().origin(), reader.origin());
-        daemon.drop_versions(cell, vec![other]).await.unwrap();
+        daemon.drop_versions(cell, vec![id, other]).await.unwrap();
         bucket_cell::collector::collect_cell(&*bucket, cell, 78).await.unwrap();
         let mut got = vec![0; BLOCK];
         reader.read_uncached(extent, 0, &mut got).await.unwrap();

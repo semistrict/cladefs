@@ -1344,7 +1344,7 @@ impl Connection {
             match &request {
                 // Disk versions have their own grant set, checked before pinning in open().
                 Request::Open {
-                    opening: codec::Opening::DiskVersion(_) | codec::Opening::PinnedVersion(_),
+                    opening: codec::Opening::DiskVersion(_) | codec::Opening::Version(_),
                     ..
                 } => {}
                 Request::Open { path, opening: codec::Opening::ReadOnlySqlite, .. } => {

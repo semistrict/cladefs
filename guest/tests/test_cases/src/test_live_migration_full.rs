@@ -761,6 +761,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let disk_versions = ctrls[2]
                 .call(async |c| {
                     c.list_versions(ListVersionsRequest {
+                        include_pinned: true,
                         tenant: disk_cell.tenant,
                         cell: disk_cell.id,
                     })

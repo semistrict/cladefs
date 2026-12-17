@@ -576,7 +576,13 @@ impl VersionReader {
             fork,
         ))
         .await?;
-        Box::pin(crate::OpenCell::new(path, opened, opening)).await
+        let opened = Box::pin(crate::OpenCell::new(path, opened, opening)).await?;
+        if matches!(self.source.selected(), bucket_cell::pinned::VersionId::Pinned(_)) {
+            // The caller can drop the UUID immediately on return. Even with
+            // no child commits, uploaded waits for the child's own live head.
+            opened.uploaded(0).await?;
+        }
+        Ok(opened)
     }
 
     pub async fn fork_into(&self, path: &std::path::Path, cell: CellId) -> Result<(), Error> {
@@ -967,14 +973,13 @@ impl ReadOnlyCell {
         self.check_live()?;
         let keeper = self.pin.as_ref().ok_or(Errno::ENODATA)?;
         let origin = keeper.origin.ok_or(Errno::ENODATA)?;
-        let pin = bucket_cell::pinned::PinnedVersion::publish(&*keeper.bucket, origin)
-            .await
-            .map_err(bucket_err)?;
-        if let Err(err) = self.check_live() {
-            pin.delete(&*keeper.bucket).await.map_err(bucket_err)?;
-            return Err(err.into());
-        }
-        Ok(pin)
+        bucket_cell::pinned::PinnedVersion::publish(
+            &*keeper.bucket,
+            origin,
+            || self.check_live().map_err(Error::from),
+            bucket_err,
+        )
+        .await
     }
 
     pub fn pin_key(&self) -> Option<&str> {
