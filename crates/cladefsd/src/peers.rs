@@ -1640,6 +1640,28 @@ impl Server {
 
 #[tonic::async_trait]
 impl proto::peer_server::Peer for Server {
+    type ReadCellTailStream = crate::migration::handover::Tail;
+    async fn read_cell_tail(
+        &self,
+        request: Request<proto::ReadCellTailRequest>,
+    ) -> Result<Response<Self::ReadCellTailStream>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        crate::migration::handover::read(&self.daemon, req).await.map(Response::new)
+    }
+    async fn check_cell_handover(
+        &self,
+        request: Request<proto::CheckCellHandoverRequest>,
+    ) -> Result<Response<proto::CheckCellHandoverResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        crate::migration::handover::check(&self.daemon, req).await?;
+        Ok(Response::new(proto::CheckCellHandoverResponse {}))
+    }
     type CasReadStream = crate::cas::peer::CasReadStream;
 
     async fn cas_read(

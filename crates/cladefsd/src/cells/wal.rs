@@ -6,6 +6,33 @@
 
 use super::*;
 
+/// Final local barrier while the VM is paused. A closing uploader can now
+/// leave its tail for the receiver or for the original writer on abort.
+pub(crate) async fn quiesce_handover(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+    token: u64,
+) -> Result<u64, Errno> {
+    let open = open_by_connection(daemon, path).ok_or(Errno::ENOENT)?;
+    let result = async {
+        if !matches!(
+            open.kind(),
+            Some(bucket_cell::cell::Kind::Disk | bucket_cell::cell::Kind::Sqlite)
+        ) || open.is_ephemeral()
+            || placement_token_on(daemon, path)? != token
+        {
+            return Err(Errno::ESTALE);
+        }
+        let cut = open.cut_short().ok_or(Errno::ENOTSUP)?;
+        let committed = open.make_local().await?;
+        cut();
+        Ok(committed)
+    }
+    .await;
+    release_or_behind(daemon, open).await?;
+    result
+}
+
 pub(super) async fn uploaded_and_detach<S>(open_cell: &Arc<S>) -> Result<(), Errno>
 where
     S: Borrow<OpenCell> + Send + Sync + 'static,

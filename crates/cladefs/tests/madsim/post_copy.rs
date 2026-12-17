@@ -28,7 +28,7 @@ use cladefs::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const TENANT: u64 = 17;
-const PAGE: usize = 4096;
+const PAGE: usize = if cfg!(target_os = "macos") { 16384 } else { 4096 };
 const RAM: usize = 129 * PAGE;
 
 fn regions(base: u64) -> Vec<GuestRegion> {
@@ -621,4 +621,265 @@ async fn a_fork_and_its_local_tail_outlive_the_same_source_as_ram() {
         })
         .await
         .unwrap();
+}
+
+// The manager owns the inventory. Two VMs, each with a disk and SQLite,
+// deliberately exercise both kinds of placement in a single host drain.
+#[madsim::test]
+async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
+    use cladefs::cladefsd::control::proto::{
+        AbortCellHandoverRequest, CellHandover, CellKind, FinishHostMigrationRequest, FsyncLevel,
+        HandoverCell, MigratedVm, QuiesceCellHandoverRequest, ReceiveCellHandoverRequest,
+        StartCellHandoverRequest,
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, _roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::peers(2) });
+    let mgr = manager();
+    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
+    let mut roster = FinishHostMigrationRequest::default();
+    let mut receivers = Vec::new();
+    let mut disks = Vec::new();
+    for n in 1..=2u8 {
+        let mut plan = CellHandover { tenant: 0, secret: vec![n; 32], cells: Vec::new() };
+        for kind in [CellKind::Disk, CellKind::Sqlite] {
+            let cell = mgr
+                .spawn(async move {
+                    let mut client = connect(1).await;
+                    let made = client
+                        .create_cell(CreateCellRequest {
+                            token: Some(10),
+                            capacity: 64 << 20,
+                            kind: kind as i32,
+                            fsync: if n == 1 { FsyncLevel::Wal } else { FsyncLevel::Ordered }
+                                as i32,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    client.sync_cell(SyncCellRequest { tenant: 0, cell: made.cell }).await.unwrap();
+                    made.cell
+                })
+                .await
+                .unwrap();
+            plan.cells.push(HandoverCell {
+                cell,
+                source_token: 10,
+                committed: 0,
+                target_token: 12,
+                target_wal: if n == 1 { wal.to_vec() } else { vec![] },
+            });
+            if kind == CellKind::Disk {
+                let (seq, committed) = nodes[0]
+                    .spawn(async move {
+                        let g = guest().await;
+                        g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+                        let sequence = g.next_sequence().await.unwrap();
+                        g.write(cladefs::ExtentId { cell, sequence }, 0, &block_of(77, sequence))
+                            .await
+                            .unwrap();
+                        g.commit(cladefs::Commit::Ordered).await.unwrap();
+                        let committed = connect(1)
+                            .await
+                            .quiesce_cell_handover(QuiesceCellHandoverRequest {
+                                tenant: 0,
+                                cell,
+                                source_token: 10,
+                            })
+                            .await
+                            .unwrap()
+                            .into_inner()
+                            .committed;
+                        assert_ne!(committed, 0);
+                        g.close();
+                        (sequence, committed)
+                    })
+                    .await
+                    .unwrap();
+                plan.cells.last_mut().unwrap().committed = committed;
+                disks.push((cell, seq));
+            }
+        }
+        plan.cells.sort_by_key(|c| c.cell);
+        let transfer = nodes[0]
+            .spawn(async {
+                let bytes = image();
+                let vm = Endpoint::new(
+                    0,
+                    regions(0),
+                    move |addr, out| {
+                        let from = addr as usize;
+                        out.copy_from_slice(&bytes[from..from + out.len()]);
+                        Ok(())
+                    },
+                    None,
+                );
+                serving().await.ram_exports().start(&vm).unwrap()
+            })
+            .await
+            .unwrap();
+        let start =
+            StartCellHandoverRequest { plan: Some(plan.clone()), transfer: transfer.clone() };
+        let digests = mgr
+            .spawn(async move {
+                let mut source = connect(1).await;
+                let reply = source.start_cell_handover(start.clone()).await.unwrap().into_inner();
+                assert_eq!(reply, source.start_cell_handover(start).await.unwrap().into_inner());
+                reply.digests
+            })
+            .await
+            .unwrap();
+        if n == 1 {
+            let disk = CellId { tenant: 0, id: disks[0].0 };
+            let head = head::get(&*bucket, disk).await.unwrap().unwrap();
+            assert!(
+                head.wal.is_some() && head.wal != Some(wal),
+                "the test must hand over an attached source WAL"
+            );
+            // Lose the destination after the durable decision but before
+            // the first install. Recovery may only use its own disk.
+            nodes[1]
+                .spawn(async {
+                    use cladefs::cladefsd::migration::{TargetFault, target_fault};
+                    target_fault(serving().await.as_ref(), Some(TargetFault::AfterAccept));
+                })
+                .await
+                .unwrap();
+            let req = ReceiveCellHandoverRequest {
+                plan: Some(plan.clone()),
+                peer: peer(1).to_string(),
+                digests: digests.clone(),
+            };
+            mgr.spawn(async move {
+                let mut target = connect(2).await;
+                let mut wrong = req.clone();
+                wrong.digests.last_mut().unwrap()[0] ^= 1;
+                assert!(target.receive_cell_handover(wrong).await.is_err());
+                let err = target.receive_cell_handover(req).await.unwrap_err();
+                assert!(err.message().contains("interrupted after acceptance"), "{err}");
+            })
+            .await
+            .unwrap();
+            let first = CellId { tenant: 0, id: plan.cells[0].cell };
+            let h = head::get(&*bucket, first).await.unwrap().unwrap();
+            assert_eq!(h.transfer.unwrap().decision(), Some(Decision::Accept));
+            restart_host(nodes[1].id()).await;
+            nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+            nodes[1]
+                .spawn(async {
+                    serving().await;
+                })
+                .await
+                .unwrap();
+        }
+        let key = transfer.clone();
+        let (endpoint, receiver) = nodes[1]
+            .spawn(async move {
+                let d = serving().await;
+                let mut copy =
+                    Incoming::bind(&d, 0, regions(0), (peer(1).to_string(), key.clone()))
+                        .await
+                        .unwrap();
+                let endpoint = Endpoint::new(0, regions(0), |_, _| unreachable!(), Some(&copy));
+                let mut data = vec![0xff; RAM];
+                loop {
+                    fill(&mut copy);
+                    match copy.advance().unwrap() {
+                        Progress::Ready { index, start, bytes } => {
+                            let offset = regions(0)[index].offset as usize + start as usize;
+                            data[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                            copy.installed(index, start);
+                        }
+                        Progress::Pending => madsim::time::sleep(Duration::from_millis(1)).await,
+                        Progress::Done => break,
+                    }
+                }
+                assert!(data == image());
+                let receiver = endpoint.clone().wait(&key).await.unwrap();
+                (endpoint, receiver)
+            })
+            .await
+            .unwrap();
+        receivers.push(endpoint);
+        roster.vms.push(MigratedVm {
+            receipt: vec![],
+            transfer,
+            receiver,
+            plan: Some(plan.clone()),
+            peer: peer(2).to_string(),
+        });
+        let early = roster.clone();
+        let receipt = mgr
+            .spawn(async move {
+                let mut source = connect(1).await;
+                assert!(
+                    source.finish_host_migration(early).await.is_err(),
+                    "RAM alone retired the source"
+                );
+                let mut target = connect(2).await;
+                let mut req = ReceiveCellHandoverRequest {
+                    plan: Some(plan.clone()),
+                    peer: peer(1).to_string(),
+                    digests,
+                };
+                req.digests[0][0] ^= 1;
+                assert!(target.receive_cell_handover(req.clone()).await.is_err());
+                req.digests[0][0] ^= 1;
+                let installed =
+                    target.receive_cell_handover(req.clone()).await.unwrap().into_inner();
+                assert_eq!(
+                    installed,
+                    target.receive_cell_handover(req).await.unwrap().into_inner()
+                );
+                assert!(
+                    source
+                        .abort_cell_handover(AbortCellHandoverRequest { plan: Some(plan) })
+                        .await
+                        .is_err()
+                );
+                installed.receipt
+            })
+            .await
+            .unwrap();
+        roster.vms.last_mut().unwrap().receipt = receipt;
+    }
+    mgr.spawn(async move {
+        let mut source = connect(1).await;
+        let mut wrong = roster.clone();
+        wrong.vms[0].receipt[0] ^= 1;
+        assert!(source.finish_host_migration(wrong).await.is_err());
+        let mut incomplete = roster.clone();
+        incomplete.vms.pop();
+        assert!(source.finish_host_migration(incomplete).await.is_err());
+        let mut stale = roster.clone();
+        stale.vms.swap(0, 1);
+        stale.vms[0].receiver = stale.vms[1].receiver.clone();
+        assert!(source.finish_host_migration(stale.clone()).await.is_err());
+        source.finish_host_migration(roster.clone()).await.unwrap();
+        source.finish_host_migration(roster).await.unwrap();
+        assert!(source.finish_host_migration(stale).await.is_err());
+    })
+    .await
+    .unwrap();
+    nodes[0]
+        .spawn(async { assert!(serving().await.ram_exports().start(&paused(false)).is_err()) })
+        .await
+        .unwrap();
+    kill_down(nodes[0].id()).await;
+    nodes[1]
+        .spawn(async move {
+            for (cell, sequence) in disks {
+                let g = guest().await;
+                g.open_cell(CellId { tenant: 0, id: cell }).await.unwrap();
+                assert!(
+                    g.read(cladefs::ExtentId { cell, sequence }, 0, 4096).await.unwrap()
+                        == block_of(77, sequence)
+                );
+                g.close();
+            }
+        })
+        .await
+        .unwrap();
+    drop(receivers);
 }

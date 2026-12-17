@@ -2541,6 +2541,58 @@ impl Cladefsd for Control {
         self.listen_for_memory(target, Some((req.peer, req.transfer))).await
     }
 
+    async fn quiesce_cell_handover(
+        &self,
+        request: Request<QuiesceCellHandoverRequest>,
+    ) -> Result<Response<QuiesceCellHandoverResponse>, Status> {
+        let req = request.into_inner();
+        let (_, path) = self.resolve_cell(req.tenant, req.cell).await?;
+        let committed =
+            cells::quiesce_handover(&self.daemon, &path, req.source_token).await.map_err(status)?;
+        Ok(Response::new(QuiesceCellHandoverResponse { committed }))
+    }
+
+    async fn start_cell_handover(
+        &self,
+        request: Request<StartCellHandoverRequest>,
+    ) -> Result<Response<StartCellHandoverResponse>, Status> {
+        let req = request.into_inner();
+        let digests =
+            crate::migration::handover::start(&self.daemon, req.plan, req.transfer).await?;
+        Ok(Response::new(StartCellHandoverResponse { digests }))
+    }
+    async fn receive_cell_handover(
+        &self,
+        request: Request<ReceiveCellHandoverRequest>,
+    ) -> Result<Response<ReceiveCellHandoverResponse>, Status> {
+        let req = request.into_inner();
+        let receipt =
+            crate::migration::handover::receive(&self.daemon, req.plan, req.peer, req.digests)
+                .await?;
+        Ok(Response::new(ReceiveCellHandoverResponse { receipt }))
+    }
+    async fn abort_cell_handover(
+        &self,
+        request: Request<AbortCellHandoverRequest>,
+    ) -> Result<Response<AbortCellHandoverResponse>, Status> {
+        crate::migration::handover::abort(&self.daemon, request.into_inner().plan).await?;
+        Ok(Response::new(AbortCellHandoverResponse {}))
+    }
+    async fn finish_host_migration(
+        &self,
+        request: Request<FinishHostMigrationRequest>,
+    ) -> Result<Response<FinishHostMigrationResponse>, Status> {
+        #[cfg(any(target_os = "linux", madsim))]
+        {
+            self.daemon.finish_host_migration(request.into_inner()).await?;
+            Ok(Response::new(FinishHostMigrationResponse {}))
+        }
+        #[cfg(not(any(target_os = "linux", madsim)))]
+        {
+            drop(request);
+            Err(status(Errno::ENOTSUP))
+        }
+    }
     async fn wait_memory_post_copy(
         &self,
         request: Request<WaitMemoryPostCopyRequest>,
@@ -2549,8 +2601,13 @@ impl Cladefsd for Control {
         {
             let req = request.into_inner();
             let path = self.memory_key(req.tenant, req.cell).await?;
-            self.daemon.memory_backends.wait_copy(&path, &req.transfer).await.map_err(status)?;
-            Ok(Response::new(WaitMemoryPostCopyResponse {}))
+            let receiver = self
+                .daemon
+                .memory_backends
+                .wait_copy(&path, &req.transfer)
+                .await
+                .map_err(status)?;
+            Ok(Response::new(WaitMemoryPostCopyResponse { receiver }))
         }
         #[cfg(not(all(target_os = "linux", not(madsim))))]
         {

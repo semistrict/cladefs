@@ -64,9 +64,11 @@ mod host {
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
-        CreateCellRequest, DropCellRequest, DropVersionsRequest, EndMemoryPostCopyRequest,
-        GetStatsRequest, ListCellsRequest, ListVersionsRequest, MakeVersionRequest,
-        PlaceCellRequest, ResizeCellRequest, ServeMemoryRequest, ServePostCopyMemoryRequest,
+        CellHandover, CreateCellRequest, DropCellRequest, DropVersionsRequest,
+        EndMemoryPostCopyRequest, FinishHostMigrationRequest, GetStatsRequest, HandoverCell,
+        ListCellsRequest, ListVersionsRequest, MakeVersionRequest, MigratedVm, PlaceCellRequest,
+        QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, ResizeCellRequest,
+        ServeMemoryRequest, ServePostCopyMemoryRequest, StartCellHandoverRequest,
         StartMemoryPostCopyRequest, SyncCellRequest, WaitMemoryPostCopyRequest,
     };
     use std::io::{BufRead, BufReader, Write};
@@ -709,7 +711,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let mut reader = BufReader::new(stream.try_clone()?);
             hear(&mut reader, "round2-ready")?;
 
-            // 4. Live migrate `src` -> `dst` on daemon B through the shared bucket!
+            // 4. Live migrate src to daemon B over peers or through the shared bucket.
             let uds_dst = uds("daxdisk-mig", "dst");
             let listen_dst = listen(&uds_dst, MIG_PORT)?;
             let mut dst_fc = Firecracker::spawn(dir, "dst", &Vm::api_socket("dst"), None, &[])?;
@@ -751,30 +753,82 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 None
             };
             crate::dax_oracle::assert_handed_over(&src_sock, disk_src_id, "mig2-handover")?;
+            let quiesced = if self.post_copy {
+                Some(src_ctrl.call(async |c| {
+                    c.quiesce_cell_handover(QuiesceCellHandoverRequest {
+                        tenant: disk_src.0,
+                        cell: disk_src.1,
+                        source_token: 1,
+                    })
+                    .await
+                })?)
+            } else {
+                None
+            };
             src_fc.request(
                 "PATCH",
                 "/cladefs/disk",
                 &serde_json::json!({ "state": "Released" }),
             )?;
 
-            src_ctrl.call(async |c| {
-                c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
-            })?;
-            dst_ctrl.call(async |c| {
-                c.create_cell(CreateCellRequest {
-                    capacity: INITIAL,
+            let handover = if let (Some(quiesced), Some(ticket), Some(peers)) =
+                (quiesced, &transfer, &peers)
+            {
+                use std::io::Read as _;
+                let mut secret = vec![0; 32];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
+                let plan = CellHandover {
                     tenant: disk_src.0,
-                    cell: disk_src.1,
-                    kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
-                    ..Default::default()
-                })
-                .await
-            })?;
-            dst_ctrl.call(async |c| {
-                c.place_cell(PlaceCellRequest { tenant: disk_src.0, cell: disk_src.1, token: 2 })
+                    secret,
+                    cells: vec![HandoverCell {
+                        cell: disk_src.1,
+                        source_token: 1,
+                        target_token: 2,
+                        target_wal: vec![],
+                        committed: quiesced.committed,
+                    }],
+                };
+                let started = src_ctrl.call(async |c| {
+                    c.start_cell_handover(StartCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        transfer: ticket.clone(),
+                    })
                     .await
-            })?;
+                })?;
+                let installed = dst_ctrl.call(async |c| {
+                    c.receive_cell_handover(ReceiveCellHandoverRequest {
+                        plan: Some(plan.clone()),
+                        peer: peers[0].clone(),
+                        digests: started.digests,
+                    })
+                    .await
+                })?;
+                Some((plan, installed.receipt, peers[1].clone()))
+            } else {
+                src_ctrl.call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+                })?;
+                dst_ctrl.call(async |c| {
+                    c.create_cell(CreateCellRequest {
+                        capacity: INITIAL,
+                        tenant: disk_src.0,
+                        cell: disk_src.1,
+                        kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
+                        ..Default::default()
+                    })
+                    .await
+                })?;
+                dst_ctrl.call(async |c| {
+                    c.place_cell(PlaceCellRequest {
+                        tenant: disk_src.0,
+                        cell: disk_src.1,
+                        token: 2,
+                    })
+                    .await
+                })?;
 
+                None
+            };
             let mem_dst = memory_socket("dst");
             let dst_mem = if let (Some(peers), Some(ticket)) = (&peers, &transfer) {
                 let made = dst_ctrl.call(async |c| {
@@ -845,7 +899,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             resumed_vsock(probe)?;
 
             if let Some(ticket) = transfer {
-                dst_ctrl.call(async |c| {
+                let arrived = dst_ctrl.call(async |c| {
                     c.wait_memory_post_copy(WaitMemoryPostCopyRequest {
                         tenant: dst_mem.tenant,
                         cell: dst_mem.id,
@@ -858,11 +912,16 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     disk_src_id,
                     "post-copy complete",
                 )?;
+                let (plan, receipt, peer) = handover.context("missing disk hand-over")?;
                 src_ctrl.call(async |c| {
-                    c.end_memory_post_copy(EndMemoryPostCopyRequest {
-                        tenant: src_mem.tenant,
-                        cell: src_mem.id,
-                        transfer: ticket.clone(),
+                    c.finish_host_migration(FinishHostMigrationRequest {
+                        vms: vec![MigratedVm {
+                            plan: Some(plan),
+                            transfer: ticket,
+                            receiver: arrived.receiver,
+                            receipt,
+                            peer,
+                        }],
                     })
                     .await
                 })?;

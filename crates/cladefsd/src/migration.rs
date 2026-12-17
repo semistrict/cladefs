@@ -445,6 +445,7 @@ enum Heard {
 #[cfg(madsim)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
+    AfterAccept,
     NotingTaken,
     FileUnanswered,
 }
@@ -2364,6 +2365,7 @@ fn staged(path: &Path) -> PathBuf {
 }
 
 /// The target's side: what its peer server does of a migration to it.
+pub(crate) mod handover;
 pub(super) mod target;
 
 #[cfg(all(test, not(madsim)))]

@@ -7,10 +7,13 @@
 //! Only the destination's fault loop installs bytes, so a background transfer
 //! cannot race a fault and overwrite a subsequent store from the guest.
 
+use crate::control::proto::FinishHostMigrationRequest;
 use crate::peers;
 use crate::peers::proto::{RamRegion, ReadGuestRamRequest, ReadGuestRamResponse};
 use cladefs_core::{Errno, pages::page_size};
 use cladefs_wire::memory_backend::GuestRegion;
+use prost::Message;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -54,6 +57,120 @@ impl crate::Daemon {
     }
 }
 
+impl crate::Daemon {
+    pub(crate) async fn finish_host_migration(
+        self: &Arc<Self>,
+        req: FinishHostMigrationRequest,
+    ) -> Result<(), Status> {
+        let exports = self.ram_exports();
+        if let Some(previous) = exports.finished.get() {
+            return if previous == &roster(&req) {
+                Ok(())
+            } else {
+                Err(crate::control::status(Errno::ESTALE))
+            };
+        }
+        {
+            let active = exports.active.lock().unwrap_or_else(PoisonError::into_inner);
+            verify(&active, &req).map_err(crate::control::status)?;
+        }
+        for vm in &req.vms {
+            crate::migration::handover::confirmed(
+                self,
+                vm.plan.as_ref().ok_or_else(|| crate::control::status(Errno::EINVAL))?,
+                &vm.peer,
+                &vm.receiver,
+            )
+            .await?;
+        }
+        #[cfg(madsim)]
+        let result = exports.retire(&req, std::iter::empty());
+        #[cfg(not(madsim))]
+        let result = self.memory_backends.retire(&req);
+        result.map_err(crate::control::status)
+    }
+}
+fn roster(req: &FinishHostMigrationRequest) -> Ticket {
+    Sha256::digest(req.encode_to_vec()).into()
+}
+fn verify(
+    active: &HashMap<Ticket, Arc<Source>>,
+    req: &FinishHostMigrationRequest,
+) -> Result<(), Errno> {
+    if req.vms.is_empty() || req.vms.len() != active.len() {
+        return Err(Errno::EBUSY);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut cells = std::collections::HashSet::new();
+    for vm in &req.vms {
+        let key: Ticket = vm.transfer.as_slice().try_into().map_err(|_| Errno::EINVAL)?;
+        let plan = vm.plan.as_ref().ok_or(Errno::EINVAL)?;
+        let source = active.get(&key).ok_or(Errno::ESTALE)?;
+        let digest: Ticket = Sha256::digest(plan.encode_to_vec()).into();
+        if !seen.insert(key)
+            || source.plan.get() != Some(&digest)
+            || source.receipt.get().is_none_or(|expected| expected.as_slice() != vm.receipt)
+            || source.receiver.get().is_none_or(|r| r.as_slice() != vm.receiver)
+            || plan.cells.iter().any(|m| !cells.insert((plan.tenant, m.cell)))
+        {
+            return Err(Errno::ESTALE);
+        }
+    }
+    Ok(())
+}
+
+impl Exports {
+    pub(crate) fn bind_plan(&self, key: &[u8], tenant: u64, plan: Ticket) -> Result<(), Errno> {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let source = active.get(key).ok_or(Errno::ESTALE)?;
+        if source.backend.tenant != tenant || *source.plan.get_or_init(|| plan) != plan {
+            return Err(Errno::ESTALE);
+        }
+        Ok(())
+    }
+    pub(crate) fn prepared(&self, key: &[u8], receipt: Ticket) -> Result<(), Errno> {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let source = active.get(key).ok_or(Errno::ESTALE)?;
+        if *source.receipt.get_or_init(|| receipt) != receipt {
+            return Err(Errno::ESTALE);
+        }
+        Ok(())
+    }
+    pub(crate) fn received(&self, key: &[u8], tenant: u64) -> bool {
+        self.arrivals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|v| v.tenant == tenant && *v.done.borrow())
+    }
+    pub(crate) fn retired(&self) -> bool {
+        self.finished.get().is_some()
+    }
+
+    // Called with the live registry locked in the same order as registration
+    // and revocation. Never hold either mutex across a network operation.
+    pub(crate) fn retire<'a>(
+        &self,
+        req: &FinishHostMigrationRequest,
+        live: impl Iterator<Item = &'a Endpoint>,
+    ) -> Result<(), Errno> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        verify(&active, req)?;
+        for endpoint in live {
+            if !active.values().any(|s| Arc::ptr_eq(&s.backend, &endpoint.backend)) {
+                return Err(Errno::EBUSY);
+            }
+        }
+        if active.values().any(|s| s.busy.available_permits() != READS) {
+            return Err(Errno::EBUSY);
+        }
+        self.finished.set(roster(req)).map_err(|_| Errno::ESTALE)?;
+        active.clear();
+        Ok(())
+    }
+}
+
 type ReadRam = dyn Fn(u64, &mut [u8]) -> std::io::Result<()> + Send + Sync;
 
 /// One export per connected VM, removed with its LiveGuard. A ticket can only
@@ -61,6 +178,8 @@ type ReadRam = dyn Fn(u64, &mut [u8]) -> std::io::Result<()> + Send + Sync;
 #[derive(Default)]
 pub struct Exports {
     active: Mutex<HashMap<Ticket, Arc<Source>>>,
+    finished: OnceLock<[u8; 32]>,
+    arrivals: Mutex<HashMap<Ticket, std::sync::Weak<Arrival>>>,
 }
 
 struct Backend {
@@ -72,13 +191,21 @@ struct Backend {
 struct Source {
     backend: Arc<Backend>,
     receiver: OnceLock<Ticket>,
+    plan: OnceLock<Ticket>,
+    receipt: OnceLock<Ticket>,
     busy: Arc<tokio::sync::Semaphore>,
+}
+
+struct Arrival {
+    tenant: u64,
+    receiver: Ticket,
+    done: tokio::sync::watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
 pub struct Endpoint {
     backend: Arc<Backend>,
-    incoming: Option<(Ticket, tokio::sync::watch::Receiver<bool>)>,
+    incoming: Option<(Ticket, Arc<Arrival>)>,
 }
 
 impl Endpoint {
@@ -93,27 +220,36 @@ impl Endpoint {
             incoming: incoming.map(|i| {
                 (
                     i.request.transfer.as_slice().try_into().expect("validated ticket"),
-                    i.done.subscribe(),
+                    i.arrival.clone(),
                 )
             }),
         }
     }
 
-    pub async fn wait(self, key: &[u8]) -> Result<(), Errno> {
-        let (ticket, mut done) = self.incoming.ok_or(Errno::ESTALE)?;
+    pub async fn wait(self, key: &[u8]) -> Result<Vec<u8>, Errno> {
+        let (ticket, arrival) = self.incoming.ok_or(Errno::ESTALE)?;
         if ticket != key {
             return Err(Errno::ESTALE);
         }
-        done.wait_for(|v| *v).await.map(|_| ()).map_err(|_| Errno::EIO)
+        arrival
+            .done
+            .clone()
+            .wait_for(|v| *v)
+            .await
+            .map(|_| arrival.receiver.to_vec())
+            .map_err(|_| Errno::EIO)
     }
 }
 
 impl Exports {
     pub fn start(&self, endpoint: &Endpoint) -> Result<Vec<u8>, Errno> {
-        if endpoint.incoming.as_ref().is_some_and(|(_, done)| !*done.borrow()) {
+        if endpoint.incoming.as_ref().is_some_and(|(_, arrival)| !*arrival.done.borrow()) {
             return Err(Errno::EBUSY);
         }
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.retired() {
+            return Err(Errno::ESTALE);
+        }
         if let Some((key, _)) =
             active.iter().find(|(_, s)| Arc::ptr_eq(&s.backend, &endpoint.backend))
         {
@@ -128,6 +264,8 @@ impl Exports {
             Arc::new(Source {
                 backend: endpoint.backend.clone(),
                 receiver: OnceLock::new(),
+                plan: OnceLock::new(),
+                receipt: OnceLock::new(),
                 busy: Arc::new(tokio::sync::Semaphore::new(READS)),
             }),
         );
@@ -189,7 +327,7 @@ impl Exports {
                 if s.receiver.get_or_init(|| receiver) != &receiver {
                     return Err(Status::already_exists("RAM transfer already bound"));
                 }
-                return Ok(ReadGuestRamResponse { data: Vec::new() });
+                return Ok(ReadGuestRamResponse::default());
             }
             if s.receiver.get() != Some(&receiver) || !req.layout.is_empty() {
                 return Err(Status::failed_precondition("RAM transfer not bound"));
@@ -208,11 +346,62 @@ impl Exports {
             let _guard = guard;
             let mut data = vec![0; req.length as usize];
             (guest.read)(addr, &mut data).map_err(|_| Status::unavailable("reading paused RAM"))?;
-            Ok(ReadGuestRamResponse { data })
+            Ok(pack(data, req.omit_zero_blocks))
         })
         .await
         .map_err(|_| Status::internal("RAM reader failed"))?
     }
+}
+
+// A fresh receiver can synthesize zero blocks locally. Use a fixed wire
+// granularity even when the host uses larger pages.
+const BLOCK: usize = 4096;
+const _: () = assert!(CHUNK / BLOCK as u64 <= 32);
+
+fn pack(mut data: Vec<u8>, sparse: bool) -> ReadGuestRamResponse {
+    let mut zero_blocks = 0;
+    if sparse {
+        let mut kept = 0;
+        for i in 0..data.len() / BLOCK {
+            let block = i * BLOCK..(i + 1) * BLOCK;
+            if data[block.clone()].iter().all(|&b| b == 0) {
+                zero_blocks |= 1 << i;
+            } else {
+                if kept != block.start {
+                    data.copy_within(block, kept);
+                }
+                kept += BLOCK;
+            }
+        }
+        data.truncate(kept);
+    }
+    ReadGuestRamResponse { data, zero_blocks }
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn unpack(reply: ReadGuestRamResponse, len: usize) -> Result<Vec<u8>, String> {
+    let bad = || "invalid post-copy RAM payload".to_string();
+    if len > CHUNK as usize || !len.is_multiple_of(BLOCK) {
+        return Err(bad());
+    }
+    if reply.zero_blocks == 0 {
+        return (reply.data.len() == len).then_some(reply.data).ok_or_else(bad);
+    }
+    let mut data = vec![0; len];
+    let mut mask = reply.zero_blocks;
+    let mut src = reply.data.as_slice();
+    for block in data.chunks_exact_mut(BLOCK) {
+        if mask & 1 == 0 {
+            let (bytes, rest) = src.split_at_checked(BLOCK).ok_or_else(bad)?;
+            block.copy_from_slice(bytes);
+            src = rest;
+        }
+        mask >>= 1;
+    }
+    if mask != 0 || !src.is_empty() {
+        return Err(bad());
+    }
+    Ok(data)
 }
 
 /// Only validated RAM regions, never pmem or a peer-supplied virtual address.
@@ -244,6 +433,7 @@ struct Flight {
 }
 
 pub struct Incoming {
+    arrival: Arc<Arrival>,
     regions: Vec<GuestRegion>,
     client: peers::Client,
     _channel: peers::PeerChannel,
@@ -275,17 +465,21 @@ impl Incoming {
         }
         let (client, channel) = peers::client_on(daemon, &peer)?;
         let (done, _) = tokio::sync::watch::channel(false);
+        let receiver = ticket();
+        let arrival = Arc::new(Arrival { tenant, receiver, done: done.subscribe() });
         let mut incoming = Self {
+            arrival: arrival.clone(),
             client,
             _channel: channel,
             request: ReadGuestRamRequest {
                 transfer,
-                receiver: ticket().to_vec(),
+                receiver: receiver.to_vec(),
                 tenant,
                 site: peers::site_on(daemon).to_owned(),
                 layout: layout(&regions),
                 offset: 0,
                 length: 0,
+                omit_zero_blocks: true,
             },
             flights: Vec::with_capacity(READS - 1),
             pending: regions
@@ -308,6 +502,10 @@ impl Incoming {
         };
         Self::fetch(incoming.client.clone(), incoming.request.clone()).await?;
         incoming.request.layout.clear();
+        let mut arrivals =
+            daemon.ram_exports().arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        arrivals.retain(|_, old| old.strong_count() != 0);
+        arrivals.insert(receiver, Arc::downgrade(&arrival));
         Ok(incoming)
     }
 
@@ -338,10 +536,7 @@ impl Incoming {
         .map_err(|_| "post-copy peer timed out".to_string())?
         .map_err(|e| format!("post-copy peer: {}", e.code()))?
         .into_inner();
-        if response.data.len() != length as usize {
-            return Err("wrong post-copy response size".into());
-        }
-        Ok(response.data)
+        unpack(response, length as usize)
     }
 
     fn request_for(&self, r: &GuestRegion, start: u64) -> ReadGuestRamRequest {
@@ -451,6 +646,30 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn sparse_ram_has_exactly_the_unset_blocks(
+            len in 0usize..=16,
+            mask in prop_oneof![Just(0u32), Just(u32::MAX), 0u32..=65535, any::<u32>()],
+        ) {
+            let mut bytes = vec![0; len * BLOCK];
+            for (i, block) in bytes.chunks_exact_mut(BLOCK).enumerate() {
+                if mask & (1 << i) == 0 {
+                    block[BLOCK - 1] = (i + 1) as u8;
+                }
+            }
+            let reply = pack(bytes.clone(), true);
+            let valid = mask & ((1 << len) - 1);
+            prop_assert_eq!(reply.zero_blocks, valid);
+            prop_assert_eq!(reply.data.len(), (len - valid.count_ones() as usize) * BLOCK);
+            prop_assert_eq!(unpack(reply.clone(), bytes.len()).unwrap(), bytes.clone());
+            let mut bad = reply.clone();
+            bad.zero_blocks |= 1 << len;
+            prop_assert!(unpack(bad, bytes.len()).is_err());
+            let mut bad = reply;
+            bad.data.push(0);
+            prop_assert!(unpack(bad, bytes.len()).is_err());
+        }
+
         #[test]
         fn peer_reads_stay_within_one_ram_region(offset in boundary(), len in boundary()) {
             let region = |offset, base_host_virt_addr, pmem_id| GuestRegion {

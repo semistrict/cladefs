@@ -350,6 +350,9 @@ _Avoid_: take (a bucket cell's, by its head), failover
 **Post-copy** (guest memory):
 Resuming a VM on a peer before all its RAM arrives. The receiving memory backend reads faulting pages from the paused source and actively copies the remaining pages, including any that the guest never touches. The VM manager waits for completion before retiring the source.
 
+**Host migration**:
+Moving the running VMs off a source host. The manager fences scheduling and inventories each VM's cells. A successful `FinishHostMigration` confirms that the destination peers have all the RAM and installed persistent cells in that inventory. It closes the source daemon to new memory backends. The manager can then stop the source VMs. Decommissioning the host is a separate step.
+
 **Decommission** (a host):
 The VM manager's saying a host is gone for good, which retires every reference naming its incarnation, in every bucket, and leaves its tombstone there, which refuses that incarnation's references from then on.
 _Avoid_: forget (a shredded tenant's or cell's keys), evict

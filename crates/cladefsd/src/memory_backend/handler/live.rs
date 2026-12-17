@@ -42,7 +42,7 @@ impl LiveBackends {
         bell: Arc<Bell>,
         arena: Arc<cladefs_core::pages::Arena>,
         #[cfg(target_os = "linux")] endpoint: post_copy::Endpoint,
-    ) -> LiveGuard {
+    ) -> Result<LiveGuard, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = LiveBackendHandle {
             id,
@@ -53,11 +53,15 @@ impl LiveBackends {
             endpoint,
         };
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if self.exports.retired() {
+            return Err("host retired".into());
+        }
         if let Some(_previous) = entries.insert(path.clone(), handle) {
             #[cfg(target_os = "linux")]
             self.revoke(&_previous.endpoint);
         }
-        LiveGuard { daemon: Arc::clone(daemon), path, id }
+        Ok(LiveGuard { daemon: Arc::clone(daemon), path, id })
     }
 
     pub(super) fn unregister(&self, path: &std::path::Path, id: u64) {

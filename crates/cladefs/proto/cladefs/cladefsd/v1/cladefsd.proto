@@ -127,6 +127,19 @@ service Cladefsd {
   rpc ServePostCopyMemory(ServePostCopyMemoryRequest) returns (ServeMemoryResponse);
   // Wait for the receiving VM to own every page. A disconnect fails the wait.
   rpc WaitMemoryPostCopy(WaitMemoryPostCopyRequest) returns (WaitMemoryPostCopyResponse);
+  // With the guest paused, make its last commit local and skip the upload
+  // wait on release. Release and reopen even when cancelling the move.
+  rpc QuiesceCellHandover(QuiesceCellHandoverRequest) returns (QuiesceCellHandoverResponse);
+  // Reserve closed persistent cells on the source. No SyncCell is required.
+  rpc StartCellHandover(StartCellHandoverRequest) returns (StartCellHandoverResponse);
+  // On the destination, pull the local logs, sync, accept and install.
+  // Retry the same request after a restart or a lost reply.
+  rpc ReceiveCellHandover(ReceiveCellHandoverRequest) returns (ReceiveCellHandoverResponse);
+  // Resume the source only on success. Acceptance is irreversible.
+  rpc AbortCellHandover(AbortCellHandoverRequest) returns (AbortCellHandoverResponse);
+  // On the source. Success permanently closes admission of memory backends
+  // and revokes all exports together. Retry the identical roster on reply loss.
+  rpc FinishHostMigration(FinishHostMigrationRequest) returns (FinishHostMigrationResponse);
   // Revoke source access after completion or before resuming an aborted source.
   // On abort, stop the target first. Never resume both VMs.
   rpc EndMemoryPostCopy(EndMemoryPostCopyRequest) returns (EndMemoryPostCopyResponse);
@@ -1945,7 +1958,71 @@ message WaitMemoryPostCopyRequest {
   bytes transfer = 3;
 }
 
-message WaitMemoryPostCopyResponse {}
+message WaitMemoryPostCopyResponse {
+  // Only released after all RAM has been installed. Private to the manager.
+  bytes receiver = 1;
+}
+
+// Persist this exact plan in the VM manager before issuing the first call.
+// Use a fresh random secret per attempt, even on retry after an abort.
+message CellHandover {
+  bytes secret = 1; // 32 random bytes, never log
+  uint64 tenant = 2;
+  repeated HandoverCell cells = 3; // 1..64, strictly increasing IDs
+}
+
+message HandoverCell {
+  uint64 cell = 1;
+  uint64 source_token = 2;
+  uint64 target_token = 3;
+  // Destination durable disk's UUIDv7 (16 bytes). Empty for Ordered.
+  bytes target_wal = 4;
+  // QuiesceCellHandover's commit for a live writer, zero for an idle cell.
+  uint64 committed = 5;
+}
+
+message QuiesceCellHandoverRequest {
+  uint64 tenant = 1;
+  uint64 cell = 2;
+  uint64 source_token = 3;
+}
+message QuiesceCellHandoverResponse {
+  uint64 committed = 1;
+}
+message StartCellHandoverRequest {
+  CellHandover plan = 1;
+  bytes transfer = 2; // Bind to this VM's StartMemoryPostCopy ticket for host retirement.
+}
+message StartCellHandoverResponse {
+  repeated bytes digests = 1; // SHA-256 in plan order, forward over the control plane
+}
+message ReceiveCellHandoverRequest {
+  CellHandover plan = 1;
+  string peer = 2; // source
+  repeated bytes digests = 3;
+}
+message ReceiveCellHandoverResponse {
+  // Binds completion to the plan and the exact file digests.
+  bytes receipt = 1;
+}
+message AbortCellHandoverRequest {
+  CellHandover plan = 1;
+}
+message AbortCellHandoverResponse {}
+
+// One entry per live VM. The manager owns the VM-to-cell inventory and
+// must fence scheduling and wait for any separate ephemeral hand-overs.
+message MigratedVm {
+  bytes transfer = 1;
+  bytes receiver = 2;
+  CellHandover plan = 3;
+  string peer = 4; // destination
+  bytes receipt = 5; // from ReceiveCellHandover
+}
+message FinishHostMigrationRequest {
+  repeated MigratedVm vms = 1;
+}
+message FinishHostMigrationResponse {}
 
 message EndMemoryPostCopyRequest {
   // The source memory cell and the transfer to revoke.

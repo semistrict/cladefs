@@ -989,8 +989,10 @@ cell ID and encryption keys (requires `storage >= 2`):
 
 ## Live migration of bucket-backed cells
 
-Bucket-backed cells move between hosts through the bucket itself using control RPCs (no peer mTLS
-hand-over):
+The bucket path works without peer networking. For a host drain with direct transfer,
+see [Retiring a source host](#retiring-a-source-host) below.
+
+### Moving through the bucket
 
 1. **Optional pre-copy (memory):** while the VM is running, you may pause briefly, run
    `PUT /snapshot/create` with `"snapshot_type": "Full"` and `"for_migration": true` (persisting
@@ -1027,17 +1029,17 @@ readers and writers before advancing a bucket to 10. Each member's home bucket m
 be at 10 before preparation. The reservation preserves the current holder and WAL
 while blocking ordinary takes, including a forced WAL takeover. The first member's
 record carries the group decision until all other placements have been published.
-A missing decision requires recovery from the peer journal. Never infer an abort
-from a timeout. The daemon does not yet expose this group protocol. Advancing the
-ratchet alone does not remove the disk sync in step 3.
+While the decision is pending, keep the source paused. A timeout leaves the
+outcome unknown. The direct path below uses the same bucket record to choose
+between acceptance and abort.
 
 ### Transferring live RAM directly between Linux hosts
 
 With the post-copy Firecracker build and two Linux daemons in the same
 [peer site](#peer-networking-and-sites), you can replace the memory steps above.
-Disk and SQLite cells still require their own sync and fenced take. Allow time for
-those uploads when planning a drain. Use mTLS for guest data. Anyone able to
-observe an insecure peer connection can read RAM and the transfer ticket.
+To move only RAM directly, keep steps 3 and 4 for disk and SQLite cells.
+Use mTLS for guest data. Anyone able to observe an insecure peer connection
+can read RAM and the transfer ticket.
 
 1. Prepare a fresh, empty memory cell for the same tenant on the destination.
    Skip the optional memory snapshot. Keep the source `ServeMemory` session open.
@@ -1052,7 +1054,10 @@ observe an insecure peer connection can read RAM and the transfer ticket.
    disk overrides and vsock override. Resume the destination. Leave the source paused.
 4. Call `WaitMemoryPostCopy` on the destination with its cell and the ticket.
    The destination actively copies every region while serving faults, including
-   pages the guest never touches. Block host termination on this wait for every
+   pages the guest never touches. The source checks every RAM block and omits
+   zero blocks from the payload. The fresh receiver reconstructs those locally.
+   Nonzero pages still travel over the peer connection even if a saved memory
+   version contains the same bytes. Block host termination on this wait for every
    VM and on completion of every disk and SQLite hand-over. Do this before
    sending SIGTERM to the source daemon. Resume alone is insufficient.
    Until the wait succeeds, missing pages depend on the paused source. A lost source or
@@ -1065,6 +1070,76 @@ To abort **before taking any disk and before starting the destination**, discard
 the destination listener and cell, revoke the ticket with `EndMemoryPostCopy`,
 reopen the released disks and resume the source. Retry a busy revoke while the
 source remains paused. A new attempt needs a new ticket and a fresh target cell.
+
+### Retiring a source host
+
+The VM manager fences scheduling on the source first. Keep that fence across
+daemon restarts. Inventory every running VM, its writable disks and its SQLite
+cell. The daemon knows which memory backends are live. Only the manager knows
+which disks belong to each VM. Drain any independent workloads and finish any
+ephemeral hand-overs separately. Keep the destination stable until retirement.
+Use peers in the same site and bucket with mTLS. Setting
+`insecure_disable_mtls` exposes live data and capabilities to the network.
+
+For **each VM**, use the following sequence with storage 10 on all home buckets.
+
+1. Record a `CellHandover` plan durably in the manager. Use a fresh secret of
+   32 random bytes, one tenant, and 1–64 disk and SQLite cells in increasing
+   ID order. Include each current placement token and a strictly higher target
+   token. For WAL cells supply the destination disk's WAL UUID from `ListDisks`
+   as 16 bytes. Leave it empty for Ordered. Keep secrets, tickets, and receipts
+   out of logs. Give the plan to exactly one destination.
+2. Prepare fresh memory, pause, capture state with `post_copy` and start the
+   RAM export as above. Stop writes to SQLite. **Before releasing each open
+   cell**, call `QuiesceCellHandover` on the source with its tenant, ID and
+   current token. Put the returned `committed` value in the corresponding
+   plan entry. Use zero for an already closed cell. This barrier makes the
+   last commit local and lets close skip waiting for upload. Release disks
+   with `PATCH /cladefs/{id}` and close SQLite. Even on cancellation, close
+   and reopen quiesced cells before allowing writes again.
+3. Save the final plan durably, then pass the RAM ticket and plan to
+   `StartCellHandover` on the source. It reserves the group and returns
+   file digests in plan order. Save the digests with the plan. The source
+   must stay paused and its memory export must remain live.
+4. Send that plan, the digests and the source peer address to
+   `ReceiveCellHandover` on the destination. The receiver pulls the closed
+   cell directories over the peer connection, checks the bytes against the
+   source digests, and syncs the staged files and directory entries. It publishes
+   acceptance once for the group, installs all directories, then settles the
+   placements and WAL identities. The source WAL remains authoritative until
+   acceptance. The destination holds a durable copy by then. No `SyncCell` or
+   `CreateCell` is needed for those disks. Existing bucket data stays in the
+   bucket. The current implementation scans and sends all files still in
+   the local cell directory, including any redundant local segments.
+5. Save the receipt from `ReceiveCellHandover`. Set up `ServePostCopyMemory`,
+   load the captured state and resume on the destination as above. Wait
+   for `WaitMemoryPostCopy` and retain its receiver ID. Keep every paused
+   source alive. Skip individual `EndMemoryPostCopy` calls during a host drain.
+
+Call **`FinishHostMigration` once on the source** with every VM's plan, RAM
+ticket, installation receipt, receiver ID and destination peer address. It checks the active exports,
+the live destination receivers, the installed cells and the settled bucket
+placements. It rechecks the source roster while closing admission of new
+memory backends and revoking the exports together. Only success permits
+terminating the source VMs and daemon. An identical retry handles a lost
+reply on the same daemon. A restart loses volatile tickets and RAM. Never
+treat a new, empty daemon as evidence that its predecessor finished.
+
+If a receive times out or the destination restarts, retry the same receive
+with the original plan and digests before opening any cells. After acceptance
+the destination can finish installation from its own disk. To cancel before
+acceptance, stop the destination attempt, call `AbortCellHandover` on the
+source, and wait for success before revoking RAM and reopening source cells.
+An accepted group cannot roll back. If the outcome is ambiguous, leave the
+source paused. Never force-drop the WAL to unblock migration.
+
+The bucket must be reachable for metadata operations. The closed-cell transfer
+and its sync currently happen during the pause. Budget for the full local tail.
+RAM transfer continues after resume, so losing the source before the last
+page arrives can lose the running VM. No bound on either interval has been
+established. A normal stop discards live RAM unless you explicitly save it.
+With `persistent=false`, both disk and memory are local. Use the existing
+ephemeral hand-over for supported forks.
 
 ## Host and remote storage interfaces
 

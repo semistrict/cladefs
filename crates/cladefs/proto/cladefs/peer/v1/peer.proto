@@ -32,6 +32,9 @@ syntax = "proto3";
 package cladefs.peer.v1;
 
 service Peer {
+  // A reserved closed cell. The source never accepts a path from the peer.
+  rpc ReadCellTail(ReadCellTailRequest) returns (stream CellTailChunk);
+  rpc CheckCellHandover(CheckCellHandoverRequest) returns (CheckCellHandoverResponse);
   // Read a paused guest RAM range. The initial zero-length request checks the
   // entire guest layout and binds one receiver before any vCPU can run.
   rpc ReadGuestRam(ReadGuestRamRequest) returns (ReadGuestRamResponse);
@@ -472,8 +475,32 @@ message ReadGuestRamRequest {
   repeated RamRegion layout = 5;
   uint64 offset = 6;
   uint32 length = 7;
+  bool omit_zero_blocks = 8;
 }
 
 message ReadGuestRamResponse {
   bytes data = 1;
+  // Bit i omits the i-th 4096-byte block from data. A missing bit means
+  // the corresponding block must be present, including in older replies.
+  uint32 zero_blocks = 2;
 }
+
+message ReadCellTailRequest {
+  string site = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  bytes secret = 4;
+}
+message CellTailChunk {
+  Formats versions = 1;
+  MigrateFileRequest piece = 2;
+  bytes digest = 3;
+}
+message CheckCellHandoverRequest {
+  string site = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  uint64 token = 4;
+  bytes receiver = 5;
+}
+message CheckCellHandoverResponse {}
