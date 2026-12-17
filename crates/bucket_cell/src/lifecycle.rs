@@ -1082,8 +1082,9 @@ mod full_ops {
         // Taken as begun again, always: a pending fork may be tried again by its caller with the
         // same arguments ([`fork_version`]), whose create then finds its own head's bytes and takes
         // them for this write's (`bucket::create`), so that nothing else would say that a making
-        // before it may have referred (hotbed review 1461). Its cost, a HEAD in the parent's bucket
-        // of a fork referring here, is beside the checkpoint its finishing reads there.
+        // before it may have referred (hotbed review 1461). Its cost: a HEAD in the parent's bucket
+        // of a fork referring here, beside the checkpoint its finishing reads there unless its
+        // caller says it confirmed it ([`CheckpointHint::Confirmed`]; [`fork_version`] never does).
         let start = (Start::Create, true);
         fork_version_from(bucket, forking, inheriting, keys, checkpoint, start, None)
             .await
