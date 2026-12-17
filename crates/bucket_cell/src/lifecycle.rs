@@ -1079,7 +1079,8 @@ mod full_ops {
         };
         let head = Head::of(made, owner);
         let forking = (child, version, origin, head);
-        fork_version_from(bucket, forking, inheriting, keys, checkpoint, Start::Create, None)
+        let start = (Start::Create, false);
+        fork_version_from(bucket, forking, inheriting, keys, checkpoint, start, None)
             .await
             .map(drop)
     }
@@ -1205,6 +1206,11 @@ mod full_ops {
             // The read found, first; then, as each try after, a create, which finds the head there,
             // its own, as the last try left it.
             let start = found.take().map_or(Start::Create, Start::Found);
+            // Begun again: resumed, or a try after one that raced, whose create of the same head
+            // finds its bytes there and takes them for its own write's (`bucket::create`), so
+            // that only this says that a try before it may have referred (hotbed review 1460).
+            let again = raced > 0 || matches!(start, Start::Found(_));
+            let start = (start, again);
             let trying =
                 fork_version_from(bucket, forking, None, keys, checkpoint, start, live_token);
             match trying.await {
@@ -1372,7 +1378,8 @@ mod full_ops {
     /// [`fork_version_keyed_with`] of `head`, the child's head as created, given its keys by
     /// `inheriting` if any: returns the child's head as the fork left it. The child's head created
     /// from `start` ([`Start::Create`]), or gone on from as a read of it found it
-    /// ([`resume_fork`]).
+    /// ([`resume_fork`]); begun again if `start` says so, a making before it perhaps stopped
+    /// after referring ([`Referred`]).
     #[allow(clippy::too_many_arguments)]
     async fn fork_version_from(
         bucket: &impl Bucket,
@@ -1380,7 +1387,7 @@ mod full_ops {
         mut inheriting: Option<&mut crate::keys::Inheriting>,
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
-        start: Start<Read>,
+        (start, begun_again): (Start<Read>, bool),
         live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let owner = head.owner;
@@ -1436,8 +1443,9 @@ mod full_ops {
         }
         // A head found that refused the fork.
         let mut refused = None;
-        // The child's head found being made, ours: a making before this one's may have referred.
-        let mut again = false;
+        // Begun again, or the child's head found being made, ours: a making before this one's may
+        // have referred.
+        let mut again = begun_again;
         // The KEKs of the child's head as the fork leaves it: its own write's, or, resumed, an
         // earlier attempt's, made under another KEK of the pool's (board 14773).
         let mut left_keks = Vec::new();
@@ -1458,8 +1466,9 @@ mod full_ops {
             }
             Some(found) => {
                 left_keks.clone_from(&found.keks);
-                again = found.forking().is_some();
-                Ok(Step::Stop(again))
+                let forking = found.forking().is_some();
+                again |= forking;
+                Ok(Step::Stop(forking))
             }
         })
         .await;
