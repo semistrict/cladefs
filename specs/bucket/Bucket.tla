@@ -1414,8 +1414,12 @@ Crash(h) ==
           /\ wal' = [wal EXCEPT ![h] = [b \in Cells |-> IF lose THEN <<>>
                                                         ELSE SubSeq(@[b], 1, cut[b])]]
           /\ makings' = [makings EXCEPT ![h] = IF lose THEN {} ELSE @]
-          /\ proc' = [proc EXCEPT ![h] = IF ~lose /\ R("makingsKept") /\ LocalMaking(@) THEN @
-                                         ELSE None]
+          \* A local fork's protocol restarted from its first step, as its making record keeps
+          \* its plan alone: each step finds what it did before and goes on from it.
+          /\ proc' = [proc EXCEPT ![h] =
+                         IF lose \/ ~R("makingsKept") \/ ~LocalMaking(@) THEN None
+                         ELSE IF @.op = "restore" THEN [@ EXCEPT !.pc = "record"]
+                         ELSE @]
     /\ ses' = [ses EXCEPT ![h] = [b \in Cells |-> None]]
     /\ crashes' = crashes + 1
     /\ UNCHANGED <<bucketVars, tok, gc, truthVars, gen, takes, passes, places, mints>>
@@ -1459,7 +1463,9 @@ Forking(q) == [Record(IF R("forksPending") THEN "forking" ELSE "fork", q.og, q.o
 
 \* The restore q, to its child, begun on h: first the child's record, saying it is being made
 \* (forksPending), then its reference (forksRecordFirst), before it reads the head naming the
-\* version (forksReferFirst); without forksRecordFirst, the reference first.
+\* version (forksReferFirst); without forksRecordFirst, the reference first. A fork made on its
+\* host first ("localFork") creates its child's record in a step of its own ("record"), its call
+\* answered before (board 18522).
 Restoring(h, q) ==
     LET refers == R("forksReferFirst") /\ ForkRefs(q) # {}
         first == refers /\ ~R("forksRecordFirst")
@@ -1467,6 +1473,9 @@ Restoring(h, q) ==
              /\ refs' = refs \cup ForkRefs(q)
              /\ proc' = [proc EXCEPT ![h] = [q EXCEPT !.pc = "fork"]]
              /\ UNCHANGED head
+          ELSE IF q.lg > 0 THEN
+             /\ proc' = [proc EXCEPT ![h] = [q EXCEPT !.pc = "record"]]
+             /\ UNCHANGED <<head, refs>>
           ELSE
              /\ head' = [head EXCEPT ![q.b] = Forking(q)]
              /\ proc' = [proc EXCEPT ![h] = [q EXCEPT !.pc = IF refers THEN "refer" ELSE "check"]]
@@ -1527,6 +1536,22 @@ ProcStep(h) ==
                     THEN UNCHANGED head
                     ELSE Ended(h, b)
                  /\ Done(h)
+                 /\ UNCHANGED <<refs, makers, relocated>>
+            [] q.op = "restore" /\ q.pc = "record" ->
+                 \* A local fork's child's record, being made, created by its protocol after its
+                 \* writer opened (doc-33); found there its own, as a protocol a crash restarted
+                 \* finds what it created before (makingsKept), gone on from, being made still, or
+                 \* done, made; another's, or the ID removed, the protocol ends.
+                 /\ LET next == IF R("forksReferFirst") /\ ForkRefs(q) # {} THEN "refer"
+                                ELSE "check"
+                    IN IF head[b] = None /\ b \notin gone
+                       THEN /\ head' = [head EXCEPT ![b] = Forking(q)]
+                            /\ proc' = [proc EXCEPT ![h].pc = next]
+                       ELSE /\ IF head[b] # None /\ ~Deleted(head[b]) /\ head[b].holder = q.lg
+                                  /\ head[b].kind = "forking"
+                               THEN proc' = [proc EXCEPT ![h].pc = next]
+                               ELSE Done(h)
+                            /\ UNCHANGED head
                  /\ UNCHANGED <<refs, makers, relocated>>
             [] q.op = "restore" /\ q.pc = "refer" ->
                  \* Its reference, its head made (forksRecordFirst), before the version's read.
@@ -1940,9 +1965,14 @@ NoAckedLost ==
 \* record left being made has its protocol under way on some host, which ends it, made or given up.
 MakingsKept ==
     "disk" \notin Can =>
-        /\ \A c \in Cells, h \in Hosts :
-              (<<"made", c, h>> \in makers[c] /\ head[c] = None /\ c \notin gone)
-                  => (ses[h][c] # None \/ \E k \in makings[h] : k.b = c)
+        \* A cell some writer took (a cell made on its host, a local fork's child, its call answered
+        \* at once) and with no record yet.
+        /\ \A c \in Cells :
+              (taken[c] # -1 /\ head[c] = None /\ c \notin gone)
+                  => \E h \in Hosts :
+                        \/ ses[h][c] # None
+                        \/ \E k \in makings[h] : k.b = c
+                        \/ proc[h] # None /\ proc[h].b = c
         /\ \A c \in Cells :
               (head[c] # None /\ ~Deleted(head[c]) /\ head[c].kind = "forking"
                   /\ head[c].holder # 0)

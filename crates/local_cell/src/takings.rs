@@ -528,8 +528,10 @@ impl Takings {
         let Some(made) = unborn.making.peek().cloned() else { return };
         // Its making failed or not: a fork given up has its head ended, which the daemon's upload
         // finds, and a head made whose token's raise failed is the daemon's to upload to, or to
-        // find another's (hotbed review 704 #4369).
-        let unuploaded = unborn.unuploaded.load(Ordering::Acquire);
+        // find another's (hotbed review 704 #4369). Not of a making left to the next boot, nor of
+        // a cell found another's (`making_leaves_upload`, hotbed review 1380 #6184, #6185).
+        let unuploaded = unborn.unuploaded.load(Ordering::Acquire)
+            && made.as_ref().err().is_none_or(crate::upload::making_leaves_upload);
         match made {
             Ok(held) => {
                 let desired_val = unborn.token.load(Ordering::Acquire);

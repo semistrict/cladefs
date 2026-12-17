@@ -34,9 +34,12 @@ pub const MAKING: &str = "making";
 /// The frozen family of making records.
 pub const FORMAT: formats::Format = formats::Format::new("unborn making", 1, 1);
 
-/// The most a making record is read of (64 KiB): its host's own disk's bytes, read back untrusted
-/// all the same, never decoded past it.
-pub const MAX_BYTES: usize = 64 << 10;
+/// The most a making record holds (1 MiB): its host's own disk's bytes, read back untrusted all
+/// the same, never decoded past it; and refused as written past it, a making that can't be kept
+/// never told made (hotbed review 1380 #6188). Its head, in hexadecimal, carries the keys its cell
+/// inherits, one more of each fork down a chain of forks: past a thousand generations' (about 64
+/// bytes each, wrapped, twice that in hexadecimal) before it is reached.
+pub const MAX_BYTES: usize = 1 << 20;
 
 /// An unborn cell's making, as its next boot resumes it (the module's docs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,6 +93,8 @@ impl MakingRecord {
             fork,
             unknown: serde_json::Map::new(),
         };
+        let len = record.encode().len();
+        ensure!(len <= MAX_BYTES, "cell {cell}'s making record of {len} bytes, past its bound");
         record.checked()
     }
 
@@ -131,10 +136,16 @@ impl MakingRecord {
             (Some(fork), Some(origin)) => {
                 ensure!(origin == fork.origin, "cell {cell}'s making record: another origin");
                 ensure!(origin.parent != cell, "cell {cell}'s making record: a fork of itself");
-                let forking = head.forking();
+                // Being made, of its version, as its making creates it; a clone only where the
+                // rule that has it so is off (`forks_pending`): a head made already is no making's
+                // plan, which its protocol would refuse (hotbed review 1380 #6190).
+                let planned = match bucket_cell::rules().forks_pending {
+                    true => head.forking() == Some(fork.version),
+                    false => head.forking().is_none(),
+                };
                 ensure!(
-                    forking.is_none_or(|version| version == fork.version),
-                    "cell {cell}'s making record: a head forking another version"
+                    planned,
+                    "cell {cell}'s making record: a head no fork of another version plans"
                 );
             }
             _ => return Err(anyhow!("cell {cell}'s making record: its head not of its making")),
@@ -359,6 +370,10 @@ mod tests {
         refused(with(root.clone(), &["head"], serde_json::json!([1, 2])), "");
         refused(with(fork.clone(), &["fork", "origin", "at"], 13.into()), "another origin");
         refused(with(fork.clone(), &["fork", "version"], 0x98.into()), "another version");
+        let clone = planned(Made::Clone(ORIGIN));
+        let bytes = bucket_cell::head::planned_encode(&clone, CURRENT_STORAGE).unwrap();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        refused(with(fork.clone(), &["head"], serde_json::json!(hex)), "another version");
         let mut no_fork = fork.clone();
         no_fork.as_object_mut().unwrap().remove("fork");
         refused(no_fork, "not of its making");

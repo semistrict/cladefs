@@ -3749,7 +3749,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // drain waits for them: this uploader stops (hotbed review 712 #4413). Not of
                     // a making left to the next boot (board 18522), which hands them over then.
                     if let Some(host) = &self.host
-                        && !making_deferred(&err)
+                        && making_leaves_upload(&err)
                         && self.cell().wal_bytes().map_or(true, |bytes| bytes > 0)
                     {
                         host.takings.tell_unuploaded(self.cell().description().cell);
@@ -5689,6 +5689,16 @@ impl Publishing {
         }
     }
 
+    /// Of a making a boot resumed at the placement token `token` (board 18522): its head perhaps
+    /// created, and published, before its host's daemon stopped, so that a `PlaceCell` waits for
+    /// it ([`crate::takings::Takings::place_sync_step`]), none folded into a publish nor taken for
+    /// one at its planning's token, as of a making its host planned (hotbed review 1380 #6183).
+    fn resumed(token: u64) -> Self {
+        let resumed = Self { initial_token: 0, ..Self::at(token) };
+        resumed.published.store(true, std::sync::atomic::Ordering::SeqCst);
+        resumed
+    }
+
     /// The plan of the unborn cell `key` names, its head planned as `head`, published so, raised
     /// by `raiser` once made, holding `parent_hold`: what an opening adopting it opens on none yet,
     /// nor any deletion told.
@@ -5776,6 +5786,16 @@ pub(crate) fn making_deferred(err: &Failure) -> bool {
     matches!(err, Failure::Bucket(bucket_cell::Error::Raced))
 }
 
+/// cladefs: whether a making that ended with `err` leaves its cell's commits for the host's daemon
+/// to upload ([`crate::takings::Takings::on_unuploaded`]): not one left to the next boot, which
+/// tells it then, nor one whose cell is another's (its head another's claim, its ID another
+/// cell's, a later placement's), which an upload would take, fencing that writer (hotbed review
+/// 1380 #6184, #6185).
+pub(crate) fn making_leaves_upload(err: &Failure) -> bool {
+    use bucket_cell::Error::{Fenced, IdTaken, Stale};
+    !making_deferred(err) && !matches!(err, Failure::Bucket(Fenced | IdTaken(_) | Stale))
+}
+
 /// cladefs: the head `planned` of `cell` as its making finds it, created already, its create's
 /// answer lost or its making resumed (board 18522): held, if still the claim it was planned with;
 /// [`bucket_cell::Error::Deleted`] if deleted; [`bucket_cell::Error::Fenced`] if another's, taken
@@ -5801,6 +5821,10 @@ async fn made_before<B: bucket_cell::Bucket>(
 
 /// cladefs: the making of a root cell made here, `cell`, its head planned as `head` (board 16305):
 /// its head created, at the token `publishing` says, then its making record removed (`ended`).
+/// Found created already, the making's own if of its claim, ended without it if another's or
+/// deleted ([`made_before`]). What may pass (a bucket refusing for a while, a KMS out of reach)
+/// tried again, never taken for its end: its record is the cell's only plan (board 18522), and a
+/// making its host stops meanwhile is left to the next boot ([`making_deferred`]).
 fn root_making<B: bucket_cell::Bucket + 'static>(
     bucket: Arc<B>,
     cell: CellId,
@@ -5817,17 +5841,74 @@ fn root_making<B: bucket_cell::Bucket + 'static>(
         publishing.published.store(true, std::sync::atomic::Ordering::SeqCst);
         let token = publishing.token.load(std::sync::atomic::Ordering::SeqCst);
         let head = Head { token: token.max(head.token), ..head };
-        let created = match lifecycle::create_taken(&*bucket, cell, head.clone()).await {
-            // Created before: its answer lost, or its making resumed after its host's daemon
-            // stopped (board 18522).
-            Err(bucket_cell::Error::IdTaken(_)) => made_before(&bucket, cell, &head).await,
-            created => created,
+        let mut tries = 0u32;
+        let created = loop {
+            let created = match lifecycle::create_taken(&*bucket, cell, head.clone()).await {
+                // Created before: its answer lost, or its making resumed after its host's daemon
+                // stopped (board 18522).
+                Err(bucket_cell::Error::IdTaken(_)) => made_before(&bucket, cell, &head).await,
+                created => created,
+            };
+            match created {
+                Ok(held) => break Ok(held),
+                // Another's, or deleted: its making ended without it.
+                Err(err @ (bucket_cell::Error::Fenced | bucket_cell::Error::Deleted)) => {
+                    break Err(err);
+                }
+                Err(err) => {
+                    tries = tries.saturating_add(1);
+                    log::warn!("cladefs: making cell {cell}'s head: {err}; tried again");
+                    if let Err(stopped) = bucket_cell::states::wait_out_take(&*bucket, tries).await
+                    {
+                        // Its host stops: left to its next boot, its record kept.
+                        return Err(stopped.into());
+                    }
+                }
+            }
         };
         // Made, or ended without it: never made again, nor resumed.
         ended.ended().await;
         Ok(publishing.made(&bucket, cell, created?).await)
     }
     .boxed()
+}
+
+/// cladefs: how a local fork's protocol ended with `err`, its fork of `origin`'s version: what its
+/// maker does of it (board 18522).
+enum ForkEnd {
+    /// Its version refused (dropped, its cell deleted or shredded, another tenant's not shared),
+    /// or its child deleted: the child given up.
+    Refused,
+    /// Its child's ID another cell's, or its head another's claim: ended without it, nothing of it
+    /// given up, as what is there is not its.
+    Moot,
+    /// Its host stops ([`making_deferred`]): left to its next boot.
+    Deferred,
+    /// What may pass, a KMS or a bucket out of reach for a while, a read that failed: tried again,
+    /// never taken for a refusal, as the child, told made, is given up for good.
+    Again,
+}
+
+impl ForkEnd {
+    async fn of<B: bucket_cell::Bucket>(
+        bucket: &Arc<B>,
+        origin: bucket_cell::layout::Origin,
+        err: &bucket_cell::Error,
+    ) -> Self {
+        use bucket_cell::Error;
+        match err {
+            Error::Raced => Self::Deferred,
+            Error::Deleted | Error::NoCell | Error::NotShared(_) => Self::Refused,
+            Error::Fenced | Error::IdTaken(_) => Self::Moot,
+            // A shredded parent says so as a KMS's refusal would (`keys::shredded`): its head
+            // read again tells the two apart; a read failing, another try.
+            Error::Kms(_) => match head::get(&**bucket, origin.parent).await {
+                Ok(Some(parent)) if parent.shredded => Self::Refused,
+                _ => Self::Again,
+            },
+            _ => Self::Again,
+        }
+    }
 }
 
 /// cladefs: the keys a local fork's protocol authenticates its version's checkpoint under: its
@@ -5895,26 +5976,45 @@ fn fork_making<B: bucket_cell::Bucket + 'static>(
             ForkHint::Ensure => lifecycle::CheckpointHint::Ensure,
         };
         let live = (&*publishing.published, &*publishing.token);
-        let forked = lifecycle::fork_claimed_with_token(
-            &*bucket,
-            (cell, version, origin),
-            head.clone(),
-            parents,
-            hint,
-            Some(live),
-            Some(deleted),
-        )
-        .await;
-        match &forked {
+        let mut tries = 0u32;
+        let (forked, end) = loop {
+            let forked = lifecycle::fork_claimed_with_token(
+                &*bucket,
+                (cell, version, origin),
+                head.clone(),
+                parents,
+                hint,
+                Some(live),
+                Some(deleted.clone()),
+            )
+            .await;
+            let end = match &forked {
+                Ok(_) => None,
+                Err(err) => Some(ForkEnd::of(&bucket, origin, err).await),
+            };
+            if let Some(ForkEnd::Again) = end {
+                tries = tries.saturating_add(1);
+                if let Err(err) = &forked {
+                    log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}; again");
+                }
+                match bucket_cell::states::wait_out_take(&*bucket, tries).await {
+                    Ok(()) => continue,
+                    // Its host stops: left to its next boot.
+                    Err(stopped) => break (Err(stopped), Some(ForkEnd::Deferred)),
+                }
+            }
+            break (forked, end);
+        };
+        match end {
             // Left to the host's next boot: its scratch version, if a live fork's, kept as its
             // parent names it, dropped by none, for the fork resumed to find (board 18677).
-            Err(bucket_cell::Error::Raced) => {
+            Some(ForkEnd::Deferred) => {
                 if let Some(release) = release {
                     release.discard_uncommitted();
                 }
                 log::info!(
                     "cladefs: forking version {version:x} to cell {cell}: its host stops, its \
-                     parent's take mid-way; left to its next boot"
+                     making left to its next boot"
                 );
                 return Err(bucket_cell::Error::Raced.into());
             }
@@ -5924,6 +6024,12 @@ fn fork_making<B: bucket_cell::Bucket + 'static>(
             _ => drop(release),
         }
         match forked {
+            // Another's: ended without it, nothing given up (board 18522).
+            Err(err) if matches!(end, Some(ForkEnd::Moot)) => {
+                log::warn!("cladefs: forking version {version:x} to cell {cell}: {err}; not its");
+                ended.ended().await;
+                Err(err.into())
+            }
             Ok(held) => {
                 if let Some(made) = made {
                     made();
@@ -6055,12 +6161,13 @@ pub async fn resume_making_on<D: Dir>(
     };
     let Some(record) = read.map_err(failed)? else { return Ok(false) };
     let (url, token) = (recovering.bucket().map(str::to_owned), recovering.token());
+    let unuploaded = recovering.has_wal();
     // Its claim on the directory let go of: the openings that wait for the making take it.
     drop(recovering);
     let handle = runtime.handle.clone();
     let spawn: Spawn = Arc::new(move |task| drop(handle.spawn(task)));
     let kms = runtime.keys.kms.clone();
-    resume_making(&host, (dir, record), (bucket, url), kms, spawn, token)?;
+    resume_making(&host, (dir, record), (bucket, url), kms, spawn, (token, unuploaded))?;
     Ok(true)
 }
 
@@ -6078,7 +6185,7 @@ fn resume_making<D: Dir, B: bucket_cell::Bucket + 'static>(
     (bucket, url): (Arc<B>, Option<String>),
     kms: Arc<keys::CachingKms>,
     spawn: Spawn,
-    token: Option<u64>,
+    (token, unuploaded): (Option<u64>, bool),
 ) -> Result<(), Failure> {
     let cell = record.cell;
     if host.takings.unborn(cell, url.as_deref()) {
@@ -6089,7 +6196,7 @@ fn resume_making<D: Dir, B: bucket_cell::Bucket + 'static>(
     })?;
     let placement = token.unwrap_or(0).max(head.token);
     let head = Head { token: placement, ..head };
-    let publishing = Publishing::at(placement);
+    let publishing = Publishing::resumed(placement);
     let ended = Ended::of(cell, dir);
     let raiser = make_raiser(
         Some(Arc::clone(host)),
@@ -6119,9 +6226,9 @@ fn resume_making<D: Dir, B: bucket_cell::Bucket + 'static>(
     };
     log::info!("cladefs: cell {cell}'s making, left as its host's daemon stopped, resumed");
     let (unborn, begin) = plan_unborn(Some(Arc::clone(host)), spawn, planned, making);
-    // Its commits, any its log holds, uploaded once it is made: the daemon told, as of a making
+    // Its commits, if its log holds any, uploaded once it is made: the daemon told, as of a making
     // done with no opening of it here.
-    host.takings.leave(unborn, true);
+    host.takings.leave(unborn, unuploaded);
     begin();
     Ok(())
 }
