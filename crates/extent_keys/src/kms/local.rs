@@ -707,59 +707,56 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
 
-        fn edge_tenant() -> impl Strategy<Value = u64> {
-            prop_oneof![
-                1 => Just(0u64),
-                1 => Just(1u64),
-                1 => Just(u64::MAX - 1),
-                1 => Just(u64::MAX),
-                4 => any::<u64>(),
-            ]
-        }
+        /// `LocalKms` wrap/unwrap roundtrips across edge-weighted tenant IDs and pre-rotated
+        /// versions, rejects cross-tenant unwrapping, and rejects any single-bit tamper,
+        /// truncation, or extension across the entire wrapped envelope without issuing per-case
+        /// filesystem syncs (so nightly `PROPTEST_CASES=16384` runs in milliseconds).
+        #[test]
+        fn local_kms_wrap_unwrap_binding_and_tamper_rejection() {
+            const TENANTS: [u64; 6] = [0, 1, 2, 1 << 40, u64::MAX - 1, u64::MAX];
+            let (_dir, kms) = kms();
+            let mut active_versions = [1u32; 6];
+            let mut prior_wrapped: Vec<(u64, u32, [u8; KEY_LEN], Wrapped)> = Vec::new();
+            for (idx, &tenant) in TENANTS.iter().enumerate() {
+                kms.create(tenant).unwrap();
+                let rotations = (idx % 3) as u32;
+                for step in 0..rotations {
+                    let seed = [((idx * 17 + step as usize) & 0xff) as u8; KEY_LEN];
+                    let w = kms.wrap_now(tenant, &Secret::from_bytes(&seed)).unwrap();
+                    prior_wrapped.push((tenant, 1 + step, seed, w));
+                    active_versions[idx] = kms.rotate(tenant).unwrap();
+                }
+            }
+            // Every key wrapped before a rotation remains readable under its original KEK version.
+            for (tenant, ver, seed, wrapped) in &prior_wrapped {
+                assert_eq!(
+                    LocalKms::kek_of(wrapped),
+                    Ok(KekVersion { tenant: *tenant, version: *ver })
+                );
+                assert_eq!(kms.unwrap_now(*tenant, wrapped).unwrap().expose(), seed);
+            }
 
-        proptest! {
-            /// `LocalKms` wrap/unwrap roundtrips across edge-weighted tenant IDs and rotations,
-            /// rejects cross-tenant unwrapping, and rejects any single-bit tamper across the
-            /// entire wrapped envelope (header magic, format, tenant, version, or ciphertext).
-            #[test]
-            fn local_kms_wrap_unwrap_binding_and_tamper_rejection(
-                tenant in edge_tenant(),
-                raw_other_tenant in edge_tenant(),
+            proptest!(|(
+                tenant_idx in 0usize..TENANTS.len(),
+                other_offset in 1usize..TENANTS.len(),
                 dek_bytes in any::<[u8; KEY_LEN]>(),
-                rotations in 0u32..=2,
                 flip_pos in 0usize..LOCAL_WRAPPED_LEN,
                 flip_bit in 0u8..8,
                 truncate_to in 0usize..LOCAL_WRAPPED_LEN,
-            ) {
-                let other_tenant =
-                    if raw_other_tenant == tenant { tenant ^ 1 } else { raw_other_tenant };
-                let (_dir, kms) = kms();
-                kms.create(tenant).unwrap();
-                kms.create(other_tenant).unwrap();
-                for _ in 0..rotations {
-                    kms.rotate(tenant).unwrap();
-                }
+            )| {
+                let tenant = TENANTS[tenant_idx];
+                let expected_ver = active_versions[tenant_idx];
+                let other_tenant = TENANTS[(tenant_idx + other_offset) % TENANTS.len()];
 
                 let dek = Secret::from_bytes(&dek_bytes);
                 let wrapped = kms.wrap_now(tenant, &dek).unwrap();
                 prop_assert_eq!(wrapped.0.len(), LOCAL_WRAPPED_LEN);
                 prop_assert_eq!(
                     LocalKms::kek_of(&wrapped),
-                    Ok(KekVersion { tenant, version: 1 + rotations })
+                    Ok(KekVersion { tenant, version: expected_ver })
                 );
                 let unwrapped = kms.unwrap_now(tenant, &wrapped).unwrap();
                 prop_assert_eq!(unwrapped.expose(), &dek_bytes);
-
-                // Rotating again keeps previously wrapped keys readable while advancing version.
-                let next_ver = kms.rotate(tenant).unwrap();
-                prop_assert_eq!(next_ver, 2 + rotations);
-                let unwrapped_after = kms.unwrap_now(tenant, &wrapped).unwrap();
-                prop_assert_eq!(unwrapped_after.expose(), &dek_bytes);
-                let newer = kms.wrap_now(tenant, &dek).unwrap();
-                prop_assert_eq!(
-                    LocalKms::kek_of(&newer),
-                    Ok(KekVersion { tenant, version: next_ver })
-                );
 
                 // Wrong tenant is always rejected.
                 let wrong_tenant_res = kms.unwrap_now(other_tenant, &wrapped);
@@ -795,7 +792,7 @@ mod tests {
                     "expected Unauthentic for extended envelope, got {:?}",
                     long_res
                 );
-            }
+            });
         }
     }
 }

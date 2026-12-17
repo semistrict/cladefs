@@ -127,14 +127,17 @@ mod tests {
             (z ^ (z >> 31)) % n
         }
 
+        const HOLE_BLOCK: usize = 4096;
+
         fn edge_offset() -> impl Strategy<Value = usize> {
             prop_oneof![
                 1 => Just(0usize),
                 1 => Just(1usize),
                 1 => (SECTOR - 1)..=(SECTOR + 1),
                 1 => (2 * SECTOR - 1)..=(2 * SECTOR + 1),
-                1 => 4095usize..=4097,
-                3 => 0usize..=6144,
+                1 => (HOLE_BLOCK - 1)..=(HOLE_BLOCK + 1),
+                1 => (2 * HOLE_BLOCK - 1)..=(2 * HOLE_BLOCK + 1),
+                3 => 0usize..=(3 * HOLE_BLOCK),
             ]
         }
 
@@ -144,7 +147,20 @@ mod tests {
                 1 => Just(1usize),
                 1 => (SECTOR - 1)..=(SECTOR + 1),
                 1 => (2 * SECTOR - 1)..=(2 * SECTOR + 1),
+                1 => Just(HOLE_BLOCK),
+                1 => Just(2 * HOLE_BLOCK),
                 3 => 0usize..=2048,
+            ]
+        }
+
+        fn edge_punch_len() -> impl Strategy<Value = usize> {
+            prop_oneof![
+                1 => Just(0usize),
+                1 => Just(1usize),
+                1 => (HOLE_BLOCK - 1)..=(HOLE_BLOCK + 1),
+                1 => (2 * HOLE_BLOCK - 1)..=(2 * HOLE_BLOCK + 1),
+                2 => HOLE_BLOCK..=(2 * HOLE_BLOCK),
+                1 => 0usize..=2048,
             ]
         }
 
@@ -234,18 +250,24 @@ mod tests {
                     }
                 }
 
-                // Content-independent determinism: flipping all initial and written bytes consumes
-                // the exact same PRNG draws and produces the exact same file length.
-                let mut alt_data: Vec<u8> = initial.iter().map(|b| !b).collect();
-                let alt_written: Vec<u8> = written.iter().map(|b| !b).collect();
-                let mut alt_state = seed;
-                let mut alt_draws = 0u64;
-                write(&mut alt_data, at, &alt_written, corrupting, &mut |n| {
-                    alt_draws += 1;
-                    splitmix64(&mut alt_state, n)
-                });
-                prop_assert_eq!(alt_draws, draws);
-                prop_assert_eq!(alt_data.len(), data.len());
+                // Content-independent determinism: keeping `initial` fixed, an identical overwrite
+                // and a guaranteed-differing overwrite must consume the exact same PRNG draws and
+                // produce the exact same file length (including partial/unaligned sectors).
+                let same_written: Vec<u8> = (0..written.len())
+                    .map(|k| initial.get(at + k).copied().unwrap_or(0))
+                    .collect();
+                let diff_written: Vec<u8> = same_written.iter().map(|b| !b).collect();
+                for candidate in [&same_written, &diff_written] {
+                    let mut alt_data = initial.clone();
+                    let mut alt_state = seed;
+                    let mut alt_draws = 0u64;
+                    write(&mut alt_data, at, candidate, corrupting, &mut |n| {
+                        alt_draws += 1;
+                        splitmix64(&mut alt_state, n)
+                    });
+                    prop_assert_eq!(alt_draws, draws);
+                    prop_assert_eq!(alt_data.len(), data.len());
+                }
             }
         }
 
@@ -276,7 +298,7 @@ mod tests {
                     }),
                 2 => (0usize..FILES.len(), edge_offset())
                     .prop_map(|(file, len)| FsOp::Truncate { file, len }),
-                2 => (0usize..FILES.len(), edge_offset(), edge_write_len())
+                2 => (0usize..FILES.len(), edge_offset(), edge_punch_len())
                     .prop_map(|(file, offset, len)| FsOp::Punch { file, offset, len }),
                 3 => (0usize..FILES.len(), 0usize..FILES.len(), any::<u64>(), any::<bool>())
                     .prop_map(|(from, to, probe_seed, probe_corrupt)| FsOp::Rename {
@@ -299,6 +321,8 @@ mod tests {
         #[derive(Clone, Default)]
         struct FileTrack {
             durable: Vec<u8>,
+            durable_allocated: u64,
+            durable_ranges: Vec<std::ops::Range<u64>>,
             unsynced_writes: Vec<(usize, Vec<u8>)>,
             unsynced_set_lens: Vec<usize>,
         }
@@ -306,6 +330,10 @@ mod tests {
         impl FileTrack {
             fn is_clean(&self) -> bool {
                 self.unsynced_writes.is_empty() && self.unsynced_set_lens.is_empty()
+            }
+
+            fn min_possible_len(&self) -> usize {
+                self.unsynced_set_lens.iter().copied().fold(self.durable.len(), usize::min)
             }
 
             fn max_possible_len(&self) -> usize {
@@ -319,8 +347,11 @@ mod tests {
                 max_len
             }
 
-            fn sync(&mut self, current: &[u8]) {
+            fn sync(&mut self, fs: &Fs, inode: u64) {
+                let current = fs.data(inode).unwrap();
                 self.durable = current.to_vec();
+                self.durable_allocated = fs.stat(inode).unwrap().allocated;
+                self.durable_ranges = fs.data_ranges(inode, self.durable.len() as u64).unwrap();
                 self.unsynced_writes.clear();
                 self.unsynced_set_lens.clear();
             }
@@ -351,6 +382,18 @@ mod tests {
                             data,
                             track.durable.as_slice(),
                             "synced file {:?} corrupted after crash",
+                            name
+                        );
+                        prop_assert_eq!(
+                            crashed.stat(inode).unwrap().allocated,
+                            track.durable_allocated,
+                            "synced file {:?} allocated bytes changed after crash",
+                            name
+                        );
+                        prop_assert_eq!(
+                            crashed.data_ranges(inode, data.len() as u64).unwrap(),
+                            track.durable_ranges,
+                            "synced file {:?} data_ranges changed after crash",
                             name
                         );
                     }
@@ -385,6 +428,13 @@ mod tests {
                 }
 
                 if let Some(track) = files.get(&stat.inode) {
+                    prop_assert!(
+                        data.len() >= track.min_possible_len(),
+                        "crashed len {} below min possible {} for {:?}",
+                        data.len(),
+                        track.min_possible_len(),
+                        path
+                    );
                     prop_assert!(
                         data.len() <= track.max_possible_len(),
                         "crashed len {} exceeds max possible {} for {:?}",
@@ -485,6 +535,24 @@ mod tests {
                                 let end = offset.saturating_add(len).min(cur_len);
                                 fs.punch(inode, offset as u64, len as u64).unwrap();
                                 if offset < end {
+                                    // Any full HOLE_BLOCK inside [offset, end) must be reported as
+                                    // a hole (absent from `data_ranges`).
+                                    let first_block = (offset as u64).div_ceil(HOLE_BLOCK as u64);
+                                    let last_block = (end as u64) / (HOLE_BLOCK as u64);
+                                    let ranges = fs.data_ranges(inode, cur_len as u64).unwrap();
+                                    for blk in first_block..last_block {
+                                        let blk_start = blk * HOLE_BLOCK as u64;
+                                        let blk_end = blk_start + HOLE_BLOCK as u64;
+                                        prop_assert!(
+                                            ranges
+                                                .iter()
+                                                .all(|r| r.end <= blk_start || r.start >= blk_end),
+                                            "punched block [{}..{}) still in data_ranges {:?}",
+                                            blk_start,
+                                            blk_end,
+                                            ranges
+                                        );
+                                    }
                                     files
                                         .get_mut(&inode)
                                         .unwrap()
@@ -569,8 +637,7 @@ mod tests {
                             let path = Path::new(FILES[file]);
                             if let Ok(inode) = fs.lookup(path) {
                                 fs.sync(inode).unwrap();
-                                let data = fs.data(inode).unwrap();
-                                files.get_mut(&inode).unwrap().sync(data);
+                                files.get_mut(&inode).unwrap().sync(&fs, inode);
                             }
                         }
                         FsOp::SyncDir => {
@@ -585,8 +652,7 @@ mod tests {
                             for (name, stat) in fs.list(Path::new("")).unwrap() {
                                 if !stat.dir {
                                     fs.sync(stat.inode).unwrap();
-                                    let data = fs.data(stat.inode).unwrap();
-                                    files.get_mut(&stat.inode).unwrap().sync(data);
+                                    files.get_mut(&stat.inode).unwrap().sync(&fs, stat.inode);
                                 }
                                 let _ = name;
                             }
