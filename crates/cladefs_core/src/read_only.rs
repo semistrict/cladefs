@@ -17,13 +17,14 @@
 //! refresh observes that the pin was reaped, so reads never observe reclaimed segments.
 
 use crate::cache::{CachedExtent, CachedIn};
-use crate::dax::{Dax, DaxWindow, SecondStage, Source, WindowChangeKind, WindowChanges};
+use crate::dax::{Dax, DaxWindow, SecondStage, Source, WindowChangeKind};
 use crate::error::{Errno, Error, Result};
-use crate::halt::{CellMutex, Halt};
+use crate::halt::Halt;
 use crate::memory::{VolatileSliceMut, scatter};
 use crate::open_cell::{ExtentInfo, MappingContents, PreparedDax, WindowMapping};
 use crate::pages::{Arena, ArenaId};
 use crate::stats::{self, Counter};
+use crate::window_slot::WindowSlot;
 use bucket_cell::Bucket as _;
 use bucket_cell::cell::Kind;
 use bucket_cell::keys::{CellKeys, Ring, RingHold};
@@ -44,6 +45,16 @@ type Monotonic = std::time::Instant;
 
 /// Maximum open retry attempts when the cell head advances or is mid-take during open.
 const MAX_OPEN_RETRIES: usize = 8;
+
+/// Waits before the open's retry after `attempt` found its cell's take mid-way, as a trusted read
+/// does ([`bucket_cell::states::wait_out_take`]): `ESTALE`, the open's answer once its retries are
+/// spent, at once if its host stops first (board 18482).
+async fn retry_after_take(bucket: &impl bucket_cell::Bucket, attempt: usize) -> Result<(), Error> {
+    match bucket_cell::states::wait_out_take(bucket, attempt as u32 + 1).await {
+        Ok(()) => Ok(()),
+        Err(_stopped) => Err(Errno::ESTALE.into()),
+    }
+}
 
 /// Retry interval when a background pin refresh hits a transient bucket error.
 const TRANSIENT_REFRESH_RETRY: Duration = Duration::from_secs(5);
@@ -425,8 +436,7 @@ impl VersionReader {
             fetcher,
             _keys: keys,
             pin: None,
-            dax: CellMutex::new("version dax", None),
-            changes: CellMutex::new("version window changes", WindowChanges::default()),
+            window: WindowSlot::version(),
             halt,
         };
         reader.check_live()?;
@@ -470,8 +480,7 @@ impl VersionReader {
             fetcher: Arc::clone(&self.reader.fetcher),
             _keys: keys,
             pin: None,
-            dax: CellMutex::new("version dax", None),
-            changes: CellMutex::new("version window changes", WindowChanges::default()),
+            window: WindowSlot::version(),
             halt,
         })
     }
@@ -681,8 +690,7 @@ pub struct ReadOnlyCell {
     fetcher: Arc<crate::bucket::HostFetcher>,
     _keys: RingHold,
     pin: Option<PinKeeper>,
-    dax: CellMutex<Option<Dax>>,
-    changes: CellMutex<WindowChanges>,
+    window: WindowSlot,
     halt: Halt,
 }
 
@@ -717,7 +725,7 @@ impl ReadOnlyCell {
                 Ok(read) => read,
                 Err(bucket_cell::Error::Raced) => {
                     if attempt + 1 < MAX_OPEN_RETRIES {
-                        bucket.pause(attempt as u32 + 1).await;
+                        retry_after_take(&*bucket, attempt).await?;
                     }
                     continue;
                 }
@@ -737,7 +745,7 @@ impl ReadOnlyCell {
             }
             if found.mid_take() {
                 if attempt + 1 < MAX_OPEN_RETRIES {
-                    bucket.pause(attempt as u32 + 1).await;
+                    retry_after_take(&*bucket, attempt).await?;
                 }
                 continue;
             }
@@ -798,7 +806,7 @@ impl ReadOnlyCell {
                         // Preserve the open error. An unreleased pin expires with its lease.
                         let _ = pin.release(&*bucket).await;
                         if attempt + 1 < MAX_OPEN_RETRIES {
-                            bucket.pause(attempt as u32 + 1).await;
+                            retry_after_take(&*bucket, attempt).await?;
                         }
                         continue;
                     }
@@ -912,8 +920,7 @@ impl ReadOnlyCell {
                 fetcher,
                 _keys: keys_hold,
                 pin: pin_keeper,
-                dax: CellMutex::new("readonly dax", None),
-                changes: CellMutex::new("readonly window changes", WindowChanges::default()),
+                window: WindowSlot::read_only(),
                 halt,
             });
         }
@@ -1058,38 +1065,15 @@ impl ReadOnlyCell {
         second_stage: Arc<dyn SecondStage>,
     ) -> Result<(PreparedDax, DaxWindow), Error> {
         self.check_live()?;
-        let dax = self.dax.lock(&self.halt)?;
-        if dax.is_some() {
-            return Err(Errno::EEXIST.into());
-        }
-        drop(dax);
-        let (new, window) = Dax::new_on(&self.host, self.arena_id(), size, Some(second_stage))?;
-        Ok((PreparedDax(new), window))
+        self.window.prepare(&self.halt, || {
+            Dax::new_on(&self.host, self.arena_id(), size, Some(second_stage))
+        })
     }
 
     /// Installs a read-only DAX window previously prepared by [`Self::prepare_dax_window`].
     pub fn install_prepared_dax(&self, prepared: PreparedDax) -> Result<(), Error> {
         self.check_live()?;
-        let mut dax = self.dax.lock(&self.halt)?;
-        if dax.is_some() {
-            return Err(Errno::EEXIST.into());
-        }
-        *dax = Some(prepared.0);
-        Ok(())
-    }
-
-    fn dax_range_checked(&self, window_offset: u64, len: u64) -> Result<()> {
-        let unit = crate::dax::map_unit();
-        let end = window_offset.checked_add(len).ok_or(Errno::EINVAL)?;
-        if !window_offset.is_multiple_of(unit) || !len.is_multiple_of(unit) {
-            return Err(Errno::EINVAL);
-        }
-        let dax = self.dax.lock(&self.halt)?;
-        let size = dax.as_ref().ok_or(Errno::ENOSYS)?.size();
-        if end > size {
-            return Err(Errno::EINVAL);
-        }
-        Ok(())
+        self.window.install(&self.halt, prepared)
     }
 
     async fn resolve_mapping(
@@ -1128,10 +1112,10 @@ impl ReadOnlyCell {
     ) -> Result<()> {
         let start = std::time::Instant::now();
         let mapped = async {
-            self.dax_range_checked(window_offset, len)?;
+            self.window.check_range(&self.halt, window_offset, len)?;
             let (cached, within) = self.resolve_mapping(extent, offset, len).await?;
             self.check_live()?;
-            let mut dax = self.dax.lock(&self.halt)?;
+            let mut dax = self.window.dax.lock(&self.halt)?;
             let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
             if within > 0 {
                 let cached = cached.current();
@@ -1151,7 +1135,7 @@ impl ReadOnlyCell {
         stats::count_since(Counter::Maps, Counter::MapNs, start);
         let result = mapped.as_ref().map(|_| ()).map_err(|errno| *errno);
         let change = WindowChangeKind::Map { extent, offset, result };
-        self.changes.lock(&self.halt)?.record(window_offset, len, change);
+        self.window.changes.lock(&self.halt)?.record(window_offset, len, change);
         mapped
     }
 
@@ -1171,7 +1155,9 @@ impl ReadOnlyCell {
         let mut failed = None;
 
         for mapping in mappings {
-            if let Err(errno) = self.dax_range_checked(mapping.window_offset, mapping.len) {
+            if let Err(errno) =
+                self.window.check_range(&self.halt, mapping.window_offset, mapping.len)
+            {
                 failed = Some(errno);
                 break;
             }
@@ -1224,7 +1210,7 @@ impl ReadOnlyCell {
 
         if !pieces.is_empty() {
             self.check_live()?;
-            let mut dax = self.dax.lock(&self.halt)?;
+            let mut dax = self.window.dax.lock(&self.halt)?;
             let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
             dax.map_many(&pieces);
             for (_, cached, _, _) in &piece_extents {
@@ -1244,58 +1230,25 @@ impl ReadOnlyCell {
 
     pub fn map_zeros_at(&self, window_offset: u64, len: u64) -> Result<()> {
         self.check_live()?;
-        self.dax_range_checked(window_offset, len)?;
-        let mut dax = self.dax.lock(&self.halt)?;
-        let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-        dax.map_zeros(window_offset, len);
-        self.changes.lock(&self.halt)?.record(window_offset, len, WindowChangeKind::Zeros);
-        Ok(())
+        self.window.map_zeros_at(&self.halt, window_offset, len)
     }
 
     pub fn unmap(&self, window_offset: u64, len: u64) -> Result<()> {
         self.check_live()?;
-        self.dax_range_checked(window_offset, len)?;
-        let mut dax = self.dax.lock(&self.halt)?;
-        let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-        dax.unmap(window_offset, len);
-        self.changes.lock(&self.halt)?.record(window_offset, len, WindowChangeKind::Unmap);
-        Ok(())
+        self.window.unmap(&self.halt, window_offset, len)
     }
 
     pub fn window_mappings(&self) -> Result<Vec<WindowMapping>> {
         self.check_live()?;
-        let dax = self.dax.lock(&self.halt)?;
-        Ok(dax.as_ref().map_or_else(Vec::new, Dax::mappings))
+        self.window.mappings(&self.halt)
     }
 
     pub fn refused(&self, window_offset: u64, what: &str) -> String {
-        let mapped = self.describe_mapping(window_offset);
-        let Ok(mut changes) = self.changes.lock(&self.halt) else {
-            return format!("{mapped}; the read-only cell is halted");
-        };
-        let history = changes.of(window_offset);
-        changes.refuse(window_offset, what, mapped.clone());
-        format!("{mapped}; the page's latest MAPs and UNMAPs: {history:#?}")
-    }
-
-    fn describe_mapping(&self, window_offset: u64) -> String {
-        let Ok(mappings) = self.window_mappings() else {
-            return "the read-only cell is halted".into();
-        };
-        let mapping = mappings.into_iter().find(|mapping| {
-            (mapping.window_offset..mapping.window_offset + mapping.len).contains(&window_offset)
-        });
-        let Some(mapping) = mapping else {
-            return "nothing mapped".into();
-        };
-        let MappingContents::Extent { extent, offset } = mapping.contents else {
-            return format!("zeros, {:#x} bytes from {:#x}", mapping.len, mapping.window_offset);
-        };
-        let stored = self.snapshot.extent_len(extent).map(|len| format!("{len:#x} bytes, sealed"));
-        format!(
-            "{extent:?} from {offset:#x}, {:#x} bytes from {:#x}; in the snapshot: {stored:?}",
-            mapping.len, mapping.window_offset,
-        )
+        self.window.refused(&self.halt, window_offset, what, self.window_mappings(), |extent| {
+            let stored =
+                self.snapshot.extent_len(extent).map(|len| format!("{len:#x} bytes, sealed"));
+            format!("in the snapshot: {stored:?}")
+        })
     }
 }
 
