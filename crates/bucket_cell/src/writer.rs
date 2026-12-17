@@ -1540,8 +1540,8 @@ impl<B: Bucket> Writer<B> {
             self.retire_locked(&mut inner, through)?;
             let enforce = rules().versions_acked;
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
-            // Without `versions_acked` (board 17030), retain cuts past `through` so layout-39
-            // state writes exercise the same premature-version bug class as v38 head swaps.
+            // Without `versions_acked` (board 17030), retain cuts past `through` so state writes
+            // exercise the premature-version bug class.
             let fresh: Vec<_> = fresh.filter(|(at, _)| !enforce || *at <= through).collect();
             inner.cuts.extend(fresh);
             // Periodic `STATE_EVERY` state writes run asynchronously off the acknowledgement

@@ -1387,8 +1387,8 @@ pub async fn promote_take_writer(
 ) -> Result<(Writer<RoutedBucket>, RingHold), Failure> {
     let holder = bucket_cell::Bucket::random_u64(&*bucket);
     let read = head::read(&*bucket, cell).await?;
-    // cladefs: pre-cutover heads are fenced by `Head::promoting: Some(incarnation)` (v36, board
-    // 15005, review 236 finding 1220) rather than overloading `token == u64::MAX`, so promotion
+    // cladefs: pre-cutover heads are fenced by `Head::promoting: Some(incarnation)` (board 15005,
+    // review 236 finding 1220) rather than overloading `token == u64::MAX`, so promotion
     // writers take at `token: 0` until `acknowledge_with_checkpoint` atomically clears `promoting`
     // and publishes the caller's final placement token.
     let taking = head::Taking {
@@ -2502,9 +2502,10 @@ impl<D: Dir> Uploader<D> {
         Some((Versions::combine(uploaded, local), settled))
     }
 
-    /// cladefs: drops the versions `ids` names, uploaded or local: the head swapped to name them
-    /// no more, and no acknowledgement naming those local (`Writer::drop_versions`, TASK-476).
-    /// Fails with no writer, of a version's or a cell at a version.
+    /// cladefs: drops the versions `ids` names, uploaded or local: an epoch state is written and
+    /// acknowledged naming them no more, and no acknowledgement names those local
+    /// (`Writer::drop_versions`, TASK-476). Fails with no writer, of a version's or a cell at a
+    /// version.
     ///
     /// A local version's drop is known to this writer alone, in memory, while its cut stays in its
     /// segment's footer on disk, which a close cut short, or a restart, leaves for the next writer
@@ -3757,11 +3758,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // earlier uncleanly stopped opening (board 14284).
         let mut freed: Option<u64> = writer.recovered_freed();
         let mut in_flight = InFlight::new(writer.chain().next_segment());
-        // cladefs: head acknowledgements (`Writer::acknowledge`) and periodic checkpoint uploads
+        // cladefs: acknowledgements (`Writer::acknowledge`) and periodic checkpoint uploads
         // (`Writer::checkpoint`) run in separate slots beside segment uploads: checkpoint PUTs
-        // hold no head lock while uploading and piggyback on the next acknowledgement swap
-        // (`Writer::write_checkpoint`), so multi-second checkpoint uploads never stall head swaps
-        // or WAL release (TASK-690).
+        // hold no head lock while uploading and piggyback on the next state publication
+        // (`Writer::write_checkpoint`), so multi-second checkpoint uploads never stall
+        // acknowledgements or WAL release (TASK-690).
         let mut slots = Slots::default();
         // Subscribe to host-level `DrainMode::Wal` shutdown transitions so already-closing or
         // bucket-stalled uploaders wake immediately when `SIGTERM` begins (board 17273).
@@ -6260,7 +6261,7 @@ struct InFlight {
     verbatim_continuation: bool,
     segments: VecDeque<Uploading>,
     uploads: FuturesUnordered<BoxFuture<'static, Result<u64, bucket_cell::Error>>>,
-    /// Segment numbers (in `Writer`'s numbering) whose PUTs finished and await head swap.
+    /// Segment numbers (in `Writer`'s numbering) whose PUTs finished and await acknowledgement.
     uploaded: BTreeSet<u64>,
     /// cladefs: the segments the writer acknowledged that the cell hasn't yet, its last try at
     /// recording it failing on its disk, as a full one fails it: tried again at each pass

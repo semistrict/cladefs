@@ -1450,8 +1450,8 @@ fn needed(name: &str, off: fn(), profile: Profile, seeds: u64, finds: fn(&str) -
 // versions dropped while forked. A seed here costs 0.3 s (plain) to 0.8 s (collected), against
 // local_cell::sim's 0.15 s.
 //
-// A zombie writer, its head swap unconditional, writes the head over its successor's, whose blocks
-// told uploaded the head then names not.
+// A zombie writer, acknowledging without verifying the taking record via GET, tells blocks
+// uploaded after a later taker froze the cell, so those blocks are lost.
 needs!(attrition_needs_head_swaps, head_swap, Profile::PLAIN);
 // The collector deletes, of a live cell, objects of the head's epoch it may yet name.
 needs!(collection_needs_epochs, collector_epochs, Profile::COLLECTED);

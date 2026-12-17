@@ -161,8 +161,8 @@ pub async fn metadata(bucket: &impl Bucket) -> Result<Option<Metadata>, Error> {
 /// What [`update`] found of a bucket's gates, and left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ratcheted {
-    /// The gates the bucket's hosts were held to: its own, the oldest for a pre-ratchet bucket,
-    /// those it was to be formatted at for an empty one.
+    /// The gates the bucket's hosts were held to: its own gates, or those it was to be formatted
+    /// at for an empty bucket.
     pub from: Gates,
     /// Its gates now.
     pub to: Gates,

@@ -512,7 +512,7 @@ fn ephemeral_next_sequence(
 }
 
 /// The key of the runs of segment `number` of `cell`, an ephemeral cell's (see the module's docs):
-/// of epoch 0, at format 38's flat keys, as no bucket keys it ([`PATHS`]).
+/// of epoch 0, using flat keys, as no bucket keys it ([`PATHS`]).
 pub(crate) fn key(cell: CellId, number: u64) -> String {
     bucket_cell::layout::flat::segment(cell, number, 0)
 }

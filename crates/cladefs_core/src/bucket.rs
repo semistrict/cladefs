@@ -1413,8 +1413,8 @@ pub fn shred_cell_bucket(url: &str, cell: crate::CellId) -> Result<usize, crate:
     use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async move {
-        // Load the target bucket's storage format ratchet before rewriting `cell`'s head so a
-        // storage-1 or pre-ratchet bucket never gets upgraded to v36 (board 15127, review 243
+        // Load the target bucket's storage format ratchet before rewriting `cell`'s taking record
+        // so a lower-gated bucket never gets written at a newer layout (board 15127, review 243
         // finding 1269).
         let own = bucket.own();
         if bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?.is_none() {
@@ -1437,9 +1437,9 @@ async fn publish_peers_on(
     addresses: Vec<String>,
 ) -> Result<u64, bucket_cell::Error> {
     let (auth, number) = bucket_cell::events::resolve_authority(bucket).await?;
-    // The bucket's `formats` first, as this build writes it before any other object of a bucket
-    // (board 16149): `events` alone in a new bucket, set up before its first daemon, would make
-    // the bucket pass for pre-ratchet to that daemon, pinning storage 1 and refusing disk cells.
+    // Write the bucket's gates first before any other object (board 16149): `events` alone in a
+    // new bucket, set up before its first daemon, would make the bucket look pre-ratchet and be
+    // refused by that daemon.
     bucket_cell::gates::ensure_formatted(&*auth).await?;
     let log = bucket_cell::events::publish(
         &*auth,

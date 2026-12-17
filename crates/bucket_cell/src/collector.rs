@@ -1662,7 +1662,7 @@ async fn abandon(
 ) -> Result<(), Error> {
     let Some(head) = record.as_ref().filter(|head| !head.deleted()) else { return Ok(()) };
     if let Some(incarnation) = head.promoting {
-        // Defense-in-depth alongside `Head::decode`: never abandon a non-empty head (board 15048,
+        // Defense-in-depth alongside `Record::decode`: never abandon a non-empty head (board 15048,
         // review 241 finding 1258), and skip decommission lookup for standalone `incarnation == 0`
         // (review 241 finding 1247).
         if head.end != 0 || incarnation == 0 {
@@ -2271,8 +2271,7 @@ struct Live {
     /// lost; a origin found lost, its children's records read (TASK-395.6).
     unsettled: bool,
     /// cladefs: whether the cell's take is mid-way, which a pass goes over only without rule
-    /// `states_trusted` ([`Remembered::read`]): its extents of their own then stay, by rule
-    /// `trusted_cleanup`.
+    /// `states_trusted`: its extents of their own then stay, by rule `trusted_cleanup`.
     mid_take: bool,
 }
 

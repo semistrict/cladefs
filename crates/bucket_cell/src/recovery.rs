@@ -1792,13 +1792,13 @@ async fn state_of_origin<B: Bucket>(
 
 /// cladefs: the key of the checkpoint of `origin`'s version, and what `read` finds there (doc-33,
 /// Keys; hotbed question 694): at the keys `paths`, those its child's record says its parent's
-/// epochs have; none known (a child of 38, its parent's bucket maybe gated apart), at format 38's
-/// flat key, then at the version's epoch's own path. Read with no read of the parent's bucket, so
-/// that a child of a version mirrored here opens with nothing of it. Finding nothing, its parent's
-/// record read again, whose `paths_from` an offline move of the version's epoch may have lowered
-/// since the fork (board 16396), and the key it gives read, if not tried yet. A parent of no
-/// record leaves the first key: nothing else names one. A miss at the first of two keys tried,
-/// its version mirrored here, is read on from its parent's bucket (board 16424).
+/// epochs have; if none known, tries the flat key then the version's epoch's own path. Read with no
+/// read of the parent's bucket, so that a child of a version mirrored here opens with nothing of
+/// it. Finding nothing, its parent's record is read again, whose `paths_from` an offline move of
+/// the version's epoch may have lowered since the fork (board 16396), and the key it gives is read,
+/// if not tried yet. A parent of no record leaves the first key: nothing else names one. A miss at
+/// the first of two keys tried, its version mirrored here, is read on from its parent's bucket
+/// (board 16424).
 async fn at_origin<T, Read, Found>(
     bucket: &impl Bucket,
     origin: Origin,

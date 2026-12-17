@@ -25,7 +25,7 @@
 //! Wire format ([`FORMAT`], frozen; version 1 shown, version 2 the same under `cladefs format 2`):
 //! ```text
 //! cladefs format 1
-//! storage 1
+//! storage 6
 //! fxfs 66
 //! ```
 //!

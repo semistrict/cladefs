@@ -211,7 +211,7 @@ async fn refer_in_parent(
 ) -> Result<(), Error> {
     let key = layout::reference(origin.parent, origin.at, child);
     // Use `origin.parent`'s bucket gate rather than `child`'s home bucket gate so cross-bucket
-    // promotion into a storage-2 child never writes a v36 reference into a storage-1 parent bucket
+    // promotion never writes a higher-layout reference into an older-gated parent bucket
     // (board 15163, review 246 finding 1325).
     let storage = bucket.storage_for(origin.parent).await?;
     let format = layout::format_for_storage(storage);
@@ -526,10 +526,10 @@ mod full_ops {
     /// ([`promote_ephemeral`], board 14975).
     #[derive(Clone, Debug)]
     pub enum Promoted {
-        /// The cell's head exists at `end == 0` and its clone reference (if forked) is in place;
-        /// a [`crate::Writer`] may now upload the cell's live extents and swap the head.
+        /// The cell's taking record exists at `end == 0` and its clone reference (if forked) is in
+        /// place; a [`crate::Writer`] may now upload the cell's live extents and complete cutover.
         Ready(Head),
-        /// A prior promotion attempt already swapped the head past `end == 0`; the caller only
+        /// A prior promotion attempt already completed cutover past `end == 0`; the caller only
         /// needs to finish flipping the local cell directory and retiring the ephemeral reference.
         AlreadyUploaded(Head),
     }

@@ -2261,8 +2261,7 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
     let operator = madsim::task::spawn(futures::future::join_all(operator));
     let latest = Gates::current();
     let mut last = [Gates::oldest(); 2];
-    // Each bucket's hosts wrote at the oldest before any ratchet: region 1's pre-ratchet, region
-    // 2's gated there.
+    // Both regions start gated at OLDEST_STORAGE before any ratchet.
     let mut seen_at = [(); 2].map(|()| std::collections::BTreeSet::from([OLDEST_STORAGE]));
     madsim::time::timeout(Duration::from_secs(120), async {
         loop {

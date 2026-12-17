@@ -769,9 +769,9 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
 /// (bytes downloaded stay constant regardless of base extent count) and takes at most 2 serial
 /// bucket round trips (down from 9), while taking a version snapshot (`make_version`) performs 0
 /// synchronous bucket round trips and downloads/re-uploads none of its own state (down from 18
-/// serial RTTs and double checkpoint upload). cladefs: of layout 38 (storage 5) and 39 (storage
-/// 6) alike: a deletion is a CAS of the cell's record, which a read of the record alone decides,
-/// no state read (doc-33, Cells made off the bucket path: "DeleteCell is one CAS").
+/// serial RTTs and double checkpoint upload). cladefs: a deletion is a CAS of the cell's taking
+/// record, which a read of the record alone decides, no state read (doc-33, Cells made off the
+/// bucket path: "DeleteCell is one CAS").
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
     let measure = async |extents: u64, storage: u32| {

@@ -796,8 +796,7 @@ pub async fn objects(bucket: &impl Bucket, cell: CellId, name: &str) -> Vec<crat
     })
 }
 
-/// cladefs: a ratchet at `storage`, for a bucket gated there (doc-28): one before the ratchet to
-/// layout 39 (storage 5), whose heads are swapped, for tests of what 38 does.
+/// cladefs: a ratchet at `storage`, for a bucket gated at a supported version (`OLDEST_STORAGE..=CURRENT_STORAGE`, doc-28).
 pub fn ratchet_at(storage: u32) -> Arc<formats::Ratchet> {
     let gates =
         formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };

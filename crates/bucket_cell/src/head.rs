@@ -494,8 +494,8 @@ pub fn check_takeable_for(
     if head.shredded {
         return Err(crate::keys::shredded(cell));
     }
-    // cladefs: an unpromoted ephemeral-promotion head carries `promoting: Some(incarnation)`
-    // (v36, board 15005) so no remote placement can take or write to it before cutover,
+    // cladefs: an unpromoted ephemeral-promotion record carries `promoting: Some(incarnation)`
+    // (board 15005) so no remote placement can take or write to it before cutover,
     // without overloading `token == u64::MAX` (review 236 finding 1220).
     if head.promoting.is_some() && !for_promotion {
         return Err(Error::Stale);

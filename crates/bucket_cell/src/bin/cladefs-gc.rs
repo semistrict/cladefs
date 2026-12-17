@@ -579,9 +579,9 @@ async fn collect(
     let own = bucket.own();
     let mut sweeps = 0;
     loop {
-        // Reload the bucket's storage format ratchet before every sweep so a bucket formatted at
-        // storage 1 after `cladefs-gc --every` started (or ratcheted forward later) is always
-        // respected (board 15127, review 243 finding 1268).
+        // Reload the bucket's storage format ratchet before every sweep so a bucket formatted or
+        // ratcheted forward after `cladefs-gc --every` started is always respected (board 15127,
+        // review 243 finding 1268).
         load_gc_gates(&*own).await?;
         let shredded = shredded_tenants(bucket).await?;
         let collect_aggregates = run.metrics.is_some() || run.report.is_some();
@@ -874,10 +874,10 @@ async fn delete_tenant(
 }
 
 /// Deletes `cell` of `bucket`, whichever placement took it last, as an operator does.
-/// Loads and validates `own`'s format ratchet before GC writes; when `formats` is absent (even on
-/// a currently empty bucket that a storage-1 formatter may initialize next), pins the collector to
-/// `Gates::oldest()` so it never writes v36 until `formats` actually authorizes it (board 15127,
-/// review 243 finding 1268).
+/// Loads and validates `own`'s format ratchet before GC writes; when the bucket is completely
+/// empty, pins the collector to `Gates::oldest()` so it never writes past what a formatter will
+/// initialize (board 15127, review 243 finding 1268). Non-empty buckets lacking gates or gated
+/// below `OLDEST_STORAGE` fail hard inside `load_for_host`.
 async fn load_gc_gates(own: &impl Bucket) -> Result<(), String> {
     if bucket_cell::gates::load_for_host(own, own.ratchet())
         .await

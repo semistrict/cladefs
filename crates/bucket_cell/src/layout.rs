@@ -392,20 +392,14 @@ pub struct Head {
     pub wal: Option<[u8; 16]>,
 }
 
-/// cladefs: host-shared multi-cell fast WAL stream coordinates (`bucket layout` v38, `storage`
-/// >= 5). When [`ActiveWal::shared`] is `Some`, this cell's commits for [`ActiveWal::epoch`] are
-/// multiplexed into `hosts/<host_incarnation>/wal/<stream_epoch>/<segment>` starting at
-/// `start_seg`, with each cell's inner payload still encrypted and authenticated under that cell's
-/// own DEK (`doc-16`).
+/// cladefs: legacy host-shared multi-cell fast WAL stream coordinates (retired, kept for layout
+/// 39–41 wire compatibility).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct SharedWal {
     pub host_incarnation: u64,
     pub stream_epoch: u64,
     pub start_seg: u64,
-    /// cladefs (format 39, `fast wal` v3, board 16189, doc-33 "Fast WAL v3"): the stream's key K,
-    /// wrapped under this cell's DEK, which authenticates everything of the stream a recovery
-    /// trusts; none for a stream of `fast wal` v2, which a 38 head named, or a 39 state carrying
-    /// what one named (its first state since the ratchet).
+    /// cladefs (format 39+, board 16189): optional stream key wrapped under this cell's DEK.
     pub key: Option<SharedWalKey>,
 }
 
@@ -470,10 +464,8 @@ mod wrapped_key {
     }
 }
 
-/// cladefs: the currently active fast WAL epoch, bucket URL, and optional host-shared stream
-/// coordinates recorded in [`Head::fast_wal`] (doc-29, `bucket layout` v38). Keeping `bucket` in
-/// the head lets a taker in another availability zone fence and recover the previous writer's
-/// zonal fast WAL before switching to its own local zonal bucket.
+/// cladefs: legacy fast WAL epoch and bucket coordinates (retired, kept for layout 39–41 wire
+/// compatibility).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub struct ActiveWal {
     pub epoch: u64,
@@ -542,21 +534,19 @@ pub struct Record {
     /// find it here; once any state is written, the newest state's epoch is the one opened.
     pub opened: Option<u64>,
     /// The progress the 38 head held that the first claim since the ratchet converted (doc-33,
-    /// Format and ratchet): read as its epoch's state until a state of a 39 epoch lands, so that a
-    /// taker crashing before its first state leaves the next one all the 38 head named.
+    /// Optional fallback state carried in a frozen layout 39–41 record (read as its epoch's state
+    /// until an epoch state object lands; always `None` on newly created cells).
     pub legacy: Option<EpochState>,
-    /// The first epoch whose objects are under `<C>e/<E>/` (doc-33, Keys; [`Paths`]): 1 for a cell
-    /// made of 39, the claim's epoch for a cell of 38 that a take converted, whose epochs before it
-    /// keep format 38's flat keys. Only an offline move of an epoch's objects lowers it, by a CAS
-    /// of the record keeping its epoch and holder (board 16396); nothing raises it.
+    /// The first epoch whose objects are under `<C>e/<E>/` (doc-33, Keys; [`Paths`]): 1 for every
+    /// newly created cell. Epochs before `paths_from` use flat keys. Only an offline move of an
+    /// epoch's objects lowers it, by a CAS of the record keeping its epoch and holder (board
+    /// 16396); nothing raises it.
     pub paths_from: u64,
-    /// Of a cell with an origin, its parent's `paths_from` as the fork read it (doc-33, Keys; the
-    /// user, 2026-12-06, hotbed question 694): what its recovery keys the parent's checkpoint at
-    /// its version by, with no read of the parent's bucket; `u64::MAX` for a parent of 38. A
-    /// recovery finding that checkpoint gone, its parent's epoch moved since, reads the parent's
-    /// record again. None for a cell of no origin, and where not known: a cell of 38 a take
-    /// converted, whose parent's bucket may be gated apart, its origin's checkpoint at either
-    /// layout's key, tried in turn.
+    /// Of a cell with an origin, its parent's `paths_from` as the fork read it (doc-33, Keys;
+    /// hotbed question 694): what its recovery keys the parent's checkpoint at its version by,
+    /// with no read of the parent's bucket. A recovery finding that checkpoint gone, its parent's
+    /// epoch moved since, reads the parent's record again. None for a cell of no origin, or when
+    /// unknown on an older layout 39–41 record.
     pub origin_paths_from: Option<u64>,
     /// The level its maker made the cell at (board 16425; the user, 2026-12-06, in conversation):
     /// `Ordered`, `FastWal`, or `Wal`, of a cell made at layout 39+; set by its making, and
@@ -688,12 +678,11 @@ impl Record {
         }
         // Its level (board 16425, board 16717, review 899 #5291):
         // - `Fsync::Replicated` is retired and never valid.
-        // - `Fsync::Ordered` / `Fsync::FastWal` came only from layout 39+ creation (`opened ==
-        //   Some(1)` and no `legacy` layout-38 bridge).
-        // - `Fsync::Wal` (v40+) may be enabled on a cell converted from layout 38 after ratcheting
-        //   to storage v7 (`legacy.is_some()` or `paths_from > 1` once state clears `legacy`),
-        //   while still refusing unclaimed (`epoch == 0`) or never-opened (`opened == None &&
-        //   legacy == None && paths_from <= 1`) records.
+        // - `Fsync::Ordered` / `Fsync::FastWal` require a freshly opened record (`opened ==
+        //   Some(1)` and no `legacy` state).
+        // - `Fsync::Wal` (v40+) may be enabled on any already-opened record (`opened.is_some()`,
+        //   `legacy.is_some()`, or `paths_from > 1`), while still refusing unclaimed (`epoch == 0`)
+        //   or never-opened records.
         if let Some(level) = record.level {
             let invalid = match level {
                 Fsync::Replicated => true,
@@ -1067,8 +1056,8 @@ impl Head {
     }
 
     /// The segments the head names from `segment` on, each by its number and its writer's epoch:
-    /// those of its runs, each to the next's first or its end. A decoded head's runs name every
-    /// segment to its end ([`Head::decode`], board 8545).
+    /// those of its runs, each to the next's first or its end. A decoded state's runs name every
+    /// segment to its end ([`EpochState::decode`], board 8545).
     pub fn segments(&self, segment: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
         let end = self.end;
         let next = self.runs.iter().skip(1).map(|&(from, _)| from).chain(std::iter::once(end));
