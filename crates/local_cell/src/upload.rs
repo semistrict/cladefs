@@ -989,7 +989,8 @@ pub async fn create_standalone_ephemeral(
     let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
     let ring = keys::ring(bucket, &cell_keys, cell, &head, true).await?;
     let holding = runtime.keys.ring.hold(ring.clone());
-    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage());
+    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage())
+        .map_err(bucket_cell::Error::from)?;
     let checkpoint = crate::LocalCheckpoint::root(
         capacity,
         crate::layout::versioned_as(&ephemeral_keys, dir_format),
@@ -1872,7 +1873,8 @@ impl VersionSource {
             at: at.origin.at,
             epoch: at.origin.epoch,
         };
-        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage());
+        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage())
+            .map_err(bucket_cell::Error::from)?;
         let checkpoint = crate::LocalCheckpoint::fork(
             parent,
             &at.state,
@@ -4838,7 +4840,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             level,
             ..Head::of(bucket_cell::record::Made::Root, owner)
         };
-        let planned = head::as_made(planned, storage);
+        let planned = head::as_made(planned, storage).map_err(bucket_cell::Error::from)?;
         let kms = &self.keys.kms;
         let (head, cell_keys) = keys::root_taken(kms, cell, planned).await?;
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
@@ -4966,7 +4968,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             level,
             ..Head::of(head_made, child.owner)
         };
-        let planned = head::as_made(planned, storage);
+        let planned = head::as_made(planned, storage).map_err(bucket_cell::Error::from)?;
         let (head, cell_keys) = inheriting.taken(planned)?;
         let head = Head { fast_wal: None, ..head };
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;

@@ -901,7 +901,7 @@ impl Collector {
                         None => {
                             let skipped = Report { skipped: 1, ..Report::default() };
                             let lease_format =
-                                layout::format_for_storage(bucket.storage_for(cell).await?);
+                                layout::format_for_storage(bucket.storage_for(cell).await?)?;
                             return Ok((
                                 self.trim_evidence(
                                     bucket,
@@ -1013,7 +1013,7 @@ impl Collector {
         // then its lease (TASK-455), the collector's own, which the report counts not, as it counts
         // not its taking. It records nothing: nothing is left to record it in.
         if let Some(removal) = removal {
-            let lease_format = layout::format_for_storage(bucket.storage_for(cell).await?);
+            let lease_format = layout::format_for_storage(bucket.storage_for(cell).await?)?;
             report.removed += removal.remove(bucket).await?;
             report.deleted += usize::from(removal.head.is_some());
             report.deleted_bytes += removal.head.map_or(0, |meta| meta.size);
@@ -1028,7 +1028,7 @@ impl Collector {
             );
             return Ok((report, None));
         }
-        let lease_format = layout::format_for_storage(bucket.storage_for(cell).await?);
+        let lease_format = layout::format_for_storage(bucket.storage_for(cell).await?)?;
         self.observe_pass(
             bucket,
             cell,

@@ -277,7 +277,7 @@ pub(crate) async fn format_with_gates(
     // bucket's own gate version rather than the CLI handle's default (board 15048, review 241
     // finding 1244).
     let gates = crate::gates::ensure_formatted(bucket).await?;
-    let write_format = layout::format_for_storage(gates.storage);
+    let write_format = layout::format_for_storage(gates.storage)?;
     let identity = match get(bucket).await? {
         Some(found) => found,
         None => match recorded(bucket, details, write_format).await? {
@@ -511,8 +511,9 @@ pub async fn add_with<E: From<Error>>(
         };
         if let Some(entry) = added {
             if registry.bucket(ROOT).is_some_and(|r| r.id != ours.id) {
-                follow(root, ours, root_details, layout::format_for_storage(root_gates.storage))
-                    .await?;
+                let write_format =
+                    layout::format_for_storage(root_gates.storage).map_err(Error::from)?;
+                follow(root, ours, root_details, write_format).await?;
                 continue;
             }
             break (entry.clone(), registry);
@@ -535,7 +536,7 @@ pub async fn add_with<E: From<Error>>(
         let details = make_details(number)?;
         let entry = Entry { number, id: root.random_u64(), details };
         let mut changed = registry.clone();
-        changed.format = layout::format_for_storage(root_gates.storage);
+        changed.format = layout::format_for_storage(root_gates.storage).map_err(Error::from)?;
         changed.version = next_registry_version(changed.version)?;
         for root_entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
             root_entry.id = ours.id;
@@ -554,7 +555,7 @@ pub async fn add_with<E: From<Error>>(
     crate::gates::spread(root_gates, new).await?;
     copy_tombstones(root, new, entry.number).await?;
     let identity = Identity {
-        format: layout::format_for_storage(root_gates.storage),
+        format: layout::format_for_storage(root_gates.storage).map_err(Error::from)?,
         number: entry.number,
         id: entry.id,
     };
@@ -591,7 +592,7 @@ pub async fn record_master_key(
     }
     let probe = crate::gates::Ratchet::current();
     crate::gates::load_for_writer(root, &probe).await?;
-    let write_format = layout::format_for_storage(probe.storage());
+    let write_format = layout::format_for_storage(probe.storage())?;
     loop {
         let (registry, version) = registry_versioned(root)
             .await?
@@ -635,7 +636,7 @@ pub async fn spread(registry: &Registry, bucket: &impl Bucket) -> Result<(), Err
     let probe = crate::gates::Ratchet::current();
     crate::gates::load_for_writer(bucket, &probe).await?;
     let mut encoded = registry.clone();
-    encoded.format = layout::format_for_storage(probe.storage());
+    encoded.format = layout::format_for_storage(probe.storage())?;
     let bytes = layout::encode(&encoded);
     loop {
         match registry_versioned(bucket).await? {

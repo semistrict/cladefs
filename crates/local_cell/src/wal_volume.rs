@@ -375,8 +375,8 @@ pub struct DiscoveredCell {
 impl DiscoveredCell {
     /// Returns whether this cell's `store` description is behind `owning_storage`'s cell-directory
     /// format version and should be upgraded on startup.
-    pub fn needs_upgrade(&self, owning_storage: u32) -> bool {
-        self.description_version < format_for_storage(owning_storage)
+    pub fn needs_upgrade(&self, owning_storage: u32) -> Result<bool, formats::gates::GateError> {
+        Ok(self.description_version < format_for_storage(owning_storage)?)
     }
 }
 
@@ -497,7 +497,7 @@ pub async fn upgrade_cell_description(
     cell_path: &Path,
     owning_storage: u32,
 ) -> Result<bool, Error> {
-    let target_format = format_for_storage(owning_storage);
+    let target_format = format_for_storage(owning_storage)?;
     let desc_path = cell_path.join(DESCRIPTION);
     let raw = read_regular_bounded(&desc_path, crate::MAX_DESCRIPTION_BYTES as usize).await?;
     let text = String::from_utf8(raw)

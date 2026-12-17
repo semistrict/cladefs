@@ -766,7 +766,7 @@ pub(super) async fn boot_embedded_with_vars(
                         continue;
                     }
                 };
-                if cell.needs_upgrade(owning_storage) {
+                if cell.needs_upgrade(owning_storage)? {
                     let did = local_cell::wal_volume::upgrade_cell_description(
                         &cell.path,
                         owning_storage,

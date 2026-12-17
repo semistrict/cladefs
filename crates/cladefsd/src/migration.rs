@@ -851,7 +851,10 @@ pub(super) async fn migrate_on(
         epoch: entry.epoch,
         #[allow(deprecated)]
         formats: String::new(),
-        versions: Some(crate::peers::formats_for_host(&daemon.host)),
+        versions: Some(
+            crate::peers::formats_for_host(&daemon.host)
+                .map_err(|err| Status::failed_precondition(err.to_string()))?,
+        ),
         #[allow(deprecated)]
         bucket_backed: false,
         site: crate::peers::site_on(daemon).to_owned(),

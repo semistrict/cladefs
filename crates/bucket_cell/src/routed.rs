@@ -819,7 +819,7 @@ impl<B: Bucket> crate::mirror::Here for RoutedBucket<B> {
     fn retire<'a>(
         &'a self,
         keys: &'a [&'a str],
-    ) -> futures::future::BoxFuture<'a, Result<usize, crate::bucket::Refused>> {
+    ) -> futures::future::BoxFuture<'a, Result<usize, crate::Error>> {
         Box::pin(async move {
             let Some(route) = &self.route else { return Ok(0) };
             // cladefs: its identity asked until its bucket answers, as `marked` asks it (board

@@ -721,7 +721,7 @@ pub(crate) async fn take_cancellable(
         // Whether its writer opens the taking lazily after the claim.
         #[cfg(feature = "full")]
         let mut opens_later = false;
-        next.format = layout::format_for_storage(storage);
+        next.format = layout::format_for_storage(storage)?;
         // What a 38 head named, kept whole in the record until a state of 39+ lands; its epochs
         // before the claim's keep their flat keys, the claim's on are under their own paths
         // (doc-33, Keys).
@@ -837,6 +837,12 @@ impl From<bucket::Refused> for Unwritten {
     }
 }
 
+impl From<formats::gates::GateError> for Unwritten {
+    fn from(err: formats::gates::GateError) -> Self {
+        Self::FormatGated(err.into())
+    }
+}
+
 /// Writes `next`, the head after the one `found` holds, conditional on it being still what
 /// `found` saw (rule `head_swap`; without it, as a test shows it needed, whatever is there). A
 /// write that landed though its answer was lost, its bytes read back, is its own.
@@ -945,7 +951,7 @@ pub(crate) async fn birth(
     head: Head,
 ) -> Result<Held, Unwritten> {
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
-    let mut head = as_made(Head { swaps: 0, ..head }, storage);
+    let mut head = as_made(Head { swaps: 0, ..head }, storage)?;
     let (format, bytes) =
         born_record_for_storage(&head, storage).map_err(Unwritten::FormatGated)?;
     head.format = format;
@@ -967,8 +973,8 @@ pub(crate) async fn birth(
 /// ([`layout::Paths::NEW`]). Its maker's writer holds what its create writes, whether the create
 /// is this host's [`birth`] or a making's behind it (board 16305): keyed otherwise, its objects
 /// are where no reader of its record looks.
-pub fn as_made(head: Head, storage: u32) -> Head {
-    Head { format: layout::format_for_storage(storage), paths: layout::Paths::NEW, ..head }
+pub fn as_made(head: Head, storage: u32) -> Result<Head, formats::gates::GateError> {
+    Ok(Head { format: layout::format_for_storage(storage)?, paths: layout::Paths::NEW, ..head })
 }
 
 /// cladefs: the format and bytes of the record a cell's making creates of `head` at `storage`

@@ -159,24 +159,24 @@ pub const STORAGE_LOCAL_PUNCH_TAIL: u32 = 9;
 /// and overloaded `end == 0 && token == u64::MAX` (read-only compatibility check; board 15005).
 pub(crate) const FORMAT_V35_STAGED: u32 = 35;
 
-/// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
+/// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28),
+/// refusing any level outside `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` via
+/// [`formats::gates::check_writable_storage`].
 ///
 /// Both writable storage levels (`OLDEST_WRITABLE_STORAGE` = 8 and `CURRENT_STORAGE` = 9) write
 /// bucket layout 41 (`FORMAT.current`). When a future storage version introduces a new bucket
 /// layout format, add the new arm for `CURRENT_STORAGE`, keep the previous arm for
 /// `OLDEST_WRITABLE_STORAGE`, drop any older arm, and update the `const` assertion below so a
 /// bump that forgets to drop the pre-floor arm does not compile.
-pub const fn format_for_storage(storage: u32) -> u32 {
+pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError> {
     const _: () = assert!(
         formats::gates::OLDEST_WRITABLE_STORAGE == 8
             && formats::gates::CURRENT_STORAGE == STORAGE_LOCAL_PUNCH_TAIL,
         "storage ratchet floor/current moved: update bucket_cell::layout::format_for_storage arms \
          and drop pre-floor encoders"
     );
-    match storage {
-        formats::gates::OLDEST_WRITABLE_STORAGE..=formats::gates::CURRENT_STORAGE => FORMAT.current,
-        _ => FORMAT.current,
-    }
+    formats::gates::check_writable_storage(storage)?;
+    Ok(FORMAT.current)
 }
 
 /// Returns whether `uuid` carries RFC 9562 UUIDv7 version (`0x7`) and variant (`0b10`) bits.
@@ -834,8 +834,7 @@ impl Record {
     /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
     /// [`formats::gates::OLDEST_WRITABLE_STORAGE`] and encodes at [`format_for_storage`].
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        formats::gates::check_writable_storage(storage)?;
-        let format = format_for_storage(storage);
+        let format = format_for_storage(storage)?;
         Ok((format, encode(&Self { format, ..self.clone() })))
     }
 
@@ -908,8 +907,7 @@ impl EpochState {
     /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
     /// [`formats::gates::OLDEST_WRITABLE_STORAGE`] and encodes at [`format_for_storage`].
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        formats::gates::check_writable_storage(storage)?;
-        let format = format_for_storage(storage);
+        let format = format_for_storage(storage)?;
         Ok((format, encode(&Self { format, ..self.clone() })))
     }
 

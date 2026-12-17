@@ -319,6 +319,7 @@ pub struct Writer<B: Bucket> {
     recovered_freed: Option<u64>,
     /// Active storage gate version for `cell`'s owning bucket (board 15200).
     storage: std::sync::atomic::AtomicU32,
+    format: std::sync::atomic::AtomicU32,
     /// cladefs: its taking's holder, which a GET counting its writes must find the record's.
     holder: u64,
     /// cladefs: the keys of its cell's epochs (doc-33, Keys), its own's among them.
@@ -644,6 +645,7 @@ impl<B: Bucket> Writer<B> {
         let chain = chain_of(cell, epoch, held.head.end, &state);
         let taken = TakenCell::of(held.head.clone(), &state, chain);
         let storage = bucket.storage_for(cell).await?;
+        let format = layout::format_for_storage(storage)?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
         let (holder, paths) = (held.head.holder, held.head.paths);
         let next_state = held.head.state.filter(|&(of, _)| of == epoch).map_or(0, |(_, n)| n + 1);
@@ -685,6 +687,7 @@ impl<B: Bucket> Writer<B> {
             layer,
             recovered_freed,
             storage: std::sync::atomic::AtomicU32::new(storage),
+            format: std::sync::atomic::AtomicU32::new(format),
             holder,
             paths,
             first: None,
@@ -834,7 +837,7 @@ impl<B: Bucket> Writer<B> {
     /// The bucket layout format version gated by this writer's cell's owning bucket ratchet
     /// (doc-28, board 15048, board 15200).
     pub fn bucket_format(&self) -> u32 {
-        layout::format_for_storage(self.storage())
+        self.format.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Highest segment replayed past the starting checkpoint during takeover that freed extents
@@ -1911,8 +1914,9 @@ impl<B: Bucket> Writer<B> {
                 .max(1)
         };
         let storage = self.bucket.storage_for(self.cell).await?;
+        let format = layout::format_for_storage(storage)?;
         self.storage.store(storage, std::sync::atomic::Ordering::Release);
-        let format = layout::format_for_storage(storage);
+        self.format.store(format, std::sync::atomic::Ordering::Release);
         let _checkpoint_grant = self.budget.hold(Priority::Demand, est_bytes).await;
         let (state, checkpoint_bytes) = {
             let inner = self.inner();
@@ -2132,8 +2136,9 @@ impl<B: Bucket> Writer<B> {
         // One this writer wrote before, of the same segment, holds the same extents, perhaps
         // elsewhere: it stands, at its key, written once.
         let storage = self.bucket.storage_for(self.cell).await?;
+        let format = layout::format_for_storage(storage)?;
         self.storage.store(storage, std::sync::atomic::Ordering::Release);
-        let format = layout::format_for_storage(storage);
+        self.format.store(format, std::sync::atomic::Ordering::Release);
         let (checkpoint, kept) =
             crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
         self.put_object(&key, checkpoint).await?;

@@ -71,8 +71,7 @@ impl ReaderPin {
     /// pins.
     pub async fn acquire(bucket: &impl Bucket, cell: CellId, at: u64) -> Result<Self, Error> {
         let storage = bucket.storage_for(cell).await?;
-        formats::gates::check_writable_storage(storage)?;
-        let format = layout::format_for_storage(storage);
+        let format = layout::format_for_storage(storage)?;
         for _ in 0..4 {
             #[cfg(feature = "full")]
             crate::buggify::maybe_yield("reader_pin::acquire").await;
