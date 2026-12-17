@@ -792,16 +792,30 @@ impl Gate {
         }
     }
 
-    /// Waits for one scheduled turn in [`Gate::schedule`] without rolling per-page request faults
-    /// (review 1467 finding 6294): lets concurrent writes and deletes interleave between
-    /// continuation pages of a flat [`SeededBackend::list`] without restarting the whole listing on
-    /// late-page faults.
-    pub(crate) async fn turn(&self) {
+    /// Waits for one scheduled turn in [`Gate::schedule`] and honors active outages
+    /// (`out_until` / forced `fail_before >= 1.0`) without rolling random per-page request faults
+    /// (review 1467 finding 6294, review 1468 finding 6305): lets concurrent writes and deletes
+    /// interleave between continuation pages of a flat [`SeededBackend::list`] without restarting
+    /// large listings on normal random faults while never reading through simulated outages.
+    pub(crate) async fn turn(&self) -> object_store::Result<()> {
         let (going, gone) = futures::channel::oneshot::channel();
         self.waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(going);
         self.arrived.notify_one();
         // Let go, or the scheduler gone, which lets every request go.
         let _ = gone.await;
+        let now = tokio::time::Instant::now();
+        let reachable = {
+            let mut until = self.out_until.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if until.is_some_and(|until| now >= until) {
+                *until = None;
+            }
+            until.is_none()
+        };
+        let odds = *self.odds.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !reachable || odds.fail_before >= 1.0 {
+            return Err(Self::failure("out of reach during continuation page"));
+        }
+        Ok(())
     }
 
     /// Waits as a request does, then fails it before it lands, or says what it does after.
@@ -931,10 +945,12 @@ impl ObjectStore for SeededBackend {
                         }
                     }
                 } else {
-                    // Continuation pages yield through `Gate::schedule` so concurrent mutations
-                    // interleave between pages without causing whole-list retry starvation on
-                    // large prefixes (review 1467 finding 6294).
-                    this.gate.turn().await;
+                    // Continuation pages yield through `Gate::schedule` and honor active outages
+                    // so concurrent mutations interleave between pages without causing whole-list
+                    // retry starvation on large prefixes (review 1467 #6294, review 1468 #6305).
+                    if let Err(err) = this.gate.turn().await {
+                        return Some((futures::stream::once(async { Err(err) }).boxed(), None));
+                    }
                 }
                 let mut page_stream = match &after {
                     None => this.objects.list(prefix.as_ref()),

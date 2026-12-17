@@ -4,7 +4,7 @@
 # Killer: handoff::abandon_promotion_preserves_migrating_ephemeral_child
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -1872,11 +1872,8 @@
+@@ -1938,11 +1938,8 @@
          // direct objects to distinguish `cell`'s own staged clone reference from another live
          // ephemeral incarnation; if truncated, fail closed and leave the staged head alone.
          if let Some(origin) = head.origin() {
@@ -16,5 +16,5 @@
 +            let prefix = layout::origin(origin.parent, origin.at);
 +            let objects = bucket::list(bucket, &prefix).await?;
              for meta in objects {
-                 if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
-                     layout::kind(&meta.key)
+                 // Preserve `cell`'s staged head whenever ANY other incarnation still holds an
+                 // ephemeral reference for `cell` — never consult `decommissioned(live_inc)` after

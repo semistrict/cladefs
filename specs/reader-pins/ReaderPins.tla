@@ -446,10 +446,14 @@ ReaderClose(r) ==
 ReaderCrash(r) ==
     /\ r_pc[r] = "open"
     /\ r_pc' = [r_pc EXCEPT ![r] = "crashed"]
+    \* Clear `r_pin_run` if GC already reaped the pin before the crash so `crashedReclaimed`
+    \* only witnesses a reader whose pin was actually orphaned by the crash (review 1468 #6304).
+    /\ r_pin_run' = [r_pin_run EXCEPT ![r] =
+            IF \E p \in pins : p.run = r_pin_run[r] THEN r_pin_run[r] ELSE 0]
     /\ UNCHANGED <<head_ver, end, state_end, deleted, segs, child_ref,
                    pins, next_run, clock,
                    r_cell, r_head_ver, r_state_end, r_end,
-                   r_need_cell, r_need_seg, r_pin_run, r_pin_ver, r_last_refresh,
+                   r_need_cell, r_need_seg, r_pin_ver, r_last_refresh,
                    r_saw_reaped, r_refreshed,
                    gc_pc, gc_cell, gc_state_end, gc_deleted, gc_first_pins, gc_first_runs,
                    gc_active_ats, gc_reap_runs, gc_saw_new_ref, skip_digest,

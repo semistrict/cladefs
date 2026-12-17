@@ -508,7 +508,7 @@ impl Collector {
                             referring.push((at, child, meta.key.as_str()));
                         }
                         Keeper::Ephemeral { incarnation, child, .. } => {
-                            ephemeral.push((incarnation, child, meta.key.as_str()));
+                            ephemeral.push((incarnation, child, meta));
                         }
                         Keeper::ReaderPin { .. } => {
                             if !crate::reader_pin::stale(own, meta) {
@@ -545,6 +545,7 @@ impl Collector {
             }
         }
         let mut dead_ephemeral: Vec<&str> = Vec::new();
+        let mut dead_ephemeral_metas: Vec<&Meta> = Vec::new();
         if !ephemeral.is_empty() {
             let mut check_incarnations = BTreeSet::new();
             for &(incarnation, child, _) in &ephemeral {
@@ -558,11 +559,12 @@ impl Collector {
             } else {
                 BTreeSet::new()
             };
-            for &(incarnation, child, key) in &ephemeral {
+            for &(incarnation, child, meta) in &ephemeral {
                 let shredded =
                     child.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&child.tenant);
                 if shredded || decommissioned.contains(&incarnation) {
-                    dead_ephemeral.push(key);
+                    dead_ephemeral.push(meta.key.as_str());
+                    dead_ephemeral_metas.push(meta);
                 } else {
                     standing = true;
                 }
@@ -573,11 +575,9 @@ impl Collector {
         } else {
             confirm_stale_reader_pins(own, cell, &stale_reader_pins).await?
         };
-        let reapable_pin_bytes: u64 = reapable_pins
-            .iter()
-            .filter_map(|key| stale_reader_pins.get(key))
-            .map(|meta| meta.size)
-            .sum();
+        let reapable_pin_metas: Vec<&Meta> =
+            listed.iter().filter(|meta| reapable_pins.contains(&meta.key)).collect();
+        let reapable_pin_bytes: u64 = reapable_pin_metas.iter().map(|meta| meta.size).sum();
         let mut gone = Vec::new();
         for (at, child, key) in referring {
             let marked = layout::retired_of(key).is_some_and(|mark| marks.contains(mark.as_str()));
@@ -718,13 +718,14 @@ impl Collector {
             bucket::delete_all(own, stale_pins).await?;
         }
         if !whole {
+            let mut deleted_metas = dead_ephemeral_metas;
+            deleted_metas.extend(reapable_pin_metas);
             if prune_marks && !marks.is_empty() {
                 bucket::delete_all(own, &marks.into_iter().collect::<Vec<_>>()).await?;
                 // As for whole copies, charge and observe the marks but omit them from Report.
-                self.observe_copy(own, cell, &listed, false, &mark_metas);
-            } else {
-                self.observe_copy(own, cell, &listed, false, &[]);
+                deleted_metas.extend(mark_metas);
             }
+            self.observe_copy(own, cell, &listed, false, &deleted_metas);
             return Ok(report);
         }
         bucket::delete_all(bucket, &holds).await?;
@@ -1127,6 +1128,35 @@ impl Collector {
         Ok((report, Some(Passed { listing, usage })))
     }
 
+    /// Read-only selection of proven-dead keepers under `<C>refs/<lost_at>/` (already-marked stale
+    /// fork references, decommissioned/shredded ephemeral references, and confirmed-stale reader
+    /// pins), shared by [`Self::retire_dead_keepers_on_lost`] and [`Self::dry_run_cell`]
+    /// (review 1468 finding 6302).
+    async fn select_dead_keepers_at(
+        &self,
+        bucket: &impl Bucket,
+        cell: CellId,
+        lost_at: u64,
+        prechecked: Option<&BTreeSet<u64>>,
+    ) -> Result<DeadKeepersAt, Error> {
+        let listed = passed::list(bucket, cell).await?;
+        let origin_prefix = layout::origin(cell, lost_at);
+        let stale: Vec<String> =
+            listed.stale.into_iter().filter(|key| key.starts_with(&origin_prefix)).collect();
+        let objects_at: BTreeMap<String, Meta> =
+            listed.objects.into_iter().filter(|(key, _)| key.starts_with(&origin_prefix)).collect();
+        let retired_ephemeral: Vec<(String, String)> = self
+            .retired_ephemeral(bucket, cell, &objects_at, prechecked)
+            .await?
+            .into_iter()
+            .map(|(ref_key, idx_key)| (ref_key.to_owned(), idx_key))
+            .collect();
+        let reapable_keys = confirm_stale_reader_pins(bucket, cell, &objects_at).await?;
+        let reapable_pins: Vec<Meta> =
+            reapable_keys.into_iter().filter_map(|key| objects_at.get(&key).cloned()).collect();
+        Ok(DeadKeepersAt { stale, retired_ephemeral, reapable_pins })
+    }
+
     /// When a pass fails survey with [`Error::Lost`] specifically on a referred origin `(cell,
     /// lost_at)` whose `<C>refs/<lost_at>/` prefix is still non-empty (board 18894), retires ONLY
     /// proven-dead keepers under `<C>refs/<lost_at>/` (already-marked stale fork references,
@@ -1143,54 +1173,38 @@ impl Collector {
         taken: &LeaseTaking,
         prechecked: Option<&BTreeSet<u64>>,
     ) -> Result<Option<Report>, Error> {
-        let listed = passed::list(bucket, cell).await?;
-        let origin_prefix = layout::origin(cell, lost_at);
-        let stale_at: Vec<&str> = listed
-            .stale
-            .iter()
-            .map(String::as_str)
-            .filter(|key| key.starts_with(&origin_prefix))
-            .collect();
-        let objects_at: BTreeMap<String, Meta> = listed
-            .objects
-            .iter()
-            .filter(|(key, _)| key.starts_with(&origin_prefix))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let retired_ephemeral =
-            self.retired_ephemeral(bucket, cell, &objects_at, prechecked).await?;
-        let reapable_pins = confirm_stale_reader_pins(bucket, cell, &objects_at).await?;
-        let objects = stale_at.len() + retired_ephemeral.len() + reapable_pins.len();
+        let dead = self.select_dead_keepers_at(bucket, cell, lost_at, prechecked).await?;
+        let objects = dead.stale.len() + dead.retired_ephemeral.len() + dead.reapable_pins.len();
         if objects == 0 {
             return Ok(None);
         }
         if !self.holds(bucket, cell, taken).await? {
             return Ok(Some(Report::default()));
         }
-        let pin_bytes: u64 =
-            reapable_pins.iter().filter_map(|key| objects_at.get(key)).map(|meta| meta.size).sum();
+        let pin_bytes: u64 = dead.reapable_pins.iter().map(|meta| meta.size).sum();
         if !self.may_delete(objects, pin_bytes) {
             return Ok(None);
         }
         let mut report = Report::default();
-        if !reapable_pins.is_empty() {
-            let keys: Vec<&str> = reapable_pins.iter().map(String::as_str).collect();
+        if !dead.reapable_pins.is_empty() {
+            let keys: Vec<&str> = dead.reapable_pins.iter().map(|m| m.key.as_str()).collect();
             bucket::delete_all(bucket, &keys).await?;
-            report.deleted += reapable_pins.len();
+            report.deleted += dead.reapable_pins.len();
             report.deleted_bytes += pin_bytes;
         }
-        if !stale_at.is_empty() {
-            bucket::delete_all(bucket, &stale_at).await?;
-            report.retired += stale_at.len();
+        if !dead.stale.is_empty() {
+            let keys: Vec<&str> = dead.stale.iter().map(String::as_str).collect();
+            bucket::delete_all(bucket, &keys).await?;
+            report.retired += dead.stale.len();
         }
-        if !retired_ephemeral.is_empty() {
+        if !dead.retired_ephemeral.is_empty() {
             let ref_keys: Vec<&str> =
-                retired_ephemeral.iter().map(|(ref_key, _)| *ref_key).collect();
+                dead.retired_ephemeral.iter().map(|(ref_key, _)| ref_key.as_str()).collect();
             let idx_keys: Vec<&str> =
-                retired_ephemeral.iter().map(|(_, idx_key)| idx_key.as_str()).collect();
+                dead.retired_ephemeral.iter().map(|(_, idx_key)| idx_key.as_str()).collect();
             bucket::delete_all(bucket, &ref_keys).await?;
             bucket::delete_all(bucket, &idx_keys).await?;
-            report.retired += retired_ephemeral.len();
+            report.retired += dead.retired_ephemeral.len();
         }
         Ok(Some(report))
     }
@@ -1283,14 +1297,33 @@ impl Collector {
     /// writing its record, it takes the fork as given up on, as a pass mostly finds it. It goes
     /// over the cell in full, whatever the last pass recorded.
     pub async fn dry_run_cell(&self, bucket: &impl Bucket, cell: CellId) -> Result<DryRun, Error> {
-        let DrySurvey { epoch, pass, .. } = match self.dry_survey(bucket, cell).await {
-            Ok(Some(found)) => found,
-            Ok(None) => return Ok(DryRun::default()),
-            Err(Error::Fenced) => return Ok(DryRun { fenced: true, ..DryRun::default() }),
-            // cladefs: the record changing as it read it (doc-33): a pass would delete nothing.
-            Err(Error::Left(Left::Reread)) => return Ok(DryRun::default()),
-            Err(error) => return Err(error),
-        };
+        let mut lost_referred_at = None;
+        let DrySurvey { epoch, pass, .. } =
+            match self.dry_survey_tracking_lost(bucket, cell, Some(&mut lost_referred_at)).await {
+                Ok(Some(found)) => found,
+                Ok(None) => return Ok(DryRun::default()),
+                Err(Error::Fenced) => return Ok(DryRun { fenced: true, ..DryRun::default() }),
+                // cladefs: the record changing as it read it (doc-33): a pass would delete nothing.
+                Err(Error::Left(Left::Reread)) => return Ok(DryRun::default()),
+                Err(Error::Lost(lost)) => {
+                    if let Some((epoch, lost_at)) = lost_referred_at {
+                        let dead = self.select_dead_keepers_at(bucket, cell, lost_at, None).await?;
+                        if !dead.is_empty() {
+                            let mut retired = dead.stale;
+                            retired.extend(
+                                dead.retired_ephemeral.into_iter().map(|(ref_key, _)| ref_key),
+                            );
+                            return Ok(DryRun {
+                                doomed: dead.reapable_pins,
+                                retired,
+                                fenced: fenced(bucket, cell, epoch).await?,
+                            });
+                        }
+                    }
+                    return Err(Error::Lost(lost));
+                }
+                Err(error) => return Err(error),
+            };
         // cladefs: nor of a cell whose take is mid-way.
         if pass.is_mirrored_copy() || pass.taking() {
             return Ok(DryRun::default());
@@ -1313,10 +1346,20 @@ impl Collector {
 
     /// Keep the lease epoch and the full read-only survey for callers that need the reasons
     /// behind the pass. A skipped prefix, a race and an empty deletion set are distinct.
+    #[cfg(feature = "full")]
     async fn dry_survey(
         &self,
         bucket: &impl Bucket,
         cell: CellId,
+    ) -> Result<Option<DrySurvey>, Error> {
+        self.dry_survey_tracking_lost(bucket, cell, None).await
+    }
+
+    async fn dry_survey_tracking_lost(
+        &self,
+        bucket: &impl Bucket,
+        cell: CellId,
+        lost_referred_out: Option<&mut Option<(u64, u64)>>,
     ) -> Result<Option<DrySurvey>, Error> {
         if Self::is_foreign_in_single_bucket(bucket, cell).await? {
             return Ok(None);
@@ -1340,12 +1383,36 @@ impl Collector {
         #[cfg(feature = "full")]
         let listing = listed.as_ref().map(|first| first.digest);
         let surveyed = remembered.survey(bucket, cell, epoch, Writes::None, listed, shredded_cell);
+        let pass = match surveyed.await {
+            Ok(Some(pass)) => pass,
+            Ok(None) => return Err(Error::Fenced),
+            Err(error) => {
+                if let (Some(slot), Some(lost_at)) =
+                    (lost_referred_out, remembered.lost_referred_at)
+                {
+                    *slot = Some((epoch, lost_at));
+                }
+                return Err(error);
+            }
+        };
         Ok(Some(DrySurvey {
             epoch,
             #[cfg(feature = "full")]
             listing,
-            pass: surveyed.await?.ok_or(Error::Fenced)?,
+            pass,
         }))
+    }
+}
+
+struct DeadKeepersAt {
+    stale: Vec<String>,
+    retired_ephemeral: Vec<(String, String)>,
+    reapable_pins: Vec<Meta>,
+}
+
+impl DeadKeepersAt {
+    fn is_empty(&self) -> bool {
+        self.stale.is_empty() && self.retired_ephemeral.is_empty() && self.reapable_pins.is_empty()
     }
 }
 
@@ -1878,11 +1945,15 @@ async fn abandon(
                 return Ok(());
             };
             for meta in objects {
+                // Preserve `cell`'s staged head whenever ANY other incarnation still holds an
+                // ephemeral reference for `cell` — never consult `decommissioned(live_inc)` after
+                // the listing, because `live_inc` could have migrated `cell` to a newer live
+                // target and been decommissioned after the snapshot (review 1468 finding 6300).
+                // Truly dead ephemeral references are retired first by `decommission` or parent GC.
                 if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
                     layout::kind(&meta.key)
                     && (parent, at, child) == (origin.parent, origin.at, cell)
                     && live_inc != incarnation
-                    && !lifecycle::decommissioned(bucket, live_inc, origin.parent).await?
                 {
                     return Ok(());
                 }

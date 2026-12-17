@@ -1442,4 +1442,135 @@ mod handoff {
             }
         });
     }
+
+    // Review #1468 finding 6300: collector::abandon must not skip a listed other-incarnation
+    // ephemeral reference by checking `decommissioned(live_inc)` AFTER the listing — if 42
+    // migrated to 40 and was then decommissioned after the snapshot, skipping 42 abandons the
+    // staged head even though 40 is live.
+    #[test]
+    fn abandon_promotion_preserves_head_when_listed_incarnation_decommissions_late() {
+        struct DecommOnHead {
+            inner: Arc<Direct>,
+            trigger_tombstone: String,
+            origin: Origin,
+            child: CellId,
+            fired: std::sync::atomic::AtomicBool,
+        }
+
+        impl Bucket for DecommOnHead {
+            async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+                self.inner.list(prefix).await
+            }
+            async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+                self.inner.list_delimited(prefix, page).await
+            }
+            async fn get(&self, key: &str) -> Result<Object, Error> {
+                self.inner.get(key).await
+            }
+            async fn head(&self, key: &str) -> Result<Meta, Error> {
+                if key == self.trigger_tombstone
+                    && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    // Simulate 42 migrating to live 40, then 42 dying and being decommissioned
+                    // right before collector's post-listing tombstone HEAD for 42.
+                    lifecycle::refer_ephemeral(&*self.inner, self.origin, 40, self.child)
+                        .await
+                        .unwrap();
+                    lifecycle::decommission(&*self.inner, &BTreeSet::from([0]), 42, 0)
+                        .await
+                        .unwrap();
+                }
+                self.inner.head(key).await
+            }
+            async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+                self.inner.get_range(key, range).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                bytes: bytes::Bytes,
+                mode: PutMode,
+            ) -> Result<Version, Error> {
+                self.inner.put(key, bytes, mode).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), Error> {
+                self.inner.delete(key).await
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            async fn stopping(&self) {
+                self.inner.stopping().await
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
+            }
+        }
+
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (_, origin) = image(&inner, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            let keys = lifecycle::PromoteKeys {
+                owner: 99,
+                kek: None,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+            };
+            lifecycle::promote_ephemeral(
+                &*inner,
+                child,
+                bucket_cell::cell::Kind::Disk,
+                Some(origin),
+                10,
+                &keys,
+            )
+            .await
+            .unwrap();
+            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+
+            let wrapper = DecommOnHead {
+                inner: Arc::clone(&inner),
+                trigger_tombstone: layout::decommissioned(0, 42),
+                origin,
+                child,
+                fired: std::sync::atomic::AtomicBool::new(false),
+            };
+            bucket_cell::collector::collect_cell(&wrapper, child, 81).await.unwrap();
+            let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+            assert!(
+                !head.deleted(),
+                "late tombstone for 42 caused abandon to delete staged head while 40 is live"
+            );
+        });
+    }
+
+    // Review #1468 finding 6302: dry_run_cell must report the dead keepers that collect_cell
+    // would retire on a lost referred origin rather than failing with Error::Lost.
+    #[test]
+    fn dry_run_matches_collect_on_lost_origin_with_dead_keeper() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim.clone()));
+            let parent = test_cell(1);
+            lifecycle::delete(&*inner, parent, 1, 1).await.unwrap();
+            let segment = layout::flat::segment(parent, 0, 1);
+            inner.put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create).await.unwrap();
+            let pin = reader_pin::ReaderPin::acquire(&*inner, parent, 1).await.unwrap();
+            let pin_key = pin.key().to_owned();
+            sim.advance(reader_pin::PIN_STALE + 1);
+
+            let dry = Collector::new().dry_run_cell(&*inner, parent).await.expect(
+                "dry_run_cell should report dead keeper retirement rather than Error::Lost",
+            );
+            assert_eq!(dry.doomed.len(), 1);
+            assert_eq!(dry.doomed[0].key, pin_key);
+            assert!(inner.0.keys().contains(&pin_key), "dry_run_cell must not delete {pin_key}");
+            assert!(inner.0.keys().contains(&segment), "dry_run_cell must not delete {segment}");
+        });
+    }
 }
