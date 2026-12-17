@@ -29,11 +29,11 @@
 //! it before; the last lets its names go but keeps its totals, so that a cell closed stays
 //! counted, and one changed while closed, by another process, is counted anew at its next
 //! opening. A cell of the host's has one footprint however many times it is opened, by its
-//! directory's device and inode ([`of_host`]); its removal ([`crate::remove_cell_dir`]) forgets
+//! directory's device and inode ([`of_host`]); its removal ([`crate::remove_cell_dir_on`]) forgets
 //! it. A directory in memory has one of its own.
 //!
 //! **Allotments.** A directory a tenant is granted is an [`Allotment`]: the footprints of the cells
-//! in it summed, with the tenant's limit, and every allotment's together ([`total`]) with every
+//! in it summed, with the tenant's limit, and every allotment's together ([`total_on`]) with every
 //! tenant's limit (TASK-539.5). A cell's footprint is its allotment's whose directory holds it,
 //! the nearest; one in no allotment's is no tenant's, counted on its disk alone. An allotment made
 //! counts the cells in its directory not counted yet, closed, by one listing of each.
@@ -70,6 +70,8 @@ pub struct Footprint {
 /// A footprint's names, while any opening of its cell is alive.
 #[derive(Default)]
 struct Opened {
+    /// The first inventory succeeded. Registration alone precedes the fallible listing.
+    inventoried: bool,
     /// The openings alive.
     openings: usize,
     /// The takings of its cell directory alive in this process ([`Dir::take`]): the first, which
@@ -321,6 +323,38 @@ impl Footprint {
         reserve.admitted_onto((self.unframed(), self.open(), unflushed), len, grows)
     }
 
+    /// Preview the same limits as admission without making a pledge. A concurrent writer
+    /// can still win the space, so the flush worker must handle a real refusal too. Pressure on
+    /// the disk counts only for a cell past its share of it, as it does for the lag bound
+    /// ([`Footprint::over_share`], board 17374): a tenant within its share keeps its margin, which
+    /// `full` checks, and isn't slowed for its neighbour's backlog.
+    pub fn headroom_tight(&self, incoming_bytes: u64, margin: u64) -> bool {
+        let need = self.admitted(incoming_bytes, incoming_bytes).saturating_add(margin);
+        self.disk.as_ref().is_some_and(|disk| disk.under_pressure() && self.over_share())
+            || self.full(self.allotment().as_deref(), need).is_some()
+    }
+
+    fn full(&self, allotment: Option<&Allotment>, extra: u64) -> Option<DiskFull> {
+        let over = |tally: &Tally, limit: &AtomicU64| {
+            tally.charged().saturating_add(extra) > limit.load(Ordering::Relaxed)
+        };
+        match allotment {
+            Some(allotment)
+                if over(&allotment.tally, &allotment.limit)
+                    || allotment.group().is_some_and(|group| {
+                        group.charged().saturating_add(extra) > group.limit.load(Ordering::Relaxed)
+                    }) =>
+            {
+                Some(DiskFull::Allotment)
+            }
+            Some(allotment) if over(&allotment.total.tally, &allotment.total.limit) => {
+                Some(DiskFull::Total)
+            }
+            Some(allotment) if over(&allotment.tally, &allotment.share) => Some(DiskFull::Share),
+            _ => self.disk.as_ref().and_then(|disk| disk_full(disk, extra)),
+        }
+    }
+
     /// Admits `bytes` more held for a grant, as [`Footprint::admit`] does a write (board 14982).
     /// Zero adds nothing and is never refused, so lowering a grant while full still returns room.
     pub(crate) fn admit_held(self: &Arc<Self>, bytes: u64) -> Result<Pledge, DiskFull> {
@@ -338,23 +372,7 @@ impl Footprint {
         // Pledged first, so that two admitted at once each count the other.
         let pledge = Pledge::new(self.clone(), bytes);
         let allotment = self.allotment();
-        let over =
-            |tally: &Tally, limit: &AtomicU64| tally.charged() > limit.load(Ordering::Relaxed);
-        let full = match &allotment {
-            Some(allotment)
-                if over(&allotment.tally, &allotment.limit)
-                    || allotment.group().is_some_and(|group| {
-                        group.charged() > group.limit.load(Ordering::Relaxed)
-                    }) =>
-            {
-                Some(DiskFull::Allotment)
-            }
-            Some(allotment) if over(&allotment.total.tally, &allotment.total.limit) => {
-                Some(DiskFull::Total)
-            }
-            Some(allotment) if over(&allotment.tally, &allotment.share) => Some(DiskFull::Share),
-            _ => self.disk.as_ref().and_then(|disk| disk_full(disk)),
-        };
+        let full = self.full(allotment.as_deref(), 0);
         let Some(full) = full else {
             if let Some(allotment) = &allotment {
                 allotment.full.store(false, Ordering::Relaxed);
@@ -396,10 +414,12 @@ impl Footprint {
     pub(crate) fn attach<D: Dir>(&self, dir: &D) -> io::Result<()> {
         let mut opened = self.opened.lock().unwrap();
         if opened.openings == 0 {
+            fail::fail_point!("footprint::attach", |_| Err(io::Error::other("attach")));
             let found = dir.entries()?;
             let (files, dirs) = self.found(found);
             opened.files = files;
             opened.dirs = dirs;
+            opened.inventoried = true;
             opened.forgotten = false;
             self.counting(|tally| tally.cell(true));
         }
@@ -1032,6 +1052,68 @@ pub fn allotment(dir: &Path) -> io::Result<Arc<Allotment>> {
     allotment_on(crate::Host::process(), dir)
 }
 
+/// The governor's charge for a local cell directory, including reserves. On a cold host,
+/// inventory its files once, just as when establishing a tenant allotment. Never claim the
+/// cell or reattach a closed directory merely to sample it (board 18086).
+/// The caller excludes replacement during a cold inventory with `hold`. A daemon takes its
+/// cell table hold only on this path, never for a sample of an open or previously counted cell.
+pub fn charged_on<G>(
+    host: &Arc<crate::Host>,
+    path: &Path,
+    hold: impl FnOnce(&Path) -> io::Result<G>,
+) -> io::Result<u64> {
+    // Keep the inode alive across the ledger lookup. A live opening in the ledger alone
+    // could belong to another cell that recycled the sampled inode (review 1261).
+    let missing = || io::Error::from(io::ErrorKind::NotFound);
+    let pinned = pin_dir(path)?.ok_or_else(missing)?;
+    let id = pinned.id;
+    let canonical = host_fs::canonicalize(path)?;
+    fail::fail_point!("footprint::sampled");
+    let check = || {
+        if crate::host_dir_inode(path)? == Some(id) { Ok(()) } else { Err(missing()) }
+    };
+    let entry =
+        host.footprints.ledger.lock().unwrap().as_ref().and_then(|ledger| ledger.get(&id).cloned());
+    if let Some(fp) = entry {
+        let opened = fp.opened.lock().unwrap();
+        if opened.inventoried
+            && !opened.forgotten
+            && (fp.path() == Some(canonical.as_path()) || opened.openings > 0)
+        {
+            let charge = fp.charged();
+            drop(opened);
+            check()?;
+            return Ok(charge);
+        }
+    }
+    let _guard = hold(&canonical)?;
+    // Reject a replacement before attaching its footprint. The original directory could
+    // be back by the time we check the path again after inventory (review 1262).
+    let disk = crate::DiskDir::new_on(host, path)?;
+    if disk.identity() != id {
+        return Err(missing());
+    }
+    let fp = disk.footprint_on(host)?;
+    let mut opened = fp.opened.lock().unwrap();
+    if opened.forgotten {
+        return Err(missing());
+    }
+    if !opened.inventoried {
+        // Only a cold sample needs a walk. Keep the path held and check its identity
+        // before publishing any totals. No opening, page cache or open-cell reserve.
+        fail::fail_point!("footprint::inventory", |_| Err(io::Error::other("inventory")));
+        check()?;
+        let entries = disk.entries()?;
+        check()?;
+        drop(fp.found(entries));
+        opened.inventoried = true;
+    }
+    let charge = fp.charged();
+    drop(opened);
+    check()?;
+    Ok(charge)
+}
+
 /// Counts the footprint of each cell in `dir` on `host` not counted yet, at any depth: one listing
 /// of each. A cell directory is one holding its description, or what its deletion or making leaves
 /// of it.
@@ -1055,19 +1137,8 @@ fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
             count_cells_in_on(host, &path)?;
             continue;
         }
-        let id = dir_id(&path)?;
-        let canonical = host_fs::canonicalize(&path)?;
-        let counted = host
-            .footprints
-            .ledger
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|ledger| ledger.get(&id))
-            .is_some_and(|fp| fp.path() == Some(canonical.as_path()) || fp.has_openings());
-        if !counted {
-            drop(crate::HostDir::new_on(host, &path)?);
-        }
+        // The initial allotment scan already owns the tenant directory.
+        charged_on(host, &path, |_| Ok(()))?;
     }
     Ok(())
 }
@@ -1219,7 +1290,7 @@ pub enum DiskFull {
 /// Whether `disk` has no room for what is pledged on it: its cells' bytes, reserves and pledges,
 /// non-evictable CAS bytes, and its part cache past a band of it, which the governor evicts at
 /// once, past its allowance.
-fn disk_full(disk: &HostDisk) -> Option<DiskFull> {
+fn disk_full(disk: &HostDisk, extra: u64) -> Option<DiskFull> {
     if !disk.accepts_writes() {
         return Some(DiskFull::Disk);
     }
@@ -1233,7 +1304,8 @@ fn disk_full(disk: &HostDisk) -> Option<DiskFull> {
         disk.wake_governor();
     }
     let band = disk.headroom() / 4;
-    (committed.saturating_add(cache.saturating_sub(band)) > allowance).then_some(DiskFull::Disk)
+    (committed.saturating_add(cache.saturating_sub(band)).saturating_add(extra) > allowance)
+        .then_some(DiskFull::Disk)
 }
 
 /// A write admitted ([`Footprint::admit`]): what it holds of its cell's disk, allotment and every
@@ -1308,33 +1380,14 @@ pub fn allotments_on(host: &crate::Host) -> Vec<Arc<Allotment>> {
     live
 }
 
-/// Every allotment made on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn allotments() -> Vec<Arc<Allotment>> {
-    allotments_on(crate::Host::process())
-}
-
 /// What every allotment's cells' files on `host` take together.
 pub fn total_on(host: &crate::Host) -> &Tally {
     &host.footprints.total.tally
 }
 
-/// What every allotment's cells' files on the process's default host take together outside
-/// `madsim`.
-#[cfg(not(madsim))]
-pub fn total() -> &'static Tally {
-    total_on(crate::Host::process())
-}
-
 /// Every tenant's limit on `host`, if set.
 pub fn total_limit_on(host: &crate::Host) -> Option<u64> {
     Some(host.footprints.total.limit.load(Ordering::Relaxed)).filter(|limit| *limit != NONE)
-}
-
-/// Every tenant's limit on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub fn total_limit() -> Option<u64> {
-    total_limit_on(crate::Host::process())
 }
 
 /// Limits every allotment on `host` together to `bytes`, or lifts the limit, without.
@@ -1636,7 +1689,7 @@ struct PinnedDir {
 /// directory (at the same or another path) before `forget_pinned_on` finishes, while still
 /// catching any first opening that raced during removal (review 680 #4287, #4292).
 #[cfg(all(unix, not(madsim)))]
-fn pin_dir_for_removal(path: &Path) -> io::Result<Option<PinnedDir>> {
+fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
@@ -1676,7 +1729,7 @@ fn pin_dir_for_removal(path: &Path) -> io::Result<Option<PinnedDir>> {
 }
 
 #[cfg(any(not(unix), madsim))]
-fn pin_dir_for_removal(path: &Path) -> io::Result<Option<PinnedDir>> {
+fn pin_dir(path: &Path) -> io::Result<Option<PinnedDir>> {
     use host_fs::MetadataExt as _;
     match host_fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_dir() => {
@@ -1722,7 +1775,7 @@ pub(crate) fn removing_io_on<T>(
     path: &Path,
     forgotten: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
-    let pinned = pin_dir_for_removal(path)?;
+    let pinned = pin_dir(path)?;
     let removed = forgotten();
     if removed.is_ok() {
         forget_pinned_on(host, pinned);
@@ -1739,7 +1792,7 @@ pub(crate) fn removing_on<T>(
     path: &Path,
     forgotten: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let pinned = pin_dir_for_removal(path)
+    let pinned = pin_dir(path)
         .map_err(|err| anyhow::Error::new(err).context(format!("{}", path.display())))?;
     let removed = forgotten();
     if removed.is_ok() || removed.as_ref().is_err_and(crate::host::local_removed_despite_error) {

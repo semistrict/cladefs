@@ -268,12 +268,10 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
         out_of_reach: 0.0,
         out_for: Duration::ZERO,
     };
-    // 5s head-rewrite spacing exceeds max `buggify::hold` (2s) so neither cell can detach while
-    // both writers synchronize their fresh `head.wal = Some(W_1)` attachment before `BUCKET_OUTAGE`.
     const HEAD_SPACE: Duration = Duration::from_secs(5);
 
     let (bucket, faults, _) = world_spaced(HEAD_SPACE);
-    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal().with_wal_detach_idle_secs(2));
+    let (nodes, roots) = hosts_keeping(3, &bucket, Kept::wal());
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -364,8 +362,29 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     let (outage_a_tx, outage_a_rx) = futures::channel::oneshot::channel::<()>();
     let (outage_b_tx, outage_b_rx) = futures::channel::oneshot::channel::<()>();
 
-    // Spawn two concurrent guest writers on Host 1 so commits coalesce into shared WAL group-commit
-    // batches across segment rolls (including 3 x 32 KiB = 96 KiB multi-part commits in 64 KiB segs!).
+    // A commit can reach cold storage before the WAL barrier. Keep writing until the
+    // taking record names the volume, then leave the guest open and idle (board 18623).
+    async fn attach(
+        g: &cladefs::cladefsd::guest::Guest,
+        bucket: &RoutedBucket,
+        cell: u64,
+        tag: u64,
+        acked: &Mutex<BTreeMap<u64, Vec<u8>>>,
+    ) -> u64 {
+        let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+        let mut seq = g.next_sequence().await.unwrap();
+        loop {
+            let data = wal_block(tag, seq, 4096);
+            g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &data).await.unwrap();
+            g.commit(cladefs::Commit::Ordered).await.unwrap();
+            acked.lock().unwrap().insert(seq, data);
+            seq += 1;
+            if bucket_cell::head::get(bucket, id).await.unwrap().unwrap().wal.is_some() {
+                return seq;
+            }
+        }
+    }
+
     let writer_a = node(0).spawn({
         let acked = Arc::clone(&acked_a);
         let bucket = bucket.clone();
@@ -406,8 +425,6 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
             if go_drain_a_rx.await.is_err() {
                 return;
             }
-            // Re-open after the disk-fault burst and flush any pre-existing un-WALed local commits
-            // (`wal_cold_floor`, review 899 #5305) cleanly to cold storage.
             g.close();
             let g2 = guest().await;
             assert!(
@@ -419,53 +436,9 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
             if go_attach_a_rx.await.is_err() {
                 return;
             }
-            // Attach `<C>head.wal = Some(W_1)` freshly (exercising `ChunkKind::Reset`, #5289) and
-            // keep it attached until the coordinator injects `BUCKET_OUTAGE` (preventing a slow
-            // peer-attach seed such as seed 156 from letting an idle cell's cold uploader finish
-            // and detach before both cells enter `BUCKET_OUTAGE`).
-            let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell_a };
-            let mut seq = g2.next_sequence().await.unwrap();
-            let mut go_outage = go_outage_a_rx;
-            let mut attached_tx = Some(attached_a_tx);
-            loop {
-                let is_attached = tokio::select! {
-                    biased;
-                    res = &mut go_outage => {
-                        if res.is_err() {
-                            return;
-                        }
-                        break;
-                    }
-                    head = bucket_cell::head::get(&*bucket, cell_id) => {
-                        head.unwrap().and_then(|h| h.wal).is_some()
-                    }
-                };
-                if is_attached {
-                    if let Some(tx) = attached_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    tokio::select! {
-                        biased;
-                        res = &mut go_outage => {
-                            if res.is_err() {
-                                return;
-                            }
-                            break;
-                        }
-                        // If the peer cell takes a full `HEAD_SPACE` window to attach (e.g. seed
-                        // 156 under `Latency::NVME`), fall through after 500ms to issue a
-                        // keepalive WAL commit so cold catch-up cannot detach this cell out of
-                        // phase before both cells hold `head.wal` simultaneously.
-                        () = madsim::time::sleep(Duration::from_millis(500)) => {}
-                    }
-                }
-                let data = wal_block(101, seq, 4096);
-                let ext = cladefs::ExtentId { cell: cell_a, sequence: seq };
-                g2.write(ext, 0, &data).await.unwrap();
-                g2.commit(cladefs::Commit::Ordered).await.unwrap();
-                acked.lock().unwrap().insert(seq, data);
-                seq += 1;
-            }
+            let mut seq = attach(&g2, &bucket, cell_a, 101, &acked).await;
+            attached_a_tx.send(()).unwrap();
+            go_outage_a_rx.await.unwrap();
             // Under 100% bucket outage, steady-state `Fsync::Wal` MUST succeed with zero bucket I/O
             // for a 3 x 32 KiB = 96 KiB multi-part commit (guaranteed un-uploaded on crash!).
             let mut staged = Vec::new();
@@ -540,49 +513,9 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
             if go_attach_b_rx.await.is_err() {
                 return;
             }
-            let cell_id = bucket_cell::layout::CellId { tenant: 0, id: cell_b };
-            let mut seq = g2.next_sequence().await.unwrap();
-            let mut go_outage = go_outage_b_rx;
-            let mut attached_tx = Some(attached_b_tx);
-            loop {
-                let is_attached = tokio::select! {
-                    biased;
-                    res = &mut go_outage => {
-                        if res.is_err() {
-                            return;
-                        }
-                        break;
-                    }
-                    head = bucket_cell::head::get(&*bucket, cell_id) => {
-                        head.unwrap().and_then(|h| h.wal).is_some()
-                    }
-                };
-                if is_attached {
-                    if let Some(tx) = attached_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    tokio::select! {
-                        biased;
-                        res = &mut go_outage => {
-                            if res.is_err() {
-                                return;
-                            }
-                            break;
-                        }
-                        // If the peer cell takes a full `HEAD_SPACE` window to attach (e.g. seed
-                        // 156 under `Latency::NVME`), fall through after 500ms to issue a
-                        // keepalive WAL commit so cold catch-up cannot detach this cell out of
-                        // phase before both cells hold `head.wal` simultaneously.
-                        () = madsim::time::sleep(Duration::from_millis(500)) => {}
-                    }
-                }
-                let data = wal_block(202, seq, 4096);
-                let ext = cladefs::ExtentId { cell: cell_b, sequence: seq };
-                g2.write(ext, 0, &data).await.unwrap();
-                g2.commit(cladefs::Commit::Ordered).await.unwrap();
-                acked.lock().unwrap().insert(seq, data);
-                seq += 1;
-            }
+            let mut seq = attach(&g2, &bucket, cell_b, 202, &acked).await;
+            attached_b_tx.send(()).unwrap();
+            go_outage_b_rx.await.unwrap();
             let mut staged = Vec::new();
             for _ in 0..3 {
                 let data = wal_block(202, seq, 32 * 1024);
@@ -606,9 +539,7 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     });
 
     // Wait for both concurrent bursts (which ran under full bucket ODDS + DISK_FAULTS), then
-    // heal faults, drain any pre-existing `wal_cold_floor` commits + verify clean detach, re-attach
-    // `head.wal = Some(W_1)`, and inject a 100% bucket outage so both writers commit 96 KiB
-    // multi-part WAL-only commits before sudden power loss.
+    // heal faults and drain both cells before the WAL-only commits.
     let _ = burst_a_rx.await;
     let _ = burst_b_rx.await;
     host_fs::faults::set(host_fs::faults::Odds::NONE);
@@ -617,18 +548,31 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     let _ = go_drain_b_tx.send(());
     drained_a_rx.await.unwrap();
     drained_b_rx.await.unwrap();
+    // SyncCell explicitly detaches after upload. Use the default policy that keeps an
+    // open writer attached thereafter. With idle detach, the bucket can still show W_1
+    // while a detach is in flight and the next commit must wait for its bucket update.
+    mgr.spawn(async move {
+        for cell in [cell_a, cell_b] {
+            calling(1, || async move {
+                connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await
+            })
+            .await
+            .unwrap();
+        }
+    })
+    .await
+    .unwrap();
     wait_head_wal_cleared(&bucket, cell_a, Duration::from_secs(15)).await.unwrap();
     wait_head_wal_cleared(&bucket, cell_b, Duration::from_secs(15)).await.unwrap();
-    // Advance past the prior detach's head-rewrite pacing window so both cells attach in lockstep
-    // and hold `head.wal == Some(W_1)` for a full `HEAD_SPACE` window before `BUCKET_OUTAGE`.
+    // Advance past the prior detach's head-rewrite pacing window.
     madsim::time::sleep(HEAD_SPACE).await;
     let _ = go_attach_a_tx.send(());
     let _ = go_attach_b_tx.send(());
     attached_a_rx.await.unwrap();
     attached_b_rx.await.unwrap();
-    // Wait until both cells hold `head.wal == Some(W_1)` simultaneously, then immediately inject
-    // `BUCKET_OUTAGE` and wake both writers in the same cooperative turn so neither cell detaches
-    // before entering the outage phase.
+    // Exercise a full idle rewrite window without keepalives before checking both heads.
+    madsim::time::sleep(HEAD_SPACE).await;
+    let expected = bucket_cell::layout::parse_wal_uuid(&wal1).unwrap();
     let deadline = madsim::time::Instant::now() + Duration::from_secs(15);
     loop {
         let a_head =
@@ -641,7 +585,7 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
                 .unwrap();
         let a_wal = a_head.as_ref().and_then(|h| h.wal);
         let b_wal = b_head.as_ref().and_then(|h| h.wal);
-        if a_wal.is_some() && b_wal.is_some() {
+        if a_wal == Some(expected) && b_wal == Some(expected) {
             break;
         }
         assert!(
@@ -658,8 +602,14 @@ async fn wal_commits_survive_crashes_and_pvc_reattach() {
     faults.set(BUCKET_OUTAGE);
     let _ = go_outage_a_tx.send(());
     let _ = go_outage_b_tx.send(());
-    outage_a_rx.await.unwrap();
-    outage_b_rx.await.unwrap();
+    // The bucket cannot heal until both writers finish. A commit waiting on bucket I/O
+    // here would otherwise run until the seed runner kills the entire test (board 18623).
+    madsim::time::timeout(Duration::from_secs(15), async {
+        outage_a_rx.await.unwrap();
+        outage_b_rx.await.unwrap();
+    })
+    .await
+    .expect("both WAL commits must finish during the bucket outage");
     assert!(!acked_a.lock().unwrap().is_empty(), "cell A acked no WAL commits");
     assert!(!acked_b.lock().unwrap().is_empty(), "cell B acked no WAL commits");
 
@@ -1018,17 +968,94 @@ async fn wal_cold_catchup_detaches_while_open_under_gcs_spacing() {
     verify_blocks(node(1), cell, expected).await.unwrap();
 }
 
+#[madsim::test]
+async fn wal_requires_an_explicitly_durable_directory() {
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept { scratch_first: true, ..Kept::NONE });
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    manager()
+        .spawn(async move {
+            let mut client = connect(1).await;
+            let request = CreateCellRequest {
+                capacity: 64 << 20,
+                kind: CellKind::Disk as i32,
+                token: Some(1),
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            };
+            let err = client.create_cell(request.clone()).await.unwrap_err();
+            assert_eq!(cladefs::cladefsd::control::errno(&err), Some(cladefs::Errno::ENOTSUP));
+            client
+                .create_cell(CreateCellRequest { fsync: FsyncLevel::Ordered as i32, ..request })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+}
+
+#[madsim::test]
+async fn wal_placement_excludes_scratch_even_when_it_is_the_only_writable_disk() {
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let kept = Kept { scratch_first: true, ..Kept::multi_disk(1) };
+    let (nodes, _roots) = hosts_keeping(1, &bucket, kept);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    manager()
+        .spawn(async move {
+            wait_for_wal_id(1).await;
+            let mut c = connect(1).await;
+            let disks = c.list_disks(ListDisksRequest {}).await.unwrap().into_inner().disks;
+            assert!(disks.iter().any(|d| d.id == "disk-0" && d.wal_id.is_empty()));
+            assert!(disks.iter().any(|d| d.id == "disk-1" && !d.wal_id.is_empty()));
+            let request = CreateCellRequest {
+                capacity: 64 << 20,
+                kind: CellKind::Disk as i32,
+                token: Some(1),
+                fsync: FsyncLevel::Wal as i32,
+                ..Default::default()
+            };
+            c.create_cell(request.clone()).await.unwrap();
+            c.set_disk_governance(SetDiskGovernanceRequest {
+                id: "disk-1".into(),
+                placement: Some(DiskPlacementMode::DiskPlacementDrain as i32),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                c.create_cell(request.clone()).await.unwrap_err().code(),
+                tonic::Code::ResourceExhausted
+            );
+            c.create_cell(CreateCellRequest { fsync: FsyncLevel::Ordered as i32, ..request })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+}
+
 /// Board 16717: Disaster-recovery `--force-drop-wal` after permanent WAL volume loss clears
 /// `<C>head.wal = None` and recovers all cold-uploaded state cleanly.
 #[madsim::test]
 async fn wal_force_drop_recovers_after_permanent_volume_loss() {
+    recover_lost_volume(false).await;
+}
+
+#[madsim::test]
+async fn wal_declaration_allows_normal_take_after_permanent_volume_loss() {
+    recover_lost_volume(true).await;
+}
+
+async fn recover_lost_volume(global: bool) {
     let _latency = WalLatencyGuard::nvme();
     const HEAD_SPACE: Duration = Duration::from_secs(5);
     const BUCKET_OUTAGE: bucket_cell::faults::Odds =
         bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE };
     let (bucket, faults, _store) = world_spaced(HEAD_SPACE);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { loss_key: global, ..Kept::wal() });
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -1097,12 +1124,28 @@ async fn wal_force_drop_recovers_after_permanent_volume_loss() {
 
     // Normal foreign take is refused with WalHeld; force_drop_wal succeeds and clears head.wal.
     let wal1_copy = wal1.clone();
+    let loss_bucket = bucket.clone();
     mgr.spawn(async move {
         let err = take_wal_cell(2, cell, 2, false).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
         assert!(err.message().contains(&wal1_copy));
 
-        take_wal_cell(2, cell, 2, true).await.unwrap();
+        if global {
+            let id = bucket_cell::layout::parse_wal_uuid(&wal1_copy).unwrap();
+            let key = extent_keys::Secret::from_bytes(&[12; 32]);
+            let root = loss_bucket.own();
+            let other = bucket_cell::layout::new_wal_uuid_v7();
+            bucket_cell::wal_loss::declare(&*root, &key, other, "different volume").await.unwrap();
+            let err = take_wal_cell(2, cell, 2, false).await.unwrap_err();
+            assert!(err.message().contains(&wal1_copy));
+            bucket_cell::wal_loss::declare(&*root, &key, id, "permanent loss").await.unwrap();
+            bucket_cell::wal_loss::declare(&*root, &key, id, "retry").await.unwrap();
+            assert!(
+                bucket_cell::Bucket::wal_lost(&*loss_bucket, id).await.is_err(),
+                "shared test bucket must not inherit a daemon key"
+            );
+        }
+        take_wal_cell(2, cell, 2, !global).await.unwrap();
         let stat = connect(2)
             .await
             .stat_cell(StatCellRequest { tenant: 0, cell })
@@ -2450,12 +2493,8 @@ async fn multi_disk_pvc_wal_reattach_drains_and_places_on_owning_disk() {
     faults.set(bucket_cell::faults::Odds::NONE);
     node_local::start(nodes[1].id());
 
-    // Wait for Host 2 to boot with pvc1's persistent UUIDv7 on disk-1. Set disk-1 to Drain before
-    // taking c2 so we verify BOTH:
-    // - `stage_for_cell` respects `DiskPlacement::Drain` (`accepts_new_cells()`, review 1046) and
-    //   places c2's local cell directory on `disk-0` instead of `disk-1`, AND
-    // - `resolve_wal_for_cell` still routes c2 to `disk-1`'s reattached `pvc1` (`W_1`) via
-    //   `<C2>head.wal` / `has_recovered` across opens and post-boot commits in the same daemon!
+    // Drain prevents new placements on disk-1. The existing cell must still
+    // recover from its original directory on that reattached volume.
     let w1_expected = w1.clone();
     mgr.spawn(async move {
         for _ in 0..100 {
@@ -2947,7 +2986,9 @@ async fn wal_bucket_drain_mode_waits_for_cold_upload() {
     let drain_res = node()
         .spawn(async move {
             let daemon = crate::daemon_on(madsim::plugin::node()).expect("host 1 daemon");
-            daemon.drain(Duration::from_secs(15)).await
+            // Board 17913: even without faults or rewrite spacing the cold segment
+            // can be held twice, then its checkpoint, state and detach once each.
+            daemon.drain(drained_within(Duration::ZERO)).await
         })
         .await
         .unwrap();
@@ -3568,6 +3609,21 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
             ahead.extend(pending);
             let mut forged = entries.clone();
             forged.last_mut().unwrap().tag[0] ^= 1;
+            // Board 18528: a disk that isn't durable, its Ordered cells' commits in the ring
+            // too, is checked as a durable one is, and refused while the ring is ahead.
+            {
+                let scratch = disk.with_extension("scratch");
+                let ring = scratch.join("wal");
+                aio::create_dir_all_durably(&ring).await.unwrap();
+                aio::copy(legacy.join("wal.sb"), ring.join("wal.sb")).await.unwrap();
+                let (bytes, _) = image(1, PredecessorInfo::default(), &ahead);
+                write(&ring.join(segment_filename(1)), &bytes).await;
+                let daemon = cladefs::cladefsd::Daemon::new();
+                daemon.use_bucket(bucket.clone());
+                let err = daemon.boot_embedded(one_disk(&scratch, false)).await.unwrap_err();
+                assert!(format!("{err:#}").contains("exceeds uploaded"), "{err:#}");
+                assert_eq!(aio::read(ring.join(segment_filename(1))).await.unwrap(), bytes);
+            }
             for (records, reason) in
                 [(ahead, "exceeds uploaded"), (forged, "authentication failed")]
             {
@@ -3687,23 +3743,9 @@ async fn drain_during_legacy_open(
     bucket: &Arc<RoutedBucket>,
     faults: &bucket_cell::faults::Gate,
 ) {
-    use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
     let daemon = cladefs::cladefsd::Daemon::new();
     daemon.use_bucket(bucket.clone());
-    let mut cfg = Config::default();
-    cfg.daemon.token = Some(1);
-    cfg.memory.bytes = Some(ByteSize(256 << 20));
-    cfg.bucket.url = Some("memory:///cells".to_owned());
-    cfg.disks.push(DiskEntryConfig {
-        id: None,
-        path: disk.to_path_buf(),
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: PlacementSpec::ReadWrite,
-        wal_dir: None,
-    });
+    let cfg = one_disk(disk, true);
     let try_lock = |name: &str| {
         host_fs::may_block(|| {
             host_fs::Flock::try_lock(host_fs::File::open(disk.join(name)).unwrap())
@@ -3731,6 +3773,36 @@ async fn drain_during_legacy_open(
     faults.set(bucket_cell::faults::Odds::NONE);
     let err = result.unwrap_err();
     assert!(format!("{err:#}").contains("draining during volume open"), "{err:#}");
+}
+
+/// An embedded daemon's configuration of the one disk at `disk`.
+fn one_disk(disk: &std::path::Path, durable: bool) -> cladefs_core::config::Config {
+    use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
+    let mut cfg = Config::default();
+    cfg.daemon.token = Some(1);
+    cfg.memory.bytes = Some(ByteSize(256 << 20));
+    cfg.bucket.url = Some("memory:///cells".to_owned());
+    cfg.disks.push(DiskEntryConfig {
+        id: None,
+        path: disk.to_path_buf(),
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: PlacementSpec::ReadWrite,
+        durable,
+        wal_dir: None,
+    });
+    cfg
+}
+
+/// Boot advances the node generation, so the simulated disk crashes between setup and
+/// startup. Sync each file's contents before the caller syncs its directory (board 18569).
+fn write_before_boot(path: std::path::PathBuf, bytes: &[u8]) {
+    use host_fs::FileExt as _;
+    let file = host_fs::File::create(path).unwrap();
+    file.write_all_at(bytes, 0).unwrap();
+    file.sync_all().unwrap();
 }
 
 /// Boards 17308 & 17310: Automatic on-startup disk upgrade — a node booting with a legacy
@@ -3766,13 +3838,10 @@ async fn wal_startup_auto_upgrades_legacy_wal_sb_and_v20_store() {
             let d = disk_setup.clone();
             async move {
                 host_fs::may_block(|| {
-                    use host_fs::FileExt as _;
                     let legacy_wal = d.join("wal");
                     host_fs::create_dir_all_durably(&legacy_wal).unwrap();
                     let sb = local_cell::posix_wal::Superblock::new(legacy_uuid, 64 << 10).unwrap();
-                    let sb_file = host_fs::File::create(legacy_wal.join("wal.sb")).unwrap();
-                    sb_file.write_all_at(&sb.encode(), 0).unwrap();
-                    sb_file.sync_all().unwrap();
+                    write_before_boot(legacy_wal.join("wal.sb"), &sb.encode());
                     host_fs::sync_dir(&legacy_wal).unwrap();
 
                     let cdir = d
@@ -3786,9 +3855,7 @@ async fn wal_startup_auto_upgrades_legacy_wal_sb_and_v20_store() {
                         base32_id::Short(cell_id.id),
                         64u64 << 20,
                     );
-                    let store_file = host_fs::File::create(cdir.join("store")).unwrap();
-                    store_file.write_all_at(v20.as_bytes(), 0).unwrap();
-                    store_file.sync_all().unwrap();
+                    write_before_boot(cdir.join("store"), v20.as_bytes());
                     host_fs::sync_dir(&cdir).unwrap();
                 });
                 super::boot(1, &r, super::Home::Shared(b), Kept::wal()).await;
@@ -3825,6 +3892,104 @@ async fn wal_startup_auto_upgrades_legacy_wal_sb_and_v20_store() {
     assert!(
         upgraded_desc.starts_with("cladefs cell directory 21\n"),
         "startup auto-upgrade must upgrade v20 store to v21 when bucket storage >= 9, got: {upgraded_desc}"
+    );
+}
+
+/// Board 18528: a disk that isn't durable, holding the ring of a build before the durable volume
+/// with nothing in it to upload, serves its Ordered cells, as a durable one would, and stays a
+/// disk without a volume.
+#[madsim::test]
+async fn scratch_disk_with_a_drained_legacy_wal_serves() {
+    use local_cell::posix_wal::format::{
+        FORMAT, PredecessorInfo, SECTOR_SIZE, SegmentHeader, Superblock, segment_filename,
+    };
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let root = std::path::PathBuf::from(test_path("wal", "scratch-legacy-host"));
+    let legacy = root.join("wal");
+    let id = bucket_cell::layout::new_wal_uuid_v7();
+    let size = 64 << 10;
+    let handle = madsim::runtime::Handle::current();
+    let (b, r, l) = (Arc::clone(&bucket), root.clone(), legacy.clone());
+    let node = handle
+        .create_node()
+        .name("host-1")
+        .ip(super::host_ip(1))
+        .init(move || {
+            let (b, r, l) = (Arc::clone(&b), r.clone(), l.clone());
+            async move {
+                host_fs::may_block(|| {
+                    host_fs::create_dir_all_durably(&l).unwrap();
+                    let mut segment = SegmentHeader {
+                        version: FORMAT.current,
+                        sector_size: SECTOR_SIZE as u32,
+                        wal_id: id,
+                        segment_seq: 4,
+                        segment_bytes: size,
+                        predecessor: PredecessorInfo::default(),
+                        flags: 0,
+                    }
+                    .encode()
+                    .to_vec();
+                    segment.resize(size as usize, 0);
+                    for (name, bytes) in [
+                        ("wal.sb".to_owned(), Superblock::new(id, size).unwrap().encode().to_vec()),
+                        (segment_filename(4), segment),
+                    ] {
+                        write_before_boot(l.join(name), &bytes);
+                    }
+                    host_fs::sync_dir(&l).unwrap();
+                });
+                super::boot(
+                    1,
+                    &r,
+                    super::Home::Shared(b),
+                    Kept { scratch_first: true, ..Kept::NONE },
+                )
+                .await;
+            }
+        })
+        .build();
+    let _ended = crate::Ended(vec![node.id()]);
+    manager()
+        .spawn(async {
+            connect(1)
+                .await
+                .create_cell(CreateCellRequest {
+                    capacity: 64 << 20,
+                    kind: CellKind::Disk as i32,
+                    token: Some(1),
+                    fsync: FsyncLevel::Ordered as i32,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    let (left, volume, locked) = handle
+        .get_node(node.id())
+        .unwrap()
+        .spawn(async move {
+            host_fs::may_block(|| {
+                let lock = host_fs::File::open(legacy.join("wal.lock")).unwrap();
+                (
+                    ["wal.sb".to_owned(), segment_filename(4)]
+                        .map(|name| host_fs::exists(legacy.join(name)).unwrap()),
+                    host_fs::exists(root.join("volume.sb")).unwrap(),
+                    host_fs::Flock::try_lock(lock).map(drop).map_err(|err| err.kind()),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(left, [true, true], "a ring with no batch is left as it is");
+    assert!(!volume, "a disk that isn't durable never becomes a volume");
+    // An older build, whose `[wal].dir` could name this ring, must not write to it meanwhile.
+    assert_eq!(
+        locked,
+        Err(std::io::ErrorKind::WouldBlock),
+        "the daemon holds wal.lock while it runs"
     );
 }
 
@@ -5022,7 +5187,9 @@ async fn wal_block_device_overwrite_coalescing_and_snapshots() {
 
     verify_bd(node(1), cell, DISK_BYTES, expected_final, "final").await;
 
-    // Fork v1 and v2 on Host 2 and verify both snapshots byte-for-byte!
+    // Reading the final bytes does not imply Host 2's lazy take has published its
+    // first state. Both forks need a trusted view of the parent (board 18033).
+    wait_take_done(&bucket, cell, Duration::from_secs(60)).await.unwrap();
     let (fork_v1, fork_v2) = node(1)
         .spawn(async move {
             let g1 = guest().await;

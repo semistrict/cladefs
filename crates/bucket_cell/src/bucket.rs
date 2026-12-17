@@ -276,6 +276,15 @@ impl ByteRange {
 
 /// A bucket of objects, or a prefix of one.
 pub trait Bucket: BucketSend + BucketSync + 'static {
+    /// A raw backend has no operator authority. Daemon buckets resolve declarations
+    /// through their root, even when the cell is in another member.
+    fn wal_lost(
+        &self,
+        _id: [u8; 16],
+    ) -> impl Future<Output = Result<bool, crate::Error>> + BucketSend {
+        std::future::ready(Ok(false))
+    }
+
     fn get(&self, key: &str) -> impl Future<Output = Result<Object, Error>> + BucketSend;
 
     /// cladefs: reads the object at `key` only if its version differs from `if_none_match`
@@ -422,13 +431,6 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         // match (board 16322); outside the simulation fall back to process RNG (`SimBucket`
         // overrides this with its own deterministic PRNG).
         node_local::sim_random_u64().unwrap_or_else(rand::random)
-    }
-
-    #[cfg(all(feature = "wasm-client", not(feature = "full")))]
-    fn random_u64(&self) -> u64 {
-        let mut buf = [0u8; 8];
-        extent_keys::random::fill(&mut buf);
-        u64::from_le_bytes(buf)
     }
 
     /// cladefs: the numbers of every bucket an ephemeral cell's reference may live in, including

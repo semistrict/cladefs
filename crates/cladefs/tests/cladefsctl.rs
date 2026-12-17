@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod common;
+use common::process::SpawnedDaemon;
 
 /// cladefsctl, acting on cells itself, with `env` in its environment, or through a daemon,
 /// `cladefsd`, of its own.
 struct Cladefsctl {
     /// The daemon's control socket, and the daemon, which goes with this.
-    daemon: Option<(PathBuf, KillOnDrop)>,
+    daemon: Option<(PathBuf, SpawnedDaemon)>,
     env: Vec<(&'static str, String)>,
 }
 
@@ -63,16 +64,7 @@ fn build_daemon_config(
     cfg.daemon.control_socket = Some(dir.join("control.sock"));
     cfg.daemon.token = Some(1);
     cfg.bucket.url = Some("memory:///cells".to_owned());
-    cfg.disks.push(cladefs::config::DiskEntryConfig {
-        id: None,
-        path: disk.to_path_buf(),
-        cap: None,
-        headroom: None,
-        cache_cap: None,
-        dirty_budget: None,
-        placement: cladefs::config::PlacementSpec::ReadWrite,
-        wal_dir: None,
-    });
+    cfg.disks.push(common::process::disk_entry(disk.to_path_buf()));
     let mut extra_env = Vec::new();
     for &(name, value) in env {
         match name {
@@ -80,18 +72,7 @@ fn build_daemon_config(
             "CLADEFSD_TOKEN" => cfg.daemon.token = value.parse().ok(),
             "CLADEFSD_GRPC" => cfg.daemon.control_socket = Some(PathBuf::from(value)),
             "CLADEFSD_ROOTS" => {
-                cfg.disks = std::env::split_paths(value)
-                    .map(|path| cladefs::config::DiskEntryConfig {
-                        id: None,
-                        path,
-                        cap: None,
-                        headroom: None,
-                        cache_cap: None,
-                        dirty_budget: None,
-                        placement: cladefs::config::PlacementSpec::ReadWrite,
-                        wal_dir: None,
-                    })
-                    .collect();
+                cfg.disks = std::env::split_paths(value).map(common::process::disk_entry).collect();
             }
             "CLADEFSD_PART_CACHE" => cfg.disk.part_cache = true,
             "CLADEFSD_EPHEMERAL" => cfg.disk.ephemeral_journal = Some(PathBuf::from(value)),
@@ -114,8 +95,11 @@ fn build_daemon_config(
 /// environment too, and its standard error `stderr`, once it serves its control API and VM
 /// processes: the control socket, and the daemon, which goes with this. Each socket waited for: on
 /// macOS a test's VM found no `vms.sock` yet once the control socket served.
-fn daemon(dir: &Path, env: &[(&str, &str)], stderr: std::process::Stdio) -> (PathBuf, KillOnDrop) {
-    use std::time::{Duration, Instant};
+fn daemon(
+    dir: &Path,
+    env: &[(&str, &str)],
+    stderr: std::process::Stdio,
+) -> (PathBuf, SpawnedDaemon) {
     let disk = dir.join("disk0");
     std::fs::create_dir_all(&disk).unwrap();
     let (cfg, extra_env) = build_daemon_config(dir, &disk, env);
@@ -124,24 +108,11 @@ fn daemon(dir: &Path, env: &[(&str, &str)], stderr: std::process::Stdio) -> (Pat
     let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
     command.args(["--config", config_path.to_str().unwrap()]).envs(extra_env).stderr(stderr);
     let child = command.spawn().unwrap();
-    let child = KillOnDrop(child);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    for socket in [&control, &dir.join("vms.sock")] {
-        while std::os::unix::net::UnixStream::connect(socket).is_err() {
-            assert!(Instant::now() < deadline, "the daemon never served at {}", socket.display());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+    let child = SpawnedDaemon::new(child);
+    common::process::wait_for_sockets(&[&control, &dir.join("vms.sock")], |socket| {
+        format!("the daemon never served at {}", socket.display())
+    });
     (control, child)
-}
-
-struct KillOnDrop(std::process::Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// TASK-154: `cladefsctl drop` deletes what `take` made, a copy of a cell this host holds nothing
@@ -200,4 +171,86 @@ fn cells_open_elsewhere_are_left_alone_through_the_daemon() {
         assert!(std::time::Instant::now() < deadline, "delete never succeeded after close");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[test]
+fn declaring_loss_prevents_reuse_of_the_old_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("disk");
+    let root = dir.path().join("bucket");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let url = format!("file://{}/", root.display());
+    let key = dir.path().join("loss.key");
+    std::fs::write(&key, [42; 32]).unwrap();
+    let (mut cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
+    cfg.disks[0].durable = true;
+    cfg.wal.loss_key_file = Some(key);
+    cfg.bucket.url = Some(url.clone());
+    let config = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
+    let master = "ab".repeat(32);
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };
+    ctl.run(&[Path::new("format-bucket"), Path::new(&url)]).unwrap();
+    let id = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let volume = local_cell::wal_volume::WalVolume::open(&disk, None).await.unwrap();
+        let id = bucket_cell::layout::format_wal_uuid(volume.id());
+        volume.shutdown().await;
+        id
+    });
+    ctl.run(&[
+        Path::new("--config"),
+        &config,
+        Path::new("declare-wal-lost"),
+        Path::new(&url),
+        Path::new(&id),
+        Path::new("lost PVC"),
+    ])
+    .unwrap();
+    let message = boot_refusal(dir.path(), &config, &master);
+    assert!(message.contains("was declared lost") && message.contains(&id), "{message}");
+}
+
+#[test]
+fn scratch_disks_cannot_bypass_directory_or_legacy_wal_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("disk");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let (cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
+    let config = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
+    let master = "ab".repeat(32);
+    std::os::unix::fs::symlink(&outside, disk.join("cells")).unwrap();
+    let message = boot_refusal(dir.path(), &config, &master);
+    assert!(message.contains("cells directory"), "{message}");
+    std::fs::remove_file(disk.join("cells")).unwrap();
+    std::fs::create_dir_all(disk.join("wal")).unwrap();
+    std::fs::write(disk.join("wal/wal.sb"), b"legacy").unwrap();
+    let message = boot_refusal(dir.path(), &config, &master);
+    // Board 18528: a scratch disk checks its legacy ring as a durable one does.
+    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
+}
+
+fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
+    use std::time::{Duration, Instant};
+    let log = dir.join("daemon.log");
+    let mut child = SpawnedDaemon::new(
+        Command::new(env!("CARGO_BIN_EXE_cladefsd"))
+            .arg("--config")
+            .arg(config)
+            .env("CLADEFS_MASTER_KEY", master)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let exited = loop {
+        if let Some(exited) = child.exited() {
+            break exited;
+        }
+        assert!(Instant::now() < deadline, "daemon did not refuse the disk");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!exited.success());
+    std::fs::read_to_string(log).unwrap()
 }
