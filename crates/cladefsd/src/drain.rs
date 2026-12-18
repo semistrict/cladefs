@@ -105,9 +105,6 @@ pub struct Left {
     /// Whether a final local durability barrier (`flush`/`close`) failed during `DrainMode::Wal`
     /// shutdown (High #12).
     pub wal_drain_failed: bool,
-    /// cladefs: whether the CAS's flush failed: blobs given it, or action results kept, not all in
-    /// the bucket (board 15894, review 509 finding 3219).
-    pub cas: bool,
 }
 
 impl std::fmt::Display for Left {
@@ -125,7 +122,6 @@ impl std::fmt::Display for Left {
             uploaders,
             pending_makings,
             wal_drain_failed,
-            cas,
         } = self;
         write!(
             f,
@@ -152,9 +148,6 @@ impl std::fmt::Display for Left {
         }
         if *fuse > 0 {
             write!(f, ", and {fuse} FUSE disk files not committed")?;
-        }
-        if *cas {
-            write!(f, ", and the CAS's blobs or action results not all in the bucket")?;
         }
         match health {
             true => write!(f, "; the health service never reported NOT_SERVING"),
@@ -211,7 +204,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     daemon.closing_connections.send_replace(true);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
-    let mut cas_failed = false;
     let mut makings_timed_out = false;
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
@@ -221,12 +213,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.calls_work.done().await;
             daemon.peers_work.done().await;
             daemon.peer_transport.done().await;
-            // cladefs: every blob its CAS was given in the bucket, and every action result whose
-            // outputs are (board 15894): no call puts more now.
-            // Its failure the drain's, the rest drained all the same (review 509 finding 3219).
-            if let Some(cas) = crate::cas::on(daemon) {
-                cas_failed = cas.drain().await.is_err();
-            }
             crate::promote::stop_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
             // cladefs: the cells made here, their heads made in the background (board 16305): a
@@ -313,7 +299,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     match drained {
         Ok((true, 0, false))
             if !health
-                && !cas_failed
                 && !makings_timed_out
                 && exports_left == 0
                 && fuse_failed == 0
@@ -345,7 +330,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 pending_makings
             },
             wal_drain_failed,
-            cas: cas_failed,
         }),
     }
 }

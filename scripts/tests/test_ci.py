@@ -204,8 +204,7 @@ class Ci(unittest.TestCase):
         self.assertEqual(linux_by_name["unit"]["unit_targets"], f"//crates/... -{latency}")
         self.assertEqual(linux_by_name["RPC latency"]["parts"], "unit")
         self.assertEqual(linux_by_name["RPC latency"]["unit_targets"], latency)
-        self.assertNotIn("workspace (1/2)", linux_by_name)
-        self.assertNotIn("workspace (2/2)", linux_by_name)
+        self.assertNotIn("workspace", [e["parts"] for e in rust_pr["linux"]])
         self.assertEqual(linux_by_name["clippy"]["parts"], "clippy")
         self.assertTrue(linux_by_name["clippy"]["use_bazel"])
         self.assertEqual(linux_by_name["clippy"]["clippy_part"], "all")
@@ -262,25 +261,26 @@ class Ci(unittest.TestCase):
         self.assertFalse(guest_by_name["scripts"]["skip_cocci"])
         self.assertEqual(guest_pr["macos"], [])
 
-        # Full push to main runs full 2-way Bazel workspace (with FUSE unit tests), unified clippy,
+        # Full push to main runs full Bazel workspace (with FUSE unit tests), unified clippy,
         # 200 madsim seeds + searches, sim, object-stores, soak, musl-release, auxiliary checks,
         # and full macOS; firecracker-series runs only when vendor/firecracker moved (or dispatch).
         main_push = CI_MATRIX.compute("push", [])
         main_by_name = {e["name"]: e for e in main_push["linux"]}
-        self.assertIn("workspace (1/2)", main_by_name)
-        self.assertIn("workspace (2/2)", main_by_name)
-        self.assertTrue(main_by_name["workspace (1/2)"]["use_bazel"])
-        self.assertFalse(main_by_name["workspace (1/2)"]["skip_fuse"])
+        self.assertEqual(
+            [(e["name"], e["workspace_targets"], e["cache_key"]) for e in main_push["linux"]
+             if e["parts"] == "workspace" or e["cache_key"] == "workspace"],
+            [("workspace", f"//crates/... -{latency}", "workspace"), ("RPC latency", latency, "latency")],
+        )
+        self.assertTrue(main_by_name["workspace"]["use_bazel"])
+        self.assertFalse(main_by_name["workspace"]["skip_fuse"])
         # Check before grouping by name, which would hide duplicate jobs.
         for matrix, part in [(rust_pr, "unit"), (main_push, "workspace")]:
             self.assertEqual(
                 [e["name"] for e in matrix["linux"] if e[f"{part}_targets"] == latency],
                 ["RPC latency"],
             )
-        self.assertIn("-//crates/cladefs/...", main_by_name["workspace (1/2)"]["workspace_targets"].split())
         self.assertEqual(main_by_name["RPC latency"]["parts"], "workspace")
         self.assertEqual(main_by_name["RPC latency"]["workspace_targets"], latency)
-        self.assertIn(f"-{latency}", main_by_name["workspace (2/2)"]["workspace_targets"].split())
         self.assertIn("clippy", main_by_name)
         self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
         self.assertIn("fuzz", main_by_name)
@@ -292,7 +292,7 @@ class Ci(unittest.TestCase):
         self.assertTrue(main_by_name["firecracker"]["submodules"])
         self.assertFalse(main_by_name["scripts"]["submodules"])
         self.assertTrue(main_by_name["firecracker"]["use_bazel"])
-        self.assertFalse(main_by_name["workspace (1/2)"]["submodules"])
+        self.assertFalse(main_by_name["workspace"]["submodules"])
         self.assertTrue(main_push["run_soak"])
         self.assertTrue(main_push["run_object_stores"])
         self.assertTrue(main_push["run_musl_release"])
@@ -434,7 +434,7 @@ class Ci(unittest.TestCase):
         runner = ROOT / "tools" / "bazel" / "run_isolated_rust_test.py"
         nextest_toml = ROOT / ".config" / "nextest.toml"
 
-        # 1) Filter real [profile.unit] entries for package(cladefs_core) and binary_id(cladefs::cas).
+        # 1) Filter real [profile.unit] entries for package(cladefs_core) and binary_id(cladefs::cells).
         ran_log = tmp / "ran_core.txt"
         fake_core = tmp / "fake_core"
         fake_core.write_text(
@@ -463,32 +463,32 @@ class Ci(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(ran_log.read_text().splitlines(), ["open_cell::tests::fast_unit"])
 
-        ran_cas = tmp / "ran_cas.txt"
-        fake_cas = tmp / "fake_cas"
-        fake_cas.write_text(
+        ran_cells = tmp / "ran_cells.txt"
+        fake_cells = tmp / "fake_cells"
+        fake_cells.write_text(
             "#!/usr/bin/env bash\n"
             "if [[ $1 == --list ]]; then\n"
-            "  printf 'large_blob_past_48mib_streams_peer_first_and_from_bucket: test\\n"
-            "small_blob: test\\n'\n"
+            "  printf 'forks_and_takes_cells: test\\n"
+            "fast_cell_test: test\\n'\n"
             "  exit 0\n"
             "fi\n"
             'printf "%s\\n" "${!#}" >> "$RAN_LOG"\n'
         )
-        fake_cas.chmod(0o755)
+        fake_cells.chmod(0o755)
         done = subprocess.run(
-            ["python3", str(runner), str(fake_cas)],
+            ["python3", str(runner), str(fake_cells)],
             env={
                 "PATH": os.environ["PATH"],
                 "CLADEFS_UNIT_PROFILE": "1",
                 "CLADEFS_TEST_PACKAGE": "cladefs",
-                "CLADEFS_TEST_BINARY": "cas",
+                "CLADEFS_TEST_BINARY": "cells",
                 "CLADEFS_NEXTEST_TOML": str(nextest_toml),
-                "RAN_LOG": str(ran_cas),
+                "RAN_LOG": str(ran_cells),
             },
             capture_output=True, text=True,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(ran_cas.read_text().splitlines(), ["small_blob"])
+        self.assertEqual(ran_cells.read_text().splitlines(), ["fast_cell_test"])
 
         # 2) Enforce per-test slow-timeout and kill the test's whole process group.
         short_toml = tmp / "nextest.toml"
@@ -706,12 +706,14 @@ class Ci(unittest.TestCase):
         self.assertIn("parts: [shuttle, madsim]", nightly_macos)
 
     def test_firecracker_lock_and_fast_checks_do_not_stall_unrelated_jobs(self):
-        """Board 10216 + CI latency fix: `changes` runs fast git-only checks (test-weakening,
+        """Board 10216 + CI latency fix: `changes` runs fast checks (source inventory, test-weakening,
         format-freeze, firecracker-forward) in one checkout, while heavy auxiliary checks
         (firecracker-lock, deny, formats, ops-examples, firecracker-series) are gated on `changes`
         outputs and never serialize unrelated `test` jobs on the critical path."""
         text = CI.read_text()
         changes = workflow_job(text, "changes")
+        self.assertIn("run: scripts/check-subsystem-verification.py --inventory-only", changes)
+        self.assertRegex(TEST_SH.read_text(), r'(?m)^ +"\$root/scripts/check-subsystem-verification.py"$')
         self.assertIn('scripts/test-weakening.py "$BEFORE..$AFTER"', changes)
         self.assertIn('scripts/format-freeze.py "$BEFORE..$AFTER"', changes)
         self.assertIn('scripts/firecracker-forward.sh "$BEFORE" "$GITHUB_SHA"', changes)
@@ -888,6 +890,29 @@ class AptInstall(unittest.TestCase):
             "https://mirrors.mit.edu/ubuntu/\tpriority:11",
         ]))
         self.assertEqual(asked, ASKED_UPDATE + ASKED_INSTALL)
+
+    def test_guest_checks_install_only_spatch_dependencies(self):
+        for path in ("guest/linux/driver.c", ".github/actions/apt-install/apt-install.sh"):
+            with self.subTest(path=path):
+                matrix = CI_MATRIX.compute("pull_request", [path])
+                scripts = next(job for job in matrix["linux"] if job["name"] == "scripts")
+                self.assertFalse(scripts["skip_cocci"])
+                status, _, _, asked = self.install(UBUNTU_COM, packages=scripts["packages"].split())
+                self.assertEqual(status, 0)
+                self.assertEqual(asked, ASKED_UPDATE +
+                                 f"{UBUNTU_ONLY} install -y --no-install-recommends coccinelle\n")
+
+        status, _, _, asked = self.install(UBUNTU_COM, packages=("coccinelle", "clang"))
+        self.assertEqual(status, 0)
+        self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y coccinelle clang\n")
+
+        # A warm image can reduce a mixed request to just Coccinelle.
+        status, _, _, asked = self.install(
+            UBUNTU_COM, packages=("coccinelle", "clang"),
+            tools={"dpkg-query": '[[ $3 == clang ]] && echo "install ok installed"'},
+            env={"CLADEFS_APT_CHECK_INSTALLED": "1"})
+        self.assertEqual(status, 0)
+        self.assertEqual(asked, ASKED_UPDATE + f"{UBUNTU_ONLY} install -y coccinelle\n")
 
     def test_names_that_dont_resolve_are_dropped_so_apt_waits_on_none(self):
         """2026-11-11: no ubuntu.com name resolved on GitHub's runners for hours."""
@@ -1353,6 +1378,23 @@ class BazelAction(unittest.TestCase):
         self.assertTrue(shared.exists())
         self.assertFalse(second.exists())
         self.assertFalse(tree.exists())
+
+        # Bazel records execution timestamps in ActionResult.execution_metadata.
+        # With room for one result, prefer more work saved per byte, even over
+        # a smaller file or a slower but disproportionately large link.
+        def timed_action(byte, size, seconds):
+            blob = write("cas", byte * size, 30)
+            start = field(7, bytes([8, 10]))
+            end = field(8, bytes([8, 10 + seconds]))
+            return write("ac", field(2, output(blob)) + field(9, start + end), 30), blob
+
+        cheap = timed_action(b"a", 3000, 1)
+        compile_action = timed_action(b"b", 4000, 20)
+        link_action = timed_action(b"c", 6000, 22)
+        target = sum(p.stat().st_size for p in link_action)
+        prune(target + 1)
+        self.assertTrue(all(p.exists() for p in compile_action))
+        self.assertFalse(any(p.exists() for p in cheap + link_action))
 
     def test_prune_repo_cache_removes_contents_dir_and_evicts_oldest_entries_whole(self):
         tmp = Path(tempfile.mkdtemp())
