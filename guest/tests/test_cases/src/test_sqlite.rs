@@ -11,14 +11,18 @@
 //!   case's own SQLite loads it (SQLITE_CLADEFS_EXT names it), grants itself each cell and opens
 //!   it by the name it was given. Its pages are the daemon's cache's, mapped into the process.
 //!   `direct` (rollback journal, `synchronous=FULL`), `direct-mmap` (the same, its reads in
-//!   place: `mmap_size`), `direct-wal` (WAL, `synchronous=FULL`).
+//!   place: `mmap_size`), `direct-exclusive` (`locking_mode=EXCLUSIVE`, `synchronous=OFF`: no
+//!   lock's traffic, each transaction still committed, at commit phase two). The VFS refuses WAL
+//!   (its log would be memory) and keeps its journals in memory: each transaction is one commit
+//!   of the cell, whatever `synchronous` says.
 //! - **in a VM**: a Firecracker VM on a disk cell (`F_DISK`), which it formats XFS and mounts
 //!   `dax=always`, running SQLite's unix VFS there: `vm-delete-full` (rollback journal,
 //!   `synchronous=FULL`), `vm-wal-full` (WAL, `synchronous=FULL`), and `vm-wal-normal` (WAL,
 //!   durable at checkpoints only: no commit is).
 //!
-//! Each `FULL` configuration makes every commit durable as cladefs makes a commit durable, a cell's
-//! commit: the direct ones through the VFS's sync, the VM's through XFS's fsync, the disk's flush.
+//! Every configuration but `vm-wal-normal` makes each commit durable as cladefs makes a commit
+//! durable, a cell's commit: the direct ones through the VFS, the VM's through XFS's fsync, the
+//! disk's flush.
 //! Both sides print their rows of `sqlite_workloads`'s table on standard output, the guest's
 //! through the console, and the case reports them, a comparison under them; and, with
 //! CLADEFS_BENCH_RESULTS, writes them there (`bench-sqlite-xfs-dax-disk.json`). A measurement, in
@@ -37,7 +41,10 @@ const DIRECT: &[(&str, &str)] = &[
         "direct-mmap",
         "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA mmap_size = 1073741824",
     ),
-    ("direct-wal", "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL"),
+    (
+        "direct-exclusive",
+        "PRAGMA journal_mode = DELETE; PRAGMA locking_mode = EXCLUSIVE; PRAGMA synchronous = OFF",
+    ),
 ];
 
 /// The VM's configurations, on XFS with DAX: each its name and its pragmas.
