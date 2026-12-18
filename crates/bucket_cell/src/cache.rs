@@ -1301,8 +1301,8 @@ impl Cache {
     /// cladefs: what it kept as it opened ([`Cache::holdings`]): what it found on its disks, those
     /// failing their checks or superseded removed, then evicted as far as its budget needs, before
     /// it read, fetched or adopted anything. What a fresh daemon's cache finds of what an earlier
-    /// one left, whatever the daemon's boot then keeps in it (a hand-over it finishes adopting its
-    /// cell's segments, evicting others).
+    /// one left, whatever the daemon's boot then keeps in it (an upload it goes on with adopting
+    /// segments the bucket already holds, evicting others).
     #[cfg(madsim)]
     pub fn opened_holdings(&self) -> &Holdings {
         &self.opened
