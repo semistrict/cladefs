@@ -32,7 +32,7 @@ pub mod testing {
     pub use cladefs_core::heap;
     pub use cladefs_core::testing::*;
     #[cfg(not(madsim))]
-    pub use cladefsd::testing_control::{Cas, Control, control_path};
+    pub use cladefsd::testing_control::{Control, control_path};
 }
 
 pub use bucket_cell::pinned::VersionId;

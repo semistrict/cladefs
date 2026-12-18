@@ -169,7 +169,7 @@ pub async fn create_taken(
 /// lost, writes the same. One there already stands, whatever its bytes: a pass keeps by its key.
 ///
 /// cladefs: in the child's bucket, if the version's mirror is marked there; else in the parent's
-/// (doc-23, Forks; TASK-633.8). Where it went.
+/// (doc-23, Forks; TASK-633.8). Where it went, by a making `again` or not ([`Referred`]).
 #[cfg(feature = "full")]
 async fn refer(
     bucket: &impl Bucket,
@@ -177,12 +177,13 @@ async fn refer(
     child: CellId,
     owner: u64,
     fork_pin: Option<[u8; 16]>,
+    again: bool,
 ) -> Result<Referred, Error> {
     // Mirror collection knows only the writer's version list. A UUID can
     // outlive both that list and the parent, so keep its child at source.
     if fork_pin.is_some() {
         refer_in_parent(bucket, origin, child, owner).await?;
-        return Ok(Referred { owner, here: false });
+        return Ok(Referred { owner, here: false, again });
     }
     let key = layout::reference(origin.parent, origin.at, child);
     if let Some(here) = bucket.mirrors()
@@ -191,7 +192,7 @@ async fn refer(
         let format = layout::format_for_storage(bucket.ratchet().storage());
         let bytes = layout::encode(&layout::Reference::of_format(owner, format));
         here.create(&key, bytes).await?;
-        return Ok(Referred { owner, here: true });
+        return Ok(Referred { owner, here: true, again });
     }
     // A fork stopped here read no marker, and refers in the parent's bucket once it goes on, its
     // version's mirror marked meanwhile or not (a test's). Encode using the parent bucket's own
@@ -200,7 +201,7 @@ async fn refer(
     let format = layout::format_for_storage(bucket.storage_for(origin.parent).await?);
     let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     bucket::create(bucket, &key, bytes).await?;
-    Ok(Referred { owner, here: false })
+    Ok(Referred { owner, here: false, again })
 }
 
 /// cladefs: writes the regular clone reference of `child` to `origin` directly in `origin.parent`'s
@@ -218,7 +219,7 @@ async fn refer_in_parent(
 ) -> Result<(), Error> {
     let key = layout::reference(origin.parent, origin.at, child);
     // Use `origin.parent`'s bucket gate rather than `child`'s home bucket gate so cross-bucket
-    // promotion into a storage-2 child never writes a v36 reference into a storage-1 parent bucket
+    // promotion never writes a higher-layout reference into an older-gated parent bucket
     // (board 15163, review 246 finding 1325).
     let storage = bucket.storage_for(origin.parent).await?;
     let format = layout::format_for_storage(storage);
@@ -228,12 +229,17 @@ async fn refer_in_parent(
 }
 
 /// cladefs: where a fork's reference went ([`refer`]): `here`, in the child's bucket, its version's
-/// mirror marked there; else in the parent's.
+/// mirror marked there; else in the parent's. `again`: its making found the child's head there
+/// already being made, its own, so that a making before it may have referred in the parent's
+/// bucket and stopped (a crash, a drain timed out, or a try that raced its parent's take): its
+/// child's opening resuming it ([`resume_claimed`]), or a try after the first. A making can't tell
+/// that head from its own create whose answer was lost, so `again` says only that one may have.
 #[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug)]
 struct Referred {
     owner: u64,
     here: bool,
+    again: bool,
 }
 
 /// cladefs: what a fork that `referred` does, once it read its version named in the parent's head,
@@ -245,10 +251,12 @@ struct Referred {
 /// bucket's collector, which reads it before it lists the references here, keeps the copy, or
 /// finds the reference here: a version dropped by then, the reference there stays.
 ///
-/// A fork made again after one of its makings referred there and stopped, referring here this
-/// time, leaves that reference there: a making begun again writes its head's bytes as the first
-/// did, and can't tell it from its own write whose answer was lost. The mirror's hold keeps the
-/// version there as long, and the child's deletion retires it.
+/// A making `again` that referred here leaves the parent's bucket as well, if a making before it
+/// referred there: its reference there found, and the head read again as above (board 18947).
+/// Before it, a making stopped after referring there, and finished by its child's opening once the
+/// mirror was marked, left its child referring in both buckets, which kept the version in the
+/// parent's as long as the child lived (`MirroredChildrenOnB`). The read there is a making begun
+/// again's alone: a first making referring here refers nowhere else.
 #[cfg(feature = "full")]
 async fn leave_parents(
     bucket: &impl Bucket,
@@ -257,15 +265,24 @@ async fn leave_parents(
     child: CellId,
     referred: Referred,
 ) -> Result<(), Error> {
-    let Referred { owner, here: false } = referred else { return Ok(()) };
     let Some(here) = bucket.mirrors() else { return Ok(()) };
-    if !here.marked(origin.parent, origin.at).await? {
-        return Ok(());
-    }
     let key = layout::reference(origin.parent, origin.at, child);
-    let format = layout::format_for_storage(bucket.ratchet().storage());
-    here.create(&key, layout::encode(&layout::Reference::of_format(owner, format))).await?;
-    failpoint!("version::rechecked");
+    match referred {
+        Referred { owner, here: false, .. } => {
+            if !here.marked(origin.parent, origin.at).await? {
+                return Ok(());
+            }
+            let format = layout::format_for_storage(bucket.ratchet().storage());
+            here.create(&key, layout::encode(&layout::Reference::of_format(owner, format))).await?;
+            failpoint!("version::rechecked");
+        }
+        Referred { here: true, again: true, .. } => {
+            if bucket::head(bucket, &key).await?.is_none() {
+                return Ok(());
+            }
+        }
+        Referred { here: true, again: false, .. } => return Ok(()),
+    }
     let head = head::get(bucket, origin.parent).await?;
     let named = head.as_ref().filter(|head| !head.deleted()).and_then(|head| head.version(version));
     if named.is_some_and(|named| named.at == origin.at) {
@@ -486,12 +503,6 @@ mod full_ops {
             }
         };
         let refused = match refused {
-            None => check_fork_root_storage(bucket, child, version, origin, keys, checkpoint)
-                .await
-                .err(),
-            refused => refused,
-        };
-        let refused = match refused {
             None => match checkpoint {
                 CheckpointHint::Confirmed if parent_head.is_some() => None,
                 CheckpointHint::State(state) => recovery::checkpoint_at_with(
@@ -543,10 +554,10 @@ mod full_ops {
     /// ([`promote_ephemeral`], board 14975).
     #[derive(Clone, Debug)]
     pub enum Promoted {
-        /// The cell's head exists at `end == 0` and its clone reference (if forked) is in place;
-        /// a [`crate::Writer`] may now upload the cell's live extents and swap the head.
+        /// The cell's taking record exists at `end == 0` and its clone reference (if forked) is in
+        /// place; a [`crate::Writer`] may now upload the cell's live extents and complete cutover.
         Ready(Head),
-        /// A prior promotion attempt already swapped the head past `end == 0`; the caller only
+        /// A prior promotion attempt already completed cutover past `end == 0`; the caller only
         /// needs to finish flipping the local cell directory and retiring the ephemeral reference.
         AlreadyUploaded(Head),
     }
@@ -554,9 +565,7 @@ mod full_ops {
     /// cladefs: prepares `child`, an ephemeral cell of kind `kind` and wrapped `keys`, to live in
     /// its home bucket (board 14975, board 15005 / review 236):
     ///
-    /// - Requires `bucket.ratchet().storage() >= layout::STORAGE_PROMOTING_HEAD` (`2`), failing
-    ///   hard with [`Error::FormatGated`] until the bucket is ratcheted.
-    /// - Records `promoting: Some(incarnation)` on `child`'s [`Head`] (v36) for both forked and
+    /// - Records `promoting: Some(incarnation)` on `child`'s [`Head`] for both forked and
     ///   standalone cells, fencing non-promotion takes/deletes without overloading
     ///   `token == u64::MAX` and allowing the collector to reap stranded prepared heads (forks and
     ///   standalone cells alike) once `incarnation` is decommissioned.
@@ -575,10 +584,10 @@ mod full_ops {
         keys: &PromoteKeys,
     ) -> Result<Promoted, Error> {
         let storage = bucket.storage_for(child).await?;
-        if storage < layout::STORAGE_PROMOTING_HEAD {
+        if storage < layout::STORAGE_EPOCH_STATES {
             return Err(Error::FormatGated {
                 family: "storage",
-                needed: layout::STORAGE_PROMOTING_HEAD,
+                needed: layout::STORAGE_EPOCH_STATES,
                 gated: storage,
             });
         }
@@ -630,22 +639,13 @@ mod full_ops {
             }
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found) if found.shredded => Err(crate::keys::shredded(child)),
-            // Only a non-empty committed head (`end > 0`) with `promoting == None` is genuinely
-            // already uploaded; an empty v35 staged head (`end == 0 && token == u64::MAX`) from
-            // before storage v2 is upgraded in place to `promoting = Some(incarnation)` rather
-            // than mistaken for a completed upload (board 15048, review 241 finding 1238).
             Some(found) if found.end > 0 && found.promoting.is_none() => {
                 Ok(Step::Stop(Promoted::AlreadyUploaded(found)))
             }
             Some(found) if found.promoting == Some(incarnation) => {
                 Ok(Step::Stop(Promoted::Ready(found)))
             }
-            Some(mut found)
-                if found.promoting.is_some()
-                    || (found.end == 0
-                        && found.format <= layout::FORMAT_STORAGE_V1
-                        && found.token == u64::MAX) =>
-            {
+            Some(mut found) if found.promoting.is_some() => {
                 found.promoting = Some(incarnation);
                 found.token = 0;
                 Ok(Step::Write(found.clone(), Promoted::Ready(found)))
@@ -696,12 +696,7 @@ mod full_ops {
         change(bucket, child, Start::Read, |found| match found {
             None => Ok(Step::Write(none.clone(), true)),
             Some(found) if found.deleted() || found.end != 0 => Ok(Step::Stop(false)),
-            Some(found)
-                if found.owner != owner
-                    || (found.promoting.is_none()
-                        && !(found.format <= layout::FORMAT_STORAGE_V1
-                            && found.token == u64::MAX)) =>
-            {
+            Some(found) if found.owner != owner || found.promoting.is_none() => {
                 Ok(Step::Stop(false))
             }
             Some(found) => Ok(Step::Write(ended(found, holder), true)),
@@ -1077,7 +1072,14 @@ mod full_ops {
         };
         let head = Head { fork_pin, ..Head::of(made, owner) };
         let forking = (child, version, origin, head);
-        fork_version_from(bucket, forking, inheriting, keys, checkpoint, Start::Create, None)
+        // Taken as begun again, always: a pending fork may be tried again by its caller with the
+        // same arguments ([`fork_version`]), whose create then finds its own head's bytes and takes
+        // them for this write's (`bucket::create`), so that nothing else would say that a making
+        // before it may have referred (hotbed review 1461). Its cost: a HEAD in the parent's bucket
+        // of a fork referring here, beside the checkpoint its finishing reads there unless its
+        // caller says it confirmed it ([`CheckpointHint::Confirmed`]; [`fork_version`] never does).
+        let start = (Start::Create, true);
+        fork_version_from(bucket, forking, inheriting, keys, checkpoint, start, None)
             .await
             .map(drop)
     }
@@ -1114,6 +1116,9 @@ mod full_ops {
     ///
     /// cladefs: `deleted`, if given, says once its child's deletion is waiting for it (board
     /// 17464): a protocol waiting out its parent's take mid-way stops then, [`Error::Deleted`].
+    /// Once its bucket's host stops ([`Bucket::stopping`], board 18482), it stops waiting it out,
+    /// [`Error::Raced`]: the only `Raced` it returns, which leaves the fork as far as it went, for
+    /// its maker to resume (board 18522).
     pub async fn fork_claimed_with_token(
         bucket: &impl Bucket,
         (child, version, origin): (CellId, u64, Origin),
@@ -1203,6 +1208,11 @@ mod full_ops {
             // The read found, first; then, as each try after, a create, which finds the head there,
             // its own, as the last try left it.
             let start = found.take().map_or(Start::Create, Start::Found);
+            // Begun again: resumed, or a try after one that raced, whose create of the same head
+            // finds its bytes there and takes them for its own write's (`bucket::create`), so
+            // that only this says that a try before it may have referred (hotbed review 1460).
+            let again = raced > 0 || matches!(start, Start::Found(_));
+            let start = (start, again);
             let trying =
                 fork_version_from(bucket, forking, None, keys, checkpoint, start, live_token);
             match trying.await {
@@ -1218,7 +1228,11 @@ mod full_ops {
                             origin.parent
                         );
                     }
-                    if deleting(&mut deleted, bucket.pause(raced)).await {
+                    // cladefs: its host stopping, it gives up the wait with `Raced`, the answer a
+                    // wait on another's take gives then (board 18482): its maker leaves the fork
+                    // to the next boot of its host, which resumes it (board 18522).
+                    let waited = crate::states::wait_out_take(bucket, raced);
+                    if deleting(&mut deleted, waited).await? {
                         return Err(Error::Deleted);
                     }
                 }
@@ -1234,14 +1248,14 @@ mod full_ops {
 
     /// cladefs: whether `deleted` says its child's deletion is waiting, as it is or once it says so
     /// before `pause` ends ([`fork_claimed_with_token`]); never with none, nor once its sender is
-    /// gone, which says nothing.
+    /// gone, which says nothing. `pause`'s error, if it ends first with one.
     async fn deleting(
         deleted: &mut Option<tokio::sync::watch::Receiver<bool>>,
-        pause: impl std::future::Future<Output = ()>,
-    ) -> bool {
+        pause: impl std::future::Future<Output = Result<(), Error>>,
+    ) -> Result<bool, Error> {
         let Some(deleted) = deleted else {
-            pause.await;
-            return false;
+            pause.await?;
+            return Ok(false);
         };
         let said = async {
             if deleted.wait_for(|deleting| *deleting).await.is_err() {
@@ -1250,7 +1264,10 @@ mod full_ops {
             }
         };
         let (said, pause) = (std::pin::pin!(said), std::pin::pin!(pause));
-        matches!(futures::future::select(said, pause).await, futures::future::Either::Left(_))
+        match futures::future::select(said, pause).await {
+            futures::future::Either::Left(_) => Ok(true),
+            futures::future::Either::Right((paused, _)) => paused.map(|()| false),
+        }
     }
 
     /// cladefs: the placement token of `held`, `cell`'s head as its writer's last write of it left
@@ -1322,11 +1339,10 @@ mod full_ops {
                     let (epoch, holder) = if same || found.epoch == 0 {
                         (found.epoch, found.holder)
                     } else {
-                        if found.of_states() && found.opened_epoch().is_none() {
+                        if found.opened_epoch().is_none() {
                             if record_only {
-                                // A layout-38 cell upgraded to layout 39 may have `opened == None`
-                                // and `legacy == None` after an external epoch state landed and a
-                                // subsequent claim cleared `legacy`; retry with a state-aware
+                                // A cell whose record has `opened == None` and `legacy == None`
+                                // after an external epoch state landed needs a state-aware
                                 // `Start::Read` before declaring the record corrupt (review 869
                                 // finding 5099).
                                 return Ok(Step::Stop(Outcome::NeedStateRead));
@@ -1370,7 +1386,8 @@ mod full_ops {
     /// [`fork_version_keyed_with`] of `head`, the child's head as created, given its keys by
     /// `inheriting` if any: returns the child's head as the fork left it. The child's head created
     /// from `start` ([`Start::Create`]), or gone on from as a read of it found it
-    /// ([`resume_fork`]).
+    /// ([`resume_fork`]); begun again if `start` says so, a making before it perhaps stopped
+    /// after referring ([`Referred`]).
     #[allow(clippy::too_many_arguments)]
     async fn fork_version_from(
         bucket: &impl Bucket,
@@ -1378,7 +1395,7 @@ mod full_ops {
         mut inheriting: Option<&mut crate::keys::Inheriting>,
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
-        start: Start<Read>,
+        (start, begun_again): (Start<Read>, bool),
         live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let owner = head.owner;
@@ -1419,7 +1436,7 @@ mod full_ops {
                 return Err(Error::NotShared(origin.parent));
             }
         }
-        check_fork_root_storage(bucket, child, version, origin, keys, checkpoint).await?;
+        bucket.storage_for(child).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
         if let Some(inheriting) = &inheriting {
@@ -1432,11 +1449,15 @@ mod full_ops {
         let refers_first = refers && !rules().clones_record_first;
         let mut referred = None;
         if refers_first {
-            referred = Some(refer(bucket, origin, child, owner, fork_pin).await?);
+            // Before the head, as the rule's absence has it: no head read yet says if again.
+            referred = Some(refer(bucket, origin, child, owner, fork_pin, false).await?);
             failpoint!("version::referred");
         }
         // A head found that refused the fork.
         let mut refused = None;
+        // Begun again, or the child's head found being made, ours: a making before this one's may
+        // have referred.
+        let mut again = begun_again;
         // The KEKs of the child's head as the fork leaves it: its own write's, or, resumed, an
         // earlier attempt's, made under another KEK of the pool's (board 14773).
         let mut left_keks = Vec::new();
@@ -1457,7 +1478,9 @@ mod full_ops {
             }
             Some(found) => {
                 left_keks.clone_from(&found.keks);
-                Ok(Step::Stop(found.forking().is_some()))
+                let forking = found.forking().is_some();
+                again |= forking;
+                Ok(Step::Stop(forking))
             }
         })
         .await;
@@ -1480,7 +1503,7 @@ mod full_ops {
                 crate::buggify::hold(FORK_HOLD).await;
             }
             if refers && !refers_first {
-                referred = Some(refer(bucket, origin, child, owner, fork_pin).await?);
+                referred = Some(refer(bucket, origin, child, owner, fork_pin, again).await?);
                 failpoint!("version::referred");
             }
             let start = Start::Found(left);
@@ -1492,70 +1515,9 @@ mod full_ops {
         }
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
-            refer(bucket, origin, child, owner, fork_pin).await?;
+            refer(bucket, origin, child, owner, fork_pin, again).await?;
         }
         Ok(left)
-    }
-
-    /// Refuses forks whose inherited `root` requires a higher `storage` ratchet version than
-    /// `child`'s owning bucket currently allows (doc-28, review 452 #2886, review 453
-    /// #2895/#2896/#2902).
-    ///
-    /// Never trusts a cached parent ratchet (another host may already have written v3), only
-    /// accepts `CheckpointHint::State(state)` when bound to `(origin.parent, origin.at)`, and
-    /// never authorizes a fork on `Error::Lost` unless the parent head confirms the version was
-    /// genuinely deleted or shredded.
-    pub async fn check_fork_root_storage(
-        bucket: &impl Bucket,
-        child: CellId,
-        version: u64,
-        origin: Origin,
-        keys: Parents<'_>,
-        checkpoint: CheckpointHint<'_>,
-    ) -> Result<(), Error> {
-        let child_storage = bucket.storage_for(child).await?;
-        if child_storage >= layout::STORAGE_BLOCK_DEVICE_JOURNAL {
-            return Ok(());
-        }
-        if let CheckpointHint::State(state) = checkpoint
-            && state.cell == origin.parent
-            && state.through == Some(origin.at)
-        {
-            let needed = layout::root_required_storage(state.root.as_deref());
-            if needed > child_storage {
-                return Err(Error::FormatGated { family: "storage", needed, gated: child_storage });
-            }
-            return Ok(());
-        }
-        let classify_lost = async |lost: Error| -> Error {
-            match crate::states::trusted_waiting(bucket, origin.parent).await {
-                Ok(Some(head)) if head.shredded => crate::keys::shredded(origin.parent),
-                Ok(head) => {
-                    let named = head
-                        .as_ref()
-                        .and_then(|h| h.version(version))
-                        .filter(|v| v.at == origin.at && v.epoch == origin.epoch);
-                    if named.is_none() { Error::Deleted } else { lost }
-                }
-                Err(err) => err,
-            }
-        };
-        let ring = match keys.ring(bucket, origin.parent).await {
-            Ok(ring) => ring,
-            Err(lost @ Error::Lost(_)) => return Err(classify_lost(lost).await),
-            Err(err) => return Err(err),
-        };
-        let recovered =
-            match recovery::recover_version(bucket, origin.parent, origin.at, &ring).await {
-                Ok(recovered) => recovered,
-                Err(lost @ Error::Lost(_)) => return Err(classify_lost(lost).await),
-                Err(err) => return Err(err),
-            };
-        let needed = layout::root_required_storage(recovered.state.root.as_deref());
-        if needed > child_storage {
-            return Err(Error::FormatGated { family: "storage", needed, gated: child_storage });
-        }
-        Ok(())
     }
 
     /// The fork being made of the version `version`, of `origin`, to `child`, made, the child's head's
@@ -1728,12 +1690,12 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, check_fork_root_storage,
-    decommission, delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references,
-    fork_claimed, fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version,
-    fork_version_keyed, fork_version_keyed_with, has_ephemeral_reference, place_token,
-    promote_ephemeral, raise_token, refer_ephemeral, referenced_at, resume_claimed,
-    transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
+    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
+    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
+    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
+    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
+    refer_ephemeral, referenced_at, resume_claimed, transfer_promotion, unrefer_ephemeral,
+    unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1787,14 +1749,13 @@ pub(crate) async fn abandon_promotion(
 /// inherited DEKs (TASK-544, board 2484).
 ///
 /// For any unpromoted staged promotion of a forked cell (`Made::Clone(origin)` with
-/// `promoting.is_some()` or legacy v35 `end == 0 && token == u64::MAX`), downgrades `made` to
-/// `Made::Forking { origin, version: 0 }` so child GC ALWAYS retires its parent clone reference
-/// **with a retirement mark**, preventing a delayed `refer_in_parent` PUT from pinning parent data
-/// after child GC finishes on ANY deletion path (abandon, delete_unpromoted, tenant reaping, or
-/// operator force-delete; board 15048 #1254, board 15127 #1275).
+/// `promoting.is_some()`), downgrades `made` to `Made::Forking { origin, version: 0 }` so child
+/// GC ALWAYS retires its parent clone reference **with a retirement mark**, preventing a delayed
+/// `refer_in_parent` PUT from pinning parent data after child GC finishes on ANY deletion path
+/// (abandon, delete_unpromoted, tenant reaping, or operator force-delete; board 15048 #1254,
+/// board 15127 #1275).
 fn ended(mut head: Head, holder: u64) -> Head {
-    let staged_promotion = head.promoting.is_some()
-        || (head.end == 0 && head.format <= layout::FORMAT_STORAGE_V1 && head.token == u64::MAX);
+    let staged_promotion = head.promoting.is_some();
     if staged_promotion && let crate::record::Made::Clone(origin) = head.made {
         head.made = crate::record::Made::Forking { origin, version: 0 };
     }

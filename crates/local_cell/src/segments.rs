@@ -2675,7 +2675,10 @@ pub(crate) fn segment_footer(bytes: &[u8]) -> Result<Option<Footer>, Error> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Footer::decode(bytes, bucket_cell::layout::FORMAT).context("a segment's footer")?))
+    Ok(Some(
+        Footer::decode(bytes, bucket_cell::layout::DATA_FOOTER_FORMAT)
+            .context("a segment's footer")?,
+    ))
 }
 
 /// cladefs: the segments this process's cells closed, and the nanoseconds closing them took.

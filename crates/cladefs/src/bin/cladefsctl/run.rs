@@ -571,51 +571,6 @@ impl Command {
                 );
                 print!("{}", ephemeral_hosts_lines(&listed.hosts));
             }
-            Self::MountDisk { target: cell, version: selected } => {
-                let (source, version, pinned_version) = select(cell.id, selected);
-                let request =
-                    MountDiskRequest { tenant: cell.tenant, cell: source, pinned_version, version };
-                let mounted = call!(
-                    format!("mounting version {selected:x} of cell {cell}"),
-                    mount_disk,
-                    request
-                );
-                println!("{} {}", mounted.device, mounted.size);
-            }
-            Self::UnmountDisk { target: cell, version: selected, force } => {
-                let (source, version, pinned_version) = select(cell.id, selected);
-                let request = UnmountDiskRequest {
-                    tenant: cell.tenant,
-                    cell: source,
-                    pinned_version,
-                    version,
-                    force,
-                };
-                call!(
-                    format!("unmounting version {selected:x} of cell {cell}"),
-                    unmount_disk,
-                    request
-                );
-            }
-            Self::MountedDisks => {
-                let listed = call!(
-                    "listing the mounted disks",
-                    list_mounted_disks,
-                    ListMountedDisksRequest {}
-                );
-                for disk in listed.disks {
-                    let cell = cladefs::CellId { tenant: disk.tenant, id: disk.cell };
-                    println!(
-                        "{cell} {} {} {} reads={} bytes_read={} errors={}",
-                        disk.pinned_version.unwrap_or_else(|| format!("{:x}", disk.version)),
-                        disk.device,
-                        disk.size,
-                        disk.reads,
-                        disk.bytes_read,
-                        disk.errors
-                    );
-                }
-            }
             Self::Serve { protocol, target: cell, version: selected, read_only, listen_addr } => {
                 let (source, version, pinned_version) = select(cell.id, selected);
                 macro_rules! serve {
@@ -851,9 +806,6 @@ impl Command {
             Self::KmsReload => "reloading the KMS is",
             Self::DecommissionHost { .. } | Self::EphemeralHosts => {
                 "decommissioning hosts, and listing them, are"
-            }
-            Self::MountDisk { .. } | Self::UnmountDisk { .. } | Self::MountedDisks => {
-                "mounted disks are"
             }
             Self::Serve { protocol, .. }
             | Self::Stop { protocol, .. }

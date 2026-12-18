@@ -81,9 +81,8 @@ pub(super) fn keyed(epoch: u64) -> u64 {
     if crate::rules().epoch_keys { epoch } else { 0 }
 }
 
-/// cladefs: format 38's flat keys of a cell's objects (doc-7): every epoch's of a cell of 38, and
-/// the epochs before [`Paths::from`] of a cell a take converted (doc-33, Keys). Read them through
-/// [`Keys`], of the cell's paths, unless the cell is known to be of 38.
+/// cladefs: flat keys of a cell's objects: used by local ephemeral cells and epochs before
+/// [`Paths::from`] (doc-33, Keys). Read bucket objects through [`Keys`] using the cell's paths.
 pub mod flat {
     use super::*;
 
@@ -138,9 +137,9 @@ pub mod flat {
     }
 }
 
-/// The head of `cell` ([`Head`]): what made the cell, its keys, its writer's taking, the segments
-/// it holds, its newest checkpoint and its versions, one object swapped in place with a condition
-/// (TASK-407, TASK-515, doc-27).
+/// The taking record of `cell` ([`Record`]): what made the cell, its keys, its writer's taking
+/// (epoch, holder, token), and optional WAL volume attachment — one object updated conditionally
+/// on a take, deletion, or WAL volume attach/detach (doc-33).
 pub fn head(cell: CellId) -> String {
     format!("{}head", cell.prefix())
 }
@@ -171,24 +170,16 @@ pub struct Framing {
 }
 
 impl Framing {
-    /// This build's format, of a cell made at the tests' storage gate ([`crate::testing::paths`]):
-    /// what tests frame with unless their writer's framing says other
-    /// ([`crate::Writer::framing`]).
+    /// This build's format with per-epoch paths: what tests frame with unless their writer's
+    /// framing says other ([`crate::Writer::framing`]).
     #[cfg(any(test, feature = "testing"))]
     pub fn current() -> Self {
-        Self { format: FORMAT.current, paths: crate::testing::paths() }
-    }
-
-    /// Format `format`'s, of a cell of 38's flat keys: what tests of the formats before 39 frame
-    /// with.
-    #[cfg(any(test, feature = "testing"))]
-    pub const fn flat(format: u32) -> Self {
-        Self { format, paths: Paths::FLAT }
+        Self { format: FORMAT.current, paths: Paths::NEW }
     }
 }
 
 /// cladefs: the keys of a cell's objects of each epoch as its [`Paths`] give them (doc-33, Keys):
-/// format 38's flat ones before [`Paths::from`] ([`flat`]), and under
+/// flat keys before [`Paths::from`] ([`flat`]), and under
 /// `<C>e/<E>/` from it. Every writer and reader of a cell's segments, checkpoints and fast WAL
 /// builds their keys here, of the paths its record names.
 pub trait Keys {
