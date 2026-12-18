@@ -1253,6 +1253,7 @@ fn start_rounds_exits_promptly_on_drain() {
                 peer: "127.0.0.1:1".into(),
                 incarnation: 1,
                 token: 1,
+                unknown: serde_json::Map::new(),
             },
             (client, channel),
         ));
