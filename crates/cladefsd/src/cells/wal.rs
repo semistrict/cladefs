@@ -81,11 +81,15 @@ pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
 
 /// cladefs: uploads, in the background, the commits of `cell`, made on `daemon`'s host, which its
 /// last opening here left as it closed before its head was made, made since with no opening of it
-/// (board 16305, `local_cell`'s takings): as [`sync`] does, the drain waiting for it. Tried again
-/// on any failure that may pass, the drain waiting still, so that a drain that ends well leaves no
-/// commit of the cell here alone (hotbed review 701 #4348, review 704 #4368): not once its
-/// directory is gone here (deleted), nor once the bucket refuses for good what this host may upload
-/// no more ([`unuploadable`]: review 707 #4401, #4402).
+/// (board 16305, `local_cell`'s takings), or which its daemon's last run left, its making resumed
+/// as the daemon booted (board 18522). While the daemon serves, the cell is parked as it uploads
+/// ([`upload_left`]), so that a VM opening it meanwhile adopts or displaces it rather than meet
+/// `EBUSY` for as long as the upload takes (board 19026); once the daemon drains, when no opening
+/// comes, as [`sync`] does, the drain waiting for it. Tried again on any failure that may pass,
+/// the drain waiting still, so that a drain that ends well leaves no commit of the cell here alone
+/// (hotbed review 701 #4348, review 704 #4368): not once its directory is gone here (deleted), nor
+/// once the bucket refuses for good what this host may upload no more ([`unuploadable`]: review
+/// 707 #4401, #4402).
 pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
     let Some(pool) = daemon.disk_pool().cloned() else {
         log::warn!("cladefsd: cell {cell}'s commits left not uploaded: no disks to find it on");
@@ -97,27 +101,58 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
         let _cleanup = cleanup;
         let mut pause = Backoff::unuploaded();
         loop {
-            let errno = match managed_cell_dir(&pool, cell).await {
-                Ok(path) => match sync(&syncing, path).await {
-                    Ok(()) => return,
-                    Err(errno) if unuploadable(&syncing, cell, errno).await => {
-                        log::warn!("cladefsd: cell {cell}'s commits left here: {errno}");
-                        return;
-                    }
-                    Err(errno) => errno,
-                },
+            let tried = match managed_cell_dir(&pool, cell).await {
+                // Draining, no VM opens it: uploaded to the end, the drain waiting for it.
+                Ok(path) if *syncing.draining.borrow() => sync(&syncing, path).await.map(|()| None),
+                Ok(path) => upload_left(&syncing, cell, &path).await.map(Some),
                 // Deleted here since: its commits with it.
                 Err(Errno::ENOENT) => return,
-                Err(errno) => errno,
+                Err(errno) => Err(errno),
             };
-            log::warn!(
-                "cladefsd: uploading cell {cell}'s commits, its head made: {errno}; again in \
-                 {:?}",
-                pause.next
-            );
+            match tried {
+                // Uploaded, or a foreground opening's, which uploads them now.
+                Ok(None | Some(Upload::Done)) => return,
+                // Parked when the drain began: the next try uploads it to the end.
+                Ok(Some(Upload::Stopped)) => continue,
+                // Held by another (a foreground opening, a hold of the cell's), or its opening
+                // cut short by one: again once it lets go.
+                Ok(Some(Upload::Again)) => {}
+                Err(errno) if unuploadable(&syncing, cell, errno).await => {
+                    log::warn!("cladefsd: cell {cell}'s commits left here: {errno}");
+                    return;
+                }
+                Err(errno) => log::warn!(
+                    "cladefsd: uploading cell {cell}'s commits, its head made: {errno}; again in \
+                     {:?}",
+                    pause.next
+                ),
+            }
             pause.wait().await;
         }
     }));
+}
+
+/// cladefs: uploads the commits the cell `cell` at `path` holds here, which no opening has open,
+/// in the background: opened under a hold and parked as it uploads ([`upload_parked`]), so that a
+/// foreground opening adopts it in place or displaces it, never meeting `EBUSY` (board 19026).
+/// `Again` while another holds it or a foreground opening asks for it first; `Done` once its
+/// commits are uploaded, or taken over by a foreground opening; `Stopped` once the daemon drains.
+async fn upload_left(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<Upload, Errno> {
+    let Some(drain_guard) = daemon.wal_drainers.begin(cell) else { return Ok(Upload::Again) };
+    let Ok(held) = hold_within(daemon, path, std::time::Duration::from_millis(100)).await else {
+        return Ok(Upload::Again);
+    };
+    let Some((opened, adoptable)) = open_to_upload(daemon, cell, path, &drain_guard, Ok).await
+    else {
+        drop(held);
+        return Ok(if *daemon.draining.borrow() { Upload::Stopped } else { Upload::Again });
+    };
+    match opened {
+        Ok(open_cell) => {
+            Ok(upload_parked(daemon, cell, path, held, drain_guard, open_cell, adoptable).await)
+        }
+        Err(err) => Err(err.errno),
+    }
 }
 
 /// Whether `errno`, what a sync of `cell` on `daemon` failed with, says its commits are this host's
@@ -510,7 +545,8 @@ pub(super) enum Upload {
 /// both go: a foreground opening adopts it in place or displaces it, without `EBUSY` and without
 /// waiting for its uploads (boards 17273, 17308). Waits for its commits to be uploaded, detaches
 /// its head's durable volume once caught up, and closes it if it is still the one parked. The
-/// boot's drainer of recovered durable volumes uploads so.
+/// boot's drainer of recovered durable volumes uploads so, and a made cell's commits left here
+/// ([`upload_left`]).
 pub(super) async fn upload_parked(
     daemon: &Arc<Daemon>,
     cell_id: CellId,
