@@ -204,10 +204,13 @@ mod tests {
                 )),
                 Ok(vec![(0, 1, 4096)])
             );
-            let (cp_bytes, _) =
-                crate::checkpoint::encode_kept_as(&cp_state, crate::testing::encrypting(), version);
+            let (cp_bytes, _) = crate::checkpoint::encode_kept_as(
+                &cp_state,
+                crate::testing::encrypting(cell),
+                version,
+            );
             assert_eq!(
-                crate::checkpoint::decode(&cp_bytes, crate::layout::Paths::FROM_FIRST),
+                crate::checkpoint::decode(&cp_bytes, crate::testing::paths()),
                 Ok(cp_state.clone())
             );
             let footer = extent_frame::footer(&cp_bytes, &extent_frame::NoKeys).unwrap();
@@ -234,10 +237,8 @@ mod tests {
                 Err(Error::BucketFormat(bad))
             );
             let (cp_bytes, _) =
-                crate::checkpoint::encode_kept_as(&cp_state, crate::testing::encrypting(), bad);
-            assert!(
-                crate::checkpoint::decode(&cp_bytes, crate::layout::Paths::FROM_FIRST).is_err()
-            );
+                crate::checkpoint::encode_kept_as(&cp_state, crate::testing::encrypting(cell), bad);
+            assert!(crate::checkpoint::decode(&cp_bytes, crate::testing::paths()).is_err());
             let footer = extent_frame::footer(&cp_bytes, &extent_frame::NoKeys).unwrap();
             assert!(crate::checkpoint::Table::decode(footer).is_err());
         }
