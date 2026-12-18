@@ -2968,8 +2968,8 @@ async fn fork_ephemeral(
 #[madsim::test]
 async fn ephemeral_reopens_after_base_retirement() {
     use bucket_cell::{
-        Bucket as _, bucket, bucket::PutMode, collector::Collector, layout, lifecycle,
-        reader_pin::ReaderPin,
+        Bucket as _, bucket, bucket::PutMode, collector::Collector, layout, layout::Keys as _,
+        lifecycle, reader_pin::ReaderPin,
     };
     use cladefs::cladefsd::control::proto::DropCellRequest;
 
@@ -2997,7 +2997,11 @@ async fn ephemeral_reopens_after_base_retirement() {
         {
             let seg = bucket::get(&*bucket, &meta.key).await.unwrap().unwrap();
             bucket
-                .put(&layout::flat::segment(base, segment, seg_epoch), seg.bytes, PutMode::Create)
+                .put(
+                    &layout::flat::segment(base, segment, seg_epoch),
+                    seg.bytes.into(),
+                    PutMode::Create,
+                )
                 .await
                 .unwrap();
         }
