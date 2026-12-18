@@ -181,6 +181,7 @@ _MEMBER_MANIFESTS = [
     "//crates/node_local:Cargo.toml",
     "//crates/sqlite_cladefs:Cargo.toml",
     "//crates/sqlite_cladefs_ext:Cargo.toml",
+    "//crates/sqlite_workloads:Cargo.toml",
     "//crates/unkernel_host:Cargo.toml",
     "//crates/virtio_extent:Cargo.toml",
 ]

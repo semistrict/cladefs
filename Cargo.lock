@@ -855,9 +855,9 @@ dependencies = [
  "node_local",
  "object_store",
  "opentelemetry",
+ "proptest",
  "prost 0.14.4",
  "prost-types 0.14.4",
- "proptest",
  "rand 0.10.3",
  "reqwest",
  "rustc-hash",
@@ -4778,6 +4778,7 @@ dependencies = [
  "object_store",
  "rand 0.10.3",
  "rusqlite",
+ "sqlite_workloads",
  "tempfile",
  "thiserror",
 ]
@@ -4792,6 +4793,13 @@ dependencies = [
  "rusqlite",
  "sqlite_cladefs",
  "tempfile",
+]
+
+[[package]]
+name = "sqlite_workloads"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]
