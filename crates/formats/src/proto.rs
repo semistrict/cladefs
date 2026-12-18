@@ -344,7 +344,8 @@ impl<'a> Reader<'a> {
             WireType::Varint => Value::Varint(self.read_varint()?),
             WireType::Fixed64 => {
                 let slice = self.take(8, "fixed64")?;
-                let arr: [u8; 8] = slice.try_into().map_err(|_| ProtoError::Truncated("fixed64"))?;
+                let arr: [u8; 8] =
+                    slice.try_into().map_err(|_| ProtoError::Truncated("fixed64"))?;
                 Value::Fixed64(u64::from_le_bytes(arr))
             }
             WireType::Bytes => {
@@ -356,16 +357,15 @@ impl<'a> Reader<'a> {
             }
             WireType::Fixed32 => {
                 let slice = self.take(4, "fixed32")?;
-                let arr: [u8; 4] = slice.try_into().map_err(|_| ProtoError::Truncated("fixed32"))?;
+                let arr: [u8; 4] =
+                    slice.try_into().map_err(|_| ProtoError::Truncated("fixed32"))?;
                 Value::Fixed32(u32::from_le_bytes(arr))
             }
             WireType::StartGroup => {
                 let group_start = self.pos;
                 let group_end = self.skip_group(tag, 1)?;
-                let body = self
-                    .bytes
-                    .get(group_start..group_end)
-                    .ok_or(ProtoError::Truncated("group"))?;
+                let body =
+                    self.bytes.get(group_start..group_end).ok_or(ProtoError::Truncated("group"))?;
                 Value::Group(body)
             }
             WireType::EndGroup => return Err(ProtoError::UnexpectedEndGroup(tag)),
@@ -402,8 +402,7 @@ impl<'a> Reader<'a> {
                     self.take(4, "fixed32")?;
                 }
                 WireType::StartGroup => {
-                    let next_depth =
-                        depth.checked_add(1).ok_or(ProtoError::GroupDepthExceeded)?;
+                    let next_depth = depth.checked_add(1).ok_or(ProtoError::GroupDepthExceeded)?;
                     self.skip_group(tag, next_depth)?;
                 }
                 WireType::EndGroup => {

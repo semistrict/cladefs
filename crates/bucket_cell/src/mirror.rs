@@ -835,9 +835,8 @@ mod tests {
             assert_eq!(copied_ref.unknown.as_bytes(), extra.as_bytes());
 
             // 3. Lagging storage-9 destination refuses dropping unknown fields on Reference copy.
-            let dst_v9 = Direct(
-                SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)),
-            );
+            let dst_v9 =
+                Direct(SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)));
             assert!(matches!(
                 refer_here(&src, &dst_v9, 2, parent, 7).await,
                 Err(Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
@@ -848,29 +847,25 @@ mod tests {
             // unknown fields it returns FormatGated.
             let marker_clean = layout::mirror(parent, 8);
             let clean_v42 = Mirror::copying_as(0x33, layout::FORMAT.current);
-            dst_v9
-                .put(&marker_clean, clean_v42.encode().into(), PutMode::Create)
-                .await
-                .unwrap();
+            dst_v9.put(&marker_clean, clean_v42.encode().into(), PutMode::Create).await.unwrap();
             let Claimed::Copying(ver_clean, carried_clean) =
                 claim_marker(&dst_v9, parent, 8, &marker_clean, 0x44).await.unwrap()
             else {
                 panic!("expected takeover of clean v42 Copying marker under storage 9");
             };
             assert!(carried_clean.is_empty());
-            let clean_after_claim = Mirror::decode(&dst_v9.get(&marker_clean).await.unwrap().bytes).unwrap();
+            let clean_after_claim =
+                Mirror::decode(&dst_v9.get(&marker_clean).await.unwrap().bytes).unwrap();
             assert_eq!(clean_after_claim.format, layout::FORMAT_STORAGE_V8);
             assert!(mark(&dst_v9, &marker_clean, &ver_clean, &carried_clean).await.unwrap());
-            let clean_after_mark = Mirror::decode(&dst_v9.get(&marker_clean).await.unwrap().bytes).unwrap();
+            let clean_after_mark =
+                Mirror::decode(&dst_v9.get(&marker_clean).await.unwrap().bytes).unwrap();
             assert_eq!(clean_after_mark.format, layout::FORMAT_STORAGE_V8);
 
             let marker_unk = layout::mirror(parent, 9);
             let mut unk_v42 = Mirror::copying_as(0x55, layout::FORMAT.current);
             unk_v42.unknown = extra.clone();
-            dst_v9
-                .put(&marker_unk, unk_v42.encode().into(), PutMode::Create)
-                .await
-                .unwrap();
+            dst_v9.put(&marker_unk, unk_v42.encode().into(), PutMode::Create).await.unwrap();
             assert!(matches!(
                 claim_marker(&dst_v9, parent, 9, &marker_unk, 0x66).await,
                 Err(Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })

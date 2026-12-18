@@ -152,9 +152,7 @@ impl Footer {
             layout::DATA_FOOTER_FORMAT.check(format).map_err(|_| Error::EvidenceFormat(format))?;
         match format {
             31..=41 => Ok(layout::decode::<layout::v41::Footer>(bytes)?.into()),
-            42.. => {
-                layout::v42::decode_evidence_footer_body(format, bytes.get(4..).unwrap_or(&[]))
-            }
+            42.. => layout::v42::decode_evidence_footer_body(format, bytes.get(4..).unwrap_or(&[])),
             _ => unreachable!("DATA_FOOTER_FORMAT.check enforces oldest..=current"),
         }
     }
@@ -176,9 +174,8 @@ pub fn encode_as(
 ) -> Vec<u8> {
     let footer =
         Footer { format, key: key.to_owned(), unknown: formats::proto::UnknownFields::new() };
-    let footer_bytes = footer
-        .encode_for_format(format)
-        .expect("fresh evidence Footer has no unknown fields");
+    let footer_bytes =
+        footer.encode_for_format(format).expect("fresh evidence Footer has no unknown fields");
     let data = if format >= layout::v42::PROTO_VERSION {
         layout::v42::encode_evidence_units(units)
     } else {

@@ -228,7 +228,9 @@ fn validate_unknown_entry(key: &str, value: &str) -> Result<(), Error> {
         key.len()
     );
     ensure!(
-        key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')),
+        key.bytes().all(|b| b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || matches!(b, b'_' | b'.' | b'-')),
         "unknown description key {key:?} contains invalid characters"
     );
     ensure!(
@@ -592,9 +594,7 @@ impl LocalPunchTail {
                 let mut punched_through_commit = 0u64;
                 let mut punched_extents = BTreeSet::new();
                 let mut unknown = UnknownFields::new();
-                while let Some(f) =
-                    r.next_field().map_err(|err| anyhow!("local-punch: {err}"))?
-                {
+                while let Some(f) = r.next_field().map_err(|err| anyhow!("local-punch: {err}"))? {
                     match f.tag {
                         1 => {
                             punched_through_commit =

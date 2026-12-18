@@ -111,9 +111,7 @@ mod alloc {
             let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
             match format {
                 31..=41 => Ok(layout::decode::<layout::v41::BlockTaker>(bytes)?.into()),
-                42.. => {
-                    layout::v42::decode_block_taker_body(format, bytes.get(4..).unwrap_or(&[]))
-                }
+                42.. => layout::v42::decode_block_taker_body(format, bytes.get(4..).unwrap_or(&[])),
                 _ => unreachable!("FORMAT.check enforces oldest..=current"),
             }
         }

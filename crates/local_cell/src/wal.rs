@@ -255,7 +255,11 @@ impl StartFile {
         let slot = Slot { serial, start, unknown: self.unknown.clone() };
         let payload = slot.encode_as(format_for_dir(dir))?;
         let record = frame_salted(&payload, 0);
-        ensure!(record.len() as u64 <= SLOT, "a start's record ({} bytes) exceeds slot size {SLOT}", record.len());
+        ensure!(
+            record.len() as u64 <= SLOT,
+            "a start's record ({} bytes) exceeds slot size {SLOT}",
+            record.len()
+        );
         let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
         file.write_at(&record, offset).context("writing the WAL's start")?;
         crate::written::wrote(crate::written::Kind::Log, record.len());
@@ -346,8 +350,10 @@ pub(crate) mod golden {
     pub(crate) fn start_written(version: u32, bytes: &[u8]) -> Result<String, Error> {
         let decoded = slots(bytes)?;
         if version < PROTO_VERSION {
-            let legacy: Vec<v21::Slot> =
-                decoded.into_iter().map(|s| v21::Slot { serial: s.serial, start: s.start }).collect();
+            let legacy: Vec<v21::Slot> = decoded
+                .into_iter()
+                .map(|s| v21::Slot { serial: s.serial, start: s.start })
+                .collect();
             return Ok(format!("{legacy:#?}"));
         }
         Ok(format!("{decoded:#?}"))
@@ -360,12 +366,17 @@ pub(crate) mod golden {
 
     /// The layout of a start file's slots' types and a log's records' (frozen v18..=v21).
     pub(crate) fn fingerprint() -> String {
-        [<v21::Slot as TypeFingerprint>::fingerprint(), <v21::LogRecord as TypeFingerprint>::fingerprint()]
-            .join("\n")
+        [
+            <v21::Slot as TypeFingerprint>::fingerprint(),
+            <v21::LogRecord as TypeFingerprint>::fingerprint(),
+        ]
+        .join("\n")
     }
 
     /// Decodes a single raw `Slot` payload (for unit/edge testing).
-    pub(crate) fn decode_slot_payload(payload: &[u8]) -> Result<(u64, Option<u64>, UnknownFields), Error> {
+    pub(crate) fn decode_slot_payload(
+        payload: &[u8],
+    ) -> Result<(u64, Option<u64>, UnknownFields), Error> {
         let s = Slot::decode_payload(payload)?;
         Ok((s.serial, s.start, s.unknown))
     }
@@ -529,8 +540,7 @@ impl LogRecord {
                         }
                         3 => {
                             let crcs = checked_crcs.get_or_insert_with(Vec::new);
-                            f.packed_u32s(crcs)
-                                .map_err(|err| anyhow!("WAL log record: {err}"))?;
+                            f.packed_u32s(crcs).map_err(|err| anyhow!("WAL log record: {err}"))?;
                         }
                         4 => {
                             held_bytes = Some(

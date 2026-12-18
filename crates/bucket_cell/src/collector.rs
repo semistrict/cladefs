@@ -1036,10 +1036,7 @@ impl Collector {
         }
         let listing =
             if retired_ephemeral.is_empty() { pass.recorded_listing(&doomed) } else { None };
-        Ok((
-            report,
-            Some(Passed { listing, usage, unknown: formats::proto::UnknownFields::new() }),
-        ))
+        Ok((report, Some(Passed { listing, usage, unknown: formats::proto::UnknownFields::new() })))
     }
 
     /// cladefs: takes `cell`'s lease for a pass of `holder`, holding it as the collector's

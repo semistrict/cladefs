@@ -192,11 +192,7 @@ impl Ancestry {
                     for line in rest.lines() {
                         let (cell, path) =
                             ancestry_line(line).ok_or_else(|| anyhow!("{line:?}"))?;
-                        entries.push(AncestryEntry {
-                            cell,
-                            path,
-                            unknown: serde_json::Map::new(),
-                        });
+                        entries.push(AncestryEntry { cell, path, unknown: serde_json::Map::new() });
                     }
                 }
                 Ok(Self { entries, unknown: serde_json::Map::new() })
@@ -271,10 +267,7 @@ fn read_bytes(dir: &Path, name: &str, what: &str, max_bytes: usize) -> Result<Op
     match host_fs::read(&path) {
         Ok(bytes) => {
             if bytes.len() > max_bytes {
-                log::error!(
-                    "cladefs: {what} of {} grew past {max_bytes} bytes",
-                    dir.display()
-                );
+                log::error!("cladefs: {what} of {} grew past {max_bytes} bytes", dir.display());
                 return Err(Errno::EIO);
             }
             Ok(Some(bytes))
@@ -387,9 +380,10 @@ pub fn inherit(
     let ancestry = Ancestry { entries, unknown: forked_from.unknown.clone() };
     let encoded = ancestry.encode_for_storage(storage).map_err(|err| {
         log::error!("cladefs: encoding ancestry of {}: {err:#}", to.display());
-        if err.downcast_ref::<bucket_cell::Error>().is_some_and(|e| {
-            matches!(e, bucket_cell::Error::FormatGated { .. })
-        }) {
+        if err
+            .downcast_ref::<bucket_cell::Error>()
+            .is_some_and(|e| matches!(e, bucket_cell::Error::FormatGated { .. }))
+        {
             Errno::ENOTSUP
         } else {
             Errno::EIO
@@ -542,13 +536,7 @@ impl Marker {
             1 => {
                 let MarkerFileV1 { migration, peer, incarnation, token, .. } =
                     serde_json::from_slice(bytes)?;
-                Ok(Marker {
-                    migration,
-                    peer,
-                    incarnation,
-                    token,
-                    unknown: serde_json::Map::new(),
-                })
+                Ok(Marker { migration, peer, incarnation, token, unknown: serde_json::Map::new() })
             }
             2 => {
                 let MarkerFileV2 { migration, peer, incarnation, token, unknown, .. } =
@@ -719,14 +707,8 @@ mod tests {
             };
             let storage = formats::gates::CURRENT_STORAGE;
             vec![
-                (
-                    "ancestry",
-                    ancestry.encode_for_storage(storage).expect("encoding v2 ancestry"),
-                ),
-                (
-                    "migrating",
-                    marker.bytes_for_storage(storage).expect("encoding v2 marker"),
-                ),
+                ("ancestry", ancestry.encode_for_storage(storage).expect("encoding v2 ancestry")),
+                ("migrating", marker.bytes_for_storage(storage).expect("encoding v2 marker")),
             ]
         }
 
@@ -880,7 +862,8 @@ mod tests {
         }
 
         // v1 marker refuses unknown fields (frozen behavior).
-        let v1_with_unknown = br#"{"version":1,"migration":1,"peer":"p","incarnation":1,"token":1,"extra":1}"#;
+        let v1_with_unknown =
+            br#"{"version":1,"migration":1,"peer":"p","incarnation":1,"token":1,"extra":1}"#;
         assert!(Marker::read(v1_with_unknown).is_err());
 
         // Storage < 10 writes v1 and refuses unknown fields with FormatGated.
@@ -1028,13 +1011,9 @@ mod tests {
                 entries: vec![AncestryEntry {
                     cell: 1,
                     path: "/cells/a".into(),
-                    unknown: (0..count)
-                        .map(|i| (format!("ek{i}"), serde_json::json!(i)))
-                        .collect(),
+                    unknown: (0..count).map(|i| (format!("ek{i}"), serde_json::json!(i))).collect(),
                 }],
-                unknown: (0..count)
-                    .map(|i| (format!("tk{i}"), serde_json::json!(i)))
-                    .collect(),
+                unknown: (0..count).map(|i| (format!("tk{i}"), serde_json::json!(i))).collect(),
             };
             let raw = anc.encode_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
             assert_eq!(Ancestry::decode(&raw).unwrap(), anc);

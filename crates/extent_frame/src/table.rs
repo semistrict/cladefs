@@ -467,10 +467,8 @@ impl TableFooter {
         {
             match field.tag {
                 1 => {
-                    rest = field
-                        .bytes()
-                        .map_err(|err| corrupt(&format!("footer: {err}")))?
-                        .to_vec();
+                    rest =
+                        field.bytes().map_err(|err| corrupt(&format!("footer: {err}")))?.to_vec();
                 }
                 2 => {
                     let sub_bytes =
@@ -483,22 +481,19 @@ impl TableFooter {
                     {
                         match f.tag {
                             1 => {
-                                shared_len = f
-                                    .u32()
-                                    .map_err(|err| corrupt(&format!("footer: {err}")))?;
+                                shared_len =
+                                    f.u32().map_err(|err| corrupt(&format!("footer: {err}")))?;
                             }
                             2 => {
-                                suffix = f
-                                    .str()
-                                    .map_err(|err| corrupt(&format!("footer: {err}")))?;
+                                suffix =
+                                    f.str().map_err(|err| corrupt(&format!("footer: {err}")))?;
                             }
                             _ => {}
                         }
                     }
                     let before = keys.last().map_or("", |k| &**k);
                     // Past what this host addresses: more than the key before has, refused below.
-                    let shared =
-                        usize::try_from(shared_len).ok().and_then(|s| before.get(..s));
+                    let shared = usize::try_from(shared_len).ok().and_then(|s| before.get(..s));
                     let Some(shared) = shared else {
                         return Err(corrupt("footer: a key sharing more than the one before it"));
                     };
@@ -512,9 +507,7 @@ impl TableFooter {
                     expanded_key_bytes = expanded_key_bytes
                         .checked_add(charge)
                         .filter(|&n| n <= MAX_EXPANDED_KEY_BYTES)
-                        .ok_or_else(|| {
-                            corrupt("footer: expanded keys exceed memory limit")
-                        })?;
+                        .ok_or_else(|| corrupt("footer: expanded keys exceed memory limit"))?;
                     key_buf.clear();
                     key_buf.push_str(shared);
                     key_buf.push_str(suffix);
@@ -537,24 +530,18 @@ impl TableFooter {
                     {
                         match f.tag {
                             1 => {
-                                cell = f
-                                    .u64()
-                                    .map_err(|err| corrupt(&format!("footer: {err}")))?;
+                                cell = f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
                             }
                             2 => {
-                                sequence = f
-                                    .u64()
-                                    .map_err(|err| corrupt(&format!("footer: {err}")))?;
+                                sequence =
+                                    f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
                             }
                             3 => {
-                                offset = f
-                                    .u64()
-                                    .map_err(|err| corrupt(&format!("footer: {err}")))?;
+                                offset =
+                                    f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
                             }
                             4 => {
-                                len = f
-                                    .u32()
-                                    .map_err(|err| corrupt(&format!("footer: {err}")))?;
+                                len = f.u32().map_err(|err| corrupt(&format!("footer: {err}")))?;
                             }
                             5 => match f.value {
                                 formats::proto::Value::Fixed32(v) => crc = v,
@@ -583,14 +570,12 @@ impl TableFooter {
                     {
                         match f.tag {
                             1 => {
-                                appendix.offset = f
-                                    .u64()
-                                    .map_err(|err| corrupt(&format!("footer: {err}")))?;
+                                appendix.offset =
+                                    f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
                             }
                             2 => {
-                                appendix.len = f
-                                    .u64()
-                                    .map_err(|err| corrupt(&format!("footer: {err}")))?;
+                                appendix.len =
+                                    f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
                             }
                             3 => match f.value {
                                 formats::proto::Value::Fixed32(v) => appendix.crc = v,

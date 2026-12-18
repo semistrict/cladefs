@@ -2687,11 +2687,7 @@ async fn refused_migration_retries_the_removal_barrier() {
         path: PathBuf::from("/cells/child"),
         bucket: "memory:///migration".into(),
         epoch: 1,
-        migrating: Some(Migrating::Receiving {
-            id: 1,
-            token: 1,
-            unknown: serde_json::Map::new(),
-        }),
+        migrating: Some(Migrating::Receiving { id: 1, token: 1, unknown: serde_json::Map::new() }),
         unknown: serde_json::Map::new(),
     };
     journal.note(&entry).await.unwrap();

@@ -434,8 +434,7 @@ impl Contents {
         const MAX_EXTENTS: usize =
             (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<(ExtentId, u64, u64)>();
         const MAX_OWN: usize = (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<(u64, u64)>();
-        const MAX_FREES: usize =
-            (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<ExtentId>();
+        const MAX_FREES: usize = (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<ExtentId>();
         let mut reader = Reader::new(bytes);
         let mut out = Self::default();
         while let Some(field) =

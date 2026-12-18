@@ -519,7 +519,9 @@ fn decode_fast_wal(
                             swk_unk = UnknownFields::new();
                             while let Some(sf) = sh.next_field().map_err(|e| corrupt(what, e))? {
                                 match sf.tag {
-                                    1 => host_incarnation = sf.u64().map_err(|e| corrupt(what, e))?,
+                                    1 => {
+                                        host_incarnation = sf.u64().map_err(|e| corrupt(what, e))?
+                                    }
                                     2 => stream_epoch = sf.u64().map_err(|e| corrupt(what, e))?,
                                     3 => start_seg = sf.u64().map_err(|e| corrupt(what, e))?,
                                     4 => {
@@ -553,12 +555,8 @@ fn decode_fast_wal(
                                     _ => sw_unk.push_raw_field(sf.raw),
                                 }
                             }
-                            shared = Some(SharedWal {
-                                host_incarnation,
-                                stream_epoch,
-                                start_seg,
-                                key,
-                            });
+                            shared =
+                                Some(SharedWal { host_incarnation, stream_epoch, start_seg, key });
                         }
                         _ => aw_unk.push_raw_field(af.raw),
                     }
@@ -588,10 +586,7 @@ fn decode_fast_wal(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn encode_epoch_state_body(state: &EpochState, w: &mut Writer) -> Result<(), Error> {
-    state
-        .unknown
-        .validate(EPOCH_STATE_KNOWN_TAGS)
-        .map_err(|e| corrupt("epoch state", e))?;
+    state.unknown.validate(EPOCH_STATE_KNOWN_TAGS).map_err(|e| corrupt("epoch state", e))?;
     if state.runs.len() > MAX_EPOCH_RUNS {
         return Err(corrupt("epoch state", format!("runs exceed limit {MAX_EPOCH_RUNS}")));
     }
@@ -624,9 +619,7 @@ pub(crate) fn encode_epoch_state_body(state: &EpochState, w: &mut Writer) -> Res
         for u in n.versions.values() {
             u.validate(VERSION_KNOWN_TAGS).map_err(|e| corrupt("epoch state version", e))?;
         }
-        n.fast_wal
-            .validate(FAST_WAL_KNOWN_TAGS)
-            .map_err(|e| corrupt("epoch state fast_wal", e))?;
+        n.fast_wal.validate(FAST_WAL_KNOWN_TAGS).map_err(|e| corrupt("epoch state fast_wal", e))?;
         n.active_wal
             .validate(ACTIVE_WAL_KNOWN_TAGS)
             .map_err(|e| corrupt("epoch state active_wal", e))?;
@@ -726,10 +719,7 @@ pub(crate) fn decode_epoch_state_body(format: u32, bytes: &[u8]) -> Result<Epoch
                     f.bytes().map_err(|e| corrupt("epoch state", e))?,
                 )?;
                 if !seen_versions.insert(v.id) {
-                    return Err(corrupt(
-                        "epoch state",
-                        format!("duplicate version id {}", v.id),
-                    ));
+                    return Err(corrupt("epoch state", format!("duplicate version id {}", v.id)));
                 }
                 if !vu.is_empty() {
                     out.nested_unknown
@@ -795,9 +785,7 @@ pub(crate) fn encode_record(record: &Record, format: u32) -> Result<Vec<u8>, Err
     let nested = record.nested_unknown.as_deref();
     if let Some(n) = nested {
         n.made.validate(MADE_KNOWN_TAGS).map_err(|e| corrupt("record made", e))?;
-        n.made_origin
-            .validate(ORIGIN_KNOWN_TAGS)
-            .map_err(|e| corrupt("record made origin", e))?;
+        n.made_origin.validate(ORIGIN_KNOWN_TAGS).map_err(|e| corrupt("record made origin", e))?;
         for u in n.keks.values() {
             u.validate(KEK_KNOWN_TAGS).map_err(|e| corrupt("record kek", e))?;
         }
@@ -897,20 +885,14 @@ pub(crate) fn decode_record_body(format: u32, bytes: &[u8]) -> Result<Record, Er
                 }
             }
             3 => {
-                out.kind = Some(cell_kind_from_u32(
-                    "record",
-                    f.u32().map_err(|e| corrupt("record", e))?,
-                )?);
+                out.kind =
+                    Some(cell_kind_from_u32("record", f.u32().map_err(|e| corrupt("record", e))?)?);
             }
             4 => {
                 if out.keks.len() >= MAX_KEY_RECORDS {
-                    return Err(corrupt(
-                        "record",
-                        format!("keks exceed limit {MAX_KEY_RECORDS}"),
-                    ));
+                    return Err(corrupt("record", format!("keks exceed limit {MAX_KEY_RECORDS}")));
                 }
-                let (kek, ku) =
-                    decode_kek("record", f.bytes().map_err(|e| corrupt("record", e))?)?;
+                let (kek, ku) = decode_kek("record", f.bytes().map_err(|e| corrupt("record", e))?)?;
                 if !seen_keks.insert(kek.generation) {
                     return Err(corrupt(
                         "record",
@@ -928,13 +910,9 @@ pub(crate) fn decode_record_body(format: u32, bytes: &[u8]) -> Result<Record, Er
             5 => out.shredded = f.bool().map_err(|e| corrupt("record", e))?,
             6 => {
                 if out.deks.len() >= MAX_KEY_RECORDS {
-                    return Err(corrupt(
-                        "record",
-                        format!("deks exceed limit {MAX_KEY_RECORDS}"),
-                    ));
+                    return Err(corrupt("record", format!("deks exceed limit {MAX_KEY_RECORDS}")));
                 }
-                let (dek, du) =
-                    decode_dek("record", f.bytes().map_err(|e| corrupt("record", e))?)?;
+                let (dek, du) = decode_dek("record", f.bytes().map_err(|e| corrupt("record", e))?)?;
                 if !seen_deks.insert(dek.generation) {
                     return Err(corrupt(
                         "record",
@@ -956,10 +934,8 @@ pub(crate) fn decode_record_body(format: u32, bytes: &[u8]) -> Result<Record, Er
                         format!("inherited keys exceed limit {MAX_KEY_RECORDS}"),
                     ));
                 }
-                let (inh, iu, du) = decode_inherited_dek(
-                    "record",
-                    f.bytes().map_err(|e| corrupt("record", e))?,
-                )?;
+                let (inh, iu, du) =
+                    decode_inherited_dek("record", f.bytes().map_err(|e| corrupt("record", e))?)?;
                 let key = (inh.cell, inh.dek.generation);
                 if !seen_inherited.insert(key) {
                     return Err(corrupt("record", format!("duplicate inherited key {key:?}")));
@@ -1184,13 +1160,13 @@ pub(crate) fn decode_collector_lease_body(
                     match pf.tag {
                         1 => {
                             listing = Some(
-                                pf.fixed_bytes::<32>().map_err(|e| corrupt("collector lease", e))?,
+                                pf.fixed_bytes::<32>()
+                                    .map_err(|e| corrupt("collector lease", e))?,
                             );
                         }
                         2 => {
-                            let mut ur = Reader::new(
-                                pf.bytes().map_err(|e| corrupt("collector lease", e))?,
-                            );
+                            let mut ur =
+                                Reader::new(pf.bytes().map_err(|e| corrupt("collector lease", e))?);
                             let mut measured = 0u64;
                             let mut kinds = BTreeMap::new();
                             let mut u_unknown = UnknownFields::new();
@@ -1206,7 +1182,9 @@ pub(crate) fn decode_collector_lease_body(
                                         if kinds.len() >= MAX_USAGE_KINDS {
                                             return Err(corrupt(
                                                 "collector lease",
-                                                format!("usage kinds exceed limit {MAX_USAGE_KINDS}"),
+                                                format!(
+                                                    "usage kinds exceed limit {MAX_USAGE_KINDS}"
+                                                ),
                                             ));
                                         }
                                         let mut er = Reader::new(
@@ -1228,14 +1206,14 @@ pub(crate) fn decode_collector_lease_body(
                                                         .to_owned();
                                                 }
                                                 2 => {
-                                                    objects = ef
-                                                        .u64()
-                                                        .map_err(|e| corrupt("collector lease", e))?;
+                                                    objects = ef.u64().map_err(|e| {
+                                                        corrupt("collector lease", e)
+                                                    })?;
                                                 }
                                                 3 => {
-                                                    bytes_sum = ef
-                                                        .u64()
-                                                        .map_err(|e| corrupt("collector lease", e))?;
+                                                    bytes_sum = ef.u64().map_err(|e| {
+                                                        corrupt("collector lease", e)
+                                                    })?;
                                                 }
                                                 _ => {}
                                             }
@@ -1556,11 +1534,7 @@ pub(crate) fn decode_evidence_units(bytes: &[u8]) -> Result<Vec<crate::evidence:
                     _ => {}
                 }
             }
-            units.push(crate::evidence::Unit {
-                extent: ExtentId::new(cell, sequence),
-                mib,
-                first,
-            });
+            units.push(crate::evidence::Unit { extent: ExtentId::new(cell, sequence), mib, first });
         }
     }
     Ok(units)

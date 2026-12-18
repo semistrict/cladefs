@@ -998,13 +998,12 @@ impl Record {
         }
         if storage >= STORAGE_WAL {
             let format = format_for_storage(storage);
-            let legacy = v41::Record::try_from_current(self, format).ok_or(
-                crate::Error::FormatGated {
+            let legacy =
+                v41::Record::try_from_current(self, format).ok_or(crate::Error::FormatGated {
                     family: "storage",
                     needed: STORAGE_KEEP_UNKNOWN_FIELDS,
                     gated: storage,
-                },
-            )?;
+                })?;
             return Ok((format, encode(&legacy)));
         }
         if storage < STORAGE_EPOCH_STATES {
@@ -1033,8 +1032,7 @@ impl Record {
 impl EpochState {
     /// True if this epoch state or its nested submessages carry unknown Protobuf fields.
     pub fn has_unknown(&self) -> bool {
-        !self.unknown.is_empty()
-            || self.nested_unknown.as_deref().is_some_and(|n| !n.is_empty())
+        !self.unknown.is_empty() || self.nested_unknown.as_deref().is_some_and(|n| !n.is_empty())
     }
 
     /// The state of the writer of `epoch`, its `n`th, naming what `head` holds: its runs of other

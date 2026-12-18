@@ -848,11 +848,9 @@ impl BucketLayout {
                         (s.epoch, s.n)
                     }
                     Some(42) => {
-                        let s = layout::v42::decode_epoch_state_body(
-                            42,
-                            bytes.get(4..).unwrap_or(&[]),
-                        )
-                        .map_err(|err| err.to_string())?;
+                        let s =
+                            layout::v42::decode_epoch_state_body(42, bytes.get(4..).unwrap_or(&[]))
+                                .map_err(|err| err.to_string())?;
                         (s.epoch, s.n)
                     }
                     _ => (0, 0),
@@ -1161,10 +1159,7 @@ fn unknown_fields_survive_rewrite_and_copy() {
             id: 0xabcd,
             unknown: formats::proto::UnknownFields::new(),
         };
-        root_bucket
-            .put(layout::IDENTITY, root_id.encode().into(), PutMode::Create)
-            .await
-            .unwrap();
+        root_bucket.put(layout::IDENTITY, root_id.encode().into(), PutMode::Create).await.unwrap();
         let mut root_reg = Registry {
             format: 42,
             version: 1,
@@ -1181,10 +1176,7 @@ fn unknown_fields_survive_rewrite_and_copy() {
             }],
             unknown: extra_record.clone(),
         };
-        root_bucket
-            .put(layout::BUCKETS, root_reg.encode().into(), PutMode::Create)
-            .await
-            .unwrap();
+        root_bucket.put(layout::BUCKETS, root_reg.encode().into(), PutMode::Create).await.unwrap();
 
         let (_, updated_reg) = identity::add(
             &root_bucket,
@@ -1209,9 +1201,8 @@ fn unknown_fields_survive_rewrite_and_copy() {
         assert_eq!(copied_root.details.unknown.as_bytes(), extra_details.as_bytes());
 
         // Spread into a lagging storage-9 bucket must refuse dropping unknown fields.
-        let lagging_bucket = Direct(
-            SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)),
-        );
+        let lagging_bucket =
+            Direct(SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)));
         let gates9 = crate::gates::Gates {
             storage: layout::STORAGE_LOCAL_PUNCH_TAIL,
             removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
@@ -1302,9 +1293,8 @@ fn crash_recovery_mid_upgrade_from_v41_to_v42() {
             paths: Paths::NEW,
             ..Head::default()
         };
-        let (fmt_r, rec_v41) = Record::of(&head_v41)
-            .encode_for_storage(layout::STORAGE_LOCAL_PUNCH_TAIL)
-            .unwrap();
+        let (fmt_r, rec_v41) =
+            Record::of(&head_v41).encode_for_storage(layout::STORAGE_LOCAL_PUNCH_TAIL).unwrap();
         assert_eq!(fmt_r, 41);
         v9.put(&layout::head(CELL), rec_v41.into(), PutMode::Create).await.unwrap();
         let state_v41 = EpochState::of(&head_v41, 1, 0);
@@ -1427,8 +1417,7 @@ fn v42_decode_refuses_illegal_combinations_and_handles_edges() {
     let mut at_limit_w = formats::proto::Writer::new();
     at_limit_w.write_bytes_always(500, &vec![0xab; exact_payload]);
     let mut r_limit = Reference::of(7);
-    r_limit.unknown =
-        formats::proto::UnknownFields::from_raw(at_limit_w.as_bytes(), &[]).unwrap();
+    r_limit.unknown = formats::proto::UnknownFields::from_raw(at_limit_w.as_bytes(), &[]).unwrap();
     let encoded_limit = r_limit.encode_for_format(42).unwrap();
     assert_eq!(encoded_limit.len(), layout::v42::MAX_SMALL_OBJECT_BYTES);
     assert_eq!(Reference::decode(&encoded_limit).unwrap(), r_limit);
@@ -1436,8 +1425,7 @@ fn v42_decode_refuses_illegal_combinations_and_handles_edges() {
     let mut over_limit_w = formats::proto::Writer::new();
     over_limit_w.write_bytes_always(500, &vec![0xab; exact_payload + 1]);
     let mut r_over = Reference::of(7);
-    r_over.unknown =
-        formats::proto::UnknownFields::from_raw(over_limit_w.as_bytes(), &[]).unwrap();
+    r_over.unknown = formats::proto::UnknownFields::from_raw(over_limit_w.as_bytes(), &[]).unwrap();
     assert!(r_over.encode_for_format(42).is_err());
 
     // Direct decode past MAX_SMALL_OBJECT_BYTES is also refused.
@@ -1579,18 +1567,14 @@ fn review_1474_regressions() {
     rec.epoch = 2;
     let (_, rec2_bytes) = rec.encode_for_storage(layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
     let dec_rec = Record::decode(CELL, &rec2_bytes).unwrap();
-    let layout::Joined::Head(joined_head) =
-        Head::joined(CELL, dec_rec, Some(dec_state)).unwrap()
+    let layout::Joined::Head(joined_head) = Head::joined(CELL, dec_rec, Some(dec_state)).unwrap()
     else {
         panic!("expected joined head");
     };
     let rewritten_rec = Record::of(&joined_head);
     let (_, rw_rec_bytes) =
         rewritten_rec.encode_for_storage(layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
-    assert_eq!(
-        Record::decode(CELL, &rw_rec_bytes).unwrap().nested_unknown,
-        rec.nested_unknown
-    );
+    assert_eq!(Record::decode(CELL, &rw_rec_bytes).unwrap().nested_unknown, rec.nested_unknown);
     let rewritten_state = EpochState::of(&joined_head, 2, 1);
     let (_, rw_state_bytes) =
         rewritten_state.encode_for_storage(layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
@@ -1630,9 +1614,7 @@ fn review_1474_regressions() {
 
     let mut too_many_keks = Record {
         format: 42,
-        keks: (0..16_385u32)
-            .map(|g| Kek { generation: g, wrapped: Wrapped(vec![1]) })
-            .collect(),
+        keks: (0..16_385u32).map(|g| Kek { generation: g, wrapped: Wrapped(vec![1]) }).collect(),
         paths_from: 1,
         ..Record::default()
     };
@@ -1655,18 +1637,15 @@ fn review_1474_regressions() {
         checkpoint::encode_kept_as(&cp_state, (&dek, key_id), FORMAT.current).unwrap();
     let keys_map =
         std::collections::HashMap::from([(key_id, extent_keys::Secret::from_bytes(&[0x55; 32]))]);
-    let (dec_cp, _) =
-        checkpoint::decode_under_with_key(&cp_bytes, &keys_map, Paths::NEW).unwrap();
+    let (dec_cp, _) = checkpoint::decode_under_with_key(&cp_bytes, &keys_map, Paths::NEW).unwrap();
     assert_eq!(dec_cp.unknown.as_bytes(), cp_state.unknown.as_bytes());
     assert_eq!(dec_cp.footer_unknown.as_bytes(), cp_state.footer_unknown.as_bytes());
     // Re-encode and verify raw TableFooter still carries tag 121.
     let (cp_rewritten, _) =
         checkpoint::encode_kept_as(&dec_cp, (&dek, key_id), FORMAT.current).unwrap();
-    let raw_tf = TableFooter::decode(
-        extent_frame::footer(&cp_rewritten, &keys_map).unwrap(),
-        FORMAT,
-    )
-    .unwrap();
+    let raw_tf =
+        TableFooter::decode(extent_frame::footer(&cp_rewritten, &keys_map).unwrap(), FORMAT)
+            .unwrap();
     assert_eq!(raw_tf.unknown.as_bytes(), cp_state.footer_unknown.as_bytes());
 
     // #6323: oversized checkpoint state returns Err instead of panicking.
@@ -1731,9 +1710,8 @@ fn review_1474_regressions() {
 
     // --- #6317 & #6318: storage-9 gate adherence + collector::collect unknown preservation ---
     futures::executor::block_on(async {
-        let v9 = Direct(
-            SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)),
-        );
+        let v9 =
+            Direct(SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)));
         // 1. passed::take & passed::change on storage 9 with a v42 lease:
         //    - clean v42 lease -> rewritten as v41 (never v42)
         //    - v42 lease with unknown fields -> FormatGated (never bypasses ratchet)
@@ -1757,12 +1735,14 @@ fn review_1474_regressions() {
             u32::from_le_bytes(raw_after_take.bytes[..4].try_into().unwrap()),
             layout::FORMAT_STORAGE_V8
         );
-        assert!(crate::passed::change(&v9, CELL, &taken_clean, |mut l| {
-            l.until = 0;
-            l
-        })
-        .await
-        .unwrap());
+        assert!(
+            crate::passed::change(&v9, CELL, &taken_clean, |mut l| {
+                l.until = 0;
+                l
+            })
+            .await
+            .unwrap()
+        );
         let raw_after_change = v9.get(&layout::collector_lease(CELL)).await.unwrap();
         assert_eq!(
             u32::from_le_bytes(raw_after_change.bytes[..4].try_into().unwrap()),
@@ -1792,12 +1772,10 @@ fn review_1474_regressions() {
         // 2. identity::add on storage 9 with a v42 root registry:
         //    - clean v42 registry -> rewritten as v41
         //    - v42 registry with unknown fields -> FormatGated
-        let root_v9 = Direct(
-            SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)),
-        );
-        let member_v9 = Direct(
-            SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)),
-        );
+        let root_v9 =
+            Direct(SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)));
+        let member_v9 =
+            Direct(SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)));
         let gates9 = crate::gates::Gates {
             storage: layout::STORAGE_LOCAL_PUNCH_TAIL,
             removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
@@ -1809,10 +1787,7 @@ fn review_1474_regressions() {
             id: 0xbeef,
             unknown: formats::proto::UnknownFields::new(),
         };
-        root_v9
-            .put(layout::IDENTITY, root_id.encode().into(), PutMode::Create)
-            .await
-            .unwrap();
+        root_v9.put(layout::IDENTITY, root_id.encode().into(), PutMode::Create).await.unwrap();
         let clean_reg = Registry {
             format: 42,
             version: 1,
@@ -1824,18 +1799,11 @@ fn review_1474_regressions() {
             }],
             unknown: formats::proto::UnknownFields::new(),
         };
-        root_v9
-            .put(layout::BUCKETS, clean_reg.encode().into(), PutMode::Create)
-            .await
-            .unwrap();
-        let (_, added_reg) = identity::add(
-            &root_v9,
-            &Details::default(),
-            &member_v9,
-            Details::default(),
-        )
-        .await
-        .unwrap();
+        root_v9.put(layout::BUCKETS, clean_reg.encode().into(), PutMode::Create).await.unwrap();
+        let (_, added_reg) =
+            identity::add(&root_v9, &Details::default(), &member_v9, Details::default())
+                .await
+                .unwrap();
         assert_eq!(added_reg.format, layout::FORMAT_STORAGE_V8);
         let raw_reg = root_v9.get(layout::BUCKETS).await.unwrap();
         assert_eq!(
@@ -1843,23 +1811,15 @@ fn review_1474_regressions() {
             layout::FORMAT_STORAGE_V8
         );
 
-        let root_v9_unk = Direct(
-            SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)),
-        );
-        let member_v9_unk = Direct(
-            SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)),
-        );
+        let root_v9_unk =
+            Direct(SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)));
+        let member_v9_unk =
+            Direct(SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)));
         crate::gates::spread(gates9, &root_v9_unk).await.unwrap();
-        root_v9_unk
-            .put(layout::IDENTITY, root_id.encode().into(), PutMode::Create)
-            .await
-            .unwrap();
+        root_v9_unk.put(layout::IDENTITY, root_id.encode().into(), PutMode::Create).await.unwrap();
         let mut unk_reg = clean_reg.clone();
         unk_reg.unknown = make_unk(251, "reg-extra");
-        root_v9_unk
-            .put(layout::BUCKETS, unk_reg.encode().into(), PutMode::Create)
-            .await
-            .unwrap();
+        root_v9_unk.put(layout::BUCKETS, unk_reg.encode().into(), PutMode::Create).await.unwrap();
         assert!(matches!(
             identity::add(&root_v9_unk, &Details::default(), &member_v9_unk, Details::default())
                 .await,
@@ -1883,9 +1843,8 @@ fn review_1474_regressions() {
             paths: Paths::NEW,
             ..Head::default()
         };
-        let (_, h_bytes) = Record::of(&cell_head)
-            .encode_for_storage(layout::STORAGE_KEEP_UNKNOWN_FIELDS)
-            .unwrap();
+        let (_, h_bytes) =
+            Record::of(&cell_head).encode_for_storage(layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
         v10.put(&layout::head(CELL), h_bytes.into(), PutMode::Create).await.unwrap();
         let s_init = EpochState::of(&cell_head, 1, 0);
         crate::states::create(&v10, CELL, &s_init).await.unwrap();

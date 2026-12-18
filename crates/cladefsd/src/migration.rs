@@ -954,8 +954,7 @@ pub(super) async fn migrate_on(
         return Err(draining_status());
     }
     count(&COUNTS.prepared, 1);
-    let marker =
-        Marker { migration, peer, incarnation, token, unknown: serde_json::Map::new() };
+    let marker = Marker { migration, peer, incarnation, token, unknown: serde_json::Map::new() };
     let outgoing = Arc::new(Outgoing::new(marker, (client, channel)));
     // Its rounds' task noted before the migration is the cell's, with nothing awaited between: a
     // hand-over or an abort finding it stops them.

@@ -2326,11 +2326,8 @@ mod tests {
         const FORMAT: formats::Format = FORMAT;
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
-            let receiving = Migrating::Receiving {
-                id: 0x51,
-                token: u64::MAX,
-                unknown: serde_json::Map::new(),
-            };
+            let receiving =
+                Migrating::Receiving { id: 0x51, token: u64::MAX, unknown: serde_json::Map::new() };
             let handed = Migrating::HandedOver {
                 id: 0x52,
                 peer: "10.0.0.7:7777".into(),
@@ -2345,8 +2342,7 @@ mod tests {
                 ),
                 (
                     "cell",
-                    encode_entry_for_storage(&golden_entry(None), storage)
-                        .expect("encoding cell"),
+                    encode_entry_for_storage(&golden_entry(None), storage).expect("encoding cell"),
                 ),
                 (
                     "cell-receiving",
@@ -2892,7 +2888,10 @@ mod tests {
                 let mut raw = format!("{HEADER}3\n").into_bytes();
                 serde_json::to_writer(&mut raw, &e).unwrap();
                 assert_eq!(raw.len(), target);
-                assert!(decode::<Entry>(&raw).is_err(), "past MAX_ENTRY_RECORD_BYTES must fail decode");
+                assert!(
+                    decode::<Entry>(&raw).is_err(),
+                    "past MAX_ENTRY_RECORD_BYTES must fail decode"
+                );
             }
         }
     }

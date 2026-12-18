@@ -404,46 +404,39 @@ pub(crate) async fn take(
     let decode = |bytes: &[u8]| CollectorLease::decode(cell, bytes);
     let lease_format = crate::layout::format_for_storage(bucket.storage_for(cell).await?);
     let encode = |lease: &CollectorLease| lease.encode_for_format(lease_format);
-    lifecycle::transition(
-        bucket,
-        &layout::collector_lease(cell),
-        start,
-        decode,
-        encode,
-        |found| {
-            // The time as it decides, after its read: a lease's expiry is never taken for later than
-            // the read found it.
-            let now = bucket.now();
-            let (epoch, ended, passed, unknown) = match found {
-                None => (1, 0, None, UnknownFields::new()),
-                Some(lease) => match lease.leaves(holder, holding, now) {
-                    Some(left) => return Err(Error::Left(left)),
-                    None => {
-                        let next_epoch = lease.epoch.checked_add(1).ok_or_else(|| {
-                            Error::Corrupt(format!("{cell}'s collector lease: epoch exhausted"))
-                        })?;
-                        (next_epoch, lease.ended, lease.passed, lease.unknown)
-                    }
-                },
-            };
-            // Holding for no time, it holds nothing: a pass racing it, whose time was read before it
-            // took the lease, does not find it held.
-            let until = match holding.lease {
-                0 => 0,
-                lease => now.saturating_add(lease),
-            };
-            let lease = CollectorLease {
-                format: lease_format,
-                epoch,
-                holder,
-                until,
-                ended,
-                passed: passed.clone(),
-                unknown,
-            };
-            Ok(lifecycle::Step::Write(lease, LeaseTaking { epoch, holder, passed }))
-        },
-    )
+    lifecycle::transition(bucket, &layout::collector_lease(cell), start, decode, encode, |found| {
+        // The time as it decides, after its read: a lease's expiry is never taken for later than
+        // the read found it.
+        let now = bucket.now();
+        let (epoch, ended, passed, unknown) = match found {
+            None => (1, 0, None, UnknownFields::new()),
+            Some(lease) => match lease.leaves(holder, holding, now) {
+                Some(left) => return Err(Error::Left(left)),
+                None => {
+                    let next_epoch = lease.epoch.checked_add(1).ok_or_else(|| {
+                        Error::Corrupt(format!("{cell}'s collector lease: epoch exhausted"))
+                    })?;
+                    (next_epoch, lease.ended, lease.passed, lease.unknown)
+                }
+            },
+        };
+        // Holding for no time, it holds nothing: a pass racing it, whose time was read before it
+        // took the lease, does not find it held.
+        let until = match holding.lease {
+            0 => 0,
+            lease => now.saturating_add(lease),
+        };
+        let lease = CollectorLease {
+            format: lease_format,
+            epoch,
+            holder,
+            until,
+            ended,
+            passed: passed.clone(),
+            unknown,
+        };
+        Ok(lifecycle::Step::Write(lease, LeaseTaking { epoch, holder, passed }))
+    })
     .await
 }
 
@@ -459,22 +452,16 @@ pub(crate) async fn change(
     let decode = |bytes: &[u8]| CollectorLease::decode(cell, bytes);
     let encode = |lease: &CollectorLease| lease.encode_for_format(lease_format);
     let key = layout::collector_lease(cell);
-    lifecycle::transition(
-        bucket,
-        &key,
-        lifecycle::Start::Read,
-        decode,
-        encode,
-        |found| match found {
-            Some(lease) if (lease.epoch, lease.holder) == (taken.epoch, taken.holder) => {
-                let mut updated = change(lease);
-                updated.format = lease_format;
-                let updated = updated.counting_itself(lease_format)?;
-                Ok(lifecycle::Step::Write(updated, true))
-            }
-            _ => Ok(lifecycle::Step::Stop(false)),
-        },
-    )
+    lifecycle::transition(bucket, &key, lifecycle::Start::Read, decode, encode, |found| match found
+    {
+        Some(lease) if (lease.epoch, lease.holder) == (taken.epoch, taken.holder) => {
+            let mut updated = change(lease);
+            updated.format = lease_format;
+            let updated = updated.counting_itself(lease_format)?;
+            Ok(lifecycle::Step::Write(updated, true))
+        }
+        _ => Ok(lifecycle::Step::Stop(false)),
+    })
     .await
 }
 

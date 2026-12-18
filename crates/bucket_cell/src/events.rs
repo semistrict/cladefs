@@ -632,15 +632,13 @@ impl Encoded {
     fn new(log: &EventLog) -> Result<Self, crate::Error> {
         validate(log)?;
         // Quick lower-bound guard before allocating a huge peer list or unknown payload.
-        let lower = 8usize
-            .saturating_add(log.unknown.len())
-            .saturating_add(
-                log.bucket_peers
-                    .iter()
-                    .flat_map(|p| p.addresses.iter())
-                    .map(String::len)
-                    .fold(0usize, usize::saturating_add),
-            );
+        let lower = 8usize.saturating_add(log.unknown.len()).saturating_add(
+            log.bucket_peers
+                .iter()
+                .flat_map(|p| p.addresses.iter())
+                .map(String::len)
+                .fold(0usize, usize::saturating_add),
+        );
         check_size(lower)?;
         let bytes = encode(log);
         check_size(bytes.len())?;
@@ -1069,8 +1067,7 @@ mod tests {
             use prost::Message as _;
             assert_eq!(version, 1);
             let _ = decode(bytes).map_err(|err| err.to_string())?;
-            let decoded =
-                v1::EventLog::decode(&bytes[8..]).map_err(|err| err.to_string())?;
+            let decoded = v1::EventLog::decode(&bytes[8..]).map_err(|err| err.to_string())?;
             Ok(format!("{decoded:#?}"))
         }
 
@@ -1476,12 +1473,7 @@ mod tests {
                         })),
                         unknown: UnknownFields::new(),
                     },
-                    Event {
-                        seq: 2,
-                        unix_ms: now,
-                        kind: None,
-                        unknown: ev_unknown.clone(),
-                    },
+                    Event { seq: 2, unix_ms: now, kind: None, unknown: ev_unknown.clone() },
                 ],
                 shredded_tenants: vec![7],
                 decommissioned_hosts: Vec::new(),
@@ -1578,11 +1570,11 @@ mod tests {
 
         // Corrupt Protobuf wire bytes in unknown section are refused.
         for bad_wire in [
-            vec![0x00],                              // field number 0
-            vec![(99u8 << 3) | 6],                   // invalid wire type 6
-            vec![(99u8 << 3) | 7],                   // invalid wire type 7
-            vec![(99u8 << 3) | 2, 10, 1, 2],         // truncated bytes field
-            vec![(99u8 << 3) | 4],                   // unexpected end group
+            vec![0x00],                      // field number 0
+            vec![(99u8 << 3) | 6],           // invalid wire type 6
+            vec![(99u8 << 3) | 7],           // invalid wire type 7
+            vec![(99u8 << 3) | 2, 10, 1, 2], // truncated bytes field
+            vec![(99u8 << 3) | 4],           // unexpected end group
         ] {
             let mut bytes = Vec::new();
             bytes.extend_from_slice(&MAGIC);

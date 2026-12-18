@@ -259,8 +259,7 @@ mod tests {
 
     fn fork_at(storage: u32) -> MakingRecord {
         let head = planned(Made::Forking { origin: ORIGIN, version: VERSION });
-        MakingRecord::of(CELL, (&head, storage), Some((VERSION, ORIGIN)))
-            .expect("a fork's record")
+        MakingRecord::of(CELL, (&head, storage), Some((VERSION, ORIGIN))).expect("a fork's record")
     }
 
     fn fork() -> MakingRecord {

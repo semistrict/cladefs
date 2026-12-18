@@ -290,7 +290,8 @@ fn unknown_fields_survive_cell_directory_rewrites() {
     // Mutate known fields (as placement/promotion does) and rewrite.
     parsed.token = Some(0x99);
     parsed.ephemeral = false;
-    let rewritten = parsed.text_for_storage(bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
+    let rewritten =
+        parsed.text_for_storage(bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
     let reread = CellFile::parse(&rewritten).unwrap();
     assert_eq!(reread.token, Some(0x99));
     assert!(!reread.ephemeral);
@@ -307,22 +308,18 @@ fn unknown_fields_survive_cell_directory_rewrites() {
     let (mut start_file, start) = StartFile::read(&dir).unwrap();
     assert_eq!(start, Some(5));
     start_file.write(&dir, Some(12)).unwrap();
-    let after_bytes = crate::dir::read_file(
-        &dir.open(crate::wal::START, false).unwrap(),
-        crate::MAX_START_BYTES,
-    )
-    .unwrap();
+    let after_bytes =
+        crate::dir::read_file(&dir.open(crate::wal::START, false).unwrap(), crate::MAX_START_BYTES)
+            .unwrap();
     let said = crate::wal::golden::start_said(&after_bytes).unwrap();
     assert!(said.contains("start: Some(\n            12,\n        )"));
     let (mut start_file2, start2) = StartFile::read(&dir).unwrap();
     assert_eq!(start2, Some(12));
     // Re-write a third time to prove both slots preserve the unknown bytes verbatim.
     start_file2.write(&dir, Some(20)).unwrap();
-    let after2_bytes = crate::dir::read_file(
-        &dir.open(crate::wal::START, false).unwrap(),
-        crate::MAX_START_BYTES,
-    )
-    .unwrap();
+    let after2_bytes =
+        crate::dir::read_file(&dir.open(crate::wal::START, false).unwrap(), crate::MAX_START_BYTES)
+            .unwrap();
     let slot_raw = &after2_bytes[4096..];
     let (whole, _) = crate::layout::decode_with(slot_raw, 0, |_, p| Some(p.to_vec()));
     let (serial, start_val, kept_unknown) =
@@ -387,9 +384,8 @@ fn unknown_fields_survive_cell_directory_rewrites() {
     assert_eq!(decoded_punch.unknown.as_bytes(), extra_cp.as_bytes());
     decoded_punch.punched_through_commit = 15;
     decoded_punch.punched_extents.insert(ExtentId::new(7, 2));
-    let reencoded_punch = decoded_punch
-        .encode_for_storage(bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS)
-        .unwrap();
+    let reencoded_punch =
+        decoded_punch.encode_for_storage(bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS).unwrap();
     let final_punch = LocalPunchTail::decode(&reencoded_punch).unwrap();
     assert_eq!(final_punch.punched_through_commit, 15);
     assert_eq!(final_punch.unknown.as_bytes(), extra_cp.as_bytes());
@@ -487,28 +483,36 @@ fn v22_decode_refuses_illegal_combinations_and_handles_edges() {
         out
     };
     // Runs::Synced (0) with checked CRCs (tag 3) -> refused.
-    assert!(crate::wal::golden::decode_log_record_payload(&make_log(|w| {
-        w.write_uint32_always(2, 0);
-        w.write_packed_uint32(3, &[1]);
-    }))
-    .is_err());
+    assert!(
+        crate::wal::golden::decode_log_record_payload(&make_log(|w| {
+            w.write_uint32_always(2, 0);
+            w.write_packed_uint32(3, &[1]);
+        }))
+        .is_err()
+    );
     // Runs::Checked (1) with held bytes (tag 4) -> refused.
-    assert!(crate::wal::golden::decode_log_record_payload(&make_log(|w| {
-        w.write_uint32_always(2, 1);
-        w.write_bytes_always(4, b"abc");
-    }))
-    .is_err());
+    assert!(
+        crate::wal::golden::decode_log_record_payload(&make_log(|w| {
+            w.write_uint32_always(2, 1);
+            w.write_bytes_always(4, b"abc");
+        }))
+        .is_err()
+    );
     // Runs::Held (2) with checked CRCs (tag 3) -> refused.
-    assert!(crate::wal::golden::decode_log_record_payload(&make_log(|w| {
-        w.write_uint32_always(2, 2);
-        w.write_packed_uint32(3, &[1]);
-    }))
-    .is_err());
+    assert!(
+        crate::wal::golden::decode_log_record_payload(&make_log(|w| {
+            w.write_uint32_always(2, 2);
+            w.write_packed_uint32(3, &[1]);
+        }))
+        .is_err()
+    );
     // Unknown runs kind (9) -> refused.
-    assert!(crate::wal::golden::decode_log_record_payload(&make_log(|w| {
-        w.write_uint32_always(2, 9);
-    }))
-    .is_err());
+    assert!(
+        crate::wal::golden::decode_log_record_payload(&make_log(|w| {
+            w.write_uint32_always(2, 9);
+        }))
+        .is_err()
+    );
 
     // 3. LocalPunchTail illegal combinations, known tag in unknown, and corrupt wire bytes.
     let mut smuggled = formats::proto::Writer::new();
@@ -518,7 +522,9 @@ fn v22_decode_refuses_illegal_combinations_and_handles_edges() {
         punched_extents: BTreeSet::new(),
         unknown: UnknownFields::from_raw(smuggled.as_bytes(), &[]).unwrap(),
     };
-    assert!(bad_punch.encode_for_storage(bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS).is_err());
+    assert!(
+        bad_punch.encode_for_storage(bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS).is_err()
+    );
 
     // Corrupt Protobuf tail with valid outer CRC32C refused.
     let mut corrupt_punch = 22u32.to_le_bytes().to_vec();

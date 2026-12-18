@@ -521,11 +521,9 @@ fn fuzz_ephemeral_host_and_cell_records() {
 
     let stats = fuzz_engine::run(cfg, |input| {
         if let Ok(entry) = ephemeral_host::decode::<Entry>(input) {
-            let reencoded = ephemeral_host::encode_entry_for_storage(
-                &entry,
-                formats::gates::CURRENT_STORAGE,
-            )
-            .expect("entry re-encodes");
+            let reencoded =
+                ephemeral_host::encode_entry_for_storage(&entry, formats::gates::CURRENT_STORAGE)
+                    .expect("entry re-encodes");
             let roundtrip: Entry =
                 ephemeral_host::decode(&reencoded).expect("re-encoded entry decodes");
             assert_eq!(roundtrip, entry);
@@ -541,11 +539,9 @@ fn fuzz_ephemeral_host_and_cell_records() {
             let _ = ephemeral_host::said(incarnation);
         }
         if let Ok(child) = ephemeral_host::decode::<CellId>(input) {
-            let reencoded = ephemeral_host::encode_fixed_for_storage(
-                &child,
-                formats::gates::CURRENT_STORAGE,
-            )
-            .expect("child re-encodes");
+            let reencoded =
+                ephemeral_host::encode_fixed_for_storage(&child, formats::gates::CURRENT_STORAGE)
+                    .expect("child re-encodes");
             assert_eq!(ephemeral_host::decode::<CellId>(&reencoded).unwrap(), child);
         }
         if let Ok(marker) = Marker::read(input) {

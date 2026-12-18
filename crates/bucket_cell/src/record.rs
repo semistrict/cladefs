@@ -236,12 +236,9 @@ mod tests {
                 ),
                 Err(Error::BucketFormat(bad))
             );
-            let (cp_bytes, _) = crate::checkpoint::encode_kept_as(
-                &cp_state,
-                crate::testing::encrypting(cell),
-                bad,
-            )
-            .unwrap();
+            let (cp_bytes, _) =
+                crate::checkpoint::encode_kept_as(&cp_state, crate::testing::encrypting(cell), bad)
+                    .unwrap();
             assert!(crate::checkpoint::decode(&cp_bytes, crate::testing::paths()).is_err());
             let footer = extent_frame::footer(&cp_bytes, &extent_frame::NoKeys).unwrap();
             assert!(crate::checkpoint::Table::decode(footer).is_err());

@@ -143,10 +143,7 @@ impl Registry {
     /// True if this registry or any of its entries/details carry unknown Protobuf fields.
     pub fn has_unknown(&self) -> bool {
         !self.unknown.is_empty()
-            || self
-                .buckets
-                .iter()
-                .any(|e| !e.unknown.is_empty() || !e.details.unknown.is_empty())
+            || self.buckets.iter().any(|e| !e.unknown.is_empty() || !e.details.unknown.is_empty())
     }
 
     /// Encodes this registry at `format` (v42+ Protobuf or frozen v31..=v41 bincode), refusing
@@ -155,13 +152,12 @@ impl Registry {
         if format >= layout::v42::PROTO_VERSION {
             return layout::v42::encode_registry(self, format);
         }
-        let legacy = layout::v41::Registry::try_from_current(self, format).ok_or(
-            Error::FormatGated {
+        let legacy =
+            layout::v41::Registry::try_from_current(self, format).ok_or(Error::FormatGated {
                 family: "storage",
                 needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
                 gated: formats::gates::OLDEST_STORAGE,
-            },
-        )?;
+            })?;
         Ok(layout::encode(&legacy))
     }
 
@@ -370,8 +366,12 @@ pub(crate) async fn format_with_gates(
                     id,
                     unknown: UnknownFields::new(),
                 };
-                match bucket::create(bucket, layout::IDENTITY, made.encode_for_format(write_format)?)
-                    .await?
+                match bucket::create(
+                    bucket,
+                    layout::IDENTITY,
+                    made.encode_for_format(write_format)?,
+                )
+                .await?
                 {
                     Created::Created(_) => made,
                     // Another formatting's, or an addition's, first.
@@ -642,8 +642,7 @@ pub async fn add_with<E: From<Error>>(
         }
         let number = registry.next()?;
         let details = make_details(number)?;
-        let entry =
-            Entry { number, id: root.random_u64(), details, unknown: UnknownFields::new() };
+        let entry = Entry { number, id: root.random_u64(), details, unknown: UnknownFields::new() };
         let mut changed = registry.clone();
         let write_format = layout::format_for_storage(root_gates.storage);
         changed.format = write_format;

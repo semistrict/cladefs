@@ -1055,7 +1055,8 @@ impl EphemeralKeys {
                         }
                         2 => {
                             let mut kr = Reader::new(
-                                f.bytes().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?,
+                                f.bytes()
+                                    .map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?,
                             );
                             let mut generation = 0u32;
                             let mut wrapped = Vec::new();
@@ -1091,8 +1092,9 @@ impl EphemeralKeys {
                                 deks.len() < MAX_EPHEMERAL_KEYS,
                                 "ephemeral keys exceeds dek limit {MAX_EPHEMERAL_KEYS}"
                             );
-                            let dek_bytes =
-                                f.bytes().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?;
+                            let dek_bytes = f
+                                .bytes()
+                                .map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?;
                             deks.push(decode_dek_proto(dek_bytes)?);
                         }
                         4 => {
@@ -1102,7 +1104,8 @@ impl EphemeralKeys {
                                 "ephemeral keys exceeds inherited key limit {MAX_EPHEMERAL_KEYS}"
                             );
                             let mut ir = Reader::new(
-                                f.bytes().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?,
+                                f.bytes()
+                                    .map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?,
                             );
                             let mut tenant = 0u64;
                             let mut id = 0u64;
@@ -1134,10 +1137,7 @@ impl EphemeralKeys {
                                     _ => {}
                                 }
                             }
-                            inherited.push(keys::InheritedDek {
-                                cell: CellId { tenant, id },
-                                dek,
-                            });
+                            inherited.push(keys::InheritedDek { cell: CellId { tenant, id }, dek });
                         }
                         _ => unknown.push_raw_field(f.raw),
                     }
@@ -1553,8 +1553,9 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     let mut cancel = Cancel::new(cancel);
     let checkpoint = host_fs::blocking_async(|| recovering.local_checkpoint()).await?;
     let (parent, cell) = (checkpoint.parent(), recovering.cell());
-    let EphemeralKeys { owner, kek, deks, inherited, .. } = EphemeralKeys::decode(checkpoint.keys())
-        .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
+    let EphemeralKeys { owner, kek, deks, inherited, .. } =
+        EphemeralKeys::decode(checkpoint.keys())
+            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
     let origin =
         parent.map(|parent| Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch });
     let made = match origin {
@@ -1599,8 +1600,9 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
 pub fn ephemeral_promote_keys(
     checkpoint: &crate::LocalCheckpoint,
 ) -> Result<lifecycle::PromoteKeys, Failure> {
-    let EphemeralKeys { owner, kek, deks, inherited, .. } = EphemeralKeys::decode(checkpoint.keys())
-        .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
+    let EphemeralKeys { owner, kek, deks, inherited, .. } =
+        EphemeralKeys::decode(checkpoint.keys())
+            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
     Ok(lifecycle::PromoteKeys { owner, kek, deks, inherited })
 }
 
@@ -1615,9 +1617,7 @@ pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> 
         inherited: keys.inherited.clone(),
         unknown: formats::proto::UnknownFields::new(),
     };
-    ephemeral_keys
-        .encode_as(crate::layout::FORMAT.current)
-        .expect("ephemeral keys encode for test")
+    ephemeral_keys.encode_as(crate::layout::FORMAT.current).expect("ephemeral keys encode for test")
 }
 
 /// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into

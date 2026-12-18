@@ -192,7 +192,10 @@ impl Rest {
                 (crate::MAX_LOCAL_CHECKPOINT_BYTES as usize) / std::mem::size_of::<(u64, u64)>();
             const MAX_PUNCH_RUNS: usize = (crate::MAX_LOCAL_CHECKPOINT_BYTES as usize)
                 / std::mem::size_of::<(u64, u64, u64)>();
-            ensure!(self.freed.len() <= MAX_FREED, "local checkpoint rest freed exceeds {MAX_FREED}");
+            ensure!(
+                self.freed.len() <= MAX_FREED,
+                "local checkpoint rest freed exceeds {MAX_FREED}"
+            );
             ensure!(
                 self.spent.runs().count() <= MAX_SPENT_RUNS,
                 "local checkpoint rest spent runs exceeds {MAX_SPENT_RUNS}"
