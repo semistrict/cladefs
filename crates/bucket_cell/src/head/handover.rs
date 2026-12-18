@@ -39,7 +39,7 @@ pub async fn prepare(
     // Preflight every home bucket. A mixed-ratchet group must change nothing.
     for member in members {
         let head = &member.source.head;
-        if member.cell.tenant != first.cell.tenant || !head.of_states() || head.transfer.is_some() {
+        if member.cell.tenant != first.cell.tenant || head.transfer.is_some() {
             return Err(Error::Stale);
         }
         let storage = bucket.storage_for(member.cell).await?;
