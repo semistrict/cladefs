@@ -1,0 +1,49 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+
+# workerd, built from the vendor/workerd submodule only when asked (board 16890):
+# `bazel run //tools/workerd [-- BAZEL_ARGS...]`. Manual, so `//...` never runs it; the submodule
+# itself is in .bazelignore and `update = none` (workerd.sh says why).
+sh_binary(
+    name = "workerd",
+    srcs = ["workerd.sh"],
+    args = ["build"],
+    tags = ["manual"],
+)
+
+# workerd's cluster tests with its Durable Objects' databases in SQLite cells (boards 16889, 16894),
+# each of their instances beside a cladefsd of its own, built here, as is the extension workerd
+# loads: `bazel run //tools/workerd:test [-- BAZEL_ARGS...]`. Linux only; manual, as above.
+sh_binary(
+    name = "test",
+    srcs = ["workerd.sh"],
+    args = ["test"],
+    data = [
+        "//crates/cladefs:cladefsd",
+        "//crates/sqlite_cladefs_ext",
+    ],
+    env = {
+        "CLADEFSD": "$(rootpath //crates/cladefs:cladefsd)",
+        "SQLITE_CLADEFS_EXT": "$(rootpath //crates/sqlite_cladefs_ext)",
+    },
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# workerd's density benchmark (boards 16889, 16894): how many Durable Objects one instance holds
+# live at once, and what each costs, in workerd's default storage and on cells of a cladefsd built
+# here, all optimized: `bazel run -c opt //tools/workerd:density [-- BAZEL_ARGS... [--
+# OPTIONS...]]` (a debug build is refused). cladefsd is built by workerd.sh, as it ships (static,
+# musl), as its optimized glibc build is refused. Linux only; manual.
+sh_binary(
+    name = "density",
+    srcs = ["workerd.sh"],
+    args = ["density"],
+    data = ["//crates/sqlite_cladefs_ext"],
+    env = {"SQLITE_CLADEFS_EXT": "$(rootpath //crates/sqlite_cladefs_ext)"},
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)

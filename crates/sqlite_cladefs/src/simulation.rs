@@ -90,7 +90,7 @@ pub async fn run<T: 'static>(
     } else {
         (BlockDevice::open_async(device, options).await?, OpenFlags::default())
     };
-    let database = Database::new(blocks.clone());
+    let database = Database::new(blocks.clone(), None);
     // SQLite's VFS registry is process-wide, including across parallel test runtimes.
     let name = format!("sim-{:p}", std::sync::Arc::as_ptr(&database));
     let mut driver = Driver(Coroutine::new(move |switch, waker: Option<Waker>| {

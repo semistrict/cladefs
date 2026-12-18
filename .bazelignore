@@ -8,3 +8,4 @@ workers/cladefs-gc/.wrangler
 vendor/firecracker/build
 vendor/unkernel
 vendor/tlx/target
+vendor/workerd
