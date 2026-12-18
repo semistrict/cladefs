@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::Builder as TempDirBuilder;
 use test_cases::{
-    Report, Shard, ShouldRun, Tag, Test, TestCase, TestOutcome, TestSetup, encrypted, test_cases,
+    Report, Shard, ShouldRun, Tag, Test, TestCase, TestOutcome, TestSetup, encrypted,
+    kernel_complaints, test_cases,
 };
 
 struct TestResult {
@@ -48,7 +49,7 @@ struct Ran {
 #[derive(Clone, Debug, PartialEq)]
 struct KernelReport {
     console: String,
-    report: test_cases::kernel_complaints::Report,
+    report: kernel_complaints::Report,
 }
 
 /// cladefs: the first report of each kernel of a test's VMs that complained, on their consoles in
@@ -64,7 +65,7 @@ fn first_kernel_reports(dir: &Path) -> Vec<KernelReport> {
         .filter_map(|path| {
             let console =
                 fs::read(path).inspect_err(|err| eprintln!("{}: {err}", path.display())).ok()?;
-            let report = test_cases::kernel_complaints::first_report(&String::from_utf8_lossy(&console))?;
+            let report = kernel_complaints::first_report(&String::from_utf8_lossy(&console))?;
             let console = path.file_name()?.to_string_lossy().into_owned();
             Some(KernelReport { console, report })
         })
@@ -656,7 +657,7 @@ fn stacks_tool() -> (&'static str, fn(u32) -> Vec<String>) {
 /// `console.txt` and `<name>.console.txt` in its directory `dir` (`kernel_complaints::complaints`).
 fn consoles_complaints(dir: &Path) -> anyhow::Result<()> {
     for path in consoles(dir)? {
-        test_cases::kernel_complaints::complaints(&path).with_context(|| format!("in {}", path.display()))?;
+        kernel_complaints::complaints(&path).with_context(|| format!("in {}", path.display()))?;
     }
     Ok(())
 }
@@ -1191,7 +1192,7 @@ mod tests {
             said: None,
             kernel_reports: vec![KernelReport {
                 console: "console.txt".to_owned(),
-                report: test_cases::kernel_complaints::Report {
+                report: kernel_complaints::Report {
                     title: "Oops: invalid opcode: 0000 [#1] SMP NOPTI".to_owned(),
                     text: "[ 2.0] Oops: invalid opcode: 0000 [#1] SMP NOPTI\n".to_owned(),
                 },
@@ -1262,14 +1263,14 @@ mod tests {
             [
                 KernelReport {
                     console: "console.txt".to_owned(),
-                    report: test_cases::kernel_complaints::Report {
+                    report: kernel_complaints::Report {
                         title: "Oops: invalid opcode: 0000 [#1] SMP NOPTI".to_owned(),
                         text: format!("[ 1.0] booting\n{oops}"),
                     },
                 },
                 KernelReport {
                     console: "fork.console.txt".to_owned(),
-                    report: test_cases::kernel_complaints::Report {
+                    report: kernel_complaints::Report {
                         title: "watchdog: BUG: soft lockup - CPU#1 stuck for 22s! [dockerd:9]"
                             .to_owned(),
                         text: lockup.to_owned(),
