@@ -146,7 +146,11 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
                     pause.next
                 ),
             }
-            pause.wait().await;
+            // A drain beginning ends the wait: it waits for this.
+            tokio::select! {
+                () = pause.wait() => {}
+                () = crate::drain::started(&syncing) => {}
+            }
         }
     }));
 }
@@ -158,19 +162,37 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
 /// by a foreground opening; `Displaced` once another holder takes it, or a foreground opening asks
 /// for it first; `Stopped` once the daemon drains.
 async fn upload_left(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<Upload, Errno> {
-    let Some(drain_guard) = daemon.wal_drainers.begin(cell) else { return Ok(Upload::Again) };
+    let again = || if *daemon.draining.borrow() { Upload::Stopped } else { Upload::Again };
+    let Some(drain_guard) = daemon.wal_drainers.begin(cell) else { return Ok(again()) };
     let Ok(held) = hold_within(daemon, path, std::time::Duration::from_millis(100)).await else {
         return Ok(Upload::Again);
     };
+    // Still open by another (a control call's reference to it), or its last opening still
+    // closing: again once it lets go, rather than open it beside it or wait holding its path.
+    if held.instance().is_some() || held.wait_closed_async(std::time::Duration::ZERO).await.is_err()
+    {
+        return Ok(Upload::Again);
+    }
     let Some((opened, adoptable)) = open_to_upload(daemon, cell, path, &drain_guard, Ok).await
     else {
         drop(held);
-        return Ok(if *daemon.draining.borrow() { Upload::Stopped } else { Upload::Again });
+        return Ok(again());
     };
     match opened {
-        Ok(open_cell) => {
-            Ok(upload_parked(daemon, cell, path, held, drain_guard, open_cell, adoptable).await)
-        }
+        Ok(open_cell) => Ok(upload_parked(
+            daemon,
+            "made cell's uploader",
+            cell,
+            path,
+            held,
+            drain_guard,
+            open_cell,
+            adoptable,
+        )
+        .await),
+        // Its opening cut short by the drain, or by a foreground opening asking for it.
+        Err(_) if *daemon.draining.borrow() => Ok(Upload::Stopped),
+        Err(_) if drain_guard.is_cancelled() => Ok(Upload::Displaced),
         Err(err) => Err(err.errno),
     }
 }
@@ -425,6 +447,7 @@ pub(super) async fn drain_recovered_wal_cells(
                 Ok(open_cell) => {
                     match upload_parked(
                         daemon,
+                        "durable-volume drainer",
                         cell_id,
                         &path,
                         held,
@@ -581,6 +604,7 @@ pub(super) enum Upload {
 /// ([`upload_left`]).
 pub(super) async fn upload_parked(
     daemon: &Arc<Daemon>,
+    who: &'static str,
     cell_id: CellId,
     path: &Path,
     held: Hold,
@@ -721,12 +745,10 @@ pub(super) async fn upload_parked(
                     }
                     match detached {
                         Ok(()) => {
-                            log::info!("cladefsd: durable-volume drainer drained cell {cell_id}");
+                            log::info!("cladefsd: {who} drained cell {cell_id}");
                         }
                         Err(err) => {
-                            log::warn!(
-                                "cladefsd: durable-volume drainer detaching head.wal for {cell_id}: {err}"
-                            );
+                            log::warn!("cladefsd: {who} detaching head.wal for {cell_id}: {err}");
                             return if *daemon.draining.borrow() {
                                 Upload::Stopped
                             } else {
@@ -736,7 +758,7 @@ pub(super) async fn upload_parked(
                     }
                 }
                 Err(err) => {
-                    log::warn!("cladefsd: durable-volume drainer uploading {cell_id}: {err}");
+                    log::warn!("cladefsd: {who} uploading {cell_id}: {err}");
                     close_parked(daemon, cell_id, path, weak_held).await;
                     return if *daemon.draining.borrow() {
                         Upload::Stopped
