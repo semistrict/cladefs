@@ -548,6 +548,28 @@ mod full_ops {
         AlreadyUploaded(Head),
     }
 
+    /// Refuses the making of `child` in the bucket (a fork of `origin`, or an ephemeral cell's
+    /// promotion), before anything of it is written there or on its host, if a bucket it writes
+    /// to is below this build's write floor ([`layout::format_for_storage`]): `child`'s own, which
+    /// takes its head, or its parent's, which takes its reference once that head has landed.
+    /// Refused only at the reference, a making across buckets left the head it had just made, and
+    /// a promotion's host the marker that has a delete end that head (review 1488).
+    ///
+    /// A fork whose version's mirror is marked in the child's bucket refers there ([`refer`]), and
+    /// is refused all the same: telling it apart costs every fork across buckets a read of the
+    /// mark, for a parent's bucket its operator has yet to ratchet.
+    pub async fn check_child_writable(
+        bucket: &impl Bucket,
+        child: CellId,
+        origin: Option<Origin>,
+    ) -> Result<(), Error> {
+        layout::format_for_storage(bucket.storage_for(child).await?)?;
+        if let Some(origin) = origin {
+            layout::format_for_storage(bucket.storage_for(origin.parent).await?)?;
+        }
+        Ok(())
+    }
+
     /// cladefs: prepares `child`, an ephemeral cell of kind `kind` and wrapped `keys`, to live in
     /// its home bucket (board 14975, board 15005 / review 236):
     ///
@@ -569,8 +591,7 @@ mod full_ops {
         incarnation: u64,
         keys: &PromoteKeys,
     ) -> Result<Promoted, Error> {
-        let storage = bucket.storage_for(child).await?;
-        layout::format_for_storage(storage)?;
+        check_child_writable(bucket, child, origin).await?;
         let check_decommissioned = async || -> Result<bool, Error> {
             // `incarnation == 0` marks a standalone ephemeral cell promoted from a daemon without
             // `CLADEFSD_EPHEMERAL` configured (board 15048, review 241 finding 1247).
@@ -1411,8 +1432,7 @@ mod full_ops {
                 return Err(Error::NotShared(origin.parent));
             }
         }
-        let storage = bucket.storage_for(child).await?;
-        layout::format_for_storage(storage)?;
+        check_child_writable(bucket, child, Some(origin)).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
         if let Some(inheriting) = &inheriting {
@@ -1653,12 +1673,12 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
-    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
-    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
-    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
-    refer_ephemeral, referenced_at, resume_claimed, transfer_promotion, unrefer_ephemeral,
-    unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
+    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, check_child_writable,
+    decommission, delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references,
+    fork_claimed, fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version,
+    fork_version_keyed, fork_version_keyed_with, has_ephemeral_reference, place_token,
+    promote_ephemeral, raise_token, refer_ephemeral, referenced_at, resume_claimed,
+    transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -2055,6 +2075,7 @@ mod tests {
         block_on(async {
             let (routed, parent, ring, origin) = home_at_floor_parent_below_floor().await;
             let before = object_keys(&parent).await;
+            let home_before = object_keys(&routed.own()).await;
             let child = layout::test_cell((2u64 << 48) | 1);
             let err = fork_version(&routed, child, 1, origin, 200, Parents::Held(&ring))
                 .await
@@ -2072,6 +2093,11 @@ mod tests {
                 before,
                 "refused fork must write nothing into the parent bucket"
             );
+            assert_eq!(
+                object_keys(&routed.own()).await,
+                home_before,
+                "refused fork must write nothing into the child's bucket either"
+            );
         });
     }
 
@@ -2080,6 +2106,7 @@ mod tests {
         block_on(async {
             let (routed, parent, ring, origin) = home_at_floor_parent_below_floor().await;
             let before = object_keys(&parent).await;
+            let home_before = object_keys(&routed.own()).await;
             let child = layout::test_cell((2u64 << 48) | 2);
             let err = fork_ephemeral(&routed, child, 1, origin, (42, Parents::Held(&ring)))
                 .await
@@ -2097,6 +2124,11 @@ mod tests {
                 before,
                 "refused ephemeral fork must write nothing into the parent bucket"
             );
+            assert_eq!(
+                object_keys(&routed.own()).await,
+                home_before,
+                "refused ephemeral fork must write nothing into the child's bucket either"
+            );
         });
     }
 
@@ -2105,6 +2137,7 @@ mod tests {
         block_on(async {
             let (routed, parent, _ring, origin) = home_at_floor_parent_below_floor().await;
             let before = object_keys(&parent).await;
+            let home_before = object_keys(&routed.own()).await;
             let child = layout::test_cell((2u64 << 48) | 3);
             let keys =
                 PromoteKeys { owner: 300, kek: None, deks: Vec::new(), inherited: Vec::new() };
@@ -2124,6 +2157,11 @@ mod tests {
                 object_keys(&parent).await,
                 before,
                 "refused promotion must write nothing into the parent bucket"
+            );
+            assert_eq!(
+                object_keys(&routed.own()).await,
+                home_before,
+                "refused promotion must write nothing into the child's bucket either"
             );
         });
     }

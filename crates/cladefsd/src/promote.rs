@@ -416,6 +416,23 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     }
 }
 
+/// Refuses a promotion of `cell`, made of `origin`, BEFORE any local prepare marker or token is
+/// written, if a bucket it writes to is below this build's write floor
+/// ([`lifecycle::check_child_writable`]). A marker left by a promotion declined only later
+/// has `DeleteCell` end a head which that bucket refuses to write too, so that the cell could not
+/// be deleted until its bucket was ratcheted (board 15048, review 241 finding 1248, board 15200;
+/// review 1488).
+async fn check_storage_gate(
+    bucket: &RoutedBucket,
+    cell: CellId,
+    origin: Option<Origin>,
+    context: &str,
+) -> Result<(), Status> {
+    lifecycle::check_child_writable(bucket, cell, origin)
+        .await
+        .map_err(|err| bucket_err_status(context, err))
+}
+
 /// Conservative upload-budget reservation for one staged promotion segment: accounts for raw
 /// extents, segment footer metadata (extents, frees, spent set, root, framing overhead), and the
 /// 3x concurrent memory peak during encrypted framing (`extent_frame::pack_parts` + output copy;
@@ -504,6 +521,8 @@ async fn prepare_inner(
     }
 
     let bucket = open_bucket(daemon, &meta.bucket_url).await?;
+    let context = format!("preparing promotion of {}", meta.cell);
+    check_storage_gate(&bucket, meta.cell, meta.origin, &context).await?;
     let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1365,6 +1384,8 @@ async fn promote_live_memory_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
+    check_storage_gate(&bucket, meta.cell, meta.origin, &format!("promoting {}", meta.cell))
+        .await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1689,6 +1710,8 @@ async fn promote_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
+    check_storage_gate(&bucket, meta.cell, meta.origin, &format!("promoting {}", meta.cell))
+        .await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
