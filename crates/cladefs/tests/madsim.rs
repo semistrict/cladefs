@@ -2963,6 +2963,89 @@ async fn fork_ephemeral(
     Ok((parent, child.into_inner().cell))
 }
 
+/// Retiring a base and migrating its deleted head leaves the fork's exact checkpoint
+/// under its flat key, but no epoch history in the parent's record.
+#[madsim::test]
+async fn ephemeral_reopens_after_base_retirement() {
+    use bucket_cell::{
+        Bucket as _, bucket, bucket::PutMode, collector::Collector, layout, lifecycle,
+        reader_pin::ReaderPin,
+    };
+    use cladefs::cladefsd::control::proto::DropCellRequest;
+
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    format_at_storage(&bucket, 3).await;
+    let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
+    let manager = manager();
+    let (parent, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
+    let base = cladefs::CellId { tenant: 0, id: parent };
+    lifecycle::delete(&*bucket, base, 9, u64::MAX).await.unwrap();
+    let head = bucket_cell::head::get(&*bucket, base).await.unwrap().unwrap();
+    assert!(head.deleted() && head.end > 0);
+    ratchet_live(&bucket, 9).await;
+    let mut record = layout::Record::of(&head);
+    record.paths_from = layout::Head::FINAL - 2;
+    let (_, bytes) = record.encode_for_storage(9).unwrap();
+    bucket.put(&layout::head(base), bytes.into(), PutMode::Overwrite).await.unwrap();
+    // A second writer's checkpoint at the same segment cannot identify the
+    // epoch a standing reference pins. Neither candidate may be discarded.
+    let at = head.end - 1;
+    let epoch = head.epoch_of(at).unwrap();
+    let exact = layout::flat::checkpoint(base, at, epoch);
+    let other = layout::flat::checkpoint(base, at, epoch + 1);
+    let checkpoint = bucket::get(&*bucket, &exact).await.unwrap().unwrap();
+    bucket.put(&other, checkpoint.bytes.into(), PutMode::Create).await.unwrap();
+    let gc = Collector::new();
+    let dry = gc.dry_run_cell(&*bucket, base).await.unwrap();
+    assert!(dry.doomed.is_empty());
+    let explanation = gc.explain_cell(&*bucket, base, None).await.unwrap();
+    assert!(explanation.states.is_empty());
+    assert!(explanation.objects.iter().any(|object| {
+        object.key.as_ref() == Some(&exact)
+            && object.fate == bucket_cell::collector::explain::Fate::Retained
+    }));
+    gc.collect_cell(&*bucket, base, 10).await.unwrap();
+    for key in [&exact, &other] {
+        assert!(bucket::head(&*bucket, key).await.unwrap().is_some());
+    }
+    manager
+        .spawn(async move {
+            connect(1).await.stat_cell(StatCellRequest { tenant: 0, cell: child }).await.unwrap();
+        })
+        .await
+        .unwrap();
+    nodes[0]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(cladefs::CellId { tenant: 0, id: child }).await.unwrap();
+            assert_eq!(
+                g.read(cladefs::ExtentId { cell: parent, sequence: 1 }, 0, 4096).await.unwrap(),
+                block_of(99, 1)
+            );
+            g.close();
+        })
+        .await
+        .unwrap();
+
+    // A reader can pin an earlier segment without any checkpoint of its own.
+    let pin = ReaderPin::acquire(&*bucket, base, 0).await.unwrap();
+    manager
+        .spawn(async move {
+            connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell: child }).await.unwrap();
+        })
+        .await
+        .unwrap();
+    let segment = layout::flat::segment(base, 0, head.epoch_of(0).unwrap());
+    gc.collect_cell(&*bucket, base, 11).await.unwrap();
+    assert!(bucket::head(&*bucket, &segment).await.unwrap().is_some());
+    pin.release(&*bucket).await.unwrap();
+    gc.collect_cell(&*bucket, base, 12).await.unwrap();
+    for key in [&exact, &other, &segment] {
+        assert!(bucket::head(&*bucket, key).await.unwrap().is_none(), "{key}");
+    }
+}
+
 use cladefs::cladefsd::migration::{TargetFault, target_fault};
 
 /// Board 17160. Lose the source before it can retry a durable acceptance. The
@@ -3770,11 +3853,24 @@ mod workloads;
 /// have no persistent ephemeral children. Leave the normal collector and
 /// the complete garbage oracle in place, including unindexed references.
 async fn retire_fenced_readers(bucket: &RoutedBucket) -> Result<(), String> {
+    retire_readers_but(bucket, &std::collections::BTreeSet::new()).await
+}
+
+/// cladefs: operator retirement of every incarnation with references in `bucket` but those in
+/// `live`, the incarnations hosts still running hold: each one's references are of a host lost
+/// for good with its disk, as a host replaced is, which no start of it can retire any more
+/// (`ephemeral_host::Readers`), so an operator decommissions it (`DecommissionHost`). Left
+/// standing, such a reference keeps an origin a pass collected before it landed, and every pass
+/// after refuses its cell (board 18857).
+async fn retire_readers_but(
+    bucket: &RoutedBucket,
+    live: &std::collections::BTreeSet<u64>,
+) -> Result<(), String> {
     use bucket_cell::lifecycle;
     let members = bucket.ephemeral_buckets().await.map_err(|e| e.to_string())?;
     let lost = lifecycle::ephemeral_hosts(bucket, &members).await.map_err(|e| e.to_string())?;
     for (inc, host) in lost {
-        if host.references == 0 {
+        if host.references == 0 || live.contains(&inc) {
             continue;
         }
         let done = lifecycle::decommission(bucket, &members, inc, usize::MAX)
