@@ -56,7 +56,7 @@ What isn't frozen keeps the old rule: refused unless it is this build's.
 | Class | Formats | Frozen? |
 |---|---|---|
 | Only copy, in the bucket | cell heads, collector leases, the bucket's identity and registry, references, retired marks, mirrors, pins, holds, the ephemeral index and tombstones (keys), checkpoints, segment and moves footers, marks, objectid blocks, read evidence; extent frames; KMS objects and wrapped keys of every backend; the key grammar | Yes |
-| Only copy, on a host's disk | cell directories (`store`, segment logs, `wal`, local checkpoints, ephemeral keys, migration markers, attached bases and ancestry); local POSIX WAL (`local-wal`); ephemeral host directories; block devices' roots and nodes | Yes |
+| Only copy, on a host's disk | cell directories (`store`, segment logs, `wal`, local checkpoints, ephemeral keys, migration markers, attached bases and ancestry); an unborn cell's making record (`making`, `unborn making`, JSON keeping fields it doesn't know, board 18522); local POSIX WAL (`local-wal`); ephemeral host directories; block devices' roots and nodes | Yes |
 | Only copy, inside a cell | block devices (Fxfs was retired; `Kind::RemovedFxfs` is decode-only in cell metadata) | Yes |
 | Long-lived files | Firecracker snapshots' extent device state (zygotes outlive builds) | Yes |
 | Wire across builds | the peer service (a rolling upgrade's hosts), the control and mount APIs (a VM manager upgraded apart), the virtio device (a guest restored onto a newer VMM) | Grows only, checked (`buf breaking` in CI, `go/compat.sh`; versioned state) |
@@ -158,7 +158,7 @@ frozen family, `format-gates` v1, under `formats/format-gates/1/`), alongside th
 
 ```text
 cladefs format 1
-storage 1
+storage 6
 fxfs 66
 ```
 
@@ -173,27 +173,25 @@ of board 17383 or later moves the bucket, writing `formats` as format gates v2 (
 then, which every build before the move refuses by name), then `metadata.json`, read alone from then
 on. The move is one-way: hosts and collectors before it no longer open the bucket.
 
-- **`storage`** (reads `OLDEST_STORAGE..=CURRENT_STORAGE`, writes
+- **`storage`** (reads `OLDEST_STORAGE..=CURRENT_STORAGE`, currently `6..=CURRENT_STORAGE` after
+  bucket layout's `oldest` was raised to 39 / `storage` 6 by hotbed question 738; writes
   `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` where `OLDEST_WRITABLE_STORAGE = CURRENT_STORAGE - 1`):
   single linear monotonic version for the host binary release train (`cladefsd`, `cladefs-gc`,
   `cladefsctl`, VMM). Writers branch on `ratchet.storage() >= CURRENT_STORAGE` only where a format
   actually changes between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`; existing per-format header
-  numbers stay private to each format's decoder (`storage = 1` was the initial baseline; bump by 1
-  whenever a host storage format change ships, keeping the `N` writer and deleting the `N-1`
-  writer in the same change). Any writer opening a bucket ratcheted below `OLDEST_WRITABLE_STORAGE`
-  (including pre-ratchet buckets) refuses hard with `BelowWriteFloor` naming the bucket's level,
-  the floor, and `cladefsctl ratchet`; `[bucket] ratchet = "latest"` ratchets first and checks
-  after; read-only paths and `cladefsctl ratchet` still work on older buckets. The one layout
-  below 40 this build still writes is `bucket layout` v38 (`v38::Head`), at storage levels 8 and 9
-  exactly as the build before did, when a non-take metadata change (delete, shred, key rotation,
-  DEK generation, or placement token) rewrites an existing layout 31..=38 head without converting
-  it in place; only a take converts an old head into a taking record.
+  numbers stay private to each format's decoder (bump by 1 whenever a host storage format change
+  ships, keeping the `N` writer and deleting the `N-1` writer in the same change). Any writer
+  opening a readable bucket ratcheted below `OLDEST_WRITABLE_STORAGE` refuses hard with
+  `BelowWriteFloor` naming the bucket's level, the floor, and `cladefsctl ratchet` (buckets gated
+  below `OLDEST_STORAGE` or lacking gates while non-empty are refused hard as `IncompatibleGate`);
+  `[bucket] ratchet = "latest"` ratchets readable older buckets first and checks after; read-only
+  paths and `cladefsctl ratchet` still work on buckets in
+  `OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`.
 - **`storage_versions` readability check:** every reader and writer opening a bucket for cells
-  checks `metadata.json`'s `storage_versions` (treating a pre-ratchet bucket as `{OLDEST_STORAGE}`)
-  against `OLDEST_STORAGE..=CURRENT_STORAGE`, refusing hard with `UnreadableStorageVersions` if
-  any listed version falls outside what this build reads. Metadata inspection (`cladefsctl
-  formats`, `cladefsctl buckets`) and `cladefsctl ratchet` keep working so operators can see why
-  a bucket was refused.
+  checks `metadata.json`'s `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE`, refusing
+  hard with `UnreadableStorageVersions` if any listed version falls outside what this build reads.
+  Metadata inspection (`cladefsctl formats`, `cladefsctl buckets`) and `cladefsctl ratchet` keep
+  working so operators can see why a bucket was refused.
 - **`fxfs` (`removed_fxfs`, frozen at `66`)**: retired guest Fxfs format version (hotbed question
   673), preserved in the `format-gates` v1 wire format so existing buckets stay readable. Guest
   filesystems now run Linux XFS or ext4 on `/dev/vextN` (`VIRTIO_EXTENT_F_DISK`), so `fxfs` is

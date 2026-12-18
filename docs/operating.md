@@ -681,7 +681,7 @@ only), `allowed_gcp_projects`, `allowed_aws_accounts`, and `allow_local` (defaul
 
 ## Peer networking and sites
 
-Hosts sharing a bucket can serve cached parts to one another (`GetPart`), run CAS peer RPCs, and
+Hosts sharing a bucket can serve cached parts to one another (`GetPart`) and
 live-migrate ephemeral cells over `[peers]`:
 
 - **`[peers].address`:** this host's `HOST:PORT` bind/advertised address. Omit on standalone hosts
@@ -1029,7 +1029,7 @@ Mount service are retired. The Linux FUSE disk files below remain available.
 
 ### 1. Disk cells as files (FUSE, `[fuse]`)
 
-On Linux hosts without kernel block devices (e.g. containers without ublk/nbd), set
+On Linux hosts (including containers without kernel block devices), set
 `[fuse].mountpoint` in `cladefs.toml` to expose every local `CELL_KIND_DISK` cell as:
 
 ```text
@@ -1048,14 +1048,7 @@ On Linux hosts without kernel block devices (e.g. containers without ublk/nbd), 
   and `allow_other` (requires `user_allow_other` in `/etc/fuse.conf` if non-root, and dropping
   `NoNewPrivileges` in systemd).
 
-### 2. Mounted read-only disks (`MountDisk` / Linux ublk)
-
-Expose an immutable version of a `CELL_KIND_DISK` cell as a read-only host kernel block device
-(`/dev/ublkbN`) via `MountDisk` / `UnmountDisk` / `ListMountedDisks` (`cladefsctl mount-disk`,
-`unmount-disk`, `mounted-disks`) for host read-only mounts (e.g. build-worker toolchain images).
-Reads fetch lazily from the bucket and part cache.
-
-### 3. Remote 9P2000.L and NFSv4 exports (`[serve_9p]`, `[serve_nfs]`)
+### 2. Remote 9P2000.L and NFSv4 exports (`[serve_9p]`, `[serve_nfs]`)
 
 Expose a `CELL_KIND_DISK` cell (live writable, live read-only, or an immutable version)
 over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`) or NFSv4
@@ -1102,14 +1095,6 @@ intra-build wire is unfrozen and mismatches fail with `EPROTONOSUPPORT`):
   maintains an expiring GC pin (`<C>refs/<at>/reader-pins/<run>`, 10-minute bucket-clock TTL,
   refreshed every ~3m20s, deleted on close). If refresh cannot be confirmed within the 9-minute
   safety deadline or the pin is reaped, the daemon halts that open (`ESTALE`); close and reopen.
-
-### 5. Content-addressed blob store and action cache (`[cas]`)
-
-When `[cas].enabled = true`, `cladefsd` serves `cladefs.cas.v1` under its own bucket prefix
-(`[cas].prefix`, default `"_cas/"`, disjoint from cells, keys, and GC), governed by `[cas].disk`,
-`disk_bytes` (default 16 GiB), `memory_bytes` (default 256 MiB), `pack_bytes` (default 16 MiB),
-`flush_ms` (default 2000 ms), `large_blob_bytes` (default 2 MiB), `push_below_bytes` (default
-64 KiB), `index_entries` (default 1,048,576), and `manifest_secs` (default 30 s).
 
 ## Limits and sizing
 
@@ -1206,7 +1191,7 @@ Key metric families present from boot:
 | Family | What |
 |---|---|
 | `cladefsd_grpc_server_calls_total`, `_errors_total`, `_duration_seconds` | Control (`cladefs.cladefsd.v1.Cladefsd`) and peer (`cladefs.peer.v1.Peer`) gRPC calls, errors (including drain `UNAVAILABLE`), and full-lifecycle durations by `service` and `method`. |
-| `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations, CAS). |
+| `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations). |
 | `cladefsd_bucket_rewritable_wait_seconds` | Time spent waiting for per-object rewrite spacing (e.g. GCS's ~1/s per-object limit or `CLADEFS_BUCKET_REWRITE_EVERY`), labelled by `service` and `method` (`none` for background tasks). |
 | `cladefsd_migrations{state}`, `cladefsd_migrations_total{outcome}`, `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`, `cladefsd_migration_taken_bytes_total`, `cladefsd_migrations_taken_given_up_total` | In-flight ephemeral migrations (`preparing`, `moving`, `taking`), outcomes (`prepared`, `aborted`, `accepted`, `refused`, `given_up`), rounds, bytes transferred, and timed-out/aborted incoming migrations (`[peers].migration_idle_secs`). |
 | `cladefsd_page_cache_bytes`, `_dirty_bytes`, `_writeback_bytes`, `_stuck_bytes`, `_limit_bytes`, `_dirty_limit_bytes`, `_flush_stalls_total`, `_flush_stalled_seconds_total`, `_flusher_died` | Cell page cache residency, dirty/writeback/stuck bytes, limits, writer stalls, and flusher health. |
@@ -1279,7 +1264,7 @@ emit a single JSON object; otherwise `name value` lines.
 | Host & tenant inspection/limits | `stats [--json] [--wait S] [--leave-out histograms\|guests\|vms]...`, `cells [--json]`, `counters [--json]`, `disks [--json]`, `set-disk ID [--cap ...] [--cache-cap ...] [--headroom ...] [--dirty-budget ...] [--placement read_write\|drain\|read_only]`, `memory-limit [--tenant T] BYTES\|none`, `memory-weight T WEIGHT`, `in-flight [--tenant T] BYTES\|default`, `shrink-memory [--tenant T] TARGET`, `disk-limit [--tenant T] BYTES\|none`, `disk-weight T WEIGHT`, `tenant-disk [--tenant T] [--json]` |
 | Tenants, peers & KMS | `grant T [UID [GID]]`, `revoke T`, `set-peers [--bucket URL] [ADDR...]`, `kms reload`, `shred-cell [--bucket URL] T/C`, `forget-tenant-keys T`, `shred-tenant [--bucket URL] T` |
 | Ephemeral cells | `migrate-ephemeral T/C PEER`, `hand-over-ephemeral T/C`, `wait-ephemeral-hand-over [--migration ID] T/C`, `abort-ephemeral-migration T/C`, `prepare-promote-ephemeral [--token N] T/C`, `promote-ephemeral [--token N] T/C`, `abort-promote-ephemeral T/C`, `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |
-| Mounts & exports | `mount-disk T/C VER`, `unmount-disk [--force] T/C VER`, `mounted-disks`, `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
+| Mounts & exports | `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
 | Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `add-bucket ROOT URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]` |
 
 ## Explaining collection
@@ -1350,27 +1335,28 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 - **Old versions stay readable indefinitely, and `storage_versions` is checked at open:** every
   later build reads every version from each family's frozen `oldest` through `current`
-  (`oldest..=current`), converting on read without in-place rewrites. When opening a bucket for
-  cells (readers and writers alike), every build also checks `metadata.json`'s `storage_versions`
-  (treating a pre-ratchet bucket as `{1}`) against `OLDEST_STORAGE..=CURRENT_STORAGE` and refuses
-  hard (`UnreadableStorageVersions`) if any listed version is outside its readable range.
+  (`oldest..=current`, with `storage` `6..=9`), converting on read without in-place rewrites. When
+  opening a bucket for cells (readers and writers alike), every build also checks `metadata.json`'s
+  `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` and refuses hard
+  (`UnreadableStorageVersions`) if any listed version is outside its readable range.
   `cladefsctl formats`, `cladefsctl buckets`, and `cladefsctl ratchet` keep working so operators
   can inspect why a bucket was refused.
 - **New versions wait for the ratchet, with a two-version write floor (`CURRENT_STORAGE - 1..=CURRENT_STORAGE`):**
-  each bucket stores a monotonic ratchet in its `metadata.json` (`storage` version `1..=9`, the
+  each bucket stores a monotonic ratchet in its `metadata.json` (`storage` version `6..=9`, the
   frozen retired `fxfs` 66, and `storage_versions`: every storage version the bucket may hold
-  objects of, shown by `cladefsctl formats`). A build writes only `CURRENT_STORAGE` and
+  objects of, shown by `cladefsctl formats`). Buckets gated below `storage` 6 or lacking gates
+  while non-empty are refused hard (`IncompatibleGate`). A build writes only `CURRENT_STORAGE` and
   `CURRENT_STORAGE - 1` (`8..=9` in this build), which supports rolling upgrades and one-step
   rollbacks while mixed old and new hosts interoperate. Any writer (`cladefsd` boot for its home
   and registry buckets, `cladefs-gc` write commands, `cladefsctl` writing commands, mirrors)
-  refuses hard to write to a bucket ratcheted below the floor (including pre-ratchet buckets):
+  refuses hard to write to a readable bucket ratcheted below the floor (`6` or `7`):
   ```text
   bucket storage version 7 is below this build's write floor (8..=9); run `cladefsctl ratchet` to raise it
   ```
   Read-only paths (`cladefs-gc --dry-run` / `--explain` / `--cells` / `--usage`, version readers)
-  and `cladefsctl ratchet` still work on buckets below the floor. Upgrading a bucket across more
-  than one storage version takes a two-step path: either step through the last build that writes
-  each version in turn, or stop older writers and run `cladefsctl ratchet` first (or boot with
+  and `cladefsctl ratchet` still work on buckets in `6..=7`. Upgrading a bucket across more than
+  one storage version takes a two-step path: either step through the last build that writes each
+  version in turn, or stop older writers and run `cladefsctl ratchet` first (or boot with
   `[bucket] ratchet = "latest"`).
 - **Ratcheting forward:** once **all** hosts and `cladefs-gc` run the new build and you no longer
   need to roll back past the format boundary, advance the bucket's ratchet explicitly:
@@ -1393,8 +1379,8 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   ratchet = "latest"   # default "manual": only `cladefsctl ratchet` advances the gates
   ```
   Each `cladefsd` then ratchets its home bucket to its build's latest `storage` at boot before
-  checking the write floor or writing anything (raising a pre-ratchet or older bucket instead of
-  refusing it), and logs the old and new `storage` when it
+  checking the write floor or writing anything (raising a readable older bucket instead of refusing
+  it), and logs the old and new `storage` when it
   does. It then spreads the gates to every other bucket of its registry, each checked to be the
   bucket recorded, as `cladefsctl ratchet` does, in the background: a member out of reach delays
   no boot and is retried until reached. Concurrent boots and `cladefsctl ratchet` race safely
@@ -1406,12 +1392,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 | `storage` | Bucket layout | Features ungated |
 |---|---|---|
-| 1 | 35 | Baseline frozen storage profile |
-| 2 | 36 | `Head::promoting` (ephemeral cell promotion) |
-| 3 | 37 (+ cell dir v20) | `CELL_KIND_DISK` (`VIRTIO_EXTENT_F_DISK` / `/dev/vextN`) |
-| 4 | 37 (+ block device v3) | Root-indexed block-device delta journal for small flushes |
-| 5 | 38 | Host-shared multi-cell fast WAL (legacy, decode-only) |
-| 6 | 39 | Taking record + per-epoch states (`<C>e/<E>/state/<n>`), GET-acknowledged commits |
+| 6 | 39 | Baseline supported profile: taking record + per-epoch states (`<C>e/<E>/state/<n>`), GET-acknowledged commits |
 | 7 | 40 (+ local wal v1) | `FSYNC_LEVEL_WAL` (`[wal]` host-shared POSIX WAL, `Record::wal`) |
 | 8 | 41 | `Kind::ReaderPin` expiring GC pins for placement-free read-only opens |
 | 9 | 41 (+ cell dir v21) | In-place `Encryption::Sectors` local segments, authenticated local punch-tail journals |
@@ -1422,11 +1403,11 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 |---|---|---|
 | VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
-| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `31..=41` | Reads 31–41; writes version gated by `storage` ratchet (`35`–`41`). Refuses `< 31` or `> 41` with `ENOTSUP`. |
+| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `39..=41` | Reads 39–41; writes version gated by `storage` ratchet (`39`–`41`, `storage` `6..=9`). Refuses `< 39` or `> 41` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |
 | Bucket metadata (`bucket_cell::metadata::FORMAT`) | Frozen `1..=1` | `metadata.json`: gates and `storage_versions`. Unknown fields are read past and kept; a field is added with no version bump. |
 | Bucket events (`bucket_cell::events::FORMAT`) | Frozen `1..=1` | Global control-plane bucket events. |
-| Cell directories (`local_cell::layout::FORMAT`) | Frozen `18..=20` | `store`, WAL slots, segment logs, local checkpoints (`18`–`20`; v20 adds `Kind::Disk`). Refused with `ENOTSUP` outside range. |
+| Cell directories (`local_cell::layout::FORMAT`) | Frozen `18..=21` | `store`, WAL slots, segment logs, local checkpoints (`18`–`21`). Refused with `ENOTSUP` outside range. |
 | Cell records (`cladefs_core::cell_dir::FORMAT`) | Frozen `1..=1` | `ancestry` and migration markers in cell directories. |
 | Local POSIX WAL (`local_cell::posix_wal::FORMAT`) | Frozen `1..=1` | Per-disk or shared WAL superblock and segments. Cell use requires `storage >= 7`. |
 | Extent frames (`extent_frame::FORMAT`) | Frozen `3..=3` | Framed object trailers (`cladefs3`). |
@@ -1448,6 +1429,15 @@ matching `insecure_disable_mtls` on all hosts):
 - Ephemeral live migration checks format compatibility automatically; if a migration is refused due
   to an incompatible format, either migrate ephemeral cells to a host of the same build or
   promote/stop them before draining.
+- **Removed `[cas]` configuration and leftover `_cas/` objects:** the daemon's content-addressed
+  blob store and action cache (`cladefs.cas.v1`) has been removed. Because `cladefsd` rejects
+  unknown configuration sections at startup, remove any `[cas]` section from host TOML configs
+  before upgrading (otherwise `cladefsd` fails at boot with `unknown field \`cas\``). Existing
+  objects written under `_cas/` (or a custom configured prefix) are left untouched by `cladefsd`
+  and `cladefs-gc` (the collector only visits `tenants/` and ephemeral host prefixes). To reclaim
+  bucket storage once no host uses that prefix, delete it directly with your object-storage CLI or
+  a bucket lifecycle expiration rule (e.g. `aws s3 rm --recursive s3://<bucket>/_cas/`,
+  `gcloud storage rm --recursive gs://<bucket>/_cas/`, or `rclone purge`).
 
 ### Step-by-step host upgrade
 
@@ -1457,10 +1447,10 @@ matching `insecure_disable_mtls` on all hosts):
 3. **Stop `cladefsd` with `SIGTERM`:** the daemon executes its clean drain (`crates/cladefsd/src/drain.rs`)
    within `[daemon].drain_secs` (default 60 s):
    - health service reports `NOT_SERVING` (bounded to 1 s);
-   - VM sockets, control API (`UNAVAILABLE`), mounted disks, remote exports (`Serve9p`/`ServeNfs`),
+   - VM sockets, control API (`UNAVAILABLE`), remote exports (`Serve9p`/`ServeNfs`),
      and FUSE disk files stop accepting new work and flush/close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control
-     calls finish, open fork versions close, and CAS flushes.
+     calls finish, and open fork versions close.
    - under the default `[daemon].drain_mode = "bucket"` (ephemeral local NVMe hosts), every cell's
      uploader finishes uploading local commits to object storage, checkpoints if due, clears
      `Record::wal = None`, and stops.

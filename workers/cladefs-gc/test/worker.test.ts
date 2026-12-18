@@ -185,6 +185,13 @@ describe("cladefs-gc Worker + WASM", () => {
 	});
 
 	it("lists cells, dry-runs, and collects stray unreferenced objects in a cell via WASM", async () => {
+		// Seed bucket metadata at storage 7 (readable, below this build's write floor).
+		await env.BUCKET.put(
+			"metadata.json",
+			new TextEncoder().encode(
+				JSON.stringify({ format: 1, storage: 7, fxfs: 66, storage_versions: [7] }) + "\n",
+			),
+		);
 		// Seed a stray segment under cell 0/1 (no head -> dead cell, stray object is garbage).
 		// cladefs keys use 13-char zero-padded base32 IDs (`Padded`).
 		const cellKey =
@@ -197,8 +204,8 @@ describe("cladefs-gc Worker + WASM", () => {
 		const listed = (await listRes.json()) as { count: number; cells: { id: string }[] };
 		expect(listed.cells.map((c) => c.id)).toContain("0/1");
 
-		// /dry-run/0/1 reports the stray segment as doomed without deleting it, even on a
-		// pre-ratchet bucket (no metadata.json -> storage 1, below the write floor).
+		// /dry-run/0/1 reports the stray segment as doomed without deleting it on a readable
+		// bucket below the write floor (storage 7).
 		const dryRes = await SELF.fetch("http://example.com/dry-run/0/1", { headers: AUTH });
 		expect(dryRes.status).toBe(200);
 		const dry = (await dryRes.json()) as DryRunResult;
@@ -207,7 +214,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(dry.fenced).toBe(false);
 		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
 
-		// Writing collection refuses a pre-ratchet bucket below this build's write floor.
+		// Writing collection refuses a storage-7 bucket below this build's write floor.
 		const refusedRes = await SELF.fetch("http://example.com/cell/0/1", {
 			method: "POST",
 			headers: AUTH,
@@ -217,10 +224,10 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(refused.error).toContain("below this build's write floor");
 		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
 
-		// Format the bucket's metadata at storage 9 so writing collection can proceed.
+		// Ratchet the bucket's metadata to storage 9 so writing collection can proceed.
 		await env.BUCKET.put(
 			"metadata.json",
-			`${JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] })}\n`,
+			`${JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [7, 9] })}\n`,
 		);
 
 		// Queue consumer collects cell 0/1 and deletes the stray segment.
@@ -296,5 +303,41 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(usage.cell).toBe("0/2");
 		expect(usage.measuredUnixMs).not.toBeNull();
 		expect(usage.objects).toBe(2); // note + gc/lease
+	});
+
+	it("refuses buckets gated below storage 6 and pre-ratchet buckets", async () => {
+		// Storage-5 bucket (`metadata.json` with storage: 5).
+		await env.BUCKET.put(
+			"metadata.json",
+			new TextEncoder().encode(
+				JSON.stringify({ format: 1, storage: 5, fxfs: 66, storage_versions: [5] }) + "\n",
+			),
+		);
+		for (const [method, path] of [
+			["GET", "/cells"],
+			["GET", "/dry-run/0/1"],
+			["POST", "/cell/0/1"],
+			["GET", "/usage/0/1"],
+			["GET", "/live/0/1"],
+		] as const) {
+			const res = await SELF.fetch(`http://example.com${path}`, { method, headers: AUTH });
+			expect(res.status).toBe(500);
+			expect(await res.text()).toContain("storage is gated at version 5");
+		}
+
+		// Pre-ratchet non-empty bucket (no `metadata.json` or `formats`).
+		await env.BUCKET.delete("metadata.json");
+		await env.BUCKET.put("some-object", new Uint8Array([1]));
+		for (const [method, path] of [
+			["GET", "/cells"],
+			["GET", "/dry-run/0/1"],
+			["POST", "/cell/0/1"],
+			["GET", "/usage/0/1"],
+			["GET", "/live/0/1"],
+		] as const) {
+			const res = await SELF.fetch(`http://example.com${path}`, { method, headers: AUTH });
+			expect(res.status).toBe(500);
+			expect(await res.text()).toContain("storage is gated at version 1");
+		}
 	});
 });

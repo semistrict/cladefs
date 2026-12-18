@@ -94,32 +94,36 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   `Format::check`) and refuse any other by name. Never make backwards-incompatible changes: stored
   data from every frozen version must remain readable indefinitely, with old types and decoders
   preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
-  convert it.
+  convert it. (Exception: `bucket layout`'s `oldest` was raised from 31 to 39 — `storage` 6 — by
+  hotbed question 738.)
 - **New versions wait for the ratchet, and writing has a floor (the user, 2026-12-17; board 18791).**
   Each bucket stores its gates in `metadata.json` (`formats::Gates`: active `storage` plus the
   retired `removed_fxfs` field, serialized as `fxfs` 66) at format time (`format-bucket` initializes
   `storage` to this build's current version; `add-bucket` copies the root bucket's gates). Reading
-  stays `oldest..=current` of every family, indefinitely; writing has a floor of
-  `CURRENT_STORAGE - 1` (`formats::gates::OLDEST_WRITABLE_STORAGE`). A build writes its current
-  storage version (`CURRENT_STORAGE`) and the one before (`CURRENT_STORAGE - 1`) — keeping rolling
-  upgrades and one-step rollbacks safe while mixed old/new nodes run side by side — and refuses,
-  hard and by name (`GateError::BelowWriteFloor`, naming the bucket's level, the floor, and
-  `cladefsctl ratchet`), to write to any bucket ratcheted lower (including pre-ratchet buckets;
-  `[bucket] ratchet = "latest"` ratchets first and checks after, and read-only paths and
-  `cladefsctl ratchet` still work on older buckets). Host writers consult `formats::Ratchet`
-  (`ratchet.storage() >= CURRENT_STORAGE`) only where a format actually differs between
-  `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`; existing per-format header numbers stay private to
-  each format's decoder. When adding a new `storage` version `N+1`, keep the `N` encoder working,
-  delete the `N-1` writer path in the same change, and fail hard (`ENOTSUP` / format-gated error)
-  if a caller explicitly requests an `N+1`-only feature before the bucket is ratcheted. Upgrading
-  across several storage versions goes through the last build that writes each, or ratchets first.
+  stays `OLDEST_STORAGE..=CURRENT_STORAGE` (`oldest..=current` of every family, indefinitely);
+  writing has a floor of `CURRENT_STORAGE - 1` (`formats::gates::OLDEST_WRITABLE_STORAGE`). A build
+  writes its current storage version (`CURRENT_STORAGE`) and the one before
+  (`CURRENT_STORAGE - 1`) — keeping rolling upgrades and one-step rollbacks safe while mixed
+  old/new nodes run side by side — and refuses, hard and by name (`GateError::BelowWriteFloor`,
+  naming the bucket's level, the floor, and `cladefsctl ratchet`), to write to any readable bucket
+  ratcheted lower (`OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`; buckets below `OLDEST_STORAGE` or
+  lacking gates while non-empty are refused as `GateError::IncompatibleGate`). `[bucket] ratchet =
+  "latest"` ratchets readable older buckets first and checks after, and read-only paths and
+  `cladefsctl ratchet` still work on buckets in `OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`. Host
+  writers consult `formats::Ratchet` (`ratchet.storage() >= CURRENT_STORAGE`) only where a format
+  actually differs between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`; existing per-format header
+  numbers stay private to each format's decoder. When adding a new `storage` version `N+1`, keep
+  the `N` encoder working, delete the `N-1` writer path in the same change, and fail hard
+  (`ENOTSUP` / format-gated error) if a caller explicitly requests an `N+1`-only feature before the
+  bucket is ratcheted. Upgrading across several storage versions goes through the last build that
+  writes each, or ratchets first.
 - **Unreadable `storage_versions` are refused at open (the user, 2026-12-17; board 18791).** Every
-  build checks a bucket's `metadata.json` `storage_versions` (treating a pre-ratchet bucket as
-  `{OLDEST_STORAGE}`) against `OLDEST_STORAGE..=CURRENT_STORAGE` whenever loading a bucket to open
-  cells, for readers and writers alike, and refuses hard by name
-  (`GateError::UnreadableStorageVersions`) if any version in the list is outside what this build
-  reads. Metadata inspection (`cladefsctl formats`, `cladefsctl buckets`) and `cladefsctl ratchet`
-  keep working so operators can inspect why a bucket was refused.
+  build checks a bucket's `metadata.json` `storage_versions` against
+  `OLDEST_STORAGE..=CURRENT_STORAGE` whenever loading a bucket to open cells, for readers and
+  writers alike, and refuses hard by name (`GateError::UnreadableStorageVersions`) if any version
+  in the list is outside what this build reads. Metadata inspection (`cladefsctl formats`,
+  `cladefsctl buckets`) and `cladefsctl ratchet` keep working so operators can inspect why a bucket
+  was refused.
 - **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
   case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised
@@ -128,8 +132,8 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   default implementation (wrappers must explicitly delegate or load the bucket's gate), and
   production encoders must take an explicit format/storage version rather than defaulting to
   `FORMAT.current` (default-to-current helpers stay `#[cfg(any(test, feature = "testing"))]`). Every
-  format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers
-  (including pre-ratchet buckets lacking `formats`), (b) in-flight crash recovery across an upgrade
+  format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers,
+  (b) in-flight crash recovery across an upgrade
   from `N` to `N+1`, and (c) `decode` rejecting illegal combinations of newly added fields. Any new
   TLA+ rule/guard must ship with both a reachability config (`Reaches*.cfg`) and a failing mutation
   (`No*.cfg`).
@@ -294,7 +298,9 @@ A commit that weakens a check (an assertion gone, a test ignored or removed, a b
 count of cases or seeds lowered, an invariant or mutant dropped) says why in a `Weakens-tests:`
 line of its message: the bug's task, or why it is no weaker. CI's `test-weakening` job fails a push
 without one (`scripts/test-weakening.py`; `git config core.hooksPath scripts/hooks` checks at
-commit).
+commit). A pull request's squash lands with its description for message, not its commits': the line
+goes in the description too, which CI's `Squash message` workflow checks (so does a
+`Breaks-format:` line).
 
 ## Agents check agents: split roles and hotbed reviews
 
@@ -405,6 +411,36 @@ or ad-hoc markdown tables.
   multi-version compatibility branches to `scripts/profiles.py validate`.
 - **Validate before committing:** `python3 scripts/profiles.py validate` and
   `bazel test //scripts/tests:test_profiles` enforce schema conformance and cross-run links in CI.
+
+## unkernel guests: pure Wasm64, fused with the kernel, never kwemu
+
+The user's rule (2026-12-17, board 18844): no guest program of cladefs's runs under unkernel's
+aarch64 emulator, `kwemu`, neither its interpreter nor its JIT. Every unkernel helper
+(`cladefs-unkernel-dax`, `unkernel-fs-hardened`) runs a **fused guest** (`CONTEXT.md`), built the
+way semistrict/rekernel builds its unikernels:
+
+1. the program is compiled to `wasm64-unknown-linux-musl` against `gpl/unkernel`'s wasm64 musl
+   (`unikernel/`);
+2. it is linked into the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`),
+   so a system call is a call to `kw_uk_syscall`;
+3. `wasm2c` compiles the fused module ahead of time, with ThinLTO and PGO.
+
+An emulator costs every operation a tenant makes an Arm interpreter's work: cladefs builds
+kwemu without its JIT (`unkernel_kwemu`'s `jit = False`), so every instruction is interpreted,
+and turning the JIT on would generate code at run time inside the process meant to hold a
+compromised guest.
+
+- **No new aarch64 guest.** Don't build a guest program with `--config=musl-aarch64`, put an ELF
+  into a helper's initramfs, or enable kwemu in a kernel config. A guest that needs a program
+  gets it built for wasm64 and fused in.
+- **No tool binaries in a guest.** Guests serve XFS alone (the Mac FSKit's ext4, exFAT and NTFS
+  go, board 18850). An XFS is made by stamping a template on the host and growing it in the guest
+  (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
+- **Today's users are the migration's.** Until board 18844's subtasks land, `cladefs-lisafsd`,
+  `cladefs-9pd` and `cladefs-nfsd` still run under kwemu (`validate_aarch64_elf` in
+  `cladefs_gofer::runtime` and `cladefs_fskit::volume` checks for them). A change may keep them
+  working, but adds no new use of kwemu. Board 18852 removes kwemu and adds a check that refuses
+  its return.
 
 ## libmachine: the library VMM for the Mac beside Firecracker
 

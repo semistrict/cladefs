@@ -2,38 +2,22 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: a cell's head (doc-7, The head; TASK-407, TASK-515): its one swapped object ([`Head`]),
-//! what made it, its keys, its writer's taking and its commit. Every object of a cell's is written
-//! once, at a key naming its writer's epoch, and is the cell's only once the head names it: a
-//! writer acknowledges its segments by swapping the head to name them, with the condition that it
-//! is still the version it last wrote, its own taking's. A takeover swaps it to the next epoch, so
-//! that the writer before fails at its next swap: the head is the fence. A deletion swaps it to
-//! [`Head::FINAL`], which no writer takes, and nothing swaps after.
+//! cladefs: a cell's head (doc-33): its taking record ([`layout::Record`]), written conditionally
+//! (S3 If-Match, GCS generation, Azure ETag) only on a take's claim ([`take`]), deletion, shred,
+//! key rotation, promotion cutover, or POSIX WAL attach/detach. Every segment and per-epoch state
+//! ([`layout::EpochState`]) is written once under `<C>e/<epoch>/`; a writer's writes count only
+//! once a GET of the taking record after them still finds that writer's taking ([`crate::states`]).
 //!
 //! A taking is a host's placement of the cell and its writer's at once, one conditional write
 //! ([`take`]): refused to a placement of a lower token than the one holding it ([`Error::Stale`]),
 //! so that a placement cut off takes no cell back from the one after it (TASK-39.7). It gives the
-//! cell what it lacks in the same write: a kind, a KEK, a DEK ([`Taking`]).
+//! cell what it lacks in the same write: a kind, a KEK, a DEK ([`Taking`]). Its writer then
+//! freezes, recovers, and opens with its first state ([`crate::Writer::holding`]).
 //!
-//! Every swap is a conditional write of bytes unique to its writer, a head naming its holder, so
-//! that one that landed though its answer was lost is recognised by reading it back.
-//!
-//! cladefs: the head is one object (doc-27 step 4): every swap writes it in place, conditional on
-//! the version of it its writer last saw, and a making creates it, one create, so that it is never
-//! half made. A writer that held a cell removed since fails its next swap: the condition is on an
-//! object no longer there, which nothing but its maker's create makes. GCS takes about one write a
-//! second of an object: its swaps are spaced so ([`crate::bucket::Bucket::rewritable`], TASK-690),
-//! each naming all that landed since.
-//!
-//! cladefs: from bucket layout 39 on (doc-33, board 16319; storage v6), the
-//! head object is the cell's taking record ([`layout::Record`]), written only by a take's claim, a
-//! deletion, a shred, a key rotation and a promotion's cutover; its writer's progress is in its
-//! states, and its commits are acknowledged by a GET of the record ([`crate::states`]). A read
-//! here joins the record with its newest state ([`read`]). A take is then the claim alone
-//! ([`take`]); its writer freezes, recovers and opens with its first state
-//! ([`crate::Writer::holding`]). A cell's head of 38 is converted by its first claim since the
-//! ratchet, its progress kept in the record ([`layout::Record::legacy`]); any other change of a
-//! head keeps its format, nothing rewritten in place.
+//! Every conditional write writes bytes unique to its writer (incrementing `swaps` and naming its
+//! `holder`), so that a write that landed though its reply was lost is recognised by reading it
+//! back. A deletion swaps the record to [`Head::FINAL`], which no writer takes and nothing swaps
+//! after. [`read`] joins the taking record with its newest per-epoch state into a [`Head`] view.
 
 use crate::bucket::{self, Bucket, Created, PutMode, Version};
 use crate::cell::Kind;
@@ -49,10 +33,10 @@ use bytes::Bytes;
 pub struct Held {
     pub head: Head,
     version: Version,
-    /// cladefs: whether this claim of a record of 39 has yet to be opened by its writer
-    /// (doc-33, Take): false once open, for a head of 38, a first claim (which opens at once),
-    /// and a promotion's claim (whose first state is its cutover's). The writer's alone
-    /// ([`crate::Writer::holding`], of `full`, board 16378).
+    /// cladefs: whether this claim has yet to be opened by its writer (doc-33, Take): false once
+    /// open, for a first claim (which opens at once), and for a promotion's claim (whose first
+    /// state is its cutover's). The writer's alone ([`crate::Writer::holding`], of `full`,
+    /// board 16378).
     #[cfg(feature = "full")]
     pub(crate) opens_later: bool,
     /// cladefs (review 1068 #5759): when [`take`] replaced an `Fsync::Ordered` head matching one
@@ -68,17 +52,13 @@ pub struct Held {
     pub prior_level: Option<layout::Fsync>,
 }
 
-/// cladefs: the keys of `cell`'s epochs, as its head object says (doc-33, Keys): format 38's flat
-/// ones for a head of 38 or older, else its record's `paths_from`; one GET, its states read none.
-/// What a reader of another cell's objects (a child's of its parent's version) keys them by.
-/// [`Error::Lost`] if the cell has no head.
+/// cladefs: the keys of `cell`'s epochs, as its taking record says (doc-33, Keys): its record's
+/// `paths_from`; one GET, its states read none. What a reader of another cell's objects (a child's
+/// of its parent's version) keys them by. [`Error::Lost`] if the cell has no head.
 pub async fn paths(bucket: &impl Bucket, cell: CellId) -> Result<layout::Paths, Error> {
     let key = layout::head(cell);
     let Some(object) = bucket::get(bucket, &key).await? else { return Err(Error::Lost(key)) };
-    match crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
-        true => Ok(layout::Paths { from: Record::decode(cell, &object.bytes)?.paths_from }),
-        false => Head::decode(cell, &object.bytes).map(|head| head.paths),
-    }
+    Ok(layout::Paths { from: Record::decode(cell, &object.bytes)?.paths_from })
 }
 
 impl Held {
@@ -225,40 +205,30 @@ pub async fn read_unless(
     }
 }
 
-/// What `bytes`, `cell`'s head object's, say of its head: of a record of 39, joined with its newest
-/// state, read now ([`Head::joined`]); unless `refused` refuses what the object alone holds.
+/// What `object`, `cell`'s taking record, says of its head, joined with its newest state read now
+/// ([`Head::joined`]), unless `refused` refuses what the record alone holds.
 async fn of_object(
     bucket: &impl Bucket,
     cell: CellId,
     object: &bucket::Object,
     refused: impl Fn(&Head) -> Result<(), Error>,
 ) -> Result<Joined, Error> {
-    let bytes = &object.bytes;
-    match crate::states::format_of(bytes) {
-        Some(format) if format >= 39 => {
-            let record = Record::decode(cell, bytes)?;
-            if let Joined::Head(taking) = Head::joined(cell, record.clone(), None)? {
-                refused(&taking)?;
-            }
-            failpoint!("head::record_read");
-            // cladefs: BUGGIFY (board 16361, doc-24): the states listed long after the record was
-            // read, as a slow network or a paused process lists them, so that a take, its claim
-            // and its taker's first state, lands between ([`Joined::Behind`]).
-            #[cfg(feature = "full")]
-            if crate::buggify!(0.3) {
-                crate::buggify::hold(BEHIND_HOLD).await;
-            }
-            match crate::states::newest(bucket, cell, (&object.meta.version, &record)).await? {
-                crate::states::Newest::Found(state) => Head::joined(cell, record, state),
-                // A take landed while the states were read: read anew, as a state past the record.
-                crate::states::Newest::Taken => Ok(Joined::Behind),
-            }
-        }
-        _ => {
-            let head = Head::decode(cell, bytes)?;
-            refused(&head)?;
-            Ok(Joined::Head(head))
-        }
+    let record = Record::decode(cell, &object.bytes)?;
+    if let Joined::Head(taking) = Head::joined(cell, record.clone(), None)? {
+        refused(&taking)?;
+    }
+    failpoint!("head::record_read");
+    // cladefs: BUGGIFY (board 16361, doc-24): the states listed long after the record was
+    // read, as a slow network or a paused process lists them, so that a take, its claim
+    // and its taker's first state, lands between ([`Joined::Behind`]).
+    #[cfg(feature = "full")]
+    if crate::buggify!(0.3) {
+        crate::buggify::hold(BEHIND_HOLD).await;
+    }
+    match crate::states::newest(bucket, cell, (&object.meta.version, &record)).await? {
+        crate::states::Newest::Found(state) => Head::joined(cell, record, state),
+        // A take landed while the states were read: read anew, as a state past the record.
+        crate::states::Newest::Taken => Ok(Joined::Behind),
     }
 }
 
@@ -274,48 +244,44 @@ pub async fn live(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Er
     Ok(get(bucket, cell).await?.filter(|head| !head.deleted()))
 }
 
-/// cladefs: [`live`], of what its head object alone says: its making, its origin, its taking,
-/// with no progress of a record of 39's, whose states it reads none of (doc-33): one GET a cell,
-/// for a look over many (`cladefs-gc --cells`, the Worker's `liveCell`). A head of 38 whole.
+/// cladefs: [`live`], of what its taking record alone says: its making, its origin, its taking,
+/// with no progress, reading none of its states (doc-33): one GET a cell, for a look over many
+/// (`cladefs-gc --cells`, the Worker's `liveCell`).
 pub async fn live_record(bucket: &impl Bucket, cell: CellId) -> Result<Option<Head>, Error> {
     Ok(read_record(bucket, cell).await?.head()?.filter(|head| !head.deleted()))
 }
 
-/// cladefs: `cell`'s head as its object alone says it, one GET: of a taking record of 39, the
-/// record, joined with no state, its progress none (doc-33); a head of 38 or older whole. What a
-/// change the record alone decides and writes reads ([`Start::ReadRecord`]), and a look at a
-/// cell's taking ([`live_record`]).
+/// cladefs: `cell`'s head as its taking record alone says it, one GET, joined with no state, its
+/// progress none (doc-33). What a change the record alone decides and writes reads
+/// ([`Start::ReadRecord`]), and a look at a cell's taking ([`live_record`]).
 pub(crate) async fn read_record(bucket: &impl Bucket, cell: CellId) -> Result<Read, Error> {
     let Some(object) = bucket::get(bucket, &layout::head(cell)).await? else {
         return Ok(Read::none());
     };
-    let head = match crate::states::format_of(&object.bytes).is_some_and(|format| format >= 39) {
-        false => Head::decode(cell, &object.bytes),
-        true => Record::decode(cell, &object.bytes).and_then(|record| {
-            match Head::joined(cell, record, None)? {
-                Joined::Head(head) => Ok(head),
-                // No state read: none past the record.
-                Joined::Behind => Err(Error::Corrupt(format!("{cell}: a record behind none"))),
-            }
-        }),
-    };
+    let head = Record::decode(cell, &object.bytes).and_then(|record| {
+        match Head::joined(cell, record, None)? {
+            Joined::Head(head) => Ok(head),
+            // No state read: none past the record.
+            Joined::Behind => Err(Error::Corrupt(format!("{cell}: a record behind none"))),
+        }
+    });
     // The record alone, no state read: never a trusted read ([`crate::states::read_trusted`]).
     Ok(Read { version: Some(object.meta.version), head: head.map(Some), trusted: false })
 }
 
-/// cladefs: whether `now`, a head read now, is still `was` as a recovery from `was` needs it: the
-/// same object, of a head of 38 or older; of a record of 39 (doc-33), the same taking and the same
-/// newest state, as `was` may be a view walked past that state's end, which a read of the head
-/// alone never is; and the same paths, an epoch moved since to its own path changing the keys of
-/// what it names (doc-33, Keys; review 721).
+/// cladefs: whether `now`, a head read now, is still `was` as a recovery from `was` needs it
+/// (doc-33): the same taking and the same newest state, as `was` may be a view walked past that
+/// state's end, which a read of the head alone never is; and the same paths, an epoch moved since
+/// to its own path changing the keys of what it names (doc-33, Keys; review 721).
 pub fn unchanged(now: Option<&Head>, was: Option<&Head>) -> bool {
     let of = |head: &Head| {
         let taking = (head.epoch, head.holder, head.shredded);
         (taking, head.state, head.legacy.clone(), head.paths, head.origin_paths)
     };
     match (now, was) {
-        (Some(now), Some(was)) if was.of_states() => of(now) == of(was),
-        (now, was) => now == was,
+        (Some(now), Some(was)) => of(now) == of(was),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -333,10 +299,10 @@ pub struct Taking {
     /// cladefs: the keys given a head with none, as found when they were made
     /// ([`crate::keys::taking`]).
     pub keys: Option<Given>,
-    /// cladefs: true only when taking an unpromoted ephemeral-promotion head (`head.end == 0`,
-    /// `head.token == u64::MAX`, board 14975 / review 231 finding 1171). Normal placements leave
-    /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
-    /// and sets the real placement token.
+    /// cladefs: true only when taking an unpromoted ephemeral-promotion head
+    /// (`head.promoting.is_some()`, board 14975 / review 231 finding 1171). Normal placements leave
+    /// this `false` and are refused with [`Error::Stale`] until cutover atomically clears
+    /// `promoting` and sets the real placement token.
     pub for_promotion: bool,
     /// cladefs (format 40, board 16717): RFC 9562 UUIDv7 of this host's POSIX WAL volume, if any.
     /// When the cell's head names `wal = Some(W)`, only a taker presenting `wal == Some(W)` (or
@@ -528,8 +494,8 @@ pub fn check_takeable_for(
     if head.shredded {
         return Err(crate::keys::shredded(cell));
     }
-    // cladefs: an unpromoted ephemeral-promotion head carries `promoting: Some(incarnation)`
-    // (v36, board 15005) so no remote placement can take or write to it before cutover,
+    // cladefs: an unpromoted ephemeral-promotion record carries `promoting: Some(incarnation)`
+    // (board 15005) so no remote placement can take or write to it before cutover,
     // without overloading `token == u64::MAX` (review 236 finding 1220).
     if head.promoting.is_some() && !for_promotion {
         return Err(Error::Stale);
@@ -539,13 +505,6 @@ pub fn check_takeable_for(
     }
     if rules().tokens && head.token > token {
         return Err(Error::Stale);
-    }
-    if head.replication.is_some() {
-        return Err(Error::Corrupt(format!(
-            "{cell}: cell head names peer replication (doc-21), which has been removed; \
-             refusing to open as a Standard cell because acknowledged commits may sit on \
-             peers alone"
-        )));
     }
     if head.fast_wal.is_some() || head.level == Some(layout::Fsync::FastWal) {
         return Err(Error::Corrupt(format!(
@@ -713,8 +672,6 @@ pub(crate) async fn take_cancellable(
         };
         let mut next =
             Head { epoch, holder: take_holder, token, kind, wal: next_wal, level, ..head.clone() };
-        // cladefs: every take writes a taking record (`bucket layout` 41, doc-33, board 18791),
-        // converting any existing layout-38 or older head on take.
         let Some(storage) = race(cancel, bucket.storage_for(cell)).await else { return Ok(None) };
         let storage = storage?;
         formats::gates::check_writable_storage(storage)?;
@@ -722,20 +679,13 @@ pub(crate) async fn take_cancellable(
         #[cfg(feature = "full")]
         let mut opens_later = false;
         next.format = layout::format_for_storage(storage)?;
-        // What a 38 head named, kept whole in the record until a state of 39+ lands; its epochs
-        // before the claim's keep their flat keys, the claim's on are under their own paths
-        // (doc-33, Keys).
-        if !head.of_states() {
-            next.legacy =
-                head.opened_epoch().map(|opened| layout::EpochState::of(&head, opened, 0));
-            next.paths = layout::Paths { from: epoch };
-        } else if head.state.is_some() {
+        if head.state.is_some() {
             next.legacy = None;
         }
         let first = head.opened_epoch().is_none() && !taking.for_promotion;
         // A record taken before names the epoch it opened, its legacy, or a state: none of
         // them, its states are gone, never a cell to open at its first segment (review 721).
-        if first && head.of_states() && head.epoch > 0 {
+        if first && head.epoch > 0 {
             return Err(Error::Corrupt(format!(
                 "{cell}: a record of epoch {} naming no epoch opened, nor any state",
                 head.epoch
@@ -865,36 +815,23 @@ async fn write(
     // A head that failed to decode stopped its writer before ([`Read::head`]'s `?`): none here is
     // a head not there.
     let found_head = found.head.as_ref().ok().and_then(Option::as_ref);
-    let bytes = match as_record(&next, found_head) {
-        true => {
-            // A claim's progress is its writer's to freeze and state, none of the record's.
-            if let Some(found) = found_head.filter(|found| found.of_states())
-                && (found.epoch == next.epoch || next.deleted())
-            {
-                unprogressed(cell, found, &next).map_err(Unwritten::FormatGated)?;
-            }
-            // A record names the paths of its epochs: a claim converting a head of 38 gave them;
-            // only an offline move of an epoch's objects lowers them (board 16396), nothing
-            // raises them.
-            let raised = found_head
-                .is_some_and(|found| found.of_states() && next.paths.from > found.paths.from);
-            if next.paths == layout::Paths::FLAT || raised {
-                return Err(Unwritten::FormatGated(Error::Corrupt(format!(
-                    "{cell}: a record of 39+ naming no paths of its epochs (doc-33, Keys)"
-                ))));
-            }
-            let (format, bytes) =
-                Record::of(&next).encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
-            next.format = format;
-            bytes
-        }
-        false => {
-            let (format, bytes) =
-                next.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
-            next.format = format;
-            bytes
-        }
-    };
+    // A claim's progress is its writer's to freeze and state, none of the record's.
+    if let Some(found) = found_head
+        && (found.epoch == next.epoch || next.deleted())
+    {
+        unprogressed(cell, found, &next).map_err(Unwritten::FormatGated)?;
+    }
+    // A record names the paths of its epochs; only an offline move of an epoch's objects lowers
+    // them (board 16396), nothing raises them.
+    let raised = found_head.is_some_and(|found| next.paths.from > found.paths.from);
+    if next.paths == layout::Paths::FLAT || raised {
+        return Err(Unwritten::FormatGated(Error::Corrupt(format!(
+            "{cell}: a record naming no paths of its epochs (doc-33, Keys)"
+        ))));
+    }
+    let (format, bytes) =
+        Record::of(&next).encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
+    next.format = format;
     let key = layout::head(cell);
     let version = match rules().head_swap {
         true => {
@@ -917,17 +854,8 @@ async fn write(
     })
 }
 
-/// cladefs: whether `next`, written over `found`, if any, is a taking record of layout 39+
-/// (doc-33): a record written over one of 39+, or a take converting a layout-38 or older head
-/// (`next.format >= 39`), unless it keeps a 38 head's format (a change of a 38 head that is no
-/// take, nothing rewritten in place to convert it).
-fn as_record(next: &Head, found: Option<&Head>) -> bool {
-    found.is_some_and(Head::of_states) || next.format >= 39
-}
-
-/// cladefs: refuses a write of a record of 39+ that changes progress, which states alone hold
-/// (doc-33): what a swap of a 38 head's would have named, lost; but the versions a deletion gives
-/// up.
+/// cladefs: refuses a write of a taking record that changes progress, which states alone hold
+/// (doc-33), except the versions a deletion gives up.
 fn unprogressed(cell: CellId, found: &Head, next: &Head) -> Result<(), Error> {
     let progress = |head: &Head| {
         (head.end, head.runs.clone(), head.checkpoint, head.fast_wal.clone(), head.dropped.clone())
@@ -936,7 +864,7 @@ fn unprogressed(cell: CellId, found: &Head, next: &Head) -> Result<(), Error> {
     match progress(found) == progress(next) && versions {
         true => Ok(()),
         false => Err(Error::Corrupt(format!(
-            "{cell}: its head is a record of layout 39, whose progress only its writer's states \
+            "{cell}: its head is a taking record, whose progress only its writer's states \
              change (doc-33)"
         ))),
     }
@@ -951,10 +879,7 @@ pub(crate) async fn birth(
     head: Head,
 ) -> Result<Held, Unwritten> {
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
-    let mut head = as_made(Head { swaps: 0, ..head }, storage)?;
-    let (format, bytes) =
-        born_record_for_storage(&head, storage).map_err(Unwritten::FormatGated)?;
-    head.format = format;
+    let (head, bytes) = born(head, storage).map_err(Unwritten::FormatGated)?;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {
             head,
@@ -968,11 +893,19 @@ pub(crate) async fn birth(
     }
 }
 
+/// cladefs: `head` as its making at `storage` creates it ([`birth`]), and the bytes it creates: a
+/// taking record ([`born_record_for_storage`]), its swaps none yet.
+fn born(head: Head, storage: u32) -> Result<(Head, Vec<u8>), Error> {
+    let mut head = as_made(Head { swaps: 0, ..head }, storage)?;
+    let (format, bytes) = born_record_for_storage(&head, storage)?;
+    head.format = format;
+    Ok((head, bytes))
+}
+
 /// cladefs: `head` as a making at `storage` creates it, and its maker's writer keys its objects
-/// (doc-33, Keys): a taking record, every epoch's objects under its own path
-/// ([`layout::Paths::NEW`]). Its maker's writer holds what its create writes, whether the create
-/// is this host's [`birth`] or a making's behind it (board 16305): keyed otherwise, its objects
-/// are where no reader of its record looks.
+/// (doc-33, Keys): every epoch's objects under its own path ([`layout::Paths::NEW`]). Its maker's
+/// writer holds what its create writes, whether the create is this host's [`birth`] or a making's
+/// behind it (board 16305): keyed otherwise, its objects are where no reader of its record looks.
 pub fn as_made(head: Head, storage: u32) -> Result<Head, formats::gates::GateError> {
     Ok(Head { format: layout::format_for_storage(storage)?, paths: layout::Paths::NEW, ..head })
 }
@@ -982,6 +915,23 @@ pub fn as_made(head: Head, storage: u32) -> Result<Head, formats::gates::GateErr
 pub fn born_record_for_storage(head: &Head, storage: u32) -> Result<(u32, Vec<u8>), Error> {
     Record::of(&Head { swaps: 0, paths: layout::Paths::NEW, ..head.clone() })
         .encode_for_storage(storage)
+}
+
+/// cladefs: `head`, a cell's head as its making plans it, encoded as its making creates it at
+/// `storage` ([`born_record_for_storage`]): what the making record of a cell made on its host keeps
+/// of it, for the next boot there to resume its making (board 18522). Read by [`planned_decode`].
+pub fn planned_encode(head: &Head, storage: u32) -> Result<Vec<u8>, Error> {
+    born(head.clone(), storage).map(|(_, bytes)| bytes)
+}
+
+/// cladefs: the planned head of `cell` that `bytes` encode, as [`planned_encode`] encoded it: as
+/// a read of the record alone joins it ([`read_record`]), with no state, its progress none.
+/// Refused as the bucket's object would be: a host's own record, but read back from its disk.
+pub fn planned_decode(cell: CellId, bytes: &[u8]) -> Result<Head, Error> {
+    match Head::joined(cell, Record::decode(cell, bytes)?, None)? {
+        Joined::Head(head) => Ok(head),
+        Joined::Behind => Err(Error::Corrupt(format!("{cell}: a record behind none"))),
+    }
 }
 
 /// Changes `cell`'s head as `step` says of what is there, starting from `start`, until it writes
@@ -1316,461 +1266,5 @@ mod tests {
         let live = get(&bucket, cell).await.unwrap().unwrap();
         assert_eq!(live.epoch, 3, "drainer must not fence live foreign writer");
         assert_eq!(live.holder, 999);
-    }
-
-    /// Bucket at storage level 8 (the write floor) with a fresh in-memory KMS.
-    fn bucket_at_floor() -> (Arc<ObjectBucket>, Arc<crate::keys::CachingKms>) {
-        let bucket = Arc::new(
-            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
-                .with_ratchet(crate::testing::ratchet_at(formats::gates::OLDEST_WRITABLE_STORAGE)),
-        );
-        let kms = crate::keys::CachingKms::new(Arc::new(extent_keys::testing::MemoryKms::new()));
-        (bucket, kms)
-    }
-
-    /// Seeds `cell` with a layout-38 head at `epoch` (with real KEK + DEK wrapped under `kms`)
-    /// using the surviving layout-38 encoder (`Head::encode_for_storage`).
-    async fn seed_legacy_v38_head(
-        bucket: &ObjectBucket,
-        kms: &Arc<crate::keys::CachingKms>,
-        cell: CellId,
-        mut base: Head,
-    ) -> (Head, crate::keys::CellKeys) {
-        base.format = layout::v38::FORMAT;
-        let (head, cell_keys) = crate::keys::root_taken(kms, cell, base).await.unwrap();
-        let (format, bytes) =
-            head.encode_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).unwrap();
-        assert_eq!(format, layout::v38::FORMAT);
-        bucket::create(bucket, &layout::head(cell), bytes).await.unwrap();
-        (head, cell_keys)
-    }
-
-    async fn state_keys(bucket: &ObjectBucket, cell: CellId) -> Vec<String> {
-        bucket
-            .list(&cell.prefix())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|o| o.key)
-            .filter(|k| matches!(layout::kind(k), layout::Kind::State { .. }))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn legacy_v38_delete_and_shred_rewrite_in_layout_38() {
-        let (bucket, kms) = bucket_at_floor();
-
-        // (a) delete on a layout-38 head in a level-8 bucket leaves a layout-38 head.
-        let cell_del = layout::test_cell(201);
-        seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell_del,
-            Head {
-                owner: 11,
-                epoch: 4,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                ..Head::default()
-            },
-        )
-        .await;
-        lifecycle::delete(&*bucket, cell_del, 99, 1).await.unwrap();
-        let after_del = get(&*bucket, cell_del).await.unwrap().unwrap();
-        assert_eq!(after_del.format, layout::v38::FORMAT);
-        assert!(!after_del.of_states());
-        assert!(after_del.deleted());
-        assert_eq!(after_del.epoch, Head::FINAL);
-        assert!(state_keys(&bucket, cell_del).await.is_empty());
-        let trusted = crate::states::trusted(&*bucket, cell_del).await.unwrap().unwrap();
-        assert!(trusted.deleted());
-
-        // (b) shred on a layout-38 head in a level-8 bucket leaves a layout-38 head.
-        let cell_shred = layout::test_cell(202);
-        seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell_shred,
-            Head {
-                owner: 12,
-                epoch: 4,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                ..Head::default()
-            },
-        )
-        .await;
-        let removed_keks = crate::keys::shred(&*bucket, cell_shred).await.unwrap();
-        assert_eq!(removed_keks, 1);
-        let after_shred = get(&*bucket, cell_shred).await.unwrap().unwrap();
-        assert_eq!(after_shred.format, layout::v38::FORMAT);
-        assert!(!after_shred.of_states());
-        assert!(after_shred.shredded);
-        assert_eq!(after_shred.epoch, 4);
-        assert!(after_shred.keks.is_empty());
-        assert!(state_keys(&bucket, cell_shred).await.is_empty());
-        let trusted = crate::states::trusted(&*bucket, cell_shred).await.unwrap().unwrap();
-        assert!(trusted.shredded);
-        assert_eq!(trusted.epoch, 4);
-    }
-
-    #[tokio::test]
-    async fn legacy_v38_add_generation_keeps_layout_38_and_stays_readable() {
-        // (d) finding 6240: adding a DEK generation to a live layout-38 head must rewrite in
-        // layout 38 with epoch unchanged, so readers (`states::trusted`) never see a half-taken
-        // record with no state.
-        let (bucket, kms) = bucket_at_floor();
-        let cell = layout::test_cell(203);
-        let (_, cell_keys) = seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell,
-            Head {
-                owner: 13,
-                epoch: 4,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                ..Head::default()
-            },
-        )
-        .await;
-
-        let generation = crate::keys::add_generation(&*bucket, &cell_keys, cell).await.unwrap();
-        assert_eq!(generation, 2);
-
-        let after = get(&*bucket, cell).await.unwrap().unwrap();
-        assert_eq!(after.format, layout::v38::FORMAT);
-        assert!(!after.of_states());
-        assert_eq!(after.epoch, 4);
-        assert_eq!(after.deks.len(), 2);
-        assert!(state_keys(&bucket, cell).await.is_empty());
-
-        let trusted = crate::states::trusted(&*bucket, cell).await.unwrap().unwrap();
-        assert_eq!(trusted.format, layout::v38::FORMAT);
-        assert_eq!(trusted.epoch, 4);
-        assert_eq!(trusted.deks.len(), 2);
-        let ring = crate::keys::ring(&*bucket, &cell_keys, cell, &trusted, true).await.unwrap();
-        assert_eq!(ring.encrypting().1.generation, 2);
-    }
-
-    #[tokio::test]
-    async fn legacy_v38_rotate_keeps_layout_38_in_one_write() {
-        // (c) finding 6253: rotating a live layout-38 head rewrites it in layout 38 in a single
-        // bucket write, epoch unchanged, no state object written, readable afterwards.
-        let (bucket, kms) = bucket_at_floor();
-        let cell = layout::test_cell(204);
-        seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell,
-            Head {
-                owner: 14,
-                epoch: 4,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                ..Head::default()
-            },
-        )
-        .await;
-
-        let (generation, rewrapped) = crate::keys::rotate(&*bucket, &kms, cell).await.unwrap();
-        assert_eq!(generation, 2);
-        assert!(rewrapped);
-
-        let after = get(&*bucket, cell).await.unwrap().unwrap();
-        assert_eq!(after.format, layout::v38::FORMAT);
-        assert!(!after.of_states());
-        assert_eq!(after.epoch, 4);
-        assert_eq!(after.swaps, 1);
-        assert_eq!(after.keks.len(), 2);
-        assert_eq!(after.deks[0].kek, 2);
-        assert!(state_keys(&bucket, cell).await.is_empty());
-
-        let trusted = crate::states::trusted(&*bucket, cell).await.unwrap().unwrap();
-        assert_eq!(trusted.epoch, 4);
-        let ck = crate::keys::CellKeys::of(cell, &trusted, kms.clone());
-        let ring = crate::keys::ring(&*bucket, &ck, cell, &trusted, true).await.unwrap();
-        assert_eq!(ring.encrypting().1.generation, 1);
-    }
-
-    #[tokio::test]
-    async fn legacy_v38_rotate_deleted_head_stays_deleted_without_state() {
-        // (g) findings 6241 & 6249: rotating a deleted layout-38 head retaining its KEKs must
-        // rewrite it in layout 38, stay deleted, and never create a state of epoch Head::FINAL.
-        let (bucket, kms) = bucket_at_floor();
-        let cell = layout::test_cell(205);
-        seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell,
-            Head {
-                owner: 15,
-                epoch: Head::FINAL,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                ..Head::default()
-            },
-        )
-        .await;
-
-        let (generation, rewrapped) = crate::keys::rotate(&*bucket, &kms, cell).await.unwrap();
-        assert_eq!(generation, 2);
-        assert!(rewrapped);
-
-        let after = get(&*bucket, cell).await.unwrap().unwrap();
-        assert_eq!(after.format, layout::v38::FORMAT);
-        assert!(!after.of_states());
-        assert!(after.deleted());
-        assert_eq!(after.epoch, Head::FINAL);
-        assert_eq!(after.keks.len(), 2);
-        assert!(state_keys(&bucket, cell).await.is_empty());
-        let trusted = crate::states::trusted(&*bucket, cell).await.unwrap().unwrap();
-        assert!(trusted.deleted());
-    }
-
-    #[tokio::test]
-    async fn legacy_v38_place_token_keeps_layout_38_and_replication_marker() {
-        // (e) + finding 6252: giving a layout-38 head a placement token keeps it in layout 38 with
-        // epoch unchanged, and preserves any peer-replication marker so `check_takeable_for` and
-        // `head::take` continue to refuse opening it as a Standard cell.
-        let (bucket, kms) = bucket_at_floor();
-
-        let cell_plain = layout::test_cell(206);
-        let (seeded_plain, _) = seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell_plain,
-            Head {
-                owner: 16,
-                epoch: 4,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                ..Head::default()
-            },
-        )
-        .await;
-        let found_plain = read(&*bucket, cell_plain).await.unwrap();
-        let hint_plain = Held {
-            head: seeded_plain,
-            version: found_plain.version.unwrap(),
-            opens_later: false,
-            ordered_recovery_origin: None,
-            prior_level: None,
-        };
-        let (_, same_holder) =
-            lifecycle::place_token(&*bucket, cell_plain, Some(hint_plain), 5).await.unwrap();
-        assert!(same_holder);
-        let after_plain = get(&*bucket, cell_plain).await.unwrap().unwrap();
-        assert_eq!(after_plain.format, layout::v38::FORMAT);
-        assert!(!after_plain.of_states());
-        assert_eq!(after_plain.epoch, 4);
-        assert_eq!(after_plain.token, 5);
-        assert!(state_keys(&bucket, cell_plain).await.is_empty());
-
-        let cell_rep = layout::test_cell(207);
-        seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell_rep,
-            Head {
-                owner: 17,
-                epoch: 4,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                replication: Some(layout::Replication {
-                    wish: layout::Wish { f: 1, fsync: layout::Fsync::Replicated },
-                    configuration: None,
-                }),
-                ..Head::default()
-            },
-        )
-        .await;
-        lifecycle::place_token(&*bucket, cell_rep, None, 5).await.unwrap();
-        let after_rep = get(&*bucket, cell_rep).await.unwrap().unwrap();
-        assert_eq!(after_rep.format, layout::v38::FORMAT);
-        assert!(!after_rep.of_states());
-        assert_eq!(after_rep.epoch, 5);
-        assert_eq!(after_rep.token, 5);
-        assert!(
-            after_rep.replication.is_some(),
-            "peer-replication marker must survive place_token on layout-38 head"
-        );
-        let err = check_takeable_for(cell_rep, &after_rep, 5, Some(Kind::Disk), false, None, false)
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Corrupt(ref msg) if msg.contains("peer replication")),
-            "expected peer replication refusal, got {err:?}"
-        );
-        let found = read(&*bucket, cell_rep).await.unwrap();
-        let take_err = take(
-            &*bucket,
-            cell_rep,
-            found,
-            &Taking { holder: 20, token: 5, kind: Some(Kind::Disk), ..Taking::default() },
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(take_err, Error::Corrupt(ref msg) if msg.contains("peer replication")));
-    }
-
-    #[tokio::test]
-    async fn legacy_v38_take_converts_and_supports_writer_reader_and_second_take() {
-        // (f) taking a layout-38 head converts it into a taking record with `legacy` naming what
-        // the head named and `paths.from` equal to the claim's epoch; a Writer writes through it,
-        // a reader recovers and reads the data back, and a second take succeeds.
-        let (bucket, kms) = bucket_at_floor();
-        let cell = layout::test_cell(208);
-        let (seeded, _) = seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell,
-            Head {
-                owner: 18,
-                epoch: 4,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                ..Head::default()
-            },
-        )
-        .await;
-
-        let found = read(&*bucket, cell).await.unwrap();
-        let held = take(
-            &*bucket,
-            cell,
-            found,
-            &Taking { holder: 20, token: 2, kind: Some(Kind::Disk), ..Taking::default() },
-        )
-        .await
-        .unwrap();
-        assert!(held.head.of_states());
-        assert_eq!(held.head.format, layout::FORMAT.current);
-        assert_eq!(held.head.epoch, 5);
-        assert_eq!(held.head.paths, layout::Paths { from: 5 });
-        let legacy = held.head.legacy.as_ref().expect("converted record carries legacy state");
-        assert_eq!(legacy.epoch, seeded.epoch);
-        assert_eq!(legacy.end, seeded.end);
-
-        // Open a Writer on the converted record, write and acknowledge an extent, and read it back.
-        let ck = crate::keys::CellKeys::of(cell, &held.head, kms.clone());
-        let ring = crate::keys::ring(&*bucket, &ck, cell, &held.head, true).await.unwrap();
-        let writer = crate::writer::Writer::holding(
-            bucket.clone(),
-            cell,
-            held,
-            None,
-            ring.clone(),
-            crate::writer::Open::Eager,
-        )
-        .await
-        .unwrap();
-        let extent_id = extent_device::ExtentId::new(cell.id, 1);
-        let payload = b"written-after-v38-take".to_vec();
-        let batch = crate::batch::SegmentBuilder::from(crate::batch::Commit {
-            tag: 1,
-            extents: vec![(extent_id, payload.clone())],
-            ..crate::batch::Commit::default()
-        });
-        let seg =
-            batch.close(&mut writer.chain()).frame_as(writer.keys().encrypting(), writer.framing());
-        let at = writer.add_segment(seg).unwrap();
-        writer.upload(at).await.unwrap();
-        writer.acknowledge().await.unwrap();
-        writer.state_now().await.unwrap();
-
-        let trusted = crate::states::trusted(&*bucket, cell).await.unwrap().unwrap();
-        assert_eq!(trusted.epoch, 5);
-        assert_eq!(trusted.end, 1);
-        let recovered =
-            crate::recovery::recover_from(&*bucket, cell, trusted.origin(), Some(trusted), &ring)
-                .await
-                .unwrap();
-        let loc = recovered.state.extents.get(&extent_id).expect("extent recovered");
-        let got = crate::fetch::read(&bucket, &ring, extent_id, loc).await.unwrap();
-        assert_eq!(got, payload);
-
-        // A second take after conversion succeeds and preserves the written extent.
-        let found2 = read(&*bucket, cell).await.unwrap();
-        let held2 = take(
-            &*bucket,
-            cell,
-            found2,
-            &Taking { holder: 30, token: 3, kind: Some(Kind::Disk), ..Taking::default() },
-        )
-        .await
-        .unwrap();
-        assert!(held2.head.of_states());
-        assert_eq!(held2.head.epoch, 6);
-        assert_eq!(held2.head.paths, layout::Paths { from: 5 });
-        assert!(held2.head.legacy.is_none(), "legacy cleared once epoch-5 state landed");
-        let writer2 = crate::writer::Writer::holding(
-            bucket.clone(),
-            cell,
-            held2,
-            None,
-            ring.clone(),
-            crate::writer::Open::Eager,
-        )
-        .await
-        .unwrap();
-        assert_eq!(writer2.epoch(), 6);
-        let state2 = writer2.state();
-        let loc2 = state2.extents.get(&extent_id).expect("extent carried into take 2");
-        let got2 = crate::fetch::read(&bucket, &ring, extent_id, loc2).await.unwrap();
-        assert_eq!(got2, payload);
-    }
-
-    #[tokio::test]
-    async fn writer_holding_refuses_legacy_v38_head_with_corrupt() {
-        let (bucket, kms) = bucket_at_floor();
-        let cell = layout::test_cell(209);
-        let (head, ck) = seed_legacy_v38_head(
-            &bucket,
-            &kms,
-            cell,
-            Head {
-                owner: 19,
-                epoch: 4,
-                holder: 10,
-                token: 1,
-                kind: Some(Kind::Disk),
-                ..Head::default()
-            },
-        )
-        .await;
-        let ring = crate::keys::ring(&*bucket, &ck, cell, &head, true).await.unwrap();
-        let found = read(&*bucket, cell).await.unwrap();
-        let held = Held {
-            head,
-            version: found.version.unwrap(),
-            opens_later: false,
-            ordered_recovery_origin: None,
-            prior_level: None,
-        };
-        let err = match crate::writer::Writer::holding(
-            bucket,
-            cell,
-            held,
-            None,
-            ring,
-            crate::writer::Open::Eager,
-        )
-        .await
-        {
-            Ok(_) => panic!("Writer::holding must refuse a non-record layout-38 head"),
-            Err(err) => err,
-        };
-        assert!(
-            matches!(err, Error::Corrupt(ref msg) if msg.contains(&cell.to_string())),
-            "expected Error::Corrupt naming cell {cell}, got {err:?}"
-        );
     }
 }

@@ -23,8 +23,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   fetch/tests/audit_tests.rs gates.rs gc_metrics.rs gcs/mod.rs
   gcs/read.rs gcs/write.rs gcs_server.rs golden.rs head.rs heap.rs host.rs host_disk.rs
   identity.rs key_records.rs keys.rs layout.rs
-  layout/keys.rs layout/v31.rs layout/v32.rs layout/v33.rs layout/v35.rs layout/v36.rs layout/v37.rs
-  layout/v38.rs layout/v39.rs layout/v39_first.rs
+  layout/keys.rs layout/v39.rs layout/v39_first.rs
   lib.rs lifecycle.rs local.rs lru.rs mirror.rs object.rs
   object_bucket.rs
   object_bucket/errors.rs object_bucket/options.rs object_bucket/probe.rs
@@ -84,8 +83,8 @@ shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/tra
 
 crate cladefs_fs production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  import.rs import/disk.rs import/disk/mke2fs.rs import/testing.rs lib.rs sparse_shrink_tests.rs
-  storage/device.rs storage/mod.rs
+  import.rs import/disk.rs import/disk/mke2fs.rs import/disk/proptests.rs import/testing.rs lib.rs
+  sparse_shrink_tests.rs storage/device.rs storage/mod.rs
 
 crate cladefs_fskit production
 e2e //crates/cladefs_fskit:cladefs_fskit_test cladefs_fskit/src/lib.rs xfs_seed_formats_unique_uuids_valid_crcs_and_grows_end_to_end
@@ -105,6 +104,8 @@ e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_a
 crate cladefs_lisafs_guest production
 e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_grow_reclaim_cache_and_fsync_e2e
   lib.rs server.rs wire.rs
+e2e //crates/cladefs_gofer:gofer_vm_e2e_test cladefs_gofer/src/runtime.rs gofer_vm_reflink_stress_e2e
+  reflink_stress.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   main.rs tools.rs
 
@@ -124,10 +125,6 @@ hostile //crates/cladefs_wire:cladefs_wire_test cladefs_wire/src/codec.rs reques
   codec.rs device.rs lib.rs memory_backend.rs memory_cell.rs scm.rs wire.rs
 
 crate cladefsd production
-e2e //crates/cladefs:cas_test cladefs/tests/cas.rs blobs_are_read_from_peers_before_the_bucket_has_them
-  cas.rs cas/format.rs cas/peer.rs cas/remote.rs cas/service.rs cas/store.rs cas/upload.rs
-  cas/actions.rs cas/catalog.rs cas/circuits.rs cas/eviction.rs cas/find_missing.rs cas/get.rs
-  cas/index.rs cas/locate.rs cas/put.rs
 e2e //crates/cladefs:migration_test cladefs/tests/migration.rs ephemeral_cells_migrate_live_between_hosts
   migration.rs
   migration/target.rs migration/target/tests.rs
@@ -163,21 +160,25 @@ shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/cells.rs exclusive_
   cells.rs
   cells/capacity.rs cells/delete.rs cells/fork.rs cells/hold.rs cells/open.rs cells/stat.rs
   cells/wal.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot
+  cells/making.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting_export_cannot_reuse_a_slot_removed_during_stop
   export.rs
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/drain.rs drain_waits_for_admitted_calls_and_their_cleanup
   drain.rs
-shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/ublk/shuttle_tests.rs recycled_id_survives_sweep_and_drain_stops_even_late_registrations linux
-  ublk.rs
-shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/ublk/shuttle_tests.rs concurrent_sweeps_cache_unsupported_delete_before_any_probe linux
-  ublk/shuttle_tests.rs
 transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
   boot.rs control.rs daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
   events.rs external.rs fuse.rs fuse/kernel.rs governor.rs grants.rs grpc.rs guest.rs held.rs
-  http.rs lib.rs logging.rs memory.rs metrics.rs mounted.rs otel.rs otel/batch.rs peers.rs pool.rs
+  http.rs lib.rs logging.rs memory.rs metrics.rs otel.rs otel/batch.rs peers.rs pool.rs
   process.rs promote.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
   testing_control.rs tests.rs tests/f_disk.rs tests/hostile.rs tests/soak.rs tests/stream.rs
   tests/surfaces.rs tests/transient.rs zpages/mod.rs zpages/pprof.rs
+
+crate confine production
+hostile //crates/confine:confine_test confine/src/role/tests.rs the_gofer_is_refused_every_escape_but_its_listener_and_helper
+  fds.rs filter.rs lib.rs role.rs role/tests.rs trap.rs
+e2e //crates/confine:confine_test confine/src/spawn/tests.rs a_child_is_given_only_what_its_parent_hands_it
+  spawn.rs spawn/tests.rs
 
 crate extent_device production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -267,6 +268,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   upload/shuttle_tests.rs uploads.rs wal.rs wal_volume.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs wal_upgrade_checks_retained_commits_against_the_bucket
   wal_volume/legacy.rs
+hostile //crates/local_cell:local_cell_test local_cell/src/making_record.rs what_no_making_planned_is_refused
+  making_record.rs
 
 crate machine_net production
 fuzz //crates/machine_net:machine_net_test machine_net/src/fuzz.rs harness_survives_mutated_and_random_inputs
@@ -305,9 +308,7 @@ e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extensio
 crate unkernel_host production
 hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/w2c.rs framed_packet_reader_rejects_hostile_lengths_and_handles_fragmentation
   block.rs cpio.rs dax.rs dax/dirty.rs lib.rs shm.rs vsock.rs w2c.rs w2c_lib.rs wasi.rs
-hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/sandbox.rs helper_filter_refuses_escapes_and_allows_the_guests_host
-  sandbox.rs
 
 crate virtio_extent production
 hostile //crates/virtio_extent:virtio_extent_test virtio_extent/src/persist.rs versions_outside_the_range_and_malformed_bytes_are_refused
-  config.rs device.rs kvm.rs lib.rs notices.rs persist.rs sync.rs vcpu.rs window.rs
+  config.rs device.rs kvm.rs lib.rs notices.rs persist.rs proptests.rs sync.rs vcpu.rs window.rs

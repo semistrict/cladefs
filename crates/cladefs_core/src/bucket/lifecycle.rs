@@ -462,7 +462,7 @@ impl Made {
             storage: storage.unwrap_or(formats::gates::CURRENT_STORAGE),
             ..formats::gates::Gates::current()
         };
-        bucket_cell::gates::spread(initial, &*elsewhere).await.unwrap();
+        bucket_cell::gates::spread(initial, &*elsewhere.own()).await.unwrap();
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
         // Test harness scratch directories outside the simulation.
@@ -724,17 +724,13 @@ async fn bucket_lifecycle_by_phase() {
 /// evidence read once for both, 1 in 1.
 ///
 /// cladefs: since board 15702 (commit 63580aa47a) `recover_version_with_head` tries direct
-/// checkpoint GET without a LIST and `finish_fork` reuses the already-confirmed `AtVersion`
-/// checkpoint without re-probing, tightening cold copy-open to 2 in 2 and cold/warm fork to 4 in 4
-/// (board 15940).
-///
 /// Restore round-trip costs at the write floor (`OLDEST_WRITABLE_STORAGE`, layout 41), as doc-33
 /// costs it (Readers, Costs; board 16633): a version's trusted read is the base's record read and
 /// its epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states
-/// listed, then the newest state read and the record read again at once: 5 requests in 3 round
-/// trips. So the cold copy-open reads that, then the checkpoint the state names, 6 in 4, and a
-/// fork 8 in 6. A fork's first open, its record never claimed, has no state to look for: one CAS
-/// ("a warm fork's open stays at today's two round trips").
+/// listed, then the newest state read and the record read again at once (5 requests in 3 round
+/// trips). Cold copy-open reads that plus the checkpoint the state names (6 in 4), and a fork 8 in
+/// 6. A fork's first open, its record never claimed, has no state to look for: one CAS ("a warm
+/// fork's open stays at today's two round trips").
 #[tokio::test(flavor = "multi_thread")]
 async fn restores_of_layout_39_ask_the_bucket_what_doc_33_costs() {
     let costs = restore_costs(formats::gates::OLDEST_WRITABLE_STORAGE).await;
@@ -781,9 +777,9 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
 /// (bytes downloaded stay constant regardless of base extent count) and takes at most 2 serial
 /// bucket round trips (down from 9), while taking a version snapshot (`make_version`) performs 0
 /// synchronous bucket round trips and downloads/re-uploads none of its own state (down from 18
-/// serial RTTs and double checkpoint upload). cladefs: of layout 38 (storage 5) and 39 (storage
-/// 6) alike: a deletion is a CAS of the cell's record, which a read of the record alone decides,
-/// no state read (doc-33, Cells made off the bucket path: "DeleteCell is one CAS").
+/// serial RTTs and double checkpoint upload). cladefs: a deletion is a CAS of the cell's taking
+/// record, which a read of the record alone decides, no state read (doc-33, Cells made off the
+/// bucket path: "DeleteCell is one CAS").
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
     let measure = async |extents: u64, storage: u32| {

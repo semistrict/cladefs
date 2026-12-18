@@ -423,20 +423,27 @@ pub fn add_bucket_on(
 }
 
 /// cladefs: the registry of buckets in the root of the bucket at `url`, if it has one
-/// (`cladefsctl buckets`, TASK-633.9). Uses an admin handle so inspecting a bucket below the write
-/// floor or with unreadable `storage_versions` keeps working.
+/// (`cladefsctl buckets`, TASK-633.9). Uses an admin handle and checks only active gate bounds
+/// so inspecting a bucket below the write floor or with unreadable `storage_versions` keeps
+/// working, while pre-ratchet and `< OLDEST_STORAGE` buckets are still refused.
 #[cfg(not(madsim))]
 pub fn bucket_registry(url: &str) -> Result<Option<Registry>, crate::Error> {
     let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
-    on_buckets(bucket_cell::identity::registry(&*bucket))
+    on_buckets(async {
+        let own = bucket.own();
+        bucket_cell::gates::check_supported(&*own).await?;
+        bucket_cell::identity::registry(&*bucket).await
+    })
 }
 
 /// Authorize abandoning the unuploaded tail of all cells naming this volume.
 #[cfg(not(madsim))]
 pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), crate::Error> {
+    use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async {
         let root = bucket.own();
+        bucket_cell::gates::load_for_writer(&*root, root.ratchet()).await?;
         if bucket_cell::identity::get(&*root)
             .await?
             .is_none_or(|identity| identity.number != bucket_cell::identity::ROOT)
@@ -451,11 +458,17 @@ pub fn declare_wal_lost(url: &str, id: [u8; 16], reason: &str) -> Result<(), cra
 
 /// cladefs: the metadata of the bucket at `url`, its storage-version ratchet's gates and the
 /// storage versions it holds objects of, if any (`cladefsctl formats`, doc-28, board 17383).
-/// Uses an admin handle so operators can inspect any bucket, including one refused by boot.
+/// Uses an admin handle and checks only active gate bounds so operators can inspect buckets
+/// refused for being below the write floor or holding unreadable `storage_versions`, while
+/// pre-ratchet and `< OLDEST_STORAGE` buckets are still refused.
 #[cfg(not(madsim))]
 pub fn bucket_formats(url: &str) -> Result<Option<bucket_cell::gates::Metadata>, crate::Error> {
     let bucket = crate::host_cell::bucket_admin(url).map_err(crate::Error::new)?;
-    on_buckets(bucket_cell::gates::metadata(&*bucket))
+    on_buckets(async {
+        let own = bucket.own();
+        bucket_cell::gates::check_supported(&*own).await?;
+        bucket_cell::gates::metadata(&*bucket).await
+    })
 }
 
 /// cladefs: monotonically advances the storage-version ratchet gates in the bucket at `url`
@@ -1389,8 +1402,12 @@ pub fn shred_tenant_bucket_on(
         .kms_vars()
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
     let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
-    let shredded =
-        local_cell::upload::block_on(shred_buckets(&bucket, &vars, tenant, SHRED_WITHIN))?;
+    let shredded = on_buckets(async {
+        use bucket_cell::Bucket as _;
+        let own = bucket.own();
+        bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?;
+        Ok(shred_buckets(&bucket, &vars, tenant, SHRED_WITHIN).await)
+    })?;
     let (destroyed, ()) = finish_tenant_shred(
         tenant,
         &shredded,
@@ -1422,8 +1439,8 @@ pub fn shred_cell_bucket(url: &str, cell: crate::CellId) -> Result<usize, crate:
     use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(async move {
-        // Validate readability and write floor before rewriting `cell`'s head (board 15127,
-        // board 18791).
+        // Validate readability and write floor before rewriting `cell`'s taking record (board
+        // 15127, board 18791).
         let own = bucket.own();
         bucket_cell::gates::load_for_writer(&*own, own.ratchet()).await?;
         shred_cell_in_bucket(&bucket, cell).await
@@ -1441,9 +1458,9 @@ async fn publish_peers_on(
     addresses: Vec<String>,
 ) -> Result<u64, bucket_cell::Error> {
     let (auth, number) = bucket_cell::events::resolve_authority_writable(bucket).await?;
-    // The bucket's `formats` first, as this build writes it before any other object of a bucket
-    // (board 16149): `events` alone in a new bucket, set up before its first daemon, would make
-    // the bucket pass for pre-ratchet to that daemon, pinning storage 1 and refusing disk cells.
+    // Write the bucket's gates first before any other object (board 16149): `events` alone in a
+    // new bucket, set up before its first daemon, would make the bucket look pre-ratchet and be
+    // refused by that daemon.
     bucket_cell::gates::ensure_formatted(&*auth).await?;
     let log = bucket_cell::events::publish(
         &*auth,

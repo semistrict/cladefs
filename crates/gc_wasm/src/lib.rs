@@ -487,6 +487,7 @@ mod wasm_api {
             None => None,
         };
         let bucket = JsBucket::new(bridge);
+        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let own = own_number(&bucket).await?;
         if is_foreign_bucket(own, cell) {
             return to_json(&CollectResult {

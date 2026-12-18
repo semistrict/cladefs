@@ -2399,9 +2399,10 @@ mod tests {
 
     #[test]
     fn writable_open_refuses_below_write_floor_without_committing_root() {
+        let below = OLDEST_WRITABLE_STORAGE - 1;
         let flushes = Arc::new(AtomicUsize::new(0));
         let flushes_cb = flushes.clone();
-        let mut dev = FakeDevice::new(64, 4096).calm().with_storage_version(3);
+        let mut dev = FakeDevice::new(64, 4096).calm().with_storage_version(below);
         dev.set_op_callback(move |op| {
             if matches!(op, Op::Flush | Op::Write) {
                 flushes_cb.fetch_add(1, Ordering::SeqCst);
@@ -2409,14 +2410,14 @@ mod tests {
             Ok(())
         });
         let err = BlockDevice::open(DeviceHolder::new(dev), Options::default())
-            .expect_err("writable open at storage 3 must refuse");
+            .expect_err("writable open below write floor must refuse");
         assert!(
             matches!(
                 err.downcast_ref::<GateError>(),
-                Some(GateError::BelowWriteFloor { gated: 3, floor })
-                    if *floor == OLDEST_WRITABLE_STORAGE
+                Some(GateError::BelowWriteFloor { gated, floor })
+                    if *gated == below && *floor == OLDEST_WRITABLE_STORAGE
             ),
-            "expected BelowWriteFloor(3), got {err:#}"
+            "expected BelowWriteFloor({below}), got {err:#}"
         );
         assert_eq!(
             flushes.load(Ordering::SeqCst),
@@ -2424,8 +2425,19 @@ mod tests {
             "refused open must not call commit_root or write anything"
         );
 
-        let ro_dev = FakeDevice::new(64, 4096).calm().with_storage_version(3);
+        let ro_dev = FakeDevice::new(64, 4096).calm().with_storage_version(below);
         BlockDevice::open_read_only(DeviceHolder::new(ro_dev), Options::default())
             .expect("read-only open below write floor must still succeed");
+
+        let old_dev = FakeDevice::new(64, 4096).calm().with_storage_version(3);
+        let old_err = BlockDevice::open(DeviceHolder::new(old_dev), Options::default())
+            .expect_err("writable open below OLDEST_STORAGE must refuse");
+        assert!(
+            matches!(
+                old_err.downcast_ref::<GateError>(),
+                Some(GateError::IncompatibleGate { knob: "storage", gated: 3, .. })
+            ),
+            "expected IncompatibleGate(3), got {old_err:#}"
+        );
     }
 }

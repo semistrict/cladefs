@@ -147,7 +147,7 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
     let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
     match format {
-        31.. => layout::decode(bytes),
+        39.. => layout::decode(bytes),
         _ => unreachable!("FORMAT.check enforces oldest..=current"),
     }
 }
@@ -629,8 +629,8 @@ pub fn verified(entry: &Entry, found: Option<Identity>) -> Result<Identity, Erro
 }
 
 /// Copies `registry` to `bucket`'s root, unless it holds one as new or newer: no copy goes back.
-/// Encodes using `bucket`'s own `formats` gate so a member bucket still lagging at storage 1 after
-/// an interrupted cluster ratchet never receives a v36 registry (board 15127, review 243 #1270).
+/// Encodes using `bucket`'s own gates so a member bucket lagging after an interrupted cluster
+/// ratchet stays readable by hosts at its gated version (board 15127, review 243 #1270).
 #[cfg(feature = "full")]
 pub async fn spread(registry: &Registry, bucket: &impl Bucket) -> Result<(), Error> {
     let probe = crate::gates::Ratchet::current();

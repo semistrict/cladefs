@@ -874,8 +874,8 @@ async fn delete_tenant(
 }
 
 /// Loads and validates `own`'s format ratchet and `storage_versions` for a read-only command
-/// (`--dry-run`, `--explain`, `--cells`, `--usage`): allows buckets below the write floor while
-/// refusing unreadable `storage_versions` or future gates hard.
+/// (`--dry-run`, `--explain`, `--cells`, `--usage`): allows readable buckets below the write floor
+/// while refusing pre-ratchet buckets, unreadable `storage_versions`, or out-of-range gates hard.
 async fn load_gc_gates_readonly(own: &impl Bucket) -> Result<(), String> {
     bucket_cell::gates::load_for_host(own, own.ratchet())
         .await
@@ -1509,6 +1509,7 @@ fn main() -> Result<(), String> {
     let runtime = building.build().map_err(|err| format!("a runtime: {err}"))?;
     runtime.block_on(async {
         let own = bucket.own();
+        load_gc_gates_readonly(&*own).await?;
         let own_num = match &command {
             Command::Explain { cell, version } => {
                 return explain(&bucket, *cell, *version)
@@ -1533,21 +1534,17 @@ fn main() -> Result<(), String> {
         if let Command::DeleteCell { cell, missing: false } = command {
             refuse_missing(&*own, cell).await?;
         }
-        // Validate readability (`storage_versions` + gates) for every command, and enforce the
-        // write floor before writing leases, deletions, or updated registries (doc-28, board
-        // 18791). Read-only commands (`--dry-run`, `--cells`, `--usage`, `--explain`) keep working
-        // on buckets below the write floor.
+        // Enforce the write floor before writing leases, deletions, or updated registries (doc-28,
+        // board 18791). Read-only commands (`--dry-run`, `--cells`, `--usage`, `--explain`) write
+        // nothing and keep working on readable buckets below the write floor (board 8367).
         let is_read_only = matches!(
             command,
             Command::Collect { mode: Mode::DryRun, .. }
                 | Command::Cells { .. }
                 | Command::Usage { .. }
         );
-        if is_read_only {
-            load_gc_gates_readonly(&*own).await?;
-        } else {
+        if !is_read_only {
             load_gc_gates_writer(&*own).await?;
-            // Read-only commands write nothing, and rely on no condition of a write's (board 8367).
             probe(&*own, rand::random()).await?;
         }
         match command {

@@ -620,7 +620,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
                 member.ratchet().advance(gates)?;
                 Ok(gates.storage)
             }
-            None => Ok(probe.storage()),
+            None => Err(crate::gates::pre_ratchet_error()),
         }
     }
 
@@ -652,8 +652,8 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
             }
         };
         let probe = formats::Ratchet::current();
-        crate::gates::load_once_for_host(&*member, &probe).await?;
-        Ok(probe.storage())
+        let gates = crate::gates::load_once_for_host(&*member, &probe).await?;
+        Ok(gates.storage)
     }
 
     async fn get(&self, key: &str) -> Result<Object, Error> {

@@ -588,12 +588,6 @@ impl<B: Bucket> Writer<B> {
         keys: Arc<Ring>,
         open: Open,
     ) -> Result<Self, Error> {
-        if !held.head.of_states() {
-            return Err(Error::Corrupt(format!(
-                "{cell}: writer requires a taking record (layout 39+), found layout {}",
-                held.head.format
-            )));
-        }
         // Its take's steps boxed, the freeze, the recovery and the first state (board 16360): each
         // holds a walk or a recovery of the cell's objects, which inline would make this future,
         // and every future up an opening's chain holding it, as large, each copied two or three
@@ -1337,7 +1331,7 @@ impl<B: Bucket> Writer<B> {
         self.put_object(key, bytes).await
     }
 
-    /// cladefs: the head as its newest state counted names it, with the segments it acknowledged
+    /// cladefs: the head as its newest counted state names it, with the segments acknowledged
     /// since. Never waits for a change of it under way ([`HeldLock::last`]).
     pub fn head(&self) -> layout::Head {
         let head = self.held.last().head.clone();
@@ -1370,9 +1364,12 @@ impl<B: Bucket> Writer<B> {
         Some(held.clone())
     }
 
-    /// Acknowledges the segments uploaded with every one before them by verifying the taking
-    /// record is still held (doc-33): a writer taken over, or a deleted cell's, fails and stops.
-    /// Returns the last segment acknowledged.
+    /// Acknowledges the segments uploaded with every one before them by verifying with a GET of
+    /// the taking record that this writer still holds the cell ([`states::count`], doc-33): a
+    /// writer taken over, or a deleted cell's, fails and stops. Returns the last segment
+    /// acknowledged, cut back to the last ending a commit (`extent_frame::segment::Continued`,
+    /// TASK-92.41). Versions cut at the ends of acknowledged segments are published in a new
+    /// [`layout::EpochState`] counted by a GET.
     pub async fn acknowledge(&self) -> Result<Option<u64>, Error> {
         self.acknowledge_by_get().await
     }
@@ -1533,8 +1530,8 @@ impl<B: Bucket> Writer<B> {
             self.retire_locked(&mut inner, through)?;
             let enforce = rules().versions_acked;
             let fresh = cuts.into_iter().filter(|(at, _)| before.is_none_or(|done| *at > done));
-            // Without `versions_acked` (board 17030), retain cuts past `through` so layout-39
-            // state writes exercise the same premature-version bug class as v38 head swaps.
+            // Without `versions_acked` (board 17030), retain cuts past `through` so state writes
+            // exercise the premature-version bug class.
             let fresh: Vec<_> = fresh.filter(|(at, _)| !enforce || *at <= through).collect();
             inner.cuts.extend(fresh);
             // Periodic `STATE_EVERY` state writes run asynchronously off the acknowledgement
@@ -1617,18 +1614,17 @@ impl<B: Bucket> Writer<B> {
             || (!inner.in_flight_state && inner.uncounted_pub.is_some()))
     }
 
-    /// Whether at least [`STATE_EVERY`] layout-39 segments have been acknowledged by GET since
-    /// the last counted state (board 16672), so the caller can publish a periodic state off the
-    /// commit acknowledgement reply path via [`Writer::write_periodic_state`].
+    /// Whether at least [`STATE_EVERY`] segments have been acknowledged by GET since the last
+    /// counted state (board 16672), so the caller can publish a periodic state off the commit
+    /// acknowledgement reply path via [`Writer::write_periodic_state`].
     pub fn periodic_state_due(&self) -> bool {
         self.inner().since_state >= STATE_EVERY
     }
 
-    /// Writes a periodic layout-39+ state naming all segments acknowledged so far (board 16672),
-    /// serialized one at a time under `self.held` just like any other [`Writer::write_state`]
-    /// call. Rechecks `since_state >= STATE_EVERY` under `self.held` so a concurrent checkpoint or
-    /// version state that already reset `since_state` skips a redundant PUT + GET (review 918
-    /// #5368).
+    /// Writes a periodic state naming all segments acknowledged so far (board 16672), serialized
+    /// one at a time under `self.held` just like any other [`Writer::write_state`] call. Rechecks
+    /// `since_state >= STATE_EVERY` under `self.held` so a concurrent checkpoint or version state
+    /// that already reset `since_state` skips a redundant PUT + GET (review 918 #5368).
     pub async fn write_periodic_state(&self) -> Result<(), Error> {
         self.write_state_if(false, true, |head| head).await
     }
@@ -1944,11 +1940,10 @@ impl<B: Bucket> Writer<B> {
         self.cut_over(through, state, final_token).await
     }
 
-    /// cladefs: [`Writer::acknowledge_with_checkpoint`]'s cutover of a writer of layout 39
-    /// (doc-33, Promotion): the segments to `through` and the checkpoint there, landed, counted by
-    /// a GET, named by a state, then the record's cutover, a CAS of it publishing `final_token`
-    /// and clearing `promoting`. `state`, the cell's as of `through`, with what the promotion
-    /// spent.
+    /// cladefs: [`Writer::acknowledge_with_checkpoint`]'s cutover (doc-33, Promotion): the
+    /// segments to `through` and the checkpoint there, landed, counted by a GET, named by a state,
+    /// then the record's cutover, a CAS of it publishing `final_token` and clearing `promoting`.
+    /// `state`, the cell's as of `through`, with what the promotion spent.
     async fn cut_over(
         &self,
         through: u64,
@@ -2002,7 +1997,7 @@ impl<B: Bucket> Writer<B> {
         };
         let through = *created[end].0;
         // Without the rule, as a test shows it needed: every version taken, those of segments
-        // this swap doesn't name among them.
+        // this acknowledgement doesn't name among them.
         let cut = |(&seq, pending): (&u64, &Pending)| {
             let cuts = pending.footer.contents.versions.iter();
             cuts.map(move |cut| (seq, *cut)).collect::<Vec<_>>()
@@ -2087,7 +2082,8 @@ impl<B: Bucket> Writer<B> {
         self.change_versions(|head| head.sharing(id, shared)).await
     }
 
-    /// cladefs: writes a state updating the cell's versions via `change` (doc-33).
+    /// cladefs: writes a new [`layout::EpochState`] with what `change` makes of the cell's
+    /// versions, counted by a GET of the taking record (doc-33), unless it changes nothing.
     async fn change_versions(
         &self,
         change: impl FnOnce(layout::Head) -> layout::Head,
@@ -2099,12 +2095,18 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// cladefs: writes the writer's next state now, naming all it acknowledged (doc-33), as it
-    /// does lazily every [`STATE_EVERY`] segments, unless it would name nothing new.
+    /// does lazily every [`STATE_EVERY`] segments, unless it would name nothing new: so that a
+    /// test's collector, which goes by a cell's newest state alone, finds them named.
     #[cfg(any(test, feature = "testing"))]
     pub async fn state_now(&self) -> Result<(), Error> {
         self.write_state(false, |head| head).await
     }
 
+    /// Writes a checkpoint as of the last segment acknowledged, the cell's newest, and names it in
+    /// a new [`layout::EpochState`] counted by a GET of the taking record (doc-33). The collector
+    /// keeps a checkpoint of the head's epoch it may yet name ([`crate::Rules::collector_epochs`]),
+    /// so that naming it late loses nothing. Runs in a span of its own, `upload.checkpoint`
+    /// (`crate::trace`, TASK-258).
     pub async fn checkpoint(&self) -> Result<Option<u64>, Error> {
         let span = trace::Span::start("upload.checkpoint");
         span.set_cell(self.cell);
@@ -2142,7 +2144,6 @@ impl<B: Bucket> Writer<B> {
         let (checkpoint, kept) =
             crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
         self.put_object(&key, checkpoint).await?;
-        // cladefs: named by a state of its own, counted by its GET (doc-33).
         {
             let mut inner = self.inner();
             inner.checkpoint = inner.checkpoint.max(Some(segment));
