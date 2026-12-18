@@ -103,20 +103,37 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
         loop {
             let tried = match managed_cell_dir(&pool, cell).await {
                 // Draining, no VM opens it: uploaded to the end, the drain waiting for it.
-                Ok(path) if *syncing.draining.borrow() => sync(&syncing, path).await.map(|()| None),
-                Ok(path) => upload_left(&syncing, cell, &path).await.map(Some),
+                Ok(path) if *syncing.draining.borrow() => {
+                    sync(&syncing, path).await.map(|()| Upload::Done)
+                }
+                Ok(path) => match upload_left(&syncing, cell, &path).await {
+                    // Taken by a holder that may not have uploaded it: done once nothing is
+                    // left here to upload, as its holder's closing leaves it.
+                    Ok(Upload::Displaced) => {
+                        match local_cell::wal_volume::cell_has_unuploaded_local_files(&path).await {
+                            Ok(false) => Ok(Upload::Done),
+                            Ok(true) => Ok(Upload::Again),
+                            // Not known: tried again, which finds out.
+                            Err(err) => {
+                                log::debug!("cladefsd: cell {cell}'s files left here: {err}");
+                                Ok(Upload::Again)
+                            }
+                        }
+                    }
+                    tried => tried,
+                },
                 // Deleted here since: its commits with it.
                 Err(Errno::ENOENT) => return,
                 Err(errno) => Err(errno),
             };
             match tried {
-                // Uploaded, or a foreground opening's, which uploads them now.
-                Ok(None | Some(Upload::Done)) => return,
-                // Parked when the drain began: the next try uploads it to the end.
-                Ok(Some(Upload::Stopped)) => continue,
-                // Held by another (a foreground opening, a hold of the cell's), or its opening
-                // cut short by one: again once it lets go.
-                Ok(Some(Upload::Again)) => {}
+                // Uploaded, or adopted by a foreground opening, which uploads them now.
+                Ok(Upload::Done) => return,
+                // Its park left when the drain began: the next try uploads it to the end.
+                Ok(Upload::Stopped) => continue,
+                // Held by another (a foreground opening, a hold of the cell's), its opening cut
+                // short by one, or displaced by one with commits left here: again once it lets go.
+                Ok(Upload::Again | Upload::Displaced) => {}
                 Err(errno) if unuploadable(&syncing, cell, errno).await => {
                     log::warn!("cladefsd: cell {cell}'s commits left here: {errno}");
                     return;
@@ -135,8 +152,9 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
 /// cladefs: uploads the commits the cell `cell` at `path` holds here, which no opening has open,
 /// in the background: opened under a hold and parked as it uploads ([`upload_parked`]), so that a
 /// foreground opening adopts it in place or displaces it, never meeting `EBUSY` (board 19026).
-/// `Again` while another holds it or a foreground opening asks for it first; `Done` once its
-/// commits are uploaded, or taken over by a foreground opening; `Stopped` once the daemon drains.
+/// `Again` while another holds it; `Done` once its commits are uploaded, or it is adopted in place
+/// by a foreground opening; `Displaced` once another holder takes it, or a foreground opening asks
+/// for it first; `Stopped` once the daemon drains.
 async fn upload_left(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<Upload, Errno> {
     let Some(drain_guard) = daemon.wal_drainers.begin(cell) else { return Ok(Upload::Again) };
     let Ok(held) = hold_within(daemon, path, std::time::Duration::from_millis(100)).await else {
@@ -414,7 +432,9 @@ pub(super) async fn drain_recovered_wal_cells(
                     )
                     .await
                     {
-                        Upload::Done => {}
+                        // Displaced: its volume keeps what is not uploaded, for its holder or
+                        // the next boot.
+                        Upload::Done | Upload::Displaced => {}
                         Upload::Again => retry.push(item),
                         Upload::Stopped => return,
                     }
@@ -531,12 +551,18 @@ pub(super) async fn open_to_upload(
 
 /// What came of a cell's commits parked to upload in the background ([`upload_parked`]).
 pub(super) enum Upload {
-    /// Uploaded and closed, or the cell taken over by a foreground opening (adopted or
-    /// displaced), which uploads it now: nothing left to do here.
+    /// Uploaded and closed, or the cell adopted in place by a foreground opening, whose uploads go
+    /// on in its: nothing left to do here.
     Done,
+    /// Taken from where it was parked by a holder that need not upload it (displaced, its uploads
+    /// cut short), or asked for by a foreground opening before it was parked: uploaded by that
+    /// holder, perhaps, perhaps not (a failed opening, a refused `CreateCell`). The boot's drainer
+    /// of durable volumes leaves it, the volume keeping what is not uploaded; a made cell's
+    /// commits left here, the volume keeping none, are seen to again (board 19026).
+    Displaced,
     /// Not uploaded, for a reason that may pass: to try again.
     Again,
-    /// The daemon drains: left to its next boot.
+    /// The daemon drains, the cell no longer parked: left to the drain.
     Stopped,
 }
 
@@ -563,7 +589,7 @@ pub(super) async fn upload_parked(
         open_cell.close().await;
         drop(held);
         drop(drain_guard);
-        return if *daemon.draining.borrow() { Upload::Stopped } else { Upload::Done };
+        return if *daemon.draining.borrow() { Upload::Stopped } else { Upload::Displaced };
     }
     let wait_fut = open_cell.wait_uploaded_future();
     match keep_draining(daemon, &held, open_cell, adoptable) {
@@ -592,14 +618,32 @@ pub(super) async fn upload_parked(
                     )
                     .await;
                     match wait_or_displaced {
-                        futures::future::Either::Left((res, _)) => Some(res),
-                        futures::future::Either::Right(_) => None,
+                        futures::future::Either::Left((res, _)) => res,
+                        // Adopted in place, its uploads the adopter's; or displaced.
+                        futures::future::Either::Right((
+                            futures::future::Either::Left((taken, _)),
+                            _,
+                        )) => {
+                            return match taken {
+                                Ok(()) => Upload::Done,
+                                Err(futures::channel::oneshot::Canceled) => Upload::Displaced,
+                            };
+                        }
+                        // The daemon drains: the cell is closed here, as the drain's closing of
+                        // what is kept may have run before it was parked (hotbed review 1487).
+                        futures::future::Either::Right((
+                            futures::future::Either::Right(((), _)),
+                            _,
+                        )) => {
+                            close_parked(daemon, cell_id, path, weak_held).await;
+                            return Upload::Stopped;
+                        }
                     }
                 }
-                Err(err) => Some(Err(err)),
+                Err(err) => Err(err),
             };
             match uploaded_res {
-                Some(Ok(())) => {
+                Ok(()) => {
                     bucket_cell::buggify::maybe_yield("wal_drainer::before_detach").await;
                     // Explicitly detach `<C>head.wal = None` BEFORE closing so a
                     // transient disk/bucket error during close never leaves
@@ -677,29 +721,27 @@ pub(super) async fn upload_parked(
                             log::warn!(
                                 "cladefsd: durable-volume drainer detaching head.wal for {cell_id}: {err}"
                             );
-                            if !*daemon.draining.borrow() {
-                                return Upload::Again;
-                            }
+                            return if *daemon.draining.borrow() {
+                                Upload::Stopped
+                            } else {
+                                Upload::Again
+                            };
                         }
                     }
                 }
-                Some(Err(err)) => {
+                Err(err) => {
                     log::warn!("cladefsd: durable-volume drainer uploading {cell_id}: {err}");
                     close_parked(daemon, cell_id, path, weak_held).await;
-                    if !*daemon.draining.borrow() {
-                        return Upload::Again;
-                    }
-                }
-                None => {
-                    // Foreground open adopted/displaced this cell OR daemon began
-                    // draining; stop draining this cell cleanly.
+                    return if *daemon.draining.borrow() { Upload::Stopped } else { Upload::Again };
                 }
             }
         }
+        // Something else open at its path, its holder's.
         Err(open_cell) => {
             open_cell.close().await;
             drop(held);
             drop(drain_guard);
+            return Upload::Displaced;
         }
     }
     Upload::Done
