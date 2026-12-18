@@ -3164,8 +3164,10 @@ async fn ephemeral_reopens_after_base_retirement() {
     // and no `opened`/`legacy`/`state` history.
     let at = head.end - 1;
     let epoch = head.epoch_of(at).unwrap();
-    let ring = daemon_on(nodes[0].id()).unwrap().host().bucket_state().keys().ring();
-    let encrypting = ring.encrypting_as(base.id).unwrap();
+    let kms = cladefs::bucket::kms_on(daemon_on(nodes[0].id()).unwrap().host()).unwrap();
+    let cell_keys = bucket_cell::keys::CellKeys::of(base, &head, kms);
+    let ring = bucket_cell::keys::ring(&*bucket, &cell_keys, base, &head, true).await.unwrap();
+    let encrypting = ring.encrypting();
     let epoch_prefix = format!("{}e/", base.prefix());
     let epoch_objects = bucket::list(&*bucket, &epoch_prefix).await.unwrap();
     for meta in &epoch_objects {
