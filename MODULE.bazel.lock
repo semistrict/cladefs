@@ -371,7 +371,7 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "REPO_MAPPING:rules_rust+,rules_rust rules_rust+",
-          "FILE:@@+cargo_manifests+cladefs_cargo_manifests//Cargo.lock 03772e8434093e48aaf5eb2324326f4cc60a4814e741de294fd73eb87eca6c76",
+          "FILE:@@+cargo_manifests+cladefs_cargo_manifests//Cargo.lock 8c86cda64bb1a95fb8fab3bfd7bee696bfe180a3b2c2776b748d28ba6724d4fa",
           "FILE:@@+cargo_manifests+cladefs_cargo_manifests//Cargo.toml 691ede27ac6705cacde60b37b3db70c7bf64dcd614e0b656c6337d4a6cf30c2a"
         ],
         "generatedRepoSpecs": {

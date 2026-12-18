@@ -70,54 +70,71 @@ _SYNTHETIC_PACKAGE_NAME = "cladefs-workspace-deps"
 _SUPPORTED_PLATFORM_METADATA = {
     "aarch64-apple-darwin": {
         "target_arch": "aarch64",
+        "target_endian": "little",
         "target_env": "",
         "target_family": "unix",
         "target_os": "macos",
+        "target_pointer_width": "64",
         "target_vendor": "apple",
     },
     "aarch64-unknown-linux-gnu": {
         "target_arch": "aarch64",
+        "target_endian": "little",
         "target_env": "gnu",
         "target_family": "unix",
         "target_os": "linux",
+        "target_pointer_width": "64",
         "target_vendor": "unknown",
     },
     "aarch64-unknown-linux-musl": {
         "target_arch": "aarch64",
+        "target_endian": "little",
         "target_env": "musl",
         "target_family": "unix",
         "target_os": "linux",
+        "target_pointer_width": "64",
         "target_vendor": "unknown",
     },
     "wasm32-unknown-unknown": {
         "target_arch": "wasm32",
+        "target_endian": "little",
         "target_env": "",
         "target_family": "wasm",
         "target_os": "unknown",
+        "target_pointer_width": "32",
         "target_vendor": "unknown",
     },
     "x86_64-apple-darwin": {
         "target_arch": "x86_64",
+        "target_endian": "little",
         "target_env": "",
         "target_family": "unix",
         "target_os": "macos",
+        "target_pointer_width": "64",
         "target_vendor": "apple",
     },
     "x86_64-unknown-linux-gnu": {
         "target_arch": "x86_64",
+        "target_endian": "little",
         "target_env": "gnu",
         "target_family": "unix",
         "target_os": "linux",
+        "target_pointer_width": "64",
         "target_vendor": "unknown",
     },
     "x86_64-unknown-linux-musl": {
         "target_arch": "x86_64",
+        "target_endian": "little",
         "target_env": "musl",
         "target_family": "unix",
         "target_os": "linux",
+        "target_pointer_width": "64",
         "target_vendor": "unknown",
     },
 }
+
+# Custom workspace cfgs that crate_universe always evaluates to false (never matched by target triples).
+_KNOWN_FALSE_CFGS = ("madsim", "fuzz", "fuzzing", "rewind_cov")
 
 # -----------------------------------------------------------------------------
 # Pure Starlark iterative TOML parser (no recursion, no while loops)
@@ -635,7 +652,19 @@ def _collect_member_deps(
     for fk, fv in raw_features.items():
         items = list(fv) if type(fv) == "list" else []
         if unaliased_tokio[0]:
-            items = ["dep:madsim-tokio" if x == "dep:tokio" else x for x in items]
+            rewritten = []
+            for x in items:
+                if x == "dep:tokio":
+                    rewritten.append("dep:madsim-tokio")
+                elif x == "tokio":
+                    rewritten.append("madsim-tokio")
+                elif x.startswith("tokio/"):
+                    rewritten.append("madsim-tokio/" + x[len("tokio/"):])
+                elif x.startswith("tokio?/"):
+                    rewritten.append("madsim-tokio?/" + x[len("tokio?/"):])
+                else:
+                    rewritten.append(x)
+            items = rewritten
         features_table[fk] = items
 
     return deps, features_table
@@ -658,6 +687,7 @@ def _resolve_workspace_features(members):
                         active_feats[tgt][f] = True
 
     max_iters = len(members) * 8 + 16
+    converged = False
     for _ in range(max_iters):
         changed = False
         for name, m in members.items():
@@ -668,6 +698,12 @@ def _resolve_workspace_features(members):
                 for item in m["features"].get(f, []):
                     if item.startswith("dep:"):
                         dk = item[4:]
+                        if dk not in dep_by_key:
+                            fail("cargo_manifests: feature '{}' of '{}' references unknown dep '{}'".format(
+                                f,
+                                name,
+                                dk,
+                            ))
                         if dk not in active_opt_deps[name]:
                             active_opt_deps[name][dk] = True
                             changed = True
@@ -677,7 +713,12 @@ def _resolve_workspace_features(members):
                         dk = dp[:-1] if weak else dp
                         d = dep_by_key.get(dk)
                         if not d:
-                            continue
+                            fail("cargo_manifests: feature '{}' of '{}' references unknown dep '{}' in '{}'".format(
+                                f,
+                                name,
+                                dk,
+                                item,
+                            ))
                         if not weak and d["optional"] and dk not in active_opt_deps[name]:
                             active_opt_deps[name][dk] = True
                             changed = True
@@ -711,7 +752,11 @@ def _resolve_workspace_features(members):
                             active_feats[tgt][f] = True
                             changed = True
         if not changed:
+            converged = True
             break
+
+    if not converged:
+        fail("cargo_manifests: workspace feature resolution did not converge in {} iterations".format(max_iters))
 
     return active_opt_deps, extra_ext_feats
 
@@ -990,7 +1035,18 @@ def _synthesize_canonical_workspace(
         syn_lines.append("]")
     syn_block = (_SYNTHETIC_PACKAGE_NAME, "0.0.0", "\n".join(syn_lines))
 
-    all_blocks = sorted(ext_blocks + [syn_block], key = lambda b: (b[0], b[1]))
+    # Preserve the original semver order of external [[package]] blocks from Cargo.lock so
+    # `--locked` Cargo runs see exact Cargo lockfile ordering, inserting the synthetic root
+    # package at its alphabetical position.
+    all_blocks = []
+    inserted = False
+    for b in ext_blocks:
+        if not inserted and (b[0] > _SYNTHETIC_PACKAGE_NAME or (b[0] == _SYNTHETIC_PACKAGE_NAME and b[1] > "0.0.0")):
+            all_blocks.append(syn_block)
+            inserted = True
+        all_blocks.append(b)
+    if not inserted:
+        all_blocks.append(syn_block)
     canonical_lock = lock_header.rstrip("\n") + "\n\n" + "\n\n".join([b[2] for b in all_blocks]) + "\n"
 
     return canonical_toml, canonical_lock, members_export
@@ -1062,7 +1118,7 @@ def _eval_cfg_for_triple(cfg_expr, triple_meta):
         if c == '"':
             end = cfg_expr.find('"', i + 1)
             if end < 0:
-                return False
+                fail("cargo_manifests: unterminated string in cfg expression '{}'".format(cfg_expr))
             tokens.append(("STR", cfg_expr[i + 1:end]))
             i = end + 1
             continue
@@ -1077,9 +1133,11 @@ def _eval_cfg_for_triple(cfg_expr, triple_meta):
         tokens.append(("IDENT", cfg_expr[start:i]))
 
     if not tokens:
-        return False
+        fail("cargo_manifests: empty cfg expression '{}'".format(cfg_expr))
 
     # Iterative stack evaluation: each frame is [op, results_list].
+    # Fail hard on any unmodeled predicate or malformed expression so a pruned target cfg can
+    # never silently drop or mis-gate a dependency.
     stack = []
     pos = 0
     nt = len(tokens)
@@ -1093,10 +1151,12 @@ def _eval_cfg_for_triple(cfg_expr, triple_meta):
         if kind == ")":
             pos += 1
             if not stack:
-                return False
+                fail("cargo_manifests: unmatched ')' in cfg expression '{}'".format(cfg_expr))
             op, vals = stack.pop()
             if op == "cfg":
-                res = vals[0] if vals else False
+                if len(vals) != 1:
+                    fail("cargo_manifests: expected one argument to cfg(...) in '{}'".format(cfg_expr))
+                res = vals[0]
             elif op == "all":
                 res = True
                 for v in vals:
@@ -1110,10 +1170,14 @@ def _eval_cfg_for_triple(cfg_expr, triple_meta):
                         res = True
                         break
             elif op == "not":
-                res = not (vals[0] if vals else False)
+                if len(vals) != 1:
+                    fail("cargo_manifests: expected one argument to not(...) in '{}'".format(cfg_expr))
+                res = not vals[0]
             else:
-                res = False
+                fail("cargo_manifests: unsupported cfg operator '{}' in '{}'".format(op, cfg_expr))
             if not stack:
+                if pos != nt:
+                    fail("cargo_manifests: trailing tokens in cfg expression '{}'".format(cfg_expr))
                 return res
             stack[-1][1].append(res)
             continue
@@ -1124,23 +1188,34 @@ def _eval_cfg_for_triple(cfg_expr, triple_meta):
                 continue
             if pos + 2 < nt and tokens[pos + 1][0] == "=" and tokens[pos + 2][0] == "STR":
                 rhs = tokens[pos + 2][1]
-                res = triple_meta.get(val) == rhs
+                if val not in triple_meta:
+                    fail("cargo_manifests: unsupported cfg predicate '{} = \"{}\"' in '{}' (add '{}' to _SUPPORTED_PLATFORM_METADATA)".format(
+                        val,
+                        rhs,
+                        cfg_expr,
+                        val,
+                    ))
+                res = triple_meta[val] == rhs
                 pos += 3
             else:
                 if val == "unix":
-                    res = triple_meta.get("target_family") == "unix"
+                    res = triple_meta["target_family"] == "unix"
                 elif val == "windows":
-                    res = triple_meta.get("target_family") == "windows"
-                else:
+                    res = triple_meta["target_family"] == "windows"
+                elif val in _KNOWN_FALSE_CFGS:
                     res = False
+                else:
+                    fail("cargo_manifests: unsupported cfg flag '{}' in '{}'".format(val, cfg_expr))
                 pos += 1
             if not stack:
+                if pos != nt:
+                    fail("cargo_manifests: trailing tokens in cfg expression '{}'".format(cfg_expr))
                 return res
             stack[-1][1].append(res)
             continue
-        return False
+        fail("cargo_manifests: unexpected token {} in cfg expression '{}'".format(tokens[pos], cfg_expr))
 
-    return False
+    fail("cargo_manifests: malformed or incomplete cfg expression '{}'".format(cfg_expr))
 
 def _eval_cfg_platforms(cfg_expr):
     matched = []

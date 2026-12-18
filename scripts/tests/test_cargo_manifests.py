@@ -5,6 +5,7 @@
 """Tests for tools/bazel/cargo_manifests.bzl canonical manifest & lockfile synthesis."""
 
 import json
+import re
 import tomllib
 import unittest
 from pathlib import Path
@@ -45,13 +46,22 @@ def _load_starlark_helpers():
     return ns
 
 
+def _parse_member_manifests(path, var_name):
+    text = path.read_text()
+    m = re.search(rf"(?ms)^{var_name}\s*=\s*\[(.*?)^\]", text)
+    if not m:
+        raise AssertionError(f"cannot find {var_name} in {path}")
+    return sorted(re.findall(r'"(//crates/[^":]+:Cargo\.toml)"', m.group(1)))
+
+
 def _read_workspace():
     root_text = (ROOT / "Cargo.toml").read_text()
     lock_text = (ROOT / "Cargo.lock").read_text()
-    member_texts = {
-        f"crates/{p.parent.name}": p.read_text()
-        for p in sorted((ROOT / "crates").glob("*/Cargo.toml"))
-    }
+    labels = _parse_member_manifests(ROOT / "MODULE.bazel", "_MEMBER_MANIFESTS")
+    member_texts = {}
+    for label in labels:
+        rel_dir = label.removeprefix("//").removesuffix(":Cargo.toml")
+        member_texts[rel_dir] = (ROOT / rel_dir / "Cargo.toml").read_text()
     return root_text, lock_text, member_texts
 
 
@@ -60,6 +70,13 @@ class CargoManifestsTests(unittest.TestCase):
     def setUpClass(cls):
         cls.bzl = _load_starlark_helpers()
         cls.root_text, cls.lock_text, cls.member_texts = _read_workspace()
+
+    def test_declared_test_data_matches_module_bazel_members(self):
+        mod_members = _parse_member_manifests(ROOT / "MODULE.bazel", "_MEMBER_MANIFESTS")
+        build_members = _parse_member_manifests(
+            ROOT / "scripts" / "tests" / "BUILD.bazel", "_MEMBER_CARGO_MANIFESTS"
+        )
+        self.assertEqual(mod_members, build_members)
 
     def test_toml_parser_matches_tomllib_on_all_manifests(self):
         for rel, raw in [("Cargo.toml", self.root_text)] + [
@@ -96,6 +113,10 @@ class CargoManifestsTests(unittest.TestCase):
         # the synthetic root package + external crates.
         no_source = [p["name"] for p in parsed_lock["package"] if "source" not in p]
         self.assertEqual(no_source, ["cladefs-workspace-deps"])
+
+        # External packages preserve Cargo's semver ordering (e.g. rand 0.8.8 before 0.10.3).
+        rand_versions = [p["version"] for p in parsed_lock["package"] if p["name"] == "rand"]
+        self.assertEqual(rand_versions, ["0.8.8", "0.9.5", "0.10.3"])
 
     def test_internal_and_reused_external_dep_produce_zero_churn(self):
         base_toml, base_lock, base_members = self.bzl["_synthesize_canonical_workspace"](
@@ -151,6 +172,18 @@ class CargoManifestsTests(unittest.TestCase):
         self.assertNotEqual(base_toml, new_toml)
         self.assertIn("raw_value", tomllib.loads(new_toml)["dependencies"]["serde_json"]["features"])
 
+        # Feature entries using `tokio/<feat>` on a workspace-tokio crate must rewrite to madsim-tokio.
+        edited_tokio = dict(self.member_texts)
+        edited_tokio["crates/cladefs_core"] = edited_tokio["crates/cladefs_core"].replace(
+            "[features]\n",
+            '[features]\ndefault = ["tokio/full"]\n',
+            1,
+        )
+        tokio_toml, _, _ = self.bzl["_synthesize_canonical_workspace"](
+            self.root_text, self.lock_text, edited_tokio
+        )
+        self.assertIn("full", tomllib.loads(tokio_toml)["dependencies"]["madsim-tokio"]["features"])
+
     def test_module_bazel_lock_records_only_canonical_inputs(self):
         lock = json.loads((ROOT / "MODULE.bazel.lock").read_text())
         exts = lock["moduleExtensions"]
@@ -189,7 +222,23 @@ class CargoManifestsTests(unittest.TestCase):
                 "@@//tools/platforms:x86_64-unknown-linux-musl",
             ],
         )
+        self.assertEqual(
+            eval_cfg('cfg(all(unix, target_pointer_width = "64"))'),
+            [
+                "@@//tools/platforms:aarch64-apple-darwin",
+                "@@//tools/platforms:aarch64-unknown-linux-gnu",
+                "@@//tools/platforms:aarch64-unknown-linux-musl",
+                "@@//tools/platforms:x86_64-apple-darwin",
+                "@@//tools/platforms:x86_64-unknown-linux-gnu",
+                "@@//tools/platforms:x86_64-unknown-linux-musl",
+            ],
+        )
         self.assertEqual(eval_cfg("cfg(madsim)"), [])
+
+        with self.assertRaises(RuntimeError):
+            eval_cfg('cfg(target_feature = "avx2")')
+        with self.assertRaises(RuntimeError):
+            eval_cfg("cfg(some_unknown_flag)")
 
 
 if __name__ == "__main__":
