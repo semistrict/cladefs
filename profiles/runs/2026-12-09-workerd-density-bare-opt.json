@@ -1,0 +1,624 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-09-workerd-density-bare-opt",
+  "recorded_at": "2026-12-09T01:55:05Z",
+  "kind": "benchmark",
+  "title": "workerd live object density without storage (opt)",
+  "tags": [
+    "workerd",
+    "density",
+    "bare",
+    "opt"
+  ],
+  "source": {
+    "commit": "5336ef759492df44cf143c4e117a2e0601d07a00",
+    "branch": "t3/workerd-sqlite-cells",
+    "dirty": true,
+    "pr": 26,
+    "board_task": 16889,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-cdg-c174",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "unrecorded",
+    "cpus": 32,
+    "filesystem": "Hotbed workspace (type unrecorded)",
+    "isolated_bench": false,
+    "build_config": "bazel -c opt"
+  },
+  "command": "mkdir -p \"$PWD/.density\" && bazel run -c opt //tools/workerd:density -- -- --modes=bare,local,cells --steps=1000,2000,3500,10000,50000,100000,200000,300000 --step-seconds=1500 --dir=\"$PWD/.density\" --out=\"$PWD/.density/report.json\"",
+  "cases": [
+    {
+      "suite": "workerd-density",
+      "name": "objects-1000",
+      "parameters": {
+        "objects": 1000,
+        "hotbed_command": "density-bench-jhga",
+        "workerd_commit": "5e3aa0393bb97edcff1dca24fcb4b0d0beb6f172",
+        "mode": "bare",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "prevent_eviction": true,
+        "step_seconds": 1500
+      },
+      "metrics": [
+        {
+          "name": "cold_ops_per_second",
+          "value": 641.5,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_ops_per_second",
+          "value": 1323.8,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 150.52,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 438.4,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 54.7,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds_per_object",
+          "value": 0.48,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_threads_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-density",
+      "name": "objects-2000",
+      "parameters": {
+        "objects": 2000,
+        "hotbed_command": "density-bench-jhga",
+        "workerd_commit": "5e3aa0393bb97edcff1dca24fcb4b0d0beb6f172",
+        "mode": "bare",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "prevent_eviction": true,
+        "step_seconds": 1500
+      },
+      "metrics": [
+        {
+          "name": "cold_ops_per_second",
+          "value": 785.8,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_ops_per_second",
+          "value": 1072.8,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 229.41,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 268.9,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 50.8,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds_per_object",
+          "value": 0.24,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_threads_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-density",
+      "name": "objects-3500",
+      "parameters": {
+        "objects": 3500,
+        "hotbed_command": "density-bench-jhga",
+        "workerd_commit": "5e3aa0393bb97edcff1dca24fcb4b0d0beb6f172",
+        "mode": "bare",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "prevent_eviction": true,
+        "step_seconds": 1500
+      },
+      "metrics": [
+        {
+          "name": "cold_ops_per_second",
+          "value": 1293.9,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_ops_per_second",
+          "value": 2250.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 134.91,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 199.8,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 49.7,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds_per_object",
+          "value": 0.15,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_threads_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-density",
+      "name": "objects-10000",
+      "parameters": {
+        "objects": 10000,
+        "hotbed_command": "density-bench-jhga",
+        "workerd_commit": "5e3aa0393bb97edcff1dca24fcb4b0d0beb6f172",
+        "mode": "bare",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "prevent_eviction": true,
+        "step_seconds": 1500
+      },
+      "metrics": [
+        {
+          "name": "cold_ops_per_second",
+          "value": 2755.2,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_ops_per_second",
+          "value": 3310.4,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 131.36,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 87.1,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 34.3,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds_per_object",
+          "value": 0.05,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_threads_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-density",
+      "name": "objects-50000",
+      "parameters": {
+        "objects": 50000,
+        "hotbed_command": "density-bench-jhga",
+        "workerd_commit": "5e3aa0393bb97edcff1dca24fcb4b0d0beb6f172",
+        "mode": "bare",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "prevent_eviction": true,
+        "step_seconds": 1500
+      },
+      "metrics": [
+        {
+          "name": "cold_ops_per_second",
+          "value": 2249.1,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_ops_per_second",
+          "value": 2704.3,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 290.36,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 37.9,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 28.0,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds_per_object",
+          "value": 0.01,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_threads_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-density",
+      "name": "objects-100000",
+      "parameters": {
+        "objects": 100000,
+        "hotbed_command": "density-bench-jhga",
+        "workerd_commit": "5e3aa0393bb97edcff1dca24fcb4b0d0beb6f172",
+        "mode": "bare",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "prevent_eviction": true,
+        "step_seconds": 1500
+      },
+      "metrics": [
+        {
+          "name": "cold_ops_per_second",
+          "value": 2321.3,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_ops_per_second",
+          "value": 2791.5,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 389.58,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 29.2,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 24.3,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds_per_object",
+          "value": 0.01,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_threads_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-density",
+      "name": "objects-200000",
+      "parameters": {
+        "objects": 200000,
+        "hotbed_command": "density-bench-jhga",
+        "workerd_commit": "5e3aa0393bb97edcff1dca24fcb4b0d0beb6f172",
+        "mode": "bare",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "prevent_eviction": true,
+        "step_seconds": 1500
+      },
+      "metrics": [
+        {
+          "name": "cold_ops_per_second",
+          "value": 4194.3,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_ops_per_second",
+          "value": 3038.8,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 252.2,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 24.0,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 22.5,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_threads_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-density",
+      "name": "objects-300000",
+      "parameters": {
+        "objects": 300000,
+        "hotbed_command": "density-bench-jhga",
+        "workerd_commit": "5e3aa0393bb97edcff1dca24fcb4b0d0beb6f172",
+        "mode": "bare",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "prevent_eviction": true,
+        "step_seconds": 1500
+      },
+      "metrics": [
+        {
+          "name": "cold_ops_per_second",
+          "value": 2769.5,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "warm_ops_per_second",
+          "value": 2803.3,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "cold_p50",
+          "value": 42.08,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_p50",
+          "value": 39.38,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_p99",
+          "value": 407.55,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "host_kib_per_object",
+          "value": 22.116,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_rss_kib_per_object",
+          "value": 21.839,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_fds_per_object",
+          "value": 0.002,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "workerd_threads_per_object",
+          "value": 0.0,
+          "unit": "ratio",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "cold_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "warm_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Historical single-threaded workerd sweep from PR #26, before per-disk WAL. The timestamp is the Hotbed job start. The checkout included uncommitted changes. The workerd revision was reconstructed from the fork reflog at job start. Only measured steps are included. Memory and per-object counts are deltas from the initial sample. Precision varies with the archived output."
+}
