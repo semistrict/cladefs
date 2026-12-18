@@ -1313,17 +1313,20 @@ async fn survey(
                 active_referenced(bucket, cell, objects, raw_referenced).await?;
             reapable_reader_pins = reapable;
             saw_new_ref = new_ref;
-            let by = KeptBy::Referred;
-            keep_origins(
-                bucket,
-                (&checkpoints, record.as_ref()),
-                &mut live,
-                &referenced,
-                by,
-                shredded,
-            )
-            .await
-            .map(|()| referenced)
+            if keep_flat_history(record.as_ref(), &referenced) {
+                Ok(referenced)
+            } else {
+                keep_origins(
+                    bucket,
+                    (&checkpoints, record.as_ref()),
+                    &mut live,
+                    &referenced,
+                    KeptBy::Referred,
+                    shredded,
+                )
+                .await
+                .map(|()| referenced)
+            }
         }
         Err(error) => Err(error),
     };
@@ -1982,6 +1985,23 @@ async fn active_referenced(
     Ok((active, reapable, saw_new))
 }
 
+/// The one-off migration of already deleted flat heads retained their keys
+/// but no segment runs (board 18971). A reference gives only the segment
+/// number. Even one checkpoint at that number cannot prove the writer epoch,
+/// and a reader pin need not have a checkpoint at all. Keep the cell's data
+/// until its last reference goes. Ordinary deleted records still require a
+/// successful recovery or proof that their keepers have retired.
+fn keep_flat_history(record: Option<&Head>, referenced: &BTreeSet<(CellId, u64)>) -> bool {
+    !referenced.is_empty()
+        && record.is_some_and(|head| {
+            head.deleted()
+                && head.paths.from == Head::FINAL - 2
+                && head.opened.is_none()
+                && head.legacy.is_none()
+                && head.state.is_none()
+        })
+}
+
 /// cladefs: what keeps an origin a pass keeps ([`keep_origins`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeptBy {
@@ -2521,6 +2541,15 @@ impl Pass {
     fn fates(&self, now: u64, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
         if self.is_mirrored_copy() {
             return Ok(Vec::new());
+        }
+        if keep_flat_history(self.record.as_ref(), &self.referenced) {
+            // Only independently verified expired pins may go. In particular,
+            // leave every candidate epoch intact, even with ambiguous keys.
+            return Ok(self
+                .reapable_reader_pins
+                .iter()
+                .filter_map(|key| self.objects.get(key))
+                .collect());
         }
         // Require positive evidence that every active referenced origin was either recovered into
         // `touched`/`named` or positively proven to have zero live keepers before marking any

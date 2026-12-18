@@ -142,6 +142,10 @@ Giving a tenant its own VM socket, for the VM manager to put in the tenant's jai
 **Tenant scope**:
 The path and access a VM socket may use while the daemon holds the cell for writing. An authorized cell is a name checked against that socket's grant.
 
+**Confinement** (`crates/confine`, board 17799):
+What a host process that parses a tenant's input does to itself once its files are open: every thread held for good to its role's seccomp allowlist (no path, no connection, no other process). Also what its spawner does to it: no environment but diagnostics, no descriptor not handed over, no new privileges, death with its parent. The gofer and the export helpers are confined. `--unconfined` is a test's opt-out. A helper's `SandboxMode` says whether it confines itself, or on macOS enters Seatbelt.
+_Avoid_: jail (the VM manager's per-VM chroot and user)
+
 **Physical memory**:
 The daemon's memory, in arenas of shared memory, from which every cached and mapped page comes.
 _Avoid_: PMM, page pool
@@ -242,7 +246,7 @@ A cloud provider's geographic region, which has one bucket, its hosts' home buck
 _Avoid_: region alone (ambiguous with a virtio shared memory region), zone
 
 **Peer site**:
-A locality, datacenter, or private network domain (`[peers].site`, e.g. `home-lan`, `vultr-cdg`) within which hosts sharing a bucket peer over mTLS TCP (`GetPart`, CAS peer RPCs, live migration; plain TCP with `[peers].insecure_disable_mtls`). Hosts in different peer sites sharing a bucket never peer over TCP; they share cells and CAS blobs through the bucket alone. Empty/unset is the default unscoped site.
+A locality, datacenter, or private network domain (`[peers].site`, e.g. `home-lan`, `vultr-cdg`) within which hosts sharing a bucket peer over mTLS TCP (`GetPart`, live migration; plain TCP with `[peers].insecure_disable_mtls`). Hosts in different peer sites sharing a bucket never peer over TCP; they share cells through the bucket alone. Empty/unset is the default unscoped site.
 
 **Home bucket**:
 The bucket a host keeps its own cells in (`[bucket].url`), its cloud region's; and, of a cell, the bucket its ID names. A host reaches other buckets through the registry.
@@ -316,6 +320,10 @@ A `Kind::Disk` cell (live writable or read-only, or an immutable read-only versi
 
 **NFS export**:
 A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
+
+**Fused guest**:
+An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest programs it runs (`cladefs-lisafsd`, `cladefs-9pd`, `cladefs-nfsd`), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
+_Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest (what it replaces)
 
 **Shared version**:
 A version other tenants' cells may fork.
@@ -474,31 +482,6 @@ A pass over every cell of a bucket.
 **Collector lease**:
 What fences one cell's passes from each other.
 _Avoid_: lease alone (cells' writers have no lease), gc lease
-
-### The CAS
-
-**CAS**:
-The extent daemon's content-addressed blob store and action cache for build farms
-(`cladefs.cas.v1`, board 15894), kept under its own prefix of the home bucket (`[cas].prefix`,
-`_cas/`), apart from every cell, tenant, key and collector pass.
-_Avoid_: object store, cache alone
-
-**Blob** (the CAS's):
-Bytes named by their SHA-256 and length, as remote execution names them: never an extent.
-
-**Pack**:
-Blobs in one object of the CAS's prefix, each stored alone (zstd or raw), its table at its end; on
-the host's disk as it fills, then uploaded byte for byte.
-_Avoid_: segment (a cell's)
-
-**Blob's owner**:
-The host of those sharing the bucket a blob's SHA-256 ranks first by rendezvous hashing, which the
-host given it tells where it is, and which others ask.
-_Avoid_: owner alone (no cell has one; a cell has a writer)
-
-**Action result**:
-What remote execution caches for an action, kept by the action's owner at once and in the bucket
-once every output it names is there.
 
 ### Durability
 
@@ -681,8 +664,7 @@ code does not have yet are said so.
 - **lease**: only the collector's; writers have none since TASK-407.
 - **durable**: names no level; name the guarantee (**Ordered**, **Wal**, **Local** or **Uploaded**), in code too (`COMMIT_UPLOADED`,
   the `local_lag` stats, the trace's `cladefs.level`).
-- **blob**: the CAS's alone (bytes named by their SHA-256); an extent is never a blob, nor a
-  bucket's object.
+- **blob**: retired; an extent is never a blob, nor a bucket's object.
 - **cache**: the extent cache, the part cache, the cell page cache, the host's page cache. Name it,
   including in configuration (`[disk].part_cache`, `[disk].cache_cap`).
 - **region**: qualify **cloud region** and **shared memory region**.

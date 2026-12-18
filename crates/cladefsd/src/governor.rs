@@ -154,6 +154,7 @@ struct VmReclaimBackoff {
 pub(super) struct State {
     /// cladefs: the budget of a daemon given its memory, which governs it ([`start_fixed_on`]).
     fixed: std::sync::OnceLock<FixedBudget>,
+    sustained: std::sync::Mutex<Sustained>,
     full: AtomicBool,
     pressured: AtomicBool,
     thrashing: AtomicBool,
@@ -1030,7 +1031,7 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 /// governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
-    use std::process::Command;
+    use confine::spawn::Spawn;
 
     struct ZramCleanup(Option<u32>);
     impl Drop for ZramCleanup {
@@ -1086,10 +1087,10 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     // Host sysfs zram provisioning runs outside the simulation.
     let hot_add = std::path::Path::new("/sys/class/zram-control/hot_add");
     if !hot_add.exists() {
-        let status = Command::new("modprobe")
-            .arg("zram")
-            .status()
-            .map_err(|err| format!("setup-host: running modprobe zram: {err}"))?;
+        let mut modprobe = Spawn::new("modprobe");
+        modprobe.command().arg("zram");
+        let status =
+            modprobe.status().map_err(|err| format!("setup-host: running modprobe zram: {err}"))?;
         if !status.success() {
             return Err(format!("setup-host: modprobe zram failed with {status}"));
         }
@@ -1128,16 +1129,17 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
         format!("setup-host: setting {} to {disksize}: {err}", size_path.display())
     })?;
 
-    let mkswap = Command::new("mkswap")
-        .arg(&dev_path)
-        .status()
-        .map_err(|err| format!("setup-host: running mkswap {dev_path}: {err}"))?;
+    let mut mkswap = Spawn::new("mkswap");
+    mkswap.command().arg(&dev_path);
+    let mkswap =
+        mkswap.status().map_err(|err| format!("setup-host: running mkswap {dev_path}: {err}"))?;
     if !mkswap.success() {
         return Err(format!("setup-host: mkswap {dev_path} failed with {mkswap}"));
     }
 
-    let swapon = Command::new("swapon")
-        .args(["-p", "100", &dev_path])
+    let mut swapon = Spawn::new("swapon");
+    swapon.command().args(["-p", "100", &dev_path]);
+    let swapon = swapon
         .status()
         .map_err(|err| format!("setup-host: running swapon -p 100 {dev_path}: {err}"))?;
     if !swapon.success() {
@@ -1600,7 +1602,7 @@ async fn govern_every(daemon: Arc<Daemon>, headroom: u64, floor: u64) {
 /// question 733): its caches', what a governed daemon's governor allows it, constant here, the
 /// extent cache and every cache the governor trims within its allowance
 /// ([`super::memory::govern_with_on`]: the cells' page cache, the parts held for framings, the
-/// recent parts and tails, the framings' spare buffers, the CAS's, the decoded maps kept), and its
+/// recent parts and tails, the framings' spare buffers, the decoded maps kept), and its
 /// tenants' bytes in flight within a quarter of it; and the bounds of its work that went by a
 /// governed host's defaults, scaled to it: its uploads' memory and its cells' dirty pages. The
 /// rest of its work keeps its own bounds, as a governed daemon's headroom takes them
@@ -1647,6 +1649,56 @@ impl FixedBudget {
     }
 }
 
+/// Highest cache total held for three consecutive fixed-budget passes. A stats poll
+/// can miss a trim entirely or see one between-pass spike for several reads (board 18868).
+#[derive(Default)]
+struct Sustained {
+    previous: [Option<memory::Held>; 2],
+    peak: Option<memory::Held>,
+}
+
+impl Sustained {
+    fn record(&mut self, now: memory::Held) {
+        if let [Some(a), Some(b)] = self.previous {
+            let least = [a, b, now].into_iter().min_by_key(memory::Held::caches).unwrap();
+            if self.peak.is_none_or(|peak| least.caches() > peak.caches()) {
+                self.peak = Some(least);
+            }
+        }
+        self.previous = [self.previous[1], Some(now)];
+    }
+}
+
+fn record_fixed_pass(daemon: &Daemon) {
+    if daemon.stats_file.get().is_some_and(Option::is_some) {
+        let now = memory::Held::on(daemon);
+        daemon.governor.sustained.lock().unwrap().record(now);
+    }
+}
+
+pub(super) fn sustained_on(daemon: &Daemon) -> Option<memory::Held> {
+    daemon.governor.sustained.lock().unwrap().peak
+}
+
+#[test]
+fn sustained_cache_peak_requires_three_consecutive_passes() {
+    let mut window = Sustained::default();
+    for (slabs, expected) in [
+        (77, None),
+        (79, None),
+        (64, Some(64)),
+        (81, Some(64)),
+        (78, Some(64)),
+        (80, Some(78)),
+        (82, Some(78)),
+        (81, Some(80)),
+        (0, Some(80)),
+    ] {
+        window.record(memory::Held { slabs, ..Default::default() });
+        assert_eq!(window.peak.map(|held| held.caches()), expected);
+    }
+}
+
 /// cladefs: governs `daemon`'s memory within `budget` now and every [`INTERVAL`] after, as
 /// [`start_on`] does a governed daemon's, but for its allowance, the budget's caches' share
 /// whatever the host's memory: a supervised service on the daemon's runtime under madsim, else
@@ -1662,6 +1714,7 @@ pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Resul
         if daemon.host.slabs().attach_governor(INTERVAL, move |service_relief| {
             let Some(daemon) = weak.upgrade() else { return };
             memory::govern_with_sync_on(&daemon, allowance, mode, service_relief);
+            record_fixed_pass(&daemon);
         }) {
             return Ok(());
         }
@@ -1670,6 +1723,7 @@ pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Resul
     crate::run::service(daemon, "memory governor", move || async move {
         loop {
             memory::govern_with_on(&governing, allowance, mode).await;
+            record_fixed_pass(&governing);
             tokio::time::sleep(INTERVAL).await;
         }
     })
