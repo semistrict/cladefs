@@ -508,7 +508,7 @@ impl Collector {
                             referring.push((at, child, meta.key.as_str()));
                         }
                         Keeper::Ephemeral { incarnation, child, .. } => {
-                            ephemeral.push((incarnation, child, meta));
+                            ephemeral.push((at, incarnation, child, meta));
                         }
                         Keeper::ReaderPin { .. } => {
                             if !crate::reader_pin::stale(own, meta) {
@@ -544,11 +544,11 @@ impl Collector {
                 }
             }
         }
-        let mut dead_ephemeral: Vec<&str> = Vec::new();
+        let mut dead_ephemeral: Vec<(&str, String)> = Vec::new();
         let mut dead_ephemeral_metas: Vec<&Meta> = Vec::new();
         if !ephemeral.is_empty() {
             let mut check_incarnations = BTreeSet::new();
-            for &(incarnation, child, _) in &ephemeral {
+            for &(_, incarnation, child, _) in &ephemeral {
                 if child.tenant == layout::DEFAULT_TENANT || !self.shredded.contains(&child.tenant)
                 {
                     check_incarnations.insert(incarnation);
@@ -559,11 +559,12 @@ impl Collector {
             } else {
                 BTreeSet::new()
             };
-            for &(incarnation, child, meta) in &ephemeral {
+            for &(at, incarnation, child, meta) in &ephemeral {
                 let shredded =
                     child.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&child.tenant);
                 if shredded || decommissioned.contains(&incarnation) {
-                    dead_ephemeral.push(meta.key.as_str());
+                    let idx_key = layout::ephemeral_index(incarnation, cell, at, child);
+                    dead_ephemeral.push((meta.key.as_str(), idx_key));
                     dead_ephemeral_metas.push(meta);
                 } else {
                     standing = true;
@@ -679,7 +680,11 @@ impl Collector {
             report.retired += gone.len();
         }
         if !dead_ephemeral.is_empty() {
-            bucket::delete_all(own, &dead_ephemeral).await?;
+            let ref_keys: Vec<&str> = dead_ephemeral.iter().map(|(ref_key, _)| *ref_key).collect();
+            let idx_keys: Vec<&str> =
+                dead_ephemeral.iter().map(|(_, idx_key)| idx_key.as_str()).collect();
+            bucket::delete_all(own, &ref_keys).await?;
+            bucket::delete_all(own, &idx_keys).await?;
             report.retired += dead_ephemeral.len();
         }
         if !reapable_pins.is_empty() {
@@ -1014,6 +1019,14 @@ impl Collector {
         if pass.is_mirrored_copy() {
             return Ok((Report { skipped: 1, ..Report::default() }, None));
         }
+        // A newer build's direct key under `<C>refs/` stops deletes for this pass without
+        // falsely reporting data loss (`Error::Lost`) or caching a `Passed` digest.
+        if let Some(entry) = pass.unrecognized_ref() {
+            log::warn!(
+                "cladefs: collector skipping {cell}: unrecognized reference entry under refs/ ({entry})"
+            );
+            return Ok((Report { skipped: 1, ..Report::default() }, None));
+        }
         // cladefs: a take of the cell mid-way (doc-33): nothing deleted, its listing recorded, which
         // a pass decides by as this one did while it holds.
         if pass.taking() {
@@ -1129,9 +1142,10 @@ impl Collector {
     }
 
     /// Read-only selection of proven-dead keepers under `<C>refs/<lost_at>/` (already-marked stale
-    /// fork references, decommissioned/shredded ephemeral references, and confirmed-stale reader
-    /// pins), shared by [`Self::retire_dead_keepers_on_lost`] and [`Self::dry_run_cell`]
-    /// (review 1468 finding 6302).
+    /// fork references, orphaned fork references whose child has no head or names a different
+    /// origin under `clones_record_first`, decommissioned/shredded ephemeral references, and
+    /// confirmed-stale reader pins), shared by [`Self::retire_dead_keepers_on_lost`] and
+    /// [`Self::dry_run_cell`] (review 1468 finding 6302).
     async fn select_dead_keepers_at(
         &self,
         bucket: &impl Bucket,
@@ -1141,10 +1155,34 @@ impl Collector {
     ) -> Result<DeadKeepersAt, Error> {
         let listed = passed::list(bucket, cell).await?;
         let origin_prefix = layout::origin(cell, lost_at);
-        let stale: Vec<String> =
+        let mut stale: Vec<String> =
             listed.stale.into_iter().filter(|key| key.starts_with(&origin_prefix)).collect();
         let objects_at: BTreeMap<String, Meta> =
             listed.objects.into_iter().filter(|(key, _)| key.starts_with(&origin_prefix)).collect();
+        // Under `clones_record_first`, every live fork or promotion writes the child's head before
+        // `<parent>/refs/<at>/<child>`. An unmarked fork reference whose child has no head at all
+        // (or names a different origin) has no child pass to retire it, so retiring it here keeps
+        // a lost origin from wedging the parent's pass in `Error::Lost` forever without deleting
+        // any data object (a deleted child with a head is still retired by the child's own pass).
+        if rules().clones_record_first {
+            for key in listed.unmarked_forks {
+                if !key.starts_with(&origin_prefix) {
+                    continue;
+                }
+                if let Kind::Reference { parent, at, child } = layout::kind(&key)
+                    && parent == cell
+                    && at == lost_at
+                {
+                    let head = crate::head::get(bucket, child).await?;
+                    let names_origin = head.as_ref().is_some_and(|head| {
+                        head.origin().is_some_and(|o| (o.parent, o.at) == (cell, lost_at))
+                    });
+                    if !names_origin {
+                        stale.push(key);
+                    }
+                }
+            }
+        }
         let retired_ephemeral: Vec<(String, String)> = self
             .retired_ephemeral(bucket, cell, &objects_at, prechecked)
             .await?
@@ -1324,8 +1362,8 @@ impl Collector {
                 }
                 Err(error) => return Err(error),
             };
-        // cladefs: nor of a cell whose take is mid-way.
-        if pass.is_mirrored_copy() || pass.taking() {
+        // cladefs: nor of a cell whose take is mid-way or that holds an unrecognized direct ref.
+        if pass.is_mirrored_copy() || pass.taking() || pass.unrecognized_ref().is_some() {
             return Ok(DryRun::default());
         }
         // cladefs: a shredded tenant's cell the survey read as deleted, as a pass deletes it
@@ -1528,31 +1566,39 @@ impl Remembered {
         let mut live = Live::default();
         let mut reapable_reader_pins = BTreeSet::new();
         let mut saw_new_ref = false;
+        let mut unrecognized_ref = None;
         let read = self.read(bucket, &checkpoints, cell, &mut record, &mut live, writes);
         let read = match read.await {
             // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
             Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
             Ok(()) => {
-                let raw_referenced = match listed_first {
+                let (raw_referenced, unrecognized) = match listed_first {
                     Some(listed) => listed,
                     None => referenced(bucket, cell).await?,
                 };
-                let (referenced, reapable, new_ref) =
-                    active_referenced(bucket, cell, objects, raw_referenced).await?;
-                reapable_reader_pins = reapable;
-                saw_new_ref = new_ref;
-                let by = KeptBy::Referred;
-                let view = record.as_ref().filter(|record| record.of_states());
-                keep_origins(
-                    bucket,
-                    (&checkpoints, view),
-                    &mut live,
-                    &referenced,
-                    by,
-                    Some((cell, &mut self.lost_referred_at)),
-                )
-                .await
-                .map(|()| referenced)
+                if unrecognized.is_some() {
+                    // Fail closed without falsely reporting data loss (`Error::Lost`): skip
+                    // deletes for this pass and re-check on every sweep (board 18894).
+                    unrecognized_ref = unrecognized;
+                    Ok(BTreeSet::new())
+                } else {
+                    let (referenced, reapable, new_ref) =
+                        active_referenced(bucket, cell, objects, raw_referenced).await?;
+                    reapable_reader_pins = reapable;
+                    saw_new_ref = new_ref;
+                    let by = KeptBy::Referred;
+                    let view = record.as_ref().filter(|record| record.of_states());
+                    keep_origins(
+                        bucket,
+                        (&checkpoints, view),
+                        &mut live,
+                        &referenced,
+                        by,
+                        Some((cell, &mut self.lost_referred_at)),
+                    )
+                    .await
+                    .map(|()| referenced)
+                }
             }
             Err(error) => Err(error),
         };
@@ -1567,6 +1613,7 @@ impl Remembered {
             Err(error) => return Err(error),
         };
         drop(checkpoints);
+        let unrecognized_ref = unrecognized_ref.or_else(|| live.unrecognized_ref.take());
         // What a pass listing the cell as it did decides as it did, unless it went by more than the
         // cell: a version of another cell's record, a version's cell's head read for a clone being
         // made, or a host decommissioned tombstone for an unpromoted ephemeral-promotion head
@@ -1584,14 +1631,27 @@ impl Remembered {
             || listed.as_ref().is_some_and(|listed| {
                 referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
             });
-        let settled = early && !live.unsettled && !forking_elsewhere && !new_reference;
+        let settled = early
+            && !live.unsettled
+            && !forking_elsewhere
+            && !new_reference
+            && unrecognized_ref.is_none();
         let listed = match listed {
             Some(listed) => listed,
             None => passed::list(bucket, cell).await?,
         };
-        let Listed { objects, digest, usage, stale, references, referenced_origins: _ } = listed;
+        let Listed {
+            objects,
+            digest,
+            usage,
+            stale,
+            references,
+            unmarked_forks: _,
+            referenced_origins: _,
+        } = listed;
         let recording = Recording { digest: settled.then_some(digest), usage, stale, references };
-        let found = (objects, record, live, referenced, recording, reapable_reader_pins);
+        let found =
+            (objects, record, live, referenced, recording, reapable_reader_pins, unrecognized_ref);
         Ok(Some(Pass::new(cell, found)))
     }
 
@@ -2065,17 +2125,19 @@ async fn has_references(bucket: &impl Bucket, child: CellId) -> Result<bool, Err
 }
 
 /// cladefs: the origins the references under `cell` name, by a delimiter listing: its origins,
-/// none of their children (doc-7, The layout). What a listing shows is an origin's prefix, not a
+/// none of their children (doc-7, The layout), paired with any unrecognized direct entry under
+/// `<C>refs/` (e.g. a newer build's layout). What a listing shows is an origin's prefix, not a
 /// reference, and a clone's reference and its version's own share it, `<C>refs/<at>/`, the clone's
 /// written before the version's is retired; so the prefix holds a key all along, and a listing
 /// reaching it at any time shows it (a listing of the references whole would not: the clone's
 /// behind its cursor, the version's ahead, retired).
-async fn referenced(bucket: &impl Bucket, cell: CellId) -> Result<BTreeSet<(CellId, u64)>, Error> {
+async fn referenced(
+    bucket: &impl Bucket,
+    cell: CellId,
+) -> Result<(BTreeSet<(CellId, u64)>, Option<String>), Error> {
     let listed = crate::refs::list(bucket, cell).await?;
-    if let Some(unrecognized) = listed.unrecognized {
-        return Err(Error::Lost(format!("unrecognized reference entry {unrecognized}")));
-    }
-    Ok(listed.ats.into_iter().map(|at| (cell, at)).collect())
+    let origins = listed.ats.into_iter().map(|at| (cell, at)).collect();
+    Ok((origins, listed.unrecognized))
 }
 
 /// Maximum simulated hold injected under BUGGIFY to widen collector/reader-pin race windows
@@ -2387,12 +2449,23 @@ async fn keep_referred(
             live.satisfied_origins.insert((parent, at));
         }
         Err(Error::Lost(_)) => {
-            let Some(needer) = needing(bucket, (parent, at)).await? else {
-                // `<parent>/refs/<at>/` disappeared since `referenced()` ran: positively verified
-                // no keeper (stationary or migrating) holds this origin.
-                live.unsettled = true;
-                live.satisfied_origins.insert((parent, at));
-                return Ok(());
+            let needer = match needing(bucket, (parent, at)).await? {
+                None => {
+                    // `<parent>/refs/<at>/` disappeared since `referenced()` ran: positively
+                    // verified no keeper (stationary or migrating) holds this origin.
+                    live.unsettled = true;
+                    live.satisfied_origins.insert((parent, at));
+                    return Ok(());
+                }
+                Some(Needer::Unrecognized(entry)) => {
+                    // `<parent>/refs/<at>/` is absent, but `<parent>/refs/` holds an unrecognized
+                    // direct entry: leave the cell untouched for this pass without falsely
+                    // reporting `Error::Lost`.
+                    live.unsettled = true;
+                    live.unrecognized_ref = Some(entry);
+                    return Ok(());
+                }
+                Some(Needer::Prefix(desc)) => desc,
             };
             // Recovered again, after the keeper prefix was confirmed present: a fork checkpoints
             // the state at its version before writing its reference and record
@@ -2406,16 +2479,10 @@ async fn keep_referred(
                     live.satisfied_origins.insert((parent, at));
                 }
                 Err(Error::Lost(lost)) => {
-                    let desc = match needer {
-                        Needer::Prefix(desc) => {
-                            if let Some(slot) = lost_referred_at {
-                                *slot = Some(at);
-                            }
-                            desc
-                        }
-                        Needer::Unrecognized(desc) => desc,
-                    };
-                    return Err(Error::Lost(format!("{lost}, which {desc} lives on")));
+                    if let Some(slot) = lost_referred_at {
+                        *slot = Some(at);
+                    }
+                    return Err(Error::Lost(format!("{lost}, which {needer} lives on")));
                 }
                 Err(error) => return Err(error),
             }
@@ -2435,14 +2502,14 @@ async fn needing(
     (parent, at): (CellId, u64),
 ) -> Result<Option<Needer>, Error> {
     let listed = crate::refs::list(bucket, parent).await?;
-    if let Some(unrecognized) = listed.unrecognized {
-        return Ok(Some(Needer::Unrecognized(format!("unrecognized reference {unrecognized}"))));
-    }
     if listed.ats.contains(&at) {
         return Ok(Some(Needer::Prefix(format!(
             "reference prefix {}",
             layout::origin(parent, at)
         ))));
+    }
+    if let Some(unrecognized) = listed.unrecognized {
+        return Ok(Some(Needer::Unrecognized(unrecognized)));
     }
     Ok(None)
 }
@@ -2562,6 +2629,9 @@ struct Live {
     /// `states_trusted` ([`Remembered::read`]): its extents of their own then stay, by rule
     /// `trusted_cleanup`.
     mid_take: bool,
+    /// Unrecognized direct entry observed under `<C>refs/` during survey (e.g. from a newer
+    /// build); stops deletes for this pass without falsely reporting `Error::Lost`.
+    unrecognized_ref: Option<String>,
 }
 
 /// What deciding what goes needs of a live cell's state, its extents but: its head, as its
@@ -2798,6 +2868,9 @@ struct Pass {
     /// cladefs: expired [`Kind::ReaderPin`] keys from `objects` confirmed stale after `self.read()`
     /// and eligible for deletion in [`Pass::fates`] (board 16957).
     reapable_reader_pins: BTreeSet<String>,
+    /// Unrecognized direct entry under `<C>refs/` observed during survey: leaves the cell
+    /// untouched for this pass without caching a `Passed` digest.
+    unrecognized_ref: Option<String>,
 }
 
 /// cladefs: what a pass records of its listing of its cell, as it ends ([`Passed`]).
@@ -2825,9 +2898,11 @@ impl Pass {
             BTreeSet<(CellId, u64)>,
             Recording,
             BTreeSet<String>,
+            Option<String>,
         ),
     ) -> Self {
-        let (objects, record, live, referenced, recording, reapable_reader_pins) = found;
+        let (objects, record, live, referenced, recording, reapable_reader_pins, unrecognized_ref) =
+            found;
         let Live { cells, touched, named, satisfied_origins, mid_take, .. } = live;
         Self {
             cell,
@@ -2841,7 +2916,13 @@ impl Pass {
             recording,
             mid_take,
             reapable_reader_pins,
+            unrecognized_ref,
         }
+    }
+
+    /// Unrecognized direct entry under `<C>refs/`, if any.
+    fn unrecognized_ref(&self) -> Option<&str> {
+        self.unrecognized_ref.as_deref()
     }
 
     /// cladefs: whether it leaves its cell whole, a take of it mid-way (doc-33, rule
@@ -2937,7 +3018,7 @@ impl Pass {
     /// goes. A cell holding moves, of formats before 28, is refused ([`Error::Format`]).
     #[deny(clippy::wildcard_enum_match_arm)]
     fn fates(&self, now: u64, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
-        if self.is_mirrored_copy() {
+        if self.is_mirrored_copy() || self.unrecognized_ref.is_some() {
             return Ok(Vec::new());
         }
         // Require positive evidence that every active referenced origin was either recovered into
@@ -3041,6 +3122,7 @@ impl Pass {
         self.record.as_ref().is_none_or(|record| record.deleted())
             && self.cells.is_empty()
             && self.referenced.is_empty()
+            && self.unrecognized_ref.is_none()
     }
 
     /// cladefs: whether every reference it listed is one it deletes, stale ([`Listed::stale`]).

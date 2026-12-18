@@ -1394,12 +1394,23 @@ mod handoff {
                     .unwrap();
                 assert!(matches!(mirrored, bucket_cell::mirror::Mirrored::Done { .. }));
                 let eph = layout::ephemeral_reference(parent, origin.at, 42, test_cell(4));
+                let idx = layout::ephemeral_index(42, parent, origin.at, test_cell(4));
                 own.put(&eph, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+                own.put(&idx, bytes::Bytes::new(), PutMode::Create).await.unwrap();
                 lifecycle::decommission(&*own, &BTreeSet::from([1]), 42, 0).await.unwrap();
                 lifecycle::delete(&*bucket, parent, 25, 3).await.unwrap();
+                let before_left = testing::uncollected_copies(&*bucket, &*own, 2).await;
+                assert!(
+                    before_left.iter().any(|s| s.contains(&idx)),
+                    "uncollected_copies must flag stray foreign ephemeral index {idx}: {before_left:?}"
+                );
 
                 Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
                 assert!(!own.0.keys().contains(&eph), "pass 1 did not retire dead ephemeral {eph}");
+                assert!(
+                    !own.0.keys().contains(&idx),
+                    "pass 1 left dead ephemeral index {idx} in own"
+                );
                 Collector::new().collect_copy(&*bucket, &*own, 2, parent).await.unwrap();
                 let marker = layout::mirror(parent, origin.at);
                 assert!(
@@ -1408,6 +1419,11 @@ mod handoff {
                 );
                 let holds = bucket.list(&layout::holds(parent, origin.at, 2)).await.unwrap();
                 assert!(holds.is_empty(), "pass 2 left mirror holds in parent bucket: {holds:?}");
+                let left = testing::uncollected_copies(&*bucket, &*own, 2).await;
+                assert!(
+                    left.is_empty(),
+                    "uncollected_copies after dead ephemeral cleanup: {left:?}"
+                );
             }
 
             // Case 2: lone expired reader pin in `own`.
@@ -1571,6 +1587,182 @@ mod handoff {
             assert_eq!(dry.doomed[0].key, pin_key);
             assert!(inner.0.keys().contains(&pin_key), "dry_run_cell must not delete {pin_key}");
             assert!(inner.0.keys().contains(&segment), "dry_run_cell must not delete {segment}");
+        });
+    }
+
+    // Point 1: parent lost at `at` with an unmarked fork reference of (a) a deleted child (both
+    // sweep orders: child-then-parent and parent-then-child) and (b) a headless/orphan child.
+    // Both must converge to a clean bucket with zero uncollected objects.
+    #[test]
+    fn lost_origin_with_deleted_or_headless_child_fork_ref_heals() {
+        block_on(async {
+            // (a) Deleted child with unmarked fork ref over lost parent origin, in both orders.
+            for parent_first in [false, true] {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                let (_, origin) = image(&inner, parent, &[VERSION]).await;
+                testing::fork_version(&*inner, child, VERSION, origin, 17).await.unwrap();
+                lifecycle::delete(&*inner, child, 20, 1).await.unwrap();
+                lifecycle::delete(&*inner, parent, 21, 2).await.unwrap();
+                // Lose parent's origin state at `origin.at` while leaving a leftover segment.
+                for key in inner.0.keys() {
+                    if matches!(
+                        layout::kind(&key),
+                        layout::Kind::Checkpoint { cell, .. }
+                            | layout::Kind::State { cell, .. }
+                            | layout::Kind::Segment { cell, .. }
+                            if cell == parent
+                    ) {
+                        inner.delete(&key).await.unwrap();
+                    }
+                }
+                let stray_seg = layout::flat::segment(parent, 0, 99);
+                inner
+                    .put(&stray_seg, bytes::Bytes::from_static(&[1]), PutMode::Create)
+                    .await
+                    .unwrap();
+                let ref_key = layout::reference(parent, origin.at, child);
+                assert!(inner.0.keys().contains(&ref_key));
+
+                if parent_first {
+                    // Sweep 1: parent runs first -> Error::Lost once (unmarked fork ref still
+                    // present); child still runs in the same sweep and retires the ref.
+                    let p1 = bucket_cell::collector::collect_cell(&*inner, parent, 81).await;
+                    assert!(
+                        matches!(p1, Err(bucket_cell::Error::Lost(_))),
+                        "expected Error::Lost on parent pass 1 before child retired ref, got {p1:?}"
+                    );
+                    bucket_cell::collector::collect_cell(&*inner, child, 82).await.unwrap();
+                    assert!(!inner.0.keys().contains(&ref_key), "child pass must retire {ref_key}");
+                    // Sweep 2: parent heals and cleans the bucket.
+                    bucket_cell::collector::collect_cell(&*inner, parent, 83).await.unwrap();
+                } else {
+                    // Sweep 1: child first retires ref, then parent succeeds immediately.
+                    bucket_cell::collector::collect_cell(&*inner, child, 81).await.unwrap();
+                    bucket_cell::collector::collect_cell(&*inner, parent, 82).await.unwrap();
+                }
+                assert!(
+                    !inner.0.keys().contains(&stray_seg),
+                    "parent leftover {stray_seg} was not collected (parent_first={parent_first})"
+                );
+                assert!(
+                    bucket_cell::head::get(&*inner, parent).await.unwrap().is_none(),
+                    "deleted parent head remained (parent_first={parent_first})"
+                );
+                assert!(
+                    bucket_cell::head::get(&*inner, child).await.unwrap().is_none(),
+                    "deleted child head remained (parent_first={parent_first})"
+                );
+                let left = testing::uncollected(&*inner).await;
+                assert!(
+                    left.is_empty(),
+                    "bucket not clean after healing (parent_first={parent_first}): {left:?}"
+                );
+            }
+
+            // (b) Orphan unmarked fork ref whose child has NO head at all over lost parent origin:
+            // pass 1 must retire the orphan ref (zero data deleted) so pass 2 cleans the bucket.
+            {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let ghost_child = test_cell(9);
+                let (_, origin) = image(&inner, parent, &[VERSION]).await;
+                lifecycle::delete(&*inner, parent, 21, 2).await.unwrap();
+                for key in inner.0.keys() {
+                    if matches!(
+                        layout::kind(&key),
+                        layout::Kind::Checkpoint { cell, .. }
+                            | layout::Kind::State { cell, .. }
+                            | layout::Kind::Segment { cell, .. }
+                            if cell == parent
+                    ) {
+                        inner.delete(&key).await.unwrap();
+                    }
+                }
+                let stray_seg = layout::flat::segment(parent, 0, 99);
+                inner
+                    .put(&stray_seg, bytes::Bytes::from_static(&[1]), PutMode::Create)
+                    .await
+                    .unwrap();
+                let orphan_ref = layout::reference(parent, origin.at, ghost_child);
+                let format = layout::format_for_storage(inner.ratchet().storage());
+                let bytes = layout::encode(&layout::Reference::of_format(1, format));
+                inner.put(&orphan_ref, bytes::Bytes::from(bytes), PutMode::Create).await.unwrap();
+
+                let p1 = bucket_cell::collector::collect_cell(&*inner, parent, 81).await.expect(
+                    "pass 1 should retire headless orphan fork ref instead of looping in Lost",
+                );
+                assert_eq!(p1.retired, 1);
+                assert_eq!(p1.deleted, 0);
+                assert!(inner.0.keys().contains(&stray_seg), "pass 1 must not delete data");
+                assert!(!inner.0.keys().contains(&orphan_ref), "pass 1 must retire {orphan_ref}");
+
+                bucket_cell::collector::collect_cell(&*inner, parent, 82).await.unwrap();
+                assert!(!inner.0.keys().contains(&stray_seg), "pass 2 must reclaim {stray_seg}");
+                assert!(bucket_cell::head::get(&*inner, parent).await.unwrap().is_none());
+                let left = testing::uncollected(&*inner).await;
+                assert!(left.is_empty(), "bucket not clean after orphan ref healing: {left:?}");
+            }
+        });
+    }
+
+    // Point 3: an unrecognized entry directly under `<C>refs/` (e.g. from a newer build) must
+    // cause the collector to skip deleting anything from that cell cleanly without falsely
+    // reporting `Error::Lost` (data gone) and without caching a stale skip digest.
+    #[test]
+    fn unrecognized_direct_ref_skips_deletes_without_reporting_lost() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let cell = test_cell(1);
+            let (writer, origin) = image(&inner, cell, &[VERSION]).await;
+            writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+            // Add a newer segment + state so the dropped version's checkpoint would be reclaimable.
+            let _ = testing::versioned_by(&writer, Vec::new(), VERSION + 1).await;
+            writer.state_now().await.unwrap();
+            let old_checkpoint = inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                        if segment == origin.at)
+                })
+                .unwrap();
+            let direct_unknown = format!("{}future-keeper", layout::references(cell));
+            inner.put(&direct_unknown, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+
+            // collect_cell skips cleanly (not Error::Lost) and deletes nothing.
+            let report = bucket_cell::collector::collect_cell(&*inner, cell, 81)
+                .await
+                .expect("unrecognized direct ref under refs/ must skip cleanly, not Error::Lost");
+            assert_eq!(report.skipped, 1);
+            assert_eq!(report.deleted, 0);
+            assert!(inner.0.keys().contains(&old_checkpoint), "must keep {old_checkpoint}");
+
+            // dry_run_cell also skips cleanly with zero candidates (not Error::Lost).
+            let dry = Collector::new()
+                .dry_run_cell(&*inner, cell)
+                .await
+                .expect("dry_run_cell must not report Error::Lost on unrecognized direct ref");
+            assert!(dry.doomed.is_empty() && dry.retired.is_empty());
+
+            // explain_cell refuses honestly without reporting Error::Lost.
+            let explained = Collector::new().explain_cell(&*inner, cell, None).await;
+            assert!(
+                matches!(explained, Err(bucket_cell::Error::Read(_))),
+                "explain_cell should fail with Error::Read (not Error::Lost), got {explained:?}"
+            );
+
+            // Once the unrecognized entry is removed, the next pass reclaims (digest was not
+            // cached on the skipped pass).
+            inner.delete(&direct_unknown).await.unwrap();
+            let next = bucket_cell::collector::collect_cell(&*inner, cell, 82).await.unwrap();
+            assert!(next.deleted > 0, "next pass must reclaim after unrecognized ref disappears");
+            assert!(!inner.0.keys().contains(&old_checkpoint));
         });
     }
 }

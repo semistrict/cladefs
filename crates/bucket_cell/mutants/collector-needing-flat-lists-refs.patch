@@ -4,19 +4,19 @@
 # Killer: handoff::needing_preserves_migrating_and_promoting_keeper_on_lost_origin
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -2363,15 +2363,11 @@
+@@ -2492,15 +2492,11 @@
      bucket: &impl Bucket,
      (parent, at): (CellId, u64),
  ) -> Result<Option<Needer>, Error> {
 -    let listed = crate::refs::list(bucket, parent).await?;
--    if let Some(unrecognized) = listed.unrecognized {
--        return Ok(Some(Needer::Unrecognized(format!("unrecognized reference {unrecognized}"))));
--    }
 -    if listed.ats.contains(&at) {
 -        return Ok(Some(Needer::Prefix(format!(
 -            "reference prefix {}",
 -            layout::origin(parent, at)
 -        ))));
+-    }
+-    if let Some(unrecognized) = listed.unrecognized {
+-        return Ok(Some(Needer::Unrecognized(unrecognized)));
 +    let prefix = layout::origin(parent, at);
 +    for meta in bucket::list(bucket, &prefix).await? {
 +        if !matches!(layout::kind(&meta.key), Kind::Retired { .. }) {
