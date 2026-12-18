@@ -53,47 +53,48 @@
 (* A segment's PUT is in flight from its upload until it lands, whenever,  *)
 (* though its writer has gone.                                             *)
 (*                                                                         *)
-(* Hosts run writers. Opening a cell swaps its head to the next epoch and  *)
-(* starts its recovery (the head's checkpoint, or the origin's state),     *)
-(* then reads the segments the head names; then the writer mints from its  *)
-(* epoch's range, and puts its WAL after the cell's end (doc-14, Opening a *)
-(* cell: wal::rebase): the WAL's segments the head names are               *)
-(* acknowledged, and the rest restamped after the head's end, if the       *)
-(* cell's last segment is the last of those, or the cell's last commit the *)
-(* commit the WAL started from; otherwise the WAL diverged, and is         *)
+(* Hosts run writers. Opening a cell claims its taking record to the next  *)
+(* epoch and starts its recovery (the newest state's checkpoint, or the    *)
+(* origin's state), then reads the segments that state names; then the     *)
+(* writer mints from its epoch's range, and puts its WAL after the cell's  *)
+(* end (doc-14, Opening a cell: wal::rebase): the WAL's segments the head  *)
+(* names are acknowledged, and the rest restamped after the head's end, if *)
+(* the cell's last segment is the last of those, or the cell's last commit *)
+(* the commit the WAL started from; otherwise the WAL diverged, and is     *)
 (* dropped, as `cladefsctl take` drops it. A commit is a segment of the    *)
 (* WAL, stamped by the chain; or, spanning segments (TASK-92.41), segments *)
 (* going on with it, a run of it in each, then the one it ends in. Readers *)
-(* hold such runs until that one; writers acknowledge, and so heads name,  *)
+(* hold such runs until that one; writers acknowledge, and so states name, *)
 (* only between commits. An upload creates its extent of its own, then     *)
-(* puts its segment in flight; an acknowledgement swaps the head to name   *)
-(* the WAL's prefix landed; with "unrecorded", its record on the host's    *)
-(* disk, which trims the WAL, may fail after its commits are told uploaded *)
-(* (board 16616): the writer stops, its WAL whole. A host crashes keeping  *)
-(* its WALs, to their last durable commits with "cut" (local recovery      *)
-(* keeping commits whole), or losing them. Placements give hosts fencing   *)
-(* tokens. Cells are deleted by                                            *)
-(* their placements (the head swapped to the final epoch, then the record  *)
-(* marked deleted: lifecycle::delete), and forks of versions failing by    *)
-(* their restores.                                                         *)
+(* puts its segment in flight; an acknowledgement writes a state when      *)
+(* needed and verifies the taking record via GET to count the WAL's prefix *)
+(* landed; with "unrecorded", its record on the host's disk, which trims   *)
+(* the WAL, may fail after its commits are told uploaded (board 16616):    *)
+(* the writer stops, its WAL whole. A host crashes keeping its WALs, to    *)
+(* their last durable commits with "cut" (local recovery keeping commits   *)
+(* whole), or losing them. Placements give hosts fencing tokens. Cells are *)
+(* deleted by their placements (the taking record updated to the final     *)
+(* epoch, then marked deleted: lifecycle::delete), and forks of versions   *)
+(* failing by their restores.                                              *)
 (*                                                                         *)
 (* Versions (TASK-476, doc-18): a version is a name for a cell's state as  *)
-(* of a segment its head names, read-only, kept while the head names it,   *)
+(* of a segment its head names, read-only, kept while its states name it,  *)
 (* in the cell's own prefix and of no record. Its commit, of a quiescent   *)
 (* cell, sealing nothing, closes a segment whose footer names it (its ID,  *)
-(* the commit's tag here); the acknowledgement naming the segment names it *)
-(* in the head; its writer drops it by a swap; a deletion's final head     *)
-(* names none. The only fork is a version's (a restore), into a new cell,  *)
-(* its ID an allocator's: the child's record first, saying the fork is     *)
-(* being made, then its reference, then the head naming the version read,  *)
-(* then the record made. Cells' cuts, versions of several cells cut at one *)
-(* moment, are a host's work alone (doc-18): not modelled.                 *)
+(* the commit's tag here); the acknowledgement writes a state naming it    *)
+(* and verifies the taking record via GET; its writer drops it by writing  *)
+(* a state dropping it and verifying via GET; a deletion's final taking    *)
+(* record names none. The only fork is a version's (a restore), into a new *)
+(* cell, its ID an allocator's: the child's record first, saying the fork  *)
+(* is being made, then its reference, then the version read, then the      *)
+(* record made. Cells' cuts, versions of several cells cut at one moment,  *)
+(* are a host's work alone (doc-18): not modelled.                         *)
 (*                                                                         *)
 (* The collector runs passes per cell (TASK-395), each under its cell's    *)
 (* collector lease, at once with other cells' and with writers: the cell's *)
 (* listing, its record, the cell recovered from its head if it lives, its  *)
-(* state at each version the head names kept, its references listed again, *)
-(* each one's origin's state kept, then deletion within the cell; the      *)
+(* state at each version the head names makings, its references listed again, *)
+(* each one's origin's state makings, then deletion within the cell; the      *)
 (* cell's own reference retired once it is deleted and nothing             *)
 (* in it lives, and the cell removed whole once dead (TASK-455). A         *)
 (* reference is under the cell of the version forked, its parent, and      *)
@@ -118,7 +119,7 @@
 (*   counts only once a GET of the record, sent after it returned, finds   *)
 (*   the record the writer's taking: without it, a writer taken over       *)
 (*   acknowledges a segment landing after the taker froze the cell, lost   *)
-(*   (doc-33; TASK-407's head swap before it).                             *)
+(*   (doc-33).                                                             *)
 (* - prefixBeforeGet (NoPrefixBeforeGet): the segments an acknowledgement  *)
 (*   names are fixed as its GET is sent: one landing between the GET and   *)
 (*   its answer, after a take froze the cell, is otherwise told uploaded.  *)
@@ -200,7 +201,7 @@
 (* - referencesHeld (NoReferencesHeld): a reference is retired, by the     *)
 (*   pass of its child's cell, only once that cell is dead, its record     *)
 (*   deleted and no reference of its own: the forks of its versions        *)
-(*   inherit what it did, kept by its reference.                           *)
+(*   inherit what it did, makings by its reference.                           *)
 (* - referencesRelisted (NoReferencesRelisted): a pass lists its cell's    *)
 (*   references after the states: listed with the candidates, it misses a  *)
 (*   fork's of a version a checkpoint dropped since.                       *)
@@ -216,7 +217,7 @@
 (*   between leaves a reference no record names, which no pass retires     *)
 (*   (ReferencesNamed).                                                    *)
 (* - retirementsMarked (NoRetirementsMarked): a reference retired is       *)
-(*   marked, a mark kept for good under its parent's cell beside it,       *)
+(*   marked, a mark makings for good under its parent's cell beside it,       *)
 (*   before it is deleted; a pass deletes the references of its cell it    *)
 (*   lists marked. The restore of a fork never made, slow, may write it    *)
 (*   after its retirement (TASK-395.14), which its child's cell's passes,  *)
@@ -268,19 +269,20 @@
 (* - doc-14 put the WAL after the cell by segments: WAL segments whose     *)
 (*   footers recovery read were acknowledged. Here by commits, as doc-7's  *)
 (*   recovery on the same host was.                                        *)
-(* - doc-27 (Wave 2), as the code does since FORMAT 29: an acknowledgement *)
-(*   names a checkpoint landed, a checkpoint swapping on its own only with *)
-(*   nothing to acknowledge after it; writers relocate, the collector      *)
-(*   compacts nothing and keeps no moves, and the head is one object.      *)
+(* - doc-27 / doc-33: an acknowledgement writes a state naming a           *)
+(*   checkpoint landed (or a state of its own when nothing else is to be   *)
+(*   acknowledged), verified via GET of the taking record; writers         *)
+(*   relocate, the collector compacts nothing and keeps no moves, and the  *)
+(*   taking record is one object.                                          *)
 (*                                                                         *)
 (* Steps are what the code does between two requests, or merged: a         *)
-(* writer's taking swaps the head, the one object saying whether its cell  *)
-(* lives (TASK-515), in one step; it reads the head's checkpoint then, and *)
-(* the segments the head names in a step after. The collector's recoveries *)
-(* read the bucket at once. A checkpoint's PUT lands in a step of its own, *)
-(* while its writer's session lasts, and the head names it in another: a   *)
-(* swap of its own, or the acknowledgement after it. A relocation is a     *)
-(* commit, made, uploaded and acknowledged as any. Passes overlap if       *)
+(* writer's taking claims the taking record, the one object saying whether *)
+(* its cell lives (TASK-515), in one step; it reads the checkpoint then,   *)
+(* and the segments in a step after. The collector's recoveries read the   *)
+(* bucket at once. A checkpoint's PUT lands in a step of its own, while    *)
+(* its writer's session lasts, and a state names it in another. A          *)
+(* relocation is a commit, made, uploaded and acknowledged as any. Passes  *)
+(* overlap if                                                              *)
 (* "overlap" is in                                                         *)
 (* Can, of any cells, a later one of a cell taking its collector lease;    *)
 (* MaxPasses bounds them all. A pass lists its cell; reads its head,       *)
@@ -294,7 +296,7 @@
 (* An acknowledgement's GET and its answer are one step but with "ackSplit" *)
 (* in Can, and a state lands and counts as it is written but with          *)
 (* "lateStates": the models naming them check what lands between (states   *)
-(* and segments of writers taken over), the others are kept to a size TLC  *)
+(* and segments of writers taken over), the others are makings to a size TLC  *)
 (* exhausts (doc-33's steps multiply interleavings: BucketCompaction ran   *)
 (* past 20M states unbounded).                                             *)
 (*                                                                         *)
@@ -333,7 +335,7 @@ AllRules == {"headSwap", "swapsInPlace", "epochKeys", "collectorEpochs", "epochS
              "versionsKept", "versionsCarried", "versionsAcked",
              "prefixBeforeGet", "statesTrusted", "collectorReread", "contiguousPrefix",
              "droppedNamed", "collectorToStateEnd", "recordBeforeUpload", "stateBeforeAck",
-             "walAcksAfterState", "rereadAfterListing"}
+             "walAcksAfterState", "rereadAfterListing", "makingsKept"}
 
 AllCan == {"commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
@@ -386,6 +388,8 @@ VARIABLES
     wal,        \* wal[h][b]: h's WAL of b, a sequence of [s, o]: kept by a crash, or lost
     tok,        \* tok[h][b]: the fencing token of h's placement of b
     proc,       \* proc[h]: h's deletion or restore, or None
+    makings,    \* makings[h]: the making records h's disk keeps (makingsKept, board 18522), [b, rec]:
+                \* of the cells made on h whose records their makings have not created yet
     \* The collector.
     gc,         \* gc[i]: pass i, of the cell gc[i].cell, whose collector lease epoch is i: a cell's
                 \* collector lease is its last pass's
@@ -409,7 +413,7 @@ VARIABLES
 
 stateVars == <<states, sinflight>>
 bucketVars == <<seg, own, ckpt, head, stateVars, inflight, refs, marked, retired, written, gone>>
-hostVars == <<ses, wal, tok, proc>>
+hostVars == <<ses, wal, tok, proc, makings>>
 truthVars == <<seen, commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken, placed,
               errors>>
 countVars == <<gen, takes, passes, places, crashes, mints>>
@@ -758,7 +762,7 @@ ClaimAs(h, b, rec) ==
     /\ taken' = [taken EXCEPT ![b] = IF tok[h][b] > @ THEN tok[h][b] ELSE @]
     /\ gen' = gen + 1
     /\ takes' = takes + 1
-    /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone, wal,
+    /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone, wal, makings,
                    tok, proc, gc>>
     /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, makers, relocated, doomed, placed, errors>>
     /\ UNCHANGED <<passes, places, crashes, mints>>
@@ -768,6 +772,8 @@ ClaimAs(h, b, rec) ==
 \* stopped.
 Claimable(h, b, rec) ==
     /\ IF ses[h][b] = None THEN TRUE ELSE ses[h][b].pc = "stopped"
+    \* A making h kept, resumed first: its opening waits for it (board 18522).
+    /\ \A k \in makings[h] : k.b # b
     /\ rec # None /\ ~Deleted(rec) /\ rec.kind \in {"root", "fork"}
     /\ R("tokens") => rec.token <= tok[h][b]
 
@@ -780,7 +786,7 @@ ClaimRead(h, b) ==
     /\ ses' = [ses EXCEPT ![h][b] = [pc |-> "claiming", rec |-> head[b], gen |-> 0,
                                      ckptPut |-> None, sput |-> None, get |-> None,
                                      unmade |-> FALSE, lazy |-> FALSE]]
-    /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
+    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, truthVars, countVars>>
 
 \* Its write, conditional on the record it read (swapsInPlace): the record changed since, it stops.
 \* Without the rule, a create-only key per version of the record, which a create finds free once the
@@ -791,7 +797,7 @@ ClaimWrite(h, b) ==
     /\ IF head[b] = s.rec \/ (~R("swapsInPlace") /\ head[b] = None)
        THEN ClaimAs(h, b, s.rec)
        ELSE /\ Stopped(h, b)
-            /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
+            /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, truthVars, countVars>>
 
 \* A writer of b on h open before b's record is in the bucket (doc-33, cells made off the bucket
 \* path): epoch 1, the holder g, of h's placement's token, from the state st (Fresh, or a fork's
@@ -806,15 +812,20 @@ LocalSession(h, b, origin, st, g, rec, unmade) ==
 
 \* h makes the cell c on its own, at the Ordered level (doc-33): c's ID its allocator's, no cell's
 \* nor a removed one's; its writer open at once, holding the taking its record will say, the call
-\* answered, the record to be created later, in its final form (made, claimed: `opened` 1).
+\* answered, the record to be created later, in its final form (made, claimed: `opened` 1). With
+\* makingsKept, its making kept on h's disk before the call is answered (its making record, board
+\* 18522), which a crash of h's process keeps.
 MakeLocal(h, c) ==
     /\ "makeLocal" \in Can /\ takes < MaxTakes
     /\ c # Root /\ head[c] = None /\ c \notin gone /\ makers[c] = {}
     /\ \A h2 \in Hosts : ses[h2][c] = None /\ IF proc[h2] = None THEN TRUE ELSE proc[h2].b # c
+    /\ \A h2 \in Hosts : \A k \in makings[h2] : k.b # c
     /\ LET g == gen + 1
            r == [Record("root", <<>>, <<"made", c, h>>, 0)
                    EXCEPT !.epoch = 1, !.token = tok[h][c], !.holder = g, !.opened = 1]
-       IN ses' = [ses EXCEPT ![h][c] = LocalSession(h, c, <<>>, Fresh, g, r, TRUE)]
+       IN /\ ses' = [ses EXCEPT ![h][c] = LocalSession(h, c, <<>>, Fresh, g, r, TRUE)]
+          /\ makings' = IF R("makingsKept") THEN [makings EXCEPT ![h] = @ \cup {[b |-> c, rec |-> r]}]
+                     ELSE makings
     /\ makers' = [makers EXCEPT ![c] = @ \cup {<<"made", c, h>>}]
     /\ taken' = [taken EXCEPT ![c] = IF tok[h][c] > @ THEN tok[h][c] ELSE @]
     /\ seen' = seen \cup {"localMade"}
@@ -823,7 +834,8 @@ MakeLocal(h, c) ==
     /\ UNCHANGED <<commits, nextTag, acked, minted, twice, doomed, relocated, placed, errors>>
 
 \* The background create of a cell made on h alone: its record, in its final form, at a key no
-\* other cell's (create-if-absent). Found there, or the ID removed, the writer stops.
+\* other cell's (create-if-absent). Found there, or the ID removed, the writer stops. Its making
+\* ended either way, its making record removed.
 CreateRecord(h, b) ==
     LET s == ses[h][b] IN
     /\ s # None /\ s.pc = "ready" /\ s.unmade
@@ -831,8 +843,26 @@ CreateRecord(h, b) ==
        THEN /\ head' = [head EXCEPT ![b] = s.rec]
             /\ ses' = [ses EXCEPT ![h][b].unmade = FALSE]
        ELSE Stopped(h, b) /\ UNCHANGED head
+    /\ makings' = [makings EXCEPT ![h] = {k \in @ : k.b # b}]
     /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone, wal,
                    tok, proc, gc, truthVars, countVars>>
+
+\* A making h's disk kept (makingsKept, board 18522), its process gone since, resumed as h boots
+\* again: the record of the cell made on h created, in the form it was planned in, unless one is
+\* there, or the ID removed, which ends it without; its making record removed. Its next writer
+\* there takes it as any (Claim), its WAL recovered on.
+ResumeMaking(h, b) ==
+    /\ \E k \in makings[h] :
+         /\ k.b = b /\ ses[h][b] = None
+         /\ IF head[b] = None /\ b \notin gone
+            THEN head' = [head EXCEPT ![b] = k.rec]
+            ELSE UNCHANGED head
+         /\ makings' = [makings EXCEPT ![h] = @ \ {k}]
+    /\ seen' = seen \cup {"makingResumed"}
+    /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, refs, marked, retired, written, gone, ses,
+                   wal, tok, proc, gc, countVars>>
+    /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken, placed,
+                   errors>>
 
 \* The take freezes where F ends, once, in one read of the bucket (its GETs and LISTs one after
 \* another are this read: a write landing between them is one landing after): F's newest state,
@@ -858,7 +888,7 @@ Freeze(h, b) ==
                                       !.dropped = dropped], b)]
        /\ seen' = IF \E q \in Seqs : q >= end /\ SegAt(b, q, F) THEN seen \cup {"pastEndWalked"}
                   ELSE seen
-       /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, countVars>>
+       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
                       placed, errors>>
 
@@ -907,12 +937,13 @@ Opened(h, b, s) ==
     \* acknowledgement's GET, or by its first state's.
     IN IF (R("epochSequences") /\ ~s.lazy /\ ~Taking(s, b)) \/ s.seq + Len(new) > Segs
        THEN /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.pc = "stopped"]]
-            /\ UNCHANGED <<wal, acked, errors>>
+            /\ UNCHANGED <<wal, makings, acked, errors>>
        ELSE IF ApplyAll(s.st, b, new).begun # None
        THEN /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.pc = "stopped"]]
             /\ errors' = errors \cup {"a store's log ends inside a commit"}
-            /\ UNCHANGED <<wal, acked>>
+            /\ UNCHANGED <<wal, makings, acked>>
        ELSE /\ wal' = [wal EXCEPT ![h][b] = new]
+            /\ UNCHANGED makings
             /\ acked' = [acked EXCEPT ![b] = @ \cup CommitsOf(A)]
             /\ ses' = [ses EXCEPT ![h][b] =
                          [s EXCEPT !.pc = "ready",
@@ -940,12 +971,12 @@ RecoverRead(h, b) ==
         r == FollowChain(b, s.st, s.at, s.end, s.chain, {})
         s1 == [s EXCEPT !.st = r.st, !.seq = s.end]
     IN /\ s # None /\ s.pc = "read"
-       /\ IF ~r.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, acked, errors>>
+       /\ IF ~r.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, makings, acked, errors>>
           ELSE IF s.from = 0 THEN Opened(h, b, s1)
           ELSE IF "openLazy" \in Can /\ (wal[h][b] = <<>> \/ ~R("walAcksAfterState"))
           THEN Opened(h, b, [s1 EXCEPT !.lazy = TRUE])
           ELSE /\ ses' = [ses EXCEPT ![h][b] = [s1 EXCEPT !.pc = "state"]]
-               /\ UNCHANGED <<wal, acked, errors>>
+               /\ UNCHANGED <<wal, makings, acked, errors>>
        /\ UNCHANGED <<bucketVars, tok, proc, gc, countVars>>
        /\ UNCHANGED <<seen, commits, nextTag, minted, twice, makers, relocated, doomed, taken, placed>>
 
@@ -969,7 +1000,7 @@ OpenState(h, b) ==
           /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.pc = "opening", !.sn = 1,
                                                    !.sput = [n |-> 0, landed |-> ~late, drops |-> {}]]]
     /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
-                   wal, tok, proc, gc, truthVars, countVars>>
+                   wal, makings, tok, proc, gc, truthVars, countVars>>
 
 \* The take's open, once its first state landed: a GET of the record finds it its claim still
 \* (doc-33, no open swap: the state landed is the open, readers taking the newest epoch with a
@@ -977,7 +1008,7 @@ OpenState(h, b) ==
 OpenGet(h, b) ==
     LET s == ses[h][b] IN
     /\ s # None /\ s.pc = "opening" /\ s.sput.landed
-    /\ IF ~Taking(s, b) THEN /\ Stopped(h, b) /\ UNCHANGED <<wal, acked, errors>>
+    /\ IF ~Taking(s, b) THEN /\ Stopped(h, b) /\ UNCHANGED <<wal, makings, acked, errors>>
                              /\ seen' = seen \cup {"openRefused"}
        \* A host back with a WAL of the cell opening eagerly (walAcksAfterState), its open about
        \* to acknowledge and trim a WAL commit the cell holds: ReachesEagerReturn.
@@ -1007,7 +1038,7 @@ LazyState(h, b) ==
        /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.sn = 1, !.pdrops = {}, !.dirty = FALSE,
                                                 !.sput = [n |-> 0, landed |-> ~late, drops |-> s.pdrops]]]
        /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
-                      wal, tok, proc, gc, truthVars, countVars>>
+                      wal, makings, tok, proc, gc, truthVars, countVars>>
 
 \* Whether the writer whose session is s may send an acknowledgement's GET: a lazy open's first
 \* state landed first (stateBeforeAck), so that the GET counts it with the prefix. Without the rule,
@@ -1027,7 +1058,7 @@ Mint(h, b) ==
        /\ minted' = minted \cup {x}
        /\ ses' = [ses EXCEPT ![h][b].open = @ \cup {x}, ![h][b].next = <<@[1], @[2] + 1>>]
        /\ mints' = mints + 1
-       /\ UNCHANGED <<bucketVars, wal, tok, proc, gc>>
+       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc>>
        /\ UNCHANGED <<seen, commits, nextTag, acked, makers, relocated, doomed, taken, placed, errors>>
        /\ UNCHANGED <<gen, takes, passes, places, crashes>>
 
@@ -1099,6 +1130,7 @@ Commit(h, b) ==
             IN /\ s.seq + n < Segs
                /\ wal' = [wal EXCEPT ![h][b] = before \o [i \in 1..n |-> part(i)]
                                                  \o <<[s |-> s.seq + n, o |-> o]>>]
+               /\ UNCHANGED makings
                /\ ses' = [ses EXCEPT ![h][b] =
                             [s EXCEPT !.seq = @ + n + 1, !.open = @ \ ({op.x} \cup xs),
                                       !.vers = @ \cup early, !.dirty = @ \/ early # {}]]
@@ -1130,7 +1162,7 @@ Upload(h, b) ==
        /\ inflight' = inflight \cup {[h |-> h, b |-> b, g |-> s.gen, s |-> w.s, o |-> w.o]}
        /\ ses' = [ses EXCEPT ![h][b].up = @ \cup {w.s}]
        /\ seen' = IF s.lazy /\ s.sput = None THEN seen \cup {"uploadBeforeState"} ELSE seen
-       /\ UNCHANGED <<seg, ckpt, head, stateVars, refs, marked, retired, written, gone, wal, tok,
+       /\ UNCHANGED <<seg, ckpt, head, stateVars, refs, marked, retired, written, gone, wal, makings, tok,
                       proc, gc, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
                       placed, errors>>
@@ -1147,7 +1179,7 @@ Land(m) ==
        /\ seg' = [seg EXCEPT ![m.b][m.s][k[4]] = m.o]
        /\ written' = written \cup {<<k, m.o>>}
        /\ ses' = IF mine THEN [ses EXCEPT ![m.h][m.b].done = @ \cup {m.s}] ELSE ses
-       /\ UNCHANGED <<own, ckpt, head, stateVars, refs, marked, retired, gone, wal, tok, proc, gc,
+       /\ UNCHANGED <<own, ckpt, head, stateVars, refs, marked, retired, gone, wal, makings, tok, proc, gc,
                       truthVars, countVars>>
 
 \* The WAL's prefix an acknowledgement would name now: landed, one segment after another from its
@@ -1169,7 +1201,7 @@ AckGet(h, b) ==
     /\ Ready(h, b) /\ s.get = None /\ AckPrefix(h, b) > 0 /\ MayAck(s)
     /\ ses' = [ses EXCEPT ![h][b].get = [n |-> AckPrefix(h, b), ok |-> Counts(s, b),
                                          first |-> CountsFirst(s)]]
-    /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
+    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, truthVars, countVars>>
 
 \* Its answer: the record the writer's taking, the prefix acknowledged, its commits told uploaded,
 \* the versions its segments cut its (versionsAcked), for its next state to name; else the writer
@@ -1197,13 +1229,14 @@ AckApplyWith(h, b, g) ==
                         !.lazy = @ /\ ~first,
                         !.sput = IF first THEN None ELSE @]
     IN /\ Ready(h, b)
-       /\ IF ~g.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, acked>>
+       /\ IF ~g.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, makings, acked>>
           ELSE /\ \E recorded \in IF "unrecorded" \in Can THEN BOOLEAN ELSE {TRUE} :
                     IF recorded
                     THEN /\ wal' = [wal EXCEPT ![h][b] = SubSeq(ws, n + 1, Len(ws))]
+                         /\ UNCHANGED makings
                          /\ ses' = [ses EXCEPT ![h][b] = s2]
                     ELSE /\ ses' = [ses EXCEPT ![h][b] = [s2 EXCEPT !.pc = "stopped"]]
-                         /\ UNCHANGED wal
+                         /\ UNCHANGED <<wal, makings>>
                /\ acked' = [acked EXCEPT ![b] = @ \cup CommitsOf(P)]
                \* A lazy first state counted with it: the drops it names told done.
                /\ commits' = IF first
@@ -1244,7 +1277,7 @@ DropVersion(h, b) ==
                                                    !.pdrops = @ \cup {v.id}, !.dirty = TRUE]]
          /\ commits' = [commits EXCEPT ![v.id].asked = TRUE]
          /\ seen' = IF v \in pending THEN seen \cup {"droppedPastEnd"} ELSE seen
-    /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, countVars>>
+    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, countVars>>
     /\ UNCHANGED <<nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed, errors>>
 
 \* A checkpoint as of the last segment acknowledged: its PUT made.
@@ -1254,7 +1287,7 @@ Checkpoint(h, b) ==
     IN /\ "checkpoint" \in Can /\ Ready(h, b) /\ q >= 0 /\ q > s.ckptThrough /\ s.ckptPut = None
        /\ ses' = [ses EXCEPT ![h][b].ckptThrough = q,
                              ![h][b].ckptPut = [q |-> q, st |-> s.st, landed |-> FALSE]]
-       /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, truthVars, countVars>>
+       /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, truthVars, countVars>>
 
 \* The checkpoint's PUT lands, at its writer's key, whenever while its writer's session lasts,
 \* though it stopped.
@@ -1265,7 +1298,7 @@ CheckpointLand(h, b) ==
        /\ ckpt' = [ckpt EXCEPT ![b][s.ckptPut.q][k[4]] = s.ckptPut.st]
        /\ written' = written \cup {<<k, s.ckptPut.st>>}
        /\ ses' = [ses EXCEPT ![h][b].ckptPut.landed = TRUE]
-       /\ UNCHANGED <<seg, own, head, stateVars, inflight, refs, marked, retired, gone, wal, tok,
+       /\ UNCHANGED <<seg, own, head, stateVars, inflight, refs, marked, retired, gone, wal, makings, tok,
                       proc, gc, truthVars, countVars>>
 
 \* The writer's next state, built on what it holds (each on the one before, one at a time): its PUT
@@ -1301,7 +1334,7 @@ WriteState(h, b) ==
              /\ UNCHANGED <<seen, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
                             placed, errors>>
        /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
-                      wal, tok, proc, gc, countVars>>
+                      wal, makings, tok, proc, gc, countVars>>
 
 \* A state's PUT lands, whenever, though its writer has gone: at its key, its writer's alone; its
 \* writer, if it still is, told.
@@ -1316,7 +1349,7 @@ StateLand(m) ==
                   THEN seen \cup {"lateState"} \cup (IF m.o.n = 0 /\ "openLazy" \in Can
                                                     THEN {"lazyLateState"} ELSE {})
                   ELSE seen
-       /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone, wal, tok, proc,
+       /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone, wal, makings, tok, proc,
                       gc, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
                       placed, errors>>
@@ -1331,13 +1364,13 @@ StateCount(h, b) ==
             /\ commits' = [t \in DOMAIN commits |->
                              IF t \in s.sput.drops THEN [commits[t] EXCEPT !.dropped = TRUE]
                              ELSE commits[t]]
-    /\ UNCHANGED <<bucketVars, wal, tok, proc, gc, countVars>>
+    /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, countVars>>
     /\ UNCHANGED <<seen, nextTag, acked, minted, twice, makers, relocated, doomed, taken, placed, errors>>
 
 WriterNext ==
     \/ \E h \in Hosts, b \in Cells :
           \/ Claim(h, b) \/ ClaimRead(h, b) \/ ClaimWrite(h, b) \/ Freeze(h, b)
-          \/ MakeLocal(h, b) \/ CreateRecord(h, b) \/ RecoverRead(h, b) \/ OpenState(h, b) \/ OpenGet(h, b)
+          \/ MakeLocal(h, b) \/ CreateRecord(h, b) \/ ResumeMaking(h, b) \/ RecoverRead(h, b) \/ OpenState(h, b) \/ OpenGet(h, b)
           \/ LazyState(h, b)
           \/ Mint(h, b) \/ Commit(h, b) \/ Upload(h, b) \/ AckGet(h, b) \/ AckApply(h, b) \/ AckNow(h, b)
           \/ Checkpoint(h, b) \/ CheckpointLand(h, b) \/ WriteState(h, b) \/ StateCount(h, b)
@@ -1366,8 +1399,15 @@ Cuts(h, b) ==
        THEN {k \in lo..Len(ws) : whole(k) \/ ~R("wholeCommitsKept")}
        ELSE {Len(ws)}
 
+\* Whether q, a host's work, is a local fork's protocol (doc-33), or its giving up of its child,
+\* which its host's disk keeps with makingsKept (board 18522): a restore its child's writer opened
+\* before, q.lg its holder.
+LocalMaking(q) == q # None /\ "lg" \in DOMAIN q /\ q.lg > 0
+
 \* A host crashes: its writers and its other work stop; its WALs stay, or the disk is lost; with
-\* "cut", each to its last durable commit.
+\* "cut", each to its last durable commit. With makingsKept (board 18522), the makings its disk
+\* keeps stay with it: the records of cells made on it, and a local fork's protocol, which its
+\* next boot goes on with.
 Crash(h) ==
     /\ "crash" \in Can /\ crashes < MaxCrashes
     /\ \E lose \in IF "disk" \in Can THEN {FALSE, TRUE} ELSE {FALSE},
@@ -1375,8 +1415,14 @@ Crash(h) ==
           /\ \A b \in Cells : cut[b] \in Cuts(h, b)
           /\ wal' = [wal EXCEPT ![h] = [b \in Cells |-> IF lose THEN <<>>
                                                         ELSE SubSeq(@[b], 1, cut[b])]]
+          /\ makings' = [makings EXCEPT ![h] = IF lose THEN {} ELSE @]
+          \* A local fork's protocol restarted from its first step, as its making record keeps
+          \* its plan alone: each step finds what it did before and goes on from it.
+          /\ proc' = [proc EXCEPT ![h] =
+                         IF lose \/ ~R("makingsKept") \/ ~LocalMaking(@) THEN None
+                         ELSE IF @.op = "restore" THEN [@ EXCEPT !.pc = "record"]
+                         ELSE @]
     /\ ses' = [ses EXCEPT ![h] = [b \in Cells |-> None]]
-    /\ proc' = [proc EXCEPT ![h] = None]
     /\ crashes' = crashes + 1
     /\ UNCHANGED <<bucketVars, tok, gc, truthVars, gen, takes, passes, places, mints>>
 
@@ -1386,7 +1432,7 @@ Place(h, b) ==
     /\ tok' = [tok EXCEPT ![h][b] = placed[b] + 1]
     /\ placed' = [placed EXCEPT ![b] = @ + 1]
     /\ places' = places + 1
-    /\ UNCHANGED <<bucketVars, ses, wal, proc, gc, gen, takes, passes, crashes, mints>>
+    /\ UNCHANGED <<bucketVars, ses, wal, makings, proc, gc, gen, takes, passes, crashes, mints>>
     /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, makers, relocated, doomed, taken, errors>>
 
 -----------------------------------------------------------------------------
@@ -1402,7 +1448,7 @@ StartDelete(h, b) ==
     /\ proc' = [proc EXCEPT ![h] = [op |-> "delete", b |-> b, pc |-> "end", o |-> <<>>,
                                     tk |-> tok[h][b], og |-> <<>>, bs |-> 0, v |-> <<>>]]
     /\ doomed' = IF tok[h][b] >= taken[b] THEN doomed \cup {head[b].maker} ELSE doomed
-    /\ UNCHANGED <<bucketVars, ses, wal, tok, gc, countVars>>
+    /\ UNCHANGED <<bucketVars, ses, wal, makings, tok, gc, countVars>>
     /\ UNCHANGED <<seen, commits, nextTag, acked, minted, twice, makers, relocated, taken, placed, errors>>
 
 \* The reference of the fork of a version, the restore q, to its child: under the cell of the
@@ -1419,7 +1465,9 @@ Forking(q) == [Record(IF R("forksPending") THEN "forking" ELSE "fork", q.og, q.o
 
 \* The restore q, to its child, begun on h: first the child's record, saying it is being made
 \* (forksPending), then its reference (forksRecordFirst), before it reads the head naming the
-\* version (forksReferFirst); without forksRecordFirst, the reference first.
+\* version (forksReferFirst); without forksRecordFirst, the reference first. A fork made on its
+\* host first ("localFork") creates its child's record in a step of its own ("record"), its call
+\* answered before (board 18522).
 Restoring(h, q) ==
     LET refers == R("forksReferFirst") /\ ForkRefs(q) # {}
         first == refers /\ ~R("forksRecordFirst")
@@ -1427,6 +1475,9 @@ Restoring(h, q) ==
              /\ refs' = refs \cup ForkRefs(q)
              /\ proc' = [proc EXCEPT ![h] = [q EXCEPT !.pc = "fork"]]
              /\ UNCHANGED head
+          ELSE IF q.lg > 0 THEN
+             /\ proc' = [proc EXCEPT ![h] = [q EXCEPT !.pc = "record"]]
+             /\ UNCHANGED <<head, refs>>
           ELSE
              /\ head' = [head EXCEPT ![q.b] = Forking(q)]
              /\ proc' = [proc EXCEPT ![h] = [q EXCEPT !.pc = IF refers THEN "refer" ELSE "check"]]
@@ -1442,7 +1493,7 @@ Restoring(h, q) ==
                /\ seen' = seen \cup {"localFork"}
                /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated,
                               placed, errors, passes, places, crashes, mints>>
-       /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, wal,
+       /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, wal, makings,
                       tok, gc>>
 
 \* A restore of a version of b to c (TASK-476): of b at the version's segment, its base the
@@ -1480,13 +1531,29 @@ ProcStep(h) ==
         failed == q.op = "restore" /\ q.pc = "check" /\ R("forksCheck") /\ VersionGone(q.v)
     IN /\ q # None
        /\ CASE q.op = "delete" /\ q.pc = "end" ->
-                 \* Its head swapped to the final epoch, in one swap, unless a later placement took
-                 \* the cell (deleteTokens). No writer swaps it after: the head is the fence.
+                 \* Its taking record updated to the final epoch in one CAS, unless a later placement
+                 \* took the cell (deleteTokens). No writer claims it after: the record is the fence.
                  /\ IF head[b] # None /\ ~Deleted(head[b]) /\ R("deleteTokens")
                        /\ head[b].token > q.tk
                     THEN UNCHANGED head
                     ELSE Ended(h, b)
                  /\ Done(h)
+                 /\ UNCHANGED <<refs, makers, relocated>>
+            [] q.op = "restore" /\ q.pc = "record" ->
+                 \* A local fork's child's record, being made, created by its protocol after its
+                 \* writer opened (doc-33); found there its own, as a protocol a crash restarted
+                 \* finds what it created before (makingsKept), gone on from, being made still, or
+                 \* done, made; another's, or the ID removed, the protocol ends.
+                 /\ LET next == IF R("forksReferFirst") /\ ForkRefs(q) # {} THEN "refer"
+                                ELSE "check"
+                    IN IF head[b] = None /\ b \notin gone
+                       THEN /\ head' = [head EXCEPT ![b] = Forking(q)]
+                            /\ proc' = [proc EXCEPT ![h].pc = next]
+                       ELSE /\ IF head[b] # None /\ ~Deleted(head[b]) /\ head[b].holder = q.lg
+                                  /\ head[b].kind = "forking"
+                               THEN proc' = [proc EXCEPT ![h].pc = next]
+                               ELSE Done(h)
+                            /\ UNCHANGED head
                  /\ UNCHANGED <<refs, makers, relocated>>
             [] q.op = "restore" /\ q.pc = "refer" ->
                  \* Its reference, its head made (forksRecordFirst), before the version's read.
@@ -1518,7 +1585,7 @@ ProcStep(h) ==
                  /\ Done(h)
        /\ doomed' = IF failed THEN doomed \cup {q.o} ELSE doomed
        /\ seen' = IF failed /\ q.lg > 0 THEN seen \cup {"localForkFailed"} ELSE seen
-       /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, ses, wal,
+       /\ UNCHANGED <<seg, own, ckpt, stateVars, inflight, marked, retired, written, gone, ses, wal, makings,
                       tok, gc, countVars>>
        /\ UNCHANGED <<commits, nextTag, acked, minted, twice, relocated, taken, placed, errors>>
 
@@ -1803,6 +1870,7 @@ Init ==
     /\ wal = [h \in Hosts |-> [b \in Cells |-> <<>>]]
     /\ tok = [h \in Hosts |-> [b \in Cells |-> 0]]
     /\ proc = [h \in Hosts |-> None]
+    /\ makings = [h \in Hosts |-> {}]
     /\ gc = [i \in 1..MaxPasses |-> GcIdle]
     /\ commits = [t \in 1..MaxCommits |-> [cell |-> 0, parent |-> 0, seals |-> {}, free |-> None,
                                            ver |-> FALSE, asked |-> FALSE, dropped |-> FALSE]]
@@ -1894,8 +1962,27 @@ NoAckedLost ==
           (Ready(h, b) /\ Taking(ses[h][b], b)) =>
               acked[b] \subseteq Anc(View(h, b).tip)
 
+\* A cell made on its host, told made, its record not created yet, is lost with its host's disk
+\* alone (board 18522): its writer is open, or the host's disk keeps its making; and a local fork's
+\* record left being made has its protocol under way on some host, which ends it, made or given up.
+MakingsKept ==
+    "disk" \notin Can =>
+        \* A cell some writer took (a cell made on its host, a local fork's child, its call answered
+        \* at once) and with no record yet.
+        /\ \A c \in Cells :
+              (taken[c] # -1 /\ head[c] = None /\ c \notin gone)
+                  => \E h \in Hosts :
+                        \/ ses[h][c] # None
+                        \/ \E k \in makings[h] : k.b = c
+                        \/ proc[h] # None /\ proc[h].b = c
+        /\ \A c \in Cells :
+              (head[c] # None /\ ~Deleted(head[c]) /\ head[c].kind = "forking"
+                  /\ head[c].holder # 0)
+                  => \E h \in Hosts : proc[h] # None /\ proc[h].b = c
+
 \* Reachability (Reaches*): each rule's guarded case happens, its model expecting the violation.
 NoAckRefused == "ackRefused" \notin seen
+NoMakingResumed == "makingResumed" \notin seen
 NoLandedAfterGet == "landedAfterGet" \notin seen
 NoOpenRefused == "openRefused" \notin seen
 NoLateState == "lateState" \notin seen

@@ -660,6 +660,10 @@ pub(super) async fn boot_embedded_with_vars(
     // tombstone survived a daemon crash before `FINAL` landed in the bucket (board 16430).
     crate::cells::resume_tombstoned_deletions(daemon).await?;
 
+    // cladefs: the makings of cells made here, their heads not made as the daemon's last run
+    // ended, drained, killed or crashed: resumed before it serves (board 18522).
+    crate::cells::resume_makings(daemon).await;
+
     // Prepare the control tenants directory and bind HTTP, VM, and control listeners BEFORE
     // mounting FUSE or spawning any accept loop (review 884 #5194/#5195):
     // - If tenants dir creation or HTTP bind fails, nothing is published or mounted.
@@ -1209,9 +1213,10 @@ async fn settle_home_gates(
 }
 
 /// `[bucket] ratchet = "latest"` (board 17383): ratchets the home bucket `home`'s gates to this
-/// build's latest. A pre-ratchet bucket's are written, a bucket not in `metadata.json` moved there;
-/// gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted from what they
-/// wrote (CAS), never lowered. Returns them.
+/// build's latest. An empty bucket's gates are written, a supported `formats`-only bucket moved to
+/// `metadata.json`; gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted
+/// from what they wrote (CAS), never lowered. Refuses pre-ratchet or storage < 6 buckets. Returns
+/// them.
 async fn ratchet_to_latest(
     home: &bucket_cell::object_bucket::ObjectBucket,
 ) -> anyhow::Result<formats::Gates> {
