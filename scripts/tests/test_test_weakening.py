@@ -325,13 +325,15 @@ class TestWeakeningTest(GitRepoCase):
         self.assertEqual(self.squash("Truncate's check moved (#1)\n"), (0, ""))
 
     def test_a_squash_brings_only_its_change_since_it_left_its_base(self):
-        """What its base gained since, a weakening of main's, is no part of it."""
+        """What its base gained since, a check of main's, is no part of it: the request takes
+        nothing away by not having it."""
         self.git("switch", "-q", "-c", "request")
         self.edit("scripts/zloop.sh", "seeds=3000\n", "seeds=4000\n")
         self.commit("more seeds")
         self.git("switch", "-q", "main")
-        self.edit("crates/log/src/tests.rs", "    assert!(log.is_empty());\n", "")
-        main = self.commit("truncates: no check\n\nWeakens-tests: TASK-12")
+        self.edit("crates/log/src/tests.rs", "fn truncates() {\n",
+                  "fn truncates() {\n    assert!(Log::new().is_empty());\n")
+        main = self.commit("truncates: a check more")
         self.assertEqual(self.squash("More seeds (#1)\n", base=main, head="request"), (0, ""))
 
     def test_a_squash_needs_its_message(self):
