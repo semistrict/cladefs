@@ -194,9 +194,10 @@ async fn upload_left(daemon: &Arc<Daemon>, cell: CellId, path: &Path) -> Result<
             adoptable,
         )
         .await),
-        // Its opening cut short by the drain, or by a foreground opening asking for it.
-        Err(_) if *daemon.draining.borrow() => Ok(Upload::Stopped),
-        Err(_) if drain_guard.is_cancelled() => Ok(Upload::Displaced),
+        // Its opening cut short (ECONNABORTED), by the drain or by a foreground opening asking for
+        // it: what cut it short is the answer, not the error.
+        Err(_) if *daemon.draining.borrow() => Ok(Upload::Stopped), // The drain cut it short.
+        Err(_) if drain_guard.is_cancelled() => Ok(Upload::Displaced), // An opening asked first.
         Err(err) => Err(err.errno),
     }
 }
