@@ -110,6 +110,7 @@ const (
 	Cladefsd_StartCellHandover_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/StartCellHandover"
 	Cladefsd_ReceiveCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/ReceiveCellHandover"
 	Cladefsd_AbortCellHandover_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/AbortCellHandover"
+	Cladefsd_FinishVmMigration_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/FinishVmMigration"
 	Cladefsd_FinishHostMigration_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/FinishHostMigration"
 	Cladefsd_EndMemoryPostCopy_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/EndMemoryPostCopy"
 	Cladefsd_DeleteCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
@@ -232,8 +233,11 @@ type CladefsdClient interface {
 	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
 	// Resume the source only on success. Acceptance is irreversible.
 	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
-	// On the source. Success permanently closes admission of memory backends
-	// and revokes all exports together. Retry the identical roster on reply loss.
+	// Confirm one VM's RAM and persistent cells and revoke just its export.
+	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error)
+	// After all source VMs exit, check the completed tickets and permanently
+	// close admission. No destination contact or cell data is needed here.
 	FinishHostMigration(ctx context.Context, in *FinishHostMigrationRequest, opts ...grpc.CallOption) (*FinishHostMigrationResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
@@ -709,6 +713,16 @@ func (c *cladefsdClient) AbortCellHandover(ctx context.Context, in *AbortCellHan
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AbortCellHandoverResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_AbortCellHandover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FinishVmMigrationResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_FinishVmMigration_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1324,8 +1338,11 @@ type CladefsdServer interface {
 	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
 	// Resume the source only on success. Acceptance is irreversible.
 	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
-	// On the source. Success permanently closes admission of memory backends
-	// and revokes all exports together. Retry the identical roster on reply loss.
+	// Confirm one VM's RAM and persistent cells and revoke just its export.
+	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error)
+	// After all source VMs exit, check the completed tickets and permanently
+	// close admission. No destination contact or cell data is needed here.
 	FinishHostMigration(context.Context, *FinishHostMigrationRequest) (*FinishHostMigrationResponse, error)
 	// Revoke source access after completion or before resuming an aborted source.
 	// On abort, stop the target first. Never resume both VMs.
@@ -1694,6 +1711,9 @@ func (UnimplementedCladefsdServer) ReceiveCellHandover(context.Context, *Receive
 }
 func (UnimplementedCladefsdServer) AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AbortCellHandover not implemented")
+}
+func (UnimplementedCladefsdServer) FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FinishVmMigration not implemented")
 }
 func (UnimplementedCladefsdServer) FinishHostMigration(context.Context, *FinishHostMigrationRequest) (*FinishHostMigrationResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FinishHostMigration not implemented")
@@ -2162,6 +2182,24 @@ func _Cladefsd_AbortCellHandover_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).AbortCellHandover(ctx, req.(*AbortCellHandoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_FinishVmMigration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FinishVmMigrationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).FinishVmMigration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_FinishVmMigration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).FinishVmMigration(ctx, req.(*FinishVmMigrationRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3197,6 +3235,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AbortCellHandover",
 			Handler:    _Cladefsd_AbortCellHandover_Handler,
+		},
+		{
+			MethodName: "FinishVmMigration",
+			Handler:    _Cladefsd_FinishVmMigration_Handler,
 		},
 		{
 			MethodName: "FinishHostMigration",

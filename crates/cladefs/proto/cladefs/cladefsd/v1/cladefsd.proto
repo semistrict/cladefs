@@ -143,8 +143,11 @@ service Cladefsd {
   rpc ReceiveCellHandover(ReceiveCellHandoverRequest) returns (ReceiveCellHandoverResponse);
   // Resume the source only on success. Acceptance is irreversible.
   rpc AbortCellHandover(AbortCellHandoverRequest) returns (AbortCellHandoverResponse);
-  // On the source. Success permanently closes admission of memory backends
-  // and revokes all exports together. Retry the identical roster on reply loss.
+  // Confirm one VM's RAM and persistent cells and revoke just its export.
+  // Once this succeeds, stop this source VM. Retry the same request on reply loss.
+  rpc FinishVmMigration(FinishVmMigrationRequest) returns (FinishVmMigrationResponse);
+  // After all source VMs exit, check the completed tickets and permanently
+  // close admission. No destination contact or cell data is needed here.
   rpc FinishHostMigration(FinishHostMigrationRequest) returns (FinishHostMigrationResponse);
   // Revoke source access after completion or before resuming an aborted source.
   // On abort, stop the target first. Never resume both VMs.
@@ -1975,6 +1978,9 @@ message CellHandover {
   bytes secret = 1; // 32 random bytes, never log
   uint64 tenant = 2;
   repeated HandoverCell cells = 3; // 1..64, strictly increasing IDs
+  // One VM's source memory cell, in this tenant. Its RAM ticket must
+  // match at StartCellHandover. Zero only for a storage-only hand-over.
+  uint64 source_memory_cell = 4;
 }
 
 message HandoverCell {
@@ -2041,17 +2047,21 @@ message AbortCellHandoverRequest {
 }
 message AbortCellHandoverResponse {}
 
-// One entry per live VM. The manager owns the VM-to-cell inventory and
-// must fence scheduling and wait for any separate ephemeral hand-overs.
-message MigratedVm {
+// One VM in a host drain. The manager inventories its writable disk and
+// SQLite cells in plan, under the same tenant as the source memory cell.
+// Fence scheduling and finish any separate ephemeral hand-overs first.
+message FinishVmMigrationRequest {
   bytes transfer = 1;
   bytes receiver = 2;
   CellHandover plan = 3;
   string peer = 4; // destination
   bytes receipt = 5; // from ReceiveCellHandover
 }
+message FinishVmMigrationResponse {}
 message FinishHostMigrationRequest {
-  repeated MigratedVm vms = 1;
+  reserved 1;
+  // Exactly one StartMemoryPostCopy ticket per completed VM, in any order.
+  repeated bytes transfers = 2;
 }
 message FinishHostMigrationResponse {}
 

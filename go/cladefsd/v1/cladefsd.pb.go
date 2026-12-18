@@ -8991,12 +8991,15 @@ func (x *WaitMemoryPostCopyResponse) GetReceiver() []byte {
 // Persist this exact plan in the VM manager before issuing the first call.
 // Use a fresh random secret per attempt, even on retry after an abort.
 type CellHandover struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Secret        []byte                 `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"` // 32 random bytes, never log
-	Tenant        uint64                 `protobuf:"varint,2,opt,name=tenant,proto3" json:"tenant,omitempty"`
-	Cells         []*HandoverCell        `protobuf:"bytes,3,rep,name=cells,proto3" json:"cells,omitempty"` // 1..64, strictly increasing IDs
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Secret []byte                 `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"` // 32 random bytes, never log
+	Tenant uint64                 `protobuf:"varint,2,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Cells  []*HandoverCell        `protobuf:"bytes,3,rep,name=cells,proto3" json:"cells,omitempty"` // 1..64, strictly increasing IDs
+	// One VM's source memory cell, in this tenant. Its RAM ticket must
+	// match at StartCellHandover. Zero only for a storage-only hand-over.
+	SourceMemoryCell uint64 `protobuf:"varint,4,opt,name=source_memory_cell,json=sourceMemoryCell,proto3" json:"source_memory_cell,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CellHandover) Reset() {
@@ -9048,6 +9051,13 @@ func (x *CellHandover) GetCells() []*HandoverCell {
 		return x.Cells
 	}
 	return nil
+}
+
+func (x *CellHandover) GetSourceMemoryCell() uint64 {
+	if x != nil {
+		return x.SourceMemoryCell
+	}
+	return 0
 }
 
 type HandoverCell struct {
@@ -9842,9 +9852,10 @@ func (*AbortCellHandoverResponse) Descriptor() ([]byte, []int) {
 	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{151}
 }
 
-// One entry per live VM. The manager owns the VM-to-cell inventory and
-// must fence scheduling and wait for any separate ephemeral hand-overs.
-type MigratedVm struct {
+// One VM in a host drain. The manager inventories its writable disk and
+// SQLite cells in plan, under the same tenant as the source memory cell.
+// Fence scheduling and finish any separate ephemeral hand-overs first.
+type FinishVmMigrationRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Transfer      []byte                 `protobuf:"bytes,1,opt,name=transfer,proto3" json:"transfer,omitempty"`
 	Receiver      []byte                 `protobuf:"bytes,2,opt,name=receiver,proto3" json:"receiver,omitempty"`
@@ -9855,20 +9866,20 @@ type MigratedVm struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *MigratedVm) Reset() {
-	*x = MigratedVm{}
+func (x *FinishVmMigrationRequest) Reset() {
+	*x = FinishVmMigrationRequest{}
 	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[152]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *MigratedVm) String() string {
+func (x *FinishVmMigrationRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*MigratedVm) ProtoMessage() {}
+func (*FinishVmMigrationRequest) ProtoMessage() {}
 
-func (x *MigratedVm) ProtoReflect() protoreflect.Message {
+func (x *FinishVmMigrationRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[152]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -9880,56 +9891,93 @@ func (x *MigratedVm) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use MigratedVm.ProtoReflect.Descriptor instead.
-func (*MigratedVm) Descriptor() ([]byte, []int) {
+// Deprecated: Use FinishVmMigrationRequest.ProtoReflect.Descriptor instead.
+func (*FinishVmMigrationRequest) Descriptor() ([]byte, []int) {
 	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{152}
 }
 
-func (x *MigratedVm) GetTransfer() []byte {
+func (x *FinishVmMigrationRequest) GetTransfer() []byte {
 	if x != nil {
 		return x.Transfer
 	}
 	return nil
 }
 
-func (x *MigratedVm) GetReceiver() []byte {
+func (x *FinishVmMigrationRequest) GetReceiver() []byte {
 	if x != nil {
 		return x.Receiver
 	}
 	return nil
 }
 
-func (x *MigratedVm) GetPlan() *CellHandover {
+func (x *FinishVmMigrationRequest) GetPlan() *CellHandover {
 	if x != nil {
 		return x.Plan
 	}
 	return nil
 }
 
-func (x *MigratedVm) GetPeer() string {
+func (x *FinishVmMigrationRequest) GetPeer() string {
 	if x != nil {
 		return x.Peer
 	}
 	return ""
 }
 
-func (x *MigratedVm) GetReceipt() []byte {
+func (x *FinishVmMigrationRequest) GetReceipt() []byte {
 	if x != nil {
 		return x.Receipt
 	}
 	return nil
 }
 
-type FinishHostMigrationRequest struct {
+type FinishVmMigrationResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Vms           []*MigratedVm          `protobuf:"bytes,1,rep,name=vms,proto3" json:"vms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FinishVmMigrationResponse) Reset() {
+	*x = FinishVmMigrationResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[153]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FinishVmMigrationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FinishVmMigrationResponse) ProtoMessage() {}
+
+func (x *FinishVmMigrationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[153]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FinishVmMigrationResponse.ProtoReflect.Descriptor instead.
+func (*FinishVmMigrationResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{153}
+}
+
+type FinishHostMigrationRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Exactly one StartMemoryPostCopy ticket per completed VM, in any order.
+	Transfers     [][]byte `protobuf:"bytes,2,rep,name=transfers,proto3" json:"transfers,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *FinishHostMigrationRequest) Reset() {
 	*x = FinishHostMigrationRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[153]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[154]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9941,7 +9989,7 @@ func (x *FinishHostMigrationRequest) String() string {
 func (*FinishHostMigrationRequest) ProtoMessage() {}
 
 func (x *FinishHostMigrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[153]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[154]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9954,12 +10002,12 @@ func (x *FinishHostMigrationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FinishHostMigrationRequest.ProtoReflect.Descriptor instead.
 func (*FinishHostMigrationRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{153}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{154}
 }
 
-func (x *FinishHostMigrationRequest) GetVms() []*MigratedVm {
+func (x *FinishHostMigrationRequest) GetTransfers() [][]byte {
 	if x != nil {
-		return x.Vms
+		return x.Transfers
 	}
 	return nil
 }
@@ -9972,7 +10020,7 @@ type FinishHostMigrationResponse struct {
 
 func (x *FinishHostMigrationResponse) Reset() {
 	*x = FinishHostMigrationResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[154]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[155]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9984,7 +10032,7 @@ func (x *FinishHostMigrationResponse) String() string {
 func (*FinishHostMigrationResponse) ProtoMessage() {}
 
 func (x *FinishHostMigrationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[154]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[155]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9997,7 +10045,7 @@ func (x *FinishHostMigrationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FinishHostMigrationResponse.ProtoReflect.Descriptor instead.
 func (*FinishHostMigrationResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{154}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{155}
 }
 
 type EndMemoryPostCopyRequest struct {
@@ -10012,7 +10060,7 @@ type EndMemoryPostCopyRequest struct {
 
 func (x *EndMemoryPostCopyRequest) Reset() {
 	*x = EndMemoryPostCopyRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[155]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[156]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10024,7 +10072,7 @@ func (x *EndMemoryPostCopyRequest) String() string {
 func (*EndMemoryPostCopyRequest) ProtoMessage() {}
 
 func (x *EndMemoryPostCopyRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[155]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[156]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10037,7 +10085,7 @@ func (x *EndMemoryPostCopyRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndMemoryPostCopyRequest.ProtoReflect.Descriptor instead.
 func (*EndMemoryPostCopyRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{155}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{156}
 }
 
 func (x *EndMemoryPostCopyRequest) GetTenant() uint64 {
@@ -10069,7 +10117,7 @@ type EndMemoryPostCopyResponse struct {
 
 func (x *EndMemoryPostCopyResponse) Reset() {
 	*x = EndMemoryPostCopyResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[156]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[157]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -10081,7 +10129,7 @@ func (x *EndMemoryPostCopyResponse) String() string {
 func (*EndMemoryPostCopyResponse) ProtoMessage() {}
 
 func (x *EndMemoryPostCopyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[156]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[157]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -10094,7 +10142,7 @@ func (x *EndMemoryPostCopyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndMemoryPostCopyResponse.ProtoReflect.Descriptor instead.
 func (*EndMemoryPostCopyResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{156}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{157}
 }
 
 var File_cladefs_cladefsd_v1_cladefsd_proto protoreflect.FileDescriptor
@@ -10730,11 +10778,12 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x1a\n" +
 	"\btransfer\x18\x03 \x01(\fR\btransfer\"8\n" +
 	"\x1aWaitMemoryPostCopyResponse\x12\x1a\n" +
-	"\breceiver\x18\x01 \x01(\fR\breceiver\"w\n" +
+	"\breceiver\x18\x01 \x01(\fR\breceiver\"\xa5\x01\n" +
 	"\fCellHandover\x12\x16\n" +
 	"\x06secret\x18\x01 \x01(\fR\x06secret\x12\x16\n" +
 	"\x06tenant\x18\x02 \x01(\x04R\x06tenant\x127\n" +
-	"\x05cells\x18\x03 \x03(\v2!.cladefs.cladefsd.v1.HandoverCellR\x05cells\"\xc8\x01\n" +
+	"\x05cells\x18\x03 \x03(\v2!.cladefs.cladefsd.v1.HandoverCellR\x05cells\x12,\n" +
+	"\x12source_memory_cell\x18\x04 \x01(\x04R\x10sourceMemoryCell\"\xc8\x01\n" +
 	"\fHandoverCell\x12\x12\n" +
 	"\x04cell\x18\x01 \x01(\x04R\x04cell\x12!\n" +
 	"\fsource_token\x18\x02 \x01(\x04R\vsourceToken\x12!\n" +
@@ -10782,16 +10831,16 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\freused_bytes\x18\x03 \x01(\x04R\vreusedBytes\"Q\n" +
 	"\x18AbortCellHandoverRequest\x125\n" +
 	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\"\x1b\n" +
-	"\x19AbortCellHandoverResponse\"\xa9\x01\n" +
-	"\n" +
-	"MigratedVm\x12\x1a\n" +
+	"\x19AbortCellHandoverResponse\"\xb7\x01\n" +
+	"\x18FinishVmMigrationRequest\x12\x1a\n" +
 	"\btransfer\x18\x01 \x01(\fR\btransfer\x12\x1a\n" +
 	"\breceiver\x18\x02 \x01(\fR\breceiver\x125\n" +
 	"\x04plan\x18\x03 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\x12\x12\n" +
 	"\x04peer\x18\x04 \x01(\tR\x04peer\x12\x18\n" +
-	"\areceipt\x18\x05 \x01(\fR\areceipt\"O\n" +
-	"\x1aFinishHostMigrationRequest\x121\n" +
-	"\x03vms\x18\x01 \x03(\v2\x1f.cladefs.cladefsd.v1.MigratedVmR\x03vms\"\x1d\n" +
+	"\areceipt\x18\x05 \x01(\fR\areceipt\"\x1b\n" +
+	"\x19FinishVmMigrationResponse\"@\n" +
+	"\x1aFinishHostMigrationRequest\x12\x1c\n" +
+	"\ttransfers\x18\x02 \x03(\fR\ttransfersJ\x04\b\x01\x10\x02\"\x1d\n" +
 	"\x1bFinishHostMigrationResponse\"b\n" +
 	"\x18EndMemoryPostCopyRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
@@ -10821,7 +10870,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x16IMPORT_FILESYSTEM_FXFS\x10\x00\x1a\x02\b\x01\x12\x1a\n" +
 	"\x16IMPORT_FILESYSTEM_EXT4\x10\x01\x12\x19\n" +
 	"\x15IMPORT_FILESYSTEM_XFS\x10\x02\x12\x19\n" +
-	"\x15IMPORT_FILESYSTEM_RAW\x10\x032\xc19\n" +
+	"\x15IMPORT_FILESYSTEM_RAW\x10\x032\xb5:\n" +
 	"\bCladefsd\x12]\n" +
 	"\n" +
 	"CreateCell\x12&.cladefs.cladefsd.v1.CreateCellRequest\x1a'.cladefs.cladefsd.v1.CreateCellResponse\x12`\n" +
@@ -10839,7 +10888,8 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x13QuiesceCellHandover\x12/.cladefs.cladefsd.v1.QuiesceCellHandoverRequest\x1a0.cladefs.cladefsd.v1.QuiesceCellHandoverResponse\x12r\n" +
 	"\x11StartCellHandover\x12-.cladefs.cladefsd.v1.StartCellHandoverRequest\x1a..cladefs.cladefsd.v1.StartCellHandoverResponse\x12x\n" +
 	"\x13ReceiveCellHandover\x12/.cladefs.cladefsd.v1.ReceiveCellHandoverRequest\x1a0.cladefs.cladefsd.v1.ReceiveCellHandoverResponse\x12r\n" +
-	"\x11AbortCellHandover\x12-.cladefs.cladefsd.v1.AbortCellHandoverRequest\x1a..cladefs.cladefsd.v1.AbortCellHandoverResponse\x12x\n" +
+	"\x11AbortCellHandover\x12-.cladefs.cladefsd.v1.AbortCellHandoverRequest\x1a..cladefs.cladefsd.v1.AbortCellHandoverResponse\x12r\n" +
+	"\x11FinishVmMigration\x12-.cladefs.cladefsd.v1.FinishVmMigrationRequest\x1a..cladefs.cladefsd.v1.FinishVmMigrationResponse\x12x\n" +
 	"\x13FinishHostMigration\x12/.cladefs.cladefsd.v1.FinishHostMigrationRequest\x1a0.cladefs.cladefsd.v1.FinishHostMigrationResponse\x12r\n" +
 	"\x11EndMemoryPostCopy\x12-.cladefs.cladefsd.v1.EndMemoryPostCopyRequest\x1a..cladefs.cladefsd.v1.EndMemoryPostCopyResponse\x12]\n" +
 	"\n" +
@@ -10911,7 +10961,7 @@ func file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP() []byte {
 }
 
 var file_cladefs_cladefsd_v1_cladefsd_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes = make([]protoimpl.MessageInfo, 167)
+var file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes = make([]protoimpl.MessageInfo, 168)
 var file_cladefs_cladefsd_v1_cladefsd_proto_goTypes = []any{
 	(DiskPlacementMode)(0),                    // 0: cladefs.cladefsd.v1.DiskPlacementMode
 	(DiskHealthMode)(0),                       // 1: cladefs.cladefsd.v1.DiskHealthMode
@@ -11070,21 +11120,22 @@ var file_cladefs_cladefsd_v1_cladefsd_proto_goTypes = []any{
 	(*ReceiveCellHandoverResponse)(nil),       // 154: cladefs.cladefsd.v1.ReceiveCellHandoverResponse
 	(*AbortCellHandoverRequest)(nil),          // 155: cladefs.cladefsd.v1.AbortCellHandoverRequest
 	(*AbortCellHandoverResponse)(nil),         // 156: cladefs.cladefsd.v1.AbortCellHandoverResponse
-	(*MigratedVm)(nil),                        // 157: cladefs.cladefsd.v1.MigratedVm
-	(*FinishHostMigrationRequest)(nil),        // 158: cladefs.cladefsd.v1.FinishHostMigrationRequest
-	(*FinishHostMigrationResponse)(nil),       // 159: cladefs.cladefsd.v1.FinishHostMigrationResponse
-	(*EndMemoryPostCopyRequest)(nil),          // 160: cladefs.cladefsd.v1.EndMemoryPostCopyRequest
-	(*EndMemoryPostCopyResponse)(nil),         // 161: cladefs.cladefsd.v1.EndMemoryPostCopyResponse
-	nil,                                       // 162: cladefs.cladefsd.v1.GetStatsResponse.CountersEntry
-	nil,                                       // 163: cladefs.cladefsd.v1.GetStatsResponse.GaugesEntry
-	nil,                                       // 164: cladefs.cladefsd.v1.VmStats.CountersEntry
-	nil,                                       // 165: cladefs.cladefsd.v1.VmStats.GaugesEntry
-	nil,                                       // 166: cladefs.cladefsd.v1.VmStats.WindowEntry
-	nil,                                       // 167: cladefs.cladefsd.v1.GuestStats.CountersEntry
-	nil,                                       // 168: cladefs.cladefsd.v1.GuestStats.HistogramsEntry
-	nil,                                       // 169: cladefs.cladefsd.v1.ObjectStorageStats.RequestsEntry
-	nil,                                       // 170: cladefs.cladefsd.v1.ObjectStorageStats.UploadedBytesEntry
-	nil,                                       // 171: cladefs.cladefsd.v1.ObjectStorageStats.FailuresEntry
+	(*FinishVmMigrationRequest)(nil),          // 157: cladefs.cladefsd.v1.FinishVmMigrationRequest
+	(*FinishVmMigrationResponse)(nil),         // 158: cladefs.cladefsd.v1.FinishVmMigrationResponse
+	(*FinishHostMigrationRequest)(nil),        // 159: cladefs.cladefsd.v1.FinishHostMigrationRequest
+	(*FinishHostMigrationResponse)(nil),       // 160: cladefs.cladefsd.v1.FinishHostMigrationResponse
+	(*EndMemoryPostCopyRequest)(nil),          // 161: cladefs.cladefsd.v1.EndMemoryPostCopyRequest
+	(*EndMemoryPostCopyResponse)(nil),         // 162: cladefs.cladefsd.v1.EndMemoryPostCopyResponse
+	nil,                                       // 163: cladefs.cladefsd.v1.GetStatsResponse.CountersEntry
+	nil,                                       // 164: cladefs.cladefsd.v1.GetStatsResponse.GaugesEntry
+	nil,                                       // 165: cladefs.cladefsd.v1.VmStats.CountersEntry
+	nil,                                       // 166: cladefs.cladefsd.v1.VmStats.GaugesEntry
+	nil,                                       // 167: cladefs.cladefsd.v1.VmStats.WindowEntry
+	nil,                                       // 168: cladefs.cladefsd.v1.GuestStats.CountersEntry
+	nil,                                       // 169: cladefs.cladefsd.v1.GuestStats.HistogramsEntry
+	nil,                                       // 170: cladefs.cladefsd.v1.ObjectStorageStats.RequestsEntry
+	nil,                                       // 171: cladefs.cladefsd.v1.ObjectStorageStats.UploadedBytesEntry
+	nil,                                       // 172: cladefs.cladefsd.v1.ObjectStorageStats.FailuresEntry
 }
 var file_cladefs_cladefsd_v1_cladefsd_proto_depIdxs = []int32{
 	11,  // 0: cladefs.cladefsd.v1.ListMountedDisksResponse.disks:type_name -> cladefs.cladefsd.v1.MountedDisk
@@ -11104,18 +11155,18 @@ var file_cladefs_cladefsd_v1_cladefsd_proto_depIdxs = []int32{
 	81,  // 14: cladefs.cladefsd.v1.ListCellsResponse.stores:type_name -> cladefs.cladefsd.v1.ListedCell
 	78,  // 15: cladefs.cladefsd.v1.ListedCell.stat:type_name -> cladefs.cladefsd.v1.StatCellResponse
 	89,  // 16: cladefs.cladefsd.v1.GetCountersResponse.object_storage:type_name -> cladefs.cladefsd.v1.ObjectStorageStats
-	162, // 17: cladefs.cladefsd.v1.GetStatsResponse.counters:type_name -> cladefs.cladefsd.v1.GetStatsResponse.CountersEntry
-	163, // 18: cladefs.cladefsd.v1.GetStatsResponse.gauges:type_name -> cladefs.cladefsd.v1.GetStatsResponse.GaugesEntry
+	163, // 17: cladefs.cladefsd.v1.GetStatsResponse.counters:type_name -> cladefs.cladefsd.v1.GetStatsResponse.CountersEntry
+	164, // 18: cladefs.cladefsd.v1.GetStatsResponse.gauges:type_name -> cladefs.cladefsd.v1.GetStatsResponse.GaugesEntry
 	86,  // 19: cladefs.cladefsd.v1.GetStatsResponse.vms:type_name -> cladefs.cladefsd.v1.VmStats
-	164, // 20: cladefs.cladefsd.v1.VmStats.counters:type_name -> cladefs.cladefsd.v1.VmStats.CountersEntry
-	165, // 21: cladefs.cladefsd.v1.VmStats.gauges:type_name -> cladefs.cladefsd.v1.VmStats.GaugesEntry
-	166, // 22: cladefs.cladefsd.v1.VmStats.window:type_name -> cladefs.cladefsd.v1.VmStats.WindowEntry
+	165, // 20: cladefs.cladefsd.v1.VmStats.counters:type_name -> cladefs.cladefsd.v1.VmStats.CountersEntry
+	166, // 21: cladefs.cladefsd.v1.VmStats.gauges:type_name -> cladefs.cladefsd.v1.VmStats.GaugesEntry
+	167, // 22: cladefs.cladefsd.v1.VmStats.window:type_name -> cladefs.cladefsd.v1.VmStats.WindowEntry
 	87,  // 23: cladefs.cladefsd.v1.VmStats.guest:type_name -> cladefs.cladefsd.v1.GuestStats
-	167, // 24: cladefs.cladefsd.v1.GuestStats.counters:type_name -> cladefs.cladefsd.v1.GuestStats.CountersEntry
-	168, // 25: cladefs.cladefsd.v1.GuestStats.histograms:type_name -> cladefs.cladefsd.v1.GuestStats.HistogramsEntry
-	169, // 26: cladefs.cladefsd.v1.ObjectStorageStats.requests:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.RequestsEntry
-	170, // 27: cladefs.cladefsd.v1.ObjectStorageStats.uploaded_bytes:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.UploadedBytesEntry
-	171, // 28: cladefs.cladefsd.v1.ObjectStorageStats.failures:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.FailuresEntry
+	168, // 24: cladefs.cladefsd.v1.GuestStats.counters:type_name -> cladefs.cladefsd.v1.GuestStats.CountersEntry
+	169, // 25: cladefs.cladefsd.v1.GuestStats.histograms:type_name -> cladefs.cladefsd.v1.GuestStats.HistogramsEntry
+	170, // 26: cladefs.cladefsd.v1.ObjectStorageStats.requests:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.RequestsEntry
+	171, // 27: cladefs.cladefsd.v1.ObjectStorageStats.uploaded_bytes:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.UploadedBytesEntry
+	172, // 28: cladefs.cladefsd.v1.ObjectStorageStats.failures:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.FailuresEntry
 	106, // 29: cladefs.cladefsd.v1.SetPeersRequest.peers:type_name -> cladefs.cladefsd.v1.PeerEndpoint
 	106, // 30: cladefs.cladefsd.v1.SetScopedPeersRequest.peers:type_name -> cladefs.cladefsd.v1.PeerEndpoint
 	121, // 31: cladefs.cladefsd.v1.ShredCellResponse.forgotten:type_name -> cladefs.cladefsd.v1.Forgotten
@@ -11132,27 +11183,27 @@ var file_cladefs_cladefsd_v1_cladefsd_proto_depIdxs = []int32{
 	141, // 42: cladefs.cladefsd.v1.StartCellHandoverRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
 	141, // 43: cladefs.cladefsd.v1.ReceiveCellHandoverRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
 	141, // 44: cladefs.cladefsd.v1.AbortCellHandoverRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
-	141, // 45: cladefs.cladefsd.v1.MigratedVm.plan:type_name -> cladefs.cladefsd.v1.CellHandover
-	157, // 46: cladefs.cladefsd.v1.FinishHostMigrationRequest.vms:type_name -> cladefs.cladefsd.v1.MigratedVm
-	88,  // 47: cladefs.cladefsd.v1.GuestStats.HistogramsEntry.value:type_name -> cladefs.cladefsd.v1.Histogram
-	44,  // 48: cladefs.cladefsd.v1.Cladefsd.CreateCell:input_type -> cladefs.cladefsd.v1.CreateCellRequest
-	46,  // 49: cladefs.cladefsd.v1.Cladefsd.ImportImage:input_type -> cladefs.cladefsd.v1.ImportImageRequest
-	48,  // 50: cladefs.cladefsd.v1.Cladefsd.ImportMemory:input_type -> cladefs.cladefsd.v1.ImportMemoryRequest
-	50,  // 51: cladefs.cladefsd.v1.Cladefsd.ForkCell:input_type -> cladefs.cladefsd.v1.ForkCellRequest
-	51,  // 52: cladefs.cladefsd.v1.Cladefsd.WarmVersion:input_type -> cladefs.cladefsd.v1.WarmVersionRequest
-	53,  // 53: cladefs.cladefsd.v1.Cladefsd.ServeMemory:input_type -> cladefs.cladefsd.v1.ServeMemoryRequest
-	136, // 54: cladefs.cladefsd.v1.Cladefsd.StartMemoryPostCopy:input_type -> cladefs.cladefsd.v1.StartMemoryPostCopyRequest
-	138, // 55: cladefs.cladefsd.v1.Cladefsd.ServePostCopyMemory:input_type -> cladefs.cladefsd.v1.ServePostCopyMemoryRequest
-	139, // 56: cladefs.cladefsd.v1.Cladefsd.WaitMemoryPostCopy:input_type -> cladefs.cladefsd.v1.WaitMemoryPostCopyRequest
-	143, // 57: cladefs.cladefsd.v1.Cladefsd.AllowCellPreCopy:input_type -> cladefs.cladefsd.v1.AllowCellPreCopyRequest
-	145, // 58: cladefs.cladefsd.v1.Cladefsd.CancelCellPreCopy:input_type -> cladefs.cladefsd.v1.CancelCellPreCopyRequest
-	147, // 59: cladefs.cladefsd.v1.Cladefsd.PreCopyCellHandover:input_type -> cladefs.cladefsd.v1.PreCopyCellHandoverRequest
-	149, // 60: cladefs.cladefsd.v1.Cladefsd.QuiesceCellHandover:input_type -> cladefs.cladefsd.v1.QuiesceCellHandoverRequest
-	151, // 61: cladefs.cladefsd.v1.Cladefsd.StartCellHandover:input_type -> cladefs.cladefsd.v1.StartCellHandoverRequest
-	153, // 62: cladefs.cladefsd.v1.Cladefsd.ReceiveCellHandover:input_type -> cladefs.cladefsd.v1.ReceiveCellHandoverRequest
-	155, // 63: cladefs.cladefsd.v1.Cladefsd.AbortCellHandover:input_type -> cladefs.cladefsd.v1.AbortCellHandoverRequest
-	158, // 64: cladefs.cladefsd.v1.Cladefsd.FinishHostMigration:input_type -> cladefs.cladefsd.v1.FinishHostMigrationRequest
-	160, // 65: cladefs.cladefsd.v1.Cladefsd.EndMemoryPostCopy:input_type -> cladefs.cladefsd.v1.EndMemoryPostCopyRequest
+	141, // 45: cladefs.cladefsd.v1.FinishVmMigrationRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
+	88,  // 46: cladefs.cladefsd.v1.GuestStats.HistogramsEntry.value:type_name -> cladefs.cladefsd.v1.Histogram
+	44,  // 47: cladefs.cladefsd.v1.Cladefsd.CreateCell:input_type -> cladefs.cladefsd.v1.CreateCellRequest
+	46,  // 48: cladefs.cladefsd.v1.Cladefsd.ImportImage:input_type -> cladefs.cladefsd.v1.ImportImageRequest
+	48,  // 49: cladefs.cladefsd.v1.Cladefsd.ImportMemory:input_type -> cladefs.cladefsd.v1.ImportMemoryRequest
+	50,  // 50: cladefs.cladefsd.v1.Cladefsd.ForkCell:input_type -> cladefs.cladefsd.v1.ForkCellRequest
+	51,  // 51: cladefs.cladefsd.v1.Cladefsd.WarmVersion:input_type -> cladefs.cladefsd.v1.WarmVersionRequest
+	53,  // 52: cladefs.cladefsd.v1.Cladefsd.ServeMemory:input_type -> cladefs.cladefsd.v1.ServeMemoryRequest
+	136, // 53: cladefs.cladefsd.v1.Cladefsd.StartMemoryPostCopy:input_type -> cladefs.cladefsd.v1.StartMemoryPostCopyRequest
+	138, // 54: cladefs.cladefsd.v1.Cladefsd.ServePostCopyMemory:input_type -> cladefs.cladefsd.v1.ServePostCopyMemoryRequest
+	139, // 55: cladefs.cladefsd.v1.Cladefsd.WaitMemoryPostCopy:input_type -> cladefs.cladefsd.v1.WaitMemoryPostCopyRequest
+	143, // 56: cladefs.cladefsd.v1.Cladefsd.AllowCellPreCopy:input_type -> cladefs.cladefsd.v1.AllowCellPreCopyRequest
+	145, // 57: cladefs.cladefsd.v1.Cladefsd.CancelCellPreCopy:input_type -> cladefs.cladefsd.v1.CancelCellPreCopyRequest
+	147, // 58: cladefs.cladefsd.v1.Cladefsd.PreCopyCellHandover:input_type -> cladefs.cladefsd.v1.PreCopyCellHandoverRequest
+	149, // 59: cladefs.cladefsd.v1.Cladefsd.QuiesceCellHandover:input_type -> cladefs.cladefsd.v1.QuiesceCellHandoverRequest
+	151, // 60: cladefs.cladefsd.v1.Cladefsd.StartCellHandover:input_type -> cladefs.cladefsd.v1.StartCellHandoverRequest
+	153, // 61: cladefs.cladefsd.v1.Cladefsd.ReceiveCellHandover:input_type -> cladefs.cladefsd.v1.ReceiveCellHandoverRequest
+	155, // 62: cladefs.cladefsd.v1.Cladefsd.AbortCellHandover:input_type -> cladefs.cladefsd.v1.AbortCellHandoverRequest
+	157, // 63: cladefs.cladefsd.v1.Cladefsd.FinishVmMigration:input_type -> cladefs.cladefsd.v1.FinishVmMigrationRequest
+	159, // 64: cladefs.cladefsd.v1.Cladefsd.FinishHostMigration:input_type -> cladefs.cladefsd.v1.FinishHostMigrationRequest
+	161, // 65: cladefs.cladefsd.v1.Cladefsd.EndMemoryPostCopy:input_type -> cladefs.cladefsd.v1.EndMemoryPostCopyRequest
 	56,  // 66: cladefs.cladefsd.v1.Cladefsd.DeleteCell:input_type -> cladefs.cladefsd.v1.DeleteCellRequest
 	58,  // 67: cladefs.cladefsd.v1.Cladefsd.DropCell:input_type -> cladefs.cladefsd.v1.DropCellRequest
 	60,  // 68: cladefs.cladefsd.v1.Cladefsd.ResizeCell:input_type -> cladefs.cladefsd.v1.ResizeCellRequest
@@ -11221,65 +11272,66 @@ var file_cladefs_cladefsd_v1_cladefsd_proto_depIdxs = []int32{
 	152, // 131: cladefs.cladefsd.v1.Cladefsd.StartCellHandover:output_type -> cladefs.cladefsd.v1.StartCellHandoverResponse
 	154, // 132: cladefs.cladefsd.v1.Cladefsd.ReceiveCellHandover:output_type -> cladefs.cladefsd.v1.ReceiveCellHandoverResponse
 	156, // 133: cladefs.cladefsd.v1.Cladefsd.AbortCellHandover:output_type -> cladefs.cladefsd.v1.AbortCellHandoverResponse
-	159, // 134: cladefs.cladefsd.v1.Cladefsd.FinishHostMigration:output_type -> cladefs.cladefsd.v1.FinishHostMigrationResponse
-	161, // 135: cladefs.cladefsd.v1.Cladefsd.EndMemoryPostCopy:output_type -> cladefs.cladefsd.v1.EndMemoryPostCopyResponse
-	57,  // 136: cladefs.cladefsd.v1.Cladefsd.DeleteCell:output_type -> cladefs.cladefsd.v1.DeleteCellResponse
-	59,  // 137: cladefs.cladefsd.v1.Cladefsd.DropCell:output_type -> cladefs.cladefsd.v1.DropCellResponse
-	61,  // 138: cladefs.cladefsd.v1.Cladefsd.ResizeCell:output_type -> cladefs.cladefsd.v1.ResizeCellResponse
-	63,  // 139: cladefs.cladefsd.v1.Cladefsd.PlaceCell:output_type -> cladefs.cladefsd.v1.PlaceCellResponse
-	74,  // 140: cladefs.cladefsd.v1.Cladefsd.MakePublic:output_type -> cladefs.cladefsd.v1.MakePublicResponse
-	65,  // 141: cladefs.cladefsd.v1.Cladefsd.MakeVersion:output_type -> cladefs.cladefsd.v1.MakeVersionResponse
-	68,  // 142: cladefs.cladefsd.v1.Cladefsd.ListVersions:output_type -> cladefs.cladefsd.v1.ListVersionsResponse
-	70,  // 143: cladefs.cladefsd.v1.Cladefsd.DropVersions:output_type -> cladefs.cladefsd.v1.DropVersionsResponse
-	72,  // 144: cladefs.cladefsd.v1.Cladefsd.ShareVersion:output_type -> cladefs.cladefsd.v1.ShareVersionResponse
-	76,  // 145: cladefs.cladefsd.v1.Cladefsd.SyncCell:output_type -> cladefs.cladefsd.v1.SyncCellResponse
-	78,  // 146: cladefs.cladefsd.v1.Cladefsd.StatCell:output_type -> cladefs.cladefsd.v1.StatCellResponse
-	135, // 147: cladefs.cladefsd.v1.Cladefsd.GetCellDiskUsage:output_type -> cladefs.cladefsd.v1.GetCellDiskUsageResponse
-	80,  // 148: cladefs.cladefsd.v1.Cladefsd.ListCells:output_type -> cladefs.cladefsd.v1.ListCellsResponse
-	83,  // 149: cladefs.cladefsd.v1.Cladefsd.GetCounters:output_type -> cladefs.cladefsd.v1.GetCountersResponse
-	85,  // 150: cladefs.cladefsd.v1.Cladefsd.GetStats:output_type -> cladefs.cladefsd.v1.GetStatsResponse
-	91,  // 151: cladefs.cladefsd.v1.Cladefsd.Grant:output_type -> cladefs.cladefsd.v1.GrantResponse
-	93,  // 152: cladefs.cladefsd.v1.Cladefsd.Revoke:output_type -> cladefs.cladefsd.v1.RevokeResponse
-	95,  // 153: cladefs.cladefsd.v1.Cladefsd.SetMemoryLimit:output_type -> cladefs.cladefsd.v1.SetMemoryLimitResponse
-	97,  // 154: cladefs.cladefsd.v1.Cladefsd.SetMemoryWeight:output_type -> cladefs.cladefsd.v1.SetMemoryWeightResponse
-	99,  // 155: cladefs.cladefsd.v1.Cladefsd.SetTenantInFlight:output_type -> cladefs.cladefsd.v1.SetTenantInFlightResponse
-	101, // 156: cladefs.cladefsd.v1.Cladefsd.ShrinkMemory:output_type -> cladefs.cladefsd.v1.ShrinkMemoryResponse
-	103, // 157: cladefs.cladefsd.v1.Cladefsd.SetDiskLimit:output_type -> cladefs.cladefsd.v1.SetDiskLimitResponse
-	105, // 158: cladefs.cladefsd.v1.Cladefsd.SetDiskWeight:output_type -> cladefs.cladefsd.v1.SetDiskWeightResponse
-	111, // 159: cladefs.cladefsd.v1.Cladefsd.GetTenantDisk:output_type -> cladefs.cladefsd.v1.GetTenantDiskResponse
-	109, // 160: cladefs.cladefsd.v1.Cladefsd.SetPeers:output_type -> cladefs.cladefsd.v1.SetPeersResponse
-	109, // 161: cladefs.cladefsd.v1.Cladefsd.SetScopedPeers:output_type -> cladefs.cladefsd.v1.SetPeersResponse
-	113, // 162: cladefs.cladefsd.v1.Cladefsd.ShredCell:output_type -> cladefs.cladefsd.v1.ShredCellResponse
-	115, // 163: cladefs.cladefsd.v1.Cladefsd.ForgetTenantKeys:output_type -> cladefs.cladefsd.v1.ForgetTenantKeysResponse
-	117, // 164: cladefs.cladefsd.v1.Cladefsd.ShredTenant:output_type -> cladefs.cladefsd.v1.ShredTenantResponse
-	119, // 165: cladefs.cladefsd.v1.Cladefsd.ReloadKms:output_type -> cladefs.cladefsd.v1.ReloadKmsResponse
-	40,  // 166: cladefs.cladefsd.v1.Cladefsd.DecommissionHost:output_type -> cladefs.cladefsd.v1.DecommissionHostResponse
-	42,  // 167: cladefs.cladefsd.v1.Cladefsd.ListEphemeralHosts:output_type -> cladefs.cladefsd.v1.ListEphemeralHostsResponse
-	27,  // 168: cladefs.cladefsd.v1.Cladefsd.MigrateEphemeralCell:output_type -> cladefs.cladefsd.v1.MigrateEphemeralCellResponse
-	29,  // 169: cladefs.cladefsd.v1.Cladefsd.HandOverEphemeralCell:output_type -> cladefs.cladefsd.v1.HandOverEphemeralCellResponse
-	31,  // 170: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralMigration:output_type -> cladefs.cladefsd.v1.AbortEphemeralMigrationResponse
-	33,  // 171: cladefs.cladefsd.v1.Cladefsd.ListDisks:output_type -> cladefs.cladefsd.v1.ListDisksResponse
-	36,  // 172: cladefs.cladefsd.v1.Cladefsd.SetDiskGovernance:output_type -> cladefs.cladefsd.v1.SetDiskGovernanceResponse
-	38,  // 173: cladefs.cladefsd.v1.Cladefsd.WaitEphemeralHandOver:output_type -> cladefs.cladefsd.v1.WaitEphemeralHandOverResponse
-	123, // 174: cladefs.cladefsd.v1.Cladefsd.PrepareEphemeralPromotion:output_type -> cladefs.cladefsd.v1.PrepareEphemeralPromotionResponse
-	125, // 175: cladefs.cladefsd.v1.Cladefsd.PromoteEphemeralCell:output_type -> cladefs.cladefsd.v1.PromoteEphemeralCellResponse
-	127, // 176: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralPromotion:output_type -> cladefs.cladefsd.v1.AbortEphemeralPromotionResponse
-	6,   // 177: cladefs.cladefsd.v1.Cladefsd.MountDisk:output_type -> cladefs.cladefsd.v1.MountDiskResponse
-	8,   // 178: cladefs.cladefsd.v1.Cladefsd.UnmountDisk:output_type -> cladefs.cladefsd.v1.UnmountDiskResponse
-	10,  // 179: cladefs.cladefsd.v1.Cladefsd.ListMountedDisks:output_type -> cladefs.cladefsd.v1.ListMountedDisksResponse
-	13,  // 180: cladefs.cladefsd.v1.Cladefsd.Serve9p:output_type -> cladefs.cladefsd.v1.Serve9pResponse
-	15,  // 181: cladefs.cladefsd.v1.Cladefsd.Stop9p:output_type -> cladefs.cladefsd.v1.Stop9pResponse
-	17,  // 182: cladefs.cladefsd.v1.Cladefsd.List9pExports:output_type -> cladefs.cladefsd.v1.List9pExportsResponse
-	20,  // 183: cladefs.cladefsd.v1.Cladefsd.ServeNfs:output_type -> cladefs.cladefsd.v1.ServeNfsResponse
-	22,  // 184: cladefs.cladefsd.v1.Cladefsd.StopNfs:output_type -> cladefs.cladefsd.v1.StopNfsResponse
-	24,  // 185: cladefs.cladefsd.v1.Cladefsd.ListNfsExports:output_type -> cladefs.cladefsd.v1.ListNfsExportsResponse
-	130, // 186: cladefs.cladefsd.v1.Cladefsd.ServeVmCells:output_type -> cladefs.cladefsd.v1.ServeVmCellsResponse
-	133, // 187: cladefs.cladefsd.v1.Cladefsd.VerifyDiskDax:output_type -> cladefs.cladefsd.v1.VerifyDiskDaxResponse
-	118, // [118:188] is the sub-list for method output_type
-	48,  // [48:118] is the sub-list for method input_type
-	48,  // [48:48] is the sub-list for extension type_name
-	48,  // [48:48] is the sub-list for extension extendee
-	0,   // [0:48] is the sub-list for field type_name
+	158, // 134: cladefs.cladefsd.v1.Cladefsd.FinishVmMigration:output_type -> cladefs.cladefsd.v1.FinishVmMigrationResponse
+	160, // 135: cladefs.cladefsd.v1.Cladefsd.FinishHostMigration:output_type -> cladefs.cladefsd.v1.FinishHostMigrationResponse
+	162, // 136: cladefs.cladefsd.v1.Cladefsd.EndMemoryPostCopy:output_type -> cladefs.cladefsd.v1.EndMemoryPostCopyResponse
+	57,  // 137: cladefs.cladefsd.v1.Cladefsd.DeleteCell:output_type -> cladefs.cladefsd.v1.DeleteCellResponse
+	59,  // 138: cladefs.cladefsd.v1.Cladefsd.DropCell:output_type -> cladefs.cladefsd.v1.DropCellResponse
+	61,  // 139: cladefs.cladefsd.v1.Cladefsd.ResizeCell:output_type -> cladefs.cladefsd.v1.ResizeCellResponse
+	63,  // 140: cladefs.cladefsd.v1.Cladefsd.PlaceCell:output_type -> cladefs.cladefsd.v1.PlaceCellResponse
+	74,  // 141: cladefs.cladefsd.v1.Cladefsd.MakePublic:output_type -> cladefs.cladefsd.v1.MakePublicResponse
+	65,  // 142: cladefs.cladefsd.v1.Cladefsd.MakeVersion:output_type -> cladefs.cladefsd.v1.MakeVersionResponse
+	68,  // 143: cladefs.cladefsd.v1.Cladefsd.ListVersions:output_type -> cladefs.cladefsd.v1.ListVersionsResponse
+	70,  // 144: cladefs.cladefsd.v1.Cladefsd.DropVersions:output_type -> cladefs.cladefsd.v1.DropVersionsResponse
+	72,  // 145: cladefs.cladefsd.v1.Cladefsd.ShareVersion:output_type -> cladefs.cladefsd.v1.ShareVersionResponse
+	76,  // 146: cladefs.cladefsd.v1.Cladefsd.SyncCell:output_type -> cladefs.cladefsd.v1.SyncCellResponse
+	78,  // 147: cladefs.cladefsd.v1.Cladefsd.StatCell:output_type -> cladefs.cladefsd.v1.StatCellResponse
+	135, // 148: cladefs.cladefsd.v1.Cladefsd.GetCellDiskUsage:output_type -> cladefs.cladefsd.v1.GetCellDiskUsageResponse
+	80,  // 149: cladefs.cladefsd.v1.Cladefsd.ListCells:output_type -> cladefs.cladefsd.v1.ListCellsResponse
+	83,  // 150: cladefs.cladefsd.v1.Cladefsd.GetCounters:output_type -> cladefs.cladefsd.v1.GetCountersResponse
+	85,  // 151: cladefs.cladefsd.v1.Cladefsd.GetStats:output_type -> cladefs.cladefsd.v1.GetStatsResponse
+	91,  // 152: cladefs.cladefsd.v1.Cladefsd.Grant:output_type -> cladefs.cladefsd.v1.GrantResponse
+	93,  // 153: cladefs.cladefsd.v1.Cladefsd.Revoke:output_type -> cladefs.cladefsd.v1.RevokeResponse
+	95,  // 154: cladefs.cladefsd.v1.Cladefsd.SetMemoryLimit:output_type -> cladefs.cladefsd.v1.SetMemoryLimitResponse
+	97,  // 155: cladefs.cladefsd.v1.Cladefsd.SetMemoryWeight:output_type -> cladefs.cladefsd.v1.SetMemoryWeightResponse
+	99,  // 156: cladefs.cladefsd.v1.Cladefsd.SetTenantInFlight:output_type -> cladefs.cladefsd.v1.SetTenantInFlightResponse
+	101, // 157: cladefs.cladefsd.v1.Cladefsd.ShrinkMemory:output_type -> cladefs.cladefsd.v1.ShrinkMemoryResponse
+	103, // 158: cladefs.cladefsd.v1.Cladefsd.SetDiskLimit:output_type -> cladefs.cladefsd.v1.SetDiskLimitResponse
+	105, // 159: cladefs.cladefsd.v1.Cladefsd.SetDiskWeight:output_type -> cladefs.cladefsd.v1.SetDiskWeightResponse
+	111, // 160: cladefs.cladefsd.v1.Cladefsd.GetTenantDisk:output_type -> cladefs.cladefsd.v1.GetTenantDiskResponse
+	109, // 161: cladefs.cladefsd.v1.Cladefsd.SetPeers:output_type -> cladefs.cladefsd.v1.SetPeersResponse
+	109, // 162: cladefs.cladefsd.v1.Cladefsd.SetScopedPeers:output_type -> cladefs.cladefsd.v1.SetPeersResponse
+	113, // 163: cladefs.cladefsd.v1.Cladefsd.ShredCell:output_type -> cladefs.cladefsd.v1.ShredCellResponse
+	115, // 164: cladefs.cladefsd.v1.Cladefsd.ForgetTenantKeys:output_type -> cladefs.cladefsd.v1.ForgetTenantKeysResponse
+	117, // 165: cladefs.cladefsd.v1.Cladefsd.ShredTenant:output_type -> cladefs.cladefsd.v1.ShredTenantResponse
+	119, // 166: cladefs.cladefsd.v1.Cladefsd.ReloadKms:output_type -> cladefs.cladefsd.v1.ReloadKmsResponse
+	40,  // 167: cladefs.cladefsd.v1.Cladefsd.DecommissionHost:output_type -> cladefs.cladefsd.v1.DecommissionHostResponse
+	42,  // 168: cladefs.cladefsd.v1.Cladefsd.ListEphemeralHosts:output_type -> cladefs.cladefsd.v1.ListEphemeralHostsResponse
+	27,  // 169: cladefs.cladefsd.v1.Cladefsd.MigrateEphemeralCell:output_type -> cladefs.cladefsd.v1.MigrateEphemeralCellResponse
+	29,  // 170: cladefs.cladefsd.v1.Cladefsd.HandOverEphemeralCell:output_type -> cladefs.cladefsd.v1.HandOverEphemeralCellResponse
+	31,  // 171: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralMigration:output_type -> cladefs.cladefsd.v1.AbortEphemeralMigrationResponse
+	33,  // 172: cladefs.cladefsd.v1.Cladefsd.ListDisks:output_type -> cladefs.cladefsd.v1.ListDisksResponse
+	36,  // 173: cladefs.cladefsd.v1.Cladefsd.SetDiskGovernance:output_type -> cladefs.cladefsd.v1.SetDiskGovernanceResponse
+	38,  // 174: cladefs.cladefsd.v1.Cladefsd.WaitEphemeralHandOver:output_type -> cladefs.cladefsd.v1.WaitEphemeralHandOverResponse
+	123, // 175: cladefs.cladefsd.v1.Cladefsd.PrepareEphemeralPromotion:output_type -> cladefs.cladefsd.v1.PrepareEphemeralPromotionResponse
+	125, // 176: cladefs.cladefsd.v1.Cladefsd.PromoteEphemeralCell:output_type -> cladefs.cladefsd.v1.PromoteEphemeralCellResponse
+	127, // 177: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralPromotion:output_type -> cladefs.cladefsd.v1.AbortEphemeralPromotionResponse
+	6,   // 178: cladefs.cladefsd.v1.Cladefsd.MountDisk:output_type -> cladefs.cladefsd.v1.MountDiskResponse
+	8,   // 179: cladefs.cladefsd.v1.Cladefsd.UnmountDisk:output_type -> cladefs.cladefsd.v1.UnmountDiskResponse
+	10,  // 180: cladefs.cladefsd.v1.Cladefsd.ListMountedDisks:output_type -> cladefs.cladefsd.v1.ListMountedDisksResponse
+	13,  // 181: cladefs.cladefsd.v1.Cladefsd.Serve9p:output_type -> cladefs.cladefsd.v1.Serve9pResponse
+	15,  // 182: cladefs.cladefsd.v1.Cladefsd.Stop9p:output_type -> cladefs.cladefsd.v1.Stop9pResponse
+	17,  // 183: cladefs.cladefsd.v1.Cladefsd.List9pExports:output_type -> cladefs.cladefsd.v1.List9pExportsResponse
+	20,  // 184: cladefs.cladefsd.v1.Cladefsd.ServeNfs:output_type -> cladefs.cladefsd.v1.ServeNfsResponse
+	22,  // 185: cladefs.cladefsd.v1.Cladefsd.StopNfs:output_type -> cladefs.cladefsd.v1.StopNfsResponse
+	24,  // 186: cladefs.cladefsd.v1.Cladefsd.ListNfsExports:output_type -> cladefs.cladefsd.v1.ListNfsExportsResponse
+	130, // 187: cladefs.cladefsd.v1.Cladefsd.ServeVmCells:output_type -> cladefs.cladefsd.v1.ServeVmCellsResponse
+	133, // 188: cladefs.cladefsd.v1.Cladefsd.VerifyDiskDax:output_type -> cladefs.cladefsd.v1.VerifyDiskDaxResponse
+	118, // [118:189] is the sub-list for method output_type
+	47,  // [47:118] is the sub-list for method input_type
+	47,  // [47:47] is the sub-list for extension type_name
+	47,  // [47:47] is the sub-list for extension extendee
+	0,   // [0:47] is the sub-list for field type_name
 }
 
 func init() { file_cladefs_cladefsd_v1_cladefsd_proto_init() }
@@ -11308,7 +11360,7 @@ func file_cladefs_cladefsd_v1_cladefsd_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc), len(file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   167,
+			NumMessages:   168,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

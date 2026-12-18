@@ -72,6 +72,7 @@ struct Plan {
     key: [u8; 32],
     group: Group,
     first: CellId,
+    memory: Option<CellId>,
     cells: Vec<Placement>,
 }
 
@@ -94,6 +95,7 @@ impl Plan {
         let mut cells = Vec::new();
         for c in &req.cells {
             if c.cell == 0
+                || c.cell == req.source_memory_cell
                 || c.source_token == 0
                 || c.source_token >= c.target_token
                 || (c.committed != 0 && c.writer_epoch == 0)
@@ -119,7 +121,9 @@ impl Plan {
             });
         }
         let first = cells.first().ok_or_else(invalid)?.cell;
-        Ok(Self { live: pre_copy::key(req), key, group: group(&key), first, cells })
+        let memory = (req.source_memory_cell != 0)
+            .then_some(CellId { tenant: req.tenant, id: req.source_memory_cell });
+        Ok(Self { live: pre_copy::key(req), key, group: group(&key), first, memory, cells })
     }
 }
 
@@ -190,13 +194,17 @@ pub(crate) async fn start(
     transfer: Vec<u8>,
 ) -> Result<Vec<Vec<u8>>, Status> {
     let p = Plan::decode(req.as_ref())?;
-    pre_copy::revoke(d, &p).await;
-    if !transfer.is_empty() {
+    match (p.memory, transfer.as_slice()) {
+        (None, []) => {}
+        (None, _) | (Some(_), []) => return Err(invalid()),
         #[cfg(any(target_os = "linux", madsim))]
-        d.ram_exports().bind_plan(&transfer, p.first.tenant, p.key).map_err(errno)?;
+        (Some(memory), ticket) => {
+            d.ram_exports().bind_plan(ticket, memory, p.key).map_err(errno)?
+        }
         #[cfg(not(any(target_os = "linux", madsim)))]
-        return Err(errno(Errno::ENOTSUP));
+        (Some(_), _) => return Err(errno(Errno::ENOTSUP)),
     }
+    pre_copy::revoke(d, &p).await;
     peers::check_on(d, &[]).map_err(errno)?;
     let b = daemon_bucket_on(d).map_err(errno)?;
     let _preparing = target::taking(d, p.first).await;

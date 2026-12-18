@@ -65,12 +65,12 @@ mod host {
     use anyhow::{Context, ensure};
     use cladefs::cladefsd::control::proto::{
         AllowCellPreCopyRequest, CellHandover, CreateCellRequest, DropCellRequest,
-        DropVersionsRequest, EndMemoryPostCopyRequest, FinishHostMigrationRequest, GetStatsRequest,
-        HandoverCell, ListCellsRequest, ListVersionsRequest, MakeVersionRequest, MigratedVm,
-        PlaceCellRequest, PreCopyCellHandoverRequest, QuiesceCellHandoverRequest,
-        ReceiveCellHandoverRequest, ResizeCellRequest, ServeMemoryRequest,
-        ServePostCopyMemoryRequest, StartCellHandoverRequest, StartMemoryPostCopyRequest,
-        SyncCellRequest, WaitMemoryPostCopyRequest,
+        DropVersionsRequest, EndMemoryPostCopyRequest, FinishHostMigrationRequest,
+        FinishVmMigrationRequest, GetStatsRequest, HandoverCell, ListCellsRequest,
+        ListVersionsRequest, MakeVersionRequest, PlaceCellRequest, PreCopyCellHandoverRequest,
+        QuiesceCellHandoverRequest, ReceiveCellHandoverRequest, ResizeCellRequest,
+        ServeMemoryRequest, ServePostCopyMemoryRequest, StartCellHandoverRequest,
+        StartMemoryPostCopyRequest, SyncCellRequest, WaitMemoryPostCopyRequest,
     };
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -722,6 +722,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 let mut secret = vec![0; 32];
                 std::fs::File::open("/dev/urandom")?.read_exact(&mut secret)?;
                 let plan = CellHandover {
+                    source_memory_cell: src_mem.id,
                     tenant: disk_src.0,
                     secret,
                     cells: vec![HandoverCell {
@@ -924,7 +925,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             #[cfg(target_os = "linux")]
             resumed_vsock(probe)?;
 
-            if let Some(ticket) = transfer {
+            if let Some(ticket) = &transfer {
                 let arrived = dst_ctrl.call(async |c| {
                     c.wait_memory_post_copy(WaitMemoryPostCopyRequest {
                         tenant: dst_mem.tenant,
@@ -940,17 +941,24 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 )?;
                 let (plan, receipt, peer) = handover.context("missing disk hand-over")?;
                 src_ctrl.call(async |c| {
-                    c.finish_host_migration(FinishHostMigrationRequest {
-                        vms: vec![MigratedVm {
-                            plan: Some(plan),
-                            transfer: ticket,
-                            receiver: arrived.receiver,
-                            receipt,
-                            peer,
-                        }],
+                    c.finish_vm_migration(FinishVmMigrationRequest {
+                        plan: Some(plan),
+                        transfer: ticket.clone(),
+                        receiver: arrived.receiver,
+                        receipt,
+                        peer,
                     })
                     .await
                 })?;
+                let busy = src_ctrl
+                    .call(async |c| {
+                        c.finish_host_migration(FinishHostMigrationRequest {
+                            transfers: vec![ticket.clone()],
+                        })
+                        .await
+                    })
+                    .unwrap_err();
+                ensure!(busy.errno() == Some(cladefs::Errno::EBUSY), "live source: {busy}");
                 for (ctrl, mem) in [(&src_ctrl, src_mem), (&dst_ctrl, dst_mem)] {
                     let list = ctrl.call(async |c| {
                         c.list_versions(ListVersionsRequest { tenant: mem.tenant, cell: mem.id })
@@ -967,7 +975,26 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                 c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
             })?;
 
-            if self.post_copy {
+            if let Some(ticket) = transfer {
+                // The VM process has exited. The daemon may still be unregistering it.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    match src_ctrl.call(async |c| {
+                        c.finish_host_migration(FinishHostMigrationRequest {
+                            transfers: vec![ticket.clone()],
+                        })
+                        .await
+                    }) {
+                        Ok(_) => break,
+                        Err(e)
+                            if e.errno() == Some(cladefs::Errno::EBUSY)
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 // Remove the entire peer before touching cold RAM. A late
                 // request to the source must not be necessary even for pages
                 // that never faulted while the destination was live.

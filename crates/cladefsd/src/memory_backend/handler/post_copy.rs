@@ -15,7 +15,7 @@ impl Endpoint {
     pub(super) fn for_vm(vm: &Vm) -> Self {
         let guest = vm.guest.clone();
         Self::new(
-            vm.memory().embedded.id().tenant,
+            vm.memory().embedded.id(),
             regions(vm),
             move |addr, bytes| guest.read(addr, bytes),
             vm.incoming.as_ref(),
@@ -29,7 +29,10 @@ impl LiveBackends {
         req: &crate::control::proto::FinishHostMigrationRequest,
     ) -> Result<(), Errno> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        self.exports.retire(req, entries.values().map(|v| &v.endpoint))
+        if !entries.is_empty() {
+            return Err(Errno::EBUSY);
+        }
+        self.exports.retire(req)
     }
 
     pub(crate) fn start_copy(&self, path: &std::path::Path) -> Result<Vec<u8>, Errno> {

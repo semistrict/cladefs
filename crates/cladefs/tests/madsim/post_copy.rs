@@ -67,7 +67,7 @@ fn paused(fail_once: bool) -> Endpoint {
     let bytes = image();
     let fail = AtomicBool::new(fail_once);
     Endpoint::new(
-        TENANT,
+        CellId { tenant: TENANT, id: 1 },
         regions(0x200000),
         move |addr, out| {
             if fail.swap(false, Ordering::Relaxed) {
@@ -86,7 +86,12 @@ async fn receive(d: &Daemon, ticket: &[u8]) -> Result<Incoming, String> {
 }
 
 fn receiver(copy: &Incoming) -> Endpoint {
-    Endpoint::new(TENANT, regions(0x500000), |_, _| panic!("exported incomplete RAM"), Some(copy))
+    Endpoint::new(
+        CellId { tenant: TENANT, id: 2 },
+        regions(0x500000),
+        |_, _| panic!("exported incomplete RAM"),
+        Some(copy),
+    )
 }
 
 fn fill(copy: &mut Incoming) {
@@ -703,6 +708,7 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     assert_eq!(after.head.wal, None);
     assert_ne!(after.head.epoch, barrier.writer_epoch);
     let plan = CellHandover {
+        source_memory_cell: 0,
         tenant: 0,
         secret: vec![63; 32],
         cells: vec![HandoverCell {
@@ -740,6 +746,7 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Uploaded).await;
     let id = CellId { tenant: 0, id: cell };
     let plan = CellHandover {
+        source_memory_cell: 0,
         tenant: 0,
         secret: vec![58; 32],
         cells: vec![HandoverCell {
@@ -782,12 +789,12 @@ async fn handover_requires_the_quiesced_writer_even_after_upload() {
     assert_eq!(head::get(&*bucket, id).await.unwrap().unwrap().swaps, after.head.swaps);
 }
 
-// The manager owns the inventory. Two VMs, each with a disk and SQLite,
-// deliberately exercise both kinds of placement in a single host drain.
+// The manager owns the inventory. Three VMs share two migration slots.
+// The first two completions reuse one slot while the other VM is stalled.
 #[madsim::test]
 async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
     use cladefs::cladefsd::control::proto::{
-        AbortCellHandoverRequest, FinishHostMigrationRequest, MigratedVm,
+        AbortCellHandoverRequest, FinishHostMigrationRequest, FinishVmMigrationRequest,
         ReceiveCellHandoverRequest,
     };
     let (bucket, gate) = world();
@@ -796,11 +803,45 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
     let mgr = manager();
     let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
     let mut roster = FinishHostMigrationRequest::default();
-    let mut receivers = Vec::new();
+    let mut completed = Vec::new();
     let mut disks = Vec::new();
     let mut history = None;
-    for n in 1..=2u8 {
-        let mut plan = CellHandover { tenant: 0, secret: vec![n; 32], cells: Vec::new() };
+    let mut stalled = None;
+    for n in 0..=3u8 {
+        // Keep one export open without a receiver until the last turn.
+        let (memory, transfer) = if n == 3 {
+            stalled.take().unwrap()
+        } else {
+            let memory = u64::MAX - u64::from(n);
+            let transfer = nodes[0]
+                .spawn(async move {
+                    let bytes = image();
+                    let vm = Endpoint::new(
+                        CellId { tenant: 0, id: memory },
+                        regions(0),
+                        move |addr, out| {
+                            let from = addr as usize;
+                            out.copy_from_slice(&bytes[from..from + out.len()]);
+                            Ok(())
+                        },
+                        None,
+                    );
+                    serving().await.ram_exports().start(&vm).unwrap()
+                })
+                .await
+                .unwrap();
+            if n == 0 {
+                stalled = Some((memory, transfer));
+                continue;
+            }
+            (memory, transfer)
+        };
+        let mut plan = CellHandover {
+            source_memory_cell: memory,
+            tenant: 0,
+            secret: vec![n; 32],
+            cells: Vec::new(),
+        };
         for kind in [CellKind::Disk, CellKind::Sqlite] {
             let level = if n == 1 { FsyncLevel::Wal } else { FsyncLevel::Ordered };
             let cell = made_cell(&mgr, kind, level).await;
@@ -844,6 +885,7 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
         // retryable, and neither the original token nor the tail may be lost.
         let mut cancelled = plan.clone();
         cancelled.secret.fill(n + 10);
+        cancelled.source_memory_cell = 0;
         mgr.spawn(async move {
             let mut source = connect(1).await;
             let mut target = connect(2).await;
@@ -875,28 +917,19 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
         })
         .await
         .unwrap();
-        let transfer = nodes[0]
-            .spawn(async {
-                let bytes = image();
-                let vm = Endpoint::new(
-                    0,
-                    regions(0),
-                    move |addr, out| {
-                        let from = addr as usize;
-                        out.copy_from_slice(&bytes[from..from + out.len()]);
-                        Ok(())
-                    },
-                    None,
-                );
-                serving().await.ram_exports().start(&vm).unwrap()
-            })
-            .await
-            .unwrap();
         let start =
             StartCellHandoverRequest { plan: Some(plan.clone()), transfer: transfer.clone() };
         let digests = mgr
             .spawn(async move {
                 let mut source = connect(1).await;
+                // Two simultaneous moves under one tenant must not let
+                // crossed RAM tickets reserve the other VM's disk group.
+                let mut crossed = start.clone();
+                crossed.plan.as_mut().unwrap().source_memory_cell ^= 1;
+                assert!(source.start_cell_handover(crossed).await.is_err());
+                let mut unbound = start.clone();
+                unbound.transfer.clear();
+                assert!(source.start_cell_handover(unbound).await.is_err());
                 let reply = source.start_cell_handover(start.clone()).await.unwrap().into_inner();
                 assert_eq!(reply, source.start_cell_handover(start).await.unwrap().into_inner());
                 reply.digests
@@ -954,7 +987,12 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                     Incoming::bind(&d, 0, regions(0), (peer(1).to_string(), key.clone()))
                         .await
                         .unwrap();
-                let endpoint = Endpoint::new(0, regions(0), |_, _| unreachable!(), Some(&copy));
+                let endpoint = Endpoint::new(
+                    CellId { tenant: 0, id: memory },
+                    regions(0),
+                    |_, _| unreachable!(),
+                    Some(&copy),
+                );
                 let mut data = vec![0xff; RAM];
                 loop {
                     fill(&mut copy);
@@ -974,20 +1012,20 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
             })
             .await
             .unwrap();
-        receivers.push(endpoint);
-        roster.vms.push(MigratedVm {
+        roster.transfers.push(transfer.clone());
+        let mut vm = FinishVmMigrationRequest {
             receipt: vec![],
             transfer,
             receiver,
             plan: Some(plan.clone()),
             peer: peer(2).to_string(),
-        });
-        let early = roster.clone();
+        };
+        let early = vm.clone();
         let receipt = mgr
             .spawn(async move {
                 let mut source = connect(1).await;
                 assert!(
-                    source.finish_host_migration(early).await.is_err(),
+                    source.finish_vm_migration(early).await.is_err(),
                     "RAM alone retired the source"
                 );
                 let mut target = connect(2).await;
@@ -1016,21 +1054,49 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
             })
             .await
             .unwrap();
-        roster.vms.last_mut().unwrap().receipt = receipt;
+        vm.receipt = receipt;
+        let finish = vm.clone();
+        let partial = roster.clone();
+        mgr.spawn(async move {
+            let mut source = connect(1).await;
+            let mut wrong = finish.clone();
+            wrong.receipt[0] ^= 1;
+            assert!(source.finish_vm_migration(wrong).await.is_err());
+            let mut wrong = finish.clone();
+            wrong.plan.as_mut().unwrap().source_memory_cell ^= 1;
+            assert!(source.finish_vm_migration(wrong).await.is_err());
+            assert!(source.finish_host_migration(partial.clone()).await.is_err());
+            source.finish_vm_migration(finish).await.unwrap();
+            if n < 3 {
+                assert!(source.finish_host_migration(partial).await.is_err());
+            }
+        })
+        .await
+        .unwrap();
+        // Once released, that VM can move again. Retry and host sealing
+        // cannot depend on its original receiver still being registered.
+        drop(endpoint);
+        completed.push(vm);
     }
     mgr.spawn(async move {
         let mut source = connect(1).await;
-        let mut wrong = roster.clone();
-        wrong.vms[0].receipt[0] ^= 1;
-        assert!(source.finish_host_migration(wrong).await.is_err());
+        let mut stale = completed[0].clone();
+        stale.receiver = completed[1].receiver.clone();
+        assert!(source.finish_vm_migration(stale).await.is_err());
+        for vm in completed {
+            source.finish_vm_migration(vm).await.unwrap();
+        }
         let mut incomplete = roster.clone();
-        incomplete.vms.pop();
+        incomplete.transfers.pop();
         assert!(source.finish_host_migration(incomplete).await.is_err());
+        let mut duplicate = roster.clone();
+        duplicate.transfers[0] = duplicate.transfers[1].clone();
+        assert!(source.finish_host_migration(duplicate).await.is_err());
         let mut stale = roster.clone();
-        stale.vms.swap(0, 1);
-        stale.vms[0].receiver = stale.vms[1].receiver.clone();
+        stale.transfers[0][0] ^= 1;
         assert!(source.finish_host_migration(stale.clone()).await.is_err());
         source.finish_host_migration(roster.clone()).await.unwrap();
+        roster.transfers.reverse();
         source.finish_host_migration(roster).await.unwrap();
         assert!(source.finish_host_migration(stale).await.is_err());
     })
@@ -1058,7 +1124,6 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
         })
         .await
         .unwrap();
-    drop(receivers);
 }
 
 // Keep both writers open across the live rounds. The final disk write is
@@ -1090,6 +1155,7 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
                 g.commit(cladefs::Commit::Ordered).await.unwrap();
                 let sqlite = sqlite::seed_database(db_id).await;
                 let mut plan = CellHandover {
+                    source_memory_cell: 0,
                     tenant: 0,
                     secret: vec![81; 32],
                     cells: [disk, db]
@@ -1204,7 +1270,8 @@ async fn a_restarted_receiver_rechecks_every_member_before_accepting() {
     gate.set(Odds::NONE);
     let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    let mut plan = CellHandover { tenant: 0, secret: vec![91; 32], cells: Vec::new() };
+    let mut plan =
+        CellHandover { source_memory_cell: 0, tenant: 0, secret: vec![91; 32], cells: Vec::new() };
     for kind in [CellKind::Disk, CellKind::Sqlite] {
         let cell = made_cell(&mgr, kind, FsyncLevel::Ordered).await;
         plan.cells.push(HandoverCell {
@@ -1326,6 +1393,7 @@ async fn a_draining_disk_and_a_deletion_marker_both_prevent_installation() {
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let plan = CellHandover {
+        source_memory_cell: 0,
         tenant: 0,
         secret: vec![72; 32],
         cells: vec![HandoverCell {
@@ -1424,7 +1492,8 @@ async fn cancelling_an_unread_stream_releases_the_writer_and_idle_cleanup_retrie
     gate.set(Odds::NONE);
     let (nodes, roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    let mut plan = CellHandover { tenant: 0, secret: vec![31; 32], cells: vec![] };
+    let mut plan =
+        CellHandover { source_memory_cell: 0, tenant: 0, secret: vec![31; 32], cells: vec![] };
     for kind in [CellKind::Disk, CellKind::Sqlite] {
         let cell = made_cell(&mgr, kind, FsyncLevel::Ordered).await;
         plan.cells.push(HandoverCell {
@@ -1521,6 +1590,7 @@ async fn cancel_during_destination_setup_prevents_the_next_round() {
     let mgr = manager();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Ordered).await;
     let plan = CellHandover {
+        source_memory_cell: 0,
         tenant: 0,
         secret: vec![73; 32],
         cells: vec![HandoverCell {

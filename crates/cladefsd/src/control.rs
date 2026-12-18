@@ -2603,13 +2603,28 @@ impl Cladefsd for Control {
         crate::migration::handover::abort(&self.daemon, request.into_inner().plan).await?;
         Ok(Response::new(AbortCellHandoverResponse {}))
     }
+    async fn finish_vm_migration(
+        &self,
+        request: Request<FinishVmMigrationRequest>,
+    ) -> Result<Response<FinishVmMigrationResponse>, Status> {
+        #[cfg(any(target_os = "linux", madsim))]
+        {
+            self.daemon.finish_vm_migration(request.into_inner()).await?;
+            Ok(Response::new(FinishVmMigrationResponse {}))
+        }
+        #[cfg(not(any(target_os = "linux", madsim)))]
+        {
+            drop(request);
+            Err(status(Errno::ENOTSUP))
+        }
+    }
     async fn finish_host_migration(
         &self,
         request: Request<FinishHostMigrationRequest>,
     ) -> Result<Response<FinishHostMigrationResponse>, Status> {
         #[cfg(any(target_os = "linux", madsim))]
         {
-            self.daemon.finish_host_migration(request.into_inner()).await?;
+            self.daemon.finish_host_migration(request.into_inner())?;
             Ok(Response::new(FinishHostMigrationResponse {}))
         }
         #[cfg(not(any(target_os = "linux", madsim)))]

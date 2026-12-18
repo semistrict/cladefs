@@ -1077,16 +1077,26 @@ The VM manager fences scheduling on the source first. Keep that fence across
 daemon restarts. Inventory every running VM, its writable disks and its SQLite
 cell. The daemon knows which memory backends are live. Only the manager knows
 which disks belong to each VM. Drain any independent workloads and finish any
-ephemeral hand-overs separately. Keep the destination stable until retirement.
-Use peers in the same site and bucket with mTLS. Setting
+ephemeral hand-overs separately. Keep each destination stable until its
+own VM finishes. Use peers in the same site and bucket with mTLS. Setting
 `insecure_disable_mtls` exposes live data and capabilities to the network.
+
+The manager limits how many VMs migrate at once. For example, on a host with
+1,000 VMs and four slots, start four moves. Whenever one finishes, stop its
+source VM and start the next move immediately. A stalled VM occupies only
+its own slot. Keep queued VMs running. Each slot covers pre-copy through
+RAM completion, so the limit also bounds the number of paused sources.
+Choose the limit for the available network, disk and memory capacity.
 
 For **each VM**, use the following sequence with storage 10 on all home buckets.
 
-1. Record a `CellHandover` plan durably in the manager. Use a fresh secret of
-   32 random bytes, one tenant, and 1–64 disk and SQLite cells in increasing
-   ID order. Include each current placement token and a strictly higher target
-   token. For WAL cells supply the destination disk's WAL UUID from `ListDisks`
+1. Record one `CellHandover` plan in the manager's durable inventory. Set
+   `source_memory_cell` to the ID of this VM's memory cell. Include only
+   this VM's writable disks and SQLite cells. No two plans may claim the
+   same cell. Use a fresh secret of 32 random bytes, one tenant, and 1–64
+   disk and SQLite cells in increasing ID order. Include each current
+   placement token and a strictly higher target token. For WAL cells
+   supply the destination disk's WAL UUID from `ListDisks`
    as 16 bytes. Leave it empty for Ordered. Keep secrets, tickets, and receipts
    out of logs. Give the plan to exactly one destination.
 2. **While the VM is running**, call `AllowCellPreCopy` on the source with
@@ -1113,7 +1123,8 @@ For **each VM**, use the following sequence with storage 10 on all home buckets.
    Release disks with `PATCH /cladefs/{id}` and close SQLite. Even on
    cancellation, close and reopen quiesced cells before allowing writes again.
 4. Save the final plan durably, then pass the RAM ticket and plan to
-   `StartCellHandover` on the source. It reserves the group and returns
+   `StartCellHandover` on the source. It checks that the ticket belongs to
+   the plan's memory cell before reserving the group, then returns
    file digests in plan order. The closed log must reach at least the
    quiesced commit. A change of writer invalidates the plan even if the
    placement token stayed the same and all commits uploaded. Save the
@@ -1133,17 +1144,24 @@ For **each VM**, use the following sequence with storage 10 on all home buckets.
    attempt. An already completed retry returns the receipt and zero bytes.
 6. Save the receipt from `ReceiveCellHandover`. Set up `ServePostCopyMemory`,
    load the captured state and resume on the destination as above. Wait
-   for `WaitMemoryPostCopy` and retain its receiver ID. Keep every paused
-   source alive. Skip individual `EndMemoryPostCopy` calls during a host drain.
+   for `WaitMemoryPostCopy` and retain its receiver ID.
+7. Save a `FinishVmMigrationRequest` with the plan, RAM ticket, receiver ID,
+   installation receipt and destination peer.
+   Call **`FinishVmMigration` on the source**. It checks the live receiver,
+   installed cells and settled placements, then revokes only this VM's export.
+   Skip `EndMemoryPostCopy` on this path. Retry the same request on reply
+   loss or while a read is in flight. After success, record completion and
+   stop this paused source VM. Other VMs can still be running or copying.
 
-Call **`FinishHostMigration` once on the source** with every VM's plan, RAM
-ticket, installation receipt, receiver ID and destination peer address. It checks the active exports,
-the live destination receivers, the installed cells and the settled bucket
-placements. It rechecks the source roster while closing admission of new
-memory backends and revoking the exports together. Only success permits
-terminating the source VMs and daemon. An identical retry handles a lost
-reply on the same daemon. A restart loses volatile tickets and RAM. Never
-treat a new, empty daemon as evidence that its predecessor finished.
+After all source VMs have exited, call **`FinishHostMigration`** on the
+source with the RAM tickets from the entire inventory, once each in any
+order. The daemon checks the tickets against its completed moves, requires
+no live memory backends or active exports and closes admission under the
+same lock as registration. It does no peer or bucket I/O. Only success
+permits shutting down the source daemon. Retry while the last backend
+unregisters. Keep the manager's inventory across restarts. A source daemon
+restart loses volatile RAM, tickets and completion records. A fresh daemon
+cannot certify a previous drain, even if it has no live VMs.
 
 **To cancel while the VM is still running**, stop scheduling rounds and call
 `CancelCellPreCopy` on the source and then the destination with the original
