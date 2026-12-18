@@ -857,6 +857,7 @@ dependencies = [
  "opentelemetry",
  "prost 0.14.4",
  "prost-types 0.14.4",
+ "proptest",
  "rand 0.10.3",
  "reqwest",
  "rustc-hash",
@@ -1749,6 +1750,7 @@ dependencies = [
  "formats",
  "fuzz_engine",
  "node_local",
+ "proptest",
  "ruzstd",
  "serde",
  "thiserror",
@@ -1775,6 +1777,7 @@ dependencies = [
  "libc",
  "node_local",
  "object_store",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -2239,6 +2242,7 @@ dependencies = [
  "madsim",
  "madsim-tokio",
  "node_local",
+ "proptest",
  "tempfile",
 ]
 
