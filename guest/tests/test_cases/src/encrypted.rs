@@ -246,26 +246,11 @@ async fn bucket(
             | layout::Kind::Evidence { .. } => true,
             layout::Kind::Head { cell } => {
                 report.cells += 1;
-                let (keks_empty, shredded, deks_empty, deleted) = if object
-                    .bytes
-                    .first_chunk::<4>()
-                    .is_some_and(|b| u32::from_le_bytes(*b) >= 39)
-                {
-                    let record = layout::Record::decode(cell, &object.bytes).with_context(at)?;
-                    (
-                        record.keks.is_empty(),
-                        record.shredded,
-                        record.deks.is_empty(),
-                        record.deleted(),
-                    )
-                } else {
-                    let head = layout::Head::decode(cell, &object.bytes).with_context(at)?;
-                    (head.keks.is_empty(), head.shredded, head.deks.is_empty(), head.deleted())
-                };
-                if keks_empty && !shredded {
+                let record = layout::Record::decode(cell, &object.bytes).with_context(at)?;
+                if record.keks.is_empty() && !record.shredded {
                     report.clear.push(format!("{}: cell {cell}: no KEK, in the clear", at()));
                 }
-                if deks_empty && !deleted && written.contains(&cell) {
+                if record.deks.is_empty() && !record.deleted() && written.contains(&cell) {
                     report
                         .clear
                         .push(format!("{}: cell {cell} wrote objects, its head has no DEK", at()));
@@ -421,10 +406,11 @@ mod tests {
         assert!(report.verdict().is_err());
     }
 
-    /// Board 16723: layout 39 `head` objects hold `layout::Record`, while v31..=38 hold
-    /// `layout::Head`. Both must decode and have their KEK/DEK invariants checked.
+    /// Board 16723: `head` objects hold `layout::Record` from layout 39 through the current
+    /// layout. Both oldest and current records must decode and have their KEK/DEK invariants
+    /// checked.
     #[test]
-    fn bucket_checks_layout_39_records_and_v38_heads() {
+    fn bucket_checks_layout_39_and_current_records() {
         use bucket_cell::layout::Keys as _;
 
         let dir = tempfile::Builder::new().prefix("encrypted-bucket").tempdir().unwrap();
@@ -448,7 +434,7 @@ mod tests {
             extent_frame::Packer::new((&secret, id)).finish(b"footer")
         };
 
-        // 1. Encrypted layout 39 cell with KEK, DEK, and encrypted per-epoch segment -> clean.
+        // 1. Encrypted current-layout cell with KEK, DEK, and encrypted per-epoch segment -> clean.
         let cell_ok = CellId { tenant: 0, id: 1 };
         let head_ok = layout::Head {
             format: layout::FORMAT.current,
@@ -462,16 +448,19 @@ mod tests {
         put(&layout::head(cell_ok), &layout::Record::of(&head_ok).encode());
         put(&layout::Paths::NEW.segment(cell_ok, 1, 0), &encrypted_seg(cell_ok));
 
-        // 2. Legacy v38 encrypted head -> clean.
-        let cell_v38 = CellId { tenant: 0, id: 2 };
-        let head_v38 = layout::Head {
+        // 2. Oldest supported layout 39 encrypted record -> clean.
+        let cell_v39 = CellId { tenant: 0, id: 2 };
+        let head_v39 = layout::Head {
             epoch: 1,
+            opened: Some(1),
+            paths: layout::Paths::NEW,
             keks: vec![kek.clone()],
             deks: vec![dek.clone()],
             ..layout::Head::default()
         };
-        let (_, v38_bytes) = head_v38.encode_for_storage(layout::STORAGE_SHARED_FAST_WAL).unwrap();
-        put(&layout::head(cell_v38), &v38_bytes);
+        let (_, v39_bytes) =
+            layout::Record::of(&head_v39).encode_for_storage(layout::STORAGE_EPOCH_STATES).unwrap();
+        put(&layout::head(cell_v39), &v39_bytes);
 
         let report = run(std::slice::from_ref(&url), &[]).unwrap();
         assert_eq!(report.cells, 2);
