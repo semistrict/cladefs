@@ -621,7 +621,7 @@ pub(super) async fn boot_embedded_with_vars(
         }
     }
 
-    // Record this host's peer site before preparing peers, CAS, or events (even on standalone
+    // Record this host's peer site before preparing peers or events (even on standalone
     // hosts with no `[peers].address` listener).
     let site = config.peers.site.clone().unwrap_or_default();
     // OnceLock: boot_embedded initializes peer_site once for this Daemon instance.
@@ -644,10 +644,6 @@ pub(super) async fn boot_embedded_with_vars(
         None => None,
     };
 
-    // cladefs: the CAS (board 15894), after peers are prepared, whose region and addresses its
-    // calls of peers name, and before the control API serves its calls.
-    crate::cas::start_on(daemon, &config).await.map_err(anyhow::Error::msg)?;
-
     // Ensure home bucket probing and object-ID allocation finished before advertising readiness or
     // serving the first control / VM RPC, propagating permanent probe/allocator failures (board
     // 16544, review 826 #4880). When `bucket.defer_warm = true` (for ephemeral containers), detach
@@ -665,6 +661,10 @@ pub(super) async fn boot_embedded_with_vars(
     // Resume any bucket-backed cell deletions whose durable `delete.bucket` + `store.deleted`
     // tombstone survived a daemon crash before `FINAL` landed in the bucket (board 16430).
     crate::cells::resume_tombstoned_deletions(daemon).await?;
+
+    // cladefs: the makings of cells made here, their heads not made as the daemon's last run
+    // ended, drained, killed or crashed: resumed before it serves (board 18522).
+    crate::cells::resume_makings(daemon).await;
 
     // Prepare the control tenants directory and bind HTTP, VM, and control listeners BEFORE
     // mounting FUSE or spawning any accept loop (review 884 #5194/#5195):
@@ -1215,9 +1215,10 @@ async fn settle_home_gates(
 }
 
 /// `[bucket] ratchet = "latest"` (board 17383): ratchets the home bucket `home`'s gates to this
-/// build's latest. A pre-ratchet bucket's are written, a bucket not in `metadata.json` moved there;
-/// gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted from what they
-/// wrote (CAS), never lowered. Returns them.
+/// build's latest. An empty bucket's gates are written, a supported `formats`-only bucket moved to
+/// `metadata.json`; gates another host's boot or `cladefsctl ratchet` moves meanwhile are ratcheted
+/// from what they wrote (CAS), never lowered. Refuses pre-ratchet or storage < 6 buckets. Returns
+/// them.
 async fn ratchet_to_latest(
     home: &bucket_cell::object_bucket::ObjectBucket,
 ) -> anyhow::Result<formats::Gates> {
