@@ -58,6 +58,7 @@ _PY_TESTS = glob(
                 "//guest/linux:all_sources",
                 "//tools/bazel:guest_kernel.bzl",
             ],
+            "test_cargo_manifests.py": ["//tools/bazel:cargo_manifests.bzl"],
             "test_fuzz_digest.py": ["//:.github/workflows/hunt.yml"],
             "test_ci_memory.py": ["//:.github/workflows/ci.yml", "test_ci.py"],
             "test_rust_rules.py": [":madsim_libraries"],
