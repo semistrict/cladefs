@@ -101,11 +101,10 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
         let _cleanup = cleanup;
         let mut pause = Backoff::unuploaded();
         loop {
+            let draining = *syncing.draining.borrow();
             let tried = match managed_cell_dir(&pool, cell).await {
                 // Draining, no VM opens it: uploaded to the end, the drain waiting for it.
-                Ok(path) if *syncing.draining.borrow() => {
-                    sync(&syncing, path).await.map(|()| Upload::Done)
-                }
+                Ok(path) if draining => sync(&syncing, path).await.map(|()| Upload::Done),
                 Ok(path) => match upload_left(&syncing, cell, &path).await {
                     // Taken by a holder that may not have uploaded it: done once nothing is
                     // left here to upload, as its holder's closing leaves it.
@@ -146,10 +145,15 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
                     pause.next
                 ),
             }
-            // A drain beginning ends the wait: it waits for this.
-            tokio::select! {
-                () = pause.wait() => {}
-                () = crate::drain::started(&syncing) => {}
+            // A drain beginning ends the wait, as it waits for this; one begun, which is ready at
+            // once, does not (hotbed review 1492).
+            if draining {
+                pause.wait().await;
+            } else {
+                tokio::select! {
+                    () = pause.wait() => {}
+                    () = crate::drain::started(&syncing) => {}
+                }
             }
         }
     }));
@@ -684,12 +688,18 @@ pub(super) async fn upload_parked(
                         match fut {
                             Some(fut) => tokio::select! {
                                 biased;
-                                () = crate::drain::started(daemon) => return Upload::Stopped,
-                                _ = &mut displaced_rx => Ok(()),
-                                res = fut => res,
+                                () = crate::drain::started(daemon) => None,
+                                _ = &mut displaced_rx => Some(Ok(())),
+                                res = fut => Some(res),
                             },
-                            None => Ok(()),
+                            None => Some(Ok(())),
                         }
+                    };
+                    // The daemon drains: the cell is closed here, as the drain's closing of what
+                    // is kept may have run before it was parked (hotbed review 1492).
+                    let Some(detached) = detached else {
+                        close_parked(daemon, cell_id, path, weak_held).await;
+                        return Upload::Stopped;
                     };
                     // Coordinate clean close with foreground opens via
                     // `WalDrainerCoord` (same lock order: `close_guard` before
