@@ -31,7 +31,9 @@
 //!   commit's number and its versions' IDs, uploaded or not. Not its uploads' progress, nor its
 //!   head's epoch: a fresh daemon takes the head anew, and uploads what the live one had yet to.
 //! - **The part cache**: each disk's objects, by key, and the parts of each, and their bytes, as the
-//!   shadow's cache finds them at its boot, before it reads anything. Not their order of use, which
+//!   shadow's cache finds them as it opens, before it reads or keeps anything: not as its boot
+//!   leaves them, as a hand-over the boot finishes adopts its cell's segments into the small cache,
+//!   evicting others' parts the live one keeps (board 19027). Not their order of use, which
 //!   a cache opening has from its files' times. Parts being written or punched, and objects being
 //!   removed, are left out on both sides. An unwritten part whose 4 KiB filesystem blocks are all
 //!   already allocated by a kept part of the same object (e.g. a small segment's tail) is
@@ -1146,9 +1148,8 @@ async fn compared_on(
 ) -> Result<Vec<String>, String> {
     let daemon = served(shadow.id(), SHADOW_WITHIN).await;
     let daemon = daemon.map_err(|err| format!("the shadow: {err}"))?;
-    // Its part cache (and its files on disk) as its boot found it, before opening cells reads
-    // into the small cache and evicts valid cached objects.
-    let booted = daemon.held();
+    // Its files on disk as its boot left them, before opening cells reads into the small cache and
+    // evicts valid cached objects.
     let after_boot = host_fs::walk_disk(shadow.id());
     // Keep the shadow's new guests alive until we read its state.
     let cells: Vec<CellId> = held.cells.keys().chain(held.failed.keys()).copied().collect();
@@ -1259,9 +1260,9 @@ async fn compared_on(
         }
     }
     found.extend(compare_cells(held, &reopened, decided));
-    found.extend(compare_caches(held, &booted, &resumed_makings(before)));
+    found.extend(compare_caches(held, &reopened, &resumed_makings(before)));
     found.extend(compare_keks(shadow, &daemon, held).await);
-    found.extend(thrown_away(held, before, &after_boot, &after, root));
+    found.extend(thrown_away(held, &reopened, before, &after_boot, &after, root));
     drop(opened);
     Ok(found)
 }
@@ -1371,12 +1372,13 @@ fn resumed_makings(before: &BTreeMap<PathBuf, host_fs::mem::Stat>) -> BTreeSet<S
         .collect()
 }
 
-/// What differs of the part caches (the module's docs): the live one's, and the shadow's as its
-/// boot found it. Left out, the objects of the cells whose makings its boot resumed (`resumed`,
-/// their bucket prefixes): made there, perhaps, as here not yet, and their commits uploaded
-/// through its cache, their uploads' progress (board 18522).
-fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec<String> {
-    let (here, there) = match (&live.part_cache, &booted.part_cache) {
+/// What differs of the part caches (the module's docs): the live one's, and the shadow's as it
+/// opened (`fresh`'s [`Held::part_cache_opened`]), whatever the shadow's boot kept in it after.
+/// Left out, the objects of the cells whose makings its boot resumed (`resumed`, their bucket
+/// prefixes): made there, perhaps, as here not yet, and their commits uploaded through its cache,
+/// their uploads' progress (board 18522).
+fn compare_caches(live: &Held, fresh: &Held, resumed: &BTreeSet<String>) -> Vec<String> {
+    let (here, there) = match (&live.part_cache, &fresh.part_cache_opened) {
         (None, None) => return Vec::new(),
         (Some(here), Some(there)) => (here, there),
         (here, there) => {
@@ -1492,9 +1494,13 @@ async fn compare_keks(
 /// What the shadow's boot and openings removed from the disk the live daemon left, `before`, and
 /// `after_boot` (for part-cache directories, before `open_cell` reads into the small cache and
 /// evicts valid cached objects) / `after` (for all other directories), that no state of the live
-/// daemon's accounts for (the module's docs).
+/// daemon's accounts for (the module's docs). Not the files of objects `fresh`'s part cache kept
+/// as it opened ([`Held::part_cache_opened`]), nor their directories: its work evicted them after,
+/// as a cache does (a hand-over its boot finishes, adopting its cell's segments, board 19027);
+/// [`compare_caches`] holds what it opened with against what the live one keeps.
 fn thrown_away(
     live: &Held,
+    fresh: &Held,
     before: &BTreeMap<PathBuf, host_fs::mem::Stat>,
     after_boot: &BTreeMap<PathBuf, host_fs::mem::Stat>,
     after: &BTreeMap<PathBuf, host_fs::mem::Stat>,
@@ -1529,6 +1535,15 @@ fn thrown_away(
             [relative(&dir.join("cladefs-parts")), relative(&dir.join("cladefs-superseding"))]
         })
         .collect();
+    // Of each shard the shadow's cache opened, the directory of its objects' files, and their keys.
+    let opened: Vec<(PathBuf, Vec<&String>)> = match &fresh.part_cache_opened {
+        Some(cache) => (shards.iter().zip(&cache.shards))
+            .filter_map(|(dir, kept)| {
+                Some((relative(&dir.join("cladefs-parts")), kept.as_ref()?.keys().collect()))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     let removed = before.keys().filter(|path| {
         let in_shard = shard_roots.iter().any(|dir| path.starts_with(dir));
         let checked = if in_shard { after_boot } else { after };
@@ -1545,7 +1560,17 @@ fn thrown_away(
         let uninitialized = uninitialized_shards.iter().any(|dir| path.starts_with(dir));
         let cache_busy = busy_cache && cache_parts.iter().any(|dir| path.starts_with(dir));
         let in_wal = wal_dirs.iter().any(|dir| path.starts_with(dir));
-        !(of_a_cell || kept || uninitialized || cache_busy || in_wal)
+        // An object's file, or a directory holding one, the shadow's cache opened with.
+        let evicted = opened.iter().any(|(parts, keys)| {
+            let within = path.strip_prefix(parts).ok().and_then(Path::to_str);
+            within.is_some_and(|within| {
+                keys.iter().any(|key| {
+                    key.strip_prefix(within)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+            })
+        });
+        !(of_a_cell || kept || uninitialized || cache_busy || in_wal || evicted)
     });
     // A directory removed with what it held: said once.
     let mut said: Vec<&PathBuf> = Vec::new();
