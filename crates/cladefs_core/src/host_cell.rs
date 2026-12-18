@@ -2154,9 +2154,11 @@ fn fork_failure(cell: CellId, err: Failure) -> anyhow::Error {
         Failure::Bucket(refused @ bucket_cell::Error::Decommissioned(_)) => {
             anyhow::Error::new(Errno::ESTALE).context(format!("forking to cell {cell}: {refused}"))
         }
-        Failure::Bucket(gated @ bucket_cell::Error::FormatGated { .. }) => {
-            anyhow::Error::new(gated).context(format!("forking to cell {cell}"))
-        }
+        // Kept as it is, for its errno (`bucket::bucket_error_errno`'s `ENOTSUP`): a bucket's
+        // format gate, its write floor among them.
+        Failure::Bucket(
+            gated @ (bucket_cell::Error::FormatGated { .. } | bucket_cell::Error::Gates(_)),
+        ) => anyhow::Error::new(gated).context(format!("forking to cell {cell}")),
         err => anyhow::anyhow!("forking to cell {cell}: {err}"),
     }
 }
@@ -2195,6 +2197,13 @@ pub(crate) async fn fork_ephemeral_from(
 ) -> Result<(), Error> {
     let origin = uploader.origin();
     let host = crate::ephemeral_host::host_on(host_ctx)?;
+    // Its reference goes into its parent's bucket. One below this build's write floor refuses it,
+    // and refuses the retiring of what a fork stopped there leaves, so that its journal entry
+    // stayed: refused first, the fork leaves nothing (review 1488).
+    uploader
+        .check_reference_writable()
+        .await
+        .map_err(|err| Error::new(fork_failure(child.cell, err)))?;
     let inheriting = uploader.inheriting(child).await?;
     make_dir(path)?;
     let cell = child.cell;

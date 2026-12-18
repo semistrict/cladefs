@@ -1688,6 +1688,10 @@ struct AtVersion {
     /// in the bucket (either loaded directly during `version()` recovery or ensured by an earlier
     /// fork; board 15702).
     checkpointed: std::sync::atomic::AtomicBool,
+    /// Whether its cell's bucket, which takes its forks' references, was found at or above this
+    /// build's write floor ([`VersionSource::check_reference_writable`]): asked of the bucket
+    /// until it is, then no more, as a ratchet only rises.
+    refers_writable: std::sync::atomic::AtomicBool,
 }
 
 /// Immutable state shared by a named reader and all forks of its cut. The holder
@@ -1733,6 +1737,7 @@ impl AtVersion {
             sealing: std::sync::Mutex::new(sealing),
             state,
             checkpointed: std::sync::atomic::AtomicBool::new(exact_checkpoint),
+            refers_writable: std::sync::atomic::AtomicBool::new(false),
         };
 
         Ok((Arc::new(at_version), recovered, keys))
@@ -1812,8 +1817,11 @@ impl VersionSource {
         let inheriting = self.inheriting(child).await?;
         let sealing = at.sealing.lock().unwrap().clone();
         let checkpointed = at.checkpointed.load(std::sync::atomic::Ordering::Acquire);
+        // Before its child opens on the version's state: its protocol, run behind that, writes the
+        // child's head in its bucket and its reference in its parent's.
         let storage = self.bucket.storage_for(child.cell).await?;
         formats::gates::check_writable_storage(storage).map_err(bucket_cell::Error::from)?;
+        self.check_reference_writable().await?;
         let (saved, spawn, bucket) = (at.clone(), self.spawn.clone(), self.bucket.clone());
         let made = Box::new(move || {
             saved.checkpointed.store(true, std::sync::atomic::Ordering::Release);
@@ -1831,6 +1839,22 @@ impl VersionSource {
             protection: self.protection.clone(),
             release: None,
         })
+    }
+
+    /// Refuses a fork of the version, before anything of it is made on its host, if the version's
+    /// bucket is below this build's write floor: every fork's reference goes there, an ephemeral
+    /// one's first ([`lifecycle::fork_ephemeral_with`]), and a bucket refusing it refuses its
+    /// retiring too. Its bucket is asked until it is found writable and never after, as a ratchet
+    /// only rises: no fork after the first waits on it.
+    pub async fn check_reference_writable(&self) -> Result<(), Failure> {
+        use std::sync::atomic::Ordering;
+        if self.at.refers_writable.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let storage = self.bucket.storage_for(self.at.origin.parent).await?;
+        formats::gates::check_writable_storage(storage).map_err(bucket_cell::Error::from)?;
+        self.at.refers_writable.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub async fn forked_ephemeral(
@@ -2323,6 +2347,8 @@ impl<D: Dir> Uploader<D> {
         let origin = Origin { parent: cell, at: named.at, epoch: named.epoch };
         let sealing = self.cell().keys().clone();
         let state = writer.version_state(version, named.at);
+        // Its child's bucket alone: its parent's, which takes the fork's reference, is this cell's,
+        // written by the writer above, which no bucket below the floor let it take.
         match self.bucket.storage_for(child.cell).await {
             Ok(storage) => {
                 if let Err(err) = formats::gates::check_writable_storage(storage)
