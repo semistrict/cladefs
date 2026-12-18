@@ -47,16 +47,25 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// file recording dead extents punched via `FALLOC_FL_PUNCH_HOLE` prior to coalesced upload.
 pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 21);
 
-/// Cell directory format written when a bucket's `storage` ratchet is below
-/// `STORAGE_LOCAL_PUNCH_TAIL` (v9, doc-28).
-pub const FORMAT_STORAGE_V6: u32 = 20;
+/// Cell directory format written when a bucket's `storage` ratchet is at the write floor
+/// (`OLDEST_WRITABLE_STORAGE` = 8) and below `STORAGE_LOCAL_PUNCH_TAIL` (v9, doc-28).
+pub const FORMAT_STORAGE_V8: u32 = 20;
 
-/// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28).
-pub const fn format_for_storage(storage: u32) -> u32 {
+/// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28),
+/// refusing any level outside `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` via
+/// [`formats::gates::check_writable_storage`].
+pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError> {
+    const _: () = assert!(
+        formats::gates::OLDEST_WRITABLE_STORAGE == 8
+            && formats::gates::CURRENT_STORAGE == bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL,
+        "storage ratchet floor/current moved: update local_cell::layout::format_for_storage arms \
+         and drop pre-floor encoders"
+    );
+    formats::gates::check_writable_storage(storage)?;
     if storage >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
-        FORMAT.current
+        Ok(FORMAT.current)
     } else {
-        FORMAT_STORAGE_V6
+        Ok(FORMAT_STORAGE_V8)
     }
 }
 
@@ -78,7 +87,7 @@ pub(crate) fn storage_for_dir<D: Dir>(dir: &D) -> u32 {
 
 /// Returns the cell directory format version to write for `dir` based on its bucket's storage
 /// ratchet.
-pub(crate) fn format_for_dir<D: Dir>(dir: &D) -> u32 {
+pub(crate) fn format_for_dir<D: Dir>(dir: &D) -> Result<u32, formats::gates::GateError> {
     format_for_storage(storage_for_dir(dir))
 }
 
@@ -239,10 +248,11 @@ impl CellFile {
         ))
     }
 
-    /// Formats `self` for a bucket gated at `storage` (doc-28): writes v21 when `storage >= 9`,
-    /// or v20 otherwise.
+    /// Formats `self` for a bucket gated at `storage` (doc-28): enforces the storage write floor
+    /// and writes v21 when `storage >= STORAGE_LOCAL_PUNCH_TAIL` (9) or v20 at the write floor (8).
     pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
-        Ok(self.text_as(format_for_storage(storage)))
+        let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
+        Ok(self.text_as(format))
     }
 
     #[cfg(test)]

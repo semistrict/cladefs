@@ -212,17 +212,23 @@ fn head_keyed_shared_fast_wal() -> Head {
 }
 
 /// Checks `EpochState::decode` round-trips keyed shared WAL streams and rejects illegal
-/// `SharedWal` coordinates and pre-layout-39 storage gates.
+/// `SharedWal` coordinates and pre-floor storage gates.
 #[test]
 fn epoch_state_validates_shared_wal_and_storage_gates() {
     let keyed = head_keyed_shared_fast_wal();
     let state = EpochState::of(&keyed, 4, 1);
     let decoded = EpochState::decode(CELL, 4, 1, &state.encode()).unwrap();
     assert_eq!(decoded.fast_wal, keyed.fast_wal);
-    for gated in 1u32..layout::STORAGE_EPOCH_STATES {
+    for gated in 1u32..formats::gates::OLDEST_STORAGE {
         assert!(matches!(
             state.encode_for_storage(gated),
-            Err(crate::Error::FormatGated { needed: layout::STORAGE_EPOCH_STATES, .. })
+            Err(crate::Error::Gates(formats::GateError::IncompatibleGate { knob: "storage", .. }))
+        ));
+    }
+    for gated in formats::gates::OLDEST_STORAGE..formats::gates::OLDEST_WRITABLE_STORAGE {
+        assert!(matches!(
+            state.encode_for_storage(gated),
+            Err(crate::Error::Gates(formats::GateError::BelowWriteFloor { .. }))
         ));
     }
 
@@ -279,10 +285,11 @@ fn head_wal_clear() -> Head {
     Head { epoch: 1, opened: Some(1), level: Some(Fsync::Wal), wal: None, ..head_root() }
 }
 
-/// Checks format 39 records and states convert cleanly to format 40 (`wal: None`), while storage
-/// v6 writes frozen format 39 and refuses `Record::wal` / `Fsync::Wal` until storage v7.
+/// Checks format 39 records and states convert cleanly to format 40+ (`wal: None`), while
+/// `encode_for_storage` refuses storage levels below `OLDEST_WRITABLE_STORAGE` and writes format 41
+/// for both writable storage levels (board 18791).
 #[test]
-fn v39_records_convert_and_wal_is_gated_until_storage_v7() {
+fn v39_records_convert_and_encode_enforces_write_floor() {
     let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 39);
     for (name, bytes) in cases {
         if name.starts_with("head-") {
@@ -297,30 +304,37 @@ fn v39_records_convert_and_wal_is_gated_until_storage_v7() {
     }
 
     let wal_rec = Record::of(&Head { paths: Paths::NEW, ..head_wal() });
-    assert!(matches!(
-        wal_rec.encode_for_storage(layout::STORAGE_EPOCH_STATES),
-        Err(crate::Error::FormatGated {
-            family: "storage",
-            needed: layout::STORAGE_WAL,
-            gated: layout::STORAGE_EPOCH_STATES,
-        })
-    ));
-    let plain = Record::of(&Head { paths: Paths::NEW, opened: Some(1), ..head_root() });
-    let (fmt6, bytes6) = plain.encode_for_storage(layout::STORAGE_EPOCH_STATES).unwrap();
-    assert_eq!(fmt6, layout::FORMAT_STORAGE_V6);
-    assert_eq!(Record::decode(CELL, &bytes6).unwrap().format, 39);
-    let (fmt7, bytes7) = wal_rec.encode_for_storage(layout::STORAGE_WAL).unwrap();
-    assert_eq!(fmt7, 40);
-    let decoded7 = Record::decode(CELL, &bytes7).unwrap();
-    assert_eq!(decoded7.format, 40);
-    assert_eq!(decoded7.level, Some(Fsync::Wal));
-    assert_eq!(decoded7.wal, Some(GOLDEN_WAL_UUID));
+    let state = EpochState::of(&head_root(), 4, 1);
+    for below in formats::gates::OLDEST_STORAGE..formats::gates::OLDEST_WRITABLE_STORAGE {
+        assert!(matches!(
+            wal_rec.encode_for_storage(below),
+            Err(crate::Error::Gates(formats::GateError::BelowWriteFloor { gated, floor }))
+                if gated == below && floor == formats::gates::OLDEST_WRITABLE_STORAGE
+        ));
+        assert!(matches!(
+            state.encode_for_storage(below),
+            Err(crate::Error::Gates(formats::GateError::BelowWriteFloor { gated, floor }))
+                if gated == below && floor == formats::gates::OLDEST_WRITABLE_STORAGE
+        ));
+    }
+    for writable in [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE] {
+        let (fmt, bytes) = wal_rec.encode_for_storage(writable).unwrap();
+        assert_eq!(fmt, FORMAT.current);
+        let decoded = Record::decode(CELL, &bytes).unwrap();
+        assert_eq!(decoded.format, FORMAT.current);
+        assert_eq!(decoded.level, Some(Fsync::Wal));
+        assert_eq!(decoded.wal, Some(GOLDEN_WAL_UUID));
+
+        let (sfmt, sbytes) = state.encode_for_storage(writable).unwrap();
+        assert_eq!(sfmt, FORMAT.current);
+        assert_eq!(EpochState::decode(CELL, 4, 1, &sbytes).unwrap().format, FORMAT.current);
+    }
 }
 
-/// Checks format 40 records and states remain readable at format 41, storage v7 still writes
-/// format 40, and expiring GC `ReaderPin` creation is gated until storage v8 (board 16957).
+/// Checks format 40 records and states remain readable at format 41, and expiring GC `ReaderPin`
+/// creation works at storage v8 and is refused below the write floor (board 16957, board 18791).
 #[test]
-fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
+fn v40_records_convert_and_reader_pins_work_at_write_floor() {
     let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 40);
     for (name, bytes) in cases {
         if name.starts_with("head-") {
@@ -334,34 +348,30 @@ fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
     }
 
     let wal_rec = Record::of(&Head { paths: Paths::NEW, ..head_wal() });
-    let (fmt7, bytes7) = wal_rec.encode_for_storage(layout::STORAGE_WAL).unwrap();
-    assert_eq!(fmt7, layout::FORMAT_STORAGE_V7);
-    assert_eq!(Record::decode(CELL, &bytes7).unwrap().format, 40);
-    let (fmt8, bytes8) = wal_rec.encode_for_storage(layout::STORAGE_READER_PINS).unwrap();
+    let (fmt8, bytes8) =
+        wal_rec.encode_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).unwrap();
     assert_eq!(fmt8, 41);
     assert_eq!(Record::decode(CELL, &bytes8).unwrap().format, 41);
 
     futures::executor::block_on(async {
         let base = crate::testing::SimBucket::new();
-        let v7 = crate::testing::Direct(
-            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_WAL)),
-        );
+        let below = formats::gates::OLDEST_WRITABLE_STORAGE - 1;
+        let v7 = crate::testing::Direct(base.with_ratchet(crate::testing::ratchet_at(below)));
         let err = crate::reader_pin::ReaderPin::acquire(&v7, CELL, 0)
             .await
-            .expect_err("storage v7 must refuse ReaderPin::acquire");
+            .expect_err("storage below write floor must refuse ReaderPin::acquire");
         assert!(
             matches!(
                 err,
-                crate::Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_READER_PINS,
-                    gated: layout::STORAGE_WAL,
-                }
+                crate::Error::Gates(formats::GateError::BelowWriteFloor {
+                    gated,
+                    floor: formats::gates::OLDEST_WRITABLE_STORAGE,
+                }) if gated == below
             ),
-            "unexpected error for storage v7 ReaderPin::acquire: {err:?}"
+            "unexpected error for below-floor ReaderPin::acquire: {err:?}"
         );
         let v8 = crate::testing::Direct(
-            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_READER_PINS)),
+            base.with_ratchet(crate::testing::ratchet_at(formats::gates::OLDEST_WRITABLE_STORAGE)),
         );
         let pin = crate::reader_pin::ReaderPin::acquire(&v8, CELL, 0).await.unwrap();
         assert!(matches!(

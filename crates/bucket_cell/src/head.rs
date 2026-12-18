@@ -674,28 +674,11 @@ pub(crate) async fn take_cancellable(
             Head { epoch, holder: take_holder, token, kind, wal: next_wal, level, ..head.clone() };
         let Some(storage) = race(cancel, bucket.storage_for(cell)).await else { return Ok(None) };
         let storage = storage?;
-        if storage < layout::STORAGE_EPOCH_STATES {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_EPOCH_STATES,
-                gated: storage,
-            });
-        }
-        if level == Some(layout::Fsync::Wal) && storage < layout::STORAGE_WAL {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_WAL,
-                gated: storage,
-            });
-        }
+        formats::gates::check_writable_storage(storage)?;
         // Whether its writer opens the taking lazily after the claim.
         #[cfg(feature = "full")]
         let mut opens_later = false;
-        next.format = layout::format_for_storage(if head.format >= 40 {
-            storage.max(layout::STORAGE_WAL)
-        } else {
-            storage
-        });
+        next.format = layout::format_for_storage(storage)?;
         if head.state.is_some() {
             next.legacy = None;
         }
@@ -804,6 +787,12 @@ impl From<bucket::Refused> for Unwritten {
     }
 }
 
+impl From<formats::gates::GateError> for Unwritten {
+    fn from(err: formats::gates::GateError) -> Self {
+        Self::FormatGated(err.into())
+    }
+}
+
 /// Writes `next`, the head after the one `found` holds, conditional on it being still what
 /// `found` saw (rule `head_swap`; without it, as a test shows it needed, whatever is there). A
 /// write that landed though its answer was lost, its bytes read back, is its own.
@@ -840,13 +829,8 @@ async fn write(
             "{cell}: a record naming no paths of its epochs (doc-33, Keys)"
         ))));
     }
-    let record_storage = if found_head.is_some_and(|found| found.format >= 40) {
-        storage.max(layout::STORAGE_WAL)
-    } else {
-        storage
-    };
     let (format, bytes) =
-        Record::of(&next).encode_for_storage(record_storage).map_err(Unwritten::FormatGated)?;
+        Record::of(&next).encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
     next.format = format;
     let key = layout::head(cell);
     let version = match rules().head_swap {
@@ -912,7 +896,7 @@ pub(crate) async fn birth(
 /// cladefs: `head` as its making at `storage` creates it ([`birth`]), and the bytes it creates: a
 /// taking record ([`born_record_for_storage`]), its swaps none yet.
 fn born(head: Head, storage: u32) -> Result<(Head, Vec<u8>), Error> {
-    let mut head = as_made(Head { swaps: 0, ..head }, storage);
+    let mut head = as_made(Head { swaps: 0, ..head }, storage)?;
     let (format, bytes) = born_record_for_storage(&head, storage)?;
     head.format = format;
     Ok((head, bytes))
@@ -922,8 +906,8 @@ fn born(head: Head, storage: u32) -> Result<(Head, Vec<u8>), Error> {
 /// (doc-33, Keys): every epoch's objects under its own path ([`layout::Paths::NEW`]). Its maker's
 /// writer holds what its create writes, whether the create is this host's [`birth`] or a making's
 /// behind it (board 16305): keyed otherwise, its objects are where no reader of its record looks.
-pub fn as_made(head: Head, storage: u32) -> Head {
-    Head { format: layout::format_for_storage(storage), paths: layout::Paths::NEW, ..head }
+pub fn as_made(head: Head, storage: u32) -> Result<Head, formats::gates::GateError> {
+    Ok(Head { format: layout::format_for_storage(storage)?, paths: layout::Paths::NEW, ..head })
 }
 
 /// cladefs: the format and bytes of the record a cell's making creates of `head` at `storage`

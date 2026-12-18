@@ -263,6 +263,34 @@ mod tests {
             .expect("a fork's record")
     }
 
+    /// The frozen layout-39 (`OLDEST_STORAGE`, storage 6) `Record` bytes embedded in
+    /// `formats/unborn-making/1/root-oldest-storage.bin`. This build no longer writes layout 39
+    /// (its write floor is `OLDEST_WRITABLE_STORAGE` = 8), so `Makings::write` tests the frozen
+    /// format-1 JSON encoding around these bytes while `Makings::read` / `written` still decode
+    /// the layout-39 record inside.
+    const LEGACY_STORAGE_6_HEAD: &[u8] = &[
+        0x27, 0x00, 0x00, 0x00, 0xe1, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xed, 0x5e, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    fn root_oldest_storage_fixture() -> MakingRecord {
+        MakingRecord {
+            format: FORMAT.current,
+            cell: CELL,
+            storage: OLDEST_STORAGE,
+            head: LEGACY_STORAGE_6_HEAD.to_vec(),
+            fork: None,
+            unknown: serde_json::Map::new(),
+        }
+        .checked()
+        .expect("legacy storage-6 record remains readable")
+    }
+
     struct Makings;
 
     impl formats::golden::Family for Makings {
@@ -271,7 +299,7 @@ mod tests {
         fn write() -> Vec<(&'static str, Vec<u8>)> {
             vec![
                 ("root", root(CURRENT_STORAGE).encode()),
-                ("root-oldest-storage", root(OLDEST_STORAGE).encode()),
+                ("root-oldest-storage", root_oldest_storage_fixture().encode()),
                 ("fork", fork().encode()),
             ]
         }
@@ -400,5 +428,14 @@ mod tests {
             MakingRecord::of(CELL, (&head, CURRENT_STORAGE), Some((VERSION, of_itself))).is_err(),
             "a fork of itself"
         );
+        // Planning below this build's write floor is refused, while the floor and current succeed.
+        let floor = formats::gates::OLDEST_WRITABLE_STORAGE;
+        let below = MakingRecord::of(CELL, (&planned(Made::Root), floor - 1), None)
+            .expect_err("storage below write floor must be refused");
+        assert!(
+            below.to_string().contains("write floor"),
+            "expected write floor error, got: {below:#}"
+        );
+        MakingRecord::of(CELL, (&planned(Made::Root), floor), None).unwrap();
     }
 }

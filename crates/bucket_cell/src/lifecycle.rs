@@ -182,7 +182,7 @@ async fn refer(
     if let Some(here) = bucket.mirrors()
         && here.marked(origin.parent, origin.at).await?
     {
-        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let format = layout::format_for_storage(bucket.ratchet().storage())?;
         let bytes = layout::encode(&layout::Reference::of_format(owner, format));
         here.create(&key, bytes).await?;
         return Ok(Referred { owner, here: true, again });
@@ -191,7 +191,7 @@ async fn refer(
     // version's mirror marked meanwhile or not (a test's). Encode using the parent bucket's own
     // storage gate rather than home's (board 15151).
     failpoint!("version::unmarked");
-    let format = layout::format_for_storage(bucket.storage_for(origin.parent).await?);
+    let format = layout::format_for_storage(bucket.storage_for(origin.parent).await?)?;
     let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     bucket::create(bucket, &key, bytes).await?;
     Ok(Referred { owner, here: false, again })
@@ -212,10 +212,9 @@ async fn refer_in_parent(
 ) -> Result<(), Error> {
     let key = layout::reference(origin.parent, origin.at, child);
     // Use `origin.parent`'s bucket gate rather than `child`'s home bucket gate so cross-bucket
-    // promotion never writes a higher-layout reference into an older-gated parent bucket
-    // (board 15163, review 246 finding 1325).
+    // promotion never writes into a parent bucket below the write floor (board 15163, board 18791).
     let storage = bucket.storage_for(origin.parent).await?;
-    let format = layout::format_for_storage(storage);
+    let format = layout::format_for_storage(storage)?;
     let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     bucket::create(bucket, &key, bytes).await?;
     Ok(())
@@ -265,7 +264,7 @@ async fn leave_parents(
             if !here.marked(origin.parent, origin.at).await? {
                 return Ok(());
             }
-            let format = layout::format_for_storage(bucket.ratchet().storage());
+            let format = layout::format_for_storage(bucket.ratchet().storage())?;
             here.create(&key, layout::encode(&layout::Reference::of_format(owner, format))).await?;
             failpoint!("version::rechecked");
         }
@@ -307,7 +306,7 @@ pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Er
                 },
                 _ => bucket.ratchet().storage(),
             };
-            marks.push((mark, layout::format_for_storage(storage)));
+            marks.push((mark, layout::format_for_storage(storage)?));
         }
         // The creates' futures made first, as `bucket::delete_all`'s batches are: a stream mapping
         // them in holds the closure in its type, which a future awaiting this one is then not seen
@@ -325,12 +324,9 @@ pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Er
 /// [`retire`] on a single already-resolved non-routed bucket (`self.home` or a reached member in
 /// `RoutedBucket::retire`), using that bucket's own loaded ratchet directly (board 15151).
 #[cfg(feature = "full")]
-pub(crate) async fn retire_direct(
-    bucket: &impl Bucket,
-    keys: &[&str],
-) -> Result<(), bucket::Refused> {
+pub(crate) async fn retire_direct(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Error> {
     if rules().retirements_marked {
-        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let format = layout::format_for_storage(bucket.ratchet().storage())?;
         let marks: Vec<String> = keys.iter().filter_map(|key| layout::retired_of(key)).collect();
         let marking: Vec<_> =
             marks.iter().map(|mark| mark_retired_as(bucket, mark, format)).collect();
@@ -338,7 +334,8 @@ pub(crate) async fn retire_direct(
             futures::stream::iter(marking).buffer_unordered(MARKS_AT_ONCE).collect().await;
         marked.into_iter().collect::<Result<(), _>>()?;
     }
-    bucket::delete_all(bucket, keys).await
+    bucket::delete_all(bucket, keys).await?;
+    Ok(())
 }
 
 /// How many references' marks [`retire`] writes at once.
@@ -365,7 +362,7 @@ async fn retire_one(bucket: &impl Bucket, key: &str) -> Result<(), Error> {
             layout::Kind::Reference { parent, .. } => bucket.storage_for(parent).await?,
             _ => bucket.ratchet().storage(),
         };
-        mark_retired_as(bucket, &mark, layout::format_for_storage(storage)).await?;
+        mark_retired_as(bucket, &mark, layout::format_for_storage(storage)?).await?;
     }
     bucket::delete(bucket, key).await?;
     Ok(())
@@ -551,6 +548,28 @@ mod full_ops {
         AlreadyUploaded(Head),
     }
 
+    /// Refuses the making of `child` in the bucket (a fork of `origin`, or an ephemeral cell's
+    /// promotion), before anything of it is written there or on its host, if a bucket it writes
+    /// to is below this build's write floor ([`layout::format_for_storage`]): `child`'s own, which
+    /// takes its head, or its parent's, which takes its reference once that head has landed.
+    /// Refused only at the reference, a making across buckets left the head it had just made, and
+    /// a promotion's host the marker that has a delete end that head (review 1488).
+    ///
+    /// A fork whose version's mirror is marked in the child's bucket refers there ([`refer`]), and
+    /// is refused all the same: telling it apart costs every fork across buckets a read of the
+    /// mark, for a parent's bucket its operator has yet to ratchet.
+    pub async fn check_child_writable(
+        bucket: &impl Bucket,
+        child: CellId,
+        origin: Option<Origin>,
+    ) -> Result<(), Error> {
+        layout::format_for_storage(bucket.storage_for(child).await?)?;
+        if let Some(origin) = origin {
+            layout::format_for_storage(bucket.storage_for(origin.parent).await?)?;
+        }
+        Ok(())
+    }
+
     /// cladefs: prepares `child`, an ephemeral cell of kind `kind` and wrapped `keys`, to live in
     /// its home bucket (board 14975, board 15005 / review 236):
     ///
@@ -572,14 +591,7 @@ mod full_ops {
         incarnation: u64,
         keys: &PromoteKeys,
     ) -> Result<Promoted, Error> {
-        let storage = bucket.storage_for(child).await?;
-        if storage < layout::STORAGE_EPOCH_STATES {
-            return Err(Error::FormatGated {
-                family: "storage",
-                needed: layout::STORAGE_EPOCH_STATES,
-                gated: storage,
-            });
-        }
+        check_child_writable(bucket, child, origin).await?;
         let check_decommissioned = async || -> Result<bool, Error> {
             // `incarnation == 0` marks a standalone ephemeral cell promoted from a daemon without
             // `CLADEFSD_EPHEMERAL` configured (board 15048, review 241 finding 1247).
@@ -712,13 +724,16 @@ mod full_ops {
         refused_if_decommissioned(bucket, origin, incarnation, child).await
     }
 
-    /// The writing half of [`refer_ephemeral`]: its index entry, then its reference.
+    /// The writing half of [`refer_ephemeral`]: checks `origin.parent`'s bucket against this
+    /// build's write floor, then writes its index entry and reference.
     async fn write_ephemeral_reference(
         bucket: &impl Bucket,
         origin: Origin,
         incarnation: u64,
         child: CellId,
     ) -> Result<(), Error> {
+        let storage = bucket.storage_for(origin.parent).await?;
+        layout::format_for_storage(storage)?;
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
         bucket::create(bucket, &index, Vec::new()).await?;
         let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
@@ -1417,7 +1432,7 @@ mod full_ops {
                 return Err(Error::NotShared(origin.parent));
             }
         }
-        bucket.storage_for(child).await?;
+        check_child_writable(bucket, child, Some(origin)).await?;
         // The child's head, with its keys, before anything of the fork is made: a refusal of them
         // makes nothing (board 14744).
         if let Some(inheriting) = &inheriting {
@@ -1658,12 +1673,12 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
-    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
-    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
-    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
-    refer_ephemeral, referenced_at, resume_claimed, transfer_promotion, unrefer_ephemeral,
-    unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
+    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, check_child_writable,
+    decommission, delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references,
+    fork_claimed, fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version,
+    fork_version_keyed, fork_version_keyed_with, has_ephemeral_reference, place_token,
+    promote_ephemeral, raise_token, refer_ephemeral, referenced_at, resume_claimed,
+    transfer_promotion, unrefer_ephemeral, unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1923,4 +1938,231 @@ pub async fn give_up_fork(
     let ours = |found: &Head| found.is_child_of(owner) && found.forking() == Some(version);
     let none = ended(Head::of(Made::Own, owner), holder);
     delete_if(bucket, child, (holder, token), none, ours).await
+}
+
+#[cfg(all(test, feature = "full"))]
+mod tests {
+    use super::*;
+    use crate::object_bucket::ObjectBucket;
+    use crate::routed::{Resolve, RoutedBucket};
+    use formats::gates::{CURRENT_REMOVED_FXFS, GateError, Gates, OLDEST_WRITABLE_STORAGE};
+    use futures::executor::block_on;
+    use std::sync::Arc;
+
+    /// Minimal resolver simulating a parent bucket (bucket 1) that was unreachable at boot so
+    /// boot's check never saw it and it is first resolved on demand when forking or promoting.
+    struct ParentResolver(Arc<ObjectBucket>);
+
+    impl Resolve<ObjectBucket> for ParentResolver {
+        fn open<'a>(
+            &'a self,
+            _: &'a ObjectBucket,
+            number: u16,
+        ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, Error>> {
+            assert_eq!(number, 1, "unexpected bucket number {number}");
+            let parent = self.0.clone();
+            Box::pin(async move {
+                crate::gates::load_once_for_host(&*parent, parent.ratchet()).await?;
+                Ok(parent)
+            })
+        }
+
+        fn loads_gates(&self) -> bool {
+            true
+        }
+    }
+
+    /// Sets up `parent` (bucket 1, storage 7 — below floor) with a live parent cell that has a
+    /// version at `(at = 1, epoch = 1)`, and `home` (bucket 2, storage 8 — at floor) routed to
+    /// `parent` on demand. Returns `(routed_home, parent_raw, parent_cell, origin)`.
+    async fn home_at_floor_parent_below_floor()
+    -> (RoutedBucket<ObjectBucket>, Arc<ObjectBucket>, Arc<crate::keys::Ring>, Origin) {
+        let floor = OLDEST_WRITABLE_STORAGE;
+        let below = floor - 1;
+        let parent =
+            Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), ""));
+        let home = Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), ""));
+
+        // Format bucket 1 and bucket 2 in the registry, create a parent cell with a version, then
+        // pin bucket 1's stored metadata to `below` (7) and bucket 2's to `floor` (8) as if bucket
+        // 1 stayed below the write floor and was unreachable at boot.
+        crate::identity::format(&*parent, &crate::identity::Details::default()).await.unwrap();
+        crate::identity::add(
+            &*parent,
+            &crate::identity::Details::default(),
+            &*home,
+            crate::identity::Details::default(),
+        )
+        .await
+        .unwrap();
+
+        let parent_cell = layout::test_cell((1u64 << 48) | 1);
+        create(&*parent, parent_cell, 100).await.unwrap();
+        let found = head::read(&*parent, parent_cell).await.unwrap();
+        let held = head::take(
+            &*parent,
+            parent_cell,
+            found,
+            &head::Taking {
+                holder: 10,
+                token: 1,
+                kind: Some(crate::cell::Kind::Disk),
+                ..head::Taking::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ring = crate::keys::Ring::writing_under(
+            parent_cell,
+            extent_keys::Secret::from_bytes(&[7u8; 32]),
+        );
+        let writer = crate::writer::Writer::holding(
+            parent.clone(),
+            parent_cell,
+            held,
+            None,
+            ring.clone(),
+            crate::writer::Open::Eager,
+        )
+        .await
+        .unwrap();
+        let ext = extent_device::ExtentId::new(parent_cell.id, 1);
+        let builder = crate::batch::SegmentBuilder::from(crate::batch::Commit {
+            tag: 1,
+            extents: vec![(ext, b"parent-v1".to_vec())],
+            ..crate::batch::Commit::default()
+        });
+        let seg = builder
+            .cut(layout::NewVersion { id: 1, keep_last: None }, &mut writer.chain())
+            .frame_as(writer.keys().encrypting(), writer.framing());
+        let at = writer.add_segment(seg).unwrap();
+        writer.upload(at).await.unwrap();
+        writer.acknowledge().await.unwrap();
+        writer.state_now().await.unwrap();
+
+        // Overwrite stored metadata in parent -> storage 7, home -> storage 8.
+        let parent_gates = Gates { storage: below, removed_fxfs: CURRENT_REMOVED_FXFS };
+        let parent_meta = crate::metadata::Metadata::new(
+            parent_gates,
+            (formats::gates::OLDEST_STORAGE..=below).collect(),
+        );
+        bucket::overwrite(&*parent, layout::METADATA, parent_meta.encode().into()).await.unwrap();
+        parent.ratchet().load(parent_gates).unwrap();
+
+        let home_gates = Gates { storage: floor, removed_fxfs: CURRENT_REMOVED_FXFS };
+        let home_meta = crate::metadata::Metadata::new(
+            home_gates,
+            (formats::gates::OLDEST_STORAGE..=floor).collect(),
+        );
+        bucket::overwrite(&*home, layout::METADATA, home_meta.encode().into()).await.unwrap();
+        home.ratchet().load(home_gates).unwrap();
+
+        let routed = RoutedBucket::new(home, Arc::new(ParentResolver(parent.clone())));
+        let version = writer.versions()[0];
+        let origin = Origin { parent: parent_cell, at: version.at, epoch: version.epoch };
+        (routed, parent, ring, origin)
+    }
+
+    async fn object_keys(bucket: &ObjectBucket) -> Vec<String> {
+        let mut keys: Vec<String> =
+            bucket.list("").await.unwrap().into_iter().map(|m| m.key).collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn fork_version_refuses_parent_bucket_below_write_floor_without_writing() {
+        block_on(async {
+            let (routed, parent, ring, origin) = home_at_floor_parent_below_floor().await;
+            let before = object_keys(&parent).await;
+            let home_before = object_keys(&routed.own()).await;
+            let child = layout::test_cell((2u64 << 48) | 1);
+            let err = fork_version(&routed, child, 1, origin, 200, Parents::Held(&ring))
+                .await
+                .expect_err("fork against parent at storage 7 must refuse");
+            assert!(
+                matches!(
+                    err,
+                    Error::Gates(GateError::BelowWriteFloor { gated, floor })
+                        if gated == OLDEST_WRITABLE_STORAGE - 1 && floor == OLDEST_WRITABLE_STORAGE
+                ),
+                "expected BelowWriteFloor, got {err:?}"
+            );
+            assert_eq!(
+                object_keys(&parent).await,
+                before,
+                "refused fork must write nothing into the parent bucket"
+            );
+            assert_eq!(
+                object_keys(&routed.own()).await,
+                home_before,
+                "refused fork must write nothing into the child's bucket either"
+            );
+        });
+    }
+
+    #[test]
+    fn fork_ephemeral_refuses_parent_bucket_below_write_floor_without_writing() {
+        block_on(async {
+            let (routed, parent, ring, origin) = home_at_floor_parent_below_floor().await;
+            let before = object_keys(&parent).await;
+            let home_before = object_keys(&routed.own()).await;
+            let child = layout::test_cell((2u64 << 48) | 2);
+            let err = fork_ephemeral(&routed, child, 1, origin, (42, Parents::Held(&ring)))
+                .await
+                .expect_err("ephemeral fork against parent at storage 7 must refuse");
+            assert!(
+                matches!(
+                    err,
+                    Error::Gates(GateError::BelowWriteFloor { gated, floor })
+                        if gated == OLDEST_WRITABLE_STORAGE - 1 && floor == OLDEST_WRITABLE_STORAGE
+                ),
+                "expected BelowWriteFloor, got {err:?}"
+            );
+            assert_eq!(
+                object_keys(&parent).await,
+                before,
+                "refused ephemeral fork must write nothing into the parent bucket"
+            );
+            assert_eq!(
+                object_keys(&routed.own()).await,
+                home_before,
+                "refused ephemeral fork must write nothing into the child's bucket either"
+            );
+        });
+    }
+
+    #[test]
+    fn promote_ephemeral_refuses_parent_bucket_below_write_floor_without_writing() {
+        block_on(async {
+            let (routed, parent, _ring, origin) = home_at_floor_parent_below_floor().await;
+            let before = object_keys(&parent).await;
+            let home_before = object_keys(&routed.own()).await;
+            let child = layout::test_cell((2u64 << 48) | 3);
+            let keys =
+                PromoteKeys { owner: 300, kek: None, deks: Vec::new(), inherited: Vec::new() };
+            let err =
+                promote_ephemeral(&routed, child, crate::cell::Kind::Disk, Some(origin), 42, &keys)
+                    .await
+                    .expect_err("promotion against parent at storage 7 must refuse");
+            assert!(
+                matches!(
+                    err,
+                    Error::Gates(GateError::BelowWriteFloor { gated, floor })
+                        if gated == OLDEST_WRITABLE_STORAGE - 1 && floor == OLDEST_WRITABLE_STORAGE
+                ),
+                "expected BelowWriteFloor, got {err:?}"
+            );
+            assert_eq!(
+                object_keys(&parent).await,
+                before,
+                "refused promotion must write nothing into the parent bucket"
+            );
+            assert_eq!(
+                object_keys(&routed.own()).await,
+                home_before,
+                "refused promotion must write nothing into the child's bucket either"
+            );
+        });
+    }
 }

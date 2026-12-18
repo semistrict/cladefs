@@ -25,7 +25,6 @@
 use crate::Daemon;
 use crate::control::saying;
 use crate::control::status as control_errno;
-use bucket_cell::Bucket as _;
 use bucket_cell::Writer;
 use bucket_cell::batch::{Commit, SegmentBuilder};
 use bucket_cell::cell::Kind;
@@ -417,26 +416,21 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     }
 }
 
-/// Checks that `cell`'s owning bucket storage format ratchet is at least `STORAGE_EPOCH_STATES`
-/// BEFORE writing any local prepare markers or tokens (board 15048, review 241 finding 1248,
-/// board 15200).
+/// Refuses a promotion of `cell`, made of `origin`, BEFORE any local prepare marker or token is
+/// written, if a bucket it writes to is below this build's write floor
+/// ([`lifecycle::check_child_writable`]). A marker left by a promotion declined only later
+/// has `DeleteCell` end a head which that bucket refuses to write too, so that the cell could not
+/// be deleted until its bucket was ratcheted (board 15048, review 241 finding 1248, board 15200;
+/// review 1488).
 async fn check_storage_gate(
     bucket: &RoutedBucket,
-    cell: bucket_cell::layout::CellId,
+    cell: CellId,
+    origin: Option<Origin>,
     context: &str,
 ) -> Result<(), Status> {
-    let storage = bucket.storage_for(cell).await.map_err(|err| bucket_err_status(context, err))?;
-    if storage < bucket_cell::layout::STORAGE_EPOCH_STATES {
-        return Err(bucket_err_status(
-            context,
-            bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_EPOCH_STATES,
-                gated: storage,
-            },
-        ));
-    }
-    Ok(())
+    lifecycle::check_child_writable(bucket, cell, origin)
+        .await
+        .map_err(|err| bucket_err_status(context, err))
 }
 
 /// Conservative upload-budget reservation for one staged promotion segment: accounts for raw
@@ -527,8 +521,8 @@ async fn prepare_inner(
     }
 
     let bucket = open_bucket(daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("preparing promotion of {}", meta.cell))
-        .await?;
+    let context = format!("preparing promotion of {}", meta.cell);
+    check_storage_gate(&bucket, meta.cell, meta.origin, &context).await?;
     let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1390,7 +1384,8 @@ async fn promote_live_memory_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
+    check_storage_gate(&bucket, meta.cell, meta.origin, &format!("promoting {}", meta.cell))
+        .await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1715,7 +1710,8 @@ async fn promote_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
+    check_storage_gate(&bucket, meta.cell, meta.origin, &format!("promoting {}", meta.cell))
+        .await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;

@@ -175,4 +175,15 @@ fn local_punch_tail_rejects_illegal_combinations_and_pre_ratchet() {
         LocalPunchTail::decode(&pre_v21).is_err(),
         "decode must refuse cell directory version < 21"
     );
+
+    // Cell descriptions honor the storage write floor (8 -> v20, 9 -> v21, <8 -> BelowWriteFloor).
+    let disk = CellFile { kind: Some(Kind::Disk), ephemeral: false, ..described() };
+    assert!(
+        disk.text_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE - 1).is_err(),
+        "storage below write floor must be refused"
+    );
+    let v20 = disk.text_for_storage(formats::gates::OLDEST_WRITABLE_STORAGE).unwrap();
+    assert!(v20.starts_with("cladefs cell directory 20\n"), "{v20}");
+    let v21 = disk.text_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+    assert!(v21.starts_with("cladefs cell directory 21\n"), "{v21}");
 }

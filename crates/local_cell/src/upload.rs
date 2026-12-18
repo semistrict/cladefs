@@ -989,7 +989,8 @@ pub async fn create_standalone_ephemeral(
     let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
     let ring = keys::ring(bucket, &cell_keys, cell, &head, true).await?;
     let holding = runtime.keys.ring.hold(ring.clone());
-    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage());
+    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage())
+        .map_err(bucket_cell::Error::from)?;
     let checkpoint = crate::LocalCheckpoint::root(
         capacity,
         crate::layout::versioned_as(&ephemeral_keys, dir_format),
@@ -1687,6 +1688,10 @@ struct AtVersion {
     /// in the bucket (either loaded directly during `version()` recovery or ensured by an earlier
     /// fork; board 15702).
     checkpointed: std::sync::atomic::AtomicBool,
+    /// Whether its cell's bucket, which takes its forks' references, was found at or above this
+    /// build's write floor ([`VersionSource::check_reference_writable`]): asked of the bucket
+    /// until it is, then no more, as a ratchet only rises.
+    refers_writable: std::sync::atomic::AtomicBool,
 }
 
 /// Immutable state shared by a named reader and all forks of its cut. The holder
@@ -1732,6 +1737,7 @@ impl AtVersion {
             sealing: std::sync::Mutex::new(sealing),
             state,
             checkpointed: std::sync::atomic::AtomicBool::new(exact_checkpoint),
+            refers_writable: std::sync::atomic::AtomicBool::new(false),
         };
 
         Ok((Arc::new(at_version), recovered, keys))
@@ -1811,7 +1817,11 @@ impl VersionSource {
         let inheriting = self.inheriting(child).await?;
         let sealing = at.sealing.lock().unwrap().clone();
         let checkpointed = at.checkpointed.load(std::sync::atomic::Ordering::Acquire);
-        self.bucket.storage_for(child.cell).await?;
+        // Before its child opens on the version's state: its protocol, run behind that, writes the
+        // child's head in its bucket and its reference in its parent's.
+        let storage = self.bucket.storage_for(child.cell).await?;
+        formats::gates::check_writable_storage(storage).map_err(bucket_cell::Error::from)?;
+        self.check_reference_writable().await?;
         let (saved, spawn, bucket) = (at.clone(), self.spawn.clone(), self.bucket.clone());
         let made = Box::new(move || {
             saved.checkpointed.store(true, std::sync::atomic::Ordering::Release);
@@ -1829,6 +1839,22 @@ impl VersionSource {
             protection: self.protection.clone(),
             release: None,
         })
+    }
+
+    /// Refuses a fork of the version, before anything of it is made on its host, if the version's
+    /// bucket is below this build's write floor: every fork's reference goes there, an ephemeral
+    /// one's first ([`lifecycle::fork_ephemeral_with`]), and a bucket refusing it refuses its
+    /// retiring too. Its bucket is asked until it is found writable and never after, as a ratchet
+    /// only rises: no fork after the first waits on it.
+    pub async fn check_reference_writable(&self) -> Result<(), Failure> {
+        use std::sync::atomic::Ordering;
+        if self.at.refers_writable.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let storage = self.bucket.storage_for(self.at.origin.parent).await?;
+        formats::gates::check_writable_storage(storage).map_err(bucket_cell::Error::from)?;
+        self.at.refers_writable.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub async fn forked_ephemeral(
@@ -1878,7 +1904,8 @@ impl VersionSource {
             at: at.origin.at,
             epoch: at.origin.epoch,
         };
-        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage());
+        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage())
+            .map_err(bucket_cell::Error::from)?;
         let checkpoint = crate::LocalCheckpoint::fork(
             parent,
             &at.state,
@@ -2320,8 +2347,17 @@ impl<D: Dir> Uploader<D> {
         let origin = Origin { parent: cell, at: named.at, epoch: named.epoch };
         let sealing = self.cell().keys().clone();
         let state = writer.version_state(version, named.at);
-        if let Err(err) = self.bucket.storage_for(child.cell).await {
-            return Err((err.into(), scratch));
+        // Its child's bucket alone: its parent's, which takes the fork's reference, is this cell's,
+        // written by the writer above, which no bucket below the floor let it take.
+        match self.bucket.storage_for(child.cell).await {
+            Ok(storage) => {
+                if let Err(err) = formats::gates::check_writable_storage(storage)
+                    .map_err(bucket_cell::Error::from)
+                {
+                    return Err((err.into(), scratch));
+                }
+            }
+            Err(err) => return Err((err.into(), scratch)),
         }
         let Some(state) = state else {
             return Ok(LocalForkAttempt::Fallback(scratch));
@@ -4692,23 +4728,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 return Err(Failure::from(bucket_cell::Error::Fenced));
             }
             // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without a
-            // durable volume (or on buckets not yet ratcheted to `STORAGE_WAL`) so a non-WAL host
-            // never fences a live writer or force-drops a marker before failing (review 899 #5291,
-            // #5292).
+            // durable volume so a non-WAL host never fences a live writer or force-drops a marker
+            // before failing (review 899 #5291, #5292).
             let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
                 || found.level == Some(bucket_cell::layout::Fsync::Wal);
             if is_wal_cell && self.explicit_wal_id().is_none() {
                 return Err(Failure::WalUnavailable);
-            }
-            if is_wal_cell {
-                let storage = bucket.storage_for(cell).await?;
-                if storage < bucket_cell::layout::STORAGE_WAL {
-                    return Err(Failure::from(bucket_cell::Error::FormatGated {
-                        family: "storage",
-                        needed: bucket_cell::layout::STORAGE_WAL,
-                        gated: storage,
-                    }));
-                }
             }
             // cladefs: recovered before the taking under its keys, as the taking will hold them,
             // unwrapped once for it (TASK-411.3); a head with none yet, a fork's child's or a new
@@ -4867,7 +4892,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let cell = recovering.cell();
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
-        let level = self.unborn_level(storage)?;
+        let level = (self.options.fsync == bucket_cell::layout::Fsync::Wal)
+            .then_some(bucket_cell::layout::Fsync::Wal);
         // cladefs: claimed in its create, its first claim's epoch opened (doc-33: `opened` = 1), so
         // that a taker going on from it walks what its maker uploaded before any state of its.
         let planned = Head {
@@ -4879,7 +4905,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             level,
             ..Head::of(bucket_cell::record::Made::Root, owner)
         };
-        let planned = head::as_made(planned, storage);
+        let planned = head::as_made(planned, storage).map_err(bucket_cell::Error::from)?;
         let kms = &self.keys.kms;
         let (head, cell_keys) = keys::root_taken(kms, cell, planned).await?;
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
@@ -4941,7 +4967,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.storage_for(cell).await?;
-        let level = self.unborn_level(storage)?;
+        let level = (self.options.fsync == bucket_cell::layout::Fsync::Wal)
+            .then_some(bucket_cell::layout::Fsync::Wal);
         // Claimed in its create, as a root made here is ([`Shared::start_root`]). Being made until
         // its fork is, as a fork of the bucket's path is (`forks_pending`, board 16688: this path
         // left the rule out, which turned off then changed nothing).
@@ -4958,7 +4985,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             level,
             ..Head::of(head_made, child.owner)
         };
-        let planned = head::as_made(planned, storage);
+        let planned = head::as_made(planned, storage).map_err(bucket_cell::Error::from)?;
         let (head, cell_keys) = inheriting.taken(planned)?;
         let head = Head { fast_wal: None, ..head };
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
@@ -5025,23 +5052,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         unborn.token.fetch_max(placement, std::sync::atomic::Ordering::AcqRel);
         Ok(Started::Making(unborn))
-    }
-
-    /// cladefs: the level an unborn cell's head is made at, of a bucket at `storage`: `Fsync::Wal`'s
-    /// if its uploader's options say so (refused below the storage version that has it), else none.
-    fn unborn_level(&self, storage: u32) -> Result<Option<bucket_cell::layout::Fsync>, Failure> {
-        if self.options.fsync != bucket_cell::layout::Fsync::Wal {
-            return Ok(None);
-        }
-        if storage < bucket_cell::layout::STORAGE_WAL {
-            return Err(bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_WAL,
-                gated: storage,
-            }
-            .into());
-        }
-        Ok(Some(bucket_cell::layout::Fsync::Wal))
     }
 
     /// cladefs: keeps the making of the cell `recovering` recovered, its head planned as `head` at
