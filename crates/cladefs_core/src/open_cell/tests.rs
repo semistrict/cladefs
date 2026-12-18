@@ -342,11 +342,10 @@ async fn forks_of_a_version_fetch_their_prediction_ahead() {
     version.close().await;
 }
 
-/// Board 18895: `OpenCell::create_at_version` (used by `cladefs_fskit`) opens a version without
-/// publishing any keeper under `<C>refs/<at>/`. Once the version is dropped, the extent freed,
-/// and the parent cell checkpointed and collected, reading from the still-open version fails.
+/// Board 18895: `OpenCell::create_at_version` (used by `cladefs_fskit`) must hold a keeper under
+/// `<C>refs/<at>/`. Once the version is dropped, the extent freed, and the parent cell
+/// checkpointed and collected, reading from the still-open version must still succeed.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 18895: OpenCell::create_at_version opens a version without publishing a keeper under <C>refs/<at>/"]
 async fn create_at_version_holds_keeper_against_drop_and_gc() {
     use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
     let dir = tempfile::tempdir().unwrap();
@@ -389,5 +388,466 @@ async fn create_at_version_holds_keeper_against_drop_and_gc() {
         "board 18895: live OpenCell::create_at_version lost its extent to GC after version drop"
     );
     version.close().await;
+    base.close().await;
+}
+
+/// Board 18895: `OpenCell::fork_local` must hand its version keeper into the unborn child's
+/// `parent_hold` so closing the parent version reader while `making_fork` is still in flight
+/// still protects the parent's origin against version drop + GC; once the child closes, the
+/// keeper is released and GC reclaims the dropped origin.
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_local_holds_keeper_against_drop_and_gc() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Arc::new(object_store::memory::InMemory::new());
+    let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let url = format!("memory:///board-18895-fork-local-{:p}", Arc::as_ptr(&bucket));
+    crate::host_cell::use_bucket(&url, bucket.clone());
+
+    let base_path = dir.path().join("base");
+    let base = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .create_kept(&base_path, 64 << 20, CellOf::New(0), &url)
+        .await
+        .unwrap();
+    let extent = id(&base, 1);
+    let bytes = pattern(7, BLOCK);
+    write(&base, extent, 0, &bytes).await.unwrap();
+    base.commit(None).await.unwrap();
+
+    let ver_path = dir.path().join("version");
+    let vid = base.uploaded_version_at(&ver_path).await.unwrap();
+    let version =
+        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&ver_path).await.unwrap();
+    let pin_key = version.version_pin_key().expect("at-version open must hold a reader pin");
+    assert!(bucket.head(&pin_key).await.is_ok(), "reader pin must exist in bucket");
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let release_rx = std::sync::Mutex::new(release_rx);
+    struct ReleaseGuard(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                // Best-effort wake on test exit or panic.
+                let _ = tx.send(());
+            }
+            fail::remove("upload::making_fork");
+        }
+    }
+    let release_guard = ReleaseGuard(Some(release_tx));
+    fail::cfg_callback("upload::making_fork", move || {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            // Receiver may already be gone on failure.
+            let _ = tx.send(());
+        }
+        // Test releases the failpoint when ready.
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+    })
+    .unwrap();
+
+    let child_path = dir.path().join("child");
+    let child_id = host_cell::new_cell(&bucket, base.cell().tenant).await.unwrap();
+    let child_opening = Opening::here(ArenaChoice::BypassCache).unwrap().for_host();
+    let child = version.fork_local(&child_path, (child_id, None), child_opening).await.unwrap();
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("background fork making never reached upload::making_fork");
+
+    // Closing the parent version reader while the unborn child's fork making is still paused
+    // must keep the reader pin alive via the child's `parent_hold`.
+    version.close().await;
+    assert!(
+        bucket.head(&pin_key).await.is_ok(),
+        "reader pin must stay alive while provisional fork_local child holds it"
+    );
+
+    base.drop_versions(&std::collections::BTreeSet::from([vid])).await.unwrap();
+    base.free(extent).unwrap();
+    base.commit(None).await.unwrap();
+    crate::test_checkpoints::checkpointed(&base, &bucket).await;
+    base.make_uploaded().await.unwrap();
+    bucket_cell::collector::collect_cell(bucket.as_ref(), base.cell(), 1).await.unwrap();
+
+    assert_eq!(
+        read(&child, extent, 0, BLOCK).await.unwrap(),
+        bytes,
+        "board 18895: live OpenCell::fork_local child lost its parent extent to GC after version drop"
+    );
+
+    drop(release_guard);
+    child.close().await;
+    // Wait briefly for the background PinKeeper task to finish releasing the pin after the last
+    // `parent_hold` drops.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while bucket.head(&pin_key).await.is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reader pin {pin_key} was not released after fork_local child closed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    base.close().await;
+}
+
+/// Board 18895: closing an at-version `OpenCell` cleanly deletes its reader pin before `close`
+/// returns so a subsequent collector pass reclaims the dropped version's segments.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_at_version_clean_close_removes_keeper_and_allows_reclaim() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::layout::{self, Kind};
+    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Arc::new(object_store::memory::InMemory::new());
+    let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let url = format!("memory:///board-18895-close-{:p}", Arc::as_ptr(&bucket));
+    crate::host_cell::use_bucket(&url, bucket.clone());
+
+    let base_path = dir.path().join("base");
+    let base = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .create_kept(&base_path, 64 << 20, CellOf::New(0), &url)
+        .await
+        .unwrap();
+    let extent = id(&base, 1);
+    let bytes = pattern(11, BLOCK);
+    write(&base, extent, 0, &bytes).await.unwrap();
+    base.commit(None).await.unwrap();
+
+    let ver_path = dir.path().join("version");
+    let vid = base.uploaded_version_at(&ver_path).await.unwrap();
+    let version =
+        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&ver_path).await.unwrap();
+    let pin_key = version.version_pin_key().expect("at-version open must hold a reader pin");
+    assert!(
+        matches!(layout::kind(&pin_key), Kind::ReaderPin { parent, .. } if parent == base.cell()),
+        "unexpected keeper key: {pin_key}"
+    );
+    assert!(bucket.head(&pin_key).await.is_ok(), "reader pin must exist while open");
+
+    base.drop_versions(&std::collections::BTreeSet::from([vid])).await.unwrap();
+    base.free(extent).unwrap();
+    base.commit(None).await.unwrap();
+    crate::test_checkpoints::checkpointed(&base, &bucket).await;
+    base.make_uploaded().await.unwrap();
+
+    // Count segments before and after close + GC.
+    bucket_cell::collector::collect_cell(bucket.as_ref(), base.cell(), 1).await.unwrap();
+    let segs_while_open: Vec<_> = bucket
+        .list(&base.cell().prefix())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| matches!(layout::kind(&m.key), Kind::Segment { .. }))
+        .map(|m| m.key)
+        .collect();
+    assert_eq!(read(&version, extent, 0, BLOCK).await.unwrap(), bytes);
+
+    // Clean close must delete the pin synchronously before returning.
+    version.close().await;
+    assert!(
+        bucket.head(&pin_key).await.is_err(),
+        "reader pin {pin_key} must be deleted before OpenCell::close returns"
+    );
+
+    // Next collector pass reclaims the dropped version's dead segment.
+    bucket_cell::collector::collect_cell(bucket.as_ref(), base.cell(), 2).await.unwrap();
+    let segs_after_close: Vec<_> = bucket
+        .list(&base.cell().prefix())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| matches!(layout::kind(&m.key), Kind::Segment { .. }))
+        .map(|m| m.key)
+        .collect();
+    assert!(
+        segs_after_close.len() < segs_while_open.len(),
+        "dropped origin segment must be reclaimed after clean close: before={segs_while_open:?}, after={segs_after_close:?}"
+    );
+    base.close().await;
+}
+
+/// Board 18895: opening a version must fail hard (no fallback to an unheld read) when the bucket
+/// cannot write a reader pin — both on buckets gated below `STORAGE_READER_PINS` (`ENOTSUP`) and
+/// on a read-only bucket handle that refuses writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
+    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use futures::stream::BoxStream;
+    use object_store::path::Path as ObjPath;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+
+    #[derive(Debug)]
+    struct ReadOnlyStore {
+        inner: Arc<dyn ObjectStore>,
+        refused_paths: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl std::fmt::Display for ReadOnlyStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ReadOnlyStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ReadOnlyStore {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            // Allow the one-time conditional-write capability probe so the open reaches
+            // `ReaderPin::acquire` and fails hard on the keeper write itself.
+            if location.as_ref().starts_with("probe/") {
+                return self.inner.put_opts(location, payload, opts).await;
+            }
+            self.refused_paths.lock().unwrap().push(location.to_string());
+            Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only")
+                    .into(),
+            })
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            _opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.refused_paths.lock().unwrap().push(location.to_string());
+            Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only")
+                    .into(),
+            })
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+            use futures::StreamExt as _;
+            use object_store::ObjectStoreExt as _;
+            let inner = self.inner.clone();
+            locations
+                .then(move |loc| {
+                    let inner = inner.clone();
+                    async move {
+                        let path = loc?;
+                        if path.as_ref().starts_with("probe/") {
+                            return inner.delete(&path).await.map(|()| path);
+                        }
+                        Err(object_store::Error::PermissionDenied {
+                            path: path.to_string(),
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "read-only",
+                            )
+                            .into(),
+                        })
+                    }
+                })
+                .boxed()
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            _from: &ObjPath,
+            to: &ObjPath,
+            _options: CopyOptions,
+        ) -> object_store::Result<()> {
+            Err(object_store::Error::PermissionDenied {
+                path: to.to_string(),
+                source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only")
+                    .into(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let rw_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem.clone(), ""))));
+    let rw_url = format!("memory:///board-18895-rw-{:p}", Arc::as_ptr(&rw_bucket));
+    crate::host_cell::use_bucket(&rw_url, rw_bucket.clone());
+
+    let base_path = dir.path().join("base");
+    let base = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .create_kept(&base_path, 64 << 20, CellOf::New(0), &rw_url)
+        .await
+        .unwrap();
+    let extent = id(&base, 1);
+    write(&base, extent, 0, &pattern(13, BLOCK)).await.unwrap();
+    base.commit(None).await.unwrap();
+    let vid = base.make_version(None).await.unwrap();
+    base.make_uploaded().await.unwrap();
+    let cell = base.cell();
+    let kind = base.kind().unwrap();
+    let desc = local_cell::Description { block_size: BLOCK as u32, capacity: 64 << 20, cell };
+
+    // (a) Read-only bucket handle refusing PUT must fail the open rather than fall back.
+    let ro_inner = Arc::new(ReadOnlyStore {
+        inner: mem.clone(),
+        refused_paths: std::sync::Mutex::new(Vec::new()),
+    });
+    let ro_store: Arc<dyn ObjectStore> = ro_inner.clone();
+    let ro_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(ro_store, ""))));
+    let ro_url = format!("memory:///board-18895-ro-{:p}", Arc::as_ptr(&ro_bucket));
+    crate::host_cell::use_bucket(&ro_url, ro_bucket);
+    let ro_ver = dir.path().join("ver-ro");
+    host_fs::may_block(|| OpenCell::create_at_version(&ro_ver, (&ro_url, kind), desc, vid))
+        .unwrap();
+    let ro_err = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .open(&ro_ver)
+        .await
+        .err()
+        .expect("opening a version on a read-only bucket must fail hard");
+    assert_eq!(
+        ro_err.errno(),
+        Some(Errno::EACCES),
+        "expected EACCES on read-only bucket pin refusal, got {ro_err:?}"
+    );
+    let refused = ro_inner.refused_paths.lock().unwrap().clone();
+    assert!(
+        refused.iter().any(|p| p.contains("/refs/")),
+        "expected open to fail at reader-pin PUT under refs/, refused paths: {refused:?}"
+    );
+
+    // (b) Bucket gated below STORAGE_READER_PINS must fail with ENOTSUP (FormatGated).
+    let old_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(
+        ObjectBucket::new(mem, "")
+            .with_ratchet(bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_WAL)),
+    )));
+    let old_url = format!("memory:///board-18895-old-{:p}", Arc::as_ptr(&old_bucket));
+    crate::host_cell::use_bucket(&old_url, old_bucket);
+    let old_ver = dir.path().join("ver-old");
+    host_fs::may_block(|| OpenCell::create_at_version(&old_ver, (&old_url, kind), desc, vid))
+        .unwrap();
+    let old_err = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .open(&old_ver)
+        .await
+        .err()
+        .expect("opening a version below STORAGE_READER_PINS must fail hard");
+    assert_eq!(
+        old_err.errno(),
+        Some(Errno::ENOTSUP),
+        "expected ENOTSUP below STORAGE_READER_PINS, got {old_err:?}"
+    );
+
+    base.close().await;
+}
+
+/// Board 18895: an at-version open racing `drop_versions` must check the trusted head AFTER
+/// writing its reader pin; if the version was dropped before the post-pin check, the open must
+/// release its pin and fail with `ENOENT` rather than return a handle over a doomed origin.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_at_version_race_with_drop_holds_or_fails_never_reads_garbage() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::layout::{self, Kind};
+    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    let dir = tempfile::tempdir().unwrap();
+    let mem = Arc::new(object_store::memory::InMemory::new());
+    let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let url = format!("memory:///board-18895-race-{:p}", Arc::as_ptr(&bucket));
+    crate::host_cell::use_bucket(&url, bucket.clone());
+
+    let base_path = dir.path().join("base");
+    let base = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .create_kept(&base_path, 64 << 20, CellOf::New(0), &url)
+        .await
+        .unwrap();
+    let extent = id(&base, 1);
+    let bytes = pattern(19, BLOCK);
+    write(&base, extent, 0, &bytes).await.unwrap();
+    base.commit(None).await.unwrap();
+
+    let ver_path = dir.path().join("ver-race");
+    let vid = base.uploaded_version_at(&ver_path).await.unwrap();
+
+    // Pause right after ReaderPin::acquire and before the post-pin `states::trusted_waiting`.
+    let (pinned_tx, pinned_rx) = std::sync::mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let pinned_tx = std::sync::Mutex::new(Some(pinned_tx));
+    let resume_rx = std::sync::Mutex::new(resume_rx);
+    struct RaceGuard(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for RaceGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                // Best-effort wake on test exit or panic.
+                let _ = tx.send(());
+            }
+            fail::remove("upload::version_after_pin");
+        }
+    }
+    let race_guard = RaceGuard(Some(resume_tx));
+    fail::cfg_callback("upload::version_after_pin", move || {
+        if let Some(tx) = pinned_tx.lock().unwrap().take() {
+            // Receiver may already be gone on failure.
+            let _ = tx.send(());
+        }
+        // Test releases the failpoint once drop_versions has completed.
+        let _ = resume_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
+    })
+    .unwrap();
+
+    let open_path = ver_path.clone();
+    let opener = tokio::spawn(async move {
+        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&open_path).await
+    });
+    pinned_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("version open never reached upload::version_after_pin");
+
+    // While paused after pin write, drop the version on the writer.
+    base.drop_versions(&std::collections::BTreeSet::from([vid])).await.unwrap();
+    drop(race_guard);
+
+    let err = opener
+        .await
+        .unwrap()
+        .err()
+        .expect("open whose version was dropped before post-pin check must fail");
+    assert_eq!(err.errno(), Some(Errno::ENOENT), "expected ENOENT after drop race, got {err:?}");
+
+    // The failed open must have released its unverified pin immediately.
+    let leftover_pins: Vec<_> = bucket
+        .list(&base.cell().prefix())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
+        .collect();
+    assert!(leftover_pins.is_empty(), "failed version open leaked reader pins: {leftover_pins:?}");
     base.close().await;
 }

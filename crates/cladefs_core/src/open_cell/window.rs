@@ -224,7 +224,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<(Arc<CachedExtent>, u64)> {
-        self.halt.check()?;
+        self.check_live()?;
         // cladefs: an open extent maps nowhere: a guest's bug, counted, as a tripwire
         // (`open_maps_refused`).
         let extent_len = match self.local.extent(extent).map_err(errno)? {
@@ -252,7 +252,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
-        self.halt.check()?;
+        self.check_live()?;
         let extent_len = match self.local.extent(extent).map_err(errno)? {
             Some((_, true)) => return Err(refuse_open_map(extent)),
             Some((len, false)) => len,
@@ -282,7 +282,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
-        self.halt.check()?;
+        self.check_live()?;
         let extent_len = match self.local.extent(extent).map_err(errno)? {
             Some((_, true)) => return Err(refuse_open_map(extent)),
             Some((len, false)) => len,

@@ -784,9 +784,6 @@ enum VersionHoldGuard {
     ),
     /// Expiring per-open [`bucket_cell::reader_pin::PinKeeper`] refreshed in the background.
     Pin(Arc<bucket_cell::reader_pin::PinKeeper>),
-    /// Temporary placeholder used only by `Shared::version` in the structural-refactor commit
-    /// ahead of the board 18895 fix; deleted by the fix commit immediately on top of this one.
-    UnheldBug18895,
 }
 
 impl VersionHold {
@@ -801,14 +798,10 @@ impl VersionHold {
         Self { guard: VersionHoldGuard::Pin(keeper) }
     }
 
-    fn unheld_bug_18895() -> Self {
-        Self { guard: VersionHoldGuard::UnheldBug18895 }
-    }
-
     /// Whether this hold is an expiring reader pin whose lease has expired or been reaped.
     pub fn is_lost(&self) -> bool {
         match &self.guard {
-            VersionHoldGuard::External(_) | VersionHoldGuard::UnheldBug18895 => false,
+            VersionHoldGuard::External(_) => false,
             VersionHoldGuard::Pin(keeper) => !keeper.status().is_live(),
         }
     }
@@ -816,7 +809,7 @@ impl VersionHold {
     /// Bucket key of the held reader pin, if this hold is backed by a `ReaderPin`.
     pub fn pin_key(&self) -> Option<&str> {
         match &self.guard {
-            VersionHoldGuard::External(_) | VersionHoldGuard::UnheldBug18895 => None,
+            VersionHoldGuard::External(_) => None,
             VersionHoldGuard::Pin(keeper) => Some(keeper.key()),
         }
     }
@@ -5892,10 +5885,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// cladefs: opens `cell`, whose head is `head`, as a copy of its version `id`,
-    /// which the head must name (TASK-476): its state at the version, which never changes, as
-    /// recovered, with its keys, under its KEK as read, taking it not. No taking: nothing the cell
-    /// does goes to the bucket but its forks' heads. Fails if the version is named no more
-    /// ([`Failure::VersionDropped`]).
+    /// which the head must name (TASK-476, board 18895): acquires an expiring [`ReaderPin`] under
+    /// `<C>refs/<at>/`, re-verifies the trusted head (`states::trusted_waiting`) to confirm the
+    /// exact version `(id, at, epoch)` is still named, starts the shared background [`PinKeeper`]
+    /// to refresh it within `PIN_LIVE` and delete it on close, then recovers the version's state
+    /// and keys. Fails hard if the keeper cannot be written (read-only bucket, storage ratchet
+    /// below `STORAGE_READER_PINS`) or if the version was dropped or shredded before verification.
     async fn version(
         &self,
         bucket: &Arc<B>,
@@ -5903,9 +5898,71 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         head: Head,
         id: u64,
     ) -> Result<(Recovered, Arc<Ring>), Failure> {
-        let hold = VersionHold::unheld_bug_18895();
+        if head.deleted() {
+            return Err(Failure::VersionDropped);
+        }
+        if head.shredded {
+            return Err(bucket_cell::keys::shredded(cell).into());
+        }
+        let Some(version) = head.version(id).copied() else {
+            return Err(Failure::VersionDropped);
+        };
+        let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
+        let acquired_at = bucket_cell::reader_pin::PinLease::now();
+        let pin = bucket_cell::reader_pin::ReaderPin::acquire(&**bucket, cell, origin.at).await?;
+        fail::fail_point!("upload::version_after_pin");
+        bucket_cell::buggify::maybe_yield("upload::version_after_pin").await;
+        if upload_site(5895, 0.25) {
+            bucket_cell::buggify::hold(Duration::from_secs(2)).await;
+        }
+        let trusted = bucket_cell::states::trusted_waiting(&**bucket, cell).await;
+        let lease = bucket_cell::reader_pin::PinLease::new(acquired_at);
+        let verified = match trusted {
+            Err(err) => Err(Failure::from(err)),
+            Ok(Some(after)) if after.deleted() => Err(Failure::VersionDropped),
+            Ok(Some(after)) if after.forking().is_some() => Err(bucket_cell::Error::NoCell.into()),
+            Ok(Some(after)) if after.shredded => Err(bucket_cell::keys::shredded(cell).into()),
+            Ok(Some(after)) => {
+                let still_named = after
+                    .version(id)
+                    .is_some_and(|named| named.at == origin.at && named.epoch == origin.epoch);
+                if !still_named {
+                    Err(Failure::VersionDropped)
+                } else if lease.is_expired_at(bucket_cell::reader_pin::PinLease::now()) {
+                    Err(bucket_cell::Error::Stale.into())
+                } else {
+                    Ok(after)
+                }
+            }
+            Ok(None) => Err(Failure::VersionDropped),
+        };
+        let verified = match verified {
+            Ok(after) => after,
+            Err(err) => {
+                // Preserve the open error; an unreleased pin expires after PIN_STALE.
+                let _ = pin.release(&**bucket).await;
+                return Err(err);
+            }
+        };
+        let keeper = Arc::new(bucket_cell::reader_pin::PinKeeper::start_on(
+            |fut| (self.spawn)(fut),
+            bucket.clone(),
+            pin,
+            lease,
+        ));
+        let hold = VersionHold::pin(keeper);
         let (at_version, recovered, keys) =
-            AtVersion::recover(bucket, cell, head, id, &self.keys, &hold).await?;
+            match AtVersion::recover(bucket, cell, verified, id, &self.keys, &hold).await {
+                Ok(recovered) => recovered,
+                Err(err) => {
+                    hold.release().await;
+                    return Err(err);
+                }
+            };
+        if hold.is_lost() {
+            hold.release().await;
+            return Err(bucket_cell::Error::Stale.into());
+        }
         *self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
