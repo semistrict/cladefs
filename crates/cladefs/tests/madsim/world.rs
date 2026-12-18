@@ -450,12 +450,11 @@ async fn boot_daemon(
         std::future::pending::<()>().await;
     }
     // Every world's buckets are this build's, made empty or given their gates first: none is
-    // pre-ratchet, whose gates a daemon pins to the oldest, refusing disk cells, but one a host
-    // booting under `[bucket] ratchet = "latest"` ratchets (board 17383). A daemon booting leaves
-    // its bucket's `formats` written, before anything else of its own, and loads what it says:
-    // one that left it unwritten made the bucket pass for pre-ratchet once its first objects
-    // landed, to the hosts booting after it and to the bucket's formatting (board 16149). Another
-    // host's ratchet may have advanced it since, never lowered it (board 17383).
+    // pre-ratchet (which daemons refuse hard). A daemon booting leaves its bucket's gates written,
+    // before anything else of its own, and loads what it says: one that left them unwritten would
+    // make the bucket look pre-ratchet once its first objects landed, causing hosts booting after
+    // it to refuse the bucket (board 16149). Another host's ratchet may have advanced it since,
+    // never lowered it (board 17383).
     let gates = daemon.host().bucket_host().ratchet().snapshot();
     let home = daemon.home_bucket().expect("a booted daemon's home bucket");
     let written = bucket_cell::gates::get(&*home.own()).await;
@@ -538,6 +537,22 @@ fn live_ratchets_of(bucket: &Arc<RoutedBucket>) -> Vec<Ratcheted> {
         .filter(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(bucket)))
         .map(|&(_, ratchet)| ratchet)
         .collect()
+}
+
+/// Gives `bucket`, a world's empty one, its `formats` at storage `storage` before any host boots
+/// on it, as a formatting by an older build left it: its hosts boot gated there.
+pub async fn format_at_storage(bucket: &Arc<RoutedBucket>, storage: u32) {
+    let gates =
+        formats::gates::Gates { storage, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+    bucket_cell::Bucket::put(
+        &**bucket,
+        bucket_cell::layout::FORMATS,
+        formats_v1(gates).into(),
+        bucket_cell::bucket::PutMode::Create,
+    )
+    .await
+    .unwrap();
+    bucket_cell::Bucket::ratchet(&**bucket).load(gates).unwrap();
 }
 
 /// Ratchets `bucket`'s `formats` to `storage` while its hosts run, as an operator's `cladefsctl

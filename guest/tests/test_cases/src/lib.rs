@@ -32,6 +32,8 @@ mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_lmdb_crash;
 use test_dax_disk_lmdb_crash::TestDaxDiskLmdbCrash;
+mod test_dax_disk_reflink;
+use test_dax_disk_reflink::TestDaxDiskReflink;
 mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
 mod test_dax_disk_rocksdb_crash;
@@ -240,6 +242,11 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new("dax-disk-xfs-10t", &[Tag::Manual], Box::new(TestDaxDisk::LargeXfs)),
         TestCase::new("dax-disk-xfs-go-link-repro", &[Tag::E2e], Box::new(TestDaxDiskGoLinkRepro)),
         TestCase::new("dax-disk-xfs-cow", &[Tag::E2e, Tag::Nightly], Box::new(TestDaxDiskCow)),
+        TestCase::new(
+            "dax-disk-xfs-reflink",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskReflink),
+        ),
         TestCase::new(
             "dax-disk-profile-16g",
             &[Tag::Manual],
@@ -481,6 +488,9 @@ pub mod loop_device;
 #[cfg(feature = "host")]
 pub mod vm;
 
+// What a guest's kernel complains of, for the host's runner and the guest's checks alike.
+pub mod kernel_complaints;
+
 #[cfg(all(feature = "guest", target_os = "linux"))]
 pub mod guest_init;
 
@@ -587,7 +597,7 @@ pub trait Test {
     }
 
     /// cladefs: whether the runner fails the test, once it passed, on its VMs' kernels complaining
-    /// on their consoles (`vm::complaints`, TASK-44.8): unless it means them to.
+    /// on their consoles (`kernel_complaints::complaints`, TASK-44.8): unless it means them to.
     fn checks_console(&self) -> bool {
         true
     }

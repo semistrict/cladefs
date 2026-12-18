@@ -288,23 +288,14 @@ pub struct Daemon {
     pub(super) peers_update: tokio::sync::Mutex<()>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
-    /// cladefs: its bucket's URL and its region, as it serves its peers and asks them
-    /// (`peers::prepare_on`): what its CAS's calls of peers say of it (board 15894).
-    pub(super) peer_region: OnceLock<(String, Option<cladefs_core::bucket::peers::Region>)>,
     /// cladefs: this host's peer site (`[peers].site`), empty for the default unscoped site.
     pub(super) peer_site: OnceLock<String>,
-    /// cladefs: its content-addressed blob store and action cache, if `[cas]` enables it
-    /// (`crate::cas`, board 15894).
-    pub(super) cas: OnceLock<Arc<crate::cas::Cas>>,
     /// Idle timeout for incoming ephemeral cell migrations (`[peers].migration_idle_secs`).
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
     pub(super) migrations: migration::State,
     /// Active ephemeral-to-bucket promotion state (board 14975).
     pub(super) promotions: promote::State,
-    /// cladefs: versions of disk cells mounted on the host as read-only block devices (board
-    /// 15893).
-    pub(super) mounted: crate::mounted::State,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) served through `unkernel`.
     pub(super) exports: crate::export::State,
     /// cladefs: its FUSE mount of disk cells, if `[fuse]` names one (board 16153).
@@ -409,13 +400,10 @@ const _: () = {
             peers_generation,
             peers_update,
             peers_served,
-            peer_region,
             peer_site,
-            cas,
             migration_idle,
             migrations,
             promotions,
-            mounted,
             exports,
             #[cfg(not(madsim))]
             fuse,
@@ -487,13 +475,10 @@ const _: () = {
         assert_send_sync(peers_generation);
         assert_send_sync(peers_update);
         assert_send_sync(peers_served);
-        assert_send_sync(peer_region);
         assert_send_sync(peer_site);
-        assert_send_sync(cas);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
         assert_send_sync(promotions);
-        assert_send_sync(mounted);
         assert_send_sync(exports);
         #[cfg(not(madsim))]
         assert_send_sync(fuse);
@@ -577,13 +562,10 @@ impl Daemon {
             peers_generation: Mutex::new(peers::PeerGeneration::default()),
             peers_update: tokio::sync::Mutex::new(()),
             peers_served: peers::PartsServed::default(),
-            peer_region: OnceLock::new(),
             peer_site: OnceLock::new(),
-            cas: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
-            mounted: crate::mounted::State::default(),
             exports: crate::export::State::default(),
             #[cfg(not(madsim))]
             fuse: crate::fuse::State::default(),

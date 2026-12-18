@@ -12,8 +12,7 @@
 //!
 //! 1. The health service says NOT_SERVING ([`super::stop_serving`]), within [`REPORTING`]: past
 //!    it, its reporter gone, the drain goes on, and fails (board 8503).
-//! 2. The daemon drains: its mounted disks' reads fail (`super::mounted`, board 15893), so that
-//!    nothing they wait for holds an unmount in flight; its VM sockets take no more connections,
+//! 2. The daemon drains: its VM sockets take no more connections,
 //!    the daemon's own and every tenant's, their listeners shut down; the control API refuses
 //!    calls (`UNAVAILABLE`); its buckets hear it stops, so that a wait on another host's take
 //!    gives up (`bucket_cell::Bucket::stopping`, board 18482); its FUSE disk files' images are committed and let go of, their
@@ -23,8 +22,7 @@
 //!    the open segment's too, which a cell closed leaves for the next to open it, and its cell
 //!    closed, as a connection whose VM process goes closes it.
 //! 3. It waits for the connections to be gone and the control API's calls in flight to be done
-//!    ([`Work`]); detaches its mounted disks (`super::mounted`, board 15893), letting go of those
-//!    whose detach fails but for a moment; closes the versions it keeps open for forks; and waits
+//!    ([`Work`]); closes the versions it keeps open for forks; and waits
 //!    for every cell's uploader
 //!    to have uploaded what its cell made durable, and stopped, as each does as its cell closes
 //!    ([`crate::bucket::uploaders`]).
@@ -95,11 +93,6 @@ pub struct Left {
     pub peers: usize,
     /// Detached cell teardown, version-directory discard, or closed-cell sync tasks still running.
     pub cleanup: usize,
-    /// cladefs: disks mounted still, or being mounted or unmounted (board 15893).
-    pub mounted: usize,
-    /// cladefs: mounted disks let go of undetached, their detach failing, their kernel's devices
-    /// left (hotbed review 507 #3204).
-    pub undetached: usize,
     /// cladefs: remote filesystem exports (`Serve9p`, board 16073) still active or failed to stop.
     pub exports: usize,
     /// cladefs: FUSE disk files whose images failed to commit as the drain closed them, or were
@@ -107,14 +100,12 @@ pub struct Left {
     pub fuse: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
-    /// Unborn cells whose background bucket head creation has not settled (High #13).
+    /// Unborn cells whose background bucket head creation has not settled (High #13): resumed by
+    /// the next boot, their making records kept in their cells' directories (board 18522).
     pub pending_makings: usize,
     /// Whether a final local durability barrier (`flush`/`close`) failed during `DrainMode::Wal`
     /// shutdown (High #12).
     pub wal_drain_failed: bool,
-    /// cladefs: whether the CAS's flush failed: blobs given it, or action results kept, not all in
-    /// the bucket (board 15894, review 509 finding 3219).
-    pub cas: bool,
 }
 
 impl std::fmt::Display for Left {
@@ -127,14 +118,11 @@ impl std::fmt::Display for Left {
             calls,
             peers,
             cleanup,
-            mounted,
-            undetached,
             exports,
             fuse,
             uploaders,
             pending_makings,
             wal_drain_failed,
-            cas,
         } = self;
         write!(
             f,
@@ -156,20 +144,11 @@ impl std::fmt::Display for Left {
         if *cleanup > 0 {
             write!(f, ", and {cleanup} detached cell cleanups")?;
         }
-        if *mounted > 0 {
-            write!(f, ", and {mounted} mounted disks")?;
-        }
-        if *undetached > 0 {
-            write!(f, ", and {undetached} mounted disks let go of undetached")?;
-        }
         if *exports > 0 {
             write!(f, ", and {exports} remote exports")?;
         }
         if *fuse > 0 {
             write!(f, ", and {fuse} FUSE disk files not committed")?;
-        }
-        if *cas {
-            write!(f, ", and the CAS's blobs or action results not all in the bucket")?;
         }
         match health {
             true => write!(f, "; the health service never reported NOT_SERVING"),
@@ -203,9 +182,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // holding the calls and connections waited for below for their length (board 18482).
     cladefs_core::host_cell::stop_buckets_on(&daemon.host);
     daemon.wal_drainers.cancel_all();
-    // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
-    // unmount in flight (hotbed review 516 #3307).
-    crate::mounted::stop_reads(daemon);
     // cladefs: stop remote exports before disconnecting established VM storage connections so
     // `unkernel` workers flush and commit their XFS disks cleanly over their cell-scoped VM
     // sockets (board 16073, review 575 #3683).
@@ -229,7 +205,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     daemon.closing_connections.send_replace(true);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
-    let mut cas_failed = false;
     let mut makings_timed_out = false;
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
@@ -239,24 +214,19 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.calls_work.done().await;
             daemon.peers_work.done().await;
             daemon.peer_transport.done().await;
-            // cladefs: every blob its CAS was given in the bucket, and every action result whose
-            // outputs are (board 15894): no call puts more now.
-            // Its failure the drain's, the rest drained all the same (review 509 finding 3219).
-            if let Some(cas) = crate::cas::on(daemon) {
-                cas_failed = cas.drain().await.is_err();
-            }
             crate::promote::stop_all(daemon).await;
-            // cladefs: before the versions kept open, which mounted disks pin (board 15893).
-            let undetached = crate::mounted::unmount_all(daemon).await;
             crate::cells::close_all_kept(daemon).await;
-            // cladefs: the cells made here, their heads made in the background (board 16305): a
-            // cell told made at the Ordered level is lost with its host alone, not a drain. Before
-            // the cleanup work: a making settling with its cell's commits left not uploaded queues
-            // their upload there, counted before its making is (hotbed review 701 #4347).
-            // Even in `DrainMode::Wal` (board 17273), unborn cells whose bucket head has never
-            // landed live only in memory, so we must NOT silently abandon them and report clean
-            // success (High #13): await `makings_settled` (0ms when no unborn cells exist) within
-            // the drain timeout and surface any remaining pending makings in `Left`.
+            // cladefs: the cells made here, their heads made in the background (board 16305),
+            // waited for so that they are born, and their commits uploaded, before the daemon
+            // exits: most take a bucket write or two. Before the cleanup work: a making settling
+            // with its cell's commits left not uploaded queues their upload there, counted before
+            // its making is (hotbed review 701 #4347). Each is kept in its cell's directory
+            // (`local_cell::making_record`, board 18522), which the next boot resumes: one that
+            // waits on another host's take of its parent mid-way stops at once, its buckets told
+            // the host stops above, its making left to that boot (neither pending nor failed);
+            // one still under way past the bound is said in `Left`, resumed all the same. Even in
+            // `DrainMode::Wal` (board 17273), waited for, within the drain timeout, and any still
+            // pending said in `Left` (High #13).
             if wal_drain {
                 if daemon.host.local().pending_makings() > 0 {
                     let wait = Duration::from_secs(2).min(within.saturating_sub(began.elapsed()));
@@ -319,7 +289,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.control_shutdown.send_replace(true);
             daemon.control_listener_work.done().await;
-            (uploaded, undetached, pending_makings, wal_drain_failed)
+            (uploaded, pending_makings, wal_drain_failed)
         })
         .await
     };
@@ -331,9 +301,8 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     let pending_makings = daemon.host.local().pending_makings();
     let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
     match drained {
-        Ok((true, 0, 0, false))
+        Ok((true, 0, false))
             if !health
-                && !cas_failed
                 && !makings_timed_out
                 && exports_left == 0
                 && fuse_failed == 0
@@ -356,8 +325,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 active => active,
             },
             cleanup: daemon.cleanup_work.count(),
-            mounted: crate::mounted::count(daemon),
-            undetached: drained.as_ref().map_or(0, |(_, undetached, _, _)| *undetached),
             exports: exports_left,
             fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
@@ -367,7 +334,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 pending_makings
             },
             wal_drain_failed,
-            cas: cas_failed,
         }),
     }
 }

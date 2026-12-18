@@ -34,6 +34,7 @@ mod capacity;
 mod delete;
 mod fork;
 mod hold;
+mod making;
 mod open;
 mod stat;
 mod wal;
@@ -42,6 +43,7 @@ pub(crate) use capacity::*;
 pub(crate) use delete::*;
 pub(crate) use fork::*;
 pub(crate) use hold::*;
+pub(crate) use making::*;
 pub(crate) use open::*;
 pub(crate) use stat::*;
 pub(crate) use wal::*;
@@ -107,7 +109,7 @@ pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_s
 /// `ShareVersion`, `Versions`, `StatCell`, `LogicalCapacity`, `ForkCell`, `PlaceCell`,
 /// `MakePublic`) wait for a going connection's close upload/checkpoint or another daemon operation
 /// to release the cell (board 16200, board 16427): waiting only [`CLOSING_WAIT`] returned `EBUSY`
-/// whenever a closing connection's segment upload / checkpoint PUT and head swap took more than
+/// whenever a closing connection's segment upload / checkpoint PUT and acknowledgement took more than
 /// 10 s over a slow uplink, even though nobody else held the cell. Live non-going writers are
 /// either used directly (where allowed) or refused `EBUSY` immediately (for exclusive ops like
 /// `DeleteCell`), mounted cells fail `EBUSY` immediately, and caller disconnects still abort the

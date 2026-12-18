@@ -335,7 +335,7 @@ class Ci(unittest.TestCase):
         self.assertNotIn("Swatinem/rust-cache", test_job)
         self.assertIn("if: matrix.use_bazel\n        uses: ./.github/actions/bazel", test_job)
         self.assertNotIn("tool: cargo-nextest", test_job)
-        self.assertIn("if (( avail_gb >= 50 )); then", test_job)
+        self.assertIn("if (( avail_gb >= 50 )); then", workflow_job(CI.read_text(), "test-heavy"))
 
     def test_unit_skip_fuse_filters_fuse_tests_in_bazel(self):
         """CLADEFS_SKIP_FUSE=1 skips both Bazel `fuse`-tagged targets and `fuse::*` unit tests
@@ -423,8 +423,7 @@ class Ci(unittest.TestCase):
     def test_unit_profile_filter_timeout_and_args_check(self):
         """Linux Bazel `unit` applies .config/nextest.toml's [profile.unit] filter and slow-timeout,
         and rejects unrecognized extra args instead of silently ignoring them."""
-        script = TEST_SH.read_text()
-        body = re.search(r"^if part unit; then\n(.*?)^fi$", script,
+        body = re.search(r"^if part unit; then\n(.*?)^fi$", TEST_SH.read_text(),
                          re.MULTILINE | re.DOTALL).group(1)
         self.assertIn("-slow", body)
         self.assertIn("--test_env=CLADEFS_UNIT_PROFILE=1", body)
@@ -434,7 +433,7 @@ class Ci(unittest.TestCase):
         runner = ROOT / "tools" / "bazel" / "run_isolated_rust_test.py"
         nextest_toml = ROOT / ".config" / "nextest.toml"
 
-        # 1) Filter real [profile.unit] entries for package(cladefs_core) and binary_id(cladefs::cas).
+        # 1) Filter real [profile.unit] entries for package(cladefs_core) and binary_id(cladefs::cells).
         ran_log = tmp / "ran_core.txt"
         fake_core = tmp / "fake_core"
         fake_core.write_text(
@@ -463,32 +462,32 @@ class Ci(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(ran_log.read_text().splitlines(), ["open_cell::tests::fast_unit"])
 
-        ran_cas = tmp / "ran_cas.txt"
-        fake_cas = tmp / "fake_cas"
-        fake_cas.write_text(
+        ran_cells = tmp / "ran_cells.txt"
+        fake_cells = tmp / "fake_cells"
+        fake_cells.write_text(
             "#!/usr/bin/env bash\n"
             "if [[ $1 == --list ]]; then\n"
-            "  printf 'large_blob_past_48mib_streams_peer_first_and_from_bucket: test\\n"
-            "small_blob: test\\n'\n"
+            "  printf 'forks_and_takes_cells: test\\n"
+            "fast_cell_test: test\\n'\n"
             "  exit 0\n"
             "fi\n"
             'printf "%s\\n" "${!#}" >> "$RAN_LOG"\n'
         )
-        fake_cas.chmod(0o755)
+        fake_cells.chmod(0o755)
         done = subprocess.run(
-            ["python3", str(runner), str(fake_cas)],
+            ["python3", str(runner), str(fake_cells)],
             env={
                 "PATH": os.environ["PATH"],
                 "CLADEFS_UNIT_PROFILE": "1",
                 "CLADEFS_TEST_PACKAGE": "cladefs",
-                "CLADEFS_TEST_BINARY": "cas",
+                "CLADEFS_TEST_BINARY": "cells",
                 "CLADEFS_NEXTEST_TOML": str(nextest_toml),
-                "RAN_LOG": str(ran_cas),
+                "RAN_LOG": str(ran_cells),
             },
             capture_output=True, text=True,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(ran_cas.read_text().splitlines(), ["small_blob"])
+        self.assertEqual(ran_cells.read_text().splitlines(), ["fast_cell_test"])
 
         # 2) Enforce per-test slow-timeout and kill the test's whole process group.
         short_toml = tmp / "nextest.toml"
@@ -505,7 +504,8 @@ class Ci(unittest.TestCase):
             "  printf 'hangs: test\\n'\n"
             "  exit 0\n"
             "fi\n"
-            'sleep 30 &\n'
+            # A surviving child must not hold the runner's capture pipes open.
+            'sleep 30 >/dev/null 2>&1 &\n'
             'echo $! > "$CHILD_PID_FILE"\n'
             'wait\n'
         )
@@ -520,14 +520,12 @@ class Ci(unittest.TestCase):
                 "CLADEFS_NEXTEST_TOML": str(short_toml),
                 "CHILD_PID_FILE": str(child_pid_file),
             },
-            capture_output=True, text=True,
+            # Fail before sleep can exit naturally even if the runner misses its deadline.
+            capture_output=True, text=True, timeout=10,
         )
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("TIMEOUT", done.stderr)
-        if child_pid_file.is_file():
-            child_pid = int(child_pid_file.read_text().strip())
-            with self.assertRaises(ProcessLookupError):
-                os.kill(child_pid, 0)
+        script.wait_for_exit(int(child_pid_file.read_text()))
 
         # 3) bazel_check_test_args accepts --no-fail-fast and rejects unknown filters.
         helper = ROOT / "scripts" / "lib" / "bazel-test.sh"

@@ -318,6 +318,7 @@ mod tests {
     fn a_bucket_of_another_format_gives_no_id() {
         futures::executor::block_on(async {
             let bucket = memory();
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
             let other = identity::Identity { format: layout::FORMAT.oldest - 1, number: 3, id: 1 };
             bucket::create(&bucket, layout::IDENTITY, layout::encode(&other)).await.unwrap();
             let refused = Allocator::new().next(&bucket).await;
