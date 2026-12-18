@@ -142,6 +142,10 @@ Giving a tenant its own VM socket, for the VM manager to put in the tenant's jai
 **Tenant scope**:
 The path and access a VM socket may use while the daemon holds the cell for writing. An authorized cell is a name checked against that socket's grant.
 
+**Confinement** (`crates/confine`, board 17799):
+What a host process that parses a tenant's input does to itself once its files are open: every thread held for good to its role's seccomp allowlist (no path, no connection, no other process). Also what its spawner does to it: no environment but diagnostics, no descriptor not handed over, no new privileges, death with its parent. The gofer and the export helpers are confined. `--unconfined` is a test's opt-out. A helper's `SandboxMode` says whether it confines itself, or on macOS enters Seatbelt.
+_Avoid_: jail (the VM manager's per-VM chroot and user)
+
 **Physical memory**:
 The daemon's memory, in arenas of shared memory, from which every cached and mapped page comes.
 _Avoid_: PMM, page pool
@@ -316,6 +320,10 @@ A `Kind::Disk` cell (live writable or read-only, or an immutable read-only versi
 
 **NFS export**:
 A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
+
+**Fused guest**:
+An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest programs it runs (`cladefs-lisafsd`, `cladefs-9pd`, `cladefs-nfsd`), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
+_Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest (what it replaces)
 
 **Shared version**:
 A version other tenants' cells may fork.

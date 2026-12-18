@@ -130,22 +130,7 @@ fn hosts_keeping(
     bucket: &Arc<RoutedBucket>,
     kept: Kept,
 ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
-    let roots: Vec<PathBuf> =
-        (1..=count).map(|host| Path::new(ROOTS).join(format!("host{host}"))).collect();
-    let nodes = (1..=count)
-        .zip(&roots)
-        .map(|(host, root)| {
-            let (root, bucket) = (root.clone(), bucket.clone());
-            node_local::build_node(
-                |b| b.name(format!("host{host}")).ip(control(host).ip()),
-                move || {
-                    let (root, home) = (root.clone(), Home::Shared(bucket.clone()));
-                    async move { boot(host, &root, home, kept).await }
-                },
-            )
-        })
-        .collect();
-    (nodes, roots)
+    World::Seeded.hosts(count, bucket, kept)
 }
 
 /// A guest of this host's daemon, once it serves.
@@ -161,8 +146,7 @@ async fn guest() -> cladefs::cladefsd::guest::Guest {
 
 /// The VM manager's node, which calls the hosts' control APIs.
 fn manager() -> madsim::runtime::NodeHandle {
-    let handle = madsim::runtime::Handle::current();
-    handle.create_node().name("vm manager").ip("10.0.0.100".parse().unwrap()).build()
+    World::Seeded.manager()
 }
 
 #[madsim::test]
@@ -3793,11 +3777,24 @@ mod workloads;
 /// have no persistent ephemeral children. Leave the normal collector and
 /// the complete garbage oracle in place, including unindexed references.
 async fn retire_fenced_readers(bucket: &RoutedBucket) -> Result<(), String> {
+    retire_readers_but(bucket, &std::collections::BTreeSet::new()).await
+}
+
+/// cladefs: operator retirement of every incarnation with references in `bucket` but those in
+/// `live`, the incarnations hosts still running hold: each one's references are of a host lost
+/// for good with its disk, as a host replaced is, which no start of it can retire any more
+/// (`ephemeral_host::Readers`), so an operator decommissions it (`DecommissionHost`). Left
+/// standing, such a reference keeps an origin a pass collected before it landed, and every pass
+/// after refuses its cell (board 18857).
+async fn retire_readers_but(
+    bucket: &RoutedBucket,
+    live: &std::collections::BTreeSet<u64>,
+) -> Result<(), String> {
     use bucket_cell::lifecycle;
     let members = bucket.ephemeral_buckets().await.map_err(|e| e.to_string())?;
     let lost = lifecycle::ephemeral_hosts(bucket, &members).await.map_err(|e| e.to_string())?;
     for (inc, host) in lost {
-        if host.references == 0 {
+        if host.references == 0 || live.contains(&inc) {
             continue;
         }
         let done = lifecycle::decommission(bucket, &members, inc, usize::MAX)
