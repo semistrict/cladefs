@@ -617,11 +617,14 @@ impl OpenCell {
     /// its promoted bucket-backed cell so already-placed `CachedExtent`s continue paging in after
     /// eviction.
     pub async fn rebind_cached(&self, extent: ExtentId) -> Result<Arc<crate::cache::CachedExtent>> {
-        match self.local.extent(extent).map_err(errno)? {
-            Some((len, false)) => self.cached(extent, len).await,
-            Some((_, true)) => Err(Errno::EPERM),
-            None => Err(Errno::ENOENT),
-        }
+        self.check_live()?;
+        let cached = match self.local.extent(extent).map_err(errno)? {
+            Some((len, false)) => self.cached(extent, len).await?,
+            Some((_, true)) => return Err(Errno::EPERM),
+            None => return Err(Errno::ENOENT),
+        };
+        self.check_live()?;
+        Ok(cached)
     }
 
     /// cladefs: runs `callback` once the open cell finishes dropping, after `local` and `uploader`
@@ -827,6 +830,7 @@ impl OpenCell {
     /// (`local_cell::LocalCell::extent`); and as traces of reads name it (TASK-702.1).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn stored_extent(&self, extent: ExtentId) -> Result<Option<(u64, bool)>> {
+        self.check_live()?;
         self.local.extent(extent).map_err(errno)
     }
 
@@ -1731,7 +1735,7 @@ impl OpenCell {
     /// cladefs: returns all live sealed own extents `(ExtentId, len)` of an open ephemeral cell,
     /// for background pre-copy promotion into the bucket (board 14975).
     pub fn ephemeral_live_own(&self) -> Result<Vec<(ExtentId, u64)>, Error> {
-        self.halt.check()?;
+        self.check_live()?;
         self.local.ephemeral_live_own().map_err(Error::new)
     }
 
@@ -1739,7 +1743,7 @@ impl OpenCell {
     /// background pre-copy promotion (board 14975). Returns `ENOENT` if the extent was freed
     /// concurrently.
     pub fn read_ephemeral_own(&self, extent: ExtentId, buf: &mut [u8]) -> Result<(), Error> {
-        self.halt.check()?;
+        self.check_live()?;
         self.local.read(extent, 0, buf).map_err(|err| {
             if err.is::<NoExtent>() {
                 Error::new(err.context(Errno::ENOENT))
@@ -1773,6 +1777,8 @@ impl OpenCell {
     /// nothing: what a VM restored from a snapshot at the version may run on, its memory the
     /// version's (TASK-194).
     pub fn holds_what(&self, other: &OpenCell) -> Result<bool> {
+        self.check_live()?;
+        other.check_live()?;
         let held = |local: &LocalCell<HostDir>| -> anyhow::Result<_> {
             Ok((local.root()?, local.extents()?))
         };
@@ -1783,6 +1789,8 @@ impl OpenCell {
     /// #2629): required before an O(1) equal-`Ref` subtree comparison may skip reading leaf
     /// extents in `self`.
     pub fn holds_extents_of(&self, other: &OpenCell) -> Result<bool> {
+        self.check_live()?;
+        other.check_live()?;
         let mine: std::collections::HashSet<(ExtentId, u64)> =
             self.local.extents().map_err(errno)?.into_iter().collect();
         let theirs = other.local.extents().map_err(errno)?;
@@ -1795,6 +1803,8 @@ impl OpenCell {
         version: &crate::read_only::VersionReader,
         exact: bool,
     ) -> Result<bool> {
+        self.check_live()?;
+        version.check_live()?;
         let mine: std::collections::HashSet<_> =
             self.local.extents().map_err(errno)?.into_iter().collect();
         if exact && (mine.len() != version.extents().len() || self.root()? != version.root()?) {

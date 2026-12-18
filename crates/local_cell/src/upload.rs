@@ -1180,16 +1180,21 @@ pub async fn inspect_for_read_on<D: Dir>(
     let kms = &runtime.keys.kms;
 
     if let Some(id) = claimed.version() {
-        let read = cancel.run(first_read(&*bucket, cell, None)).await?;
-        let Some(found) = read.head()? else {
-            return Err(Failure::VersionDropped);
+        let found = match cancel.run(bucket_cell::states::trusted_waiting(&*bucket, cell)).await? {
+            Some(found) if found.deleted() => return Err(Failure::VersionDropped),
+            Some(found) if found.forking().is_some() => {
+                return Err(bucket_cell::Error::NoCell.into());
+            }
+            Some(found) if found.shredded => return Err(bucket_cell::keys::shredded(cell).into()),
+            Some(found) => found,
+            None => return Err(Failure::VersionDropped),
         };
         let Some(version) = found.version(id).copied() else {
             return Err(Failure::VersionDropped);
         };
         let cell_keys = CellKeys::of(cell, &found, kms.clone());
         let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, false)).await?;
-        let (Recovered { state, .. }, _) = cancel
+        let recovered = cancel
             .run(bucket_cell::recovery::recover_version_with_head(
                 &*bucket,
                 cell,
@@ -1197,7 +1202,33 @@ pub async fn inspect_for_read_on<D: Dir>(
                 version.at,
                 &ring,
             ))
-            .await?;
+            .await;
+        let (Recovered { state, .. }, _) = match recovered {
+            Ok(ok) => ok,
+            Err(
+                err @ Failure::Bucket(bucket_cell::Error::Lost(_) | bucket_cell::Error::NoCell),
+            ) => {
+                // Read-only inspection writes no keeper: if the version was dropped and cleaned
+                // up between reading the head and recovering its state, recheck the trusted head
+                // and report `VersionDropped` rather than a spurious lost-recovery error (review
+                // 1478 #6353).
+                match cancel.run(bucket_cell::states::trusted_waiting(&*bucket, cell)).await? {
+                    Some(after) if after.shredded => {
+                        return Err(bucket_cell::keys::shredded(cell).into());
+                    }
+                    Some(after)
+                        if !after.deleted()
+                            && after.version(id).is_some_and(|named| {
+                                named.at == version.at && named.epoch == version.epoch
+                            }) =>
+                    {
+                        return Err(err);
+                    }
+                    _ => return Err(Failure::VersionDropped),
+                }
+            }
+            Err(err) => return Err(err),
+        };
         cancel.check()?;
         return Ok(Some(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?));
     }
@@ -1567,6 +1598,10 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     unborn_fork: std::sync::OnceLock<Forked>,
     /// cladefs: the version the cell is at, if it is one (TASK-476).
     at_version: std::sync::OnceLock<Arc<AtVersion>>,
+    /// Newly acquired `ReaderPin` held across `states::trusted_waiting` in [`Shared::version`] so
+    /// cancellation before `PinKeeper` starts still deletes the pin in [`Shared::wind_up`] (review
+    /// 1478 #6349).
+    pending_version_pin: Mutex<Option<(Arc<B>, bucket_cell::reader_pin::ReaderPin)>>,
     /// Keeper holding `at_version`'s origin alive while this uploader is open (taken and released
     /// in [`Shared::wind_up`]).
     version_hold: Mutex<Option<VersionHold>>,
@@ -3238,6 +3273,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             unborn: Default::default(),
             unborn_fork: Default::default(),
             at_version: Default::default(),
+            pending_version_pin: Mutex::default(),
             version_hold: Mutex::default(),
             parent_hold: Default::default(),
             progress: Mutex::new(Progress::default()),
@@ -3739,6 +3775,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let _ = gone.await;
         }
         self.clear_pending_drops();
+        let pending_pin = self
+            .pending_version_pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((bucket, pin)) = pending_pin {
+            pin.release_best_effort(&*bucket).await;
+        }
         let hold =
             self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some(hold) = hold {
@@ -4795,7 +4839,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 None => cancel.run(bucket_cell::states::read_trusted(&**bucket, cell)).await?,
             };
             let found = match read.head()? {
-                // A fork whose restore never finished is no cell ([`first_read`]).
+                // A fork whose restore never finished is no cell (`Made::Forking`).
                 Some(found) if !found.deleted() && found.forking().is_some() => {
                     return Err(bucket_cell::Error::NoCell.into());
                 }
@@ -5911,6 +5955,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
         let acquired_at = bucket_cell::reader_pin::PinLease::now();
         let pin = bucket_cell::reader_pin::ReaderPin::acquire(&**bucket, cell, origin.at).await?;
+        // Stash immediately on `Shared` so cancellation during `trusted_waiting` (before
+        // `PinKeeper` starts) still releases the pin in `Shared::wind_up` (review 1478 #6349).
+        *self.pending_version_pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((bucket.clone(), pin));
         fail::fail_point!("upload::version_after_pin");
         bucket_cell::buggify::maybe_yield("upload::version_after_pin").await;
         if upload_site(5895, 0.25) {
@@ -5936,15 +5984,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
             }
             Ok(None) => Err(Failure::VersionDropped),
-        };
-        let verified = match verified {
-            Ok(after) => after,
-            Err(err) => {
-                // Preserve the open error; an unreleased pin expires after PIN_STALE.
-                let _ = pin.release(&**bucket).await;
-                return Err(err);
-            }
-        };
+        }?;
+        let (_, pin) = self
+            .pending_version_pin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("pending_version_pin set immediately after acquire");
         let keeper = Arc::new(bucket_cell::reader_pin::PinKeeper::start_on(
             |fut| (self.spawn)(fut),
             bucket.clone(),
@@ -5952,19 +5998,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             lease,
         ));
         let hold = VersionHold::pin(keeper);
+        // Store on `Shared` before `AtVersion::recover` so cancellation or error during recovery
+        // releases `PinKeeper` cleanly in `Shared::wind_up`.
+        *self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(hold.clone());
         let (at_version, recovered, keys) =
-            match AtVersion::recover(bucket, cell, verified, id, &self.keys, &hold).await {
-                Ok(recovered) => recovered,
-                Err(err) => {
-                    hold.release().await;
-                    return Err(err);
-                }
-            };
+            AtVersion::recover(bucket, cell, verified, id, &self.keys, &hold).await?;
         if hold.is_lost() {
-            hold.release().await;
             return Err(bucket_cell::Error::Stale.into());
         }
-        *self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
     }
@@ -6340,25 +6382,6 @@ async fn unchanged_since<B: bucket_cell::Bucket>(
 ) -> Result<bool, bucket_cell::Error> {
     let again = bucket_cell::bucket::get(bucket, &layout::head(cell)).await?;
     Ok(again.is_some_and(|again| Some(&again.meta.version) == read.version()))
-}
-
-/// What a read-only opening of the cell of `cell` reads first (TASK-165.11, board 6020): its head,
-/// which its recovery starts from. A fork whose making never finished (still `Forking`, not
-/// deleted) is refused as no cell ([`bucket_cell::Error::NoCell`]), as nothing read-only finishes
-/// it: a writer's opening does ([`resumed_read`]).
-async fn first_read<B: bucket_cell::Bucket>(
-    bucket: &B,
-    cell: CellId,
-    initial_head: Option<head::Read>,
-) -> Result<head::Read, Failure> {
-    let read = match initial_head {
-        Some(read) => read,
-        None => head::read(bucket, cell).await?,
-    };
-    if read.head()?.is_some_and(|head| !head.deleted() && head.forking().is_some()) {
-        return Err(bucket_cell::Error::NoCell.into());
-    }
-    Ok(read)
 }
 
 /// cladefs: the head of `cell`, a writer's opening's, as `initial_head` holds it or a read now

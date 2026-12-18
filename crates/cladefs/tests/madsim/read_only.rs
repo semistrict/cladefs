@@ -781,7 +781,7 @@ async fn read_only_sqlite_buggify_storm() {
 async fn at_version_open_pin_refresh_crash_reap_and_race() {
     use bucket_cell::collector::Collector;
     use bucket_cell::object_bucket::ObjectBucket;
-    use bucket_cell::reader_pin::{PIN_LIVE, PIN_STALE};
+    use bucket_cell::reader_pin::{PIN_LIVE, PIN_RELEASE_TIMEOUT, PIN_STALE};
     use cladefs::Errno;
     use cladefs::cladefsd::control::proto::{
         CellKind, CreateCellRequest, DropCellRequest, DropVersionsRequest, MakeVersionRequest,
@@ -847,10 +847,11 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
             )
         })?;
         let keeping = cladefs_core::host_cell::keeping_on(&host)?;
+        let arena = cladefs_core::pages::Arena::new_on(&host).map_err(cladefs::Error::new)?;
         cladefs_core::open_cell::Opening::keeping_on(
             host,
             keeping,
-            cladefs_core::ArenaChoice::BypassCache,
+            cladefs_core::ArenaChoice::Tenant(arena),
         )
         .for_host()
         .open(&dir)
@@ -1157,7 +1158,9 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
     let b3 = bucket.clone();
     node(1).spawn(async move {
         let ver = open_standalone(b3, cell, "/tmp/ver-outage", vid3).await.unwrap();
+        let _window = ver.create_dax_window(4096 * 4, None).unwrap();
         assert_eq!(read_block(&ver, ext3).await.unwrap(), block_of(3, 3));
+        ver.map(ext3, 0, 4096, 0).await.unwrap();
         // Signal reader is open.
         let _ = r3_ready_tx.send(());
         // Wait for outage window to exceed PIN_LIVE.
@@ -1167,6 +1170,22 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
             Err(Errno::ESTALE),
             "at-version OpenCell must halt with ESTALE once local PIN_LIVE expires"
         );
+        // Review 1478 #6351 & #6352: stale open must refuse metadata queries and window maps.
+        assert_eq!(ver.stored_extent(ext3), Err(Errno::ESTALE));
+        assert_eq!(ver.holds_what(&ver), Err(Errno::ESTALE));
+        assert_eq!(ver.holds_extents_of(&ver), Err(Errno::ESTALE));
+        assert_eq!(ver.extent_for_list(ext3, 0, 4096).await.err(), Some(Errno::ESTALE));
+        assert_eq!(ver.map(ext3, 0, 4096, 4096).await, Err(Errno::ESTALE));
+        assert_eq!(
+            ver.map_many(&[cladefs::WindowMapping {
+                window_offset: 8192,
+                len: 4096,
+                contents: cladefs::MappingContents::Extent { extent: ext3, offset: 0 },
+            }])
+            .await,
+            Err(Errno::ESTALE)
+        );
+        assert_eq!(ver.window_mappings().err(), Some(Errno::ESTALE));
         // Signal ESTALE observed.
         let _ = r3_checked_tx.send(());
         // Wait for heal check before closing.
@@ -1206,8 +1225,46 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
     let _ = gc.collect(&gc_bucket, 4).await.unwrap();
     assert!(list_pins(&gc_bucket, cell).await.is_empty());
 
-    // --- 4. Open racing version drop + GC under BUGGIFY ---
+    // Review 1478 #6350: closing an open version reader during a permanent bucket outage must
+    // finish promptly (bounded by PIN_RELEASE_TIMEOUT) rather than hanging unmount forever.
+    let (r3b_ready_tx, r3b_ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (r3b_close_tx, r3b_close_rx) = tokio::sync::oneshot::channel::<()>();
+    let (r3b_done_tx, r3b_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let b3b = bucket.clone();
+    node(1).spawn(async move {
+        let ver = open_standalone(b3b, cell, "/tmp/ver-outage-close", vid3).await.unwrap();
+        let _ = r3b_ready_tx.send(());
+        let _ = r3b_close_rx.await;
+        ver.close().await;
+        let _ = r3b_done_tx.send(());
+    });
+    r3b_ready_rx.await.unwrap();
+    faults.set(bucket_cell::faults::Odds {
+        fail_before: 1.0,
+        fail_after: 0.0,
+        out_of_reach: 0.0,
+        out_for: Duration::ZERO,
+    });
+    // Trigger close WHILE the bucket is completely unreachable.
+    let _ = r3b_close_tx.send(());
+    madsim::time::timeout(PIN_RELEASE_TIMEOUT + Duration::from_secs(3), r3b_done_rx)
+        .await
+        .expect("closing at-version OpenCell during bucket outage must not hang")
+        .unwrap();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    ahead_ms.fetch_add(PIN_STALE + 1, Ordering::Relaxed);
+    let _ = gc.collect(&gc_bucket, 5).await.unwrap();
+    assert!(list_pins(&gc_bucket, cell).await.is_empty());
+
+    // Reset synthetic GC clock offset before Part 4 so freshly acquired pins stay fresh under GC.
+    ahead_ms.store(0, Ordering::Relaxed);
+
+    // --- 4. Open racing version drop + reclamation (inline cleanup + GC) under BUGGIFY ---
+    // Review 1478 #6354: require expected refusals (never EIO) on failed opens, and hold any
+    // winning open alive across drop_versions + free + checkpoint/inline-cleanup + GC before
+    // reading exact bytes and closing.
     let mut writer_guest = writer_guest;
+    let mut next_token = 12u64;
     for round in 0..4u64 {
         let ext = cladefs::ExtentId { cell: cell.id, sequence: 10 + round };
         let expected = block_of(10 + round, 7);
@@ -1242,13 +1299,36 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
             .await
             .unwrap();
 
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<bool>();
         let b_race = bucket.clone();
         let path = format!("/tmp/ver-race-{round}");
         let open_task = node(1).spawn(async move {
-            if let Ok(ver) = open_standalone(b_race, cell, &path, vid).await {
-                let got = read_block(&ver, ext).await.unwrap();
-                assert_eq!(got, expected, "open that won race against drop must read exact bytes");
-                ver.close().await;
+            match open_standalone(b_race, cell, &path, vid).await {
+                Ok(ver) => {
+                    let _ = opened_tx.send(true);
+                    // Stay open while writer frees `ext`, checkpoints/cleans up, and GC sweeps.
+                    let _ = hold_rx.await;
+                    let got = read_block(&ver, ext).await.unwrap();
+                    assert_eq!(
+                        got, expected,
+                        "open that won race against drop must survive reclamation and read exact bytes"
+                    );
+                    ver.close().await;
+                    let _ = closed_tx.send(());
+                }
+                Err(err) => {
+                    assert!(
+                        matches!(
+                            err.errno(),
+                            Some(Errno::ENOENT | Errno::EROFS | Errno::ESTALE)
+                        ),
+                        "raced open must fail with expected refusal, never EIO: {err:?}"
+                    );
+                    let _ = opened_tx.send(false);
+                    let _ = closed_tx.send(());
+                }
             }
         });
         let drop_task = manager.spawn(async move {
@@ -1262,19 +1342,58 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
                 .await
                 .unwrap();
         });
-        let (r_open, r_drop) = tokio::join!(open_task, drop_task);
-        r_open.unwrap();
+        let (won, r_drop) = tokio::join!(opened_rx, drop_task);
+        let won = won.unwrap();
         r_drop.unwrap();
 
-        writer_guest = node(0)
+        // Free `ext`, checkpoint via clean drop+retake (driving writer inline cleanup), and sweep
+        // with GC while any winning reader is STILL open.
+        node(0)
             .spawn(async move {
                 writer_guest.free(ext).await.unwrap();
                 writer_guest.commit(cladefs::Commit::Uploaded).await.unwrap();
-                writer_guest
+                writer_guest.close();
+            })
+            .await
+            .unwrap();
+        let tok = next_token;
+        next_token += 1;
+        manager
+            .spawn(async move {
+                let mut client = connect(1).await;
+                client
+                    .drop_cell(DropCellRequest { tenant: cell.tenant, cell: cell.id })
+                    .await
+                    .unwrap();
+                client
+                    .create_cell(CreateCellRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        capacity: 1 << 24,
+                        kind: CellKind::Disk as i32,
+                        token: Some(tok),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        writer_guest = node(0)
+            .spawn(async move {
+                let g = guest().await;
+                assert_eq!(g.open_cell(cell).await.unwrap(), cell.id);
+                g
             })
             .await
             .unwrap();
         let _ = gc.collect(&gc_bucket, 10 + round).await.unwrap();
+        if won {
+            // Release the winning reader to verify its bytes AFTER reclamation and close cleanly.
+            let _ = hold_tx.send(());
+        }
+        closed_rx.await.unwrap();
+        open_task.await.unwrap();
         assert!(
             list_pins(&gc_bucket, cell).await.is_empty(),
             "race round {round} must leave zero leaked pins after open/close"

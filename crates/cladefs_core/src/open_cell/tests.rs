@@ -851,3 +851,358 @@ async fn create_at_version_race_with_drop_holds_or_fails_never_reads_garbage() {
     assert!(leftover_pins.is_empty(), "failed version open leaked reader pins: {leftover_pins:?}");
     base.close().await;
 }
+
+/// Review 1478 #6349: cancelling an at-version open via `caller::detached` after `ReaderPin`
+/// PUT succeeds and while `states::trusted_waiting` is pending must still delete the pin in
+/// `Shared::wind_up` instead of stranding it until stale-pin reaping.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_at_version_cancel_after_pin_releases_keeper() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::layout::{self, Kind};
+    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path as ObjPath,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct PauseAfterPinStore {
+        inner: Arc<dyn ObjectStore>,
+        pause_get: AtomicBool,
+        head_paused: tokio::sync::watch::Sender<bool>,
+        release_get: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl std::fmt::Display for PauseAfterPinStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PauseAfterPinStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for PauseAfterPinStore {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            let res = self.inner.put_opts(location, payload, opts).await?;
+            if matches!(layout::kind(location.as_ref()), Kind::ReaderPin { .. }) {
+                self.pause_get.store(true, Ordering::Release);
+            }
+            Ok(res)
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if self.pause_get.load(Ordering::Acquire)
+                && matches!(layout::kind(location.as_ref()), Kind::Head { .. })
+            {
+                // Signal that `states::trusted_waiting` is now actively pending after pin PUT.
+                let _ = self.head_paused.send(true);
+                let mut rx = self.release_get.clone();
+                // Wait until cancelled or released by the test.
+                let _ = rx.wait_for(|&go| go).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let (head_paused_tx, mut head_paused_rx) = tokio::sync::watch::channel(false);
+    let (release_get_tx, release_get_rx) = tokio::sync::watch::channel(false);
+    let wrapped: Arc<dyn ObjectStore> = Arc::new(PauseAfterPinStore {
+        inner: mem.clone(),
+        pause_get: AtomicBool::new(false),
+        head_paused: head_paused_tx,
+        release_get: release_get_rx,
+    });
+    let rw_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let rw_url = format!("memory:///review-1478-cancel-rw-{:p}", Arc::as_ptr(&rw_bucket));
+    crate::host_cell::use_bucket(&rw_url, rw_bucket.clone());
+
+    let paused_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(wrapped, ""))));
+    let paused_url =
+        format!("memory:///review-1478-cancel-paused-{:p}", Arc::as_ptr(&paused_bucket));
+    crate::host_cell::use_bucket(&paused_url, paused_bucket);
+
+    let base_path = dir.path().join("base");
+    let base = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .create_kept(&base_path, 64 << 20, CellOf::New(0), &rw_url)
+        .await
+        .unwrap();
+    let extent = id(&base, 1);
+    write(&base, extent, 0, &pattern(23, BLOCK)).await.unwrap();
+    base.commit(None).await.unwrap();
+    let vid = base.make_version(None).await.unwrap();
+    base.make_uploaded().await.unwrap();
+    let cell = base.cell();
+    let kind = base.kind().unwrap();
+    let desc = local_cell::Description { block_size: BLOCK as u32, capacity: 64 << 20, cell };
+
+    let ver_path = dir.path().join("ver-cancel");
+    host_fs::may_block(|| OpenCell::create_at_version(&ver_path, (&paused_url, kind), desc, vid))
+        .unwrap();
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let open_path = ver_path.clone();
+    let detached = crate::caller::detached(async move {
+        let res =
+            Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&open_path).await;
+        // Signal completion so the test waits for `wind_up` to finish.
+        let _ = done_tx.send(());
+        res
+    });
+
+    // Wait until `ReaderPin::acquire` has written its pin and `trusted_waiting` is blocked.
+    // Box-pin (not stack `pin!`) so `drop(detached)` actually drops the future and triggers
+    // `caller::cancelled()`.
+    let mut detached = Box::pin(detached);
+    tokio::select! {
+        res = head_paused_rx.wait_for(|&paused| paused) => { res.unwrap(); }
+        res = &mut detached => panic!(
+            "open finished before pausing after pin: {:?}",
+            res.map(|r| r.map(|_| ()))
+        ),
+    }
+    let pins_before_cancel: Vec<_> = rw_bucket
+        .list(&cell.prefix())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
+        .collect();
+    assert_eq!(pins_before_cancel.len(), 1, "expected acquired pin before cancel");
+
+    // Drop the detached handle to trigger `caller::cancelled()` while `trusted_waiting` is pending.
+    drop(detached);
+    done_rx.await.unwrap();
+    // Unblock any dropped waiter cleanly.
+    let _ = release_get_tx.send(true);
+
+    let leftover_pins: Vec<_> = rw_bucket
+        .list(&cell.prefix())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
+        .collect();
+    assert!(
+        leftover_pins.is_empty(),
+        "cancelled version open must release its acquired pin in wind_up: {leftover_pins:?}"
+    );
+    base.close().await;
+}
+
+/// Review 1478 #6353: read-only version inspection (`inspect_for_read_on`) writes no keeper; if
+/// the named version is dropped and its recovery objects are reclaimed between reading the head
+/// and recovering the version state, it must recheck the trusted head and report `VersionDropped`
+/// (`ENOENT`) rather than a spurious lost-recovery error.
+#[tokio::test(flavor = "multi_thread")]
+async fn inspect_for_read_version_race_with_drop_and_gc_returns_version_dropped() {
+    use bucket_cell::collector::Collector;
+    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path as ObjPath,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct PauseRecoveryStore {
+        inner: Arc<dyn ObjectStore>,
+        armed: AtomicBool,
+        paused: tokio::sync::watch::Sender<bool>,
+        resume: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl std::fmt::Display for PauseRecoveryStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PauseRecoveryStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for PauseRecoveryStore {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let path = location.as_ref();
+            if self.armed.load(Ordering::Acquire)
+                && matches!(
+                    bucket_cell::layout::kind(path),
+                    bucket_cell::layout::Kind::Segment { .. }
+                        | bucket_cell::layout::Kind::Checkpoint { .. }
+                )
+                && self.armed.swap(false, Ordering::AcqRel)
+            {
+                // Signal that recovery is paused before reading the version's segment/checkpoint.
+                let _ = self.paused.send(true);
+                let mut rx = self.resume.clone();
+                // Wait for the test to drop the version and run GC before resuming.
+                let _ = rx.wait_for(|&go| go).await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let (paused_tx, mut paused_rx) = tokio::sync::watch::channel(false);
+    let (resume_tx, resume_rx) = tokio::sync::watch::channel(false);
+    let pause_store = Arc::new(PauseRecoveryStore {
+        inner: mem.clone(),
+        armed: AtomicBool::new(false),
+        paused: paused_tx,
+        resume: resume_rx,
+    });
+    let rw_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
+    let rw_url = format!("memory:///review-1478-inspect-rw-{:p}", Arc::as_ptr(&rw_bucket));
+    crate::host_cell::use_bucket(&rw_url, rw_bucket.clone());
+
+    let inspect_store: Arc<dyn ObjectStore> = pause_store.clone();
+    let inspect_bucket =
+        Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(inspect_store, ""))));
+    let inspect_url =
+        format!("memory:///review-1478-inspect-ro-{:p}", Arc::as_ptr(&inspect_bucket));
+    crate::host_cell::use_bucket(&inspect_url, inspect_bucket);
+
+    let base_path = dir.path().join("base");
+    let mut keeping = crate::host_cell::keeping().unwrap();
+    keeping.checkpoint_every = 1;
+    let base = Opening::keeping(keeping, ArenaChoice::BypassCache)
+        .for_host()
+        .create_kept(&base_path, 64 << 20, CellOf::New(0), &rw_url)
+        .await
+        .unwrap();
+    let e1 = id(&base, 1);
+    let e2 = id(&base, 2);
+    write(&base, e1, 0, &pattern(31, BLOCK)).await.unwrap();
+    base.commit(None).await.unwrap();
+    let vid = base.make_version(None).await.unwrap();
+    base.make_uploaded().await.unwrap();
+    let cell = base.cell();
+    let kind = base.kind().unwrap();
+    let desc = local_cell::Description { block_size: BLOCK as u32, capacity: 64 << 20, cell };
+
+    let ver_path = dir.path().join("ver-inspect");
+    host_fs::may_block(|| OpenCell::create_at_version(&ver_path, (&inspect_url, kind), desc, vid))
+        .unwrap();
+
+    // Arm pause on the first recovery segment/checkpoint GET inside `inspect_for_read_on`.
+    pause_store.armed.store(true, Ordering::Release);
+    let inspect_path = ver_path.clone();
+    let inspector = tokio::spawn(async move {
+        let host = crate::Host::process();
+        let keeping = crate::host_cell::keeping_on(host).unwrap();
+        crate::host_cell::inspect_on(host, &inspect_path, keeping).await
+    });
+    paused_rx.wait_for(|&p| p).await.unwrap();
+
+    // While inspection is paused mid-recovery, drop `vid`, free `e1`, checkpoint `e2`, and GC.
+    base.drop_versions(&std::collections::BTreeSet::from([vid])).await.unwrap();
+    base.free(e1).unwrap();
+    write(&base, e2, 0, &pattern(32, BLOCK)).await.unwrap();
+    base.commit(None).await.unwrap();
+    base.make_uploaded().await.unwrap();
+    base.close().await;
+    let mut gc = Collector::new();
+    let _ = gc.collect(&*rw_bucket, 1).await.unwrap();
+
+    // Release paused recovery GET so `inspect_for_read_on` observes missing recovery object.
+    let _ = resume_tx.send(true);
+    let err = inspector
+        .await
+        .unwrap()
+        .err()
+        .expect("inspecting a dropped and reclaimed version must fail");
+    assert!(
+        matches!(err, local_cell::upload::Failure::VersionDropped),
+        "expected Failure::VersionDropped when version is reclaimed mid-inspect, got {err:?}"
+    );
+}

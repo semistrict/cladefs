@@ -37,6 +37,12 @@ pub type Monotonic = std::time::Instant;
 #[cfg(feature = "full")]
 const TRANSIENT_REFRESH_RETRY: Duration = Duration::from_secs(5);
 
+/// Maximum time a closing reader waits to DELETE its pin object before returning and leaving
+/// cleanup to the collector after [`PIN_STALE`] (review 1478 #6350). Prevents a bucket outage
+/// during unmount or synchronous `Drop` from hanging indefinitely.
+#[cfg(feature = "full")]
+pub const PIN_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Maximum simulated hold injected under BUGGIFY to widen pin refresh race windows.
 #[cfg(feature = "full")]
 const BUGGIFY_HOLD: Duration = Duration::from_secs(2);
@@ -161,6 +167,28 @@ impl ReaderPin {
         }
         res
     }
+
+    /// Best-effort bounded delete used on close, cancellation, or error cleanup: waits at most
+    /// [`PIN_RELEASE_TIMEOUT`] so an unreachable bucket never stalls unmount or drop, relying on
+    /// collector stale-pin reaping after [`PIN_STALE`] if the bucket stays down (review 1478
+    /// #6350).
+    pub async fn release_best_effort(self, bucket: &impl Bucket) {
+        let pin_key = self.key.clone();
+        let pin_cell = self.cell;
+        match tokio::time::timeout(PIN_RELEASE_TIMEOUT, self.release(bucket)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                log::warn!("cladefs: releasing reader pin {pin_key} for cell {pin_cell}: {err}",);
+            }
+            // Best-effort close cleanup: return promptly and let the collector reap after PIN_STALE.
+            Err(_) => {
+                log::warn!(
+                    "cladefs: timed out releasing reader pin {pin_key} for cell {pin_cell} after {:?}; collector will reap after PIN_STALE",
+                    PIN_RELEASE_TIMEOUT,
+                );
+            }
+        }
+    }
 }
 
 /// Local monotonic lease tracking the start of the last confirmed pin write (`acquire` or
@@ -271,7 +299,7 @@ impl PinStatus {
 pub struct PinKeeper {
     key: String,
     status: Arc<PinStatus>,
-    stop: Arc<tokio::sync::Notify>,
+    stop: tokio::sync::watch::Sender<bool>,
     done: tokio::sync::watch::Receiver<bool>,
     incarnation: node_local::Incarnation,
 }
@@ -298,11 +326,14 @@ impl PinKeeper {
         let key = pin.key().to_owned();
         let status = Arc::new(PinStatus::new(lease));
         let task_status = Arc::clone(&status);
-        let stop = Arc::new(tokio::sync::Notify::new());
-        let stop_rx = Arc::clone(&stop);
+        let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let incarnation = node_local::Incarnation::now();
         spawn(Box::pin(async move {
+            async fn wait_stopped(stop_rx: &mut tokio::sync::watch::Receiver<bool>) {
+                // Sender closing (owner dropped) is also a stop signal.
+                let _ = stop_rx.wait_for(|&stopped| stopped).await;
+            }
             let next_wait = |now: Monotonic| {
                 let wait = task_status.lease.next_refresh_wait(now);
                 if crate::buggify!(0.25) { wait.min(Duration::from_secs(1)) } else { wait }
@@ -311,7 +342,7 @@ impl PinKeeper {
             loop {
                 tokio::select! {
                     biased;
-                    () = stop_rx.notified() => break,
+                    () = wait_stopped(&mut stop_rx) => break,
                     () = tokio::time::sleep(wait) => {
                         if task_status.is_lost() {
                             break;
@@ -337,7 +368,12 @@ impl PinKeeper {
                             }
                             pin.refresh(&*bucket).await
                         };
-                        match tokio::time::timeout(remaining, refresh).await {
+                        let outcome = tokio::select! {
+                            biased;
+                            () = wait_stopped(&mut stop_rx) => break,
+                            outcome = tokio::time::timeout(remaining, refresh) => outcome,
+                        };
+                        match outcome {
                             Ok(Ok(true)) => {
                                 let done = Monotonic::now();
                                 if !task_status.lease.confirm_refresh(sent, done)
@@ -406,11 +442,7 @@ impl PinKeeper {
                     }
                 }
             }
-            let pin_key = pin.key().to_owned();
-            let pin_cell = pin.cell();
-            if let Err(err) = pin.release(&*bucket).await {
-                log::warn!("cladefs: releasing reader pin {pin_key} for cell {pin_cell}: {err}",);
-            }
+            pin.release_best_effort(&*bucket).await;
             // Receiver may already be dropped if the owner dropped without awaiting `close`.
             let _ = done_tx.send(true);
         }));
@@ -427,13 +459,15 @@ impl PinKeeper {
         &self.status
     }
 
-    /// Stops refreshing and waits for the background task to delete the pin object.
+    /// Stops refreshing and waits for the background task to delete the pin object (bounded by
+    /// [`PIN_RELEASE_TIMEOUT`]).
     pub async fn close(self) {
         if cfg!(madsim) && self.incarnation.is_gone() {
             return;
         }
         let mut done = self.done.clone();
-        self.stop.notify_one();
+        // Background task may already have exited (e.g., pin reaped/expired).
+        let _ = self.stop.send(true);
         // Watch sender sends `true` or drops when the background task exits.
         let _ = done.wait_for(|&finished| finished).await;
     }
@@ -465,7 +499,8 @@ impl Drop for PinKeeper {
         if cfg!(madsim) && self.incarnation.is_gone() {
             return;
         }
-        // Wake the background task so it deletes the pin asynchronously without blocking Drop.
-        self.stop.notify_one();
+        // Wake the background task so it deletes the pin asynchronously without blocking Drop;
+        // receiver may already be dropped if the task exited.
+        let _ = self.stop.send(true);
     }
 }
