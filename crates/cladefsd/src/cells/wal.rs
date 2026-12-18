@@ -685,39 +685,7 @@ pub(super) async fn upload_parked(
                 }
                 Some(Err(err)) => {
                     log::warn!("cladefsd: durable-volume drainer uploading {cell_id}: {err}");
-                    let mut closed_or_displaced = weak_held.upgrade().is_none();
-                    if !closed_or_displaced
-                        && let Ok(close_hold) = hold_to_fork_within(
-                            daemon,
-                            &path,
-                            std::time::Duration::from_millis(100),
-                        )
-                        .await
-                    {
-                        let is_ours = kept(daemon, &cell_dir_key(&path)).is_some_and(|cur| {
-                            weak_held.upgrade().is_some_and(|w| Arc::ptr_eq(&cur, &w))
-                        });
-                        if is_ours {
-                            let taken = close_hold.take_kept();
-                            close_kept(daemon, taken).await;
-                            closed_or_displaced = true;
-                        } else if weak_held.upgrade().is_none() {
-                            closed_or_displaced = true;
-                        }
-                        drop(close_hold);
-                    }
-                    if !closed_or_displaced
-                        && weak_held.upgrade().is_some()
-                        && !*daemon.draining.borrow()
-                    {
-                        spawn_drainer_parked_closer(
-                            daemon,
-                            cell_id,
-                            path.to_path_buf(),
-                            weak_held,
-                            false,
-                        );
-                    }
+                    close_parked(daemon, cell_id, path, weak_held).await;
                     if !*daemon.draining.borrow() {
                         return Upload::Again;
                     }
@@ -735,6 +703,38 @@ pub(super) async fn upload_parked(
         }
     }
     Upload::Done
+}
+
+/// cladefs: closes the cell `cell_id` at `path` parked to upload ([`upload_parked`]), `weak_held`,
+/// if it is still the one parked there, as [`close_kept`] does (cutting its uploader short as
+/// displacing it would); or, its path held by another a moment, in the background
+/// ([`spawn_drainer_parked_closer`]) unless the daemon drains, whose own closing of what is kept
+/// takes it.
+async fn close_parked(
+    daemon: &Arc<Daemon>,
+    cell_id: CellId,
+    path: &Path,
+    weak_held: Weak<HeldCell>,
+) {
+    let mut closed_or_displaced = weak_held.upgrade().is_none();
+    if !closed_or_displaced
+        && let Ok(close_hold) =
+            hold_to_fork_within(daemon, path, std::time::Duration::from_millis(100)).await
+    {
+        let is_ours = kept(daemon, &cell_dir_key(path))
+            .is_some_and(|cur| weak_held.upgrade().is_some_and(|w| Arc::ptr_eq(&cur, &w)));
+        if is_ours {
+            let taken = close_hold.take_kept();
+            close_kept(daemon, taken).await;
+            closed_or_displaced = true;
+        } else if weak_held.upgrade().is_none() {
+            closed_or_displaced = true;
+        }
+        drop(close_hold);
+    }
+    if !closed_or_displaced && weak_held.upgrade().is_some() && !*daemon.draining.borrow() {
+        spawn_drainer_parked_closer(daemon, cell_id, path.to_path_buf(), weak_held, false);
+    }
 }
 
 /// Spawns a `cleanup_work`-tracked closer keyed on `weak_held` whenever a drainer's inline 100ms
