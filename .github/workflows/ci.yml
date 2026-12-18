@@ -9,8 +9,7 @@
 #
 # Pull requests run a fast, path-filtered matrix (scripts/ci-matrix.py) designed for low queue
 # pressure and <5m wall-clock:
-# - `changes` computes the matrix and runs fast git-only checks (`test-weakening`, `format-freeze`,
-#   `firecracker-forward`) in a single checkout.
+# - `changes` computes the matrix and checks the source inventory and commit history in a single checkout.
 # - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
 #   `firecracker-series`) are path-gated via `changes` outputs and never block `test` on the
 #   critical path.
@@ -20,7 +19,7 @@
 #   `scripts` (only unkernel, no rustup, no redundant firecracker-lock, Coccinelle only when
 #   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
 #   on PRs.
-# - Heavy/post-merge checks (full 2-way workspace, soak, musl-release, frozen sim, object-stores,
+# - Heavy/post-merge checks (full workspace, soak, musl-release, frozen sim, object-stores,
 #   full macos workspace/guest, full 200-seed madsim + rule searches) run on full runs: push to
 #   main, workflow_dispatch and nightly (`schedule`), which run every job here but `formats`'
 #   proto compat, a push's alone (it compares its commits); the soak also on PRs touching what it
@@ -62,8 +61,8 @@ env:
 
 jobs:
   # Compute dynamic Linux/macOS test matrices and per-job gate flags from changed paths (PRs) or
-  # full coverage (push to main / workflow_dispatch / nightly), and run fast git-only checks
-  # (test-weakening, format-freeze, firecracker-forward) on the same fetch-depth: 0 checkout.
+  # full coverage (push to main / workflow_dispatch / nightly), and check the inventory
+  # and commit history on the same fetch-depth: 0 checkout.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -84,6 +83,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      # Fail before fan-out. The scripts job also checks the full Bazel graph.
+      - name: Check subsystem source inventory
+        run: scripts/check-subsystem-verification.py --inventory-only
       - name: Compute CI matrix
         id: matrix
         env:
