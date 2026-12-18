@@ -336,6 +336,8 @@ pub(super) async fn boot_embedded_with_vars(
             .await
             .map_err(anyhow::Error::msg)?;
     }
+    #[cfg(madsim)]
+    daemon.record_booted_part_cache();
 
     crate::reads::configure_on(daemon, config.telemetry.read_traces_dir.as_deref())
         .map_err(anyhow::Error::msg)?;

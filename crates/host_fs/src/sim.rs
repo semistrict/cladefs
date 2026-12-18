@@ -224,6 +224,11 @@ pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
     }
 }
 
+/// cladefs: what the current simulated node's disk holds this instant, as [`walk_disk`].
+pub fn walk_current_disk() -> BTreeMap<PathBuf, mem::Stat> {
+    walk_disk(madsim::plugin::node())
+}
+
 /// Releases all simulated disks, dead/slow/stalled mounts, latency profiles, and fault odds owned
 /// by the current OS thread.
 ///

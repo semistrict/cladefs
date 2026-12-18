@@ -208,6 +208,10 @@ pub struct Daemon {
     pub(super) bucket: OnceLock<Arc<RoutedBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
+    /// Snapshot of the part cache and disk recorded immediately after boot opens the part cache,
+    /// before background boot tasks can adopt or fetch into it (board 19027).
+    #[cfg(madsim)]
+    pub(super) booted_part_cache: OnceLock<crate::held::BootedPartCache>,
     /// Opened durable volumes: either one per healthy durable disk (`[[disks]].durable = true`,
     /// default) or a single shared volume (`[disk].shared_volume_dir`) (boards 16717, 16996).
     pub(super) wals: OnceLock<Arc<[ManagedWal]>>,
@@ -366,6 +370,8 @@ const _: () = {
             max_lag_bytes,
             bucket,
             part_cache,
+            #[cfg(madsim)]
+            booted_part_cache,
             wals,
             legacy_rings,
             wal_detach_idle,
@@ -440,6 +446,8 @@ const _: () = {
         assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
+        #[cfg(madsim)]
+        assert_send_sync(booted_part_cache);
         assert_send_sync(wals);
         assert_send_sync(legacy_rings);
         assert_send_sync(wal_detach_idle);
@@ -526,6 +534,8 @@ impl Daemon {
             max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
+            #[cfg(madsim)]
+            booted_part_cache: OnceLock::new(),
             wals: OnceLock::new(),
             legacy_rings: Mutex::new(Vec::new()),
             wal_detach_idle: OnceLock::new(),

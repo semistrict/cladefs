@@ -22,6 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// What a daemon's part cache and disk held immediately after boot opened the part cache, before
+/// background boot tasks (resumed makings, durable-volume WAL drainers) or cell openings could
+/// adopt or fetch objects into the cache and evict valid entries.
+#[derive(Clone, Debug)]
+pub struct BootedPartCache {
+    pub holdings: Option<bucket_cell::cache::Holdings>,
+    pub disk: BTreeMap<PathBuf, host_fs::mem::Stat>,
+}
+
 /// What a daemon holds ([`Daemon::held`]).
 pub struct Held {
     /// The cells VM processes' connections write, open: what a daemon started afresh opens again
@@ -65,6 +74,21 @@ pub struct Cell {
 }
 
 impl Daemon {
+    /// Records the part cache's holdings and disk state right after boot opened it, before
+    /// background boot tasks mutate the cache.
+    pub(crate) fn record_booted_part_cache(&self) {
+        // OnceLock: boot records the part cache once, right after opening it.
+        let _ = self.booted_part_cache.set(BootedPartCache {
+            holdings: crate::storage::opened_cache(self).map(|cache| cache.holdings()),
+            disk: host_fs::walk_current_disk(),
+        });
+    }
+
+    /// The part cache's holdings and disk state recorded right after boot opened it.
+    pub fn booted_part_cache(&self) -> Option<BootedPartCache> {
+        self.booted_part_cache.get().cloned()
+    }
+
     /// cladefs: what it holds in memory that mirrors what it keeps durable, this instant (the
     /// module's docs).
     pub fn held(&self) -> Held {
