@@ -2092,6 +2092,7 @@ pub(crate) async fn fork_ephemeral_from(
         bucket: url,
         epoch: 0,
         migrating: None,
+        unknown: serde_json::Map::new(),
     };
     let made = match host.note(&entry).await {
         Err(err) => Err(err),

@@ -28,6 +28,8 @@ pub(super) struct LocalPunchState {
     pending_reclaim: BTreeSet<(u64, u64, u64)>,
     /// Highest `local_durable` already scanned by `punch_dead_local_segments`.
     last_scanned_durable: u64,
+    /// Unknown Protobuf fields preserved from a newer build's `local-punch` tail (board 17517).
+    unknown: formats::proto::UnknownFields,
 }
 
 /// Active read pins per ephemeral segment number, shared across all openings of a cell directory
@@ -176,6 +178,7 @@ impl LocalPunchState {
                     // remove the obsolete `local-punch` tail cleanly.
                     let _ = dir.remove(crate::layout::LOCAL_PUNCH);
                 } else {
+                    local_punch.unknown = tail.unknown.clone();
                     // Build authenticated seal -> free map across `wal.segments()` respecting
                     // `MakeVersion` cuts and continuation boundaries (H1a) so tampered or
                     // un-gatherable `local-punch` entries are refused on recovery.
@@ -641,6 +644,7 @@ impl<D: Dir> LocalCell<D> {
                 let encoded = crate::layout::LocalPunchTail {
                     punched_through_commit: merged_through,
                     punched_extents: merged_extents,
+                    unknown: punch.unknown.clone(),
                 }
                 .encode_for_storage(storage)?;
                 if encoded.len() > crate::layout::MAX_LOCAL_PUNCH_BYTES {

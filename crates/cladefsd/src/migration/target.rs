@@ -606,7 +606,7 @@ async fn take(daemon: Arc<Daemon>, prepare: Prepare) -> Result<(u64, u64), Statu
                 found.path.display()
             )));
         }
-        Some((_, Some(Migrating::Receiving { id, token }))) if *id == migration && prepared(id) => {
+        Some((_, Some(Migrating::Receiving { id, token, .. }))) if *id == migration && prepared(id) => {
             Some(*token)
         }
         // Prepared by a daemon before this one, whose staging it trusts not: taken afresh.
@@ -723,10 +723,23 @@ async fn take(daemon: Arc<Daemon>, prepare: Prepare) -> Result<(u64, u64), Statu
     {
         return Err(Status::already_exists(format!("{} is there", path.display())));
     }
+    let (existing_unknown, receiving_unknown) = match &found {
+        Some(existing)
+            if matches!(existing.migrating, Some(Migrating::Receiving { id, .. }) if id == migration) =>
+        {
+            let rec_unknown = match &existing.migrating {
+                Some(Migrating::Receiving { unknown, .. }) => unknown.clone(),
+                _ => serde_json::Map::new(),
+            };
+            (existing.unknown.clone(), rec_unknown)
+        }
+        _ => (serde_json::Map::new(), serde_json::Map::new()),
+    };
     let token =
         token.unwrap_or_else(|| node_local::sim_random_u64().unwrap_or_else(rand::random) | 1);
-    let migrating = Some(Migrating::Receiving { id: migration, token });
-    let entry = Entry { child, origin, path, bucket, epoch, migrating };
+    let migrating =
+        Some(Migrating::Receiving { id: migration, token, unknown: receiving_unknown });
+    let entry = Entry { child, origin, path, bucket, epoch, migrating, unknown: existing_unknown };
     host.note(&entry).await.map_err(|err| status("noting the cell", err))?;
     heard_prepared(&daemon, migration);
     // The older migration's files dropped once no entry names it: dropped part way, a staging

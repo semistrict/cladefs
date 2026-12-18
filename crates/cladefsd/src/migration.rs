@@ -229,6 +229,7 @@ struct Outgoing {
     peer: String,
     incarnation: u64,
     token: u64,
+    unknown: serde_json::Map<String, serde_json::Value>,
     client: crate::peers::Client,
     /// Pins the shared HTTP/2 channel in `daemon.peer_channels` while this migration is live.
     _channel: crate::peers::PeerChannel,
@@ -238,11 +239,11 @@ struct Outgoing {
 
 impl Outgoing {
     fn new(
-        Marker { migration, peer, incarnation, token }: Marker,
+        Marker { migration, peer, incarnation, token, unknown }: Marker,
         (client, _channel): (crate::peers::Client, crate::peers::PeerChannel),
     ) -> Self {
         let (sent, rounds) = (Mutex::default(), Mutex::default());
-        Outgoing { migration, peer, incarnation, token, client, _channel, sent, rounds }
+        Outgoing { migration, peer, incarnation, token, unknown, client, _channel, sent, rounds }
     }
 
     /// The migration a cell's marker names, asked again with nothing known sent and no rounds, as
@@ -254,7 +255,13 @@ impl Outgoing {
 
     fn marker(&self) -> Marker {
         let (migration, peer) = (self.migration, self.peer.clone());
-        Marker { migration, peer, incarnation: self.incarnation, token: self.token }
+        Marker {
+            migration,
+            peer,
+            incarnation: self.incarnation,
+            token: self.token,
+            unknown: self.unknown.clone(),
+        }
     }
 
     /// Ends its rounds, if they run, once their task is gone: a request of theirs cancelled, its
@@ -947,7 +954,8 @@ pub(super) async fn migrate_on(
         return Err(draining_status());
     }
     count(&COUNTS.prepared, 1);
-    let marker = Marker { migration, peer, incarnation, token };
+    let marker =
+        Marker { migration, peer, incarnation, token, unknown: serde_json::Map::new() };
     let outgoing = Arc::new(Outgoing::new(marker, (client, channel)));
     // Its rounds' task noted before the migration is the cell's, with nothing awaited between: a
     // hand-over or an abort finding it stops them.
@@ -1547,7 +1555,18 @@ async fn give_up_to(
     path: &Path,
     outgoing: &Arc<Outgoing>,
 ) -> Result<(), Errno> {
-    let bytes = outgoing.marker().bytes();
+    let storage = daemon.host.bucket_host().ratchet().storage();
+    let bytes = outgoing.marker().bytes_for_storage(storage).map_err(|err| {
+        log::warn!("cladefsd: encoding migration marker for {}: {err:#}", path.display());
+        if err
+            .downcast_ref::<bucket_cell::Error>()
+            .is_some_and(|e| matches!(e, bucket_cell::Error::FormatGated { .. }))
+        {
+            Errno::ENOTSUP
+        } else {
+            Errno::EIO
+        }
+    })?;
     let Err(err) = write_marker(&path.join(MARKER), &bytes).await else { return Ok(()) };
     log::warn!("cladefsd: giving {} up: {err}", path.display());
     if marker_at(path).await?.is_none() {
@@ -1714,7 +1733,14 @@ async fn ask(
         Errno::EIO
     })?;
     let entry = entry.ok_or(Errno::EIO)?;
-    let handed = Entry { migrating: Some(Migrating::HandedOver { id: migration, peer }), ..entry };
+    let handed = Entry {
+        migrating: Some(Migrating::HandedOver {
+            id: migration,
+            peer,
+            unknown: serde_json::Map::new(),
+        }),
+        ..entry
+    };
     host.note(&handed).await.map_err(|err| {
         log::warn!("cladefsd: noting {} handed over: {err:#}", path.display());
         Errno::EIO
@@ -2073,7 +2099,7 @@ async fn let_go(
     host: &Arc<ephemeral_host::Host>,
     entry: &Entry,
 ) -> Result<(), Errno> {
-    let Some(Migrating::HandedOver { id: migration, peer }) = &entry.migrating else {
+    let Some(Migrating::HandedOver { id: migration, peer, .. }) = &entry.migrating else {
         return Err(Errno::EINVAL);
     };
     let (path, child) = (entry.path.clone(), entry.child);

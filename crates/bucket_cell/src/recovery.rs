@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, Weak};
 /// writers, its collector, its versions and its deletion; a writer acknowledging its segments; and
 /// a local cell rebuilding it from the footers of its closed segments (TASK-165.3). Each places the
 /// extents as it keeps them ([`Places`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State<P = Extents> {
     pub cell: CellId,
     pub extents: P,
@@ -68,8 +68,13 @@ pub struct State<P = Extents> {
     /// measures their density against, the bytes it holds in each, to choose what to relocate
     /// (doc-27), with no request to learn it. Kept in a checkpoint by number, not by key
     /// ([`crate::checkpoint`]).
-    #[serde(skip)]
     pub lengths: Lengths,
+    /// Unknown Protobuf fields from a newer build's checkpoint state, preserved verbatim across
+    /// checkpoint rewrites (board 17516).
+    pub unknown: formats::proto::UnknownFields,
+    /// Unknown Protobuf fields from a newer build's enclosing `TableFooter`, preserved verbatim
+    /// across checkpoint rewrites (review 1474 #6320).
+    pub footer_unknown: formats::proto::UnknownFields,
 }
 
 /// cladefs: the length of the data of each of a cell's own segments, by key ([`State::lengths`]).
@@ -82,62 +87,6 @@ pub type Lengths = imbl::OrdMap<Arc<str>, u64>;
 pub struct Begun {
     pub commit: u64,
     pub runs: Vec<(ExtentId, Location)>,
-}
-
-impl TypeFingerprint for State {
-    fn fingerprint() -> String {
-        // Exhaustive destructure so adding, removing, or renaming any field fails to compile.
-        let _fields = |s: &State| {
-            let State {
-                cell,
-                extents,
-                next_sequence,
-                root,
-                last_commit,
-                through,
-                spent,
-                capacity,
-                begun,
-                lengths,
-            } = s;
-            let _: (
-                &CellId,
-                &Extents,
-                &u64,
-                &Option<Vec<u8>>,
-                &Option<u64>,
-                &Option<u64>,
-                &Spent,
-                &Option<u64>,
-                &Option<Begun>,
-                &Lengths,
-            ) = (
-                cell,
-                extents,
-                next_sequence,
-                root,
-                last_commit,
-                through,
-                spent,
-                capacity,
-                begun,
-                lengths,
-            );
-        };
-        format!(
-            "struct {{cell:{},extents:OrdMap<{},{}>,next_sequence:{},root:{},last_commit:{},through:{},spent:{},capacity:{},begun:{}}}",
-            CellId::fingerprint(),
-            ExtentId::fingerprint(),
-            Location::fingerprint(),
-            u64::fingerprint(),
-            Option::<Vec<u8>>::fingerprint(),
-            Option::<u64>::fingerprint(),
-            Option::<u64>::fingerprint(),
-            Spent::fingerprint(),
-            Option::<u64>::fingerprint(),
-            Option::<Begun>::fingerprint(),
-        )
-    }
 }
 
 /// Where a cell's extents are in the bucket.
@@ -204,6 +153,8 @@ impl<P> State<P> {
             capacity: None,
             begun: None,
             lengths: Lengths::new(),
+            unknown: formats::proto::UnknownFields::new(),
+            footer_unknown: formats::proto::UnknownFields::new(),
         }
     }
 
@@ -231,6 +182,8 @@ impl<P> State<P> {
             capacity,
             begun,
             lengths,
+            unknown,
+            footer_unknown,
         } = self;
         let extents = place(extents);
         State {
@@ -244,6 +197,8 @@ impl<P> State<P> {
             capacity,
             begun,
             lengths,
+            unknown,
+            footer_unknown,
         }
     }
 }
@@ -2096,7 +2051,7 @@ pub(crate) async fn checkpoint_at_with(
     let encrypting = keys.try_encrypting()?;
     debug_assert_eq!(encrypting.1.cell, cell.id);
     let format = layout::format_for_storage(bucket.storage_for(cell).await?);
-    let (checkpoint, _) = crate::checkpoint::encode_kept_as(&state, encrypting, format);
+    let (checkpoint, _) = crate::checkpoint::encode_kept_as(&state, encrypting, format)?;
     bucket::create(bucket, &key, checkpoint).await?;
     Ok(())
 }

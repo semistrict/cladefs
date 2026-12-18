@@ -925,7 +925,11 @@ impl Collector {
         // a pass decides by as this one did while it holds.
         if pass.taking() {
             let Recording { digest, usage, .. } = &pass.recording;
-            let passed = Passed { listing: *digest, usage: usage.clone() };
+            let passed = Passed {
+                listing: *digest,
+                usage: usage.clone(),
+                unknown: formats::proto::UnknownFields::new(),
+            };
             return Ok((Report { taking: 1, ..Report::default() }, Some(passed)));
         }
         let mut report = Report::default();
@@ -1032,7 +1036,10 @@ impl Collector {
         }
         let listing =
             if retired_ephemeral.is_empty() { pass.recorded_listing(&doomed) } else { None };
-        Ok((report, Some(Passed { listing, usage })))
+        Ok((
+            report,
+            Some(Passed { listing, usage, unknown: formats::proto::UnknownFields::new() }),
+        ))
     }
 
     /// cladefs: takes `cell`'s lease for a pass of `holder`, holding it as the collector's
@@ -1109,7 +1116,15 @@ impl Collector {
         let release = |found: CollectorLease| {
             let ended = if holds && went_through { now } else { found.ended };
             let until = if holds { 0 } else { found.until };
-            let passed = passed.clone().or(found.passed);
+            let passed = match (passed.clone(), found.passed) {
+                (Some(mut next), Some(prev)) => {
+                    next.unknown = prev.unknown;
+                    next.usage.unknown = prev.usage.unknown;
+                    Some(next)
+                }
+                (Some(next), None) => Some(next),
+                (None, prev) => prev,
+            };
             CollectorLease { until, ended, passed, ..found }
         };
         passed::change(bucket, cell, taken, release).await.map(drop)

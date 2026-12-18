@@ -83,7 +83,7 @@ impl ReaderPin {
             crate::buggify::maybe_yield("reader_pin::acquire").await;
             let run = bucket.random_u64();
             let key = layout::reader_pin(cell, at, run);
-            let bytes = layout::encode(&Reference::of_format(run, format));
+            let bytes = Reference::of_format(run, format).encode_for_format(format)?;
             if let Created::Created(version) = bucket::create(bucket, &key, bytes.clone()).await? {
                 #[cfg(feature = "full")]
                 crate::buggify::probe("reader_pin_acquired");

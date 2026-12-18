@@ -62,6 +62,7 @@ use bucket_cell::object_bucket::RoutedBucket;
 use bucket_cell::wal::TakenCell;
 use bucket_cell::{Bucket as _, Recovered, Writer, head, lifecycle};
 use event_listener::Event;
+#[cfg(test)]
 use formats::TypeFingerprint;
 use futures::StreamExt as _;
 use futures::future::{BoxFuture, FutureExt as _};
@@ -922,15 +923,254 @@ pub async fn open_first_cancellable<D: Dir>(
 }
 
 /// cladefs: an ephemeral cell's keys, as its local checkpoint keeps them (doc-25, TASK-698.3): its
+/// Frozen v18..=v21 bincode wire type for [`EphemeralKeys`] (doc-28, board 17517).
+mod v21_keys {
+    use bucket_cell::keys;
+    use formats::TypeFingerprint;
+    use formats::proto::UnknownFields;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Serialize, Deserialize, TypeFingerprint)]
+    pub(super) struct EphemeralKeys {
+        pub(super) owner: u64,
+        pub(super) kek: Option<keys::Kek>,
+        pub(super) deks: Vec<keys::Dek>,
+        pub(super) inherited: Vec<keys::InheritedDek>,
+    }
+
+    impl From<EphemeralKeys> for super::EphemeralKeys {
+        fn from(v: EphemeralKeys) -> Self {
+            Self {
+                owner: v.owner,
+                kek: v.kek,
+                deks: v.deks,
+                inherited: v.inherited,
+                unknown: UnknownFields::new(),
+            }
+        }
+    }
+}
+
+/// What an ephemeral cell keeps in its local checkpoint's keys (`LocalCheckpoint::keys`): its
 /// owner, and what its fork gave it, wrapped, as a fork's head holds them: its cell's KEK under its
 /// tenant's, its first DEK and the keys it inherits under its cell's KEK. cladefs: they say the
-/// cell directory's version, of their own (doc-28, hotbed review 87).
-#[derive(Debug, serde::Serialize, serde::Deserialize, TypeFingerprint)]
+/// cell directory's version, of their own (doc-28, hotbed review 87; v22 Protobuf, board 17517).
+#[derive(Debug, PartialEq, Eq)]
 struct EphemeralKeys {
     owner: u64,
     kek: Option<keys::Kek>,
     deks: Vec<keys::Dek>,
     inherited: Vec<keys::InheritedDek>,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim on re-encode (board 17517).
+    unknown: formats::proto::UnknownFields,
+}
+
+impl EphemeralKeys {
+    const PROTO_KNOWN_TAGS: &'static [u32] = &[1, 2, 3, 4];
+
+    fn encode_as(&self, dir_format: u32) -> Result<Vec<u8>, anyhow::Error> {
+        use formats::proto::Writer;
+        if dir_format >= crate::layout::PROTO_VERSION {
+            const MAX_EPHEMERAL_KEYS: usize = 16_384;
+            anyhow::ensure!(
+                self.deks.len() <= MAX_EPHEMERAL_KEYS,
+                "ephemeral keys exceeds dek limit {MAX_EPHEMERAL_KEYS}"
+            );
+            anyhow::ensure!(
+                self.inherited.len() <= MAX_EPHEMERAL_KEYS,
+                "ephemeral keys exceeds inherited key limit {MAX_EPHEMERAL_KEYS}"
+            );
+            self.unknown
+                .validate(Self::PROTO_KNOWN_TAGS)
+                .map_err(|err| anyhow::anyhow!("ephemeral keys unknown fields: {err}"))?;
+            let mut w = Writer::new();
+            w.write_uint64(1, self.owner);
+            if let Some(kek) = &self.kek {
+                w.write_message(2, |k| {
+                    k.write_uint32(1, kek.generation);
+                    k.write_bytes(2, &kek.wrapped.0);
+                });
+            }
+            for dek in &self.deks {
+                w.write_message(3, |d| {
+                    d.write_uint32(1, dek.generation);
+                    d.write_uint32(2, dek.kek);
+                    d.write_bytes(3, &dek.wrapped.0);
+                });
+            }
+            for inh in &self.inherited {
+                w.write_message(4, |i| {
+                    i.write_uint64(1, inh.cell.tenant);
+                    i.write_uint64(2, inh.cell.id);
+                    i.write_message(3, |d| {
+                        d.write_uint32(1, inh.dek.generation);
+                        d.write_uint32(2, inh.dek.kek);
+                        d.write_bytes(3, &inh.dek.wrapped.0);
+                    });
+                });
+            }
+            w.write_unknown(&self.unknown);
+            let mut out = Vec::with_capacity(4 + w.len());
+            out.extend_from_slice(&dir_format.to_le_bytes());
+            out.extend_from_slice(w.as_bytes());
+            Ok(out)
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: formats::gates::OLDEST_STORAGE,
+                }
+                .into());
+            }
+            let legacy = v21_keys::EphemeralKeys {
+                owner: self.owner,
+                kek: self.kek.clone(),
+                deks: self.deks.clone(),
+                inherited: self.inherited.clone(),
+            };
+            Ok(crate::layout::versioned_as(&legacy, dir_format))
+        }
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn decode(bytes: &[u8]) -> Result<Self, anyhow::Error> {
+        use bincode::Options as _;
+        use formats::proto::{Reader, UnknownFields};
+        crate::layout::read_versioned_with(bytes, |version, body| {
+            if version >= crate::layout::PROTO_VERSION {
+                let mut r = Reader::new(body);
+                let mut owner = 0u64;
+                let mut kek = None;
+                let mut deks = Vec::new();
+                let mut inherited = Vec::new();
+                let mut unknown = UnknownFields::new();
+                while let Some(f) =
+                    r.next_field().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?
+                {
+                    match f.tag {
+                        1 => {
+                            owner =
+                                f.u64().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?;
+                        }
+                        2 => {
+                            let mut kr = Reader::new(
+                                f.bytes().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?,
+                            );
+                            let mut generation = 0u32;
+                            let mut wrapped = Vec::new();
+                            while let Some(kf) = kr
+                                .next_field()
+                                .map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?
+                            {
+                                match kf.tag {
+                                    1 => {
+                                        generation = kf.u32().map_err(|err| {
+                                            anyhow::anyhow!("ephemeral keys: {err}")
+                                        })?;
+                                    }
+                                    2 => {
+                                        wrapped = kf
+                                            .bytes()
+                                            .map_err(|err| {
+                                                anyhow::anyhow!("ephemeral keys: {err}")
+                                            })?
+                                            .to_vec();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            kek = Some(keys::Kek {
+                                generation,
+                                wrapped: extent_keys::Wrapped(wrapped),
+                            });
+                        }
+                        3 => {
+                            const MAX_EPHEMERAL_KEYS: usize = 16_384;
+                            anyhow::ensure!(
+                                deks.len() < MAX_EPHEMERAL_KEYS,
+                                "ephemeral keys exceeds dek limit {MAX_EPHEMERAL_KEYS}"
+                            );
+                            let dek_bytes =
+                                f.bytes().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?;
+                            deks.push(decode_dek_proto(dek_bytes)?);
+                        }
+                        4 => {
+                            const MAX_EPHEMERAL_KEYS: usize = 16_384;
+                            anyhow::ensure!(
+                                inherited.len() < MAX_EPHEMERAL_KEYS,
+                                "ephemeral keys exceeds inherited key limit {MAX_EPHEMERAL_KEYS}"
+                            );
+                            let mut ir = Reader::new(
+                                f.bytes().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?,
+                            );
+                            let mut tenant = 0u64;
+                            let mut id = 0u64;
+                            let mut dek = keys::Dek {
+                                generation: 0,
+                                kek: 0,
+                                wrapped: extent_keys::Wrapped(Vec::new()),
+                            };
+                            while let Some(inf) = ir
+                                .next_field()
+                                .map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?
+                            {
+                                match inf.tag {
+                                    1 => {
+                                        tenant = inf.u64().map_err(|err| {
+                                            anyhow::anyhow!("ephemeral keys: {err}")
+                                        })?;
+                                    }
+                                    2 => {
+                                        id = inf.u64().map_err(|err| {
+                                            anyhow::anyhow!("ephemeral keys: {err}")
+                                        })?;
+                                    }
+                                    3 => {
+                                        dek = decode_dek_proto(inf.bytes().map_err(|err| {
+                                            anyhow::anyhow!("ephemeral keys: {err}")
+                                        })?)?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            inherited.push(keys::InheritedDek {
+                                cell: CellId { tenant, id },
+                                dek,
+                            });
+                        }
+                        _ => unknown.push_raw_field(f.raw),
+                    }
+                }
+                Ok(Self { owner, kek, deks, inherited, unknown })
+            } else {
+                let options =
+                    bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+                let legacy: v21_keys::EphemeralKeys = options.deserialize(body)?;
+                Ok(legacy.into())
+            }
+        })
+    }
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_dek_proto(bytes: &[u8]) -> Result<keys::Dek, anyhow::Error> {
+    let mut r = formats::proto::Reader::new(bytes);
+    let mut generation = 0u32;
+    let mut kek = 0u32;
+    let mut wrapped = Vec::new();
+    while let Some(f) = r.next_field().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))? {
+        match f.tag {
+            1 => generation = f.u32().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?,
+            2 => kek = f.u32().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?,
+            3 => {
+                wrapped =
+                    f.bytes().map_err(|err| anyhow::anyhow!("ephemeral keys: {err}"))?.to_vec();
+            }
+            _ => {}
+        }
+    }
+    Ok(keys::Dek { generation, kek, wrapped: extent_keys::Wrapped(wrapped) })
 }
 
 /// cladefs: the corpus's ephemeral keys (doc-28): a KEK, a DEK and a DEK inherited, wrapped bytes
@@ -944,20 +1184,38 @@ pub(crate) fn golden_keys() -> Vec<u8> {
         kek: Some(keys::Kek { generation: 1, wrapped: wrapped(0xc1) }),
         deks: vec![dek.clone()],
         inherited: vec![keys::InheritedDek { cell: CellId { tenant: 0x2f, id: 3 }, dek }],
+        unknown: formats::proto::UnknownFields::new(),
     };
-    crate::layout::versioned(&keys)
+    keys.encode_as(crate::layout::FORMAT.current).expect("golden keys encode")
+}
+
+/// cladefs: an ephemeral cell's keys, `bytes`, decoded as `version` wrote them (`v21` bincode for
+/// `18..=21` so frozen `.txt` snapshots match byte-for-byte, live decoder for `22+`).
+#[cfg(test)]
+pub(crate) fn keys_written(version: u32, bytes: &[u8]) -> Result<String, anyhow::Error> {
+    let keys = EphemeralKeys::decode(bytes)?;
+    if version < crate::layout::PROTO_VERSION {
+        let legacy = v21_keys::EphemeralKeys {
+            owner: keys.owner,
+            kek: keys.kek,
+            deks: keys.deks,
+            inherited: keys.inherited,
+        };
+        return Ok(format!("{legacy:#?}"));
+    }
+    Ok(format!("{keys:#?}"))
 }
 
 /// cladefs: an ephemeral cell's keys, `bytes`, as this build reads them, as their `{:#?}`.
 #[cfg(test)]
 pub(crate) fn keys_said(bytes: &[u8]) -> Result<String, anyhow::Error> {
-    crate::layout::read_versioned::<EphemeralKeys>(bytes).map(|keys| format!("{keys:#?}"))
+    EphemeralKeys::decode(bytes).map(|keys| format!("{keys:#?}"))
 }
 
-/// cladefs: the layout of an ephemeral cell's keys' types.
+/// cladefs: the layout of an ephemeral cell's keys' types (frozen v18..=v21).
 #[cfg(test)]
 pub(crate) fn keys_fingerprint() -> String {
-    <EphemeralKeys as TypeFingerprint>::fingerprint()
+    <v21_keys::EphemeralKeys as TypeFingerprint>::fingerprint()
 }
 
 /// cladefs: creates the initial local checkpoint, encryption ring, and ring hold for a new
@@ -980,6 +1238,7 @@ pub async fn create_standalone_ephemeral(
         kek: Some(kek.clone()),
         deks: vec![dek.clone()],
         inherited: Vec::new(),
+        unknown: formats::proto::UnknownFields::new(),
     };
     let mut head = Head::of(bucket_cell::record::Made::Root, owner);
     head.epoch = 1;
@@ -990,10 +1249,10 @@ pub async fn create_standalone_ephemeral(
     let ring = keys::ring(bucket, &cell_keys, cell, &head, true).await?;
     let holding = runtime.keys.ring.hold(ring.clone());
     let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage());
-    let checkpoint = crate::LocalCheckpoint::root(
-        capacity,
-        crate::layout::versioned_as(&ephemeral_keys, dir_format),
-    );
+    let encoded_keys = ephemeral_keys
+        .encode_as(dir_format)
+        .map_err(|err| Failure::msg(format!("encoding ephemeral keys: {err:#}")))?;
+    let checkpoint = crate::LocalCheckpoint::root(capacity, encoded_keys);
     Ok((checkpoint, ring, holding))
 }
 
@@ -1294,9 +1553,8 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     let mut cancel = Cancel::new(cancel);
     let checkpoint = host_fs::blocking_async(|| recovering.local_checkpoint()).await?;
     let (parent, cell) = (checkpoint.parent(), recovering.cell());
-    let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
-            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
+    let EphemeralKeys { owner, kek, deks, inherited, .. } = EphemeralKeys::decode(checkpoint.keys())
+        .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
     let origin =
         parent.map(|parent| Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch });
     let made = match origin {
@@ -1341,9 +1599,8 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
 pub fn ephemeral_promote_keys(
     checkpoint: &crate::LocalCheckpoint,
 ) -> Result<lifecycle::PromoteKeys, Failure> {
-    let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
-            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
+    let EphemeralKeys { owner, kek, deks, inherited, .. } = EphemeralKeys::decode(checkpoint.keys())
+        .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
     Ok(lifecycle::PromoteKeys { owner, kek, deks, inherited })
 }
 
@@ -1356,8 +1613,11 @@ pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> 
         kek: keys.kek.clone(),
         deks: keys.deks.clone(),
         inherited: keys.inherited.clone(),
+        unknown: formats::proto::UnknownFields::new(),
     };
-    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.current)
+    ephemeral_keys
+        .encode_as(crate::layout::FORMAT.current)
+        .expect("ephemeral keys encode for test")
 }
 
 /// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into
@@ -1863,7 +2123,13 @@ impl VersionSource {
         }
         at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         let (deks, inherited) = given.deks.unwrap_or_default();
-        let keys = EphemeralKeys { owner: child.owner, kek: given.kek, deks, inherited };
+        let keys = EphemeralKeys {
+            owner: child.owner,
+            kek: given.kek,
+            deks,
+            inherited,
+            unknown: formats::proto::UnknownFields::new(),
+        };
         // Its head, below, holds the KEK given.
         inheriting.left(keys.kek.as_slice());
         inheriting.made();
@@ -1879,11 +2145,10 @@ impl VersionSource {
             epoch: at.origin.epoch,
         };
         let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage());
-        let checkpoint = crate::LocalCheckpoint::fork(
-            parent,
-            &at.state,
-            crate::layout::versioned_as(&keys, dir_format),
-        );
+        let encoded_keys = keys
+            .encode_as(dir_format)
+            .map_err(|err| Failure::msg(format!("encoding ephemeral keys: {err:#}")))?;
+        let checkpoint = crate::LocalCheckpoint::fork(parent, &at.state, encoded_keys);
         Ok((checkpoint, ring))
     }
 

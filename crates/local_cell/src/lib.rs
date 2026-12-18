@@ -182,6 +182,7 @@ mod making;
 pub mod making_record;
 pub use making::Making;
 mod layout;
+pub use layout::format_for_storage;
 #[cfg(any(test, feature = "testing"))]
 pub use layout::LocalPunchTail;
 mod mem;

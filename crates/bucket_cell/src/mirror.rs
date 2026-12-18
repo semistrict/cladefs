@@ -148,8 +148,9 @@ struct Pin {
 
 /// What [`claim_marker`] found at [`layout::mirror`].
 enum Claimed {
-    /// This run owns [`layout::mirror`] in [`layout::MirrorState::Copying`] at this version.
-    Copying(Version),
+    /// This run owns [`layout::mirror`] in [`layout::MirrorState::Copying`] at this version,
+    /// carrying any unknown Protobuf fields preserved from an existing v42 marker.
+    Copying(Version, formats::proto::UnknownFields),
     /// [`layout::mirror`] is already [`layout::MirrorState::Marked`].
     Marked,
     /// Another mirror actively owns [`layout::mirror`] in `Copying` (or won a concurrent takeover).
@@ -166,34 +167,50 @@ async fn claim_marker(
     marker: &str,
     run: u64,
 ) -> Result<Claimed, Error> {
-    let format = layout::format_for_storage(own.ratchet().storage());
-    let copying = layout::encode(&Mirror::copying_as(run, format));
-    match bucket::create(own, marker, copying.clone()).await? {
-        Created::Created(version) => Ok(Claimed::Copying(version)),
-        Created::Exists(found) => match Mirror::decode(&found.bytes)?.state {
-            layout::MirrorState::Marked => Ok(Claimed::Marked),
-            layout::MirrorState::Copying { owner } => {
-                if let Some(meta) = bucket::head(own, &layout::pin(parent, at, owner)).await?
-                    && !stale(own, &meta)
-                {
-                    return Ok(Claimed::UnderWay);
-                }
-                match bucket::update(own, marker, copying, &found.meta.version).await? {
-                    Updated::Updated(version) => Ok(Claimed::Copying(version)),
-                    Updated::Changed => Ok(Claimed::UnderWay),
+    let storage = own.ratchet().storage();
+    let format = layout::format_for_storage(storage);
+    let copying = Mirror::copying_as(run, format).encode_for_format(format)?;
+    match bucket::create(own, marker, copying).await? {
+        Created::Created(version) => {
+            Ok(Claimed::Copying(version, formats::proto::UnknownFields::new()))
+        }
+        Created::Exists(found) => {
+            let decoded = Mirror::decode(&found.bytes)?;
+            match decoded.state {
+                layout::MirrorState::Marked => Ok(Claimed::Marked),
+                layout::MirrorState::Copying { owner } => {
+                    if let Some(meta) = bucket::head(own, &layout::pin(parent, at, owner)).await?
+                        && !stale(own, &meta)
+                    {
+                        return Ok(Claimed::UnderWay);
+                    }
+                    let mut next = Mirror::copying_as(run, format);
+                    next.unknown = decoded.unknown;
+                    let bytes = next.encode_for_format(format)?;
+                    match bucket::update(own, marker, bytes, &found.meta.version).await? {
+                        Updated::Updated(version) => Ok(Claimed::Copying(version, next.unknown)),
+                        Updated::Changed => Ok(Claimed::UnderWay),
+                    }
                 }
             }
-        },
+        }
     }
 }
 
 /// Transitions `marker` from `Copying` to [`layout::MirrorState::Marked`] conditionally on
 /// `version` (`PutMode::Update`, board 9498): returns `false` if another mirror took over the
 /// marker slot or B's collector deleted the copy meanwhile, however late the request lands.
-async fn mark(own: &impl Bucket, marker: &str, version: &Version) -> Result<bool, Refused> {
+async fn mark(
+    own: &impl Bucket,
+    marker: &str,
+    version: &Version,
+    unknown: &formats::proto::UnknownFields,
+) -> Result<bool, Error> {
     let format = layout::format_for_storage(own.ratchet().storage());
-    let marked = layout::encode(&Mirror::marked_as(format));
-    Ok(matches!(bucket::update(own, marker, marked, version).await?, Updated::Updated(_)))
+    let mut marked = Mirror::marked_as(format);
+    marked.unknown = unknown.clone();
+    let bytes = marked.encode_for_format(format)?;
+    Ok(matches!(bucket::update(own, marker, bytes, version).await?, Updated::Updated(_)))
 }
 
 impl Pin {
@@ -211,7 +228,9 @@ impl Pin {
         let run = own.random_u64();
         let key = layout::pin(parent, at, run);
         let format = layout::format_for_storage(own.ratchet().storage());
-        let bytes = layout::encode(&Reference::of_format(run, format));
+        let bytes = Reference::of_format(run, format)
+            .encode_for_format(format)
+            .expect("fresh Reference has no unknown fields");
         let sent = Instant::now();
         let Created::Created(version) = bucket::create(own, &key, bytes.clone()).await? else {
             return Ok(None);
@@ -227,7 +246,9 @@ impl Pin {
     /// The bytes of this mirror run's hold, encoded for the target parent bucket's layout format
     /// (board 15205).
     fn hold_as(&self, format: u32) -> Vec<u8> {
-        layout::encode(&Reference::of_format(self.run, format))
+        Reference::of_format(self.run, format)
+            .encode_for_format(format)
+            .expect("fresh Reference has no unknown fields")
     }
 
     /// Writes it again, if [`PIN_REFRESH`] passed since it was last written, by its host's clock,
@@ -476,7 +497,7 @@ async fn mirror_with(
         // the holds, would stand for good.
         Ok(Claimed::Marked) => 0,
         // Its hold in the parent's bucket, before it reads the head there (`mirrorHolds`).
-        Ok(Claimed::Copying(marker_version)) => {
+        Ok(Claimed::Copying(marker_version, marker_unknown)) => {
             match hold_then_copy(bucket, own, &mut pin, (parent, at), &hold, copies).await {
                 Ok(Copied::Whole { count }) => {
                     if !pin.refresh(own, true).await? {
@@ -490,7 +511,7 @@ async fn mirror_with(
                     // board 9498). On `Err`, the conditional update may have landed before the
                     // transient failure, so leave this run's hold and pin for `collect_copy` to
                     // reap (`MarkedHeld`).
-                    if mark(own, &marker, &marker_version).await? {
+                    if mark(own, &marker, &marker_version, &marker_unknown).await? {
                         failpoint!("mirror::marked");
                         count
                     } else {
@@ -728,7 +749,7 @@ async fn refer_here(
     parent: CellId,
     at: u64,
 ) -> Result<(usize, usize), Error> {
-    let own_format = layout::format_for_storage(own.ratchet().storage());
+    let own_storage = own.ratchet().storage();
     let listed = bucket::list(bucket, &layout::origin(parent, at)).await?;
     let mut moved = Vec::new();
     for meta in listed {
@@ -739,8 +760,9 @@ async fn refer_here(
         let Some(object) = bucket::get(bucket, &meta.key).await? else { continue };
         let reference = layout::Reference::decode(&object.bytes)?;
         // Re-encode the reference under `own`'s storage ratchet so a lower-gated home bucket never
-        // receives bytes from a higher-gated parent bucket (board 15205).
-        let encoded = layout::encode(&Reference::of_format(reference.owner, own_format));
+        // receives newer bytes copied verbatim from a higher-ratchet parent bucket (board 15205),
+        // while preserving any unknown Protobuf fields verbatim once `own` is at v42 (board 17516).
+        let encoded = reference.encode_for_storage(own_storage)?;
         bucket::create(own, &meta.key, encoded).await?;
         moved.push(meta.key);
     }
@@ -757,4 +779,106 @@ async fn refer_here(
         return Ok((moved.len(), moved.len()));
     }
     Ok((moved.len(), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bucket::PutMode;
+    use crate::testing::{Direct, SimBucket, ratchet_at};
+
+    /// Class test (board 17516): unknown fields on `Mirror` survive `Copying -> Copying (takeover)
+    /// -> Marked`, and unknown fields on `Reference` survive cross-bucket `refer_here` copy (and
+    /// are refused with `FormatGated` when copying into a storage-9 bucket).
+    #[test]
+    fn unknown_fields_survive_mirror_rewrite_and_refer_here() {
+        let mut w = formats::proto::Writer::new();
+        w.write_string_always(301, "future-mirror-meta");
+        let extra = formats::proto::UnknownFields::from_raw(w.as_bytes(), &[]).unwrap();
+
+        let parent = CellId { tenant: 1, id: (1 << 48) | 5 };
+        let child = CellId { tenant: 1, id: (2 << 48) | 9 };
+
+        futures::executor::block_on(async {
+            let src = Direct(SimBucket::new());
+            let dst = Direct(SimBucket::new());
+
+            // 1. Mirror Copying with unknown fields -> stale takeover -> Marked preserves unknown.
+            let marker = layout::mirror(parent, 7);
+            let mut initial = Mirror::copying_as(0x11, layout::FORMAT.current);
+            initial.unknown = extra.clone();
+            dst.put(&marker, initial.encode().into(), PutMode::Create).await.unwrap();
+
+            let Claimed::Copying(ver, carried) =
+                claim_marker(&dst, parent, 7, &marker, 0x22).await.unwrap()
+            else {
+                panic!("expected takeover of stale Copying marker");
+            };
+            assert_eq!(carried.as_bytes(), extra.as_bytes());
+            assert!(mark(&dst, &marker, &ver, &carried).await.unwrap());
+            let final_raw = dst.get(&marker).await.unwrap();
+            let final_mirror = Mirror::decode(&final_raw.bytes).unwrap();
+            assert!(final_mirror.is_marked());
+            assert_eq!(final_mirror.unknown.as_bytes(), extra.as_bytes());
+
+            // 2. Reference with unknown fields copied cross-bucket via refer_here.
+            let ref_key = layout::reference(parent, 7, child);
+            let mut src_ref = Reference::of(0x777);
+            src_ref.unknown = extra.clone();
+            src.put(&ref_key, src_ref.encode().into(), PutMode::Create).await.unwrap();
+
+            let (moved, _) = refer_here(&src, &dst, 2, parent, 7).await.unwrap();
+            assert_eq!(moved, 1);
+            let copied_raw = dst.get(&ref_key).await.unwrap();
+            let copied_ref = Reference::decode(&copied_raw.bytes).unwrap();
+            assert_eq!(copied_ref.owner, 0x777);
+            assert_eq!(copied_ref.unknown.as_bytes(), extra.as_bytes());
+
+            // 3. Lagging storage-9 destination refuses dropping unknown fields on Reference copy.
+            let dst_v9 = Direct(
+                SimBucket::new().with_ratchet(ratchet_at(layout::STORAGE_LOCAL_PUNCH_TAIL)),
+            );
+            assert!(matches!(
+                refer_here(&src, &dst_v9, 2, parent, 7).await,
+                Err(Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+            ));
+
+            // 4. Review 1474 #6317: a storage-9 bucket must never bypass its ratchet to write v42
+            // even if an existing mirror marker is v42: without unknown fields it writes v41; with
+            // unknown fields it returns FormatGated.
+            let marker_clean = layout::mirror(parent, 8);
+            let clean_v42 = Mirror::copying_as(0x33, layout::FORMAT.current);
+            dst_v9
+                .put(&marker_clean, clean_v42.encode().into(), PutMode::Create)
+                .await
+                .unwrap();
+            let Claimed::Copying(ver_clean, carried_clean) =
+                claim_marker(&dst_v9, parent, 8, &marker_clean, 0x44).await.unwrap()
+            else {
+                panic!("expected takeover of clean v42 Copying marker under storage 9");
+            };
+            assert!(carried_clean.is_empty());
+            let clean_after_claim = Mirror::decode(&dst_v9.get(&marker_clean).await.unwrap().bytes).unwrap();
+            assert_eq!(clean_after_claim.format, layout::FORMAT_STORAGE_V8);
+            assert!(mark(&dst_v9, &marker_clean, &ver_clean, &carried_clean).await.unwrap());
+            let clean_after_mark = Mirror::decode(&dst_v9.get(&marker_clean).await.unwrap().bytes).unwrap();
+            assert_eq!(clean_after_mark.format, layout::FORMAT_STORAGE_V8);
+
+            let marker_unk = layout::mirror(parent, 9);
+            let mut unk_v42 = Mirror::copying_as(0x55, layout::FORMAT.current);
+            unk_v42.unknown = extra.clone();
+            dst_v9
+                .put(&marker_unk, unk_v42.encode().into(), PutMode::Create)
+                .await
+                .unwrap();
+            assert!(matches!(
+                claim_marker(&dst_v9, parent, 9, &marker_unk, 0x66).await,
+                Err(Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+            ));
+            assert!(matches!(
+                mark(&dst_v9, &marker_clean, &ver_clean, &extra).await,
+                Err(Error::FormatGated { needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS, .. })
+            ));
+        });
+    }
 }

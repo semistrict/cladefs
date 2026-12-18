@@ -43,7 +43,7 @@ const GOLDEN_KEY_ID: KeyId = KeyId { cell: 0x7b, generation: 2 };
 const TABLE_KEY_ID: KeyId = KeyId { cell: 3, generation: 0 };
 
 const TEST_FOOTER_FORMAT: formats::Format =
-    formats::Format { name: "fuzz footer", oldest: 1, current: 40 };
+    formats::Format { name: "fuzz footer", oldest: 1, current: 42 };
 
 fn golden_keys() -> HashMap<KeyId, Secret> {
     HashMap::from([
@@ -278,6 +278,7 @@ fn build_footer_seeds() -> Vec<Vec<u8>> {
             extents: vec![(ExtentId::new(7, 12), 4096, 4096)],
         }),
         versions: vec![NewVersion { id: 99, keep_last: Some(4) }],
+        unknown: formats::proto::UnknownFields::new(),
     });
 
     let tbl_footer = TableFooter {
@@ -288,11 +289,14 @@ fn build_footer_seeds() -> Vec<Vec<u8>> {
         ],
         blocks: vec![Block { first: ExtentId::new(7, 1), offset: 0, len: 36, crc: 0 }],
         appendix: Appendix { offset: 36, len: 4, crc: 0 },
+        unknown: formats::proto::UnknownFields::new(),
     };
 
     vec![
         seg_footer.encode(TEST_FOOTER_FORMAT.current),
+        seg_footer.encode(extent_frame::segment::PROTO_VERSION),
         table::encode_footer(&tbl_footer, TEST_FOOTER_FORMAT.current),
+        table::encode_footer(&tbl_footer, extent_frame::table::PROTO_VERSION),
     ]
 }
 

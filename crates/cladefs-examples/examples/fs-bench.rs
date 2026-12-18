@@ -589,6 +589,7 @@ async fn bench_ephemeral_host() {
                 bucket: "memory:///bench".to_owned(),
                 epoch: 0,
                 migrating: None,
+                unknown: Default::default(),
             };
             (entry, 10_000 + i)
         })

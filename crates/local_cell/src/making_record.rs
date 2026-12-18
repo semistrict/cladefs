@@ -257,11 +257,18 @@ mod tests {
         MakingRecord::of(CELL, (&planned(Made::Root), storage), None).expect("a root's record")
     }
 
-    fn fork() -> MakingRecord {
+    fn fork_at(storage: u32) -> MakingRecord {
         let head = planned(Made::Forking { origin: ORIGIN, version: VERSION });
-        MakingRecord::of(CELL, (&head, CURRENT_STORAGE), Some((VERSION, ORIGIN)))
+        MakingRecord::of(CELL, (&head, storage), Some((VERSION, ORIGIN)))
             .expect("a fork's record")
     }
+
+    fn fork() -> MakingRecord {
+        fork_at(CURRENT_STORAGE)
+    }
+
+    /// Storage version when `formats/unborn-making/1/` was frozen (matching `bucket_cell::metadata`).
+    const CORPUS_V1_STORAGE: u32 = 9;
 
     struct Makings;
 
@@ -270,9 +277,9 @@ mod tests {
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
             vec![
-                ("root", root(CURRENT_STORAGE).encode()),
+                ("root", root(CORPUS_V1_STORAGE).encode()),
                 ("root-oldest-storage", root(OLDEST_STORAGE).encode()),
-                ("fork", fork().encode()),
+                ("fork", fork_at(CORPUS_V1_STORAGE).encode()),
             ]
         }
 
@@ -280,7 +287,14 @@ mod tests {
             assert_eq!(version, 1);
             let record = MakingRecord::decode(bytes).map_err(|err| format!("{err:#}"))?;
             let head = record.head().map_err(|err| format!("{err:#}"))?;
-            Ok(format!("{record:#?}\n{head:#?}"))
+            // `formats/unborn-making/1/*.txt` was frozen before `Head` gained `unknown`,
+            // `record_nested_unknown`, `state_unknown`, and `state_nested_unknown` (storage v10,
+            // board 17516); strip their empty debug lines.
+            let head_debug = format!("{head:#?}").replace(
+                "    unknown: UnknownFields(\n        [],\n    ),\n    record_nested_unknown: None,\n    state_unknown: UnknownFields(\n        [],\n    ),\n    state_nested_unknown: None,\n",
+                "",
+            );
+            Ok(format!("{record:#?}\n{head_debug}"))
         }
 
         fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {

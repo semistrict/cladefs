@@ -1,0 +1,15 @@
+Ancestry {
+    entries: [
+        AncestryEntry {
+            cell: 4,
+            path: "/cells/parent",
+            unknown: {},
+        },
+        AncestryEntry {
+            cell: 3,
+            path: "/cells/grandparent",
+            unknown: {},
+        },
+    ],
+    unknown: {},
+}

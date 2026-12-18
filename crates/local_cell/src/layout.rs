@@ -11,8 +11,9 @@ use bucket_cell::cell::Kind;
 use extent_device::ExtentId;
 use extent_frame::segment::CellId;
 use extent_frame::segment::Location;
+use formats::proto::{Reader, UnknownFields, Writer};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The first line of a cell's description: its format. cladefs: 6 names the bucket a host's cell
 /// keeps its cells in (TASK-165.6); 7 places an extent whose data is in the bucket by its
@@ -45,16 +46,31 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// 21 (board 17310, ungated at `storage` v9): bucket-backed cell directories may frame closed
 /// local segments in place as `Encryption::Sectors` and maintain an authenticated `local-punch`
 /// file recording dead extents punched via `FALLOC_FL_PUNCH_HOLE` prior to coalesced upload.
-pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 21);
+/// 22 (board 17517, ungated at `storage` v10): text descriptions accept and preserve unknown
+/// `key value` lines across rewrites, and binary files (`wal`, `log`, `local-checkpoint` rest,
+/// `ephemeral-keys`, `local-punch`) encode in Protobuf 3 binary wire format (`22u32.to_le_bytes()`
+/// followed by Protobuf fields via `formats::proto`) preserving unknown fields verbatim across
+/// every rewrite. Versions `18..=21` stay frozen bincode/strict-key text.
+pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 22);
+
+/// First cell directory version using Protobuf for binary files and unknown-key preservation for
+/// text descriptions (board 17517).
+pub const PROTO_VERSION: u32 = 22;
 
 /// Cell directory format written when a bucket's `storage` ratchet is below
 /// `STORAGE_LOCAL_PUNCH_TAIL` (v9, doc-28).
 pub const FORMAT_STORAGE_V6: u32 = 20;
 
+/// Cell directory format written when a bucket's `storage` ratchet is at `STORAGE_LOCAL_PUNCH_TAIL`
+/// (v9, doc-28), before v22 unknown-field preservation.
+pub const FORMAT_STORAGE_V9: u32 = 21;
+
 /// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
+    if storage >= bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS {
         FORMAT.current
+    } else if storage >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
+        FORMAT_STORAGE_V9
     } else {
         FORMAT_STORAGE_V6
     }
@@ -147,10 +163,88 @@ pub(crate) struct CellFile {
     /// never uploaded, its closed segments raw, recovered from its local checkpoint
     /// ([`crate::ephemeral`]).
     pub ephemeral: bool,
+    /// Unknown `key value` lines from a newer build's v22+ description, kept verbatim across every
+    /// rewrite (board 17517).
+    pub unknown: BTreeMap<String, String>,
 }
 
-/// The keys a description may name: any other is refused, as a frozen format grows by a version,
-/// never by a key an older build would pass over (doc-28).
+/// Frozen v18..=v21 view of [`CellFile`] (without `unknown`), kept for rendering immutable golden
+/// `.txt` snapshots `formats/cell-directory/18..21/description*.txt` (doc-28).
+#[cfg(test)]
+pub(crate) mod v21_desc {
+    use super::{CellId, Kind};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[allow(dead_code)]
+    pub(crate) struct CellFile {
+        pub block_size: u32,
+        pub cell: CellId,
+        pub bucket: Option<String>,
+        pub capacity: u64,
+        pub token: Option<u64>,
+        pub forced: Option<u64>,
+        pub forced_after: Option<u64>,
+        pub writer_copies: Vec<u64>,
+        pub kind: Option<Kind>,
+        pub version: Option<u64>,
+        pub ephemeral: bool,
+    }
+
+    impl From<super::CellFile> for CellFile {
+        fn from(f: super::CellFile) -> Self {
+            Self {
+                block_size: f.block_size,
+                cell: f.cell,
+                bucket: f.bucket,
+                capacity: f.capacity,
+                token: f.token,
+                forced: f.forced,
+                forced_after: f.forced_after,
+                writer_copies: f.writer_copies,
+                kind: f.kind,
+                version: f.version,
+                ephemeral: f.ephemeral,
+            }
+        }
+    }
+}
+
+/// Upper bound on the byte length of `<cell_dir>/store` (`DESCRIPTION`), enforced on both parse
+/// and encode so untrusted unknown fields cannot exhaust memory (board 17517).
+pub const MAX_DESCRIPTION_BYTES: usize = 64 << 10;
+
+/// Maximum byte length of an unknown description key (`[a-z0-9_.-]+`).
+pub const MAX_UNKNOWN_KEY_LEN: usize = 128;
+
+/// Maximum byte length of an unknown description value (single line, no CR/LF/NUL).
+pub const MAX_UNKNOWN_VALUE_LEN: usize = 4096;
+
+/// Validates an unknown description `(key, value)` entry at the trust boundary.
+fn validate_unknown_entry(key: &str, value: &str) -> Result<(), Error> {
+    ensure!(!KEYS.contains(&key), "unknown description key collides with known key {key:?}");
+    ensure!(
+        !key.is_empty() && key.len() <= MAX_UNKNOWN_KEY_LEN,
+        "unknown description key {key:?} length {} outside 1..={MAX_UNKNOWN_KEY_LEN}",
+        key.len()
+    );
+    ensure!(
+        key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')),
+        "unknown description key {key:?} contains invalid characters"
+    );
+    ensure!(
+        value.len() <= MAX_UNKNOWN_VALUE_LEN,
+        "unknown description value for {key:?} length {} exceeds {MAX_UNKNOWN_VALUE_LEN}",
+        value.len()
+    );
+    ensure!(
+        !value.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\0')),
+        "unknown description value for {key:?} contains forbidden control character"
+    );
+    Ok(())
+}
+
+/// The known keys a description names (v18..=v21 refuse any key outside this set; v22+ preserves
+/// unknown keys in [`CellFile::unknown`], board 17517).
 const KEYS: [&str; 11] = [
     "block_size",
     "cell",
@@ -165,15 +259,25 @@ const KEYS: [&str; 11] = [
     "ephemeral",
 ];
 
-/// The fields of a description's lines of `key value`, after its first: each of [`KEYS`], once.
-fn fields<'a>(lines: impl Iterator<Item = &'a str>) -> Result<HashMap<String, String>, Error> {
-    let mut fields = HashMap::new();
+/// The fields of a description's lines of `key value`, after its first: each known key in [`KEYS`]
+/// once, and (for `format >= 22`) any unknown `key value` line once in `unknown`.
+fn fields<'a>(
+    format: u32,
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<(HashMap<String, String>, BTreeMap<String, String>), Error> {
+    let mut known = HashMap::new();
+    let mut unknown = BTreeMap::new();
     for line in lines {
         let (key, value) = line.split_once(' ').ok_or_else(|| anyhow!("bad line {line:?}"))?;
-        ensure!(KEYS.contains(&key), "a key of no description: {key:?}");
-        ensure!(fields.insert(key.to_owned(), value.to_owned()).is_none(), "{key} twice");
+        if KEYS.contains(&key) {
+            ensure!(known.insert(key.to_owned(), value.to_owned()).is_none(), "{key} twice");
+        } else {
+            ensure!(format >= PROTO_VERSION, "a key of no description: {key:?}");
+            validate_unknown_entry(key, value)?;
+            ensure!(unknown.insert(key.to_owned(), value.to_owned()).is_none(), "{key} twice");
+        }
     }
-    Ok(fields)
+    Ok((known, unknown))
 }
 
 fn number(fields: &HashMap<String, String>, key: &str) -> Result<u64, Error> {
@@ -189,9 +293,14 @@ impl CellFile {
 
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn parse_with_version(text: &str) -> Result<(u32, Self), Error> {
+        ensure!(
+            text.len() <= MAX_DESCRIPTION_BYTES,
+            "cell description {} bytes exceeds limit {MAX_DESCRIPTION_BYTES}",
+            text.len()
+        );
         let mut lines = text.lines();
         let format = version_of(lines.next().unwrap_or_default())?;
-        let fields = fields(lines)?;
+        let (fields, unknown) = fields(format, lines)?;
         let token = fields.contains_key("token").then(|| number(&fields, "token")).transpose()?;
         let forced =
             fields.contains_key("forced").then(|| number(&fields, "forced")).transpose()?;
@@ -235,19 +344,38 @@ impl CellFile {
                 kind,
                 version,
                 ephemeral,
+                unknown,
             },
         ))
     }
 
-    /// Formats `self` for a bucket gated at `storage` (doc-28): writes v21 when `storage >= 9`,
-    /// or v20 otherwise.
+    /// Formats `self` for a bucket gated at `storage` (doc-28, board 17517): writes v22 when
+    /// `storage >= 10`, v21 at `storage == 9`, or v20 below `storage 9` (refusing unknown keys
+    /// below storage 10 with `bucket_cell::Error::FormatGated`).
     pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
-        Ok(self.text_as(format_for_storage(storage)))
+        if storage < bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS && !self.unknown.is_empty() {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                gated: storage,
+            }
+            .into());
+        }
+        for (key, value) in &self.unknown {
+            validate_unknown_entry(key, value)?;
+        }
+        let text = self.text_as(format_for_storage(storage));
+        ensure!(
+            text.len() <= MAX_DESCRIPTION_BYTES,
+            "cell description {} bytes exceeds limit {MAX_DESCRIPTION_BYTES}",
+            text.len()
+        );
+        Ok(text)
     }
 
     #[cfg(test)]
     pub(crate) fn text(&self) -> String {
-        self.text_as(FORMAT.current)
+        self.text_for_storage(formats::gates::CURRENT_STORAGE).expect("valid description")
     }
 
     fn text_as(&self, format: u32) -> String {
@@ -263,6 +391,7 @@ impl CellFile {
             kind,
             version,
             ephemeral,
+            unknown,
         } = self;
         let mut text =
             format!("{DESCRIPTION_HEADER}{format}\nblock_size {block_size}\ncell {cell}\n");
@@ -292,6 +421,9 @@ impl CellFile {
         if *ephemeral {
             text += "ephemeral yes\n";
         }
+        for (key, value) in unknown {
+            text += &format!("{key} {value}\n");
+        }
         text
     }
 }
@@ -318,12 +450,36 @@ pub const LOCAL_PUNCH: &str = "local-punch";
 /// that recovery refuses to open.
 pub const MAX_LOCAL_PUNCH_BYTES: usize = 16 << 20;
 
-/// Authenticated cell-directory v21 (`storage >= 9`, board 17310) record of dead extents whose
-/// sectors were punched via `FALLOC_FL_PUNCH_HOLE` in closed un-uploaded local segments prior to
-/// coalesced upload.
-#[derive(
-    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint,
-)]
+/// Frozen v21 bincode wire type for [`LocalPunchTail`] (doc-28, board 17310, board 17517).
+pub(crate) mod v21_punch {
+    use extent_device::ExtentId;
+    use formats::proto::UnknownFields;
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeSet;
+
+    #[derive(
+        Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, formats::TypeFingerprint,
+    )]
+    pub(crate) struct LocalPunchTail {
+        pub punched_through_commit: u64,
+        pub punched_extents: BTreeSet<ExtentId>,
+    }
+
+    impl From<LocalPunchTail> for super::LocalPunchTail {
+        fn from(v: LocalPunchTail) -> Self {
+            Self {
+                punched_through_commit: v.punched_through_commit,
+                punched_extents: v.punched_extents,
+                unknown: UnknownFields::new(),
+            }
+        }
+    }
+}
+
+/// Authenticated cell-directory v21+ (`storage >= 9`, board 17310; v22 Protobuf at `storage >= 10`,
+/// board 17517) record of dead extents whose sectors were punched via `FALLOC_FL_PUNCH_HOLE` in
+/// closed un-uploaded local segments prior to coalesced upload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalPunchTail {
     /// Highest durably synced local commit that freed one or more extents in `punched_extents`.
     /// Any coalesced upload group covering a segment with punched extents must include at least
@@ -332,11 +488,17 @@ pub struct LocalPunchTail {
     /// Extents sealed in closed un-uploaded segments and freed at or before
     /// `punched_through_commit` whose 4 KiB-aligned sectors have been (or are being) punched.
     pub punched_extents: BTreeSet<ExtentId>,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim across rewrites (board 17517).
+    pub unknown: UnknownFields,
 }
 
 impl LocalPunchTail {
-    /// Encodes `self` as a v21 cell-directory record with a trailing CRC32C checksum, gated on
-    /// `storage >= STORAGE_LOCAL_PUNCH_TAIL` (9).
+    /// Known Protobuf field tags on [`LocalPunchTail`] (v22+).
+    pub const PROTO_KNOWN_TAGS: &'static [u32] = &[1, 2];
+
+    /// Encodes `self` as a v22 Protobuf (`storage >= 10`) or frozen v21 bincode (`storage == 9`)
+    /// cell-directory record with a trailing CRC32C checksum. Refuses unknown fields below
+    /// `storage 10` and refuses any write below `storage 9`.
     pub fn encode_for_storage(&self, storage: u32) -> Result<Vec<u8>, Error> {
         if storage < bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
             return Err(bucket_cell::Error::FormatGated {
@@ -350,18 +512,65 @@ impl LocalPunchTail {
             self.punched_extents.is_empty() || self.punched_through_commit > 0,
             "local-punch tail has punched extents with punched_through_commit == 0"
         );
-        let mut bytes = versioned_as(self, FORMAT.current);
+        let mut bytes = if storage >= bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS {
+            const MAX_PUNCHED_EXTENTS: usize =
+                MAX_LOCAL_PUNCH_BYTES / std::mem::size_of::<ExtentId>();
+            ensure!(
+                self.punched_extents.len() <= MAX_PUNCHED_EXTENTS,
+                "local-punch tail exceeds {MAX_PUNCHED_EXTENTS} extents"
+            );
+            self.unknown
+                .validate(Self::PROTO_KNOWN_TAGS)
+                .map_err(|err| anyhow!("local-punch unknown fields: {err}"))?;
+            let mut w = Writer::new();
+            w.write_uint64(1, self.punched_through_commit);
+            for &extent in &self.punched_extents {
+                w.write_message(2, |sub| {
+                    sub.write_uint64(1, extent.cell);
+                    sub.write_uint64(2, extent.sequence);
+                });
+            }
+            w.write_unknown(&self.unknown);
+            let mut out = Vec::with_capacity(4 + w.len() + 4);
+            out.extend_from_slice(&format_for_storage(storage).to_le_bytes());
+            out.extend_from_slice(w.as_bytes());
+            out
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: storage,
+                }
+                .into());
+            }
+            let legacy = v21_punch::LocalPunchTail {
+                punched_through_commit: self.punched_through_commit,
+                punched_extents: self.punched_extents.clone(),
+            };
+            versioned_as(&legacy, FORMAT_STORAGE_V9)
+        };
+        ensure!(
+            bytes.len() + 4 <= MAX_LOCAL_PUNCH_BYTES,
+            "local-punch tail {} bytes exceeds limit {MAX_LOCAL_PUNCH_BYTES}",
+            bytes.len() + 4
+        );
         let crc = extent_frame::crc(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
         Ok(bytes)
     }
 
-    /// Decodes and validates a v21 `local-punch` file, refusing versions below 21, bad CRCs,
-    /// trailing bytes, or illegal field combinations (`punched_through_commit == 0` with non-empty
-    /// `punched_extents`).
+    /// Decodes and validates a v21 or v22 `local-punch` file, refusing versions below 21, bad
+    /// CRCs, oversized payloads, trailing bytes, or illegal field combinations
+    /// (`punched_through_commit == 0` with non-empty `punched_extents`).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         use bincode::Options as _;
+        ensure!(
+            bytes.len() <= MAX_LOCAL_PUNCH_BYTES,
+            "local-punch {} bytes exceeds limit {MAX_LOCAL_PUNCH_BYTES}",
+            bytes.len()
+        );
         let payload_len =
             bytes.len().checked_sub(4).ok_or_else(|| anyhow!("local-punch truncated"))?;
         let (payload, crc_slice) =
@@ -378,9 +587,60 @@ impl LocalPunchTail {
                 version >= 21,
                 "local-punch requires cell directory version >= 21, got {version}"
             );
-            let options =
-                bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-            let parsed: Self = options.deserialize(record)?;
+            let parsed: Self = if version >= PROTO_VERSION {
+                let mut r = Reader::new(record);
+                let mut punched_through_commit = 0u64;
+                let mut punched_extents = BTreeSet::new();
+                let mut unknown = UnknownFields::new();
+                while let Some(f) =
+                    r.next_field().map_err(|err| anyhow!("local-punch: {err}"))?
+                {
+                    match f.tag {
+                        1 => {
+                            punched_through_commit =
+                                f.u64().map_err(|err| anyhow!("local-punch: {err}"))?;
+                        }
+                        2 => {
+                            const MAX_PUNCHED_EXTENTS: usize =
+                                MAX_LOCAL_PUNCH_BYTES / std::mem::size_of::<ExtentId>();
+                            ensure!(
+                                punched_extents.len() < MAX_PUNCHED_EXTENTS,
+                                "local-punch exceeds extent limit {MAX_PUNCHED_EXTENTS}"
+                            );
+                            let mut er = Reader::new(
+                                f.bytes().map_err(|err| anyhow!("local-punch: {err}"))?,
+                            );
+                            let mut cell = 0u64;
+                            let mut sequence = 0u64;
+                            while let Some(ef) =
+                                er.next_field().map_err(|err| anyhow!("local-punch: {err}"))?
+                            {
+                                match ef.tag {
+                                    1 => {
+                                        cell = ef
+                                            .u64()
+                                            .map_err(|err| anyhow!("local-punch: {err}"))?;
+                                    }
+                                    2 => {
+                                        sequence = ef
+                                            .u64()
+                                            .map_err(|err| anyhow!("local-punch: {err}"))?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            punched_extents.insert(ExtentId::new(cell, sequence));
+                        }
+                        _ => unknown.push_raw_field(f.raw),
+                    }
+                }
+                Self { punched_through_commit, punched_extents, unknown }
+            } else {
+                let options =
+                    bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+                let legacy: v21_punch::LocalPunchTail = options.deserialize(record)?;
+                legacy.into()
+            };
             ensure!(
                 parsed.punched_extents.is_empty() || parsed.punched_through_commit > 0,
                 "local-punch illegal combination: non-empty punched_extents with \
@@ -643,34 +903,17 @@ fn hash(payload: &[u8]) -> u64 {
 }
 
 /// cladefs: `record` as a file of a cell directory holds it: the version it is of (`format`),
-/// then its bincode (doc-28): what [`read_versioned`] reads.
+/// then its bincode (doc-28): what [`read_versioned_with`] reads.
 pub(crate) fn versioned_as<R: Serialize>(record: &R, format: u32) -> Vec<u8> {
     let mut bytes = format.to_le_bytes().to_vec();
     bincode::serialize_into(&mut bytes, record).expect("records serialize");
     bytes
 }
 
-/// cladefs: `record` tagged with [`FORMAT`]'s current version (tests only: production callers
-/// must use [`versioned_as`] with the directory's storage-gated format, doc-28).
-#[cfg(test)]
-pub(crate) fn versioned<R: Serialize>(record: &R) -> Vec<u8> {
-    versioned_as(record, FORMAT.current)
-}
-
-/// cladefs: the record `bytes` hold, as [`versioned`] wrote it: refused if its version is one this
-/// build doesn't read, or if it doesn't decode, as that version's, whole, with no bytes past it.
-/// What says the version is read first, whatever follows, so that a record of another version is
-/// named, never taken for one torn.
-pub(crate) fn read_versioned<R: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<R, Error> {
-    use bincode::Options as _;
-    read_versioned_with(bytes, |_, record| {
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-        Ok(options.deserialize(record)?)
-    })
-}
-
-/// cladefs: as [`read_versioned`], handing the checked cell-directory version and trailing bincode
-/// payload to `decode` for types whose schema changed across frozen versions (doc-28).
+/// cladefs: the record `bytes` hold, handing the checked cell-directory version and trailing
+/// payload to `decode` for types whose schema changed across frozen versions (doc-28). What says
+/// the version is read first, whatever follows, so that a record of another version is named,
+/// never taken for one torn.
 pub(crate) fn read_versioned_with<R>(
     bytes: &[u8],
     decode: impl FnOnce(u32, &[u8]) -> Result<R, Error>,

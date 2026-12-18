@@ -29,6 +29,7 @@ use crate::collector::Holding;
 use crate::layout::{self, CellId, FORMAT};
 use crate::{Error, Left, lifecycle};
 use formats::TypeFingerprint;
+use formats::proto::UnknownFields;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,7 +45,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// starving no other's sweeps nor holding its cells past their time. A pass taking a cell early,
 /// as one whose clock is ahead would, fences the pass holding it, which then deletes nothing:
 /// never wrong, only late.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectorLease {
     pub format: u32,
     pub epoch: u64,
@@ -57,9 +58,51 @@ pub struct CollectorLease {
     /// that began before leaves the cell to it ([`Left::Swept`]). 0 if none did.
     pub ended: u64,
     pub passed: Option<Passed>,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim across rewrites (board 17516).
+    pub unknown: UnknownFields,
 }
 
 impl CollectorLease {
+    /// True if this lease or its nested `passed`/`usage` carry unknown Protobuf fields.
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty() || self.passed.as_ref().is_some_and(Passed::has_unknown)
+    }
+
+    /// Encodes this lease at `format` (v42+ Protobuf or frozen v31..=v41 bincode), refusing
+    /// unknown fields when `format < 42`.
+    pub fn encode_for_format(&self, format: u32) -> Result<Vec<u8>, Error> {
+        if format >= layout::v42::PROTO_VERSION {
+            return layout::v42::encode_collector_lease(self, format);
+        }
+        let legacy = layout::v41::CollectorLease::try_from_current(self, format).ok_or(
+            Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                gated: formats::gates::OLDEST_STORAGE,
+            },
+        )?;
+        Ok(layout::encode(&legacy))
+    }
+
+    /// Encodes this lease for a bucket gated at `storage`.
+    pub fn encode_for_storage(&self, storage: u32) -> Result<Vec<u8>, Error> {
+        let format = layout::format_for_storage(storage);
+        if format < layout::v42::PROTO_VERSION && self.has_unknown() {
+            return Err(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                gated: storage,
+            });
+        }
+        self.encode_for_format(format)
+    }
+
+    /// Encodes `self` at `self.format` (test/testing helper only).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_for_format(self.format).expect("collector lease encodes")
+    }
+
     /// The lease of `cell` `bytes` encode: [`Error::Format`] if it is of an unsupported format.
     /// Rejects an exhausted `epoch == u64::MAX` at the untrusted decode boundary (board 15300).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -67,7 +110,10 @@ impl CollectorLease {
         let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| Error::Format { cell, format })?;
         let lease: Self = match format {
-            31.. => layout::decode(bytes)?,
+            31..=41 => layout::decode::<layout::v41::CollectorLease>(bytes)?.into(),
+            42.. => {
+                layout::v42::decode_collector_lease_body(format, bytes.get(4..).unwrap_or(&[]))?
+            }
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         };
         if lease.epoch == u64::MAX {
@@ -86,20 +132,20 @@ impl CollectorLease {
         holding.since.is_some_and(|since| self.ended > since).then_some(Left::Swept)
     }
 
-    /// Itself, its usage counting it as it is encoded: one object of the bytes it takes. Its
-    /// encoding's length is the same whatever numbers it holds (`bincode`'s are of fixed width), so
-    /// counting itself changes it not.
-    fn counting_itself(mut self) -> Self {
-        loop {
-            let len = layout::encode(&self).len() as u64;
-            let Some(passed) = &mut self.passed else { return self };
+    /// Itself, its usage counting it as it is encoded at `format`: one object of the bytes it
+    /// takes. Converges in at most 3 iterations even under varint encoding (v42 Protobuf).
+    fn counting_itself(mut self, format: u32) -> Result<Self, Error> {
+        for _ in 0..8 {
+            let len = self.encode_for_format(format)?.len() as u64;
+            let Some(passed) = &mut self.passed else { return Ok(self) };
             let itself = Sum { objects: 1, bytes: len };
             let counted = passed.usage.kinds.entry(GC_LEASE.to_owned()).or_default();
             if *counted == itself {
-                return self;
+                return Ok(self);
             }
             *counted = itself;
         }
+        Ok(self)
     }
 }
 
@@ -107,7 +153,7 @@ impl CollectorLease {
 const GC_LEASE: &str = "gc-lease";
 
 /// What a pass over a cell that ran to its end recorded ([`CollectorLease::passed`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Passed {
     /// The digest of the listing of the cell it decided by, but the collector's lease
     /// ([`Listed::digest`]): what a pass listing the same decides as it did. None if it decided
@@ -117,9 +163,16 @@ pub struct Passed {
     pub listing: Option<[u8; 32]>,
     /// The cell's objects and bytes, as of its listing, less what it deleted.
     pub usage: Usage,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim across rewrites (board 17516).
+    pub unknown: UnknownFields,
 }
 
 impl Passed {
+    /// True if this `Passed` or its `usage` carry unknown Protobuf fields.
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty() || !self.usage.unknown.is_empty()
+    }
+
     /// Whether a pass that listed the cell as `listed` decides as this one did.
     pub(crate) fn holds_for(&self, listed: &Listed) -> bool {
         self.listing == Some(listed.digest)
@@ -128,7 +181,7 @@ impl Passed {
 
 /// What a cell takes in the bucket, as a pass's listing found it ([`Passed::usage`],
 /// TASK-395.8).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     /// When the listing it is of began, by the backend's clock: milliseconds since the Unix epoch
     /// on a real backend.
@@ -137,6 +190,8 @@ pub struct Usage {
     /// objects, its collector's lease and marks, and the references of
     /// forks of its cells; the garbage among them the collector has yet to reclaim too.
     pub kinds: BTreeMap<String, Sum>,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim across rewrites (board 17516).
+    pub unknown: UnknownFields,
 }
 
 impl Usage {
@@ -348,38 +403,47 @@ pub(crate) async fn take(
     let start = lifecycle::Start::Found(found);
     let decode = |bytes: &[u8]| CollectorLease::decode(cell, bytes);
     let lease_format = crate::layout::format_for_storage(bucket.storage_for(cell).await?);
-    lifecycle::transition(bucket, &layout::collector_lease(cell), start, decode, |found| {
-        // The time as it decides, after its read: a lease's expiry is never taken for later than
-        // the read found it.
-        let now = bucket.now();
-        let (epoch, ended, passed) = match found {
-            None => (1, 0, None),
-            Some(lease) => match lease.leaves(holder, holding, now) {
-                Some(left) => return Err(Error::Left(left)),
-                None => {
-                    let next_epoch = lease.epoch.checked_add(1).ok_or_else(|| {
-                        Error::Corrupt(format!("{cell}'s collector lease: epoch exhausted"))
-                    })?;
-                    (next_epoch, lease.ended, lease.passed)
-                }
-            },
-        };
-        // Holding for no time, it holds nothing: a pass racing it, whose time was read before it
-        // took the lease, does not find it held.
-        let until = match holding.lease {
-            0 => 0,
-            lease => now.saturating_add(lease),
-        };
-        let lease = CollectorLease {
-            format: lease_format,
-            epoch,
-            holder,
-            until,
-            ended,
-            passed: passed.clone(),
-        };
-        Ok(lifecycle::Step::Write(lease, LeaseTaking { epoch, holder, passed }))
-    })
+    let encode = |lease: &CollectorLease| lease.encode_for_format(lease_format);
+    lifecycle::transition(
+        bucket,
+        &layout::collector_lease(cell),
+        start,
+        decode,
+        encode,
+        |found| {
+            // The time as it decides, after its read: a lease's expiry is never taken for later than
+            // the read found it.
+            let now = bucket.now();
+            let (epoch, ended, passed, unknown) = match found {
+                None => (1, 0, None, UnknownFields::new()),
+                Some(lease) => match lease.leaves(holder, holding, now) {
+                    Some(left) => return Err(Error::Left(left)),
+                    None => {
+                        let next_epoch = lease.epoch.checked_add(1).ok_or_else(|| {
+                            Error::Corrupt(format!("{cell}'s collector lease: epoch exhausted"))
+                        })?;
+                        (next_epoch, lease.ended, lease.passed, lease.unknown)
+                    }
+                },
+            };
+            // Holding for no time, it holds nothing: a pass racing it, whose time was read before it
+            // took the lease, does not find it held.
+            let until = match holding.lease {
+                0 => 0,
+                lease => now.saturating_add(lease),
+            };
+            let lease = CollectorLease {
+                format: lease_format,
+                epoch,
+                holder,
+                until,
+                ended,
+                passed: passed.clone(),
+                unknown,
+            };
+            Ok(lifecycle::Step::Write(lease, LeaseTaking { epoch, holder, passed }))
+        },
+    )
     .await
 }
 
@@ -391,14 +455,26 @@ pub(crate) async fn change(
     taken: &LeaseTaking,
     change: impl Fn(CollectorLease) -> CollectorLease,
 ) -> Result<bool, Error> {
+    let lease_format = crate::layout::format_for_storage(bucket.storage_for(cell).await?);
     let decode = |bytes: &[u8]| CollectorLease::decode(cell, bytes);
+    let encode = |lease: &CollectorLease| lease.encode_for_format(lease_format);
     let key = layout::collector_lease(cell);
-    lifecycle::transition(bucket, &key, lifecycle::Start::Read, decode, |found| match found {
-        Some(lease) if (lease.epoch, lease.holder) == (taken.epoch, taken.holder) => {
-            Ok(lifecycle::Step::Write(change(lease).counting_itself(), true))
-        }
-        _ => Ok(lifecycle::Step::Stop(false)),
-    })
+    lifecycle::transition(
+        bucket,
+        &key,
+        lifecycle::Start::Read,
+        decode,
+        encode,
+        |found| match found {
+            Some(lease) if (lease.epoch, lease.holder) == (taken.epoch, taken.holder) => {
+                let mut updated = change(lease);
+                updated.format = lease_format;
+                let updated = updated.counting_itself(lease_format)?;
+                Ok(lifecycle::Step::Write(updated, true))
+            }
+            _ => Ok(lifecycle::Step::Stop(false)),
+        },
+    )
     .await
 }
 
@@ -544,7 +620,7 @@ mod tests {
     fn leases_count_themselves() {
         let mut usage = Usage { measured: 3, ..Usage::default() };
         usage.add(&layout::head(CellId { tenant: TEST_CELL.tenant, id: 1 }), 40);
-        let passed = Some(Passed { listing: Some([7; 32]), usage });
+        let passed = Some(Passed { listing: Some([7; 32]), usage, unknown: UnknownFields::new() });
         let lease = CollectorLease {
             format: FORMAT.current,
             epoch: 2,
@@ -552,21 +628,28 @@ mod tests {
             until: 4,
             ended: 5,
             passed,
+            unknown: UnknownFields::new(),
         };
-        let lease = lease.counting_itself();
-        let len = layout::encode(&lease).len() as u64;
+        let lease = lease.counting_itself(FORMAT.current).unwrap();
+        let len = lease.encode().len() as u64;
         let usage = &lease.passed.as_ref().unwrap().usage;
         assert_eq!(usage.kinds[GC_LEASE], Sum { objects: 1, bytes: len });
         assert_eq!(usage.total(), Sum { objects: 2, bytes: 40 + len });
-        assert_eq!(CollectorLease::decode(TEST_CELL, &layout::encode(&lease)), Ok(lease));
+        assert_eq!(CollectorLease::decode(TEST_CELL, &lease.encode()), Ok(lease));
     }
 
     /// A lease of another format is refused by name, before the rest of it is read.
     #[test]
     fn leases_of_other_formats_are_refused() {
         for format in [FORMAT.current + 1, FORMAT.oldest - 1, 8] {
-            let lease =
-                CollectorLease { format, epoch: 1, holder: 2, until: 0, ended: 0, passed: None };
+            let lease = layout::v41::CollectorLease {
+                format,
+                epoch: 1,
+                holder: 2,
+                until: 0,
+                ended: 0,
+                passed: None,
+            };
             let refused = Error::Format { cell: TEST_CELL, format };
             assert_eq!(CollectorLease::decode(TEST_CELL, &layout::encode(&lease)), Err(refused));
         }
@@ -591,14 +674,11 @@ mod tests {
             until: 0,
             ended: 0,
             passed: None,
+            unknown: UnknownFields::new(),
         };
         block_on(async {
             bucket
-                .put(
-                    &layout::collector_lease(cell),
-                    layout::encode(&crafted).into(),
-                    PutMode::Create,
-                )
+                .put(&layout::collector_lease(cell), crafted.encode().into(), PutMode::Create)
                 .await
                 .unwrap();
             let lease = super::found(&bucket, cell).await.unwrap();

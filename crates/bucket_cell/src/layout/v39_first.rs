@@ -52,6 +52,8 @@ impl Record {
             origin_paths_from: self.origin_paths_from,
             level: level.map(v39::Fsync::into_current),
             wal: None,
+            unknown: formats::proto::UnknownFields::new(),
+            nested_unknown: None,
         }
     }
 }

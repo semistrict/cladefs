@@ -1,0 +1,7 @@
+Mirror {
+    format: 42,
+    state: Marked,
+    unknown: UnknownFields(
+        [],
+    ),
+}

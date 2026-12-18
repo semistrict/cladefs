@@ -179,6 +179,7 @@ cladefs_rust_fuzz_test(
     deps = [
         ":cladefs_core",
         "//crates/bucket_cell",
+        "//crates/formats",
         "@crates//:zerocopy",
     ],
 )

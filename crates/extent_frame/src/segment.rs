@@ -12,8 +12,13 @@ use base32_id::{Padded, Short};
 use bincode::Options as _;
 use extent_device::ExtentId;
 use formats::TypeFingerprint;
+use formats::proto::{Reader, UnknownFields, Writer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// First bucket layout version whose segment footers encode in Protobuf with unknown-field
+/// preservation (board 17516). Versions below this stay frozen bincode (`v41`).
+pub const PROTO_VERSION: u32 = 42;
 
 /// Serde + `TypeFingerprint` bridge for `Arc<str>` keeping the exact wire encoding and
 /// fingerprint of `String` (board 2272 / TASK-472).
@@ -102,7 +107,7 @@ impl std::str::FromStr for CellId {
 /// What a segment holds after its data: its place in its writer's chain, and the commits it makes,
 /// its [`Contents`]. A segment with no data is a footer alone: commits that only free extents or
 /// set the root, or make versions.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Footer {
     pub cell: CellId,
     pub segment: u64,
@@ -111,28 +116,134 @@ pub struct Footer {
     pub epoch: u64,
     /// What its commits made.
     pub contents: Contents,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim on re-encode (board 17516).
+    pub unknown: UnknownFields,
 }
 
 impl Footer {
+    /// Known Protobuf field tags on [`Footer`] (v42+).
+    pub const PROTO_KNOWN_TAGS: &'static [u32] = &[1, 2, 3, 4];
+
+    /// True if this footer or its contents carry unknown fields that cannot be represented in
+    /// pre-v42 bincode.
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty() || self.contents.has_unknown()
+    }
+
     /// Encodes the footer prefixed with its bucket layout `version` (doc-28, board 10038).
+    ///
+    /// Versions `< 42` use frozen bincode (`v41`); versions `>= 42` use Protobuf preserving
+    /// unknown fields (board 17516).
     pub fn encode(&self, version: u32) -> Vec<u8> {
+        self.try_encode(version).expect("footers serialize")
+    }
+
+    /// Fallible [`Self::encode`]: validates unknown fields and refuses encoding unknown fields
+    /// into a pre-v42 bincode format.
+    pub fn try_encode(&self, version: u32) -> Result<Vec<u8>, Corrupt> {
         let mut bytes = version.to_le_bytes().to_vec();
-        bincode::serialize_into(&mut bytes, self).expect("footers serialize");
-        bytes
+        if version >= PROTO_VERSION {
+            self.unknown
+                .validate(Self::PROTO_KNOWN_TAGS)
+                .map_err(|err| Corrupt(format!("a footer: {err}")))?;
+            self.contents.validate_unknown()?;
+            let mut w = Writer::new();
+            self.encode_proto(&mut w);
+            bytes.extend_from_slice(w.as_bytes());
+        } else {
+            if self.has_unknown() {
+                return Err(Corrupt(format!(
+                    "a footer: unknown fields require bucket layout >= {PROTO_VERSION}, got {version}"
+                )));
+            }
+            let legacy = v41::Footer::from(self);
+            bincode::serialize_into(&mut bytes, &legacy)
+                .map_err(|err| Corrupt(format!("a footer: {err}")))?;
+        }
+        Ok(bytes)
+    }
+
+    /// Encodes this footer as Protobuf wire bytes (without the leading 4-byte version).
+    pub fn encode_proto(&self, w: &mut Writer) {
+        w.write_message(1, |sub| {
+            sub.write_uint64(1, self.cell.tenant);
+            sub.write_uint64(2, self.cell.id);
+        });
+        w.write_uint64(2, self.segment);
+        w.write_uint64(3, self.epoch);
+        w.write_message(4, |sub| self.contents.encode_proto(sub));
+        w.write_unknown(&self.unknown);
+    }
+
+    /// Decodes a footer from Protobuf wire bytes (without the leading 4-byte version).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode_proto(bytes: &[u8]) -> Result<Self, Corrupt> {
+        let mut reader = Reader::new(bytes);
+        let mut cell = CellId { tenant: 0, id: 0 };
+        let mut segment = 0u64;
+        let mut epoch = 0u64;
+        let mut contents = Contents::default();
+        let mut unknown = UnknownFields::new();
+        while let Some(field) =
+            reader.next_field().map_err(|err| Corrupt(format!("a footer: {err}")))?
+        {
+            match field.tag {
+                1 => {
+                    let sub_bytes =
+                        field.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                    let mut sub = Reader::new(sub_bytes);
+                    while let Some(f) =
+                        sub.next_field().map_err(|err| Corrupt(format!("a footer: {err}")))?
+                    {
+                        match f.tag {
+                            1 => {
+                                cell.tenant =
+                                    f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                            }
+                            2 => {
+                                cell.id =
+                                    f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                2 => segment = field.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?,
+                3 => epoch = field.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?,
+                4 => {
+                    let sub_bytes =
+                        field.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                    contents = Contents::decode_proto(sub_bytes)?;
+                }
+                _ => unknown.push_raw_field(field.raw),
+            }
+        }
+        Ok(Self { cell, segment, epoch, contents, unknown })
     }
 
     /// Decodes a version-prefixed footer, checking its version against `format` and refusing
     /// trailing bytes (doc-28, board 10038).
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8], format: formats::Format) -> Result<Self, Error> {
+        if bytes.len() as u64 > crate::MAX_FOOTER_LEN {
+            return Err(Error::Corrupt(Corrupt(format!(
+                "a footer: {} bytes exceeds limit {}",
+                bytes.len(),
+                crate::MAX_FOOTER_LEN
+            ))));
+        }
         let (version, rest) =
             bytes.split_first_chunk::<4>().ok_or_else(|| Corrupt("a footer: no version".into()))?;
         let version = format.check(u32::from_le_bytes(*version))?;
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-        let footer: Self = match version {
-            _ => options
+        let footer: Self = if version >= PROTO_VERSION {
+            Self::decode_proto(rest)?
+        } else {
+            let options =
+                bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+            let legacy: v41::Footer = options
                 .deserialize(rest)
-                .map_err(|err| Error::Corrupt(Corrupt(format!("a footer: {err}"))))?,
+                .map_err(|err| Error::Corrupt(Corrupt(format!("a footer: {err}"))))?;
+            legacy.into()
         };
         if footer.segment == u64::MAX {
             return Err(Error::Corrupt(Corrupt(
@@ -188,7 +299,7 @@ impl Footer {
 /// with the others, so that the cell has it wherever it is taken, its forks inherit it, and a
 /// version keeps it as it was (TASK-165.3). cladefs: and the runs in its data of the commit it ends
 /// inside of, if it does, which the next segment goes on with ([`Continued`], TASK-92.41).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Contents {
     pub commits: Vec<u64>,
     pub extents: Vec<(ExtentId, u64, u64)>,
@@ -201,6 +312,8 @@ pub struct Contents {
     /// cladefs: the versions made at its end, which the acknowledgement naming it names in the
     /// head ([`NewVersion`], TASK-476).
     pub versions: Vec<NewVersion>,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim on re-encode (board 17516).
+    pub unknown: UnknownFields,
 }
 
 /// cladefs: a version made at a segment's end (doc-18, doc-20): a name for its cell's state as of
@@ -249,6 +362,211 @@ pub struct Continued {
 }
 
 impl Contents {
+    /// Known Protobuf field tags on [`Contents`] (v42+).
+    pub const PROTO_KNOWN_TAGS: &'static [u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+    /// True if these contents carry unknown Protobuf fields.
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+    }
+
+    /// Validates that unknown fields are well-formed Protobuf and carry no known tags.
+    pub fn validate_unknown(&self) -> Result<(), Corrupt> {
+        self.unknown
+            .validate(Self::PROTO_KNOWN_TAGS)
+            .map_err(|err| Corrupt(format!("a footer: {err}")))
+    }
+
+    /// Encodes these contents as Protobuf wire bytes.
+    pub fn encode_proto(&self, w: &mut Writer) {
+        w.write_packed_uint64(1, &self.commits);
+        for &(extent, offset, len) in &self.extents {
+            w.write_message(2, |sub| {
+                sub.write_uint64(1, extent.cell);
+                sub.write_uint64(2, extent.sequence);
+                sub.write_uint64(3, offset);
+                sub.write_uint64(4, len);
+            });
+        }
+        for &(sequence, len) in &self.own {
+            w.write_message(3, |sub| {
+                sub.write_uint64(1, sequence);
+                sub.write_uint64(2, len);
+            });
+        }
+        for &extent in &self.frees {
+            w.write_message(4, |sub| {
+                sub.write_uint64(1, extent.cell);
+                sub.write_uint64(2, extent.sequence);
+            });
+        }
+        w.write_opt_bytes(5, self.root.as_deref());
+        w.write_uint64(6, self.next_sequence);
+        w.write_opt_uint64(7, self.capacity);
+        if let Some(continued) = &self.continued {
+            w.write_message(8, |sub| {
+                sub.write_uint64(1, continued.commit);
+                for &(extent, offset, len) in &continued.extents {
+                    sub.write_message(2, |run| {
+                        run.write_uint64(1, extent.cell);
+                        run.write_uint64(2, extent.sequence);
+                        run.write_uint64(3, offset);
+                        run.write_uint64(4, len);
+                    });
+                }
+            });
+        }
+        for version in &self.versions {
+            w.write_message(9, |sub| {
+                sub.write_uint64(1, version.id);
+                sub.write_opt_uint32(2, version.keep_last);
+            });
+        }
+        w.write_unknown(&self.unknown);
+    }
+
+    /// Decodes contents from Protobuf wire bytes.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode_proto(bytes: &[u8]) -> Result<Self, Corrupt> {
+        // Bound collection allocations to prevent repeated empty submessages from amplifying a
+        // 64 MiB footer into hundreds of MiB of heap entries (review 1474 #6321).
+        const MAX_COMMITS: usize = (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<u64>();
+        const MAX_EXTENTS: usize =
+            (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<(ExtentId, u64, u64)>();
+        const MAX_OWN: usize = (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<(u64, u64)>();
+        const MAX_FREES: usize =
+            (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<ExtentId>();
+        let mut reader = Reader::new(bytes);
+        let mut out = Self::default();
+        while let Some(field) =
+            reader.next_field().map_err(|err| Corrupt(format!("a footer: {err}")))?
+        {
+            match field.tag {
+                1 => field
+                    .packed_u64s_bounded(&mut out.commits, MAX_COMMITS)
+                    .map_err(|err| Corrupt(format!("a footer: {err}")))?,
+                2 => {
+                    if out.extents.len() >= MAX_EXTENTS {
+                        return Err(Corrupt("a footer: too many extent runs".to_owned()));
+                    }
+                    let sub_bytes =
+                        field.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                    out.extents.push(decode_extent_run(sub_bytes)?);
+                }
+                3 => {
+                    if out.own.len() >= MAX_OWN {
+                        return Err(Corrupt("a footer: too many own extents".to_owned()));
+                    }
+                    let sub_bytes =
+                        field.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                    let mut sub = Reader::new(sub_bytes);
+                    let mut sequence = 0u64;
+                    let mut len = 0u64;
+                    while let Some(f) =
+                        sub.next_field().map_err(|err| Corrupt(format!("a footer: {err}")))?
+                    {
+                        match f.tag {
+                            1 => {
+                                sequence =
+                                    f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                            }
+                            2 => {
+                                len = f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.own.push((sequence, len));
+                }
+                4 => {
+                    if out.frees.len() >= MAX_FREES {
+                        return Err(Corrupt("a footer: too many freed extents".to_owned()));
+                    }
+                    let sub_bytes =
+                        field.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                    let mut sub = Reader::new(sub_bytes);
+                    let mut cell = 0u64;
+                    let mut sequence = 0u64;
+                    while let Some(f) =
+                        sub.next_field().map_err(|err| Corrupt(format!("a footer: {err}")))?
+                    {
+                        match f.tag {
+                            1 => {
+                                cell =
+                                    f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                            }
+                            2 => {
+                                sequence =
+                                    f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.frees.push(ExtentId::new(cell, sequence));
+                }
+                5 => {
+                    out.root = Some(
+                        field.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?.to_vec(),
+                    );
+                }
+                6 => {
+                    out.next_sequence =
+                        field.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                }
+                7 => {
+                    out.capacity =
+                        Some(field.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?);
+                }
+                8 => {
+                    let sub_bytes =
+                        field.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                    let mut sub = Reader::new(sub_bytes);
+                    let mut continued = Continued::default();
+                    while let Some(f) =
+                        sub.next_field().map_err(|err| Corrupt(format!("a footer: {err}")))?
+                    {
+                        match f.tag {
+                            1 => {
+                                continued.commit =
+                                    f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                            }
+                            2 => {
+                                let run_bytes =
+                                    f.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                                continued.extents.push(decode_extent_run(run_bytes)?);
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.continued = Some(continued);
+                }
+                9 => {
+                    let sub_bytes =
+                        field.bytes().map_err(|err| Corrupt(format!("a footer: {err}")))?;
+                    let mut sub = Reader::new(sub_bytes);
+                    let mut id = 0u64;
+                    let mut keep_last = None;
+                    while let Some(f) =
+                        sub.next_field().map_err(|err| Corrupt(format!("a footer: {err}")))?
+                    {
+                        match f.tag {
+                            1 => id = f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?,
+                            2 => {
+                                keep_last = Some(
+                                    f.u32().map_err(|err| Corrupt(format!("a footer: {err}")))?,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.versions.push(NewVersion { id, keep_last });
+                }
+                _ => out.unknown.push_raw_field(field.raw),
+            }
+        }
+        Ok(out)
+    }
+
     /// Validates decoded contents against protocol invariants: no extent or free of the last
     /// sequence (`u64::MAX`), no run whose `offset + len` overflows `u64`, and no summed extent
     /// length across runs and own extents overflowing `u64` (boards 14713, 14727).
@@ -407,6 +725,7 @@ impl Chain {
             segment: self.next_segment,
             epoch: self.epoch,
             contents: Contents { next_sequence, ..contents },
+            unknown: UnknownFields::new(),
         };
         self.follow(&footer)?;
         Ok(footer)
@@ -544,5 +863,112 @@ struct EpochPath(u64);
 impl std::fmt::Display for EpochPath {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/", Padded(self.0))
+    }
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_extent_run(bytes: &[u8]) -> Result<(ExtentId, u64, u64), Corrupt> {
+    let mut sub = Reader::new(bytes);
+    let mut cell = 0u64;
+    let mut sequence = 0u64;
+    let mut offset = 0u64;
+    let mut len = 0u64;
+    while let Some(f) = sub.next_field().map_err(|err| Corrupt(format!("a footer: {err}")))? {
+        match f.tag {
+            1 => cell = f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?,
+            2 => sequence = f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?,
+            3 => offset = f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?,
+            4 => len = f.u64().map_err(|err| Corrupt(format!("a footer: {err}")))?,
+            _ => {}
+        }
+    }
+    Ok((ExtentId::new(cell, sequence), offset, len))
+}
+
+/// Frozen bincode wire types for bucket layout `31..=41` (and cell directory `18..=21` WAL records
+/// that embed `Contents`), preserved verbatim so older versions stay readable and their
+/// [`formats::TypeFingerprint`]s never change (doc-28, board 17516).
+pub mod v41 {
+    use super::{CellId, Continued, NewVersion};
+    use extent_device::ExtentId;
+    use formats::TypeFingerprint;
+    use formats::proto::UnknownFields;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct Footer {
+        pub cell: CellId,
+        pub segment: u64,
+        pub epoch: u64,
+        pub contents: Contents,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct Contents {
+        pub commits: Vec<u64>,
+        pub extents: Vec<(ExtentId, u64, u64)>,
+        pub own: Vec<(u64, u64)>,
+        pub frees: Vec<ExtentId>,
+        pub root: Option<Vec<u8>>,
+        pub next_sequence: u64,
+        pub capacity: Option<u64>,
+        pub continued: Option<Continued>,
+        pub versions: Vec<NewVersion>,
+    }
+
+    impl From<Footer> for super::Footer {
+        fn from(v: Footer) -> Self {
+            Self {
+                cell: v.cell,
+                segment: v.segment,
+                epoch: v.epoch,
+                contents: v.contents.into(),
+                unknown: UnknownFields::new(),
+            }
+        }
+    }
+
+    impl From<&super::Footer> for Footer {
+        fn from(v: &super::Footer) -> Self {
+            Self {
+                cell: v.cell,
+                segment: v.segment,
+                epoch: v.epoch,
+                contents: Contents::from(&v.contents),
+            }
+        }
+    }
+
+    impl From<Contents> for super::Contents {
+        fn from(v: Contents) -> Self {
+            Self {
+                commits: v.commits,
+                extents: v.extents,
+                own: v.own,
+                frees: v.frees,
+                root: v.root,
+                next_sequence: v.next_sequence,
+                capacity: v.capacity,
+                continued: v.continued,
+                versions: v.versions,
+                unknown: UnknownFields::new(),
+            }
+        }
+    }
+
+    impl From<&super::Contents> for Contents {
+        fn from(v: &super::Contents) -> Self {
+            Self {
+                commits: v.commits.clone(),
+                extents: v.extents.clone(),
+                own: v.own.clone(),
+                frees: v.frees.clone(),
+                root: v.root.clone(),
+                next_sequence: v.next_sequence,
+                capacity: v.capacity,
+                continued: v.continued.clone(),
+                versions: v.versions.clone(),
+            }
+        }
     }
 }
