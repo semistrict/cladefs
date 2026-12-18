@@ -224,9 +224,28 @@ pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
     }
 }
 
-/// cladefs: what the current simulated node's disk holds this instant, as [`walk_disk`].
-pub fn walk_current_disk() -> BTreeMap<PathBuf, mem::Stat> {
-    walk_disk(madsim::plugin::node())
+/// cladefs: paths on the current simulated node's disk under any of `roots` (relative to `/`,
+/// matching [`walk_disk`]), without retaining metadata for unrelated directories.
+pub fn walk_current_disk_under(roots: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
+    let prefixes: Vec<&Path> =
+        roots.iter().map(|root| root.strip_prefix("/").unwrap_or(root.as_path())).collect();
+    if prefixes.is_empty() {
+        return std::collections::BTreeSet::new();
+    }
+    let host = (current_sim(), Some(madsim::plugin::node()));
+    let disks = DISKS.lock().unwrap();
+    match disks.iter().find(|(of, _, _)| *of == host) {
+        Some((_, _, disk)) => disk
+            .fs
+            .lock()
+            .unwrap()
+            .walk()
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| prefixes.iter().any(|prefix| path.starts_with(prefix)))
+            .collect(),
+        None => std::collections::BTreeSet::new(),
+    }
 }
 
 /// Releases all simulated disks, dead/slow/stalled mounts, latency profiles, and fault odds owned

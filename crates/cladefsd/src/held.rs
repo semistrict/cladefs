@@ -22,13 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// What a daemon's part cache and disk held immediately after boot opened the part cache, before
-/// background boot tasks (resumed makings, durable-volume WAL drainers) or cell openings could
-/// adopt or fetch objects into the cache and evict valid entries.
+/// What a daemon's part cache and shard directories held immediately after boot opened the part
+/// cache, before background boot tasks (resumed makings, durable-volume WAL drainers) or cell
+/// openings could adopt or fetch objects into the cache and evict valid entries.
 #[derive(Clone, Debug)]
 pub struct BootedPartCache {
     pub holdings: Option<bucket_cell::cache::Holdings>,
-    pub disk: BTreeMap<PathBuf, host_fs::mem::Stat>,
+    /// Paths under the configured part-cache shard directories present on disk immediately after
+    /// boot opened the part cache (relative to `/`, matching `host_fs::walk_disk`).
+    pub paths: BTreeSet<PathBuf>,
 }
 
 /// What a daemon holds ([`Daemon::held`]).
@@ -74,13 +76,13 @@ pub struct Cell {
 }
 
 impl Daemon {
-    /// Records the part cache's holdings and disk state right after boot opened it, before
-    /// background boot tasks mutate the cache.
-    pub(crate) fn record_booted_part_cache(&self) {
+    /// Records the part cache's holdings and shard-directory paths right after boot opened it,
+    /// before background boot tasks mutate the cache.
+    pub(crate) fn record_booted_part_cache(&self, cache_dirs: &[PathBuf]) {
         // OnceLock: boot records the part cache once, right after opening it.
         let _ = self.booted_part_cache.set(BootedPartCache {
             holdings: crate::storage::opened_cache(self).map(|cache| cache.holdings()),
-            disk: host_fs::walk_current_disk(),
+            paths: host_fs::walk_current_disk_under(cache_dirs),
         });
     }
 

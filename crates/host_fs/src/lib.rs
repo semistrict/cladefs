@@ -51,7 +51,7 @@ pub use sim::{
 pub use sim::{
     FileExt, MetadataExt, OpCounts, OpenOptionsExt, Volume, attach_volume, clear_thread_state,
     copy_disk, detach_crashed_volume, faults, lose, losses, op_counts, sim_uuid_v7_source,
-    walk_current_disk, walk_disk,
+    walk_current_disk_under, walk_disk,
 };
 
 mod flock;

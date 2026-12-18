@@ -325,7 +325,7 @@ pub(super) async fn boot_embedded_with_vars(
     // OnceLock: boot_embedded initializes disk_pool once for this Daemon instance.
     let _ = daemon.disk_pool.set(Arc::clone(&pool));
 
-    if enable_part_cache {
+    let booted_cache_dirs = if enable_part_cache {
         let cache_dirs = if separate_part_cache {
             config.disk.part_cache_dirs.clone()
         } else {
@@ -335,9 +335,14 @@ pub(super) async fn boot_embedded_with_vars(
         crate::storage::open_part_cache_with(daemon, &cache_dirs, cache_cap, separate_part_cache)
             .await
             .map_err(anyhow::Error::msg)?;
-    }
+        cache_dirs
+    } else {
+        Vec::new()
+    };
     #[cfg(madsim)]
-    daemon.record_booted_part_cache();
+    daemon.record_booted_part_cache(&booted_cache_dirs);
+    #[cfg(not(madsim))]
+    let _ = booted_cache_dirs;
 
     crate::reads::configure_on(daemon, config.telemetry.read_traces_dir.as_deref())
         .map_err(anyhow::Error::msg)?;

@@ -345,6 +345,52 @@ async fn part_cache_reopen_check_survives_resumed_making_evictions() {
     let decided = BTreeMap::from([(cell_a, Decided { state: true, cell: true })]);
     let found = shadowed(&world, 0, &decided).await.unwrap();
     assert!(found.is_empty(), "reopen check reported spurious findings: {found:#?}");
+
+    // Prove the scenario actually triggers post-open resumed-making evictions on the shadow's live
+    // part cache (so this test cannot silently go vacuous if cache sizing or boot timing changes).
+    let live_held = live.held();
+    let objects: Arc<dyn object_store::ObjectStore> = Arc::new(world.objects.fork());
+    let shadow_bucket = Arc::new(ObjectBucket::new(objects, "").unrouted());
+    let ip = shadow_ip(1);
+    let seat = Seat { ip, token: u64::from(HOST), peers: Some(vec![ip]) };
+    let root = world.root.clone();
+    let shadow = node_local::build_node(
+        |b| b.name(String::from("shadow 1")).ip(ip),
+        move || {
+            let (seat, root, home) =
+                (seat.clone(), root.clone(), Home::Shared(shadow_bucket.clone()));
+            async move { crate::boot_at(seat, &root, home, KEPT).await }
+        },
+    );
+    host_fs::copy_disk(world.host, shadow.id());
+    let shadow_daemon = served(shadow.id(), SHADOW_WITHIN).await.unwrap();
+    let booted =
+        shadow_daemon.booted_part_cache().expect("serving shadow recorded its booted part cache");
+    assert!(
+        compare_caches(&live_held.part_cache, &booted.holdings).is_empty(),
+        "booted part-cache snapshot must match live holdings"
+    );
+    let cell_b_prefix = cell_b.prefix();
+    let evict_deadline = madsim::time::Instant::now() + SHADOW_WITHIN;
+    let mut observed_eviction = false;
+    while madsim::time::Instant::now() < evict_deadline {
+        let shadow_now = shadow_daemon.held().part_cache;
+        let adopted_b = shadow_now.as_ref().is_some_and(|c| {
+            c.shards.iter().flatten().any(|m| m.keys().any(|k| k.starts_with(&cell_b_prefix)))
+        });
+        if adopted_b && !compare_caches(&live_held.part_cache, &shadow_now).is_empty() {
+            observed_eviction = true;
+            break;
+        }
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(node_local::kill(shadow.id()).await, "the shadow host started again as it was killed");
+    host_fs::lose(shadow.id());
+    crate::forget_daemon(shadow.id());
+    assert!(
+        observed_eviction,
+        "resumed making for {cell_b} did not adopt into and evict from the shadow's live part cache"
+    );
     guest_a.close();
 }
 
@@ -1343,7 +1389,7 @@ async fn compared_on(
     found.extend(compare_cells(held, &reopened, decided));
     found.extend(compare_caches(&held.part_cache, &booted.holdings));
     found.extend(compare_keks(shadow, &daemon, held).await);
-    found.extend(thrown_away(held, before, &booted.disk, &after, root));
+    found.extend(thrown_away(held, before, &booted.paths, &after, root));
     drop(opened);
     Ok(found)
 }
@@ -1555,7 +1601,7 @@ async fn compare_keks(
 fn thrown_away(
     live: &Held,
     before: &BTreeMap<PathBuf, host_fs::mem::Stat>,
-    after_boot: &BTreeMap<PathBuf, host_fs::mem::Stat>,
+    after_boot: &BTreeSet<PathBuf>,
     after: &BTreeMap<PathBuf, host_fs::mem::Stat>,
     root: &Path,
 ) -> Vec<String> {
@@ -1590,8 +1636,7 @@ fn thrown_away(
         .collect();
     let removed = before.keys().filter(|path| {
         let in_shard = shard_roots.iter().any(|dir| path.starts_with(dir));
-        let checked = if in_shard { after_boot } else { after };
-        !checked.contains_key(*path)
+        if in_shard { !after_boot.contains(*path) } else { !after.contains_key(*path) }
     });
     let unaccounted = removed.filter(|path| {
         // A cell's own files: compared as its state, above. Its tenant's staging directories are
