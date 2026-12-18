@@ -59,7 +59,6 @@ tower = "0.5.3"
 unkernel_host.workspace = true
 url.workspace = true
 zerocopy.workspace = true
-zstd.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 libmimalloc-sys.workspace = true
