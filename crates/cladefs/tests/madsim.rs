@@ -518,7 +518,7 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
         let extent = cladefs::ExtentId { cell: base, sequence: 1 };
         writer.write(extent, 0, &block_of(0, 0)).await.unwrap();
         writer.commit(cladefs::Commit::Uploaded).await.unwrap();
-        let versioning = MakeVersionRequest { tenant: 0, cell: base, keep_last: 0 };
+        let versioning = MakeVersionRequest { pinned_cell: 0, tenant: 0, cell: base, keep_last: 0 };
         let version = daemon.make_version(versioning).await.unwrap().into_inner().version;
         daemon.sync_cell(SyncCellRequest { tenant: 0, cell: base }).await.unwrap();
         made.send((base, version)).unwrap();

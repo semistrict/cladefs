@@ -253,14 +253,21 @@ mod tests {
         }
     }
 
+    /// The storage version `formats/unborn-making/1/`'s `root` and `fork` cases were frozen at
+    /// (before storage v10 / bucket layout v42 added `Head::fork_pin`).
+    const GOLDEN_V1_STORAGE: u32 = 9;
+
     fn root(storage: u32) -> MakingRecord {
         MakingRecord::of(CELL, (&planned(Made::Root), storage), None).expect("a root's record")
     }
 
-    fn fork() -> MakingRecord {
+    fn fork_at(storage: u32) -> MakingRecord {
         let head = planned(Made::Forking { origin: ORIGIN, version: VERSION });
-        MakingRecord::of(CELL, (&head, CURRENT_STORAGE), Some((VERSION, ORIGIN)))
-            .expect("a fork's record")
+        MakingRecord::of(CELL, (&head, storage), Some((VERSION, ORIGIN))).expect("a fork's record")
+    }
+
+    fn fork() -> MakingRecord {
+        fork_at(CURRENT_STORAGE)
     }
 
     struct Makings;
@@ -270,9 +277,9 @@ mod tests {
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
             vec![
-                ("root", root(CURRENT_STORAGE).encode()),
+                ("root", root(GOLDEN_V1_STORAGE).encode()),
                 ("root-oldest-storage", root(OLDEST_STORAGE).encode()),
-                ("fork", fork().encode()),
+                ("fork", fork_at(GOLDEN_V1_STORAGE).encode()),
             ]
         }
 
@@ -280,7 +287,16 @@ mod tests {
             assert_eq!(version, 1);
             let record = MakingRecord::decode(bytes).map_err(|err| format!("{err:#}"))?;
             let head = record.head().map_err(|err| format!("{err:#}"))?;
-            Ok(format!("{record:#?}\n{head:#?}"))
+            // `formats/unborn-making/1/*.txt` was frozen at storage v9 before `Head::fork_pin`
+            // existed (storage v10 / bucket layout v42).
+            if head.fork_pin.is_some() {
+                return Err(format!(
+                    "expected fork_pin: None in v1 corpus, got {:?}",
+                    head.fork_pin
+                ));
+            }
+            let rendered = format!("{head:#?}").replace("\n    fork_pin: None,", "");
+            Ok(format!("{record:#?}\n{rendered}"))
         }
 
         fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {
