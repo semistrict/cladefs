@@ -1765,4 +1765,71 @@ mod handoff {
             assert!(!inner.0.keys().contains(&old_checkpoint));
         });
     }
+
+    // Review #1470 finding 6306: a single-bucket collector (like the R2 worker, with no cross-
+    // bucket router) running over parent's bucket A must NEVER treat a live child homed in
+    // bucket B as a headless orphan when parent's origin is lost — `head::get` on bucket A alone
+    // is not authoritative for bucket B's child. Both `dry_run_cell` and `collect_cell` must keep
+    // the foreign child's reference and report `Error::Lost`.
+    #[test]
+    fn single_bucket_gc_preserves_live_foreign_child_fork_ref_on_lost_origin() {
+        block_on(async {
+            let sim = SimBucket::new().at(1).with_ratchet(Arc::new(formats::Ratchet::current()));
+            let routed = Arc::new(Direct(sim.clone()));
+            let bucket_a = Arc::new(Direct(sim.at(1).own()));
+            // Parent homed in bucket 1, live child homed in bucket 2 (no mirror marked in bucket 2,
+            // so the child's only fork reference lives in bucket 1).
+            let parent = test_cell((1 << 48) | 1);
+            let child = test_cell((2 << 48) | 4);
+            let (_, origin) = image(&routed, parent, &[VERSION]).await;
+            testing::fork_version(&*routed, child, VERSION, origin, 17).await.unwrap();
+            lifecycle::delete(&*routed, parent, 21, 2).await.unwrap();
+
+            // Lose parent's origin checkpoint/state/segments in bucket A while keeping a segment
+            // that a subsequent pass would wrongly reclaim if the foreign child's ref were deleted.
+            for key in bucket_a.0.keys() {
+                if matches!(
+                    layout::kind(&key),
+                    layout::Kind::Checkpoint { cell, .. }
+                        | layout::Kind::State { cell, .. }
+                        | layout::Kind::Segment { cell, .. }
+                        if cell == parent
+                ) {
+                    bucket_a.delete(&key).await.unwrap();
+                }
+            }
+            let stray_seg = layout::flat::segment(parent, 0, 99);
+            bucket_a
+                .put(&stray_seg, bytes::Bytes::from_static(&[1]), PutMode::Create)
+                .await
+                .unwrap();
+            let ref_key = layout::reference(parent, origin.at, child);
+            assert!(
+                bucket_a.0.keys().contains(&ref_key),
+                "foreign child fork ref {ref_key} must live in bucket A"
+            );
+
+            // Single-bucket dry_run_cell on A must report Error::Lost, NOT plan retiring ref_key.
+            let dry = Collector::new().dry_run_cell(&*bucket_a, parent).await;
+            assert!(
+                matches!(dry, Err(bucket_cell::Error::Lost(_))),
+                "single-bucket dry_run_cell must not retire live foreign child ref, got {dry:?}"
+            );
+
+            // Single-bucket collect_cell on A must report Error::Lost and preserve ref_key and data.
+            let pass = bucket_cell::collector::collect_cell(&*bucket_a, parent, 81).await;
+            assert!(
+                matches!(pass, Err(bucket_cell::Error::Lost(_))),
+                "single-bucket collect_cell must not retire live foreign child ref, got {pass:?}"
+            );
+            assert!(
+                bucket_a.0.keys().contains(&ref_key),
+                "single-bucket GC deleted live foreign child's only reference {ref_key}"
+            );
+            assert!(
+                bucket_a.0.keys().contains(&stray_seg),
+                "single-bucket GC deleted parent data {stray_seg} under live foreign child"
+            );
+        });
+    }
 }

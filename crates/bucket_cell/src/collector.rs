@@ -1173,6 +1173,15 @@ impl Collector {
                     && parent == cell
                     && at == lost_at
                 {
+                    // On a single-bucket handle (no cross-bucket router, e.g. the R2 worker),
+                    // `head::get(bucket, child)` cannot see a child homed in another bucket
+                    // (review 1470 finding 6306): fail closed and keep the reference.
+                    if bucket.mirrors().is_none()
+                        && (layout::routed_to(&child.prefix()) != layout::routed_to(&cell.prefix())
+                            || Self::is_foreign_in_single_bucket(bucket, child).await?)
+                    {
+                        continue;
+                    }
                     let head = crate::head::get(bucket, child).await?;
                     let names_origin = head.as_ref().is_some_and(|head| {
                         head.origin().is_some_and(|o| (o.parent, o.at) == (cell, lost_at))
