@@ -20,7 +20,26 @@ use crate::bucket::{self, Created, Refused, Updated, Version};
 use crate::bucket::{Bucket, Meta};
 #[cfg(feature = "full")]
 use crate::layout::{self, CellId, Reference};
+#[cfg(feature = "full")]
+use futures::future::BoxFuture;
+#[cfg(feature = "full")]
+use std::sync::Arc;
+#[cfg(feature = "full")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+#[cfg(all(feature = "full", madsim))]
+pub type Monotonic = tokio::time::Instant;
+#[cfg(all(feature = "full", not(madsim)))]
+pub type Monotonic = std::time::Instant;
+
+/// Retry interval when a background pin refresh hits a transient bucket error.
+#[cfg(feature = "full")]
+const TRANSIENT_REFRESH_RETRY: Duration = Duration::from_secs(5);
+
+/// Maximum simulated hold injected under BUGGIFY to widen pin refresh race windows.
+#[cfg(feature = "full")]
+const BUGGIFY_HOLD: Duration = Duration::from_secs(2);
 
 /// How long, in milliseconds by the bucket's clock, a reader pin stands unrefreshed before the
 /// collector considers it stale and reaps it (10 minutes, matching `mirror::PIN_STALE`).
@@ -141,5 +160,312 @@ impl ReaderPin {
             crate::buggify::probe("reader_pin_released");
         }
         res
+    }
+}
+
+/// Local monotonic lease tracking the start of the last confirmed pin write (`acquire` or
+/// `refresh`). Once `now - confirmed >= PIN_LIVE_MS`, the reader halts (`ESTALE`) and refuses to
+/// send or accept further refreshes so it can never resurrect a pin the collector has already
+/// decided to reap (review 1006 #5606).
+#[cfg(feature = "full")]
+pub struct PinLease {
+    base: Monotonic,
+    /// Milliseconds since `base` when the last confirmed pin write was sent (before the RPC).
+    confirmed_ms: AtomicU64,
+}
+
+#[cfg(feature = "full")]
+impl PinLease {
+    /// Captures the current monotonic timestamp (virtual clock under `madsim`).
+    pub fn now() -> Monotonic {
+        Monotonic::now()
+    }
+
+    /// Starts a new lease anchored at `acquired_at`, captured before `ReaderPin::acquire`.
+    pub fn new(acquired_at: Monotonic) -> Self {
+        Self { base: acquired_at, confirmed_ms: AtomicU64::new(0) }
+    }
+
+    fn elapsed_ms(&self, now: Monotonic) -> u64 {
+        let ms = now.saturating_duration_since(self.base).as_millis();
+        u64::try_from(ms).unwrap_or(u64::MAX)
+    }
+
+    /// Whether the local lease deadline (`PIN_LIVE_MS`) has been reached at `now`.
+    pub fn is_expired_at(&self, now: Monotonic) -> bool {
+        let confirmed = self.confirmed_ms.load(Ordering::Acquire);
+        self.elapsed_ms(now).saturating_sub(confirmed) >= PIN_LIVE_MS
+    }
+
+    /// Remaining local lease duration at `now`.
+    pub fn remaining_at(&self, now: Monotonic) -> Duration {
+        let confirmed = self.confirmed_ms.load(Ordering::Acquire);
+        let age = self.elapsed_ms(now).saturating_sub(confirmed);
+        Duration::from_millis(PIN_LIVE_MS.saturating_sub(age))
+    }
+
+    /// Delay until the next scheduled refresh at `now`, bounded by the remaining lease.
+    pub fn next_refresh_wait(&self, now: Monotonic) -> Duration {
+        let confirmed = self.confirmed_ms.load(Ordering::Acquire);
+        let age = Duration::from_millis(self.elapsed_ms(now).saturating_sub(confirmed));
+        PIN_REFRESH.saturating_sub(age).min(self.remaining_at(now))
+    }
+
+    /// Accepts a completed refresh only if `done` is still strictly within the previous lease
+    /// window (`done - prev_confirmed < PIN_LIVE_MS`). If so, advances `confirmed_ms` to `sent`
+    /// (captured before the RPC left the host) and returns `true`; otherwise returns `false`.
+    pub fn confirm_refresh(&self, sent: Monotonic, done: Monotonic) -> bool {
+        let prev = self.confirmed_ms.load(Ordering::Acquire);
+        if self.elapsed_ms(done).saturating_sub(prev) >= PIN_LIVE_MS {
+            return false;
+        }
+        let sent_ms = self.elapsed_ms(sent);
+        self.confirmed_ms.fetch_max(sent_ms, Ordering::Release);
+        true
+    }
+}
+
+/// Shared liveness state of an active [`PinKeeper`]: checked by readers before and after every
+/// read so expired or reaped pins halt reads with `ESTALE`.
+#[cfg(feature = "full")]
+pub struct PinStatus {
+    lease: PinLease,
+    lost: AtomicBool,
+}
+
+#[cfg(feature = "full")]
+impl PinStatus {
+    /// Creates a live status backed by `lease`.
+    pub fn new(lease: PinLease) -> Self {
+        Self { lease, lost: AtomicBool::new(false) }
+    }
+
+    /// Marks the pin as permanently lost (reaped or expired).
+    pub fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    /// Whether the pin has already been marked lost.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the pin is still live and within its local monotonic lease; marks it
+    /// lost and returns `false` once `PIN_LIVE_MS` elapses or after a refresh detects reaping.
+    pub fn is_live(&self) -> bool {
+        if self.is_lost() {
+            return false;
+        }
+        if self.lease.is_expired_at(Monotonic::now()) {
+            self.mark_lost();
+            return false;
+        }
+        true
+    }
+}
+
+/// Background lifecycle manager for a single [`ReaderPin`]: refreshes it every [`PIN_REFRESH`]
+/// within [`PIN_LIVE`], halts [`PinStatus`] on expiry or reaping without resurrecting a reaped
+/// pin, and deletes the pin object on clean close or drop.
+#[cfg(feature = "full")]
+pub struct PinKeeper {
+    key: String,
+    status: Arc<PinStatus>,
+    stop: Arc<tokio::sync::Notify>,
+    done: tokio::sync::watch::Receiver<bool>,
+    incarnation: node_local::Incarnation,
+}
+
+#[cfg(feature = "full")]
+impl PinKeeper {
+    /// Starts refreshing `pin` in `bucket` on `runtime`.
+    pub fn start<B: Bucket + 'static>(
+        runtime: &tokio::runtime::Handle,
+        bucket: Arc<B>,
+        pin: ReaderPin,
+        lease: PinLease,
+    ) -> Self {
+        Self::start_on(|fut| drop(runtime.spawn(fut)), bucket, pin, lease)
+    }
+
+    /// Starts refreshing `pin` in `bucket` using the supplied `spawn` callback.
+    pub fn start_on<B: Bucket + 'static>(
+        spawn: impl FnOnce(BoxFuture<'static, ()>),
+        bucket: Arc<B>,
+        mut pin: ReaderPin,
+        lease: PinLease,
+    ) -> Self {
+        let key = pin.key().to_owned();
+        let status = Arc::new(PinStatus::new(lease));
+        let task_status = Arc::clone(&status);
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stop_rx = Arc::clone(&stop);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let incarnation = node_local::Incarnation::now();
+        spawn(Box::pin(async move {
+            let next_wait = |now: Monotonic| {
+                let wait = task_status.lease.next_refresh_wait(now);
+                if crate::buggify!(0.25) { wait.min(Duration::from_secs(1)) } else { wait }
+            };
+            let mut wait = next_wait(Monotonic::now());
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop_rx.notified() => break,
+                    () = tokio::time::sleep(wait) => {
+                        if task_status.is_lost() {
+                            break;
+                        }
+                        let sent = Monotonic::now();
+                        let remaining = task_status.lease.remaining_at(sent);
+                        if remaining.is_zero() {
+                            log::warn!(
+                                "cladefs: reader pin {} for cell {} exceeded local lease deadline; halting reader",
+                                pin.key(),
+                                pin.cell(),
+                            );
+                            crate::buggify::probe("read_only_pin_lease_expired");
+                            task_status.mark_lost();
+                            // Receiver may already be dropped if the owner dropped without closing.
+                            let _ = done_tx.send(true);
+                            return;
+                        }
+                        let refresh = async {
+                            crate::buggify::maybe_yield("read_only::before_refresh").await;
+                            if crate::buggify!(0.25) {
+                                crate::buggify::hold(BUGGIFY_HOLD).await;
+                            }
+                            pin.refresh(&*bucket).await
+                        };
+                        match tokio::time::timeout(remaining, refresh).await {
+                            Ok(Ok(true)) => {
+                                let done = Monotonic::now();
+                                if !task_status.lease.confirm_refresh(sent, done)
+                                    || task_status.is_lost()
+                                {
+                                    log::warn!(
+                                        "cladefs: reader pin {} for cell {} refresh completed past local lease deadline; halting reader",
+                                        pin.key(),
+                                        pin.cell(),
+                                    );
+                                    crate::buggify::probe("read_only_pin_lease_expired");
+                                    task_status.mark_lost();
+                                    break;
+                                }
+                                crate::buggify::probe("read_only_pin_refreshed");
+                                wait = next_wait(done);
+                            }
+                            Ok(Ok(false)) => {
+                                log::warn!(
+                                    "cladefs: reader pin {} for cell {} was reaped; halting reader",
+                                    pin.key(),
+                                    pin.cell(),
+                                );
+                                crate::buggify::probe("read_only_pin_reaped");
+                                task_status.mark_lost();
+                                // Receiver may already be dropped if the owner dropped without closing.
+                                let _ = done_tx.send(true);
+                                return;
+                            }
+                            Ok(Err(err)) => {
+                                let now = Monotonic::now();
+                                if task_status.lease.is_expired_at(now) {
+                                    log::warn!(
+                                        "cladefs: reader pin {} for cell {} exceeded local lease deadline during refresh error ({err}); halting reader",
+                                        pin.key(),
+                                        pin.cell(),
+                                    );
+                                    crate::buggify::probe("read_only_pin_lease_expired");
+                                    task_status.mark_lost();
+                                    // Receiver may already be dropped if the owner dropped without closing.
+                                    let _ = done_tx.send(true);
+                                    return;
+                                }
+                                log::warn!(
+                                    "cladefs: refreshing reader pin {} for cell {}: {err}",
+                                    pin.key(),
+                                    pin.cell(),
+                                );
+                                wait = TRANSIENT_REFRESH_RETRY
+                                    .min(task_status.lease.remaining_at(now));
+                            }
+                            // A timeout halts the reader just like an expired lease.
+                            Err(_) => {
+                                log::warn!(
+                                    "cladefs: reader pin {} for cell {} refresh timed out at local lease deadline; halting reader",
+                                    pin.key(),
+                                    pin.cell(),
+                                );
+                                crate::buggify::probe("read_only_pin_lease_expired");
+                                task_status.mark_lost();
+                                // Receiver may already be dropped if the owner dropped without closing.
+                                let _ = done_tx.send(true);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            let pin_key = pin.key().to_owned();
+            let pin_cell = pin.cell();
+            if let Err(err) = pin.release(&*bucket).await {
+                log::warn!("cladefs: releasing reader pin {pin_key} for cell {pin_cell}: {err}",);
+            }
+            // Receiver may already be dropped if the owner dropped without awaiting `close`.
+            let _ = done_tx.send(true);
+        }));
+        Self { key, status, stop, done: done_rx, incarnation }
+    }
+
+    /// The bucket key of the managed pin object.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Shared liveness status updated by the refresh loop and checked on reads.
+    pub fn status(&self) -> &Arc<PinStatus> {
+        &self.status
+    }
+
+    /// Stops refreshing and waits for the background task to delete the pin object.
+    pub async fn close(self) {
+        if cfg!(madsim) && self.incarnation.is_gone() {
+            return;
+        }
+        let mut done = self.done.clone();
+        self.stop.notify_one();
+        // Watch sender sends `true` or drops when the background task exits.
+        let _ = done.wait_for(|&finished| finished).await;
+    }
+
+    /// Releases a shared `Arc<PinKeeper>`: awaits pin deletion if this was the last owner,
+    /// otherwise drops this clone and leaves the pin refreshing for remaining holders.
+    pub async fn release_arc(this: Arc<Self>) {
+        if cfg!(madsim) && this.incarnation.is_gone() {
+            return;
+        }
+        let mut done = this.done.clone();
+        match Arc::try_unwrap(this) {
+            Ok(keeper) => keeper.close().await,
+            Err(shared) => {
+                let weak = Arc::downgrade(&shared);
+                drop(shared);
+                if weak.strong_count() == 0 {
+                    // Watch sender sends `true` or drops when the background task exits.
+                    let _ = done.wait_for(|&finished| finished).await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "full")]
+impl Drop for PinKeeper {
+    fn drop(&mut self) {
+        if cfg!(madsim) && self.incarnation.is_gone() {
+            return;
+        }
+        // Wake the background task so it deletes the pin asynchronously without blocking Drop.
+        self.stop.notify_one();
     }
 }

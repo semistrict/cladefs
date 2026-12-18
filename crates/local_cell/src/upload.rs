@@ -765,6 +765,83 @@ pub enum LocalForkAttempt {
     Fallback(ScratchVersionHold),
 }
 
+/// Proof that a bucket keeper (`<C>refs/<at>/...`) holds a version's origin alive while this
+/// handle or any provisional [`LocalFork`] derived from it stays live.
+///
+/// Every [`VersionSource`] and at-version [`Uploader`] requires one rather than an `Option`, so
+/// unheld version opens cannot be constructed silently.
+#[derive(Clone)]
+pub struct VersionHold {
+    guard: VersionHoldGuard,
+}
+
+#[derive(Clone)]
+enum VersionHoldGuard {
+    /// External non-expiring keeper (e.g. a daemon version reader's incarnation reference).
+    External(
+        #[allow(dead_code, reason = "held for its Drop to release the external keeper")]
+        Arc<dyn Send + Sync>,
+    ),
+    /// Expiring per-open [`bucket_cell::reader_pin::PinKeeper`] refreshed in the background.
+    Pin(Arc<bucket_cell::reader_pin::PinKeeper>),
+    /// Temporary placeholder used only by `Shared::version` in the structural-refactor commit
+    /// ahead of the board 18895 fix; deleted by the fix commit immediately on top of this one.
+    UnheldBug18895,
+}
+
+impl VersionHold {
+    /// Wraps an already-published, post-checked external keeper (such as `cladefsd`'s
+    /// version-reader incarnation reference).
+    pub fn external(keeper: Arc<dyn Send + Sync>) -> Self {
+        Self { guard: VersionHoldGuard::External(keeper) }
+    }
+
+    /// Wraps an already-acquired, post-checked expiring reader pin keeper.
+    pub fn pin(keeper: Arc<bucket_cell::reader_pin::PinKeeper>) -> Self {
+        Self { guard: VersionHoldGuard::Pin(keeper) }
+    }
+
+    fn unheld_bug_18895() -> Self {
+        Self { guard: VersionHoldGuard::UnheldBug18895 }
+    }
+
+    /// Whether this hold is an expiring reader pin whose lease has expired or been reaped.
+    pub fn is_lost(&self) -> bool {
+        match &self.guard {
+            VersionHoldGuard::External(_) | VersionHoldGuard::UnheldBug18895 => false,
+            VersionHoldGuard::Pin(keeper) => !keeper.status().is_live(),
+        }
+    }
+
+    /// Bucket key of the held reader pin, if this hold is backed by a `ReaderPin`.
+    pub fn pin_key(&self) -> Option<&str> {
+        match &self.guard {
+            VersionHoldGuard::External(_) | VersionHoldGuard::UnheldBug18895 => None,
+            VersionHoldGuard::Pin(keeper) => Some(keeper.key()),
+        }
+    }
+
+    /// Releases this hold cleanly, awaiting bucket pin deletion if this was the last handle to an
+    /// expiring [`bucket_cell::reader_pin::PinKeeper`].
+    pub async fn release(self) {
+        if let VersionHoldGuard::Pin(keeper) = self.guard {
+            bucket_cell::reader_pin::PinKeeper::release_arc(keeper).await;
+        }
+    }
+}
+
+/// What keeps a provisional [`LocalFork`]'s parent origin alive until the child's own fork
+/// reference lands in the bucket (or the child finishes teardown on failure).
+enum LocalForkHold {
+    /// A bucket keeper under `<C>refs/<at>/` (a version reader's incarnation reference or an
+    /// at-version open's expiring `ReaderPin`). Cleared on successful publication; kept on
+    /// `Plan::parent_hold` through the last opening's teardown on failure.
+    Keeper(VersionHold),
+    /// The parent cell's own active writer holding a scratch version named in its head
+    /// (`pending_drops.held`) until the child's background fork protocol completes.
+    WriterScratch(ScratchVersionHold),
+}
+
 /// cladefs: a fork of the version an uploader's cell is at, to a child made on this host, as its
 /// child's opening makes it ([`First::Fork`], board 16305): what the version's uploader holds of
 /// the version, which the child opens on with no request, and gives the child's head.
@@ -783,11 +860,8 @@ pub struct LocalFork {
     /// What the version's uploader does once the fork is made: its checkpoint known made, the
     /// child's mirror wanted.
     made: Box<dyn FnOnce() + Send>,
-    /// Optional RAII guard dropped once the child's background fork protocol completes (whether
-    /// `Ok` or `Err`) or if the [`LocalFork`] is discarded before starting (board 16541: releases
-    /// a live fork's scratch version into the parent uploader's background drop queue).
-    protection: Option<Arc<dyn Send + Sync>>,
-    release: Option<ScratchVersionHold>,
+    /// Required protection keeping `origin` alive while this provisional local fork is in flight.
+    hold: LocalForkHold,
 }
 
 impl LocalFork {
@@ -1499,6 +1573,9 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     unborn_fork: std::sync::OnceLock<Forked>,
     /// cladefs: the version the cell is at, if it is one (TASK-476).
     at_version: std::sync::OnceLock<Arc<AtVersion>>,
+    /// Keeper holding `at_version`'s origin alive while this uploader is open (taken and released
+    /// in [`Shared::wind_up`]).
+    version_hold: Mutex<Option<VersionHold>>,
     // On a failed provisional fork the local child can still have reads in flight.
     parent_hold: std::sync::OnceLock<crate::takings::ParentHold>,
     progress: Mutex<Progress>,
@@ -1705,7 +1782,7 @@ pub struct VersionSource {
     bucket: Arc<RoutedBucket>,
     keys: keys::Host,
     spawn: Spawn,
-    protection: Option<Arc<dyn Send + Sync>>,
+    hold: VersionHold,
 }
 
 impl AtVersion {
@@ -1715,6 +1792,7 @@ impl AtVersion {
         head: Head,
         id: u64,
         host: &keys::Host,
+        _hold: &VersionHold,
     ) -> Result<(Arc<Self>, Recovered, Arc<Ring>), Failure> {
         let Some(version) = head.version(id).copied() else {
             return Err(Failure::VersionDropped);
@@ -1754,17 +1832,15 @@ impl VersionSource {
         head: Head,
         id: u64,
         runtime: &Runtime,
-        protection: Arc<dyn Send + Sync>,
+        hold: VersionHold,
     ) -> Result<(Self, Arc<Ring>), Failure> {
-        let (at, _, ring) = AtVersion::recover(&bucket, cell, head, id, &runtime.keys).await?;
+        let (at, _, ring) =
+            AtVersion::recover(&bucket, cell, head, id, &runtime.keys, &hold).await?;
         let handle = runtime.handle.clone();
         let spawn: Spawn = Arc::new(move |future| {
             handle.spawn(future);
         });
-        Ok((
-            Self { at, bucket, keys: runtime.keys.clone(), spawn, protection: Some(protection) },
-            ring,
-        ))
+        Ok((Self { at, bucket, keys: runtime.keys.clone(), spawn, hold }, ring))
     }
 
     pub fn state(&self) -> &Arc<bucket_cell::State> {
@@ -1843,8 +1919,7 @@ impl VersionSource {
             checkpointed,
             inheriting,
             made,
-            protection: self.protection.clone(),
-            release: None,
+            hold: LocalForkHold::Keeper(self.hold.clone()),
         })
     }
 
@@ -2241,7 +2316,7 @@ impl<D: Dir> Uploader<D> {
     /// (TASK-411.4). Failing, the fork fails, which its host deletes. It says what it left of the
     /// child's head to the child's cell's first opening here ([`Learned`], TASK-449).
     pub async fn forked(&self, child: Child, inheriting: keys::Inheriting) -> Result<(), Failure> {
-        self.version_source().forked(child, inheriting).await
+        self.version_source()?.forked(child, inheriting).await
     }
 
     /// cladefs: a fork of the version the cell is at to `child`, made on this host, its child's
@@ -2250,7 +2325,7 @@ impl<D: Dir> Uploader<D> {
     /// what its head is given ([`Uploader::inheriting`]). Refused, as a fork is, before anything is
     /// made.
     pub async fn local_fork(&self, child: Child) -> Result<LocalFork, Failure> {
-        self.version_source().local_fork(child).await
+        self.version_source()?.local_fork(child).await
     }
 
     /// cladefs: pins a live fork's scratch version `version` in `pending_drops.held` before the
@@ -2380,8 +2455,7 @@ impl<D: Dir> Uploader<D> {
             checkpointed: false,
             inheriting,
             made,
-            protection: None,
-            release: Some(scratch),
+            hold: LocalForkHold::WriterScratch(scratch),
         }))
     }
 
@@ -2445,7 +2519,7 @@ impl<D: Dir> Uploader<D> {
         inheriting: keys::Inheriting,
         incarnation: u64,
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
-        self.version_source().forked_ephemeral(child, inheriting, incarnation).await
+        self.version_source()?.forked_ephemeral(child, inheriting, incarnation).await
     }
 
     /// cladefs: what a fork of the cell to `child` gives its child, asked for before anything of
@@ -2455,20 +2529,68 @@ impl<D: Dir> Uploader<D> {
     /// refuses a KEK (`keys::inheriting`). No KMS call is made with the pool not empty.
     pub async fn inheriting(&self, child: Child) -> Result<keys::Inheriting, Failure> {
         if self.shared.at_version.get().is_some() {
-            return self.version_source().inheriting(child).await;
+            return self.version_source()?.inheriting(child).await;
         }
         let source = self.cell().keys();
         Ok(keys::inheriting(&self.shared.keys.kms, source, child).await?)
     }
 
-    pub fn version_source(&self) -> VersionSource {
-        VersionSource {
-            at: self.shared.at_version.get().expect("a fork is of a cell at a version").clone(),
+    /// Returns a [`VersionSource`] sharing this at-version uploader's recovered cut and required
+    /// [`VersionHold`]. Fails if this uploader is not at a version or has already stopped.
+    pub fn version_source(&self) -> Result<VersionSource, Failure> {
+        let at = self
+            .shared
+            .at_version
+            .get()
+            .cloned()
+            .ok_or_else(|| Failure::msg("a fork is of a cell at a version"))?;
+        let hold = self
+            .shared
+            .version_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| Failure::msg("the uploader stopped"))?;
+        Ok(VersionSource {
+            at,
             bucket: self.bucket.clone(),
             keys: self.shared.keys.clone(),
             spawn: self.shared.spawn.clone(),
-            protection: None,
+            hold,
+        })
+    }
+
+    /// Whether an expiring reader pin held by this at-version open or unborn local fork has
+    /// expired or been reaped (`ESTALE`).
+    pub fn is_pin_lost(&self) -> bool {
+        if let Some(hold) = self
+            .shared
+            .version_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && hold.is_lost()
+        {
+            return true;
         }
+        if let Some(parent_hold) = self.shared.parent_hold.get()
+            && let Some(hold) =
+                parent_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+            && hold.is_lost()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Bucket key of the expiring reader pin held by this at-version uploader, if any.
+    pub fn version_pin_key(&self) -> Option<String> {
+        self.shared
+            .version_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|hold| hold.pin_key().map(str::to_owned))
     }
 
     /// Deletes `child` in object storage, a fork of the version the cell is at that
@@ -3122,6 +3244,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             unborn: Default::default(),
             unborn_fork: Default::default(),
             at_version: Default::default(),
+            version_hold: Mutex::default(),
             parent_hold: Default::default(),
             progress: Mutex::new(Progress::default()),
             changed: Arc::new(Event::new()),
@@ -3622,6 +3745,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let _ = gone.await;
         }
         self.clear_pending_drops();
+        let hold =
+            self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(hold) = hold {
+            hold.release().await;
+        }
     }
 
     fn has_pending_drops(&self) -> bool {
@@ -5063,10 +5191,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             checkpointed,
             inheriting,
             made,
-            release,
-            protection,
+            hold,
         } = fork;
-        let parent_hold = protection.map(|hold| Arc::new(std::sync::Mutex::new(Some(hold))));
+        let (parent_hold, release) = match hold {
+            LocalForkHold::Keeper(hold) => {
+                (Some(Arc::new(std::sync::Mutex::new(Some(hold)))), None)
+            }
+            LocalForkHold::WriterScratch(scratch) => (None, Some(scratch)),
+        };
         if child.cell != cell {
             return Err(Failure::msg(format!(
                 "cell {cell} opened as a fork's child {}",
@@ -5771,8 +5903,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         head: Head,
         id: u64,
     ) -> Result<(Recovered, Arc<Ring>), Failure> {
+        let hold = VersionHold::unheld_bug_18895();
         let (at_version, recovered, keys) =
-            AtVersion::recover(bucket, cell, head, id, &self.keys).await?;
+            AtVersion::recover(bucket, cell, head, id, &self.keys, &hold).await?;
+        *self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
     }
