@@ -52,8 +52,7 @@ pub struct Held {
     /// cladefs: whether this claim of a record of 39 has yet to be opened by its writer
     /// (doc-33, Take): false once open, for a head of 38, a first claim (which opens at once),
     /// and a promotion's claim (whose first state is its cutover's). The writer's alone
-    /// ([`crate::Writer::holding`], of `full`): the browser client claims no record of 39
-    /// (board 16378).
+    /// ([`crate::Writer::holding`], of `full`, board 16378).
     #[cfg(feature = "full")]
     pub(crate) opens_later: bool,
     /// cladefs (review 1068 #5759): when [`take`] replaced an `Fsync::Ordered` head matching one
@@ -339,9 +338,9 @@ pub struct Taking {
     /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
     /// and sets the real placement token.
     pub for_promotion: bool,
-    /// cladefs: true for a taker that writes no states (the browser client, without `full`): a
-    /// claim of a record of 39 is refused it, [`Error::Format`], on every attempt, its CAS retries
-    /// included, before anything is written (board 16378, review 706).
+    /// True for a taker that writes no states. Every attempt to claim a record of 39,
+    /// including each CAS retry, returns [`Error::Format`] before writing anything
+    /// (board 16378, review 706).
     pub without_states: bool,
     /// cladefs (format 40, board 16717): RFC 9562 UUIDv7 of this host's POSIX WAL volume, if any.
     /// When the cell's head names `wal = Some(W)`, only a taker presenting `wal == Some(W)` (or
@@ -1141,9 +1140,7 @@ mod tests {
         let root = Arc::new(ObjectBucket::new(Arc::new(store), ""));
         let bucket = crate::object_bucket::RoutedBucket::unrouted(root.clone());
         let id = layout::new_wal_uuid_v7();
-        let key = extent_keys::Secret::from_bytes(&[42; 32]);
-        crate::wal_loss::declare(&*root, &key, id, "lost").await.unwrap();
-        bucket.set_loss_key(key).unwrap();
+        crate::wal_loss::declare(&*root, id, "lost").await.unwrap();
         let cell = layout::test_cell(101);
         lifecycle::create(&bucket, cell, 1).await.unwrap();
         let mut taking = Taking {

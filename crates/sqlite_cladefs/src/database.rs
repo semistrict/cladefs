@@ -75,7 +75,7 @@ pub struct Database {
 }
 
 impl Database {
-    fn new(blocks: Arc<BlockDevice>, durable: Option<Durable>) -> Arc<Self> {
+    pub(crate) fn new(blocks: Arc<BlockDevice>, durable: Option<Durable>) -> Arc<Self> {
         Arc::new(Self { blocks, held: Mutex::default(), durable })
     }
 
@@ -206,6 +206,9 @@ impl Database {
     }
 
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        #[cfg(madsim)]
+        return crate::simulation::wait(self.blocks.read_async(offset, buf));
+        #[cfg(not(madsim))]
         self.blocks.read(offset, buf)
     }
 
@@ -213,6 +216,9 @@ impl Database {
         if self.is_read_only() {
             bail!(ReadOnly);
         }
+        #[cfg(madsim)]
+        return crate::simulation::wait(self.blocks.write_async(offset, data));
+        #[cfg(not(madsim))]
         self.blocks.write(offset, data)
     }
 
@@ -220,6 +226,9 @@ impl Database {
         if self.is_read_only() {
             bail!(ReadOnly);
         }
+        #[cfg(madsim)]
+        return crate::simulation::wait(self.blocks.resize_async(size));
+        #[cfg(not(madsim))]
         self.blocks.resize(size)
     }
 
@@ -232,6 +241,9 @@ impl Database {
         if self.is_read_only() {
             bail!(ReadOnly);
         }
+        #[cfg(madsim)]
+        return crate::simulation::wait(self.blocks.flush_async());
+        #[cfg(not(madsim))]
         self.blocks.flush()
     }
 
@@ -251,7 +263,7 @@ impl Database {
         let mut locks = self.held.lock().unwrap();
         let committed =
             match !self.is_read_only() && *held > Level::Shared && self.blocks.check().is_ok() {
-                true => self.blocks.flush(),
+                true => self.sync(),
                 false => Ok(()),
             };
         locks.locks.unlock(held, want);

@@ -50,7 +50,7 @@ mod encrypted;
 mod shuttle_tests;
 
 use crate::takings::{Kept, Plan, Unborn};
-use crate::{Dir, DirHold, File, HeldParts, LocalCell, Opening, Recovering, relocations};
+use crate::{Dir, DirHold, HeldParts, LocalCell, Opening, Recovering, relocations};
 use bucket_cell::cache::Cache;
 use bucket_cell::fetch::Budget;
 use bucket_cell::keys::{self, CellKeys, Ring, RingHold};
@@ -60,7 +60,7 @@ use bucket_cell::mirror::Mirrored;
 use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::object_bucket::RoutedBucket;
 use bucket_cell::wal::TakenCell;
-use bucket_cell::{Body, Bucket as _, Objects, Recovered, Writer, head, lifecycle};
+use bucket_cell::{Bucket as _, Recovered, Writer, head, lifecycle};
 use event_listener::Event;
 use formats::TypeFingerprint;
 use futures::StreamExt as _;
@@ -198,13 +198,6 @@ pub fn uploaders_on(host: &crate::Host) -> tokio::sync::watch::Receiver<usize> {
     host.uploaders.subscribe()
 }
 
-/// How many cells' uploaders run on the process's default host outside `madsim`
-/// ([`uploaders_on`]).
-#[cfg(not(madsim))]
-pub fn uploaders() -> tokio::sync::watch::Receiver<usize> {
-    uploaders_on(crate::Host::process())
-}
-
 /// Runs `future` to its end on the calling thread in the context of `host`'s bucket runtime
 /// ([`bucket_runtime_on`]).
 #[allow(clippy::disallowed_methods, reason = "an outermost entry's wait, as above")]
@@ -255,11 +248,9 @@ pub fn wait_on<F: std::future::Future>(future: F) -> F::Output {
     wait_on_host(crate::Host::process(), future)
 }
 
-/// Built bucket runtime together with its test-only parked-worker counter.
+/// Owns the bucket runtime so it can shut down outside an async worker.
 struct BuiltRuntime {
     runtime: Option<tokio::runtime::Runtime>,
-    #[cfg(all(not(madsim), any(test, feature = "testing")))]
-    parked_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl BuiltRuntime {
@@ -342,58 +333,16 @@ fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntime, Failure>
         building
             .max_blocking_threads(crate::host::FLUSH_TURNS.max(threads.saturating_mul(2)))
             .on_thread_start(crate::shared::prepare_thread);
-        #[cfg(all(not(madsim), any(test, feature = "testing")))]
-        let parked_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(all(not(madsim), any(test, feature = "testing")))]
-        {
-            let park = Arc::clone(&parked_workers);
-            let unpark = Arc::clone(&parked_workers);
-            building
-                .on_thread_park(move || {
-                    park.fetch_add(1, std::sync::atomic::Ordering::Release);
-                })
-                .on_thread_unpark(move || {
-                    unpark.fetch_sub(1, std::sync::atomic::Ordering::Acquire);
-                });
-        }
         let runtime = building
             .enable_all()
             .build()
             .map_err(|err| Failure::local(err, "the bucket runtime"))?;
-        Ok(BuiltRuntime {
-            runtime: Some(runtime),
-            #[cfg(all(not(madsim), any(test, feature = "testing")))]
-            parked_workers,
-        })
+        Ok(BuiltRuntime { runtime: Some(runtime) })
     })
 }
 
 pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
     Ok(built_bucket_runtime_on(host)?.runtime())
-}
-
-/// Waits until every task on the process's bucket runtime has completed AND every worker thread
-/// has exited `run_task()` and entered `on_thread_park`, giving a release-acquire happens-before
-/// guarantee that finished Tokio `RawTask` frames have been deallocated before heap sampling
-/// (board 7078, review 499 #3129).
-#[cfg(all(not(madsim), any(test, feature = "testing")))]
-pub fn drain_bucket_runtime_idle(timeout: std::time::Duration) -> bool {
-    let host = crate::Host::process();
-    let Ok(built) = built_bucket_runtime_on(host) else {
-        return true;
-    };
-    let workers = built.runtime().metrics().num_workers();
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if built.runtime().metrics().num_alive_tasks() == 0
-            && built.parked_workers.load(std::sync::atomic::Ordering::Acquire) == workers
-            && built.runtime().metrics().num_alive_tasks() == 0
-        {
-            return true;
-        }
-        std::thread::yield_now();
-    }
-    false
 }
 
 /// cladefs: the process's default host's bucket runtime outside `madsim` ([`bucket_runtime_on`]).
@@ -458,8 +407,8 @@ pub enum Failure {
     /// The caller gave up before the cell finished opening (board 14867).
     #[error("the caller gave up")]
     Cancelled,
-    /// A cell configured for `Fsync::Wal` was opened on a host without `[wal].dir` configured
-    /// (board 16717).
+    /// A cell configured for `Fsync::Wal` was opened on a host without a durable managed volume
+    /// configured (board 16717).
     #[error("cell requires a durable managed directory for Fsync::Wal")]
     WalUnavailable,
     /// This host's own: its files, a runtime, the uploader gone, as the error says.
@@ -563,7 +512,7 @@ pub struct Options {
     pub ack_coalesce: Duration,
     /// cladefs: how long the commits in a segment the guest is filling wait past the interval for
     /// its next commit, which seals what it writes in it in place, before the interval closes it
-    /// anyway (`LocalCell::close_now_unless_filling`, TASK-92.41): a commit waiting for its upload
+    /// anyway (`LocalCell::start_close_for_upload`, TASK-92.41): a commit waiting for its upload
     /// closes it at once. 30 s: eight VMs writing 768 MiB each on one disk with their bucket took
     /// 10 s and more each, the interval closing the segments they filled at 10 s, their commits
     /// copying out a segment's worth each.
@@ -1048,28 +997,12 @@ pub async fn create_standalone_ephemeral(
     Ok((checkpoint, ring, holding))
 }
 
-/// cladefs: opens the ephemeral cell `recovering` recovered (doc-25, TASK-698.3), with
-/// `cell_options`: its keys, as its local checkpoint keeps them, unwrapped through the host's KMS
-/// as its fork's head would give them; for a forked ephemeral cell, its parent's state at its
-/// version recovered from `bucket`, its parent's, under them; for a standalone (parentless)
-/// ephemeral cell, zero bucket I/O and an empty lower layer. No uploader: nothing of it goes to a
-/// bucket. Its parent's extents are read through `cache`, the host's, if it has one. Its keys are
-/// held among the host's while what it returns with the cell is, so that the host's fetchers read
-/// what it inherits, and forgetting its tenant or cell drops them (TASK-698.7).
-pub async fn open_ephemeral<D: Dir>(
-    recovering: Recovering<D>,
-    cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
-    runtime: &Runtime,
-    (cache, held): (Option<Arc<Cache>>, Option<Arc<HeldParts>>),
-) -> Result<(Arc<LocalCell<D>>, RingHold, Option<Forked>), Failure> {
-    open_ephemeral_cancellable(recovering, cell_options, bucket, runtime, (cache, held), None).await
-}
-
 /// Read-only durability metadata observed on a closed bucket-backed cell without starting a live
 /// uploader or taking the bucket head (board 16190, review 719 #4430).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectedDurability {
+    /// Whether this state has a published head, as opposed to a local creation plan.
+    pub published: bool,
     /// Last commit epoch acknowledged in the cold bucket (0 if none).
     pub uploaded: u64,
     /// Pending local WAL bytes not yet acknowledged in the cold bucket.
@@ -1078,6 +1011,16 @@ pub struct InspectedDurability {
     pub fsync: bucket_cell::layout::Fsync,
     /// POSIX WAL UUIDv7 currently recorded in `<C>head.wal`, if any (board 16717).
     pub wal: Option<[u8; 16]>,
+}
+
+impl InspectedDurability {
+    /// Does the published bucket state include everything committed locally?
+    pub fn current_in_bucket(&self, committed: u64) -> bool {
+        self.published
+            && self.pending_bytes == 0
+            && self.wal.is_none()
+            && self.uploaded >= committed
+    }
 }
 
 /// Inspects an unborn cell strictly read-only from its host-local `unborn` plan while `claimed`
@@ -1114,7 +1057,7 @@ fn inspect_unborn_plan<D: Dir>(
     let chain = bucket_cell::writer::newborn_of(cell, head.epoch, &unborn.state);
     let cold_uploaded = unborn.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
     let taken_cell = TakenCell::of(head, &unborn.state, chain);
-    claimed.inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded)
+    claimed.inspect_local(unborn.state.clone(), &taken_cell, &unborn.keys, cold_uploaded, false)
 }
 /// Inspects a closed bucket-backed cell directory strictly read-only without taking its bucket
 /// head, mutating local disk, or fencing an active writer (board 16190, review 719 #4428–#4431,
@@ -1142,6 +1085,21 @@ pub async fn inspect_cancellable_on<D: Dir>(
     runtime: &Runtime,
     cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<crate::InspectedMetadata, Failure> {
+    inspect_for_read_on(claimed, host, bucket, options, runtime, cancel)
+        .await?
+        .ok_or_else(|| bucket_cell::Error::Stale.into())
+}
+
+/// As [`inspect_cancellable_on`], distinguishing a take still mid-way after the retries
+/// (None) from a stale placement or diverged log. Only the former needs recovery.
+pub async fn inspect_for_read_on<D: Dir>(
+    claimed: crate::ClaimedReadOnly<D>,
+    host: Option<&crate::Host>,
+    bucket: Arc<RoutedBucket>,
+    options: Options,
+    runtime: &Runtime,
+    cancel: Option<BoxFuture<'static, ()>>,
+) -> Result<Option<crate::InspectedMetadata>, Failure> {
     const MAX_INSPECT_RETRIES: usize = 8;
     let mut cancel = Cancel::new(cancel);
     let cell = claimed.cell();
@@ -1168,7 +1126,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
             ))
             .await?;
         cancel.check()?;
-        return Ok(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?);
+        return Ok(Some(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?));
     }
 
     for attempt in 0..MAX_INSPECT_RETRIES {
@@ -1185,7 +1143,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
             {
                 cancel.check()?;
                 return host_fs::blocking_async(|| {
-                    inspect_unborn_plan(&claimed, &unborn, &options)
+                    inspect_unborn_plan(&claimed, &unborn, &options).map(Some)
                 })
                 .await;
             }
@@ -1221,7 +1179,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
                 )?;
                 cancel.check()?;
                 return host_fs::blocking_async(|| {
-                    inspect_unborn_plan(&claimed, &unborn, &options)
+                    inspect_unborn_plan(&claimed, &unborn, &options).map(Some)
                 })
                 .await;
             }
@@ -1243,7 +1201,7 @@ pub async fn inspect_cancellable_on<D: Dir>(
         // yet published its first state, `head::read` can join the new record to a late uncounted
         // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker
         // froze at N; board 16784, review 928 #5380). Wait briefly for the first state to land and
-        // retry, failing with `Stale` if the take stays mid-way.
+        // retry. A cold placement can leave the head here until a writer recovers it.
         if found.mid_take() {
             if attempt + 1 < MAX_INSPECT_RETRIES {
                 cancel
@@ -1252,6 +1210,8 @@ pub async fn inspect_cancellable_on<D: Dir>(
                         Ok::<(), Failure>(())
                     })
                     .await?;
+            } else {
+                return Ok(None);
             }
             continue;
         }
@@ -1298,14 +1258,24 @@ pub async fn inspect_cancellable_on<D: Dir>(
         cancel.check()?;
         let ring = if has_deks { ring } else { ring.for_version(cell) };
         return host_fs::blocking_async(|| {
-            claimed.inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded)
+            claimed
+                .inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded, true)
+                .map(Some)
         })
         .await;
     }
     Err(bucket_cell::Error::Stale.into())
 }
 
-/// Like [`open_ephemeral`], stopping pre-open KMS/bucket waits with [`Failure::Cancelled`] if
+/// cladefs: opens the ephemeral cell `recovering` recovered (doc-25, TASK-698.3), with
+/// `cell_options`: its keys, as its local checkpoint keeps them, unwrapped through the host's KMS
+/// as its fork's head would give them; for a forked ephemeral cell, its parent's state at its
+/// version recovered from `bucket`, its parent's, under them; for a standalone (parentless)
+/// ephemeral cell, zero bucket I/O and an empty lower layer. No uploader: nothing of it goes to a
+/// bucket. Its parent's extents are read through `cache`, the host's, if it has one. Its keys are
+/// held among the host's while what it returns with the cell is, so that the host's fetchers read
+/// what it inherits, and forgetting its tenant or cell drops them (TASK-698.7).
+/// Stops pre-open KMS/bucket waits with [`Failure::Cancelled`] if
 /// `cancel` resolves before opening the local cell (board 14867).
 pub async fn open_ephemeral_cancellable<D: Dir>(
     recovering: Recovering<D>,
@@ -1340,15 +1310,14 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
     // board 2704).
     let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
     let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &head, true)).await?;
-    let (parent_state, forked) = match (parent, origin) {
-        (Some(parent), Some(origin)) => {
+    let (parent_state, forked) = match origin {
+        Some(origin) => {
             let recovering_parent =
-                bucket_cell::recovery::recover_version(&*bucket, parent.cell, parent.at, &ring);
-            let recovered = cancel.run(recovering_parent).await?;
-            let state = recovered.layer.unwrap_or_else(|| Arc::new(recovered.state));
+                bucket_cell::recovery::recover_ephemeral_origin(&*bucket, cell, origin, &ring);
+            let state = cancel.run(recovering_parent).await?;
             (Some(state), Some(Forked { origin, ring: ring.clone() }))
         }
-        _ => (None, None),
+        None => (None, None),
     };
     cancel.check()?;
     let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
@@ -1692,21 +1661,8 @@ pub type Clock = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 /// which polls it as a seed says (TASK-680).
 pub(crate) type Spawn = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
 
-/// Runs `work` with `tokio::task::block_in_place` disabled in [`blocking`] on the current OS
-/// thread (used when entering a multi-thread `Handle` from a non-multi-thread thread, board 11691).
-pub fn without_block_in_place<T>(work: impl FnOnce() -> T) -> T {
-    host_fs::without_block_in_place(work)
-}
-
-/// Runs `work`, which blocks on the cell's disk, on the uploaders' runtime: on its thread, which
-/// hands its other tasks to another meanwhile; or as it is, on a thread no runtime runs, as the
-/// simulation's (`tokio::task::block_in_place` runs it so there). cladefs: the daemon's async
-/// paths' disk work too, a cell's making, opening and forking (TASK-685.3).
-pub fn blocking<T>(work: impl FnOnce() -> T) -> T {
-    // sync host_fs: shared synchronous blocking adapter for `Dir`/`Body` callers; async paths use
-    // `host_fs::blocking_async` / `host_fs::aio`.
-    host_fs::blocking(work)
-}
+// sync host_fs: synchronous Dir and Body callers use this adapter to yield the runtime worker.
+pub use host_fs::blocking;
 
 /// cladefs: a version of its cell a cell is at, and the segment its cell's head names
 /// it at (TASK-476): its forks fork the version, which its cell's head must name still.
@@ -1988,6 +1944,15 @@ enum Waiting {
     For(Awaited, u64),
 }
 
+/// How much work a closing uploader may leave to its successor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseRequest {
+    /// The next writer can replay the local log.
+    Reopen,
+    /// Deletion can be cancelled. Finish uploading commits even if nobody reopens.
+    Delete,
+}
+
 #[derive(Default)]
 struct Progress {
     /// The last epoch whose acknowledgement the cell recorded on its disk, its write-ahead log let
@@ -2009,6 +1974,7 @@ struct Progress {
     /// Whether, stopping, it stops at once: uploading nothing more, its uploads in flight given up
     /// on, no checkpoint written ([`Uploader::cut_short`]).
     cut: bool,
+    skip_close_checkpoint: bool,
     /// The writer's taking of the cell's head, once it took it.
     taking: Option<Taking>,
     /// The epoch of the cell's last commit the bucket held as its writer took it: uploaded, though
@@ -2026,6 +1992,20 @@ pub struct Versions {
     pub uploaded: Vec<bucket_cell::layout::Version>,
     /// Those its commits cut that the head names not yet, local, by their commits' numbers.
     pub local: Vec<(u64, bucket_cell::layout::NewVersion)>,
+}
+
+impl Versions {
+    /// Combines the versions the head names, `uploaded`, with those its commits cut that it names
+    /// not yet.
+    pub(crate) fn combine(
+        uploaded: Vec<bucket_cell::layout::Version>,
+        local: Vec<(u64, bucket_cell::layout::NewVersion)>,
+    ) -> Versions {
+        let local = (local.into_iter())
+            .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
+            .collect();
+        Versions { uploaded, local }
+    }
 }
 
 /// A writer's taking of its cell's head: with the fencing token it took it with, of the epoch,
@@ -2501,6 +2481,15 @@ impl<D: Dir> Uploader<D> {
         self.shared.writer().map(|writer| writer.storage())
     }
 
+    /// A take recovering an unfinished epoch cannot name its predecessor's versions
+    /// until the first state counts. Ordinary local listings never wait for this.
+    pub async fn recovered_versions(&self) -> Result<Versions, Failure> {
+        if let Some(writer) = self.shared.writer() {
+            writer.settle().await?;
+        }
+        Ok(self.versions())
+    }
+
     /// cladefs: the cell's versions (doc-18, TASK-476): those its cell's head names, uploaded,
     /// as its writer last swapped it, oldest first; then those its commits cut that the head names
     /// not yet, local, each by its commit's number, which [`Remote::uploaded`] waits for. None of a
@@ -2519,7 +2508,7 @@ impl<D: Dir> Uploader<D> {
             let local = self.cell().local_versions(before);
             let after = self.shared.head_acknowledged();
             if before == after {
-                return Self::combine_versions(uploaded, local);
+                return Versions::combine(uploaded, local);
             }
         }
     }
@@ -2540,19 +2529,7 @@ impl<D: Dir> Uploader<D> {
         if before != after {
             return None;
         }
-        Some((Self::combine_versions(uploaded, local), settled))
-    }
-
-    /// Combines the versions the head names, `uploaded`, with those its commits cut that it names
-    /// not yet.
-    fn combine_versions(
-        uploaded: Vec<bucket_cell::layout::Version>,
-        local: Vec<(u64, bucket_cell::layout::NewVersion)>,
-    ) -> Versions {
-        let local = (local.into_iter())
-            .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
-            .collect();
-        Versions { uploaded, local }
+        Some((Versions::combine(uploaded, local), settled))
     }
 
     /// cladefs: drops the versions `ids` names, uploaded or local: the head swapped to name them
@@ -2908,10 +2885,20 @@ impl<D: Dir> Uploader<D> {
     /// checkpoint. Its uploader gone, it does nothing. Stopping as dropping it does otherwise, it
     /// uploads all its cell made durable first, which takes as long as the bucket takes.
     pub fn cut_short(&self) -> impl Fn() + Send + Sync + 'static {
+        let hurry = self.hurry_close();
+        move || hurry(CloseRequest::Reopen)
+    }
+
+    /// Deletion needs no final checkpoint, but may still fail or lose its caller.
+    /// Only a reopening writer may interrupt the upload of durable commits.
+    pub fn hurry_close(&self) -> impl Fn(CloseRequest) + Send + Sync + 'static {
         let shared = Arc::downgrade(&self.shared);
-        move || {
+        move |request| {
             let Some(shared) = shared.upgrade() else { return };
-            shared.progress().cut = true;
+            match request {
+                CloseRequest::Reopen => shared.progress().cut = true,
+                CloseRequest::Delete => shared.progress().skip_close_checkpoint = true,
+            }
             shared.wake.notify_one();
         }
     }
@@ -2974,6 +2961,129 @@ impl<D: Dir, B: bucket_cell::Bucket> bucket_cell::host_disk::Urge for Shared<D, 
 
     fn reweighed(&self) {
         self.changed.notify(usize::MAX);
+    }
+}
+
+mod gather;
+
+// BUGGIFY hashes the source path and line to choose active sites for each seed.
+// Keep the pre-split upload.rs identities (board 17558), including separate
+// draws for the two events that can start a checkpoint.
+fn upload_site(original_line: u32, probability: f64) -> bool {
+    bucket_cell::buggify::fires(file!(), original_line, probability)
+}
+
+/// Work polled beside segment uploads. Futures are declared in cancellation order
+/// (the reverse of the uploader's original local declarations).
+#[derive(Default)]
+struct Slots {
+    acknowledged_segments: u64,
+    checkpointed: u64,
+    ack_urgent: bool,
+    ack_wait: Option<BoxFuture<'static, ()>>,
+    ack_wanted: bool,
+    wal_detach_ready: bool,
+    wal_detach_wait: Option<BoxFuture<'static, ()>>,
+    wal_detach_work: Option<BoxFuture<'static, Result<bool, bucket_cell::Error>>>,
+    drop_work: Option<BoxFuture<'static, Result<(), Failure>>>,
+    state_work: Option<BoxFuture<'static, Result<(), bucket_cell::Error>>>,
+    checkpoint_work: Option<BoxFuture<'static, ()>>,
+    ack_work: Option<BoxFuture<'static, Result<Option<u64>, bucket_cell::Error>>>,
+}
+
+impl Slots {
+    fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        in_flight: &mut InFlight,
+    ) -> Poll<Happened> {
+        if let Some(work) = self.ack_work.as_mut()
+            && let Poll::Ready(done) = work.poll_unpin(cx)
+        {
+            return Poll::Ready(Happened::Acknowledged(done));
+        }
+        if let Some(work) = self.checkpoint_work.as_mut()
+            && let Poll::Ready(()) = work.poll_unpin(cx)
+        {
+            return Poll::Ready(Happened::Checkpointed);
+        }
+        if let Some(work) = self.state_work.as_mut()
+            && let Poll::Ready(done) = work.poll_unpin(cx)
+        {
+            return Poll::Ready(Happened::StateWritten(done));
+        }
+        if let Some(work) = self.drop_work.as_mut()
+            && let Poll::Ready(done) = work.poll_unpin(cx)
+        {
+            return Poll::Ready(Happened::Dropped(done));
+        }
+        if let Some(work) = self.wal_detach_work.as_mut()
+            && let Poll::Ready(done) = work.poll_unpin(cx)
+        {
+            return Poll::Ready(Happened::WalDetached(done));
+        }
+        if let Some(wait) = self.wal_detach_wait.as_mut()
+            && let Poll::Ready(()) = wait.poll_unpin(cx)
+        {
+            return Poll::Ready(Happened::WalDetachDue);
+        }
+        if let Poll::Ready(Some(uploaded)) = in_flight.poll_next(cx) {
+            return Poll::Ready(Happened::Uploaded(uploaded));
+        }
+        if let Some(wait) = self.ack_wait.as_mut()
+            && let Poll::Ready(()) = wait.poll_unpin(cx)
+        {
+            return Poll::Ready(Happened::AckDue);
+        }
+        Poll::Pending
+    }
+
+    fn schedule_ack(
+        &mut self,
+        in_flight: &InFlight,
+        clock: &Clock,
+        coalesce: Duration,
+        urgent: bool,
+        stop: bool,
+    ) {
+        if in_flight.ready_to_ack() {
+            self.ack_wanted = true;
+            if in_flight.unacknowledged_len() >= IN_FLIGHT {
+                self.ack_urgent = true;
+                self.ack_wait = None;
+            } else if self.ack_wait.is_none()
+                && !coalesce.is_zero()
+                && !self.ack_urgent
+                && !urgent
+                && !stop
+            {
+                self.ack_wait = Some(clock(coalesce));
+            }
+        }
+    }
+
+    fn maybe_checkpoint(
+        &mut self,
+        every: u64,
+        site: u32,
+        stop: bool,
+        start: impl FnOnce() -> BoxFuture<'static, ()>,
+    ) {
+        // A checkpoint every so many acknowledged segments, after the commits
+        // it covers returned, running concurrently with subsequent
+        // acknowledgements (board 16813). Require a positive delta so
+        // `checkpoint_every == 0` never spins on an idle cell (review 947
+        // #5455).
+        // cladefs: BUGGIFY (doc-24, board 14567): one after any segment, as a
+        // knob drawn low would have it, so that what versions alone keep, their
+        // segments before the cell's checkpoint, is the collector's once they
+        // are dropped (`forks_check_versions`).
+        let due = self.acknowledged_segments > self.checkpointed
+            && (upload_site(site, 0.3) || self.acknowledged_segments - self.checkpointed >= every);
+        if due && self.checkpoint_work.is_none() && !stop {
+            self.checkpointed = self.acknowledged_segments;
+            self.checkpoint_work = Some(start());
+        }
     }
 }
 
@@ -3125,12 +3235,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         };
         let cold_acked = self.progress().head_acknowledged;
         let cell = self.cell().clone();
-        match volume_head
-            .detach_if_caught_up(&writer, cold_acked, || async move {
-                host_fs::blocking_async(move || cell.clear_wal_attached()).await;
-            })
-            .await
-        {
+        match Self::detach_volume(&volume_head, &writer, cold_acked, cell).await {
             Ok(_) => Ok(()),
             Err(err) => {
                 let failure = Failure::from(err);
@@ -3275,7 +3380,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     fn interval_sleep(&self, interval: Duration) -> BoxFuture<'static, ()> {
         // cladefs: in a simulation, the interval runs out at once, uploading what it holds now,
         // of any size (doc-24).
-        if bucket_cell::buggify!() {
+        if upload_site(3208, 0.25) {
             return futures::future::ready(()).boxed();
         }
         (self.clock)(interval)
@@ -3676,7 +3781,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // checkpoints unless the head's checkpoint covers it (hotbed question 535): by its number,
         // not a flag a periodic checkpoint clears, as one begun before that segment was
         // acknowledged covers it not (board 13938).
-        let (mut segments, mut acknowledged_segments, mut checkpointed) = (0u64, 0u64, 0u64);
+        let mut segments = 0u64;
         // Seed `freed` from any uncheckpointed segment with frees replayed during takeover so a
         // clean close below `checkpoint_min_on_close` still checkpoints frees uploaded by an
         // earlier uncleanly stopped opening (board 14284).
@@ -3687,18 +3792,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // hold no head lock while uploading and piggyback on the next acknowledgement swap
         // (`Writer::write_checkpoint`), so multi-second checkpoint uploads never stall head swaps
         // or WAL release (TASK-690).
-        let mut ack_work: Option<BoxFuture<'static, Result<Option<u64>, bucket_cell::Error>>> =
-            None;
-        let mut checkpoint_work: Option<BoxFuture<'static, ()>> = None;
-        let mut state_work: Option<BoxFuture<'static, Result<(), bucket_cell::Error>>> = None;
-        let mut drop_work: Option<BoxFuture<'static, Result<(), Failure>>> = None;
-        let mut wal_detach_work: Option<BoxFuture<'static, Result<bool, bucket_cell::Error>>> =
-            None;
-        let mut wal_detach_wait: Option<BoxFuture<'static, ()>> = None;
-        let mut wal_detach_ready = false;
-        let mut ack_wanted = false;
-        let mut ack_wait: Option<BoxFuture<'static, ()>> = None;
-        let mut ack_urgent = false;
+        let mut slots = Slots::default();
         // Subscribe to host-level `DrainMode::Wal` shutdown transitions so already-closing or
         // bucket-stalled uploaders wake immediately when `SIGTERM` begins (board 17273).
         let mut wal_drain_rx = self.host.as_ref().map(|h| h.wal_drain_rx());
@@ -3749,7 +3843,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let mut progress = self.progress();
                 let wanted = std::mem::take(&mut progress.wanted);
                 urgent |= wanted;
-                ack_urgent |= wanted;
+                slots.ack_urgent |= wanted;
                 close |= urgent;
                 (progress.stop, progress.cut, progress.failed.is_some())
             };
@@ -3760,15 +3854,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let drops =
                     self.pending_drops.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 !drops.queued.is_empty()
-                    && self
-                        .cell()
-                        .local_versions(self.head_acknowledged())
-                        .into_iter()
-                        .any(|(_, cut)| drops.queued.contains(&cut.id))
+                    && self.unacknowledged_cuts().any(|id| drops.queued.contains(&id))
             };
             if has_local_queued_drop {
                 urgent = true;
-                ack_urgent = true;
+                slots.ack_urgent = true;
                 close = true;
                 more = true;
             }
@@ -3790,7 +3880,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // detaching `Record::wal`, leaving un-uploaded commits durable directly in `cell_dir`
             // on EBS/PVC for the next opening.
             if stop && (cut || wal_drain) {
-                drop(wal_detach_work);
+                drop(slots.wal_detach_work);
                 if wal_drain && !cut && self.cell().flush_pending() {
                     if let Err(err) = self.cell().flush().await {
                         log::warn!(
@@ -3872,118 +3962,52 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         && !gathered.deferred_retry
                         && in_flight.is_empty()
                         && (in_flight.acknowledging.is_empty() || ack_retry_wait.is_some())
-                        && ack_work.is_none()
-                        && checkpoint_work.is_none()
-                        && state_work.is_none()
+                        && slots.ack_work.is_none()
+                        && slots.checkpoint_work.is_none()
+                        && slots.state_work.is_none()
                         && !writer.periodic_state_due()
-                        && drop_work.is_none()
-                        && wal_detach_work.is_none()
-                        && !ack_wanted
+                        && slots.drop_work.is_none()
+                        && slots.wal_detach_work.is_none()
+                        && !slots.ack_wanted
                         && relocating.is_none()
                         && self.try_close_pending_drops()
                     {
-                        // A lazy open's first state counted before it stops, so that a cell opened
-                        // only to be read is not left mid-take (doc-33 Take step 5, review 738);
-                        // given up if cut short meanwhile, a writer opening it again here waiting
-                        // for it (review 740).
-                        if self.settled_unless_cut(&writer).await.is_err() {
-                            return self
-                                .fail(&writer, Failure::msg("the uploader stopped, cut short"));
-                        }
-                        // A checkpoint on clean shutdown (doc-7, Checkpoints), skipped below
-                        // `checkpoint_min_on_close` once the cell already has a checkpoint and the
-                        // head's checkpoint covers every segment that freed extents and every named
-                        // version (hotbed question 535, board 11995, board 13938, hotbed question
-                        // 584). Checking each by its segment against `head.checkpoint` covers those
-                        // in flight during a periodic checkpoint, or past a failed one; versions,
-                        // named in the head, also those persisted across an unclean stop.
-                        let uncheckpointed = acknowledged_segments.saturating_sub(checkpointed);
-                        let head = writer.head();
-                        let checkpoint_at = head.checkpoint.map(|(at, _)| at);
-                        let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
-                        let no_checkpoint_yet = checkpoint_at.is_none();
-                        let uncheckpointed_free = freed.is_some_and(uncovered);
-                        let uncheckpointed_version =
-                            head.versions.iter().any(|version| uncovered(version.at));
-                        let checkpointing = uncheckpointed >= self.options.checkpoint_min_on_close
-                            || (uncheckpointed > 0 && no_checkpoint_yet)
-                            || uncheckpointed_free
-                            || uncheckpointed_version;
-                        if checkpointing && self.checkpoint_unless_cut(&writer).await.is_err() {
-                            return self
-                                .fail(&writer, Failure::msg("the uploader stopped, cut short"));
-                        }
-                        // Clean shutdown: all durable local commits are now cold-acknowledged, so
-                        // clear `Record::wal = None` via CAS before close returns (boards 16717,
-                        // 17308).
-                        if let Some(volume_head) = self.volume_head.get() {
-                            let cold_acked = self.progress().head_acknowledged;
-                            let cell = self.cell().clone();
-                            match volume_head
-                                .detach_if_caught_up(&writer, cold_acked, || async move {
-                                    host_fs::blocking_async(move || cell.clear_wal_attached())
-                                        .await;
-                                })
-                                .await
-                            {
-                                Ok(_) => {}
-                                Err(err) => {
-                                    log::warn!(
-                                        "cladefs: detaching durable volume marker on close for cell {}: {err}",
-                                        writer.cell()
-                                    );
-                                }
-                            }
-                        }
-                        // cladefs: having uploaded nothing, nor checkpointed (nor relocated,
-                        // which follows a checkpoint), its taking is the next opening's here to go
-                        // on from (board 16305): nothing of this one's reached the bucket past
-                        // what its head names, which minted no sequence a writer of the same
-                        // epoch would mint again.
-                        if segments == 0
-                            && checkpointed == 0
-                            && !checkpointing
-                            && let Some(host) = &self.host
-                            && let Some(&token) = self.token.get()
-                            && let Some(held) = writer.held_for_handoff().await
-                        {
-                            let of = (writer.cell(), self.cell().bucket());
-                            let key = (of.0, of.1.map(str::to_owned));
-                            let raiser = make_raiser(
-                                Some(Arc::clone(host)),
-                                Arc::clone(&bucket),
-                                self.spawn.clone(),
-                                key,
-                            );
-                            host.takings.keep(of, token, Kept::of(held), raiser);
-                        }
-                        return self.fail(&writer, Failure::msg("the uploader stopped"));
+                        return self
+                            .wind_down_clean(
+                                &writer,
+                                &bucket,
+                                segments,
+                                slots.acknowledged_segments,
+                                slots.checkpointed,
+                                freed,
+                            )
+                            .await;
                     }
                 }
             }
-            let ack_due = ack_urgent
+            let ack_due = slots.ack_urgent
                 || urgent
                 || stop
                 || self.options.ack_coalesce.is_zero()
-                || ack_wait.is_none();
-            if ack_wanted && ack_work.is_none() && ack_due {
-                ack_wanted = false;
-                ack_wait = None;
+                || slots.ack_wait.is_none();
+            if slots.ack_wanted && slots.ack_work.is_none() && ack_due {
+                slots.ack_wanted = false;
+                slots.ack_wait = None;
                 if in_flight.is_empty() {
-                    ack_urgent = false;
+                    slots.ack_urgent = false;
                 }
                 let writer = writer.clone();
-                ack_work = Some(async move { writer.acknowledge().await }.boxed());
+                slots.ack_work = Some(async move { writer.acknowledge().await }.boxed());
             }
             // Write periodic layout-39 states (every `STATE_EVERY` segments) asynchronously off
             // the commit acknowledgement reply path, serialized one at a time under `writer.held`
             // (board 16672). Runs on clean stop too (`stop && cut` already exited above) so a
             // closing cell with >= `STATE_EVERY` unstated segments still publishes its state.
-            if state_work.is_none() && writer.periodic_state_due() {
+            if slots.state_work.is_none() && writer.periodic_state_due() {
                 let writer = writer.clone();
-                state_work = Some(async move { writer.write_periodic_state().await }.boxed());
+                slots.state_work = Some(async move { writer.write_periodic_state().await }.boxed());
             }
-            if drop_work.is_none() && drop_retry_wait.is_none() {
+            if slots.drop_work.is_none() && drop_retry_wait.is_none() {
                 let ids = {
                     let mut drops = self
                         .pending_drops
@@ -3996,12 +4020,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         // in `drops.queued` until `head_acknowledged` passes their cut so WAL
                         // replay on reopen can never resurrect a forgotten scratch version ahead
                         // of a subsequent `MakeVersion(keep_last)` (review 903 #5313).
-                        let unacked_local: BTreeSet<u64> = self
-                            .cell()
-                            .local_versions(self.head_acknowledged())
-                            .into_iter()
-                            .map(|(_, cut)| cut.id)
-                            .collect();
+                        let unacked_local: BTreeSet<u64> = self.unacknowledged_cuts().collect();
                         let ready: BTreeSet<u64> = drops
                             .queued
                             .iter()
@@ -4018,7 +4037,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if !ids.is_empty() {
                     let cell = self.cell().clone();
                     let writer = writer.clone();
-                    drop_work = Some(
+                    slots.drop_work = Some(
                         async move {
                             failing!("upload::drop_versions");
                             writer.drop_versions(&ids).await?;
@@ -4035,36 +4054,31 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if detach_idle.is_none() && !stop {
                     // Foreground adoption restored "stay attached while writable": cancel any
                     // already-scheduled background detach work from the startup drainer (M20).
-                    wal_detach_work = None;
-                    wal_detach_wait = None;
-                    wal_detach_ready = false;
+                    slots.wal_detach_work = None;
+                    slots.wal_detach_wait = None;
+                    slots.wal_detach_ready = false;
                 } else if !volume_head.can_detach() {
-                    wal_detach_wait = None;
-                    wal_detach_ready = false;
-                } else if wal_detach_work.is_none() && !stop && !wal_drain {
+                    slots.wal_detach_wait = None;
+                    slots.wal_detach_ready = false;
+                } else if slots.wal_detach_work.is_none() && !stop && !wal_drain {
                     let immediate =
-                        wal_detach_ready || detach_idle.is_some_and(|idle| idle.is_zero());
+                        slots.wal_detach_ready || detach_idle.is_some_and(|idle| idle.is_zero());
                     if immediate {
-                        wal_detach_wait = None;
-                        wal_detach_ready = false;
+                        slots.wal_detach_wait = None;
+                        slots.wal_detach_ready = false;
                         let writer = writer.clone();
                         let cell = self.cell().clone();
                         let cold_acked = self.progress().head_acknowledged;
-                        wal_detach_work = Some(
+                        slots.wal_detach_work = Some(
                             async move {
-                                volume_head
-                                    .detach_if_caught_up(&writer, cold_acked, || async move {
-                                        host_fs::blocking_async(move || cell.clear_wal_attached())
-                                            .await;
-                                    })
-                                    .await
+                                Self::detach_volume(&volume_head, &writer, cold_acked, cell).await
                             }
                             .boxed(),
                         );
                     } else if let Some(idle) = detach_idle
-                        && wal_detach_wait.is_none()
+                        && slots.wal_detach_wait.is_none()
                     {
-                        wal_detach_wait = Some((self.clock)(idle));
+                        slots.wal_detach_wait = Some((self.clock)(idle));
                     }
                 }
             }
@@ -4104,43 +4118,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 {
                     return Poll::Ready(Happened::Woken);
                 }
-                if let Some(work) = ack_work.as_mut()
-                    && let Poll::Ready(done) = work.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::Acknowledged(done));
-                }
-                if let Some(work) = checkpoint_work.as_mut()
-                    && let Poll::Ready(()) = work.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::Checkpointed);
-                }
-                if let Some(work) = state_work.as_mut()
-                    && let Poll::Ready(done) = work.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::StateWritten(done));
-                }
-                if let Some(work) = drop_work.as_mut()
-                    && let Poll::Ready(done) = work.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::Dropped(done));
-                }
-                if let Some(work) = wal_detach_work.as_mut()
-                    && let Poll::Ready(done) = work.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::WalDetached(done));
-                }
-                if let Some(wait) = wal_detach_wait.as_mut()
-                    && let Poll::Ready(()) = wait.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::WalDetachDue);
-                }
-                if let Poll::Ready(Some(uploaded)) = in_flight.poll_next(cx) {
-                    return Poll::Ready(Happened::Uploaded(uploaded));
-                }
-                if let Some(wait) = ack_wait.as_mut()
-                    && let Poll::Ready(()) = wait.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::AckDue);
+                if let Poll::Ready(event) = slots.poll(cx, &mut in_flight) {
+                    return Poll::Ready(event);
                 }
                 if let Some(wait) = ack_retry_wait.as_mut()
                     && let Poll::Ready(()) = wait.poll_unpin(cx)
@@ -4183,14 +4162,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // advances `local_durable` (the flush then wakes `self.wake`), re-run local
                     // hole-punching here so newly durable freeing commits punch dead runs promptly
                     // without waiting for another segment rotation (board 17310).
-                    if !stop
-                        && self.cell().local_punch_enabled()
-                        && let Err(err) = self.cell().punch_dead_local_segments().await
-                    {
-                        log::warn!(
-                            "cladefs: punching dead local segments for cell {}: {err:#}",
-                            writer.cell()
-                        );
+                    if !stop && self.cell().local_punch_enabled() {
+                        self.punch_logged(&writer).await;
                     }
                     Ok(())
                 }
@@ -4200,11 +4173,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     // On v21 (`storage >= 9`) cells, reclaim dead 4 KiB sectors in closed
                     // untaken segments off the guest `fsync` reply path whenever new segments
                     // finish framing during lag or outage (board 17310).
-                    if !stop && let Err(err) = self.cell().punch_dead_local_segments().await {
-                        log::warn!(
-                            "cladefs: punching dead local segments for cell {}: {err:#}",
-                            writer.cell()
-                        );
+                    if !stop {
+                        self.punch_logged(&writer).await;
                     }
                     if (self.options.upload_closed || was_waiting) && gather_retry_wait.is_none() {
                         more = true;
@@ -4214,19 +4184,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 Happened::Interval => {
                     interval_wait = None;
                     close = true;
-                    if !stop
-                        && self.cell().local_punch_enabled()
-                        && let Err(err) = self.cell().punch_dead_local_segments().await
-                    {
-                        log::warn!(
-                            "cladefs: punching dead local segments for cell {}: {err:#}",
-                            writer.cell()
-                        );
+                    if !stop && self.cell().local_punch_enabled() {
+                        self.punch_logged(&writer).await;
                     }
                     Ok(())
                 }
                 Happened::AckDue => {
-                    ack_wait = None;
+                    slots.ack_wait = None;
                     Ok(())
                 }
                 Happened::AckRetry => {
@@ -4243,23 +4207,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 Happened::Uploaded(uploaded) => uploaded.map_err(Failure::from).map(|()| {
                     segments += 1;
-                    if in_flight.ready_to_ack() {
-                        ack_wanted = true;
-                        if in_flight.unacknowledged_len() >= IN_FLIGHT {
-                            ack_urgent = true;
-                            ack_wait = None;
-                        } else if ack_wait.is_none()
-                            && !self.options.ack_coalesce.is_zero()
-                            && !ack_urgent
-                            && !urgent
-                            && !stop
-                        {
-                            ack_wait = Some((self.clock)(self.options.ack_coalesce));
-                        }
-                    }
+                    slots.schedule_ack(
+                        &in_flight,
+                        &self.clock,
+                        self.options.ack_coalesce,
+                        urgent,
+                        stop,
+                    );
                 }),
                 Happened::Acknowledged(done) => {
-                    ack_work = None;
+                    slots.ack_work = None;
                     match done {
                         Ok(through) => {
                             let acked = match self
@@ -4271,16 +4228,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                                 .await
                             {
                                 Ok((count, AckOutcome::Done)) => {
-                                    acknowledged_segments += count as u64;
+                                    slots.acknowledged_segments += count as u64;
                                     Ok(())
                                 }
                                 Ok((count, AckOutcome::WaitingForFraming)) => {
-                                    acknowledged_segments += count as u64;
+                                    slots.acknowledged_segments += count as u64;
                                     waiting_for_ack_framing = true;
                                     Ok(())
                                 }
                                 Ok((count, AckOutcome::RetryLater)) => {
-                                    acknowledged_segments += count as u64;
+                                    slots.acknowledged_segments += count as u64;
                                     ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
                                     Ok(())
                                 }
@@ -4294,81 +4251,58 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             {
                                 volume_head.note_cold_acked(self.progress().head_acknowledged);
                             }
-                            // A checkpoint every so many acknowledged segments, after the commits
-                            // it covers returned, running concurrently with subsequent
-                            // acknowledgements (board 16813). Require a positive delta so
-                            // `checkpoint_every == 0` never spins on an idle cell (review 947
-                            // #5455).
-                            // cladefs: BUGGIFY (doc-24, board 14567): one after any segment, as a
-                            // knob drawn low would have it, so that what versions alone keep, their
-                            // segments before the cell's checkpoint, is the collector's once they
-                            // are dropped (`forks_check_versions`).
-                            let due = acknowledged_segments > checkpointed
-                                && (bucket_cell::buggify!(0.3)
-                                    || acknowledged_segments - checkpointed
-                                        >= self.options.checkpoint_every);
-                            if due && checkpoint_work.is_none() && !stop {
-                                checkpointed = acknowledged_segments;
-                                checkpoint_work = Some(Self::checkpointing(writer.clone()));
-                            }
-                            if in_flight.ready_to_ack() {
-                                ack_wanted = true;
-                                if in_flight.unacknowledged_len() >= IN_FLIGHT {
-                                    ack_urgent = true;
-                                    ack_wait = None;
-                                } else if ack_wait.is_none()
-                                    && !self.options.ack_coalesce.is_zero()
-                                    && !ack_urgent
-                                    && !urgent
-                                    && !stop
-                                {
-                                    ack_wait = Some((self.clock)(self.options.ack_coalesce));
-                                }
-                            }
+                            slots.maybe_checkpoint(
+                                self.options.checkpoint_every,
+                                4223,
+                                stop,
+                                || Self::checkpointing(writer.clone()),
+                            );
+                            slots.schedule_ack(
+                                &in_flight,
+                                &self.clock,
+                                self.options.ack_coalesce,
+                                urgent,
+                                stop,
+                            );
                             acked
                         }
                         Err(err) => Err(err.into()),
                     }
                 }
                 Happened::Checkpointed => {
-                    checkpoint_work = None;
+                    slots.checkpoint_work = None;
                     // cladefs: queue a relocation round for after this checkpoint (started at the
                     // top of the loop once any earlier round has ended, doc-27, board 10918).
                     relocate_wanted = true;
                     // cladefs: if enough segments were acknowledged while this checkpoint was in
                     // flight, start the next checkpoint now instead of waiting for another
-                    // acknowledgement (board 16813). Require `acknowledged_segments > checkpointed`
+                    // acknowledgement (board 16813). Require `slots.acknowledged_segments > slots.checkpointed`
                     // so `checkpoint_every == 0` never re-schedules with no fresh acknowledgements
                     // (review 947 #5455).
-                    let due = acknowledged_segments > checkpointed
-                        && (bucket_cell::buggify!(0.3)
-                            || acknowledged_segments - checkpointed
-                                >= self.options.checkpoint_every);
-                    if due && !stop {
-                        checkpointed = acknowledged_segments;
-                        checkpoint_work = Some(Self::checkpointing(writer.clone()));
-                    }
+                    slots.maybe_checkpoint(self.options.checkpoint_every, 4260, stop, || {
+                        Self::checkpointing(writer.clone())
+                    });
                     Ok(())
                 }
                 Happened::StateWritten(done) => {
-                    state_work = None;
+                    slots.state_work = None;
                     done.map_err(Failure::from)
                 }
                 Happened::WalDetachDue => {
-                    wal_detach_wait = None;
-                    wal_detach_ready = true;
+                    slots.wal_detach_wait = None;
+                    slots.wal_detach_ready = true;
                     Ok(())
                 }
                 Happened::WalDetached(done) => {
-                    wal_detach_work = None;
-                    wal_detach_ready = false;
+                    slots.wal_detach_work = None;
+                    slots.wal_detach_ready = false;
                     match done {
                         Ok(_) => Ok(()),
                         Err(err) => Err(writer.stopped().unwrap_or(err).into()),
                     }
                 }
                 Happened::Dropped(done) => {
-                    drop_work = None;
+                    slots.drop_work = None;
                     match done {
                         Ok(()) => {
                             self.pending_drops
@@ -4425,6 +4359,103 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 return self.fail(&writer, err);
             }
         }
+    }
+
+    async fn detach_volume(
+        volume_head: &crate::wal_volume::VolumeHeadAttachment,
+        writer: &Writer<B>,
+        cold_acked: u64,
+        cell: Arc<LocalCell<D>>,
+    ) -> Result<bool, bucket_cell::Error> {
+        volume_head
+            .detach_if_caught_up(writer, cold_acked, || async move {
+                host_fs::blocking_async(move || cell.clear_wal_attached()).await;
+            })
+            .await
+    }
+
+    async fn punch_logged(&self, writer: &Writer<B>) {
+        if let Err(err) = self.cell().punch_dead_local_segments().await {
+            log::warn!("cladefs: punching dead local segments for cell {}: {err:#}", writer.cell());
+        }
+    }
+
+    fn unacknowledged_cuts(&self) -> impl Iterator<Item = u64> {
+        self.cell().local_versions(self.head_acknowledged()).into_iter().map(|(_, cut)| cut.id)
+    }
+
+    async fn wind_down_clean(
+        &self,
+        writer: &Writer<B>,
+        bucket: &Arc<B>,
+        segments: u64,
+        acknowledged_segments: u64,
+        checkpointed: u64,
+        freed: Option<u64>,
+    ) {
+        // A lazy open's first state counted before it stops, so that a cell opened
+        // only to be read is not left mid-take (doc-33 Take step 5, review 738);
+        // given up if cut short meanwhile, a writer opening it again here waiting
+        // for it (review 740).
+        if self.settled_unless_cut(writer).await.is_err() {
+            return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
+        }
+        // A checkpoint on clean shutdown (doc-7, Checkpoints), skipped below
+        // `checkpoint_min_on_close` once the cell already has a checkpoint and the
+        // head's checkpoint covers every segment that freed extents and every named
+        // version (hotbed question 535, board 11995, board 13938, hotbed question
+        // 584). Checking each by its segment against `head.checkpoint` covers those
+        // in flight during a periodic checkpoint, or past a failed one; versions,
+        // named in the head, also those persisted across an unclean stop.
+        let uncheckpointed = acknowledged_segments.saturating_sub(checkpointed);
+        let head = writer.head();
+        let checkpoint_at = head.checkpoint.map(|(at, _)| at);
+        let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
+        let no_checkpoint_yet = checkpoint_at.is_none();
+        let uncheckpointed_free = freed.is_some_and(uncovered);
+        let uncheckpointed_version = head.versions.iter().any(|version| uncovered(version.at));
+        let checkpointing = uncheckpointed >= self.options.checkpoint_min_on_close
+            || (uncheckpointed > 0 && no_checkpoint_yet)
+            || uncheckpointed_free
+            || uncheckpointed_version;
+        if checkpointing && self.checkpoint_unless_cut(writer).await.is_err() {
+            return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
+        }
+        // Clean shutdown: all durable local commits are now cold-acknowledged, so
+        // clear `Record::wal = None` via CAS before close returns (boards 16717,
+        // 17308).
+        if let Some(volume_head) = self.volume_head.get() {
+            let cold_acked = self.progress().head_acknowledged;
+            let cell = self.cell().clone();
+            match Self::detach_volume(volume_head, writer, cold_acked, cell).await {
+                Ok(_) => {}
+                Err(err) => {
+                    log::warn!(
+                        "cladefs: detaching durable volume marker on close for cell {}: {err}",
+                        writer.cell()
+                    );
+                }
+            }
+        }
+        // cladefs: having uploaded nothing, nor checkpointed (nor relocated,
+        // which follows a checkpoint), its taking is the next opening's here to go
+        // on from (board 16305): nothing of this one's reached the bucket past
+        // what its head names, which minted no sequence a writer of the same
+        // epoch would mint again.
+        if segments == 0
+            && checkpointed == 0
+            && !checkpointing
+            && let Some(host) = &self.host
+            && let Some(&token) = self.token.get()
+            && let Some(held) = writer.held_for_handoff().await
+        {
+            let of = (writer.cell(), self.cell().bucket());
+            let key = (of.0, of.1.map(str::to_owned));
+            let raiser =
+                make_raiser(Some(Arc::clone(host)), Arc::clone(bucket), self.spawn.clone(), key);
+            host.takings.keep(of, token, Kept::of(held), raiser);
+        }
+        self.fail(writer, Failure::msg("the uploader stopped"));
     }
 
     /// cladefs: writes a checkpoint as of what `writer` acknowledged, concurrently with segment
@@ -4634,9 +4665,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // Run conditional-write probing concurrently with read-only head validation and
         // checkpoint/segment recovery so `defer_warm` daemons hide the probe RTTs completely
         // behind `take`'s read path while still guaranteeing `probed` completes before any
-        // conditional write (`head::take`).
+        // conditional write (`head::take`, and a local fork's making resumed).
+        let probed = probe.take().unwrap_or_else(|| futures::future::ok(()).boxed()).shared();
+        let probed_first = probed.clone();
         let read_and_recover = async {
-            let read = first_read(&**bucket, cell, initial_head).await?;
+            let resuming = (placement, holder, kms, probed_first.clone());
+            let read = resumed_read(&**bucket, cell, initial_head, resuming).await?;
             // A cell with no head is none: its maker makes it before its cell first opens.
             let Some(found) = read.head()? else {
                 return Err(Failure::from(bucket_cell::Error::NoCell));
@@ -4726,14 +4760,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             };
             Ok((read, before, _pre_ring))
         };
-        let probe_fut = async {
-            if let Some(p) = probe.take() {
-                p.await?;
-            }
-            Ok::<(), Failure>(())
-        };
         let ((read, before, _pre_ring), ()) =
-            cancel.run(futures::future::try_join(read_and_recover, probe_fut)).await?;
+            cancel.run(futures::future::try_join(read_and_recover, probed)).await?;
         // cladefs: its head taken by this placement, in one conditional write that gives the cell
         // what it lacks (TASK-515): a new cell's KEK from the host's pool, wrapped by its tenant's
         // ahead (every cell is encrypted, TASK-411.28), its DEK, and the kind of the cell, unless
@@ -4886,7 +4914,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 // cladefs: BUGGIFY (board 16305): the head created long after the cell opened, as
                 // a slow bucket makes it, so that its commits, its close and the collector's passes
                 // race it.
-                if bucket_cell::buggify!(0.2) {
+                if upload_site(4789, 0.2) {
                     bucket_cell::buggify::hold(Duration::from_secs(2)).await;
                 }
                 published.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5028,9 +5056,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 // cladefs: BUGGIFY (board 16305): the fork's protocol long after its child opened,
                 // so that the child's commits, its close, the version's drop and the collector's
                 // passes race it.
-                if bucket_cell::buggify!(0.2) {
+                if upload_site(4928, 0.2) {
                     bucket_cell::buggify::hold(Duration::from_secs(2)).await;
                 }
+                // The same, for a native test: a ForkCell failing on a loaded host, its child
+                // still unborn as it is deleted (board 17917).
+                fail::fail_point!("upload::making_fork");
                 let planned_token = token.load(std::sync::atomic::Ordering::Acquire);
                 let head = Head { token: planned_token, ..head };
                 let parents = keys::Parents::Held(&sealing);
@@ -5472,12 +5503,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // does not keep `Record::wal` attached across idle periods (e.g. a startup drainer or
             // explicit `wal_detach_idle`): clear `Record::wal = None` right away.
             let cell = open_cell.clone();
-            match volume_head
-                .detach_if_caught_up(&writer, cold_acked, || async move {
-                    host_fs::blocking_async(move || cell.clear_wal_attached()).await;
-                })
-                .await
-            {
+            match Self::detach_volume(&volume_head, &writer, cold_acked, cell).await {
                 Ok(_) => {}
                 Err(err) => {
                     log::warn!(
@@ -5602,9 +5628,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
             // Its progress let go before `wal_drains`, which locks it.
-            let cut = self.progress().cut;
+            let (cut, skip) = {
+                let progress = self.progress();
+                (progress.cut, progress.skip_close_checkpoint)
+            };
             if cut || self.wal_drains() {
                 return Err(());
+            }
+            if skip {
+                // Continue clean shutdown, including detaching the durable volume.
+                return Ok(());
             }
             let drain_changed = async {
                 match wal_drain_rx.as_mut() {
@@ -5662,784 +5695,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             AtVersion::recover(bucket, cell, head, id, &self.keys).await?;
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
-    }
-
-    /// Adds the segments of the cell's write-ahead log whose commits are durable to the writer, to
-    /// be uploaded as they are, after those uploading (`in_flight`), as many as may upload at once
-    /// with them: the rest stay in the cell, unread, until those are uploaded. If `close`, the
-    /// cell closes its open segment first if fewer wait: for a commit waiting for its upload, a
-    /// fork, the interval up, or the uploader stopping; for no other, as the commits no one waits
-    /// for wait in it for those, rather than each go in a segment of its own (TASK-92.15).
-    /// cladefs: if not `urgent`, the interval's, the open segment the guest is filling stays open
-    /// for its next commit, up to `Options::filling_wait` (TASK-92.41).
-    async fn gather(
-        &self,
-        writer: &Arc<Writer<B>>,
-        in_flight: &mut InFlight,
-        (close, urgent): (bool, bool),
-    ) -> Result<Gathered, Failure> {
-        // Restores any WAL segments taken from `cell` if a later step in `gather` fails (or is
-        // cancelled) before handing them to `writer` (board 15015, review 245).
-        struct UntakeOnDrop<'a, D: Dir> {
-            cell: &'a LocalCell<D>,
-            numbers: Vec<u64>,
-        }
-        impl<D: Dir> Drop for UntakeOnDrop<'_, D> {
-            fn drop(&mut self) {
-                if !self.numbers.is_empty() {
-                    self.cell.untake_closed(&self.numbers);
-                }
-            }
-        }
-
-        failing!("upload::gather");
-        let cell = self.cell();
-        let mut untake = UntakeOnDrop { cell, numbers: Vec::new() };
-        let room = in_flight.room();
-        // What a waiter wants is durable; then closed, if fewer segments wait than may upload, and
-        // what the closing closed durable too. Skip when nothing is pending so the uploader's
-        // startup probe (`upload_closed = true`) does not immediately settle a freshly restored
-        // fork's deferred durability (board 7420). If flushing a newer commit fails transiently,
-        // still try taking any already-durable earlier WAL prefix first so uploads can release
-        // local storage before retrying the flush (review 257 #1405).
-        let mut flush_err: Option<Failure> = None;
-        let pre_flush_res: Option<Result<(), anyhow::Error>> =
-            if cell.flush_pending() { Some(cell.flush().await) } else { None };
-        if let Some(Err(err)) = pre_flush_res {
-            if transient_resource(&err) || is_eio(&err) {
-                flush_err = Some(err.into());
-            } else {
-                return Err(err.into());
-            }
-        }
-        // Take ready segments without blocking inside `wait_for_writings` so the uploader run loop
-        // keeps polling in-flight uploads and acknowledgements while a background framer retries
-        // transient disk errors (review 250 #1343, review 255 #1389).
-        let crate::cell::ClosedForUpload {
-            mut closed,
-            mut waiting_for_background_framer,
-            mut deferred_retry,
-        } = cell.take_closed_or_pending(room).await?;
-        if let Some(err) = flush_err {
-            if closed.is_empty() {
-                return Err(err);
-            }
-            log::warn!(
-                "cladefs: deferring flush error for cell {} while uploading {} already-durable \
-                 WAL segment(s): {err}",
-                cell.description().cell,
-                closed.len()
-            );
-            deferred_retry = true;
-        }
-        untake.numbers.extend(closed.iter().map(|seg| seg.number));
-        let mut closing =
-            close && closed.len() < room && !waiting_for_background_framer && !deferred_retry;
-        if closing {
-            let waited = {
-                let progress = self.progress();
-                // A clock gone back: nothing waited yet.
-                let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
-                oldest.is_some_and(|waited| waited >= self.options.filling_wait)
-            };
-            // cladefs: kick closing the open segment without blocking on its background framer
-            // (TASK-384, review 250 #1343). If we already hold a ready WAL prefix and rotating
-            // the open segment fails with a transient OS error (e.g. ENOSPC creating the next
-            // raw segment), keep and submit the ready prefix rather than unwinding it so older
-            // segments can upload and free local storage (review 256 #1400).
-            let rotated = async {
-                let closed_now = match urgent || waited {
-                    true => {
-                        let _closed: bool = cell.start_close_for_upload(false).await?;
-                        true
-                    }
-                    false => cell.start_close_for_upload(true).await?,
-                };
-                cell.flush().await?;
-                let more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
-                Ok::<_, anyhow::Error>((closed_now, more_ready))
-            }
-            .await;
-            match rotated {
-                Ok((closed_now, more_ready)) => {
-                    closing = closed_now;
-                    untake.numbers.extend(more_ready.closed.iter().map(|seg| seg.number));
-                    closed.extend(more_ready.closed);
-                    waiting_for_background_framer = more_ready.waiting_for_background_framer;
-                    deferred_retry |= more_ready.deferred_retry;
-                }
-                Err(err) if !closed.is_empty() && (transient_resource(&err) || is_eio(&err)) => {
-                    log::warn!(
-                        "cladefs: deferring segment rotation for cell {} while uploading {} \
-                         ready WAL segment(s): {err:#}",
-                        cell.description().cell,
-                        closed.len()
-                    );
-                    closing = false;
-                    deferred_retry = true;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        // Complete all fallible local file sizing before mutating `writer`'s segment chain so a
-        // transient local error never leaves a half-admitted prefix in `writer` (review 245).
-        // Partition `closed` into tumbling upload groups (board 17309):
-        // - Never split a multi-segment continuation (`continued.is_some()`).
-        // - Always stop a group at a `MakeVersion` cut (`!versions.is_empty()`).
-        // - When any segment has punched dead 1 MiB parts (v21 `local-punch`, board 17310), extend
-        //   the group at least through that group's per-segment `segment_punched_through`
-        //   watermark (deferring cleanly if `closed` has not yet reached it).
-        // - Single-segment dense groups with no elided or punched extents (or segments finishing a
-        //   split verbatim continuation) take the zero-copy verbatim fast path (restamping
-        //   `footer.segment` AND recomputing `own` keys from the stamped footer if an earlier
-        //   coalesced group shifted `in_flight.next_bucket_segment`).
-        // - Multi-segment or sparse/punched groups fold seals + frees in pure metadata and create
-        //   lazy `Body` closures so `Writer::upload` acquires `writer.budget()` BEFORE reading or
-        //   framing any surviving extent bytes, seeding NVMe `part-cache` without cloning.
-        const COALESCE_SEGMENT_BYTES: u64 = 32 << 20;
-        const COALESCE_PACK_LIMIT: u64 = 32 << 20;
-        // Under MadSim BUGGIFY, drop the repacked chunk limit to 32 KiB so small simulation
-        // bursts exercise multi-segment `Continued` + ending `Coalesced` upload groups.
-        let budget_chunk_cap = (writer.budget().limits().bytes / 3).max(64 << 10);
-        let coalesce_segment_bytes = if bucket_cell::buggify!(0.25) {
-            32 << 10
-        } else {
-            COALESCE_SEGMENT_BYTES.min(budget_chunk_cap)
-        };
-        let cover_punched = bucket_cell::rules().wal_coalesce_covers_punched;
-
-        let cell_id = writer.cell();
-        let writer_epoch = writer.epoch();
-        let paths = writer.framing().paths;
-        let cache = self.options.cache.clone();
-        let cross_device_cache = cache.as_ref().is_some_and(|c| {
-            let cell_dev = cell.dir().disk().and_then(|d| d.dev());
-            c.allows_cross_device() && !cell_dev.is_some_and(|dev| c.has_disk(dev))
-        });
-        let seg_total_bytes = |s: &crate::uploads::Closed<D::File>| -> u64 {
-            s.data_len.saturating_add(s.own.iter().fold(0u64, |acc, o| acc.saturating_add(o.size)))
-        };
-
-        // Build complete tumbling groups over `closed`. If a trailing partial continuation or an
-        // incomplete punched range cannot be submitted yet, leave it untaken for the next pass.
-        let mut groups: Vec<(Vec<crate::uploads::Closed<D::File>>, bool)> = Vec::new();
-        let mut deferred_numbers: Vec<u64> = Vec::new();
-        let mut force_verbatim_cont = in_flight.verbatim_continuation;
-        let mut iter = closed.into_iter().peekable();
-        while let Some(first) = iter.next() {
-            let mut group = vec![first];
-            // Extend through any multi-segment continuation.
-            while group.last().is_some_and(|s| s.footer.contents.continued.is_some()) {
-                match iter.next() {
-                    Some(next) => group.push(next),
-                    None => break,
-                }
-            }
-            let incomplete_continuation =
-                group.last().is_some_and(|s| s.footer.contents.continued.is_some());
-            if incomplete_continuation {
-                if !groups.is_empty() {
-                    // Defer trailing partial continuation behind already-complete groups so
-                    // coalescing can absorb the whole commit once its ender arrives.
-                    deferred_numbers.extend(group.iter().map(|s| s.number));
-                    break;
-                }
-                // Leading partial continuation (e.g. a commit spanning > `IN_FLIGHT` segments):
-                // submit verbatim so forward progress never deadlocks, and force the remaining
-                // segments of this continuation onto the verbatim path too (High #9).
-                force_verbatim_cont = true;
-                groups.push((group, true));
-                break;
-            }
-            if force_verbatim_cont {
-                // This group finishes an earlier split continuation submitted verbatim: upload its
-                // segments verbatim so `Queue::acknowledge` sees uniform `AckSpec::Single` entries
-                // across the entire split commit (High #9).
-                force_verbatim_cont = false;
-                groups.push((group, true));
-                continue;
-            }
-            let mut group_bytes: u64 = group.iter().map(seg_total_bytes).sum();
-            let mut group_punched_through: u64 = group
-                .iter()
-                .filter_map(|s| cell.segment_punched_through(s.number))
-                .max()
-                .unwrap_or(0);
-            let mut has_punched = group_punched_through > 0
-                || group.iter().any(|s| cell.is_segment_punched(s.number));
-            // Coalesce subsequent complete segments into this tumbling group while:
-            // - current tail has no `MakeVersion` cut, AND
-            // - either we still must reach this group's `group_punched_through` OR total bytes
-            //   (including own extents) stay within budget.
-            while group.last().is_some_and(|s| s.footer.contents.versions.is_empty()) {
-                let need_more_for_punch = cover_punched
-                    && has_punched
-                    && group_punched_through > 0
-                    && group.last().is_some_and(|s| s.last() < group_punched_through);
-                let Some(next_peek) = iter.peek() else { break };
-                if !cover_punched && has_punched {
-                    // Negative-rule test (`NoCoalesceCoversPunched`): stop before covering the
-                    // freeing commit so the violation is immediately observable.
-                    break;
-                }
-                if !need_more_for_punch
-                    && (cell.segment_punched_through(next_peek.number).is_some()
-                        || cell.is_segment_punched(next_peek.number)
-                        || group_bytes.saturating_add(seg_total_bytes(next_peek))
-                            > COALESCE_SEGMENT_BYTES * 2)
-                {
-                    break;
-                }
-                // Only pull in the next commit unit if it completes inside `iter`.
-                let next = iter.next().unwrap();
-                let mut unit = vec![next];
-                while unit.last().is_some_and(|s| s.footer.contents.continued.is_some()) {
-                    match iter.next() {
-                        Some(more) => unit.push(more),
-                        None => break,
-                    }
-                }
-                if unit.last().is_some_and(|s| s.footer.contents.continued.is_some()) {
-                    deferred_numbers.extend(unit.iter().map(|s| s.number));
-                    break;
-                }
-                group_bytes =
-                    group_bytes.saturating_add(unit.iter().map(seg_total_bytes).sum::<u64>());
-                for s in &unit {
-                    if let Some(pt) = cell.segment_punched_through(s.number) {
-                        group_punched_through = group_punched_through.max(pt);
-                        has_punched = true;
-                    } else if cell.is_segment_punched(s.number) {
-                        has_punched = true;
-                    }
-                }
-                group.extend(unit);
-            }
-            // Never upload a punched segment without covering its freeing commit.
-            if cover_punched
-                && has_punched
-                && group_punched_through > 0
-                && group.last().is_some_and(|s| s.last() < group_punched_through)
-            {
-                deferred_numbers.extend(group.iter().map(|s| s.number));
-                deferred_retry = true;
-                break;
-            }
-            groups.push((group, false));
-        }
-        if !deferred_numbers.is_empty() {
-            cell.untake_closed(&deferred_numbers);
-            untake.numbers.retain(|n| !deferred_numbers.contains(n));
-        }
-
-        let mut next_seg = in_flight.next_bucket_segment;
-        let mut data: u64 = 0;
-        let mut prepared: Vec<(Objects, crate::cell::AckSpec, u64, bool, bool)> = Vec::new();
-        for (group, force_verbatim) in groups {
-            let group_numbers: Vec<u64> = group.iter().map(|s| s.number).collect();
-            let any_punched = group.iter().any(|s| cell.is_segment_punched(s.number));
-            let is_complete_commit =
-                group.last().is_some_and(|s| s.footer.contents.continued.is_none());
-
-            // Fold seals + frees across the tumbling group in pure metadata.
-            let mut sealed_runs: BTreeMap<extent_device::ExtentId, (usize, u64, u64)> =
-                BTreeMap::new();
-            let mut run_order: Vec<extent_device::ExtentId> = Vec::new();
-            let mut sealed_own: BTreeMap<extent_device::ExtentId, (usize, usize, u64, u64)> =
-                BTreeMap::new();
-            let mut own_order: Vec<extent_device::ExtentId> = Vec::new();
-            let mut all_frees: Vec<extent_device::ExtentId> = Vec::new();
-            let mut elided_runs: usize = 0;
-            let mut elided_own: Vec<extent_device::ExtentId> = Vec::new();
-            let mut final_root: Option<Vec<u8>> = None;
-            let mut final_capacity: Option<u64> = None;
-            let mut max_next_sequence: u64 = 0;
-            for (seg_idx, seg) in group.iter().enumerate() {
-                for &(ext, off, len) in seg.footer.contents.runs() {
-                    sealed_runs.insert(ext, (seg_idx, off, len));
-                    run_order.push(ext);
-                }
-                for (own_idx, &(seq, len)) in seg.footer.contents.own.iter().enumerate() {
-                    let ext = extent_device::ExtentId::new(cell_id.id, seq);
-                    sealed_own.insert(ext, (seg_idx, own_idx, seq, len));
-                    own_order.push(ext);
-                }
-                for &freed in &seg.footer.contents.frees {
-                    all_frees.push(freed);
-                    if sealed_runs.remove(&freed).is_some() {
-                        elided_runs += 1;
-                    }
-                    if sealed_own.remove(&freed).is_some() {
-                        elided_own.push(freed);
-                    }
-                }
-                if seg.footer.contents.root.is_some() {
-                    final_root.clone_from(&seg.footer.contents.root);
-                }
-                if seg.footer.contents.capacity.is_some() {
-                    final_capacity = seg.footer.contents.capacity;
-                }
-                max_next_sequence = max_next_sequence.max(seg.footer.contents.next_sequence);
-            }
-            let surviving_bytes: u64 = sealed_runs.values().map(|&(_, _, len)| len).sum();
-            let total_raw_data: u64 = group.iter().map(|s| s.data_len).sum();
-            // Also detect intra-segment overwrites already elided from `footer.contents.extents`
-            // by `Window::try_fold` while the segment was still open: when the framed file holds
-            // >= 25% dead bytes (and > 64 KiB wasted), repack to upload only live runs (board 17309).
-            let dead_min = if bucket_cell::buggify!(0.25) { 4 << 10 } else { 64 << 10 };
-            let dead_intra_segment = total_raw_data > surviving_bytes.saturating_add(dead_min)
-                && surviving_bytes.saturating_mul(4) <= total_raw_data.saturating_mul(3);
-            let must_repack =
-                any_punched || elided_runs > 0 || !elided_own.is_empty() || dead_intra_segment;
-            let want_repack = !force_verbatim
-                && is_complete_commit
-                && (must_repack || (group.len() >= 2 && surviving_bytes <= COALESCE_PACK_LIMIT));
-
-            if !want_repack {
-                // Dense fast path: upload each segment directly with zero extent repacking.
-                for mut closed in group {
-                    let (number, tag) = (closed.number, closed.tag());
-                    let continues = closed.footer.contents.continued.is_some();
-                    let frees = !closed.footer.contents.frees.is_empty();
-                    let shifted = if closed.footer.segment != next_seg
-                        || closed.footer.epoch != writer_epoch
-                    {
-                        closed.footer.segment = next_seg;
-                        closed.footer.epoch = writer_epoch;
-                        closed.restamped = true;
-                        Some((next_seg, writer_epoch))
-                    } else {
-                        None
-                    };
-                    let seg_key = paths.segment(cell_id, next_seg, writer_epoch);
-                    next_seg += 1;
-                    // Derive own-extent keys from the FINAL stamped footer so renumbered dense
-                    // segments never retain stale pre-shift segment numbers in `own.key` (High #10).
-                    let own_keys: Vec<String> =
-                        closed.footer.own(paths).map(|(_, loc)| loc.key.to_string()).collect();
-                    if own_keys.len() != closed.own.len() {
-                        return Err(Failure::msg(format!(
-                            "segment {} own extent count {} != stamped footer {}",
-                            closed.number,
-                            closed.own.len(),
-                            own_keys.len(),
-                        )));
-                    }
-                    let stop_token = self.stop_token.get().cloned();
-                    let (own, size) = host_fs::blocking_async(|| -> Result<_, Failure> {
-                        let own = closed
-                            .own
-                            .iter()
-                            .zip(own_keys)
-                            .map(|(own, key)| {
-                                let reader = own.clone();
-                                let stop_token = stop_token.clone();
-                                let body = Body::new_async(own.size, move || {
-                                    let reader = reader.clone();
-                                    let stop_token = stop_token.clone();
-                                    async move {
-                                        let _running = hold_running_for_body(&stop_token)?;
-                                        host_fs::blocking_async(|| reader.bytes()).await
-                                    }
-                                });
-                                Ok((key, body))
-                            })
-                            .collect::<Result<_, Failure>>()?;
-                        let size =
-                            closed.file.size().map_err(|err| Failure::local(err, "a segment"))?;
-                        Ok((own, size))
-                    })
-                    .await?;
-                    let (footer, data_len) = (closed.footer.clone(), closed.data_len);
-                    data = data.saturating_add(data_len);
-                    let need_seed = cross_device_cache || shifted.is_some() || closed.restamped;
-                    let seed_cache = if need_seed { cache.clone() } else { None };
-                    let closed = Arc::new(closed);
-                    let body = Body::new_async(size, move || {
-                        let closed = Arc::clone(&closed);
-                        let seed_cache = seed_cache.clone();
-                        let seg_key = seg_key.clone();
-                        let stop_token = stop_token.clone();
-                        async move {
-                            let _running = hold_running_for_body(&stop_token)?;
-                            let bytes = host_fs::blocking_async(|| closed.bytes()).await?;
-                            if let Some(cache) = &seed_cache
-                                && let Err(err) = cache.keep_framed_object(&seg_key, &bytes).await
-                            {
-                                log::debug!("cladefs: seeding part-cache for {seg_key}: {err}");
-                            }
-                            Ok(bytes)
-                        }
-                    });
-                    prepared.push((
-                        Objects { footer, segment: body, own, data_len },
-                        crate::cell::AckSpec::Single { number, shifted },
-                        tag,
-                        continues,
-                        frees,
-                    ));
-                }
-            } else {
-                // Coalesced repack path: build `Continued` + ending `Footer`s in pure metadata and
-                // attach lazy `Body` closures so `Writer::upload` acquires `writer.budget()`
-                // BEFORE reading or framing any surviving extent or own-extent bytes (boards
-                // 17309, High #11).
-                let last_tag = group.last().expect("non-empty group").tag();
-                let versions =
-                    group.last().expect("non-empty group").footer.contents.versions.clone();
-                let (enc_secret, enc_key_id) =
-                    writer.keys().try_encrypting().map_err(Failure::from)?;
-                let framing = writer.framing();
-
-                // Partition surviving extent metadata (ZERO payload reads yet!) into bounded chunks.
-                let mut chunks: Vec<Vec<(extent_device::ExtentId, usize, u64, u64)>> = Vec::new();
-                let mut cur_chunk: Vec<(extent_device::ExtentId, usize, u64, u64)> = Vec::new();
-                let mut cur_bytes: u64 = 0;
-                for ext in &run_order {
-                    let Some(&(seg_idx, offset, len)) = sealed_runs.get(ext) else {
-                        continue;
-                    };
-                    if !cur_chunk.is_empty()
-                        && cur_bytes.saturating_add(len) > coalesce_segment_bytes
-                    {
-                        chunks.push(std::mem::take(&mut cur_chunk));
-                        cur_bytes = 0;
-                    }
-                    cur_bytes = cur_bytes.saturating_add(len);
-                    cur_chunk.push((*ext, seg_idx, offset, len));
-                }
-                let final_chunk = cur_chunk;
-
-                let group_files: Arc<Vec<Arc<D::File>>> =
-                    Arc::new(group.iter().map(|s| Arc::clone(&s.file)).collect());
-                let group_numbers_arc: Arc<Vec<u64>> = Arc::new(group_numbers.clone());
-                let group_keys = Arc::clone(&group[0].keys);
-
-                // Collect surviving own-extent metadata + lazy readers (ZERO disk reads yet!).
-                let mut surviving_own_meta: Vec<(u64, u64)> = Vec::with_capacity(sealed_own.len());
-                let mut surviving_own_readers: Vec<crate::uploads::ClosedOwn> =
-                    Vec::with_capacity(sealed_own.len());
-                for ext in &own_order {
-                    let Some(&(seg_idx, own_idx, seq, logical_len)) = sealed_own.get(ext) else {
-                        continue;
-                    };
-                    surviving_own_meta.push((seq, logical_len));
-                    surviving_own_readers.push(group[seg_idx].own[own_idx].clone());
-                }
-
-                let group_footers: Arc<Vec<extent_frame::segment::Footer>> =
-                    Arc::new(group.iter().map(|s| s.footer.clone()).collect());
-
-                // Helper to build a lazy governed `Body` that reads ONLY one chunk's surviving
-                // runs (streaming 1 decoded 1 MiB part at a time with full HMAC-SHA256
-                // verification + authenticated footer match; C2, H5), frames the segment, and seeds
-                // `part-cache` by reference without cloning.
-                let make_repack_body = |chunk_plan: Vec<(
-                    extent_device::ExtentId,
-                    usize,
-                    u64,
-                    u64,
-                )>,
-                                        footer: extent_frame::segment::Footer,
-                                        data_len: u64,
-                                        seg_key: String| {
-                    let files = Arc::clone(&group_files);
-                    let seg_nums = Arc::clone(&group_numbers_arc);
-                    let expected_footers = Arc::clone(&group_footers);
-                    let ring = Arc::clone(&group_keys);
-                    let secret = Arc::clone(&enc_secret);
-                    let seed_cache = cache.clone();
-                    let format = framing.format;
-                    let stop_token = self.stop_token.get().cloned();
-                    // Reserve full peak RAM without pre-budget allocation (H5):
-                    // - allocation-free upper bound on `Footer::encode` (256B fixed headers/lens +
-                    //   exact per-entry bincode bounds) × 4 for concurrent footer clone, serialized
-                    //   footer, framing tail, and final output;
-                    // - `3 * data_len` for plaintext `payload` + `Packer` Vec-doubling output;
-                    // - `2 * PART` for simultaneous aligned stored part + decoded copy in
-                    //   `framed::read_closed_run`;
-                    // - Never clamp below true peak (`Budget::admit` admits oversized single bodies
-                    //   exclusively when `requests == 0` while charging their full bytes).
-                    let c = &footer.contents;
-                    let cont_extents = c.continued.as_ref().map_or(0usize, |ct| ct.extents.len());
-                    let footer_bytes = 256u64
-                        .saturating_add((c.commits.len() as u64).saturating_mul(8))
-                        .saturating_add((c.extents.len() as u64).saturating_mul(32))
-                        .saturating_add((c.own.len() as u64).saturating_mul(16))
-                        .saturating_add((c.frees.len() as u64).saturating_mul(16))
-                        .saturating_add(c.root.as_ref().map_or(0, |r| r.len() as u64))
-                        .saturating_add((c.versions.len() as u64).saturating_mul(16))
-                        .saturating_add((cont_extents as u64).saturating_mul(32));
-                    let part_working = if chunk_plan.is_empty() {
-                        0
-                    } else {
-                        extent_frame::PART.saturating_mul(2)
-                    };
-                    let budget_len = data_len
-                        .saturating_mul(3)
-                        .saturating_add(footer_bytes.saturating_mul(4))
-                        .saturating_add(part_working)
-                        .saturating_add(64 << 10);
-                    Body::new_async(budget_len, move || {
-                        let ring = Arc::clone(&ring);
-                        let files = Arc::clone(&files);
-                        let seg_nums = Arc::clone(&seg_nums);
-                        let expected_footers = Arc::clone(&expected_footers);
-                        let chunk_plan = chunk_plan.clone();
-                        let footer = footer.clone();
-                        let secret = Arc::clone(&secret);
-                        let seed_cache = seed_cache.clone();
-                        let seg_key = seg_key.clone();
-                        let stop_token = stop_token.clone();
-                        async move {
-                            let _running = hold_running_for_body(&stop_token)?;
-                            let encoded = host_fs::blocking_async(move || {
-                                let ring_view = ring.of(cell_id.id);
-                                let mut seg_parts: Vec<Option<extent_frame::Parts>> =
-                                    (0..files.len()).map(|_| None).collect();
-                                let mut last_part: Option<(usize, u64, Vec<u8>)> = None;
-                                let cap = usize::try_from(data_len).map_err(|_| {
-                                    std::io::Error::new(
-                                        std::io::ErrorKind::InvalidInput,
-                                        "repacked segment exceeds usize",
-                                    )
-                                })?;
-                                let mut payload = Vec::with_capacity(cap);
-                                for &(_, seg_idx, offset, len) in &chunk_plan {
-                                    if seg_parts[seg_idx].is_none() {
-                                        let Some((parts, raw_footer)) =
-                                            crate::framed::read_frame(&*files[seg_idx], &ring_view)
-                                                .map_err(std::io::Error::other)?
-                                        else {
-                                            return Err(std::io::Error::new(
-                                                std::io::ErrorKind::InvalidData,
-                                                format!(
-                                                    "segment {} framed tail unreadable during coalescing",
-                                                    seg_nums[seg_idx]
-                                                ),
-                                            ));
-                                        };
-                                        let authenticated =
-                                            crate::segments::segment_footer(&raw_footer)
-                                                .map_err(std::io::Error::other)?;
-                                        // `Wal::rebase` (`Chain::try_close`) restamps `(epoch, segment)`
-                                        // and floors `contents.next_sequence` after crash recovery
-                                        // without rewriting immutable local framed files, while
-                                        // preserving `cell` and all other `contents` fields verbatim.
-                                        let expected = &expected_footers[seg_idx];
-                                        let matches_expected =
-                                            authenticated.as_ref().is_some_and(|f| {
-                                                f.cell == expected.cell
-                                                    && f.contents.commits == expected.contents.commits
-                                                    && f.contents.extents == expected.contents.extents
-                                                    && f.contents.own == expected.contents.own
-                                                    && f.contents.frees == expected.contents.frees
-                                                    && f.contents.root == expected.contents.root
-                                                    && f.contents.capacity == expected.contents.capacity
-                                                    && f.contents.continued
-                                                        == expected.contents.continued
-                                                    && f.contents.versions == expected.contents.versions
-                                                    && f.contents.next_sequence
-                                                        <= expected.contents.next_sequence
-                                                    && f.validate_runs_within(parts.frame.data_len)
-                                                        .is_ok()
-                                            });
-                                        if !matches_expected {
-                                            return Err(std::io::Error::new(
-                                                std::io::ErrorKind::InvalidData,
-                                                format!(
-                                                    "segment {} authenticated footer mismatch during coalescing",
-                                                    seg_nums[seg_idx]
-                                                ),
-                                            ));
-                                        }
-                                        seg_parts[seg_idx] = Some(parts);
-                                    }
-                                    let parts = seg_parts[seg_idx].as_ref().unwrap();
-                                    let bytes = crate::framed::read_closed_run(
-                                        &files[seg_idx],
-                                        parts,
-                                        offset,
-                                        len,
-                                        seg_idx,
-                                        &mut last_part,
-                                    )
-                                    .map_err(std::io::Error::other)?;
-                                    payload.extend_from_slice(&bytes);
-                                }
-                                drop(last_part);
-                                Ok(bucket_cell::layout::Segment {
-                                    data: payload,
-                                    footer: footer.clone(),
-                                }
-                                .encode_as((&*secret, enc_key_id), format))
-                            })
-                            .await?;
-                            if let Some(cache) = &seed_cache
-                                && let Err(err) = cache.keep_framed_object(&seg_key, &encoded).await
-                            {
-                                log::debug!("cladefs: seeding part-cache for {seg_key}: {err}");
-                            }
-                            Ok(encoded)
-                        }
-                    })
-                };
-
-                let mut chain = Chain::new(cell_id, writer_epoch, next_seg, max_next_sequence);
-                let mut overrides: std::collections::HashMap<
-                    extent_device::ExtentId,
-                    extent_frame::segment::Location,
-                > = std::collections::HashMap::new();
-                let mut sizes: Vec<(String, u64)> = Vec::new();
-
-                for chunk in chunks {
-                    let mut offset = 0u64;
-                    let mut runs = Vec::with_capacity(chunk.len());
-                    let mut chunk_next_seq = 0u64;
-                    for &(ext, _, _, len) in &chunk {
-                        runs.push((ext, offset, len));
-                        offset = offset.saturating_add(len);
-                        chunk_next_seq = chunk_next_seq.max(ext.sequence.saturating_add(1));
-                    }
-                    let chunk_data_len = offset;
-                    let contents = extent_frame::segment::Contents {
-                        next_sequence: chunk_next_seq,
-                        continued: Some(extent_frame::segment::Continued {
-                            commit: last_tag,
-                            extents: runs,
-                        }),
-                        ..Default::default()
-                    };
-                    let footer = chain.close(contents);
-                    let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);
-                    let key_arc: Arc<str> = Arc::from(seg_key.as_str());
-                    for &(ext, off, len) in footer.contents.runs() {
-                        overrides.insert(
-                            ext,
-                            extent_frame::segment::Location {
-                                key: Arc::clone(&key_arc),
-                                offset: off,
-                                len,
-                            },
-                        );
-                    }
-                    sizes.push((seg_key.clone(), chunk_data_len));
-                    data = data.saturating_add(chunk_data_len);
-                    let body = make_repack_body(chunk, footer.clone(), chunk_data_len, seg_key);
-                    let objects = Objects {
-                        footer,
-                        segment: body,
-                        own: Vec::new(),
-                        data_len: chunk_data_len,
-                    };
-                    prepared.push((
-                        objects,
-                        crate::cell::AckSpec::Continued,
-                        last_tag,
-                        true,
-                        false,
-                    ));
-                }
-
-                let has_frees = !all_frees.is_empty();
-                let mut final_offset = 0u64;
-                let mut final_runs = Vec::with_capacity(final_chunk.len());
-                let mut final_next_seq = max_next_sequence;
-                for &(ext, _, _, len) in &final_chunk {
-                    final_runs.push((ext, final_offset, len));
-                    final_offset = final_offset.saturating_add(len);
-                    final_next_seq = final_next_seq.max(ext.sequence.saturating_add(1));
-                }
-                let final_data_len = final_offset;
-                let final_contents = extent_frame::segment::Contents {
-                    commits: vec![last_tag],
-                    extents: final_runs,
-                    own: surviving_own_meta,
-                    frees: all_frees,
-                    root: final_root,
-                    capacity: final_capacity,
-                    next_sequence: final_next_seq,
-                    versions,
-                    continued: None,
-                };
-                let footer = chain.close(final_contents);
-                let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);
-                let key_arc: Arc<str> = Arc::from(seg_key.as_str());
-                for &(ext, off, len) in footer.contents.runs() {
-                    overrides.insert(
-                        ext,
-                        extent_frame::segment::Location {
-                            key: Arc::clone(&key_arc),
-                            offset: off,
-                            len,
-                        },
-                    );
-                }
-                let own_locs: Vec<(extent_device::ExtentId, extent_frame::segment::Location)> =
-                    footer.own(paths).collect();
-                let own_stop_token = self.stop_token.get().cloned();
-                let own_bodies: Vec<(String, Body)> = own_locs
-                    .iter()
-                    .zip(surviving_own_readers)
-                    .map(|((_, loc), reader)| {
-                        let size = reader.size;
-                        let stop_token = own_stop_token.clone();
-                        let body = Body::new_async(size, move || {
-                            let reader = reader.clone();
-                            let stop_token = stop_token.clone();
-                            async move {
-                                let _running = hold_running_for_body(&stop_token)?;
-                                host_fs::blocking_async(|| reader.bytes()).await
-                            }
-                        });
-                        (loc.key.to_string(), body)
-                    })
-                    .collect();
-                sizes.push((seg_key.clone(), final_data_len));
-                data = data.saturating_add(final_data_len);
-                let body = make_repack_body(final_chunk, footer.clone(), final_data_len, seg_key);
-                let objects =
-                    Objects { footer, segment: body, own: own_bodies, data_len: final_data_len };
-                next_seg = chain.next_segment();
-                prepared.push((
-                    objects,
-                    crate::cell::AckSpec::Coalesced {
-                        numbers: group_numbers,
-                        overrides,
-                        own: own_locs,
-                        elided_own,
-                        sizes,
-                    },
-                    last_tag,
-                    false,
-                    has_frees,
-                ));
-            }
-        }
-        // All fallible local work succeeded; hand segments to `writer` and disarm rollback.
-        bucket_cell::buggify::maybe_yield("upload::coalesce_before_submit").await;
-        untake.numbers.clear();
-        in_flight.next_bucket_segment = next_seg;
-        in_flight.verbatim_continuation = force_verbatim_cont;
-        let mut segments = Vec::with_capacity(prepared.len());
-        let mut freed = None;
-        for (objects, spec, tag, continues, frees) in prepared {
-            let segment = writer.add_segment(objects)?;
-            if frees {
-                freed = Some(segment);
-            }
-            segments.push(Uploading { segment, spec, tag, continues });
-        }
-        let took = !segments.is_empty();
-        in_flight.upload(writer, &self.spawn, &self.stop_token, segments);
-        Ok(Gathered {
-            took,
-            data,
-            closed: closing,
-            freed,
-            waiting_for_framing: waiting_for_background_framer,
-            deferred_retry,
-        })
     }
 
     /// Acknowledges what the writer has uploaded: the commits of the segments it acknowledges are
@@ -6815,10 +6070,10 @@ async fn unchanged_since<B: bucket_cell::Bucket>(
     Ok(again.is_some_and(|again| Some(&again.meta.version) == read.version()))
 }
 
-/// What an opening of the cell of `cell` reads first (TASK-165.11, board 6020): its head, which
-/// the taking goes on from and its recovery starts from. A fork of a version whose restore never
-/// finished (still `Forking`, not deleted) is refused as no cell ([`bucket_cell::Error::NoCell`]):
-/// its caller retries with a fresh child ID instead of resuming in place.
+/// What a read-only opening of the cell of `cell` reads first (TASK-165.11, board 6020): its head,
+/// which its recovery starts from. A fork whose making never finished (still `Forking`, not
+/// deleted) is refused as no cell ([`bucket_cell::Error::NoCell`]), as nothing read-only finishes
+/// it: a writer's opening does ([`resumed_read`]).
 async fn first_read<B: bucket_cell::Bucket>(
     bucket: &B,
     cell: CellId,
@@ -6832,6 +6087,93 @@ async fn first_read<B: bucket_cell::Bucket>(
         return Err(bucket_cell::Error::NoCell.into());
     }
     Ok(read)
+}
+
+/// cladefs: the head of `cell`, a writer's opening's, as `initial_head` holds it or a read now
+/// finds it, with a local fork's making finished first if its host's last daemon left it under
+/// way (board 17659): its child's head being made ([`Made::Forking`](bucket_cell::record::Made)),
+/// claimed by a maker gone with its process (a crash, or a drain that timed out on the making),
+/// which no [`crate::takings::Unborn`] of this daemon's is the making of, as none is: an opening
+/// of a cell left unborn here adopts it before this ([`Shared::start`]). Its directory holds its
+/// commits, synced before its head was created, and its head everything its protocol goes on
+/// from: finished from there ([`lifecycle::resume_claimed`]), once its bucket's conditional
+/// writes are probed (`probed`), under the keys `kms` gives, so that the opening takes the cell
+/// made, its log on top, as it takes any its last opening here left made.
+///
+/// Only by the opening of the making's own placement, whose token the head carries: its host's,
+/// as no other placement has its token. A maker folds a later placement on its host into the
+/// head's publication ([`crate::takings::Takings::place_sync_step`], review 862 finding 5060), so
+/// the head says nothing of it: an opening of another placement, an earlier one's straggler among
+/// them, finishing the fork would publish it under a placement fenced since (hotbed review 1302).
+/// Of a later placement than the head's, the fork is left being made (refused as no cell); of an
+/// earlier, refused stale. A head being made unclaimed (epoch 0) is a restore's of the bucket's
+/// path, whose making its caller runs to the end, refused as no cell as before.
+///
+/// One whose version its protocol finds refused (dropped, its parent gone or shredded, another
+/// tenant's not shared) is given up as its maker would have ([`lifecycle::give_up_fork`], as
+/// `holder` of the placement `placement`), and refused deleted, unless another made it meanwhile:
+/// nothing of it stays being made for good, its head and reference kept for none.
+async fn resumed_read<B: bucket_cell::Bucket>(
+    bucket: &B,
+    cell: CellId,
+    initial_head: Option<head::Read>,
+    (placement, holder, kms, probed): (
+        u64,
+        u64,
+        &Arc<keys::CachingKms>,
+        impl std::future::Future<Output = Result<(), Failure>>,
+    ),
+) -> Result<head::Read, Failure> {
+    let read = match initial_head {
+        Some(read) => read,
+        None => head::read(bucket, cell).await?,
+    };
+    let Some(found) = read.head()? else { return Ok(read) };
+    let (Some(version), Some(origin)) = (found.forking(), found.origin()) else { return Ok(read) };
+    if found.deleted() || found.epoch == 0 {
+        return Ok(read);
+    }
+    let tokens = bucket_cell::rules().tokens;
+    if tokens && found.token > placement {
+        return Err(bucket_cell::Error::Stale.into());
+    }
+    if tokens && found.token != placement {
+        return Ok(read);
+    }
+    probed.await?;
+    log::info!("cladefs: cell {cell}: its fork of version {version:x} left being made, resumed");
+    let keys = keys::Parents::Kms(kms, None);
+    let refused = match lifecycle::resume_claimed(bucket, cell, read, keys).await {
+        // Read again, as an opening reads it first: what the protocol's last write left is no
+        // trusted read (doc-33, "Trusting a state"), which the take goes on from.
+        Ok(_) => return Ok(head::read(bucket, cell).await?),
+        // Refused for its version, for good.
+        Err(
+            refused @ (bucket_cell::Error::Deleted
+            | bucket_cell::Error::NoCell
+            | bucket_cell::Error::NotShared(_)),
+        ) => refused,
+        // A KMS's refusal is for good only of a parent shredded, as its head says (the protocol's
+        // `keys::shredded`); any other, its KMS out of reach, is the opening's to try again.
+        Err(refused @ bucket_cell::Error::Kms(_)) => {
+            let parent = head::get(bucket, origin.parent).await?;
+            if !parent.is_some_and(|parent| parent.shredded) {
+                return Err(refused.into());
+            }
+            refused
+        }
+        Err(err) => return Err(err.into()),
+    };
+    // Given up, as its maker gives a child up whose protocol failed: only while it is being made
+    // of that version still.
+    log::warn!("cladefs: cell {cell}: its fork of version {version:x} resumed: {refused}");
+    let giving_up = (holder, placement);
+    match lifecycle::give_up_fork(bucket, cell, found.owner, version, giving_up).await? {
+        true => Err(bucket_cell::Error::Deleted.into()),
+        // Made since by another (an opening of its own placement elsewhere, or its maker): as it
+        // now stands, which the take goes on from.
+        false => Ok(head::read(bucket, cell).await?),
+    }
 }
 
 /// cladefs: how an uploader's cell opened ([`Shared::start`], board 16305).

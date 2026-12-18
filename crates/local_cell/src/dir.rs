@@ -153,18 +153,18 @@ pub trait Dir: Send + Sync + 'static {
     fn barrier(&self) -> io::Result<()>;
 
     /// cladefs: whether its syncs are skipped now, its durability deferred by its maker
-    /// ([`crate::defer_durability`], board 7420).
+    /// ([`crate::defer_durability_on`], board 7420).
     fn defers(&self) -> bool {
         false
     }
 
     /// cladefs: whether it is whole in this process, unmade on the disk as its durability is
-    /// deferred ([`crate::defer_durability`]).
+    /// deferred ([`crate::defer_durability_on`]).
     fn made_deferred(&self) -> bool {
         false
     }
 
-    /// cladefs: makes it durable, its durability deferred ([`crate::defer_durability`]): what
+    /// cladefs: makes it durable, its durability deferred ([`crate::defer_durability_on`]): what
     /// a cell's first flush and its close do first.
     fn settle(&self) -> io::Result<()> {
         Ok(())
@@ -348,7 +348,7 @@ impl HostDir {
         dir: DiskDir,
         cache: Arc<crate::pages::PageCache>,
     ) -> io::Result<Self> {
-        let footprint = crate::footprint::of_host_on(host, &dir.path, dir.id, &dir.disk)?;
+        let footprint = dir.footprint_on(host)?;
         Self::over(crate::CachedDir::over(dir, cache), footprint)
     }
 
@@ -376,7 +376,7 @@ pub struct DiskDir {
     id: DirId,
     /// cladefs: the disk of its filesystem (doc-22).
     disk: Arc<bucket_cell::host_disk::HostDisk>,
-    /// cladefs: its durability's deferral, if its maker defers it ([`crate::defer_durability`]).
+    /// cladefs: its durability's deferral, if its maker defers it ([`crate::defer_durability_on`]).
     deferral: Option<Arc<crate::deferral::Deferral>>,
     /// Per-directory mutex (shared across all openings of `id` on `host`) serializing
     /// [`DiskDir::replace`] so separate handles cannot collide on `{path}.new` (review 469 #2968,
@@ -386,6 +386,19 @@ pub struct DiskDir {
 }
 
 impl DiskDir {
+    /// The identity pinned by the open directory handle.
+    pub(crate) fn identity(&self) -> DirId {
+        self.id
+    }
+
+    /// Register this handle in the host's ledger without attaching a page cache.
+    pub(crate) fn footprint_on(
+        &self,
+        host: &crate::Host,
+    ) -> io::Result<Arc<crate::footprint::Footprint>> {
+        crate::footprint::of_host_on(host, &self.path, self.id, &self.disk)
+    }
+
     /// The directory at `path` on `host`, which exists.
     pub fn new_on(host: &Arc<crate::Host>, path: &Path) -> io::Result<Self> {
         use host_fs::MetadataExt as _;
@@ -415,13 +428,13 @@ impl DiskDir {
 
     /// cladefs: a rename of a file in it, in flight until what is returned goes, if its
     /// durability is deferred: begun once no settling is, and waited for by the next
-    /// ([`crate::defer_durability`]).
+    /// ([`crate::defer_durability_on`]).
     fn renaming(&self) -> Option<crate::deferral::Renaming<'_>> {
         self.deferral.as_ref().map(|deferral| deferral.renaming())
     }
 
     /// cladefs: whether a sync of its, or of a file of its, is skipped now
-    /// ([`crate::defer_durability`]).
+    /// ([`crate::defer_durability_on`]).
     fn skips(deferral: &Option<Arc<crate::deferral::Deferral>>) -> bool {
         deferral.as_ref().is_some_and(|deferral| deferral.skips())
     }
@@ -859,12 +872,6 @@ pub async fn unclaimed_on(host: &crate::Host, path: &Path) -> io::Result<()> {
         .await
 }
 
-/// cladefs: [`closed_on`] on the process's default host outside `madsim`.
-#[cfg(not(madsim))]
-pub async fn closed(path: &Path) -> io::Result<()> {
-    closed_on(crate::Host::process(), path).await
-}
-
 /// Delegates pass-through [`Dir`] methods to `self.shared.dir` in directory wrappers (`CachedDir`,
 /// `MeteredDir`).
 macro_rules! delegate_dir_passthrough {
@@ -927,7 +934,7 @@ pub struct DiskFile {
     file: host_fs::File,
     tail: Option<Arc<Mutex<bucket_cell::direct::Tail>>>,
     /// cladefs: its directory's durability's deferral, if its maker defers it
-    /// ([`crate::defer_durability`]).
+    /// ([`crate::defer_durability_on`]).
     deferral: Option<Arc<crate::deferral::Deferral>>,
 }
 

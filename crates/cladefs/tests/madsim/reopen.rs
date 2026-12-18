@@ -22,8 +22,8 @@
 //! A check ([`check`]), after a step as the seed says, more often after one that failed: at one
 //! instant, what the live daemon holds ([`cladefs::cladefsd::held`]), a copy of its disk
 //! ([`host_fs::copy_disk`]) and of the bucket's objects; a shadow daemon booted on them, at an
-//! address of its own, its own bucket fault-free, sharing nothing with the live world; the cells the
-//! live daemon has open opened again on it, as their VM processes reconnect; then compared:
+//! address of its own, its own bucket fault-free, sharing nothing with the live world; fresh
+//! simulated guests open the same cells on the shadow. The check compares:
 //!
 //! - **The cells open**: each opens again; its kind and capacity are the live one's; and, if the
 //!   live cell's last commit was told done at rest (Local or Uploaded) with nothing written since
@@ -294,6 +294,15 @@ fn part_cache_empty_directories_do_not_leak_until_restart() {
 #[test]
 fn failed_local_version_drops_do_not_forget_versions_in_memory() {
     replays(139, "'s versions: ");
+}
+
+/// Board 17659: a local fork's making held (BUGGIFY) after its child's head landed, being made, a
+/// fresh daemon's opening of the child refused it (`NoCell`), nothing finishing the fork, which
+/// stayed being made for good, its head and reference with it. Found at 4 seeds of 200 with the
+/// opening's resume taken out, the first this one.
+#[test]
+fn forks_left_being_made_are_finished_by_a_fresh_daemon() {
+    replays(51, "its making stranded");
 }
 
 /// What a run says on its standard output before each finding, on a line: what a sweep reads.
@@ -700,7 +709,7 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
             let forked = daemon.fork_cell(forking).await;
             let child = forked.map_err(|status| format!("forking {from}v{version}: {status}"))?;
             // A local fork: its protocol in the background, the child lost with its host until it
-            // is done.
+            // created the child's head, which a fresh daemon's opening goes on from (board 17659).
             let cell = CellId { tenant: from.tenant, id: child.into_inner().cell };
             run.closed.push(Closed { cell, durable: false });
             Ok(())
@@ -833,9 +842,8 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
 }
 
 /// Kills the host's process at a moment the seed draws, a fork or a restore under way as it dies
-/// now and then, and starts it again: its disk as the crash left it, every cell open opened again
-/// as its VM process reconnects (board 14773's forks resumed by a start, 14755's adoptions by a
-/// recovery).
+/// now and then, and starts it again with its disk as the crash left it. Fresh simulated guests
+/// reopen the cells (board 14773's forks resumed by a start, 14755's adoptions by a recovery).
 async fn crash(world: &World, run: &mut Run) -> Result<(), String> {
     let mut rng = madsim::rand::thread_rng();
     let version = pick(&run.versions).map(|&(cell, version, _)| (cell, version));
@@ -1140,8 +1148,7 @@ async fn compared_on(
     // into the small cache and evicts valid cached objects.
     let booted = daemon.held();
     let after_boot = host_fs::walk_disk(shadow.id());
-    // The live daemon's cells, opened again as their VM processes reconnect: their guests kept
-    // until the shadow's state is read.
+    // Keep the shadow's new guests alive until we read its state.
     let cells: Vec<CellId> = held.cells.keys().chain(held.failed.keys()).copied().collect();
     let opening = daemon.clone();
     let mut found = Vec::new();
@@ -1191,8 +1198,22 @@ async fn compared_on(
         let known = decided.get(cell);
         // A cell not durable yet is a fresh daemon's to drop (`ENOENT`, board 7420): one the
         // workload has open says whether it is; one it closed, its close settling it, may not be
-        // yet.
+        // yet. Not a local fork whose head its making created, being made still, of the host's
+        // placement: its directory and its head hold all its making goes on from, which a fresh
+        // daemon's opening finishes (board 17659); refused, it is stranded, its head and
+        // reference kept for good.
         if let (Err(Errno::ENOENT), None | Some(Decided { cell: false, .. })) = (open, known) {
+            let (checking, id) = (daemon.clone(), *cell);
+            let being_made = async move { checking.head_being_made(id, u64::from(HOST)).await };
+            match shadow.spawn(being_made).await {
+                Ok(Ok(false)) => continue,
+                Ok(Ok(true)) => found.push(format!(
+                    "cell {cell}, a fork whose head is being made, did not open on a fresh daemon \
+                     (ENOENT): its making stranded"
+                )),
+                Ok(Err(why)) => found.push(format!("cell {cell}'s head, on a fresh daemon: {why}")),
+                Err(err) => found.push(format!("cell {cell}'s head, on a fresh daemon: {err}")),
+            }
             continue;
         }
         // Only excuse `EROFS` when the snapshot bucket head itself proves the cell was ended

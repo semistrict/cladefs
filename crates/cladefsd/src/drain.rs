@@ -15,7 +15,8 @@
 //! 2. The daemon drains: its mounted disks' reads fail (`super::mounted`, board 15893), so that
 //!    nothing they wait for holds an unmount in flight; its VM sockets take no more connections,
 //!    the daemon's own and every tenant's, their listeners shut down; the control API refuses
-//!    calls (`UNAVAILABLE`); its FUSE disk files' images are committed and let go of, their
+//!    calls (`UNAVAILABLE`); its buckets hear it stops, so that a wait on another host's take
+//!    gives up (`bucket_cell::Bucket::stopping`, board 18482); its FUSE disk files' images are committed and let go of, their
 //!    requests failing from then on, their mount detached, lazily if something has it open
 //!    (`crate::fuse`, board 16153); and every VM process's connection is closed, its VM told its daemon went, as at any daemon's
 //!    exit (`CladefsdLost`), its requests received served, its commits made durable and uploaded,
@@ -111,9 +112,6 @@ pub struct Left {
     /// Whether a final local durability barrier (`flush`/`close`) failed during `DrainMode::Wal`
     /// shutdown (High #12).
     pub wal_drain_failed: bool,
-    /// cladefs: whether the CAS's flush failed: blobs given it, or action results kept, not all in
-    /// the bucket (board 15894, review 509 finding 3219).
-    pub cas: bool,
 }
 
 impl std::fmt::Display for Left {
@@ -133,7 +131,6 @@ impl std::fmt::Display for Left {
             uploaders,
             pending_makings,
             wal_drain_failed,
-            cas,
         } = self;
         write!(
             f,
@@ -167,9 +164,6 @@ impl std::fmt::Display for Left {
         if *fuse > 0 {
             write!(f, ", and {fuse} FUSE disk files not committed")?;
         }
-        if *cas {
-            write!(f, ", and the CAS's blobs or action results not all in the bucket")?;
-        }
         match health {
             true => write!(f, "; the health service never reported NOT_SERVING"),
             false => Ok(()),
@@ -196,6 +190,11 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         daemon.host.local().set_wal_drain(true);
     }
     daemon.draining.send_replace(true);
+    // cladefs: its buckets told it stops, so that what waits through them on another host's
+    // progress, as a fork's read of a parent another host is taking (whose taker may have crashed,
+    // its take never to end), gives up now with the answer its waits give once spent, rather than
+    // holding the calls and connections waited for below for their length (board 18482).
+    cladefs_core::host_cell::stop_buckets_on(&daemon.host);
     daemon.wal_drainers.cancel_all();
     // cladefs: before waiting for anything, as what a mounted disk's reads wait for may hold an
     // unmount in flight (hotbed review 516 #3307).
@@ -223,7 +222,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     daemon.closing_connections.send_replace(true);
     daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
-    let mut cas_failed = false;
     let mut makings_timed_out = false;
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {
@@ -233,12 +231,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.calls_work.done().await;
             daemon.peers_work.done().await;
             daemon.peer_transport.done().await;
-            // cladefs: every blob its CAS was given in the bucket, and every action result whose
-            // outputs are (board 15894): no call puts more now.
-            // Its failure the drain's, the rest drained all the same (review 509 finding 3219).
-            if let Some(cas) = crate::cas::on(daemon) {
-                cas_failed = cas.drain().await.is_err();
-            }
             crate::promote::stop_all(daemon).await;
             // cladefs: before the versions kept open, which mounted disks pin (board 15893).
             let undetached = crate::mounted::unmount_all(daemon).await;
@@ -297,6 +289,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 for entry in daemon.wals() {
                     entry.wal.shutdown().await;
                 }
+                drop(std::mem::take(&mut *daemon.legacy_rings.lock().unwrap()));
                 // Every uploader stopped: an `Fsync::Ordered` cell's having uploaded what it
                 // committed, what is left not uploaded is `Fsync::Wal` cells', fenced by their
                 // heads' `Record::wal` (board 17370).
@@ -326,7 +319,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     match drained {
         Ok((true, 0, 0, false))
             if !health
-                && !cas_failed
                 && !makings_timed_out
                 && exports_left == 0
                 && fuse_failed == 0
@@ -360,7 +352,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 pending_makings
             },
             wal_drain_failed,
-            cas: cas_failed,
         }),
     }
 }
