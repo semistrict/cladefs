@@ -183,6 +183,7 @@ mod tests {
             contents: crate::layout::Contents::default(),
         };
         let ext = extent_device::ExtentId::new(cell.id, 9);
+        let cp_state = crate::recovery::State::new(cell);
         for version in 31u32..=FORMAT.current {
             assert_eq!(
                 crate::layout::decode_segment_footer(&crate::layout::encode_segment_footer_as(
@@ -203,6 +204,14 @@ mod tests {
                 )),
                 Ok(vec![(0, 1, 4096)])
             );
+            let (cp_bytes, _) =
+                crate::checkpoint::encode_kept_as(&cp_state, crate::testing::encrypting(), version);
+            assert_eq!(
+                crate::checkpoint::decode(&cp_bytes, crate::layout::Paths::FROM_FIRST),
+                Ok(cp_state.clone())
+            );
+            let footer = extent_frame::footer(&cp_bytes, &extent_frame::NoKeys).unwrap();
+            assert!(crate::checkpoint::Table::decode(footer).is_ok());
         }
         for bad in [30u32, FORMAT.current + 1] {
             assert!(
@@ -224,6 +233,13 @@ mod tests {
                 )),
                 Err(Error::BucketFormat(bad))
             );
+            let (cp_bytes, _) =
+                crate::checkpoint::encode_kept_as(&cp_state, crate::testing::encrypting(), bad);
+            assert!(
+                crate::checkpoint::decode(&cp_bytes, crate::layout::Paths::FROM_FIRST).is_err()
+            );
+            let footer = extent_frame::footer(&cp_bytes, &extent_frame::NoKeys).unwrap();
+            assert!(crate::checkpoint::Table::decode(footer).is_err());
         }
     }
 }

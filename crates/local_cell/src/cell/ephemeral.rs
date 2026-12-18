@@ -341,7 +341,7 @@ impl LocalCheckpoint {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn decode(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Self, Error> {
         let extent_frame::table::Decoded { footer, entries, .. } =
-            extent_frame::table::decode(bytes, keys, bucket_cell::layout::FORMAT)
+            extent_frame::table::decode(bytes, keys, bucket_cell::layout::DATA_FOOTER_FORMAT)
                 .context("decoding an ephemeral cell's local checkpoint")?;
         let Rest {
             parent,

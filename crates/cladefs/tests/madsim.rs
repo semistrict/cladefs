@@ -2975,7 +2975,6 @@ async fn ephemeral_reopens_after_base_retirement() {
 
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
-    format_at_storage(&bucket, 3).await;
     let (nodes, _roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
     let manager = manager();
     let (parent, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
@@ -2983,19 +2982,67 @@ async fn ephemeral_reopens_after_base_retirement() {
     lifecycle::delete(&*bucket, base, 9, u64::MAX).await.unwrap();
     let head = bucket_cell::head::get(&*bucket, base).await.unwrap().unwrap();
     assert!(head.deleted() && head.end > 0);
-    ratchet_live(&bucket, 9).await;
+    // Synthesize the on-disk state of a retired pre-39 base after one-off migration:
+    // flat-key segments and checkpoint, deleted layout-41 record with `paths_from = FINAL - 2`
+    // and no `opened`/`legacy`/`state` history.
+    let at = head.end - 1;
+    let epoch = head.epoch_of(at).unwrap();
+    let ring = daemon_on(nodes[0].id()).unwrap().host().bucket_state().keys().ring();
+    let encrypting = ring.encrypting_as(base.id).unwrap();
+    let epoch_prefix = format!("{}e/", base.prefix());
+    let epoch_objects = bucket::list(&*bucket, &epoch_prefix).await.unwrap();
+    for meta in &epoch_objects {
+        if let layout::Kind::Segment { cell, segment, epoch: seg_epoch } = layout::kind(&meta.key)
+            && cell == base
+        {
+            let seg = bucket::get(&*bucket, &meta.key).await.unwrap().unwrap();
+            bucket
+                .put(&layout::flat::segment(base, segment, seg_epoch), seg.bytes, PutMode::Create)
+                .await
+                .unwrap();
+        }
+    }
+    let epoch_cp =
+        bucket::get(&*bucket, &head.paths.checkpoint(base, at, epoch)).await.unwrap().unwrap();
+    let mut state =
+        bucket_cell::checkpoint::decode_under(&epoch_cp.bytes, &ring.of(base.id), head.paths)
+            .unwrap();
+    let to_flat = |key: &str| -> Option<Arc<str>> {
+        match layout::kind(key) {
+            layout::Kind::Segment { cell, segment, epoch: seg_epoch } if cell == base => {
+                Some(Arc::from(layout::flat::segment(base, segment, seg_epoch)))
+            }
+            _ => None,
+        }
+    };
+    state.extents = state
+        .extents
+        .into_iter()
+        .map(|(ext, mut loc)| {
+            if let Some(flat) = to_flat(&loc.key) {
+                loc.key = flat;
+            }
+            (ext, loc)
+        })
+        .collect();
+    state.lengths =
+        state.lengths.into_iter().map(|(key, len)| (to_flat(&key).unwrap_or(key), len)).collect();
+    let cp_bytes = bucket_cell::checkpoint::encode(&state, encrypting);
+    for meta in &epoch_objects {
+        bucket.delete(&meta.key).await.unwrap();
+    }
     let mut record = layout::Record::of(&head);
     record.paths_from = layout::Head::FINAL - 2;
+    record.opened = None;
+    record.legacy = None;
     let (_, bytes) = record.encode_for_storage(9).unwrap();
     bucket.put(&layout::head(base), bytes.into(), PutMode::Overwrite).await.unwrap();
     // A second writer's checkpoint at the same segment cannot identify the
     // epoch a standing reference pins. Neither candidate may be discarded.
-    let at = head.end - 1;
-    let epoch = head.epoch_of(at).unwrap();
     let exact = layout::flat::checkpoint(base, at, epoch);
     let other = layout::flat::checkpoint(base, at, epoch + 1);
-    let checkpoint = bucket::get(&*bucket, &exact).await.unwrap().unwrap();
-    bucket.put(&other, checkpoint.bytes.into(), PutMode::Create).await.unwrap();
+    bucket.put(&exact, cp_bytes.clone().into(), PutMode::Create).await.unwrap();
+    bucket.put(&other, cp_bytes.into(), PutMode::Create).await.unwrap();
     let gc = Collector::new();
     let dry = gc.dry_run_cell(&*bucket, base).await.unwrap();
     assert!(dry.doomed.is_empty());
