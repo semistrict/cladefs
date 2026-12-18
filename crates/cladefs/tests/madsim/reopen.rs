@@ -31,12 +31,14 @@
 //!   commit's number and its versions' IDs, uploaded or not. Not its uploads' progress, nor its
 //!   head's epoch: a fresh daemon takes the head anew, and uploads what the live one had yet to.
 //! - **The part cache**: each disk's objects, by key, and the parts of each, and their bytes, as the
-//!   shadow's cache finds them at its boot, before it reads anything. Not their order of use, which
-//!   a cache opening has from its files' times. Parts being written or punched, and objects being
-//!   removed, are left out on both sides. An unwritten part whose 4 KiB filesystem blocks are all
-//!   already allocated by a kept part of the same object (e.g. a small segment's tail) is
-//!   indistinguishable from data to `SEEK_DATA` on reopen (`bucket_cell::cache::Shard::part`), so
-//!   only parts covering an unshared 4 KiB block (or whole objects) count as discrepancies.
+//!   shadow's cache finds them immediately after boot opens it, before background boot tasks
+//!   (resumed makings, durable-volume WAL drainers) or cell openings read or adopt into it. Not
+//!   their order of use, which a cache opening has from its files' times. Parts being written or
+//!   punched, and objects being removed, are left out on both sides. An unwritten part whose 4 KiB
+//!   filesystem blocks are all already allocated by a kept part of the same object (e.g. a small
+//!   segment's tail) is indistinguishable from data to `SEEK_DATA` on reopen
+//!   (`bucket_cell::cache::Shard::part`), so only parts covering an unshared 4 KiB block (or whole
+//!   objects) count as discrepancies.
 //! - **The KEKs**: each the live KMS keeps of a cell (made here, or unwrapped and held) is the
 //!   cell's head's, unwrapped afresh by the shadow from the bucket's copy.
 //! - **What a fresh start throws away**: every file or directory the shadow's boot and openings
@@ -49,10 +51,8 @@
 //! Left out, as what legitimately differs: what a fresh daemon starts empty and fills as it works
 //! (the extent cache and its placements, kept cells, footprints of closed cells, connections,
 //! quotas, weights, upload intervals and other settings the control API gives, which their callers
-//! give again after a restart), its runtime state (disk health, governors, timers), anything of
-//! a cell not decided, and what the part cache holds of a cell whose making the fresh daemon resumed
-//! as it booted (its making record on the disk copied, board 18522): made there before its check,
-//! as here perhaps not yet, its commits uploaded through the cache, its uploads' progress.
+//! give again after a restart), its runtime state (disk health, governors, timers), and anything of
+//! a cell not decided.
 //!
 //! Once the workload ends, the faults heal, every open cell commits uploaded, and a last check
 //! runs.
@@ -266,6 +266,86 @@ async fn stalled_cache_disk_does_not_stall_healthy_host_or_shard() {
         fast_elapsed < extra,
         "healthy cache0 op should not inherit cache1 delay: {fast_elapsed:?}"
     );
+}
+
+/// Board 19027: a shadow daemon booting on a disk holding an unborn cell's making record resumes
+/// that making and uploads its local segments through the small 24 KiB part cache, evicting parts
+/// and whole objects of unrelated cells before `served()` returns. The reopen part-cache oracle
+/// must compare against the part cache captured immediately after boot opens it, before background
+/// boot tasks mutate it.
+#[madsim::test]
+async fn part_cache_reopen_check_survives_resumed_making_evictions() {
+    let (bucket, faults, objects) = crate::world_of_objects();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let world = Arc::new(World { host: nodes[0].id(), root: roots[0].clone(), objects, faults });
+    let live = served(world.host, crate::STARTED_WITHIN).await.unwrap();
+
+    // Fill both 12 KiB part-cache shards with uploaded 2-block (~8.5 KiB) segments of cell A so
+    // adopting any additional ~8.5 KiB segment onto either shard must evict cell A's part 0.
+    let guest_a = world.guest().await.unwrap();
+    let cell_a = CellId { tenant: 0, id: guest_a.open_new(0, CAPACITY).await.unwrap() };
+    let mut seq = 0u64;
+    let shard_bytes = |cache: &bucket_cell::cache::Holdings, shard: usize| -> u64 {
+        cache.shards[shard]
+            .as_ref()
+            .map_or(0, |m| m.values().flat_map(|p| p.values()).map(|r| r.end - r.start).sum())
+    };
+    let mut both_full = false;
+    for _ in 0..32 {
+        for _ in 0..2 {
+            let extent = ExtentId { cell: cell_a.id, sequence: seq };
+            let block = block_for(cell_a, seq);
+            guest_a.write(extent, 0, &block).await.unwrap();
+            seq += 1;
+        }
+        guest_a.commit(Commit::Uploaded).await.unwrap();
+        if let Some(cache) = live.held().part_cache
+            && cache.bytes.is_some()
+            && shard_bytes(&cache, 0) >= 8192
+            && shard_bytes(&cache, 1) >= 8192
+        {
+            both_full = true;
+            break;
+        }
+    }
+    assert!(both_full, "both part-cache shards should hold >= 8 KiB of cell A's segments");
+
+    // Black-hole the live host's bucket so cell B stays unborn with a making record and a closed
+    // ~8.5 KiB local WAL segment on disk.
+    world
+        .faults
+        .set(bucket_cell::faults::Odds { fail_before: 1.0, ..bucket_cell::faults::Odds::NONE });
+    let guest_b = world.guest().await.unwrap();
+    let cell_b = CellId { tenant: 0, id: guest_b.open_new(0, CAPACITY).await.unwrap() };
+    for s in 0..2 {
+        let extent = ExtentId { cell: cell_b.id, sequence: s };
+        let block = block_for(cell_b, s);
+        guest_b.write(extent, 0, &block).await.unwrap();
+    }
+    guest_b.commit(Commit::Ordered).await.unwrap();
+    guest_b.make_version().await.unwrap();
+    guest_b.close();
+
+    // Wait for cell B's connection to finish closing on the live daemon so `shadowed` does not try
+    // to reopen B concurrently with its resumed making.
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(5);
+    while live.held().cells.contains_key(&cell_b) {
+        assert!(madsim::time::Instant::now() < deadline, "cell B did not close within 5s");
+        madsim::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let disk = host_fs::walk_disk(world.host);
+    assert!(
+        disk.keys().any(|p| p.file_name() == Some(local_cell::making_record::MAKING.as_ref())),
+        "cell B must leave a making record on disk while the bucket is out of reach"
+    );
+
+    let decided = BTreeMap::from([(cell_a, Decided { state: true, cell: true })]);
+    let found = shadowed(&world, 0, &decided).await.unwrap();
+    assert!(found.is_empty(), "reopen check reported spurious findings: {found:#?}");
+    guest_a.close();
 }
 
 /// Board 15049: a failed part-cache eviction (`Evicted::Punch` / `Evicted::Remove` EIO) restores
@@ -1146,10 +1226,12 @@ async fn compared_on(
 ) -> Result<Vec<String>, String> {
     let daemon = served(shadow.id(), SHADOW_WITHIN).await;
     let daemon = daemon.map_err(|err| format!("the shadow: {err}"))?;
-    // Its part cache (and its files on disk) as its boot found it, before opening cells reads
-    // into the small cache and evicts valid cached objects.
-    let booted = daemon.held();
-    let after_boot = host_fs::walk_disk(shadow.id());
+    // Its part cache (and its files on disk) as its boot found it immediately after opening the
+    // part cache, before background boot tasks (resumed makings, durable-volume WAL drainers) or
+    // opening cells adopt or fetch into the small cache and evict valid cached objects.
+    let booted = daemon
+        .booted_part_cache()
+        .ok_or_else(|| String::from("the shadow: boot recorded no part-cache snapshot"))?;
     // Keep the shadow's new guests alive until we read its state.
     let cells: Vec<CellId> = held.cells.keys().chain(held.failed.keys()).copied().collect();
     let opening = daemon.clone();
@@ -1259,9 +1341,9 @@ async fn compared_on(
         }
     }
     found.extend(compare_cells(held, &reopened, decided));
-    found.extend(compare_caches(held, &booted, &resumed_makings(before)));
+    found.extend(compare_caches(&held.part_cache, &booted.holdings));
     found.extend(compare_keks(shadow, &daemon, held).await);
-    found.extend(thrown_away(held, before, &after_boot, &after, root));
+    found.extend(thrown_away(held, before, &booted.disk, &after, root));
     drop(opened);
     Ok(found)
 }
@@ -1356,27 +1438,14 @@ fn shares_fs_blocks(kept: &BTreeMap<u64, Range<u64>>, part: &Range<u64>) -> bool
         .all(|block| kept.values().any(|other| fs_blocks(other).contains(&block)))
 }
 
-/// cladefs: the bucket prefixes of the cells whose makings a fresh daemon resumes as it boots on
-/// the disk `before` (board 18522): each cell directory there keeping a making record.
-fn resumed_makings(before: &BTreeMap<PathBuf, host_fs::mem::Stat>) -> BTreeSet<String> {
-    let name = |path: Option<&Path>| path?.file_name()?.to_str().map(str::to_owned);
-    before
-        .keys()
-        .filter(|path| path.file_name() == Some(local_cell::making_record::MAKING.as_ref()))
-        .filter_map(|path| {
-            let cell = path.parent();
-            let (tenant, cell) = (name(cell.and_then(Path::parent))?, name(cell)?);
-            Some(format!("tenants/{tenant}/cells/{cell}/"))
-        })
-        .collect()
-}
-
 /// What differs of the part caches (the module's docs): the live one's, and the shadow's as its
-/// boot found it. Left out, the objects of the cells whose makings its boot resumed (`resumed`,
-/// their bucket prefixes): made there, perhaps, as here not yet, and their commits uploaded
-/// through its cache, their uploads' progress (board 18522).
-fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec<String> {
-    let (here, there) = match (&live.part_cache, &booted.part_cache) {
+/// boot found it immediately after opening the part cache, before background boot tasks or cell
+/// openings adopt or fetch into it.
+fn compare_caches(
+    live: &Option<bucket_cell::cache::Holdings>,
+    booted: &Option<bucket_cell::cache::Holdings>,
+) -> Vec<String> {
+    let (here, there) = match (live, booted) {
         (None, None) => return Vec::new(),
         (Some(here), Some(there)) => (here, there),
         (here, there) => {
@@ -1386,11 +1455,6 @@ fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec
     };
     let mut found = Vec::new();
     let mut shared_block_bytes = 0u64;
-    // The bytes of the objects left out, here and there.
-    let (mut resumed_here, mut resumed_there) = (0u64, 0u64);
-    let bytes = |parts: Option<&BTreeMap<u64, Range<u64>>>| -> u64 {
-        parts.into_iter().flatten().map(|(_, range)| range.end - range.start).sum()
-    };
     for (disk, (on_disk, there)) in here.shards.iter().zip(&there.shards).enumerate() {
         let Some(on_disk) = on_disk else { continue };
         let Some(there) = there else {
@@ -1402,11 +1466,6 @@ fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec
         let keys: BTreeSet<&String> = on_disk.keys().chain(there.keys()).collect();
         for key in keys {
             let (kept, fresh) = (on_disk.get(key), there.get(key));
-            if resumed.iter().any(|prefix| key.starts_with(prefix.as_str())) {
-                resumed_here += bytes(kept);
-                resumed_there += bytes(fresh);
-                continue;
-            }
             let (kept_parts, fresh_parts): (Option<BTreeSet<u64>>, Option<BTreeSet<u64>>) =
                 match (kept, fresh) {
                     (Some(kept), Some(fresh)) => {
@@ -1453,8 +1512,7 @@ fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec
         }
     }
     if let (Some(here), Some(there)) = (here.bytes, there.bytes)
-        && here.saturating_sub(resumed_here) + shared_block_bytes
-            != there.saturating_sub(resumed_there)
+        && here + shared_block_bytes != there
     {
         found.push(format!("the part cache holds {here} bytes here, {there} on a fresh daemon"));
     }
@@ -1490,9 +1548,10 @@ async fn compare_keks(
 }
 
 /// What the shadow's boot and openings removed from the disk the live daemon left, `before`, and
-/// `after_boot` (for part-cache directories, before `open_cell` reads into the small cache and
-/// evicts valid cached objects) / `after` (for all other directories), that no state of the live
-/// daemon's accounts for (the module's docs).
+/// `after_boot` (for part-cache directories, captured immediately after boot opens the part cache,
+/// before background boot tasks or `open_cell` adopt or fetch into the small cache and evict valid
+/// cached objects) / `after` (for all other directories), that no state of the live daemon's
+/// accounts for (the module's docs).
 fn thrown_away(
     live: &Held,
     before: &BTreeMap<PathBuf, host_fs::mem::Stat>,
