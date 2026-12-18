@@ -305,6 +305,10 @@ crate sqlite_cladefs_ext production
 e2e //crates/sqlite_cladefs_ext:extension_test sqlite_cladefs_ext/tests/extension.rs a_programs_sqlite_opens_cells_of_the_running_daemon_through_the_extension
   lib.rs
 
+crate sqlite_workloads harness
+hostile //crates/sqlite_workloads:sqlite_workloads_test sqlite_workloads/src/lib.rs rows_read_back_and_malformed_lines_are_refused
+  lib.rs
+
 crate unkernel_host production
 hostile //crates/unkernel_host:unkernel_host_test unkernel_host/src/w2c.rs framed_packet_reader_rejects_hostile_lengths_and_handles_fragmentation
   block.rs cpio.rs dax.rs dax/dirty.rs lib.rs shm.rs vsock.rs w2c.rs w2c_lib.rs wasi.rs

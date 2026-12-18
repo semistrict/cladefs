@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 load("@crates//:defs.bzl", "all_crate_deps")
-load("//tools/bazel:rust.bzl", "cladefs_rust_library")
+load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -19,4 +19,11 @@ cladefs_rust_library(
     srcs = glob(["src/**/*.rs"]),
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = all_crate_deps(normal = True),
+)
+
+cladefs_rust_test(
+    name = "sqlite_workloads_test",
+    crate = ":sqlite_workloads",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
 )

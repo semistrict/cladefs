@@ -64,7 +64,7 @@ impl fmt::Display for Row {
         let micros = |us: Option<f64>| us.map_or(String::new(), |us| format!("{us:.0}"));
         write!(
             f,
-            "| {} | {} | {} | {:.3} | {:.0} | {} | {} |",
+            "| {} | {} | {} | {:.6} | {:.0} | {} | {} |",
             self.config,
             self.workload,
             self.ops,
@@ -91,24 +91,33 @@ impl std::error::Error for NotARow {}
 impl FromStr for Row {
     type Err = NotARow;
 
-    /// The row a line [`Row`]'s `Display` wrote says; its ops/s, made of its others, left out.
+    /// The row a line [`Row`]'s `Display` wrote says; its ops/s, made of its others, left out. A
+    /// line that says nothing a row could, read from another process's output (a VM's console),
+    /// is refused: no configuration or workload, no operations, a time not a positive number.
     fn from_str(line: &str) -> Result<Row, NotARow> {
         let not = || NotARow(line.to_owned());
+        let positive = |cell: &str| match cell.parse::<f64>() {
+            Ok(value) if value.is_finite() && value > 0.0 => Ok(value),
+            _ => Err(not()),
+        };
         let inner =
             line.strip_prefix("| ").and_then(|line| line.strip_suffix(" |")).ok_or_else(not)?;
         let cells: Vec<&str> = inner.split(" | ").map(str::trim).collect();
         let [config, workload, ops, seconds, _per_sec, p50, p99] = cells[..] else {
             return Err(not());
         };
+        if config.is_empty() || workload.is_empty() {
+            return Err(not());
+        }
         let micros = |cell: &str| match cell {
             "" => Ok(None),
-            cell => cell.parse().map(Some).map_err(|_| not()),
+            cell => positive(cell).map(Some),
         };
         Ok(Row {
             config: config.to_owned(),
             workload: workload.to_owned(),
-            ops: ops.parse().map_err(|_| not())?,
-            seconds: seconds.parse().map_err(|_| not())?,
+            ops: ops.parse().ok().filter(|&ops| ops > 0).ok_or_else(not)?,
+            seconds: positive(seconds)?,
             p50_us: micros(p50)?,
             p99_us: micros(p99)?,
         })
@@ -239,4 +248,57 @@ pub fn run(config: &str, connection: &Connection, scale: usize, mut report: impl
         }
     });
     report(scans.row(config, "scan (rows)"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(p50_us: Option<f64>, p99_us: Option<f64>) -> Row {
+        Row {
+            config: "vm-wal-full".to_owned(),
+            workload: "scan (rows)".to_owned(),
+            ops: 300_000,
+            seconds: 0.065_123,
+            p50_us,
+            p99_us,
+        }
+    }
+
+    /// What a side prints is what the other reads, with or without latencies, and every line that
+    /// says no row is refused: the edges of each cell, the shapes a torn console line takes.
+    #[test]
+    fn rows_read_back_and_malformed_lines_are_refused() {
+        for written in [row(None, None), row(Some(183.0), Some(3464.0)), row(Some(1.0), None)] {
+            assert_eq!(written.to_string().parse::<Row>().unwrap(), written);
+        }
+        let max = format!("| a | b | {} | 1 | 1 |  |  |", usize::MAX);
+        assert_eq!(max.parse::<Row>().unwrap().ops, usize::MAX);
+        let past = format!("| a | b | {}0 | 1 | 1 |  |  |", usize::MAX);
+        for line in [
+            "",
+            "|",
+            "| |",
+            "OK",
+            "| a | b | 1 | 1 | 1 | |",
+            "| a | b | 1 | 1 | 1 | 1 | 1 | 1 |",
+            "| a | b | 1 | 1 | 1 | 1 | 1",
+            "a | b | 1 | 1 | 1 | 1 | 1 |",
+            "|  | b | 1 | 1 | 1 |  |  |",
+            "| a |  | 1 | 1 | 1 |  |  |",
+            "| a | b | 0 | 1 | 1 |  |  |",
+            "| a | b | -1 | 1 | 1 |  |  |",
+            "| a | b | x | 1 | 1 |  |  |",
+            &past,
+            "| a | b | 1 | 0 | 1 |  |  |",
+            "| a | b | 1 | -0.5 | 1 |  |  |",
+            "| a | b | 1 | NaN | 1 |  |  |",
+            "| a | b | 1 | inf | 1 |  |  |",
+            "| a | b | 1 | 1 | 1 | 0 | 1 |",
+            "| a | b | 1 | 1 | 1 | 1 | NaN |",
+            "| a | b | 1 | 1 | 1 | µs | 1 |",
+        ] {
+            assert!(line.parse::<Row>().is_err(), "{line:?} read as a row");
+        }
+    }
 }
