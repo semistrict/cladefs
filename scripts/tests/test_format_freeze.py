@@ -109,6 +109,26 @@ class FormatFreezeTest(GitRepoCase):
         self.assertEqual(status, 0, said)
         self.assertIn("as the user agreed:", said)
 
+    def test_a_squash_names_the_agreement_in_its_own_message_not_its_commits(self):
+        """Board 19010: what a pull request lands on main is its squash, whose message is its
+        description: a commit's agreement the description dropped lands as none."""
+        self.write("formats/bucket-layout/28/head.txt", "HeadV28 { slots: 3 }")
+        self.commit("head reads otherwise\n\nBreaks-format: hotbed question 512")
+        file = self.repo / ".git" / "SQUASH_MESSAGE"
+
+        def squash(message):
+            file.write_text(message)
+            ran = subprocess.run([CHECKER, "--squash", f"{self.base}...HEAD", "--message", file],
+                                 cwd=self.repo, capture_output=True, text=True)
+            return ran.returncode, ran.stdout
+
+        status, said = squash("Head reads otherwise (#1)\n")
+        self.assertEqual(status, 1, said)
+        self.assertIn("squash: breaks a frozen format, and names no agreement", said)
+        status, said = squash("Head reads otherwise (#1)\n\nBreaks-format: hotbed question 512\n")
+        self.assertEqual(status, 0, said)
+        self.assertIn("squash: breaks a frozen format, as the user agreed:", said)
+
     def hook(self, message):
         """The commit-msg hook over what is staged: its status and what it said."""
         file = self.repo / ".git" / "MESSAGE"

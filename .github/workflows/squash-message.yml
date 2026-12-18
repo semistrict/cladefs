@@ -1,0 +1,51 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# What a pull request lands on main is one squash commit: its whole change, with its title and
+# description for message (the repository merges by squash alone, its message the request's
+# body). The commit gates (scripts/test-weakening.py, scripts/format-freeze.py) check each commit
+# of the request in ci.yml, and main's push again; this checks the squash itself, so that a
+# `Weakens-tests:` or `Breaks-format:` line a commit carried but the description dropped fails here,
+# where it can be fixed, not on main after the fact (board 19010). It runs again when the
+# description is edited, which reruns nothing else.
+name: Squash message
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: squash-message-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  says-why:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # The title and description through the environment, never into the script's text: a
+      # request's description is anyone's.
+      - name: The squash commit says why it weakens checks or breaks a frozen format
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          message="$RUNNER_TEMP/squash-message"
+          printf '%s\n\n%s\n' "$TITLE" "$BODY" > "$message"
+          status=0
+          scripts/test-weakening.py --squash "$BASE...$HEAD" --message "$message" || status=1
+          scripts/format-freeze.py --squash "$BASE...$HEAD" --message "$message" || status=1
+          if (( status )); then
+            echo "::error::Put the line in the pull request's description: its squash commit's message is the description, not its commits'."
+          fi
+          exit $status
