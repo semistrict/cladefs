@@ -439,7 +439,7 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
         }
     });
     daemon.control_serving.store(true, std::sync::atomic::Ordering::Release);
-    let routes = tonic::service::Routes::new(health)
+    tonic::service::Routes::new(health)
         // cladefs: no answer encoded past MAX_MESSAGE_BYTES (board 8581): what grows refuses
         // first, saying what to leave out (`bounded`); any other, OUT_OF_RANGE, tonic's. Its
         // calls counted and traced, refusals as the daemon drains among them (board 8565,
@@ -447,24 +447,7 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
         .add_service(Served::new(Drained::new(
             &daemon,
             CladefsdServer::new(control).max_encoding_message_size(MAX_MESSAGE_BYTES),
-        )));
-    match crate::cas::on(&daemon) {
-        Some(cas) => routes.add_service(cas_service(&daemon, cas)),
-        None => routes,
-    }
-}
-
-/// cladefs: the CAS's service (board 15894), its calls counted, traced and drained as the API's
-/// are, its messages as large as the API's answers in both ways: a batch of blobs is put whole.
-#[cfg(not(madsim))]
-fn cas_service(
-    daemon: &Arc<Daemon>,
-    cas: &Arc<crate::cas::Cas>,
-) -> Served<Drained<crate::cas::CasServer<crate::cas::Service>>> {
-    let service = crate::cas::CasServer::new(crate::cas::Service::new(Arc::clone(cas)))
-        .max_decoding_message_size(MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_MESSAGE_BYTES);
-    Served::new(Drained::new(daemon, service))
+        )))
 }
 
 /// cladefs: serves `daemon`'s control API, as [`serve_control`] does, on the simulated network at
@@ -494,18 +477,11 @@ pub(super) async fn serve_control_on(
         }
     });
     daemon.control_serving.store(true, std::sync::atomic::Ordering::Release);
-    let cas = crate::cas::on(&daemon).map(|cas| {
-        let service = crate::cas::CasServer::new(crate::cas::Service::new(Arc::clone(cas)))
-            .max_decoding_message_size(MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        Served::new(Drained::new(&daemon, service))
-    });
     tonic::transport::Server::builder()
         .add_service(Served::new(Drained::new(
             &daemon,
             CladefsdServer::new(control).max_encoding_message_size(MAX_MESSAGE_BYTES),
         )))
-        .add_optional_service(cas)
         .serve(address)
         .await
         .map_err(std::io::Error::other)
@@ -1445,26 +1421,6 @@ async fn commit_staged(
     detached.await.unwrap_or_else(|unfinished| Err(Status::unavailable(unfinished.to_string())))
 }
 
-/// Fails fast with a clear `FAILED_PRECONDITION` (`ENOTSUP`) message and warning log when the
-/// bucket's storage format gate is below `STORAGE_DISK_KIND` (3), pointing the operator at
-/// `cladefsctl ratchet <URL>`.
-fn check_disk_storage_gate(daemon: &Daemon, what: &str) -> Result<(), Status> {
-    let gated = daemon.host.bucket_host().ratchet().storage();
-    let needed = bucket_cell::layout::STORAGE_DISK_KIND;
-    if gated < needed {
-        let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
-            .filter(|u| !u.contains('@') && !u.contains('?'))
-            .unwrap_or_else(|| "URL".to_owned());
-        let message = format!(
-            "bucket storage format gate is {gated}, disk cells require storage version {needed}; \
-             run `cladefsctl ratchet {url}` to raise it"
-        );
-        log::warn!("cladefsd: {what}: {message}");
-        return Err(saying(Errno::ENOTSUP, message));
-    }
-    Ok(())
-}
-
 /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
 /// `block_device::BlockDevice` cell formatted as ext4 or XFS.
 async fn import_disk(
@@ -1478,7 +1434,6 @@ async fn import_disk(
     if options.ephemeral && options.make_version {
         return Err(status(Errno::EINVAL));
     }
-    check_disk_storage_gate(daemon, "importing disk cell")?;
     room_for_a_cell(daemon)?;
     let (disk, staging) = stage_for(daemon, tenant).await?;
     let (made, version) = match cells::import_disk(
@@ -1735,10 +1690,7 @@ impl Cladefsd for Control {
             Ok(CellKind::Fxfs) => Kind::Disk,
             Ok(CellKind::Sqlite) => Kind::Sqlite,
             Ok(CellKind::Memory) => Kind::Memory,
-            Ok(CellKind::Disk) => {
-                check_disk_storage_gate(&self.daemon, "creating disk cell")?;
-                Kind::Disk
-            }
+            Ok(CellKind::Disk) => Kind::Disk,
             Err(_) => return Err(status(Errno::EINVAL)),
         };
         let pool = Arc::clone(self.disk_pool()?);
@@ -2211,50 +2163,6 @@ impl Cladefsd for Control {
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         crate::promote::abort_on(&self.daemon, cell_dir).await?;
         Ok(Response::new(AbortEphemeralPromotionResponse {}))
-    }
-
-    async fn mount_disk(
-        &self,
-        request: Request<MountDiskRequest>,
-    ) -> Result<Response<MountDiskResponse>, Status> {
-        let MountDiskRequest { tenant, cell, version } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
-        // Version 0, none, refused there (`EINVAL`), as UnmountDisk's.
-        let mounted = match crate::mounted::mount(&self.daemon, (of, version)).await {
-            Ok(mounted) => mounted,
-            Err(err) => return Err(self.status_for_cell(of, err).await),
-        };
-        Ok(Response::new(MountDiskResponse {
-            device: mounted.device.to_string_lossy().into_owned(),
-            size: mounted.size,
-        }))
-    }
-
-    async fn unmount_disk(
-        &self,
-        request: Request<UnmountDiskRequest>,
-    ) -> Result<Response<UnmountDiskResponse>, Status> {
-        let UnmountDiskRequest { tenant, cell, version, force } = request.into_inner();
-        let of = cell_id(tenant, cell)?;
-        crate::mounted::unmount(&self.daemon, (of, version), force).await.map_err(status)?;
-        Ok(Response::new(UnmountDiskResponse {}))
-    }
-
-    async fn list_mounted_disks(
-        &self,
-        _: Request<ListMountedDisksRequest>,
-    ) -> Result<Response<ListMountedDisksResponse>, Status> {
-        let disks = crate::mounted::list(&self.daemon).into_iter().map(|mounted| MountedDisk {
-            tenant: mounted.key.0.tenant,
-            cell: mounted.key.0.id,
-            version: mounted.key.1,
-            device: mounted.device.to_string_lossy().into_owned(),
-            size: mounted.size,
-            reads: mounted.reads,
-            bytes_read: mounted.bytes_read,
-            errors: mounted.errors,
-        });
-        Ok(Response::new(ListMountedDisksResponse { disks: disks.collect() }))
     }
 
     async fn serve9p(

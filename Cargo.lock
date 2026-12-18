@@ -857,6 +857,7 @@ dependencies = [
  "opentelemetry",
  "prost 0.14.4",
  "prost-types 0.14.4",
+ "proptest",
  "rand 0.10.3",
  "reqwest",
  "rustc-hash",
@@ -995,16 +996,13 @@ dependencies = [
  "object_store",
  "opentelemetry_sdk",
  "proptest",
- "prost 0.14.4",
  "rand 0.10.3",
  "rusqlite",
  "rustls",
  "serde_json",
- "sha2 0.11.0",
  "sqlite_cladefs",
  "tar",
  "tempfile",
- "tokio-stream",
  "tonic-health",
  "url",
 ]
@@ -1258,7 +1256,6 @@ dependencies = [
  "host_fs",
  "http-body",
  "hyper-util",
- "io-uring",
  "libc",
  "libmimalloc-sys",
  "local_cell",
@@ -1281,7 +1278,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.0",
  "shuttle",
  "tempfile",
  "tokio-stream",
@@ -1290,7 +1286,6 @@ dependencies = [
  "unkernel_host",
  "url",
  "zerocopy",
- "zstd",
 ]
 
 [[package]]
@@ -1755,6 +1750,7 @@ dependencies = [
  "formats",
  "fuzz_engine",
  "node_local",
+ "proptest",
  "ruzstd",
  "serde",
  "thiserror",
@@ -1781,6 +1777,7 @@ dependencies = [
  "libc",
  "node_local",
  "object_store",
+ "proptest",
  "reqwest",
  "serde",
  "serde_json",
@@ -2245,6 +2242,7 @@ dependencies = [
  "madsim",
  "madsim-tokio",
  "node_local",
+ "proptest",
  "tempfile",
 ]
 
@@ -2577,17 +2575,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "io-uring"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "libc",
-]
-
-[[package]]
 name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2849,6 +2836,7 @@ dependencies = [
  "rand 0.10.3",
  "rapidhash",
  "serde",
+ "serde_json",
  "shuttle",
  "tempfile",
  "thiserror",

@@ -165,7 +165,7 @@ impl Pins {
     }
 }
 
-/// Converts a pre-39 [`bucket_cell::Recovered`] into [`OriginKeep`] for relocation pins.
+/// Converts a [`bucket_cell::Recovered`] into [`OriginKeep`] for relocation pins.
 fn origin_keep_from_recovered(cell: CellId, read: &bucket_cell::Recovered) -> OriginKeep {
     let own = |key: &str| bucket_cell::layout::cell_of(key) == Some(cell);
     let named = read
