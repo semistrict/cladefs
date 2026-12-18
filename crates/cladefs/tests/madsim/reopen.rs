@@ -370,17 +370,34 @@ async fn part_cache_reopen_check_survives_resumed_making_evictions() {
         compare_caches(&live_held.part_cache, &booted.holdings).is_empty(),
         "booted part-cache snapshot must match live holdings"
     );
+    let cell_a_prefix = cell_a.prefix();
     let cell_b_prefix = cell_b.prefix();
+    let live_cache = live_held.part_cache.as_ref().expect("live part cache");
     let evict_deadline = madsim::time::Instant::now() + SHADOW_WITHIN;
     let mut observed_eviction = false;
     while madsim::time::Instant::now() < evict_deadline {
         let shadow_now = shadow_daemon.held().part_cache;
-        let adopted_b = shadow_now.as_ref().is_some_and(|c| {
-            c.shards.iter().flatten().any(|m| m.keys().any(|k| k.starts_with(&cell_b_prefix)))
-        });
-        if adopted_b && !compare_caches(&live_held.part_cache, &shadow_now).is_empty() {
-            observed_eviction = true;
-            break;
+        if let Some(shadow_cache) = shadow_now.as_ref() {
+            let adopted_b = shadow_cache
+                .shards
+                .iter()
+                .flatten()
+                .any(|m| m.keys().any(|k| k.starts_with(&cell_b_prefix)));
+            let evicted_a =
+                live_cache.shards.iter().zip(&shadow_cache.shards).any(|(live, now)| {
+                    let (Some(live), Some(now)) = (live, now) else { return false };
+                    live.iter().filter(|(k, _)| k.starts_with(&cell_a_prefix)).any(
+                        |(key, parts)| {
+                            parts.keys().any(|part| {
+                                !now.get(key).is_some_and(|now_parts| now_parts.contains_key(part))
+                            })
+                        },
+                    )
+                });
+            if adopted_b && evicted_a {
+                observed_eviction = true;
+                break;
+            }
         }
         madsim::time::sleep(Duration::from_millis(20)).await;
     }
