@@ -704,7 +704,6 @@ impl<B: Bucket> Writer<B> {
         let dropped = inherited_dropped.clone();
         let initial_wal = held.head.wal;
         let prior_level = held.prior_level;
-        let track_cleanup = states && track_cleanup;
         let mut known_data = BTreeSet::new();
         let mut take_leftovers_pending = false;
         let mut initial_counted = None;
