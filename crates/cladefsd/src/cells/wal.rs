@@ -134,11 +134,13 @@ pub(crate) fn sync_unuploaded(daemon: &Arc<Daemon>, cell: CellId) {
                 // Held by another (a foreground opening, a hold of the cell's), its opening cut
                 // short by one, or displaced by one with commits left here: again once it lets go.
                 Ok(Upload::Again | Upload::Displaced) => {}
-                Err(errno) if unuploadable(&syncing, cell, errno).await => {
+                Ok(Upload::Failed(errno)) | Err(errno)
+                    if unuploadable(&syncing, cell, errno).await =>
+                {
                     log::warn!("cladefsd: cell {cell}'s commits left here: {errno}");
                     return;
                 }
-                Err(errno) => log::warn!(
+                Ok(Upload::Failed(errno)) | Err(errno) => log::warn!(
                     "cladefsd: uploading cell {cell}'s commits, its head made: {errno}; again in \
                      {:?}",
                     pause.next
@@ -435,7 +437,7 @@ pub(super) async fn drain_recovered_wal_cells(
                         // Displaced: its volume keeps what is not uploaded, for its holder or
                         // the next boot.
                         Upload::Done | Upload::Displaced => {}
-                        Upload::Again => retry.push(item),
+                        Upload::Again | Upload::Failed(_) => retry.push(item),
                         Upload::Stopped => return,
                     }
                 }
@@ -562,6 +564,10 @@ pub(super) enum Upload {
     Displaced,
     /// Not uploaded, for a reason that may pass: to try again.
     Again,
+    /// Its upload, or its head's detaching from its durable volume, failed so, the cell closed:
+    /// to try again, unless what failed says the cell is this host's to upload no more
+    /// ([`unuploadable`], hotbed review 1487).
+    Failed(Errno),
     /// The daemon drains, the cell no longer parked: left to the drain.
     Stopped,
 }
@@ -724,7 +730,7 @@ pub(super) async fn upload_parked(
                             return if *daemon.draining.borrow() {
                                 Upload::Stopped
                             } else {
-                                Upload::Again
+                                Upload::Failed(err)
                             };
                         }
                     }
@@ -732,7 +738,11 @@ pub(super) async fn upload_parked(
                 Err(err) => {
                     log::warn!("cladefsd: durable-volume drainer uploading {cell_id}: {err}");
                     close_parked(daemon, cell_id, path, weak_held).await;
-                    return if *daemon.draining.borrow() { Upload::Stopped } else { Upload::Again };
+                    return if *daemon.draining.borrow() {
+                        Upload::Stopped
+                    } else {
+                        Upload::Failed(err)
+                    };
                 }
             }
         }
