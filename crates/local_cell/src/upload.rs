@@ -528,7 +528,8 @@ pub struct Options {
     pub relocate: bool,
     /// cladefs: whether this writer deletes its own cell's dead `CellData` objects inline during
     /// checkpoint rounds and clears predecessor-epoch leftovers after a take (board 18874).
-    /// Default off in production config (`[bucket].inline_cleanup`), on in tests and `madsim`.
+    /// Defaults to `true` (`[bucket].inline_cleanup`); set `false` to defer all dead-data
+    /// deletion to the collector sweep.
     pub inline_cleanup: bool,
     /// Durable EBS/PVC volume (`volume.sb` + `volume.lock`) bound to this cell's disk, if opened
     /// on this host (board 17308).
@@ -584,7 +585,7 @@ impl Default for Options {
             ack_coalesce: ACK_COALESCE,
             filling_wait: Duration::from_secs(30),
             relocate: true,
-            inline_cleanup: cfg!(any(test, feature = "testing", madsim)),
+            inline_cleanup: true,
             fetching: None,
             volume: None,
             fsync: bucket_cell::layout::Fsync::Ordered,
