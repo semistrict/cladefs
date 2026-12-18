@@ -516,7 +516,6 @@ async fn a_local_forks_making_left_by_a_drain_is_made_by_the_next_boot() {
         kind: None,
         keys: None,
         for_promotion: false,
-        without_states: false,
         wal: None,
         force_drop_wal: false,
         require_wal: None,

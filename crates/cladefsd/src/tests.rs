@@ -1643,7 +1643,6 @@ fn drain_leaves_a_local_forks_making_to_the_next_boot() {
         kind: None,
         keys: None,
         for_promotion: false,
-        without_states: false,
         wal: None,
         force_drop_wal: false,
         require_wal: None,
