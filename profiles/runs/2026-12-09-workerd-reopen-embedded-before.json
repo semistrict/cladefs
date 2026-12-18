@@ -1,0 +1,178 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-09-workerd-reopen-embedded-before",
+  "recorded_at": "2026-12-09T10:41:43Z",
+  "kind": "benchmark",
+  "title": "workerd dormant object reopen with embedded file-backed cells before the eviction fix",
+  "tags": [
+    "workerd",
+    "reopen",
+    "embedded",
+    "opt",
+    "sqlite-cells",
+    "shared-wal"
+  ],
+  "source": {
+    "commit": "1d018622e05f4763f9b04279bd3c75824680a76d",
+    "branch": "t3/workerd-sqlite-cells",
+    "dirty": true,
+    "pr": 26,
+    "board_task": 16889,
+    "baseline_id": "2026-12-09-workerd-reopen-local"
+  },
+  "environment": {
+    "host": "vultr-cdg-c174",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+",
+    "cpu_model": "unrecorded",
+    "cpus": 32,
+    "filesystem": "Hotbed workspace (type unrecorded)",
+    "isolated_bench": false,
+    "build_config": "bazel -c opt"
+  },
+  "command": "mkdir -p \"$PWD/.density\" && bazel run -c opt //tools/workerd:density -- -- --workload=reopen --modes=local,embedded --upload-interval=600 --steps=1000,5000,20000,50000 --dir=\"$PWD/.density\" --out=\"$PWD/.density/reopen.json\"",
+  "cases": [
+    {
+      "suite": "workerd-reopen",
+      "name": "objects-1000",
+      "parameters": {
+        "objects": 1000,
+        "hotbed_command": "reopen-bench-had6",
+        "workerd_commit": "40b23b70a06623180e63f35752ec6fa5c4ff1419",
+        "mode": "embedded",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "vm_mem_total_kib": 49340764,
+        "wal_layout": "shared",
+        "cells_memory_gib": 4,
+        "cells_bucket": "file",
+        "upload_interval_s": 600,
+        "idle_seconds": 90
+      },
+      "metrics": [
+        {
+          "name": "seed_ops_per_second",
+          "value": 42,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "reopen_ops_per_second",
+          "value": 357.2,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "reopen_p50",
+          "value": 190.48,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "reopen_p99",
+          "value": 1536.32,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "idle_host_kib_per_object",
+          "value": 239.988,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "open_host_kib_per_object",
+          "value": 342.876,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "seed_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "reopen_failures",
+          "value": 0,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    },
+    {
+      "suite": "workerd-reopen",
+      "name": "objects-5000-failed",
+      "parameters": {
+        "objects": 5000,
+        "hotbed_command": "reopen-bench-had6",
+        "workerd_commit": "40b23b70a06623180e63f35752ec6fa5c4ff1419",
+        "mode": "embedded",
+        "parallel": 128,
+        "payload_bytes": 100,
+        "nofile": 1048576,
+        "max_map_count": 4194304,
+        "vm_mem_total_kib": 49340764,
+        "wal_layout": "shared",
+        "cells_memory_gib": 4,
+        "cells_bucket": "file",
+        "upload_interval_s": 600,
+        "idle_seconds": 90
+      },
+      "metrics": [
+        {
+          "name": "seed_ops_per_second",
+          "value": 27.2,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "reopen_ops_per_second",
+          "value": 3.4,
+          "unit": "ops/s",
+          "direction": "higher_is_better"
+        },
+        {
+          "name": "reopen_p50",
+          "value": 60213.88,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "reopen_p99",
+          "value": 61198.65,
+          "unit": "ms",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "idle_host_kib_per_object",
+          "value": 171.624,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "open_host_kib_per_object",
+          "value": 167.477,
+          "unit": "KiB",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "seed_failures",
+          "value": 7,
+          "unit": "count",
+          "direction": "lower_is_better"
+        },
+        {
+          "name": "reopen_failures",
+          "value": 3279,
+          "unit": "count",
+          "direction": "lower_is_better"
+        }
+      ]
+    }
+  ],
+  "notes": "Historical single-threaded workerd sweep from PR #26, before per-disk WAL. The timestamp is the Hotbed job start. The checkout included uncommitted changes. The workerd revision was reconstructed from the fork reflog at job start. Only measured steps are included. The 5,000-object step includes failed seed and reopen requests."
+}
