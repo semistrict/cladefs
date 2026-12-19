@@ -24,9 +24,7 @@ pub(crate) async fn place(
     let promote_guard = crate::promote::guard_delete(daemon, &key)?;
     let _guards = (held, migration_guard, promote_guard);
     let host = daemon.host.clone();
-    if exists(&path.join(crate::migration::MARKER)).await?
-        || exists(&path.join(local_cell::PROMOTING_MARKER)).await?
-    {
+    if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
         return Err(Errno::EBUSY.into());
     }
     if !exists(&path).await? {
@@ -43,7 +41,7 @@ pub(crate) async fn place(
         Ok(())
     })
     .await?;
-    if check_ephemeral_owned(&daemon.host, &path, true).await? {
+    if is_ephemeral_dir(&path).await? {
         return Err(Errno::ENOTSUP.into());
     }
     let host = daemon.host.clone();

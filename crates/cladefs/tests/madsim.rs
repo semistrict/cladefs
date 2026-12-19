@@ -2639,45 +2639,45 @@ async fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
     }
 }
 
-/// Board 18093: a crash after journal retirement can leave a partial transfer
-/// with no entry to drive another cleanup. Only canonical staging belongs to us.
+/// Storage v11: on boot, an uncommitted ephemeral `.handover-*` staging directory is dropped,
+/// while one whose `<child>head` already committed ownership to this host's incarnation is
+/// renamed into place; unrelated directories are untouched.
 #[madsim::test]
 async fn boot_recovers_abandoned_migration_staging() {
     use host_fs::aio;
-    let (bucket, _) = world();
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, roots) = hosts_keeping(1, &bucket, Kept::ephemeral(1));
     let node = nodes[0].id();
+    let manager = manager();
+    let (_parent, child) = fork_ephemeral(&nodes[0], &manager).await.unwrap();
+    let child_id = cladefs::CellId { tenant: 0, id: child };
     let tenant = roots[0].join("cells").join(base32_id::Padded(0).to_string());
-    let target = tenant.join(base32_id::Padded(42).to_string());
-    let staged = cladefs::ephemeral_host::staging(&target, 17);
-    let unrelated = staged.with_extension("migrating-011");
-    let explicit = cladefs::ephemeral_host::staging(&roots[0].join("cells/custom"), 18);
-    let retained = cladefs::ephemeral_host::staging(&target, 19);
-    let paths = [staged.clone(), unrelated.clone(), explicit.clone(), retained.clone()];
+    let final_path = tenant.join(base32_id::Padded(child).to_string());
+    let committed_stage =
+        tenant.join(format!(".handover-{:032x}-{:016x}", 0x13u128, child));
+    let uncommitted_cell = (child ^ 0x5555).max(1);
+    let uncommitted_stage =
+        tenant.join(format!(".handover-{:032x}-{:016x}", 0x11u128, uncommitted_cell));
+    let unrelated = tenant.join("unrelated-dir");
+    let (final_c, committed_c, uncommitted_c, unrelated_c) = (
+        final_path.clone(),
+        committed_stage.clone(),
+        uncommitted_stage.clone(),
+        unrelated.clone(),
+    );
     nodes[0]
         .spawn(async move {
             guest().await.close();
-            // A newer transfer still needs recovery. Acceptance with the target
-            // missing keeps its Receiving note across boot (board 15554).
-            let journal =
-                cladefs::ephemeral_host::host_on(current_daemon().unwrap().host()).unwrap();
-            let entry = cladefs::ephemeral_host::Entry {
-                child: cladefs::CellId { tenant: 0, id: 42 },
-                origin: bucket_cell::layout::Origin {
-                    parent: cladefs::CellId { tenant: 0, id: 1 },
-                    at: 1,
-                    epoch: 1,
-                },
-                path: target,
-                bucket: "memory:///cells".into(),
-                epoch: 1,
-                migrating: Some(cladefs::ephemeral_host::Migrating::Receiving { id: 19, token: 1 }),
-            };
-            journal.note(&entry).await.unwrap();
-            journal.accept(19, entry.child).await.unwrap();
-            for dir in paths {
-                aio::create_dir_all_durably(dir.join("parts")).await.unwrap();
-            }
+            // Copy `store` into an uncommitted `.handover-*` directory for an unowned cell (id 42)
+            // and move the owned cell's directory back into `.handover-*` to simulate a target
+            // crash after bucket CAS commit before rename.
+            aio::create_dir_all_durably(&uncommitted_c).await.unwrap();
+            let store_bytes = host_fs::may_block(|| host_fs::read(final_c.join("store"))).unwrap();
+            host_fs::may_block(|| host_fs::write(uncommitted_c.join("store"), &store_bytes))
+                .unwrap();
+            aio::rename(&final_c, &committed_c).await.unwrap();
+            aio::create_dir_all_durably(unrelated_c.join("parts")).await.unwrap();
         })
         .await
         .unwrap();
@@ -2686,48 +2686,24 @@ async fn boot_recovers_abandoned_migration_staging() {
         .get_node(node)
         .unwrap()
         .spawn(async move {
-            guest().await.close();
+            let g = guest().await;
             assert!(aio::exists(unrelated.join("parts")).await.unwrap());
-            assert!(aio::exists(retained.join("parts")).await.unwrap());
-            assert!(!aio::exists(&explicit).await.unwrap(), "orphaned {}", explicit.display());
-            assert!(!aio::exists(&staged).await.unwrap(), "orphaned {}", staged.display());
+            assert!(
+                !aio::exists(&uncommitted_stage).await.unwrap(),
+                "orphaned {}",
+                uncommitted_stage.display()
+            );
+            assert!(
+                !aio::exists(&committed_stage).await.unwrap(),
+                "unrenamed {}",
+                committed_stage.display()
+            );
+            assert!(aio::exists(&final_path).await.unwrap(), "missing {}", final_path.display());
+            g.open_cell(child_id).await.unwrap();
+            g.close();
         })
         .await
         .unwrap();
-}
-
-/// Board 18035: a refused migration's rmdir succeeded but its parent sync did not.
-/// The next refusal must finish the barrier before it can forget the receiving entry.
-#[madsim::test]
-async fn refused_migration_retries_the_removal_barrier() {
-    use cladefs::ephemeral_host::{self, Entry, Migrating};
-    use host_fs::{aio, faults};
-
-    let host = cladefs::Host::new();
-    let journal = ephemeral_host::open_on(&host, Path::new("/journal")).await.unwrap();
-    let entry = Entry {
-        child: cladefs::CellId { tenant: 0, id: 2 },
-        origin: bucket_cell::layout::Origin {
-            parent: cladefs::CellId { tenant: 0, id: 1 },
-            at: 1,
-            epoch: 1,
-        },
-        path: PathBuf::from("/cells/child"),
-        bucket: "memory:///migration".into(),
-        epoch: 1,
-        migrating: Some(Migrating::Receiving { id: 1, token: 1 }),
-    };
-    journal.note(&entry).await.unwrap();
-    aio::create_dir_all_durably(&entry.path).await.unwrap();
-    aio::remove_dir(&entry.path).await.unwrap();
-    faults::set(faults::Odds { fail: 1.0, reads: 0.0 });
-    let refused = journal.drop_moved(&entry).await;
-    faults::set(faults::Odds::NONE);
-    assert!(refused.is_err(), "an unsynced removal is not durable");
-    assert_eq!(journal.entry(entry.child).await.unwrap(), Some(entry.clone()));
-    journal.drop_moved(&entry).await.unwrap();
-    journal.forget(entry.child).await.unwrap();
-    assert!(!aio::exists(&entry.path).await.unwrap());
 }
 
 /// Board 5654: the ephemeral profile, the hosts' disks failing calls too, as the seed says, once
@@ -3361,7 +3337,7 @@ async fn recover_staged_promotion(restart: bool) {
     let head = bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
     let source = head.promoting.unwrap();
     let target = daemon_on(nodes[1].id()).unwrap();
-    target_fault(&target, Some(TargetFault::NotingTaken));
+    target_fault(&target, Some(TargetFault::AfterAccept));
     let result = manager
         .spawn(async move {
             connect(1)

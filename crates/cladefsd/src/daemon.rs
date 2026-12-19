@@ -293,6 +293,8 @@ pub struct Daemon {
     pub(super) peers_served: peers::PartsServed,
     /// cladefs: this host's peer site (`[peers].site`), empty for the default unscoped site.
     pub(super) peer_site: OnceLock<String>,
+    /// cladefs: this host's peer address (`CLADEFSD_PEER_ADDRESS`) once peering starts.
+    pub(super) peer_address: OnceLock<String>,
     /// Idle timeout for incoming ephemeral cell migrations (`[peers].migration_idle_secs`).
     pub(super) migration_idle: OnceLock<std::time::Duration>,
     /// Outgoing and incoming ephemeral cell migration state.
@@ -407,6 +409,7 @@ const _: () = {
             peers_update,
             peers_served,
             peer_site,
+            peer_address,
             migration_idle,
             migrations,
             promotions,
@@ -484,6 +487,7 @@ const _: () = {
         assert_send_sync(peers_update);
         assert_send_sync(peers_served);
         assert_send_sync(peer_site);
+        assert_send_sync(peer_address);
         assert_send_sync(migration_idle);
         assert_send_sync(migrations);
         assert_send_sync(promotions);
@@ -573,6 +577,7 @@ impl Daemon {
             peers_update: tokio::sync::Mutex::new(()),
             peers_served: peers::PartsServed::default(),
             peer_site: OnceLock::new(),
+            peer_address: OnceLock::new(),
             migration_idle: OnceLock::new(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
