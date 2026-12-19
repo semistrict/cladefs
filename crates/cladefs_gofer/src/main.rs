@@ -6,7 +6,8 @@
 //!
 //! Two operating modes:
 //! 1. **Cladefs XFS cell via `unkernel` + `cladefsd` VM socket:**
-//!    `cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel UNKERNEL.WASM --lisafsd-bin PATH [--initrd PATH] [--memory-mib N] [--read-only] (--listen UNIX_SOCK | --io-fd FD)`
+//!    `cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel CLADEFS_UNKERNEL_DAX [--memory-mib N] [--cpus N] [--read-only] (--listen UNIX_SOCK | --io-fd FD)`,
+//!    whose helper's kernel runs `cladefs-guest lisafsd`, fused into it.
 //! 2. **Direct host directory (for testing gVisor LISAFS/flipcall interop without `unkernel`):**
 //!    `cladefs-gofer --root DIR --unconfined [--read-only] (--listen UNIX_SOCK | --io-fd FD)`
 //!
@@ -43,9 +44,8 @@ fn main() {
     let mut cell: Option<CellId> = None;
     let mut version: Option<u64> = None;
     let mut kernel: Option<PathBuf> = None;
-    let mut initrd: Option<PathBuf> = None;
-    let mut lisafsd_bin: Option<PathBuf> = None;
     let mut memory_mib: u64 = 256;
+    let mut cpus: u32 = 2;
     let mut dax_private_mib: u64 = DEFAULT_DAX_PRIVATE_MIB;
     let mut vsock_port: u32 = DEFAULT_VSOCK_PORT;
     let mut read_only = false;
@@ -88,8 +88,10 @@ fn main() {
                 }
             }
             "--kernel" => kernel = args.next().map(PathBuf::from),
-            "--initrd" => initrd = args.next().map(PathBuf::from),
-            "--lisafsd-bin" => lisafsd_bin = args.next().map(PathBuf::from),
+            "--initrd" | "--lisafsd-bin" => usage(&format!(
+                "{arg} was removed: cladefs-guest lisafsd is fused into cladefs-unkernel-dax \
+                 (--kernel), which needs no initrd"
+            )),
             "--wasm-cache" => usage(
                 "--wasm-cache was removed: cladefs-unkernel-dax is compiled ahead of time and \
                  keeps no code cache (board 17799)",
@@ -100,6 +102,14 @@ fn main() {
                     // Invalid numeric input follows the same path as an omitted option.
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("invalid --memory-mib"));
+            }
+            "--cpus" => {
+                cpus = args
+                    .next()
+                    // Invalid numeric input follows the same path as an omitted option.
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n| (1..=32).contains(n))
+                    .unwrap_or_else(|| usage("invalid --cpus (1 to 32)"));
             }
             "--dax-private-mib" => {
                 dax_private_mib = args
@@ -129,10 +139,11 @@ fn main() {
             "-h" | "--help" => {
                 eprintln!(
                     "usage:\n  \
-                     cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel PATH --lisafsd-bin PATH [--initrd PATH] [--memory-mib N] [--dax-private-mib N] [--read-only] (--listen PATH | --io-fd FD)\n  \
+                     cladefs-gofer --vm-socket PATH --cell TENANT/CELL --kernel PATH [--memory-mib N] [--cpus N] [--dax-private-mib N] [--read-only] (--listen PATH | --io-fd FD)\n  \
                      cladefs-gofer --root DIR --unconfined [--read-only] (--listen PATH | --io-fd FD)\n\n\
                      options:\n  \
                      --memory-mib N         Guest RAM cap in MiB (default: 256)\n  \
+                     --cpus N               Guest CPUs, each a thread of the helper (default: 2)\n  \
                      --dax-private-mib N    Anonymous/private DAX page cap in MiB before reclaim (default: 64; 0 disables reclaim)\n  \
                      --unconfined           Skip confining this process (seccomp): for a test or debugging alone\n\n\
                      cgroup memory.max guidance: memory_mib + dax_private_mib + 320 MiB (e.g. 640 MiB at defaults)."
@@ -196,11 +207,10 @@ fn main() {
         usage("--cell TENANT/CELL@VERSION requires --read-only");
     }
     let kernel = kernel.unwrap_or_else(|| usage("missing --kernel PATH"));
-    let lisafsd_bin = lisafsd_bin.unwrap_or_else(|| usage("missing --lisafsd-bin PATH"));
 
-    let mut cfg = GoferVmConfig::new(kernel, lisafsd_bin);
-    cfg.initrd = initrd;
+    let mut cfg = GoferVmConfig::new(kernel);
     cfg.memory_mib = memory_mib;
+    cfg.cpus = cpus;
     cfg.dax_private_mib = dax_private_mib;
     cfg.read_only = read_only;
     cfg.version = version;

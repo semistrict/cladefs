@@ -127,7 +127,7 @@ impl VersionReader {
             head,
             version,
             &runtime,
-            protection,
+            local_cell::upload::VersionHold::external(protection),
         )
         .await
         .map_err(failure_err)?;
@@ -418,7 +418,7 @@ impl ReadOnlyCell {
         self.arena.as_ref().map_or(ArenaId::DEFAULT, |a| a.id())
     }
 
-    fn check_live(&self) -> Result<()> {
+    pub(crate) fn check_live(&self) -> Result<()> {
         self.halt.check()?;
         self.snapshot.check_live()
     }

@@ -44,86 +44,15 @@ const CLEANUP_HOLD: Duration = Duration::from_secs(2);
 /// complete before an already-decided delete lands.
 const LATE_DELETE_HOLD: Duration = Duration::from_secs(5);
 
-/// Result of parsing a delimiter listing of `<C>refs/` for one cell.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ListedRefs {
-    /// Every valid origin segment `at` whose `<C>refs/<at>/` prefix is present.
-    pub ats: BTreeSet<u64>,
-    /// The first unrecognized object directly under `<C>refs/` or malformed prefix, if any.
-    /// When `Some`, inline cleanup deletes nothing that round.
-    pub unrecognized: Option<String>,
-}
-
-/// Parses one delimiter listing page of `<C>refs/` for `cell`.
-///
-/// Every valid [`layout::Keeper`] (fork, ephemeral, reader pin, mirror hold, mirror pin) and any
-/// future unknown key under `<C>refs/<at>/` produces a `<C>refs/<at>/` common prefix whose `at` is
-/// kept. Any direct object under `<C>refs/` or any prefix whose `<at>` segment is malformed is
-/// flagged as `unrecognized` so inline cleanup fails closed for the round.
-#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn parse_refs_listing(cell: CellId, listing: &bucket::Listing) -> ListedRefs {
-    let mut parsed = ListedRefs::default();
-    if let Some(first_obj) = listing.objects.first() {
-        parsed.unrecognized = Some(first_obj.key.clone());
-    }
-    for prefix in &listing.prefixes {
-        match layout::referenced_at(cell, prefix) {
-            Some(at) => {
-                parsed.ats.insert(at);
-            }
-            None => {
-                if parsed.unrecognized.is_none() {
-                    parsed.unrecognized = Some(prefix.clone());
-                }
-            }
-        }
-    }
-    parsed
-}
+pub use crate::refs::{ListedRefs, parse_page as parse_refs_listing};
 
 /// Lists `<C>refs/` by delimiter (`/`), paginating with bounded retries.
 ///
-/// Uses a delimiter listing (matching `collector::referenced`) so handoffs between two holders of
-/// the same origin `<C>refs/<at>/` never disappear across listing pages, and every keeper kind
-/// under `<at>/` (including reader pins and unknown future keepers) retains `at`.
+/// Delegates to [`crate::refs::list_bounded`] so handoffs between two holders of the same origin
+/// `<C>refs/<at>/` never disappear across listing pages, and every keeper kind under `<at>/`
+/// (including reader pins and unknown future keepers) retains `at`.
 pub async fn list_refs(bucket: &impl Bucket, cell: CellId) -> Result<ListedRefs, bucket::Error> {
-    let prefix = layout::references(cell);
-    let mut combined = ListedRefs::default();
-    let mut after: Option<String> = None;
-    loop {
-        let listing = list_delimited_bounded(bucket, &prefix, after.as_deref()).await?;
-        let page = parse_refs_listing(cell, &listing);
-        combined.ats.extend(page.ats);
-        if combined.unrecognized.is_none() {
-            combined.unrecognized = page.unrecognized;
-        }
-        match listing.next {
-            Some(next) => after = Some(next),
-            None => return Ok(combined),
-        }
-    }
-}
-
-async fn list_delimited_bounded(
-    bucket: &impl Bucket,
-    prefix: &str,
-    after: Option<&str>,
-) -> Result<bucket::Listing, bucket::Error> {
-    let mut attempt = 0u32;
-    loop {
-        let page = bucket::Page { after, max: bucket::LIST_PAGE };
-        match bucket.list_delimited(prefix, page).await {
-            Ok(listing) => return Ok(listing),
-            Err(err @ (bucket::Error::Refused(_) | bucket::Error::Unsupported)) => return Err(err),
-            Err(err) => {
-                attempt = attempt.saturating_add(1);
-                if attempt >= CLEANUP_ATTEMPTS {
-                    return Err(err);
-                }
-                bucket.pause(attempt).await;
-            }
-        }
-    }
+    crate::refs::list_bounded(bucket, cell, CLEANUP_ATTEMPTS).await
 }
 
 /// Own-cell object keys retained by a single kept origin `(cell, at)`.
@@ -779,6 +708,111 @@ mod tests {
         .await
         .unwrap();
         assert!(reopened.tracked_cleanup_keys() <= cap);
+    }
+
+    /// Board 18895: when a cell accumulates more dead candidates than `MAX_CLEANUP_CANDIDATES`
+    /// (65,536), inline cleanup must not stall writes or checkpoint rounds: it deletes the tracked
+    /// set in `DELETE_BATCH` chunks, frees tracking slots for new writes, and leaves the overflow
+    /// safely to the collector's backstop sweep.
+    #[tokio::test]
+    async fn cleanup_cap_overflow_deletes_tracked_without_stalling_and_collector_reclaims_rest() {
+        use crate::testing::{Direct, SimBucket};
+        let bucket = Arc::new(Direct(SimBucket::new()));
+        crate::lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+        let w1 = Writer::open(bucket.clone(), CELL, 1, 1).await.unwrap();
+        let e1 = extent_device::ExtentId::new(CELL.id, 1);
+        let e2 = extent_device::ExtentId::new(CELL.id, 2);
+        let e3 = extent_device::ExtentId::new(CELL.id, 3);
+        let b1 = vec![0x11; 4096];
+        let b2 = vec![0x22; 4096];
+        let b3 = vec![0x33; 4096];
+        write_commit(&w1, vec![(e1, b1)], vec![]).await;
+        w1.checkpoint().await.unwrap();
+        let paths = w1.paths();
+        drop(w1);
+
+        let cap = crate::states::MAX_CLEANUP_CANDIDATES;
+        let overflow_count = 32usize;
+        let keys_all: Vec<String> =
+            (0..cap + overflow_count).map(|n| paths.segment(CELL, n as u64, 0)).collect();
+        // Seed real dead epoch-0 segment objects at both ends of the sorted key set: the first 32
+        // fall inside the tracked cap, and the last 32 overflow past `MAX_CLEANUP_CANDIDATES`.
+        let tracked_sample: Vec<String> = keys_all[..overflow_count].to_vec();
+        let untracked_overflow: Vec<String> = keys_all[cap..].to_vec();
+        for key in tracked_sample.iter().chain(untracked_overflow.iter()) {
+            bucket::create(&*bucket, key, vec![0u8; 16]).await.unwrap();
+        }
+
+        let kms = crate::keys::testing::host_kms();
+        let read = crate::head::read(&*bucket, CELL).await.unwrap();
+        let taking = crate::head::Taking { holder: 2, token: 2, ..crate::head::Taking::default() };
+        let (mut held, keys) =
+            crate::keys::taking(&*bucket, &kms, CELL, read, taking).await.unwrap();
+        let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await.unwrap();
+        held.take_leftovers = keys_all.into_iter().collect();
+
+        let writer = Writer::holding_with_cleanup(
+            bucket.clone(),
+            CELL,
+            held,
+            None,
+            ring,
+            crate::writer::Open::Eager,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(writer.tracked_cleanup_keys(), cap);
+
+        // Writes and checkpoints must proceed without stalling even while the candidate set is full.
+        write_commit(&writer, vec![(e2, b2.clone())], vec![e1]).await;
+        writer.checkpoint().await.unwrap();
+        assert!(writer.counted());
+
+        // Inline cleanup deletes the tracked `cap` candidates in batches and frees tracking slots.
+        let result = run_cleanup(&*bucket, &writer).await.unwrap();
+        assert_eq!(result.failed_batches, 0);
+        assert!(result.deleted >= cap, "expected at least {cap} deleted, got {}", result.deleted);
+        assert!(
+            writer.tracked_cleanup_keys() < cap,
+            "tracking slots must free after batch deletion: {}",
+            writer.tracked_cleanup_keys()
+        );
+        for key in &tracked_sample {
+            assert!(bucket.head(key).await.is_err(), "tracked dead object {key} must be deleted");
+        }
+        for key in &untracked_overflow {
+            assert!(
+                bucket.head(key).await.is_ok(),
+                "overflow object {key} past cap should remain for the collector backstop"
+            );
+        }
+
+        // Subsequent writes are tracked normally once slots free up.
+        let tracked_before_new = writer.tracked_cleanup_keys();
+        write_commit(&writer, vec![(e3, b3.clone())], vec![]).await;
+        writer.checkpoint().await.unwrap();
+        assert!(
+            writer.tracked_cleanup_keys() > tracked_before_new,
+            "writer must resume tracking new uploads once cap slots free"
+        );
+
+        // Collector backstop sweep reclaims every overflow object while keeping live data intact.
+        let mut gc = crate::collector::Collector::new();
+        let _ = gc.collect(&*bucket, 1).await.unwrap();
+        for key in &untracked_overflow {
+            assert!(
+                bucket.head(key).await.is_err(),
+                "collector backstop must reclaim overflow dead object {key}"
+            );
+        }
+        let head = crate::head::get(&*bucket, CELL).await.unwrap().unwrap();
+        let recovered = crate::recover(&*bucket, CELL, head.origin()).await.unwrap();
+        assert_eq!(recovered.state.extents.len(), 2);
+        let loc2 = recovered.state.extents.get(&e2).unwrap();
+        let loc3 = recovered.state.extents.get(&e3).unwrap();
+        assert_eq!(crate::testing::read(&bucket, e2, loc2).await.unwrap(), b2);
+        assert_eq!(crate::testing::read(&bucket, e3, loc3).await.unwrap(), b3);
     }
 
     #[tokio::test]

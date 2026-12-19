@@ -528,7 +528,8 @@ pub struct Options {
     pub relocate: bool,
     /// cladefs: whether this writer deletes its own cell's dead `CellData` objects inline during
     /// checkpoint rounds and clears predecessor-epoch leftovers after a take (board 18874).
-    /// Default off in production config (`[bucket].inline_cleanup`), on in tests and `madsim`.
+    /// Defaults to `true` (`[bucket].inline_cleanup`); set `false` to defer all dead-data
+    /// deletion to the collector sweep.
     pub inline_cleanup: bool,
     /// Durable EBS/PVC volume (`volume.sb` + `volume.lock`) bound to this cell's disk, if opened
     /// on this host (board 17308).
@@ -584,7 +585,7 @@ impl Default for Options {
             ack_coalesce: ACK_COALESCE,
             filling_wait: Duration::from_secs(30),
             relocate: true,
-            inline_cleanup: cfg!(any(test, feature = "testing", madsim)),
+            inline_cleanup: true,
             fetching: None,
             volume: None,
             fsync: bucket_cell::layout::Fsync::Ordered,
@@ -726,6 +727,123 @@ pub enum First {
     Fork(Box<LocalFork>),
 }
 
+/// Bounded best-effort timeout for deleting a per-open ephemeral version reference on close/drop
+/// so a sustained bucket outage never hangs unmount/shutdown.
+const VERSION_REF_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Non-expiring ephemeral bucket reference (`<C>refs/<at>/ephemeral/<inc>/<holder>`) held by an
+/// at-version [`Uploader`] (`Shared::version`), deleted on close or last drop.
+struct EphemeralVersionRef {
+    key: String,
+    spawn: Spawn,
+    release: Mutex<Option<Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>>>,
+}
+
+impl EphemeralVersionRef {
+    fn new<B: bucket_cell::Bucket + 'static>(
+        bucket: Arc<B>,
+        key: String,
+        spawn: Spawn,
+        clock: Clock,
+    ) -> Self {
+        let key_for_delete = key.clone();
+        Self {
+            key,
+            spawn,
+            release: Mutex::new(Some(Box::new(move || {
+                async move {
+                    let delete = bucket.delete(&key_for_delete).boxed();
+                    let timeout = (clock)(VERSION_REF_RELEASE_TIMEOUT);
+                    // Best-effort bounded cleanup on close/drop; errors are non-fatal.
+                    let _ = futures::future::select(delete, timeout).await;
+                }
+                .boxed()
+            }))),
+        }
+    }
+
+    async fn release(&self) {
+        let work = self.release.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(work) = work {
+            work().await;
+        }
+    }
+}
+
+impl Drop for EphemeralVersionRef {
+    fn drop(&mut self) {
+        let work = self.release.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(work) = work {
+            (self.spawn)(work());
+        }
+    }
+}
+
+/// Proof that a bucket keeper (`<C>refs/<at>/...`) holds a version's origin alive while this
+/// handle or any provisional [`LocalFork`] derived from it stays live.
+///
+/// Every [`VersionSource`] and at-version [`Uploader`] requires one rather than an `Option`, so
+/// unheld version opens cannot be constructed silently.
+#[derive(Clone)]
+pub struct VersionHold {
+    guard: VersionHoldGuard,
+}
+
+#[derive(Clone)]
+enum VersionHoldGuard {
+    /// External non-expiring keeper (e.g. a daemon version reader's incarnation reference).
+    External(
+        #[allow(dead_code, reason = "held for its Drop to release the external keeper")]
+        Arc<dyn Send + Sync>,
+    ),
+    /// Per-open non-expiring ephemeral reference deleted cleanly on close or last drop.
+    Ephemeral(Arc<EphemeralVersionRef>),
+}
+
+impl VersionHold {
+    /// Wraps an already-published, post-checked external keeper (such as `cladefsd`'s
+    /// version-reader incarnation reference).
+    pub fn external(keeper: Arc<dyn Send + Sync>) -> Self {
+        Self { guard: VersionHoldGuard::External(keeper) }
+    }
+
+    /// Wraps an already-published per-open ephemeral version reference.
+    fn ephemeral<B: bucket_cell::Bucket + 'static>(
+        bucket: Arc<B>,
+        key: String,
+        spawn: Spawn,
+        clock: Clock,
+    ) -> Self {
+        Self {
+            guard: VersionHoldGuard::Ephemeral(Arc::new(EphemeralVersionRef::new(
+                bucket, key, spawn, clock,
+            ))),
+        }
+    }
+
+    /// Non-expiring holds never lose their lease.
+    pub fn is_lost(&self) -> bool {
+        false
+    }
+
+    /// Bucket key of the held ephemeral reference, if this hold owns one directly.
+    pub fn pin_key(&self) -> Option<&str> {
+        match &self.guard {
+            VersionHoldGuard::External(_) => None,
+            VersionHoldGuard::Ephemeral(keeper) => Some(&keeper.key),
+        }
+    }
+
+    /// Releases this hold cleanly, awaiting bucket reference deletion if this was the last handle.
+    pub async fn release(self) {
+        if let VersionHoldGuard::Ephemeral(keeper) = self.guard
+            && let Ok(keeper) = Arc::try_unwrap(keeper)
+        {
+            keeper.release().await;
+        }
+    }
+}
+
 /// cladefs: a fork of the version an uploader's cell is at, to a child made on this host, as its
 /// child's opening makes it ([`First::Fork`], board 16305): what the version's uploader holds of
 /// the version, which the child opens on with no request, and gives the child's head.
@@ -744,7 +862,8 @@ pub struct LocalFork {
     /// What the version's uploader does once the fork is made: its checkpoint known made, the
     /// child's mirror wanted.
     made: Box<dyn FnOnce() + Send>,
-    protection: Option<Arc<dyn Send + Sync>>,
+    /// Required protection keeping `origin` alive while this provisional local fork is in flight.
+    hold: VersionHold,
 }
 
 impl LocalFork {
@@ -1070,16 +1189,21 @@ pub async fn inspect_for_read_on<D: Dir>(
     let kms = &runtime.keys.kms;
 
     if let Some(id) = claimed.version() {
-        let read = cancel.run(first_read(&*bucket, cell, None)).await?;
-        let Some(found) = read.head()? else {
-            return Err(Failure::VersionDropped);
+        let found = match cancel.run(bucket_cell::states::trusted_waiting(&*bucket, cell)).await? {
+            Some(found) if found.deleted() => return Err(Failure::VersionDropped),
+            Some(found) if found.forking().is_some() => {
+                return Err(bucket_cell::Error::NoCell.into());
+            }
+            Some(found) if found.shredded => return Err(bucket_cell::keys::shredded(cell).into()),
+            Some(found) => found,
+            None => return Err(Failure::VersionDropped),
         };
         let Some(version) = found.version(id).copied() else {
             return Err(Failure::VersionDropped);
         };
         let cell_keys = CellKeys::of(cell, &found, kms.clone());
         let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, false)).await?;
-        let (Recovered { state, .. }, _) = cancel
+        let recovered = cancel
             .run(bucket_cell::recovery::recover_version_with_head(
                 &*bucket,
                 cell,
@@ -1087,7 +1211,33 @@ pub async fn inspect_for_read_on<D: Dir>(
                 version.at,
                 &ring,
             ))
-            .await?;
+            .await;
+        let (Recovered { state, .. }, _) = match recovered {
+            Ok(ok) => ok,
+            Err(
+                err @ Failure::Bucket(bucket_cell::Error::Lost(_) | bucket_cell::Error::NoCell),
+            ) => {
+                // Read-only inspection writes no keeper: if the version was dropped and cleaned
+                // up between reading the head and recovering its state, recheck the trusted head
+                // and report `VersionDropped` rather than a spurious lost-recovery error (review
+                // 1478 #6353).
+                match cancel.run(bucket_cell::states::trusted_waiting(&*bucket, cell)).await? {
+                    Some(after) if after.shredded => {
+                        return Err(bucket_cell::keys::shredded(cell).into());
+                    }
+                    Some(after)
+                        if !after.deleted()
+                            && after.version(id).is_some_and(|named| {
+                                named.at == version.at && named.epoch == version.epoch
+                            }) =>
+                    {
+                        return Err(err);
+                    }
+                    _ => return Err(Failure::VersionDropped),
+                }
+            }
+            Err(err) => return Err(err),
+        };
         cancel.check()?;
         return Ok(Some(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?));
     }
@@ -1461,6 +1611,9 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     unborn_fork: std::sync::OnceLock<Forked>,
     /// cladefs: the version the cell is at, if it is one (TASK-476).
     at_version: std::sync::OnceLock<Arc<AtVersion>>,
+    /// Keeper holding `at_version`'s origin alive while this uploader is open (taken and released
+    /// in [`Shared::wind_up`]).
+    version_hold: Mutex<Option<VersionHold>>,
     // On a failed provisional fork the local child can still have reads in flight.
     parent_hold: std::sync::OnceLock<crate::takings::ParentHold>,
     progress: Mutex<Progress>,
@@ -1664,7 +1817,7 @@ pub struct VersionSource {
     bucket: Arc<RoutedBucket>,
     keys: keys::Host,
     spawn: Spawn,
-    protection: Option<Arc<dyn Send + Sync>>,
+    hold: VersionHold,
 }
 
 impl AtVersion {
@@ -1674,6 +1827,7 @@ impl AtVersion {
         head: Head,
         id: u64,
         host: &keys::Host,
+        _hold: &VersionHold,
     ) -> Result<(Arc<Self>, Recovered, Arc<Ring>), Failure> {
         let Some(version) = head.version(id).copied() else {
             return Err(Failure::VersionDropped);
@@ -1713,17 +1867,15 @@ impl VersionSource {
         head: Head,
         id: u64,
         runtime: &Runtime,
-        protection: Arc<dyn Send + Sync>,
+        hold: VersionHold,
     ) -> Result<(Self, Arc<Ring>), Failure> {
-        let (at, _, ring) = AtVersion::recover(&bucket, cell, head, id, &runtime.keys).await?;
+        let (at, _, ring) =
+            AtVersion::recover(&bucket, cell, head, id, &runtime.keys, &hold).await?;
         let handle = runtime.handle.clone();
         let spawn: Spawn = Arc::new(move |future| {
             handle.spawn(future);
         });
-        Ok((
-            Self { at, bucket, keys: runtime.keys.clone(), spawn, protection: Some(protection) },
-            ring,
-        ))
+        Ok((Self { at, bucket, keys: runtime.keys.clone(), spawn, hold }, ring))
     }
 
     pub fn state(&self) -> &Arc<bucket_cell::State> {
@@ -1794,7 +1946,7 @@ impl VersionSource {
             checkpointed,
             inheriting,
             made,
-            protection: self.protection.clone(),
+            hold: self.hold.clone(),
         })
     }
 
@@ -2191,7 +2343,7 @@ impl<D: Dir> Uploader<D> {
     /// (TASK-411.4). Failing, the fork fails, which its host deletes. It says what it left of the
     /// child's head to the child's cell's first opening here ([`Learned`], TASK-449).
     pub async fn forked(&self, child: Child, inheriting: keys::Inheriting) -> Result<(), Failure> {
-        self.version_source().forked(child, inheriting).await
+        self.version_source()?.forked(child, inheriting).await
     }
 
     /// cladefs: a fork of the version the cell is at to `child`, made on this host, its child's
@@ -2200,7 +2352,7 @@ impl<D: Dir> Uploader<D> {
     /// what its head is given ([`Uploader::inheriting`]). Refused, as a fork is, before anything is
     /// made.
     pub async fn local_fork(&self, child: Child) -> Result<LocalFork, Failure> {
-        self.version_source().local_fork(child).await
+        self.version_source()?.local_fork(child).await
     }
 
     /// cladefs: forks the version the cell is at to `child`, an ephemeral cell kept on the host of
@@ -2214,7 +2366,7 @@ impl<D: Dir> Uploader<D> {
         inheriting: keys::Inheriting,
         incarnation: u64,
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
-        self.version_source().forked_ephemeral(child, inheriting, incarnation).await
+        self.version_source()?.forked_ephemeral(child, inheriting, incarnation).await
     }
 
     /// cladefs: what a fork of the cell to `child` gives its child, asked for before anything of
@@ -2224,20 +2376,68 @@ impl<D: Dir> Uploader<D> {
     /// refuses a KEK (`keys::inheriting`). No KMS call is made with the pool not empty.
     pub async fn inheriting(&self, child: Child) -> Result<keys::Inheriting, Failure> {
         if self.shared.at_version.get().is_some() {
-            return self.version_source().inheriting(child).await;
+            return self.version_source()?.inheriting(child).await;
         }
         let source = self.cell().keys();
         Ok(keys::inheriting(&self.shared.keys.kms, source, child).await?)
     }
 
-    pub fn version_source(&self) -> VersionSource {
-        VersionSource {
-            at: self.shared.at_version.get().expect("a fork is of a cell at a version").clone(),
+    /// Returns a [`VersionSource`] sharing this at-version uploader's recovered cut and required
+    /// [`VersionHold`]. Fails if this uploader is not at a version or has already stopped.
+    pub fn version_source(&self) -> Result<VersionSource, Failure> {
+        let at = self
+            .shared
+            .at_version
+            .get()
+            .cloned()
+            .ok_or_else(|| Failure::msg("a fork is of a cell at a version"))?;
+        let hold = self
+            .shared
+            .version_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| Failure::msg("the uploader stopped"))?;
+        Ok(VersionSource {
+            at,
             bucket: self.bucket.clone(),
             keys: self.shared.keys.clone(),
             spawn: self.shared.spawn.clone(),
-            protection: None,
+            hold,
+        })
+    }
+
+    /// Whether an expiring reader pin held by this at-version open or unborn local fork has
+    /// expired or been reaped (`ESTALE`).
+    pub fn is_pin_lost(&self) -> bool {
+        if let Some(hold) = self
+            .shared
+            .version_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && hold.is_lost()
+        {
+            return true;
         }
+        if let Some(parent_hold) = self.shared.parent_hold.get()
+            && let Some(hold) =
+                parent_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+            && hold.is_lost()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Bucket key of the expiring reader pin held by this at-version uploader, if any.
+    pub fn version_pin_key(&self) -> Option<String> {
+        self.shared
+            .version_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|hold| hold.pin_key().map(str::to_owned))
     }
 
     /// Deletes `child` in object storage, a fork of the version the cell is at that
@@ -2696,6 +2896,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             unborn: Default::default(),
             unborn_fork: Default::default(),
             at_version: Default::default(),
+            version_hold: Mutex::default(),
             parent_hold: Default::default(),
             progress: Mutex::new(Progress::default()),
             changed: Arc::new(Event::new()),
@@ -3193,6 +3394,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             abort.abort();
             // Sent or dropped as the round's task ends: either is what is waited for.
             let _ = gone.await;
+        }
+        let hold =
+            self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(hold) = hold {
+            hold.release().await;
         }
     }
 
@@ -4087,7 +4293,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 None => cancel.run(bucket_cell::states::read_trusted(&**bucket, cell)).await?,
             };
             let found = match read.head()? {
-                // A fork whose restore never finished is no cell ([`first_read`]).
+                // A fork whose restore never finished is no cell (`Made::Forking`).
                 Some(found) if !found.deleted() && found.forking().is_some() => {
                     return Err(bucket_cell::Error::NoCell.into());
                 }
@@ -4434,9 +4640,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             checkpointed,
             inheriting,
             made,
-            protection,
+            hold,
         } = fork;
-        let parent_hold = protection.map(|hold| Arc::new(std::sync::Mutex::new(Some(hold))));
+        let parent_hold = Some(Arc::new(std::sync::Mutex::new(Some(hold))));
         if child.cell != cell {
             return Err(Failure::msg(format!(
                 "cell {cell} opened as a fork's child {}",
@@ -5107,10 +5313,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// cladefs: opens `cell`, whose head is `head`, as a copy of its version `id`,
-    /// which the head must name (TASK-476): its state at the version, which never changes, as
-    /// recovered, with its keys, under its KEK as read, taking it not. No taking: nothing the cell
-    /// does goes to the bucket but its forks' heads. Fails if the version is named no more
-    /// ([`Failure::VersionDropped`]).
+    /// which the head must name (TASK-476, board 18895): publishes a non-expiring ephemeral
+    /// reference under `<C>refs/<at>/`, re-verifies the trusted head (`states::trusted_waiting`)
+    /// to confirm the exact version `(id, at, epoch)` is still named, then recovers the version's
+    /// state and keys. Fails hard if the keeper cannot be written (read-only bucket) or if the
+    /// version was dropped or shredded before verification; deletes the reference cleanly in
+    /// [`Shared::wind_up`] on close, error, or cancellation.
     async fn version(
         &self,
         bucket: &Arc<B>,
@@ -5118,8 +5326,49 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         head: Head,
         id: u64,
     ) -> Result<(Recovered, Arc<Ring>), Failure> {
+        if head.deleted() {
+            return Err(Failure::VersionDropped);
+        }
+        if head.shredded {
+            return Err(bucket_cell::keys::shredded(cell).into());
+        }
+        let Some(version) = head.version(id).copied() else {
+            return Err(Failure::VersionDropped);
+        };
+        let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
+        let incarnation = bucket_cell::Bucket::random_u64(&**bucket).max(1);
+        let holder =
+            CellId { tenant: cell.tenant, id: bucket_cell::Bucket::random_u64(&**bucket).max(1) };
+        let ref_key =
+            bucket_cell::layout::ephemeral_reference(cell, origin.at, incarnation, holder);
+        bucket_cell::bucket::create(&**bucket, &ref_key, Vec::new()).await?;
+        let hold =
+            VersionHold::ephemeral(bucket.clone(), ref_key, self.spawn.clone(), self.clock.clone());
+        // Store immediately on `Shared` so cancellation or error during `trusted_waiting` or
+        // `AtVersion::recover` deletes the reference cleanly in `Shared::wind_up`.
+        *self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(hold.clone());
+        fail::fail_point!("upload::version_after_pin");
+        bucket_cell::buggify::maybe_yield("upload::version_after_pin").await;
+        if upload_site(5895, 0.25) {
+            bucket_cell::buggify::hold(Duration::from_secs(2)).await;
+        }
+        let trusted = bucket_cell::states::trusted_waiting(&**bucket, cell).await;
+        let verified = match trusted {
+            Err(err) => Err(Failure::from(err)),
+            Ok(Some(after)) if after.deleted() => Err(Failure::VersionDropped),
+            Ok(Some(after)) if after.forking().is_some() => Err(bucket_cell::Error::NoCell.into()),
+            Ok(Some(after)) if after.shredded => Err(bucket_cell::keys::shredded(cell).into()),
+            Ok(Some(after)) => {
+                let still_named = after
+                    .version(id)
+                    .is_some_and(|named| named.at == origin.at && named.epoch == origin.epoch);
+                if !still_named { Err(Failure::VersionDropped) } else { Ok(after) }
+            }
+            Ok(None) => Err(Failure::VersionDropped),
+        }?;
         let (at_version, recovered, keys) =
-            AtVersion::recover(bucket, cell, head, id, &self.keys).await?;
+            AtVersion::recover(bucket, cell, verified, id, &self.keys, &hold).await?;
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
     }
@@ -6055,25 +6304,6 @@ async fn unchanged_since<B: bucket_cell::Bucket>(
 ) -> Result<bool, bucket_cell::Error> {
     let again = bucket_cell::bucket::get(bucket, &layout::head(cell)).await?;
     Ok(again.is_some_and(|again| Some(&again.meta.version) == read.version()))
-}
-
-/// What a read-only opening of the cell of `cell` reads first (TASK-165.11, board 6020): its head,
-/// which its recovery starts from. A fork whose making never finished (still `Forking`, not
-/// deleted) is refused as no cell ([`bucket_cell::Error::NoCell`]), as nothing read-only finishes
-/// it: a writer's opening does ([`resumed_read`]).
-async fn first_read<B: bucket_cell::Bucket>(
-    bucket: &B,
-    cell: CellId,
-    initial_head: Option<head::Read>,
-) -> Result<head::Read, Failure> {
-    let read = match initial_head {
-        Some(read) => read,
-        None => head::read(bucket, cell).await?,
-    };
-    if read.head()?.is_some_and(|head| !head.deleted() && head.forking().is_some()) {
-        return Err(bucket_cell::Error::NoCell.into());
-    }
-    Ok(read)
 }
 
 /// cladefs: the head of `cell`, a writer's opening's, as `initial_head` holds it or a read now
