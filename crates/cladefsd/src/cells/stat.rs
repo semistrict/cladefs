@@ -72,23 +72,18 @@ pub(crate) async fn place(
             // finding 5063).
             None => daemon_bucket_on(daemon).map_err(CellError::from)?,
         };
-        local_cell::upload::place_cell_on(
-            daemon.host.local(),
-            &bucket,
-            meta.cell,
-            meta.bucket.as_deref(),
-            token,
-        )
-        .await
-        .map_err(|failure| {
-            let err = match cladefs_core::bucket::errno(&failure) {
-                Some(errno) => {
-                    cladefs_core::Error::new(anyhow::Error::from(failure).context(errno))
-                }
-                None => cladefs_core::Error::from(failure),
-            };
-            error_of(format_args!("placing {}", path.display()), err)
-        })?;
+        bucket_cell::lifecycle::place_token(&*bucket, meta.cell, None, token)
+            .await
+            .map_err(|err| {
+                let failure = local_cell::upload::Failure::Bucket(err);
+                let err = match cladefs_core::bucket::errno(&failure) {
+                    Some(errno) => {
+                        cladefs_core::Error::new(anyhow::Error::from(failure).context(errno))
+                    }
+                    None => cladefs_core::Error::from(failure),
+                };
+                error_of(format_args!("placing {}", path.display()), err)
+            })?;
     }
     Ok(())
 }

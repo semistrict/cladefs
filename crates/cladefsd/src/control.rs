@@ -2048,15 +2048,12 @@ impl Cladefsd for Control {
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
         if version != 0 {
-            // cladefs: made on the host, in its canonical directory, opened on the version's state
-            // as the host holds it, sized and placed as asked, its fork's protocol in the background
-            // (board 16305). The first reader publishes protection before the child can use it.
             let disk = pick_for_fsync(&self.daemon, fsync)?;
             let of_version = (of, version, explicit_tenant);
             let into = (&disk, dest_tenant);
             let asked = (token, capacity);
             let forking =
-                cells::fork_local_with_fsync(&self.daemon, of_version, into, asked, fsync);
+                cells::fork_version_with_fsync(&self.daemon, of_version, into, asked, fsync);
             // Boxed (board 16216): it holds a cell's opening.
             let forked = Box::pin(forking).await;
             let (forked, path) = match forked {
@@ -2070,12 +2067,9 @@ impl Cladefsd for Control {
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
-        // cladefs: a live fork makes its child on this host in its canonical directory and runs
-        // the child's fork bucket protocol in the background, as a version fork does (board
-        // 16541): no child head/reference request runs on ForkCell's path.
         let disk = pick_for_fsync(&self.daemon, fsync)?;
         let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
-        let forking = cells::fork_live_local_with_fsync(
+        let forking = cells::fork_live_with_fsync(
             &self.daemon,
             from_path,
             (&disk, dest_tenant),

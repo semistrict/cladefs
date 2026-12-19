@@ -405,13 +405,11 @@ _Avoid_: owner, leader, primary
 To become a cell's writer by swapping its taking record to the next epoch (the **claim**, doc-33); the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the taking record (the open), acknowledging nothing before. That claim is the writer's **taking**.
 _Avoid_: lease, acquire
 
-**Unborn cell**:
-A cell made on its host (CreateCell's, a VM's new cell, ForkCell's **local fork**) whose head its **making** creates in the background, in its final form, claimed by its first writer (doc-33 "Cells made off the bucket path"); for a local fork the making is the fork's protocol, its child opened at once on the version's state as the host holds it. Nothing of it is uploaded before its head is made. Closed before then, it stays on its host, its commits in its local log, and its next opening there **adopts** it, waiting for nothing (`local_cell`'s takings, board 16305). Its making is kept in its cell's directory too, its **making record**, from before it is told made until its making ends: a daemon that stops first, drained, killed or crashed, resumes it as it boots, its next opening waiting for it, so that a cell told made is lost with its host's disk alone (board 18522). A drain waits for makings, but one waiting on another host's take of its parent stops at once, **left to the next boot**. A local fork whose head was created being made, its making record gone (a build before 18522's, or a host that lost it), is finished by its child's next opening there, from its head and its version (`lifecycle::resume_claimed`, board 17659).
-_Avoid_: pending cell, draft; created (say made: its head is created by its making)
+**Unborn cell** _(retired)_:
+Previously, a cell made on its host whose head was created asynchronously in the background. Retired: `CreateCell`, durable `ForkCell`, and `DeleteCell` all commit synchronously in the bucket before returning.
 
-**Making record**:
-The file `making` in an unborn cell's directory (`local_cell::making_record`, family `unborn making`): its head as planned, its keys wrapped in it, and of a local fork the version it forks. Written durably before the cell is told made, removed once its making ends (its head landed, given up, or found another's); a boot resumes the making of every one it finds (board 18522). Never in the cache directory.
-_Avoid_: making file, intent, journal
+**Making record** _(retired)_:
+Previously, the file `making` in an unborn cell's directory (`local_cell::making_record`, frozen format family `unborn making`). No longer written; `local_cell::making_record` retains only the read-only decoder and golden corpus tests for `formats/unborn-making/`.
 
 **Epoch**:
 The number of a taking: a writer's of a cell, a placement's, a pass's of its collector lease.
