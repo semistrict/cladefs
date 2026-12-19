@@ -357,6 +357,21 @@ async fn sqlite_version_survives_drop_overwrite_gc_and_reclaims_on_close() {
         })
         .await
         .unwrap();
+    // Flush a deterministic checkpoint past `v1` while host 2's reader still pins it, so `v1`'s
+    // segment is superseded for the live cell (surviving GC pass 1 via the reader's ref, then
+    // reclaimed on pass 2 once the reader closes).
+    mgr.spawn(async move {
+        connect(1)
+            .await
+            .sync_cell(cladefs::cladefsd::control::proto::SyncCellRequest {
+                tenant: cell.tenant,
+                cell: cell.id,
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
 
     let mut gc = Collector::new();
     gc.collect(&*bucket, 1).await.unwrap();

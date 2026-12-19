@@ -3950,10 +3950,13 @@ async fn lost_history_with_standing_references() {
         assert!(bucket::head(&own, &segment).await.unwrap().is_some());
         own.delete(&key).await.unwrap();
     }
-    // Legacy ReaderPin keys in old data are ignored by GC and do not block collection.
+    // Legacy ReaderPin keys in old data are reaped by GC on pass 1 and do not block collection
+    // on the follow-up pass (two-pass delimiter listing retires the dead keeper first).
     let legacy_pin = layout::reader_pin(parent, 1, 11);
     bucket::create(&own, &legacy_pin, vec![]).await.unwrap();
     collector::collect_cell(&own, parent, 3).await.unwrap();
+    assert!(bucket::head(&own, &legacy_pin).await.unwrap().is_none());
+    collector::collect_cell(&own, parent, 4).await.unwrap();
     assert!(bucket::head(&own, &segment).await.unwrap().is_none());
 }
 
