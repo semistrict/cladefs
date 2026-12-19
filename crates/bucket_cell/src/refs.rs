@@ -149,3 +149,20 @@ pub async fn has_any(bucket: &impl Bucket, cell: CellId) -> Result<bool, Refused
         after = Some(next);
     }
 }
+/// Lists everything under `<parent>/refs/<at>/` in a single atomic delimiter page (`Page::FIRST`),
+/// returning `Ok(None)` (fail closed) whenever the listing spans more than one page
+/// (`listing.next.is_some()`), reaches [`bucket::LIST_PAGE`] entries, or holds any prefix of its
+/// own (reader pins, mirror pins) whose keys the page does not show. `Some`, the objects returned
+/// are all the origin held as the one request read it.
+pub async fn list_origin_whole(
+    bucket: &impl Bucket,
+    parent: CellId,
+    at: u64,
+) -> Result<Option<Vec<bucket::Meta>>, Refused> {
+    let prefix = layout::origin(parent, at);
+    let listing = bucket::list_delimited_page(bucket, &prefix, Page::FIRST).await?;
+    let whole = listing.next.is_none()
+        && listing.prefixes.is_empty()
+        && listing.objects.len() < bucket::LIST_PAGE;
+    Ok(whole.then_some(listing.objects))
+}
