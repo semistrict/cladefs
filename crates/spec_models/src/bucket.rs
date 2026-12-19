@@ -4,9 +4,10 @@
 
 //! Stateright translation of `specs/bucket/Bucket.tla`.
 //!
-//! Covers all 25 intact `specs/bucket/Bucket*.cfg` models, all 39
-//! `specs/bucket/mutations/No*.cfg` rule-removal mutations, and all 20
-//! `specs/bucket/mutations/Reaches*.cfg` reachability witnesses.
+//! Covers all 31 intact `specs/bucket/Bucket*.cfg` models (including
+//! `HandoffSpec`'s `BucketHandoff`), all 44 `specs/bucket/mutations/No*.cfg`
+//! rule-removal mutations, and all 27 `specs/bucket/mutations/Reaches*.cfg`
+//! reachability witnesses.
 //!
 //! `SYMMETRY HostPerms` is implemented via [`stateright::Representative`] on
 //! [`State`]. The action property `NamedEpochsStay` is checked on every
@@ -16,7 +17,10 @@
 use smallvec::SmallVec;
 use stateright::{Model, Property, Representative};
 
-use crate::check::{check_intact_sym, check_mutation_sym, check_reaches_sym};
+use crate::check::{
+    check_intact, check_intact_sym, check_mutation, check_mutation_sym, check_reaches,
+    check_reaches_sym,
+};
 
 pub const MAX_HOSTS: usize = 3;
 pub const MAX_CELLS: usize = 3;
@@ -52,6 +56,13 @@ pub const SEEN_LOCAL_MADE: u32 = 1 << 16;
 pub const SEEN_LOCAL_FORK: u32 = 1 << 17;
 pub const SEEN_LOCAL_FORK_FAILED: u32 = 1 << 18;
 pub const SEEN_PASS_OVER_UNMADE: u32 = 1 << 19;
+pub const SEEN_WRITER_COUNT_REFUSED: u32 = 1 << 20;
+pub const SEEN_RESTORE_REFUSED: u32 = 1 << 21;
+pub const SEEN_WRITER_LATE_DELETE: u32 = 1 << 22;
+pub const SEEN_WRITER_OVERLAP_DELETE: u32 = 1 << 23;
+pub const SEEN_WRITER_FORK_WIN: u32 = 1 << 24;
+pub const SEEN_WRITER_DROP_WIN: u32 = 1 << 25;
+pub const SEEN_WRITER_KEPT_RECOVERY: u32 = 1 << 26;
 
 #[inline]
 const fn bit(idx: u8) -> u8 {
@@ -68,9 +79,14 @@ const fn cell_bit(b: u8) -> u8 {
     1u8 << (b - 1)
 }
 
-/// The 35 protocol rules in `AllRules` of `Bucket.tla`.
+/// The 40 protocol rules in `AllRules` of `Bucket.tla`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Rules {
+    pub writer_counts: bool,
+    pub writer_lists_after: bool,
+    pub writer_keeps_recovery: bool,
+    pub writer_prefixes: bool,
+    pub pass_prefixes: bool,
     pub head_swap: bool,
     pub swaps_in_place: bool,
     pub epoch_keys: bool,
@@ -110,6 +126,11 @@ pub struct Rules {
 
 impl Rules {
     pub const ALL: Self = Self {
+        writer_counts: true,
+        writer_lists_after: true,
+        writer_keeps_recovery: true,
+        writer_prefixes: true,
+        pass_prefixes: true,
         head_swap: true,
         swaps_in_place: true,
         epoch_keys: true,
@@ -148,9 +169,12 @@ impl Rules {
     };
 }
 
-/// The 29 step capability flags in `AllCan` of `Bucket.tla`.
+/// The 32 step capability flags in `AllCan` of `Bucket.tla`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct CanFlags {
+    pub transfer: bool,
+    pub writer_clean: bool,
+    pub writer_seen: bool,
     pub commit: bool,
     pub mint: bool,
     pub seg: bool,
@@ -184,6 +208,9 @@ pub struct CanFlags {
 
 impl CanFlags {
     pub const NONE: Self = Self {
+        transfer: false,
+        writer_clean: false,
+        writer_seen: false,
         commit: false,
         mint: false,
         seg: false,
@@ -298,6 +325,125 @@ impl BucketModel {
             delete_root: true,
             collect: true,
             overlap: true,
+            ..CanFlags::NONE
+        },
+        rules: Rules::ALL,
+    };
+
+    /// Matches `specs/bucket/BucketCleanup.cfg`.
+    pub const BUCKET_CLEANUP: Self = Self {
+        num_hosts: 1,
+        num_cells: 2,
+        root: 1,
+        segs: 2,
+        max_takes: 1,
+        max_commits: 2,
+        max_mints: 0,
+        max_passes: 0,
+        max_places: 0,
+        max_crashes: 0,
+        can: CanFlags {
+            commit: true,
+            version: true,
+            drop_version: true,
+            restore: true,
+            checkpoint: true,
+            writer_clean: true,
+            ..CanFlags::NONE
+        },
+        rules: Rules::ALL,
+    };
+
+    /// Matches `specs/bucket/BucketCleanupPass.cfg`.
+    pub const BUCKET_CLEANUP_PASS: Self = Self {
+        num_hosts: 1,
+        num_cells: 1,
+        root: 1,
+        segs: 2,
+        max_takes: 1,
+        max_commits: 2,
+        max_mints: 0,
+        max_passes: 1,
+        max_places: 0,
+        max_crashes: 0,
+        can: CanFlags {
+            commit: true,
+            version: true,
+            drop_version: true,
+            checkpoint: true,
+            collect: true,
+            writer_clean: true,
+            ..CanFlags::NONE
+        },
+        rules: Rules::ALL,
+    };
+
+    /// Matches `specs/bucket/BucketCleanupRelocate.cfg`.
+    pub const BUCKET_CLEANUP_RELOCATE: Self = Self {
+        num_hosts: 1,
+        num_cells: 1,
+        root: 1,
+        segs: 2,
+        max_takes: 1,
+        max_commits: 2,
+        max_mints: 1,
+        max_passes: 1,
+        max_places: 0,
+        max_crashes: 0,
+        can: CanFlags {
+            mint: true,
+            seg: true,
+            own: true,
+            free: true,
+            relocate: true,
+            checkpoint: true,
+            collect: true,
+            writer_clean: true,
+            ..CanFlags::NONE
+        },
+        rules: Rules::ALL,
+    };
+
+    /// Matches `specs/bucket/BucketCleanupTakeover.cfg`.
+    pub const BUCKET_CLEANUP_TAKEOVER: Self = Self {
+        num_hosts: 2,
+        num_cells: 1,
+        root: 1,
+        segs: 2,
+        max_takes: 2,
+        max_commits: 2,
+        max_mints: 0,
+        max_passes: 0,
+        max_places: 0,
+        max_crashes: 0,
+        can: CanFlags {
+            commit: true,
+            checkpoint: true,
+            late_states: true,
+            writer_clean: true,
+            ..CanFlags::NONE
+        },
+        rules: Rules::ALL,
+    };
+
+    /// Matches `specs/bucket/BucketCleanupTakeoverVer.cfg`.
+    pub const BUCKET_CLEANUP_TAKEOVER_VER: Self = Self {
+        num_hosts: 2,
+        num_cells: 1,
+        root: 1,
+        segs: 2,
+        max_takes: 2,
+        max_commits: 1,
+        max_mints: 0,
+        max_passes: 0,
+        max_places: 0,
+        max_crashes: 0,
+        can: CanFlags {
+            version: true,
+            drop_version: true,
+            checkpoint: true,
+            late_states: true,
+            writer_clean: true,
             ..CanFlags::NONE
         },
         rules: Rules::ALL,
@@ -1596,6 +1742,16 @@ pub struct CommitInfo {
     pub dropped: bool,
 }
 
+/// Pending writer inline cleanup (`clean.pend` in `Bucket.tla`).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CleanPend {
+    pub b: u8,
+    pub e: u8,
+    pub sn: u8,
+    pub d: SortedSet<ObjKey>,
+    pub kept: bool,
+}
+
 /// Host-dependent portion of [`State`], canonicalized over `SYMMETRY HostPerms`.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct HostPart {
@@ -1610,6 +1766,7 @@ pub struct HostPart {
     pub makers: SortedSet<(u8, Maker)>,
     pub doomed: SortedSet<Maker>,
     pub gc: Box<[GcPass]>,
+    pub clean_pre: SortedMap<(u8, u8), SortedSet<Ref>>,
 }
 
 impl HostPart {
@@ -1642,6 +1799,12 @@ impl HostPart {
             SortedSet::from_vec(self.makers.iter().map(|&(b, m)| (b, m.permute(perm))).collect());
         let doomed = SortedSet::from_vec(self.doomed.iter().map(|&m| m.permute(perm)).collect());
         let gc: Vec<GcPass> = self.gc.iter().map(|g| g.permute(perm)).collect();
+        let clean_pre = SortedMap::from_entries(
+            self.clean_pre
+                .iter()
+                .map(|((h, b), rs)| ((perm[*h as usize], *b), rs.clone()))
+                .collect(),
+        );
         Self {
             ses,
             wal,
@@ -1654,6 +1817,7 @@ impl HostPart {
             makers,
             doomed,
             gc: gc.into_boxed_slice(),
+            clean_pre,
         }
     }
 }
@@ -1662,6 +1826,7 @@ impl HostPart {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct State {
     pub host: HostPart,
+    pub clean_pend: Option<Box<CleanPend>>,
     pub seg: SortedMap<(u8, u8, u8), SegObj>,
     pub own: SortedSet<OwnExt>,
     pub ckpt: SortedMap<(u8, u8, u8), CellState>,
@@ -1778,6 +1943,9 @@ pub enum Action {
     GcRecover(u8),
     GcRelist(u8),
     GcFinish(u8),
+    WriterPreList { h: u8, b: u8 },
+    WriterCleanPlan { h: u8, b: u8 },
+    WriterCleanApply,
 }
 
 // -----------------------------------------------------------------------------
@@ -2682,6 +2850,145 @@ impl BucketModel {
         (SortedSet::from_vec(pts), lost)
     }
 
+    /// Evaluates `WriterCleanPlan(h, b)` and returns `(pend, used_pre)` when enabled.
+    fn writer_clean_plan(&self, state: &State, h: u8, b: u8) -> Option<(CleanPend, bool)> {
+        if !self.can.writer_clean || state.clean_pend.is_some() {
+            return None;
+        }
+        let s = state.ses(h, b)?;
+        if s.pc != SessionPc::Ready || s.lazy {
+            return None;
+        }
+        let uncounted = !self.rules.writer_counts && s.sput.is_some();
+        let counted = s.sput.is_none() && s.sn > 0;
+        let st = if uncounted {
+            StateObj {
+                e: s.epoch,
+                n: s.sput.expect("uncounted implies sput").n,
+                end: s.end,
+                runs: s.runs,
+                ckpt: s.hckpt,
+                vers: s.vers.clone(),
+                dropped: s.dropped,
+            }
+        } else if counted {
+            let sts = state.states_for_cell(b);
+            newest_in(&sts, s.epoch).cloned()?
+        } else {
+            return None;
+        };
+
+        let mut chain = st.runs;
+        while chain.len < st.end {
+            chain.push(s.epoch);
+        }
+        let mut v_touched = SortedSet::new();
+        v_touched.insert(ObjKey::State { cell: b, epoch: st.e, n: st.n });
+        let v = CellViewData {
+            opened: s.epoch,
+            st: Some(st.clone()),
+            base: st.end,
+            end: st.end,
+            chain,
+            ckpt: st.ckpt,
+            vers: st.vers.clone(),
+            touched: v_touched,
+        };
+        let cur = self.recover_view(state, b, s.origin, &v);
+        if !cur.ok {
+            return None;
+        }
+
+        let pre_opt =
+            if !self.rules.writer_lists_after { state.host.clean_pre.get(&(h, b)) } else { None };
+        let used_pre = pre_opt.is_some();
+        let listed_refs = match pre_opt {
+            Some(rs) => rs.clone(),
+            None => Self::refs_under(state, b),
+        };
+
+        let mut orig_ats: SmallVec<[u8; 8]> = SmallVec::new();
+        for ver in &st.vers {
+            if !orig_ats.contains(&ver.at) {
+                orig_ats.push(ver.at);
+            }
+        }
+        for r in listed_refs.iter() {
+            if !orig_ats.contains(&r.at) {
+                orig_ats.push(r.at);
+            }
+        }
+
+        let mut origs: SmallVec<[FollowResult; 4]> = SmallVec::new();
+        for &at in &orig_ats {
+            let r = self.state_at(state, b, at);
+            if !r.ok {
+                return None;
+            }
+            origs.push(r);
+        }
+
+        let orig_touched = if self.rules.writer_keeps_recovery {
+            let mut tv = Vec::new();
+            for r in &origs {
+                tv.extend_from_slice(r.touched.as_slice());
+            }
+            SortedSet::from_vec(tv)
+        } else {
+            SortedSet::new()
+        };
+        let kept = orig_touched.iter().any(|k| !cur.touched.contains(k));
+        let mut touched = cur.touched;
+        touched.extend_from_slice(orig_touched.as_slice());
+
+        let mut named_vec = Vec::new();
+        let mut push_ext = |ext: &ExtMap| {
+            for &(x, loc) in ext.as_slice() {
+                match loc {
+                    Loc::Seg { cell, seg, ke } => {
+                        named_vec.push(ObjKey::Seg { cell, seg, ke });
+                    }
+                    Loc::Own { cell, epoch, seg } => {
+                        named_vec.push(ObjKey::Own { cell, epoch, seg, ext: x });
+                    }
+                }
+            }
+        };
+        push_ext(&cur.st.ext);
+        for r in &origs {
+            push_ext(&r.st.ext);
+        }
+        let named = SortedSet::from_vec(named_vec);
+
+        let ahead = |q: u8, e: u8| e >= s.epoch && q >= st.end;
+        let ckpt_ahead = |q: u8, e: u8| e >= s.epoch && st.ckpt.is_none_or(|ck| ck < (q, e));
+        let state_ahead = |e: u8, n: u8| e > s.epoch || (e == s.epoch && n >= st.n);
+
+        let listing = self.listing(state, b);
+        let mut doomed = Vec::new();
+        for &k in listing.iter() {
+            let is_doomed = match k {
+                ObjKey::Ckpt { seg, ke, .. } => !touched.contains(&k) && !ckpt_ahead(seg, ke),
+                ObjKey::Seg { seg, ke, .. } => {
+                    !ahead(seg, ke) && !touched.contains(&k) && !named.contains(&k)
+                }
+                ObjKey::Own { epoch, seg, .. } => !named.contains(&k) && !ahead(seg, epoch),
+                ObjKey::State { epoch, n, .. } => !touched.contains(&k) && !state_ahead(epoch, n),
+                ObjKey::Head { .. } => false,
+            };
+            if is_doomed {
+                doomed.push(k);
+            }
+        }
+        if doomed.is_empty() {
+            return None;
+        }
+        Some((
+            CleanPend { b, e: s.epoch, sn: st.n, d: SortedSet::from_vec(doomed), kept },
+            used_pre,
+        ))
+    }
+
     /// Checks the action property `NamedEpochsStay` on a transition `last -> next`.
     fn named_epochs_stay_step(&self, last: &State, next: &State) -> bool {
         for b in 1..=self.num_cells {
@@ -3254,7 +3561,9 @@ impl Model for BucketModel {
                 makers,
                 doomed: SortedSet::new(),
                 gc: Box::new([]),
+                clean_pre: SortedMap::new(),
             },
+            clean_pend: None,
             seg: SortedMap::new(),
             own: SortedSet::new(),
             ckpt: SortedMap::new(),
@@ -3528,6 +3837,21 @@ impl Model for BucketModel {
                                     actions.push(Action::DropVersion { h, b, v });
                                 }
                             }
+                            // WriterPreList / WriterCleanPlan
+                            if self.can.writer_clean {
+                                if !self.rules.writer_lists_after
+                                    && state.host.clean_pre.get(&(h, b)).is_none()
+                                {
+                                    actions.push(Action::WriterPreList { h, b });
+                                }
+                                if state.clean_pend.is_none()
+                                    && !s.lazy
+                                    && ((!self.rules.writer_counts && s.sput.is_some())
+                                        || (s.sput.is_none() && s.sn > 0))
+                                {
+                                    actions.push(Action::WriterCleanPlan { h, b });
+                                }
+                            }
                         }
                         SessionPc::Stopped => {}
                     }
@@ -3655,9 +3979,23 @@ impl Model for BucketModel {
                 GcPc::Finish => actions.push(Action::GcFinish(idx)),
             }
         }
+
+        // ---- WriterCleanNext (apply) ----
+        if self.can.writer_clean && state.clean_pend.is_some() {
+            actions.push(Action::WriterCleanApply);
+        }
     }
 
     fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
+        if let Action::WriterCleanPlan { h, b } = action {
+            let (pend, used_pre) = self.writer_clean_plan(last, h, b)?;
+            let mut next = last.clone();
+            next.clean_pend = Some(Box::new(pend));
+            if used_pre {
+                next.host.clean_pre.remove(&(h, b));
+            }
+            return Some(next);
+        }
         let mut next = last.clone();
         match action {
             Action::Claim { h, b } => {
@@ -4145,6 +4483,9 @@ impl Model for BucketModel {
                 let s = last.ses(h, b).expect("StateCount requires session");
                 if !self.counts(last, s, b) {
                     next.stop_ses(h, b);
+                    if self.can.writer_seen {
+                        next.seen |= SEEN_WRITER_COUNT_REFUSED;
+                    }
                 } else {
                     let drops = s.sput.expect("StateCount requires sput").drops;
                     let mut s2 = s.clone();
@@ -4345,6 +4686,9 @@ impl Model for BucketModel {
                     next.host.doomed.insert(q.o);
                     if q.lg > 0 {
                         next.seen |= SEEN_LOCAL_FORK_FAILED;
+                    }
+                    if self.can.writer_seen {
+                        next.seen |= SEEN_RESTORE_REFUSED;
                     }
                 }
             }
@@ -4645,6 +4989,57 @@ impl Model for BucketModel {
                 }
                 next.host.gc[idx] = GcPass::idle_for(c);
             }
+            Action::WriterPreList { h, b } => {
+                next.host.clean_pre.insert((h, b), Self::refs_under(last, b));
+            }
+            Action::WriterCleanPlan { .. } => {
+                unreachable!("WriterCleanPlan handled above")
+            }
+            Action::WriterCleanApply => {
+                let w = last.clean_pend.as_deref().expect("WriterCleanApply requires clean_pend");
+                let b = w.b;
+                let d = &w.d;
+                next.seg
+                    .retain(|&(c, s, e), _| !d.contains(&ObjKey::Seg { cell: c, seg: s, ke: e }));
+                next.own.retain(|o| {
+                    !d.contains(&ObjKey::Own { cell: o.b, epoch: o.e, seg: o.s, ext: o.x })
+                });
+                next.ckpt
+                    .retain(|&(c, s, e), _| !d.contains(&ObjKey::Ckpt { cell: c, seg: s, ke: e }));
+                next.states.retain(|(c, st)| {
+                    !d.contains(&ObjKey::State { cell: *c, epoch: st.e, n: st.n })
+                });
+                next.clean_pend = None;
+                if self.can.writer_seen {
+                    let late = last.head(b).is_some_and(|r| r.epoch > w.e);
+                    let overlap = last.host.gc.iter().any(|g| g.pc == GcPc::Finish && g.cell == b);
+                    let dropped = last.commits.iter().any(|c| c.dropped && c.cell == b);
+                    let fork_win = dropped
+                        && (1..=self.num_cells).any(|c| {
+                            self.live_rec(last, c)
+                                && last
+                                    .head(c)
+                                    .and_then(|r| r.origin)
+                                    .is_some_and(|(op, _)| op == b)
+                        });
+                    let drop_win = dropped && (last.seen & SEEN_RESTORE_REFUSED) != 0;
+                    if late {
+                        next.seen |= SEEN_WRITER_LATE_DELETE;
+                    }
+                    if overlap {
+                        next.seen |= SEEN_WRITER_OVERLAP_DELETE;
+                    }
+                    if fork_win {
+                        next.seen |= SEEN_WRITER_FORK_WIN;
+                    }
+                    if drop_win {
+                        next.seen |= SEEN_WRITER_DROP_WIN;
+                    }
+                    if w.kept {
+                        next.seen |= SEEN_WRITER_KEPT_RECOVERY;
+                    }
+                }
+            }
         }
 
         if !next.named_epochs_stay_violated && !self.named_epochs_stay_step(last, &next) {
@@ -4682,18 +5077,281 @@ impl Model for BucketModel {
 }
 
 // -----------------------------------------------------------------------------
-// Verification entry points: `run_fast` and `run_deep`.
+// Paged-listing handoff projection (`HandoffSpec` in `specs/bucket/Bucket.tla`).
 
-/// Runs fast regression checks: the 14 smaller intact `specs/bucket/Bucket*.cfg`
-/// models, all 39 `specs/bucket/mutations/No*.cfg` rule-removal mutations, and
-/// all 20 `specs/bucket/mutations/Reaches*.cfg` reachability witnesses.
-pub fn run_fast(threads: usize) {
-    // 14 smaller intact configs.
+const HANDOFF_KEY_EXTENT: u8 = 1 << 0;
+const HANDOFF_KEY_CHECKPOINT: u8 = 1 << 1;
+const HANDOFF_KEY_DEAD: u8 = 1 << 2;
+const HANDOFF_CUT_KEYS: u8 = HANDOFF_KEY_EXTENT | HANDOFF_KEY_CHECKPOINT;
+const HANDOFF_ALL_KEYS: u8 = HANDOFF_CUT_KEYS | HANDOFF_KEY_DEAD;
+
+const DELETER_WRITER: usize = 0;
+const DELETER_PASS: usize = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum HandoffHolder {
+    Idle,
+    Checking,
+    Refused,
+    Fork,
+    Source,
+    Both,
+    Target,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct HandoffState {
+    pub take: u8,
+    pub frozen: bool,
+    pub put: bool,
+    pub counted: bool,
+    pub holder: HandoffHolder,
+    pub stage: [u8; 2],
+    pub seen: [bool; 2],
+    pub plan: [u8; 2],
+    pub remaining: u8,
+    pub late: bool,
+    pub crossed: bool,
+}
+
+impl HandoffState {
+    #[inline]
+    pub const fn dropped_cut(&self) -> bool {
+        if self.take == 2 { self.frozen } else { self.put }
+    }
+
+    /// `CutRecoverable` from `Bucket.tla`.
+    pub const fn cut_recoverable(&self) -> bool {
+        let needed = (self.take != 1 && !self.dropped_cut())
+            || matches!(
+                self.holder,
+                HandoffHolder::Fork
+                    | HandoffHolder::Source
+                    | HandoffHolder::Both
+                    | HandoffHolder::Target
+            );
+        !needed || (self.remaining & HANDOFF_CUT_KEYS) == HANDOFF_CUT_KEYS
+    }
+
+    /// Negation of `NoPagedTransfer` from `Bucket.tla` (`ReachesPagedTransfer`).
+    pub const fn paged_transfer_reached(&self) -> bool {
+        self.crossed
+            && matches!(self.holder, HandoffHolder::Target)
+            && self.remaining == HANDOFF_CUT_KEYS
+            && self.stage[DELETER_WRITER] == 5
+            && self.stage[DELETER_PASS] == 5
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum HandoffAction {
+    PublishPut,
+    PublishCount,
+    PublishTakeStart,
+    PublishTakeFinish,
+    HolderStep,
+    List(usize),
+    Decide(usize),
+    Delete(usize),
+}
+
+/// Configuration for `HandoffSpec` in `specs/bucket/Bucket.tla`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct HandoffModel {
+    pub transfer: bool,
+    pub rules: Rules,
+}
+
+impl HandoffModel {
+    /// Matches `specs/bucket/BucketHandoff.cfg`.
+    pub const BUCKET_HANDOFF: Self = Self { transfer: true, rules: Rules::ALL };
+
+    #[inline]
+    const fn flat_scan(&self, d: usize) -> bool {
+        if d == DELETER_WRITER { !self.rules.writer_prefixes } else { !self.rules.pass_prefixes }
+    }
+}
+
+impl Model for HandoffModel {
+    type State = HandoffState;
+    type Action = HandoffAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![HandoffState {
+            take: 0,
+            frozen: false,
+            put: false,
+            counted: false,
+            holder: if self.transfer { HandoffHolder::Source } else { HandoffHolder::Idle },
+            stage: [0, 0],
+            seen: [false, false],
+            plan: [0, 0],
+            remaining: HANDOFF_ALL_KEYS,
+            late: false,
+            crossed: false,
+        }]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        // HandoffPublish
+        if !s.put {
+            actions.push(HandoffAction::PublishPut);
+        }
+        if s.put && !s.counted && (s.take == 0 || !self.rules.writer_counts) {
+            actions.push(HandoffAction::PublishCount);
+        }
+        if s.take == 0 {
+            actions.push(HandoffAction::PublishTakeStart);
+        } else if s.take == 1 {
+            actions.push(HandoffAction::PublishTakeFinish);
+        }
+
+        // HandoffHolder
+        let holder_enabled = match s.holder {
+            HandoffHolder::Idle | HandoffHolder::Source | HandoffHolder::Both => true,
+            HandoffHolder::Checking => s.take != 1,
+            HandoffHolder::Refused | HandoffHolder::Fork | HandoffHolder::Target => false,
+        };
+        if holder_enabled {
+            actions.push(HandoffAction::HolderStep);
+        }
+
+        // HandoffList / HandoffDecide / HandoffDelete
+        for d in [DELETER_WRITER, DELETER_PASS] {
+            match s.stage[d] {
+                0 => {
+                    let ready = if d == DELETER_WRITER {
+                        s.counted || !self.rules.writer_lists_after
+                    } else {
+                        s.take != 1 && s.dropped_cut()
+                    };
+                    if ready {
+                        actions.push(HandoffAction::List(d));
+                    }
+                }
+                1 | 2 => actions.push(HandoffAction::List(d)),
+                3 => {
+                    if d == DELETER_PASS || s.counted {
+                        actions.push(HandoffAction::Decide(d));
+                    }
+                }
+                4 => actions.push(HandoffAction::Delete(d)),
+                _ => {}
+            }
+        }
+    }
+
+    fn next_state(&self, s: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = *s;
+        match action {
+            HandoffAction::PublishPut => {
+                next.put = true;
+            }
+            HandoffAction::PublishCount => {
+                next.counted = true;
+            }
+            HandoffAction::PublishTakeStart => {
+                next.take = 1;
+            }
+            HandoffAction::PublishTakeFinish => {
+                next.take = 2;
+                next.frozen = s.put;
+            }
+            HandoffAction::HolderStep => match s.holder {
+                HandoffHolder::Idle => {
+                    next.holder = HandoffHolder::Checking;
+                }
+                HandoffHolder::Checking => {
+                    next.holder =
+                        if s.dropped_cut() { HandoffHolder::Refused } else { HandoffHolder::Fork };
+                }
+                HandoffHolder::Source => {
+                    next.holder = HandoffHolder::Both;
+                    next.crossed = s.stage[DELETER_WRITER] == 2 && s.stage[DELETER_PASS] == 2;
+                }
+                HandoffHolder::Both => {
+                    next.holder = HandoffHolder::Target;
+                    next.crossed =
+                        s.crossed && s.stage[DELETER_WRITER] == 2 && s.stage[DELETER_PASS] == 2;
+                }
+                HandoffHolder::Refused | HandoffHolder::Fork | HandoffHolder::Target => {
+                    unreachable!("HolderStep disabled for terminal holder state")
+                }
+            },
+            HandoffAction::List(d) => match s.stage[d] {
+                0 => {
+                    next.stage[d] = 1;
+                }
+                1 => {
+                    next.stage[d] = 2;
+                    next.seen[d] = if self.flat_scan(d) {
+                        matches!(
+                            s.holder,
+                            HandoffHolder::Checking
+                                | HandoffHolder::Fork
+                                | HandoffHolder::Both
+                                | HandoffHolder::Target
+                        )
+                    } else {
+                        !matches!(s.holder, HandoffHolder::Idle | HandoffHolder::Refused)
+                    };
+                }
+                2 => {
+                    next.stage[d] = 3;
+                    next.seen[d] = s.seen[d]
+                        || (self.flat_scan(d)
+                            && matches!(s.holder, HandoffHolder::Source | HandoffHolder::Both));
+                }
+                _ => unreachable!("List disabled for stage >= 3"),
+            },
+            HandoffAction::Decide(d) => {
+                let keep = if !s.seen[d] {
+                    0
+                } else if d == DELETER_PASS || self.rules.writer_keeps_recovery {
+                    HANDOFF_CUT_KEYS
+                } else {
+                    HANDOFF_KEY_EXTENT
+                };
+                next.stage[d] = 4;
+                next.plan[d] = HANDOFF_ALL_KEYS & !keep;
+            }
+            HandoffAction::Delete(d) => {
+                next.stage[d] = 5;
+                next.remaining = s.remaining & !s.plan[d];
+                next.late = s.late || (d == DELETER_WRITER && s.take == 2);
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::always("CutRecoverable", |_, s: &HandoffState| s.cut_recoverable())]
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Verification entry point: `run_all`.
+
+/// Runs all 31 intact `Bucket*` models (30 `Spec` configs + `HandoffSpec`'s
+/// `BucketHandoff`), all 44 `No*` rule-removal mutations, and all 27 `Reaches*`
+/// reachability witnesses.
+pub fn run_all(threads: usize) {
+    // All 30 intact `Spec` configs + `HandoffSpec`'s `BucketHandoff`.
     for model in [
         BucketModel::BUCKET,
         BucketModel::BUCKET_CELLS,
         BucketModel::BUCKET_CELLS_VERSIONS,
+        BucketModel::BUCKET_CLEANUP,
+        BucketModel::BUCKET_CLEANUP_PASS,
+        BucketModel::BUCKET_CLEANUP_RELOCATE,
+        BucketModel::BUCKET_CLEANUP_TAKEOVER,
+        BucketModel::BUCKET_CLEANUP_TAKEOVER_VER,
+        BucketModel::BUCKET_COMPACTION,
         BucketModel::BUCKET_INHERIT,
+        BucketModel::BUCKET_LATE_STATES,
+        BucketModel::BUCKET_LAZY_OPEN,
+        BucketModel::BUCKET_LAZY_OPEN_LATE,
+        BucketModel::BUCKET_LAZY_OPEN_RACE,
         BucketModel::BUCKET_LOCAL_FORK,
         BucketModel::BUCKET_LOCAL_FORK_CRASH,
         BucketModel::BUCKET_LOCAL_MAKE,
@@ -4701,15 +5359,22 @@ pub fn run_fast(threads: usize) {
         BucketModel::BUCKET_OWN,
         BucketModel::BUCKET_PLACEMENTS,
         BucketModel::BUCKET_REFS_FORKS,
+        BucketModel::BUCKET_RELOCATIONS_FORKS,
         BucketModel::BUCKET_REMOVALS,
+        BucketModel::BUCKET_SPANS,
+        BucketModel::BUCKET_SPANS_COLLECT,
+        BucketModel::BUCKET_TAKEOVERS,
+        BucketModel::BUCKET_UNRECORDED,
         BucketModel::BUCKET_VERSIONS,
+        BucketModel::BUCKET_VERSIONS_TAKEOVERS,
         BucketModel::BUCKET_WAL,
     ] {
         check_intact_sym(model, threads);
     }
+    check_intact(HandoffModel::BUCKET_HANDOFF, threads);
 
-    // All 39 rule-removal mutations (`specs/bucket/mutations/No*.cfg`), matching
-    // each `.cfg`'s exact constants, `Can`, `Rules`, and expected invariant.
+    // All 42 `Spec` rule-removal mutations (`specs/bucket/mutations/No*.cfg`),
+    // matching each `.cfg`'s exact constants, `Can`, `Rules`, and expected invariant.
     let mutations: &[(&str, BucketModel, &'static str, fn(&BucketModel, &State) -> bool)] = &[
         (
             "bucket/NoAcksBetweenCommits",
@@ -5899,13 +6564,110 @@ pub fn run_fast(threads: usize) {
             "NoErrors",
             |_, s| s.no_errors(),
         ),
+        (
+            "bucket/NoWriterCounts",
+            BucketModel {
+                num_hosts: 2,
+                num_cells: 1,
+                root: 1,
+                segs: 2,
+                max_takes: 2,
+                max_commits: 2,
+                max_mints: 0,
+                max_passes: 0,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    version: true,
+                    drop_version: true,
+                    checkpoint: true,
+                    late_states: true,
+                    writer_clean: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules { writer_counts: false, makings_kept: false, ..Rules::ALL },
+            },
+            "NothingNeededGone",
+            |m, s| s.nothing_needed_gone(m),
+        ),
+        (
+            "bucket/NoWriterKeepsRecovery",
+            BucketModel {
+                num_hosts: 1,
+                num_cells: 2,
+                root: 1,
+                segs: 2,
+                max_takes: 1,
+                max_commits: 2,
+                max_mints: 0,
+                max_passes: 0,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    version: true,
+                    drop_version: true,
+                    restore: true,
+                    checkpoint: true,
+                    writer_clean: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules { writer_keeps_recovery: false, makings_kept: false, ..Rules::ALL },
+            },
+            "NothingNeededGone",
+            |m, s| s.nothing_needed_gone(m),
+        ),
+        (
+            "bucket/NoWriterListsAfter",
+            BucketModel {
+                num_hosts: 1,
+                num_cells: 2,
+                root: 1,
+                segs: 2,
+                max_takes: 1,
+                max_commits: 2,
+                max_mints: 0,
+                max_passes: 0,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    version: true,
+                    drop_version: true,
+                    restore: true,
+                    checkpoint: true,
+                    writer_clean: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules { writer_lists_after: false, makings_kept: false, ..Rules::ALL },
+            },
+            "NothingNeededGone",
+            |m, s| s.nothing_needed_gone(m),
+        ),
     ];
 
     for &(label, model, expected_invariant, invariant) in mutations {
         check_mutation_sym(label, model, expected_invariant, invariant, threads);
     }
 
-    // All 20 reachability witnesses (`specs/bucket/mutations/Reaches*.cfg`).
+    // The 2 `HandoffSpec` rule-removal mutations (`NoPassPrefixes`, `NoWriterPrefixes`).
+    check_mutation(
+        "bucket/NoPassPrefixes",
+        HandoffModel { transfer: true, rules: Rules { pass_prefixes: false, ..Rules::ALL } },
+        "CutRecoverable",
+        |_, s| s.cut_recoverable(),
+        threads,
+    );
+    check_mutation(
+        "bucket/NoWriterPrefixes",
+        HandoffModel { transfer: true, rules: Rules { writer_prefixes: false, ..Rules::ALL } },
+        "CutRecoverable",
+        |_, s| s.cut_recoverable(),
+        threads,
+    );
+
+    // All 26 `Spec` reachability witnesses (`specs/bucket/mutations/Reaches*.cfg`).
     let reaches: &[(&str, BucketModel, &'static str, fn(&BucketModel, &State) -> bool)] = &[
         (
             "bucket/ReachesAckOpened",
@@ -6308,32 +7070,180 @@ pub fn run_fast(threads: usize) {
             "ReachesUploadBeforeState",
             |_, s| (s.seen & SEEN_UPLOAD_BEFORE_STATE) != 0,
         ),
+        (
+            "bucket/ReachesDropWin",
+            BucketModel {
+                num_hosts: 1,
+                num_cells: 2,
+                root: 1,
+                segs: 2,
+                max_takes: 1,
+                max_commits: 2,
+                max_mints: 0,
+                max_passes: 0,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    version: true,
+                    drop_version: true,
+                    restore: true,
+                    checkpoint: true,
+                    writer_clean: true,
+                    writer_seen: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules::ALL,
+            },
+            "ReachesDropWin",
+            |_, s| (s.seen & SEEN_WRITER_DROP_WIN) != 0,
+        ),
+        (
+            "bucket/ReachesLateDelete",
+            BucketModel {
+                num_hosts: 2,
+                num_cells: 1,
+                root: 1,
+                segs: 2,
+                max_takes: 2,
+                max_commits: 2,
+                max_mints: 0,
+                max_passes: 0,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    checkpoint: true,
+                    writer_clean: true,
+                    writer_seen: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules::ALL,
+            },
+            "ReachesLateDelete",
+            |_, s| (s.seen & SEEN_WRITER_LATE_DELETE) != 0,
+        ),
+        (
+            "bucket/ReachesOverlapDelete",
+            BucketModel {
+                num_hosts: 1,
+                num_cells: 1,
+                root: 1,
+                segs: 2,
+                max_takes: 1,
+                max_commits: 2,
+                max_mints: 0,
+                max_passes: 1,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    checkpoint: true,
+                    collect: true,
+                    writer_clean: true,
+                    writer_seen: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules::ALL,
+            },
+            "ReachesOverlapDelete",
+            |_, s| (s.seen & SEEN_WRITER_OVERLAP_DELETE) != 0,
+        ),
+        (
+            "bucket/ReachesWriterCounts",
+            BucketModel {
+                num_hosts: 2,
+                num_cells: 1,
+                root: 1,
+                segs: 2,
+                max_takes: 2,
+                max_commits: 1,
+                max_mints: 0,
+                max_passes: 0,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    version: true,
+                    checkpoint: true,
+                    late_states: true,
+                    writer_clean: true,
+                    writer_seen: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules::ALL,
+            },
+            "ReachesWriterCounts",
+            |_, s| (s.seen & SEEN_WRITER_COUNT_REFUSED) != 0,
+        ),
+        (
+            "bucket/ReachesWriterKeepsRecovery",
+            BucketModel {
+                num_hosts: 1,
+                num_cells: 2,
+                root: 1,
+                segs: 2,
+                max_takes: 1,
+                max_commits: 2,
+                max_mints: 0,
+                max_passes: 0,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    version: true,
+                    drop_version: true,
+                    restore: true,
+                    checkpoint: true,
+                    writer_clean: true,
+                    writer_seen: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules::ALL,
+            },
+            "ReachesWriterKeepsRecovery",
+            |_, s| (s.seen & SEEN_WRITER_KEPT_RECOVERY) != 0,
+        ),
+        (
+            "bucket/ReachesWriterListsAfter",
+            BucketModel {
+                num_hosts: 1,
+                num_cells: 2,
+                root: 1,
+                segs: 2,
+                max_takes: 1,
+                max_commits: 2,
+                max_mints: 0,
+                max_passes: 0,
+                max_places: 0,
+                max_crashes: 0,
+                can: CanFlags {
+                    commit: true,
+                    version: true,
+                    drop_version: true,
+                    restore: true,
+                    checkpoint: true,
+                    writer_clean: true,
+                    writer_seen: true,
+                    ..CanFlags::NONE
+                },
+                rules: Rules::ALL,
+            },
+            "ReachesWriterListsAfter",
+            |_, s| (s.seen & SEEN_WRITER_FORK_WIN) != 0,
+        ),
     ];
 
     for &(label, model, witness_name, witness) in reaches {
         check_reaches_sym(label, model, witness_name, witness, threads);
     }
-}
 
-/// Runs the 11 larger multi-million-state intact `specs/bucket/Bucket*.cfg`
-/// models (`BucketCompaction`, `BucketLateStates`, `BucketLazyOpen`,
-/// `BucketLazyOpenLate`, `BucketLazyOpenRace`, `BucketRelocationsForks`,
-/// `BucketSpans`, `BucketSpansCollect`, `BucketTakeovers`, `BucketUnrecorded`,
-/// and `BucketVersionsTakeovers`).
-pub fn run_deep(threads: usize) {
-    for model in [
-        BucketModel::BUCKET_COMPACTION,
-        BucketModel::BUCKET_LATE_STATES,
-        BucketModel::BUCKET_LAZY_OPEN,
-        BucketModel::BUCKET_LAZY_OPEN_LATE,
-        BucketModel::BUCKET_LAZY_OPEN_RACE,
-        BucketModel::BUCKET_RELOCATIONS_FORKS,
-        BucketModel::BUCKET_SPANS,
-        BucketModel::BUCKET_SPANS_COLLECT,
-        BucketModel::BUCKET_TAKEOVERS,
-        BucketModel::BUCKET_UNRECORDED,
-        BucketModel::BUCKET_VERSIONS_TAKEOVERS,
-    ] {
-        check_intact_sym(model, threads);
-    }
+    // The `HandoffSpec` reachability witness (`ReachesPagedTransfer`).
+    check_reaches(
+        "bucket/ReachesPagedTransfer",
+        HandoffModel::BUCKET_HANDOFF,
+        "ReachesPagedTransfer",
+        |_, s| s.paged_transfer_reached(),
+        threads,
+    );
 }

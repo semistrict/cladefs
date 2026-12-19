@@ -176,10 +176,7 @@ impl BucketsModel {
         invariants: InvariantSet::Standard,
     };
 
-    /// Fast intact regression variant of `Buckets.cfg` with `max_passes = 1`.
-    pub const SMALL: Self = Self { max_passes: 1, ..Self::DEFAULT };
-
-    /// Matches `specs/buckets/BucketsDead.cfg`.
+    /// Matches `BucketsDead.cfg`.
     pub const DEAD: Self = Self {
         num_children: 1,
         num_versions: 1,
@@ -2186,21 +2183,23 @@ pub fn check_live_config(label: &str, model: BucketsModel, threads: usize) {
     }
 }
 
-/// Runs fast regression checks:
-/// - Intact configs: `BucketsDead.cfg`, `BucketsLate.cfg`, `BucketsLive.cfg`
-///   (invariants + `MirrorsEnd`), `BucketsLiveVersions.cfg` (invariants +
-///   `MirrorsEnd`), and `BucketsModel::SMALL` (1-pass `Buckets.cfg`).
-/// - All 19 `specs/buckets/mutations/No*.cfg` rule-removal mutations.
-/// - All 5 `specs/buckets/mutations/Reaches*.cfg` reachability witnesses.
-pub fn run_fast(threads: usize) {
-    // Fast intact configs.
-    check_intact_sym(BucketsModel::SMALL, threads);
+/// Runs all 7 intact configs (`Buckets`, `BucketsThree`, `BucketsVersions`,
+/// `BucketsDead`, `BucketsLate`, `BucketsLive` + `MirrorsEnd`, `BucketsLiveVersions`
+/// + `MirrorsEnd`), all 19 `No*` rule-removal mutations, and all 5 `Reaches*`
+/// reachability witnesses.
+pub fn run_all(threads: usize) {
+    let (u_default, _) = check_intact_sym(BucketsModel::DEFAULT, threads);
+    assert_eq!(u_default, 21_470_845);
+    let (u_three, _) = check_intact_sym(BucketsModel::THREE, threads);
+    assert_eq!(u_three, 16_418_861);
+    let (u_versions, _) = check_intact_sym(BucketsModel::VERSIONS, threads);
+    assert_eq!(u_versions, 163_163_129);
     check_intact(BucketsModel::DEAD, threads);
     check_intact_sym(BucketsModel::LATE, threads);
     check_live_config("buckets/BucketsLive", BucketsModel::LIVE, threads);
     check_live_config("buckets/BucketsLiveVersions", BucketsModel::LIVE_VERSIONS, threads);
 
-    // All 19 rule-removal mutations (`specs/buckets/mutations/No*.cfg`).
+    // All 19 rule-removal mutations (`No*`).
     check_mutation_sym(
         "buckets/NoCopiesKeptWhileAlive",
         BucketsModel {
@@ -2449,13 +2448,4 @@ pub fn run_fast(threads: usize) {
         |m, s| s.reaches_shared_mirrors(m),
         threads,
     );
-}
-
-/// Runs the large exhaustive intact models matching `specs/buckets/Buckets.cfg`,
-/// `specs/buckets/BucketsThree.cfg`, and `specs/buckets/BucketsVersions.cfg`
-/// (~364M states in tlx).
-pub fn run_deep(threads: usize) {
-    check_intact_sym(BucketsModel::DEFAULT, threads);
-    check_intact_sym(BucketsModel::THREE, threads);
-    check_intact_sym(BucketsModel::VERSIONS, threads);
 }

@@ -690,7 +690,8 @@ impl Model for WalModel {
 
 pub fn run_all(threads: usize) {
     // Intact Wal.cfg
-    crate::check::check_intact(WalModel::DEFAULT, threads);
+    let (unique, _) = crate::check::check_intact(WalModel::DEFAULT, threads);
+    assert_eq!(unique, 1_686_885);
 
     // Mutations: specs/wal/mutations/No*.cfg
     let mutations: &[(&str, WalModel, &'static str, fn(&WalModel, &State) -> bool)] = &[

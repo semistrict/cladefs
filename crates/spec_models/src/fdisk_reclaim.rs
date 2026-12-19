@@ -443,7 +443,8 @@ pub fn run_all(threads: usize) {
         (Rule::WpUnpopulated, "LiveBytes", |_, s| s.live_bytes()),
     ];
     for &(rule, prop, pred) in mutations {
-        check_mutation(prop, FdiskReclaimModel { omit: Some(rule) }, prop, pred, threads);
+        let label = format!("fdisk-reclaim/No{rule:?}");
+        check_mutation(&label, FdiskReclaimModel { omit: Some(rule) }, prop, pred, threads);
     }
 
     // Reachability witnesses (negations of Never* invariants in the intact model).

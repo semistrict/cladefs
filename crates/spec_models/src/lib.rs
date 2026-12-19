@@ -14,6 +14,7 @@ pub mod check;
 pub mod dax_revocation;
 pub mod ephemeral;
 pub mod fdisk_reclaim;
+pub mod host_migration;
 pub mod liveness;
 pub mod part_slabs;
 pub mod placed_parts;
@@ -26,6 +27,7 @@ pub const ALL_SPECS: &[&str] = &[
     "placed-parts",
     "fdisk-reclaim",
     "promote",
+    "host-migration",
     "version-readers",
     "part-slabs",
     "dax-revocation",
@@ -36,33 +38,21 @@ pub const ALL_SPECS: &[&str] = &[
     "bucket",
 ];
 
-pub const DEEP_SPECS: &[&str] = &["part-slabs", "reader-pins", "ephemeral", "buckets", "bucket"];
-
 pub fn run_spec(name: &str, threads: usize) {
     match name {
         "placed-parts" => placed_parts::run_all(threads),
         "fdisk-reclaim" => fdisk_reclaim::run_all(threads),
         "promote" => promote::run_all(threads),
+        "host-migration" => host_migration::run_all(threads),
         "version-readers" => version_readers::run_all(threads),
         "part-slabs" => part_slabs::run_all(threads),
         "dax-revocation" => dax_revocation::run_all(threads),
         "wal" => wal::run_all(threads),
-        "reader-pins" => reader_pins::run_fast(threads),
-        "ephemeral" => ephemeral::run_fast(threads),
-        "buckets" => buckets::run_fast(threads),
-        "bucket" => bucket::run_fast(threads),
+        "reader-pins" => reader_pins::run_all(threads),
+        "ephemeral" => ephemeral::run_all(threads),
+        "buckets" => buckets::run_all(threads),
+        "bucket" => bucket::run_all(threads),
         other => panic!("unknown spec {other:?}; expected one of {ALL_SPECS:?}"),
-    }
-}
-
-pub fn run_deep_spec(name: &str, threads: usize) {
-    match name {
-        "part-slabs" => part_slabs::run_deep(threads),
-        "reader-pins" => reader_pins::run_deep(threads),
-        "ephemeral" => ephemeral::run_deep(threads),
-        "buckets" => buckets::run_deep(threads),
-        "bucket" => bucket::run_deep(threads),
-        other => panic!("spec {other:?} has no deep models; expected one of {DEEP_SPECS:?}"),
     }
 }
 

@@ -354,6 +354,39 @@ class TestWeakeningTest(GitRepoCase):
         self.git("commit", "-q", "-m", "no check\n\nWeakens-tests: TASK-12")
         self.assertEqual(self.git("log", "-1", "--format=%s"), "no check")
 
+    def test_stateright_spec_model_weakening_is_flagged(self):
+        model = (
+            "pub const DEFAULT: M = M { max_takes: 2 };\n"
+            "fn properties() {\n"
+            '    vec![Property::always("NoAckedLost", |_, _| true)];\n'
+            "}\n"
+            "fn run_all(t: usize) {\n"
+            '    check_mutation("bucket/NoFences", DEFAULT, "NoAckedLost", |_, _| true, t);\n'
+            "}\n"
+        )
+        self.write("crates/spec_models/src/bucket.rs", model)
+        self.base = self.commit("add stateright model")
+
+        self.edit("crates/spec_models/src/bucket.rs", "max_takes: 2", "max_takes: 1")
+        self.commit("lower bound")
+        self.assert_flags("spec-config-narrowed", "max_takes: 1")
+
+        self.write("crates/spec_models/src/bucket.rs", model)
+        self.base = self.commit("restore")
+        self.edit("crates/spec_models/src/bucket.rs",
+                  '    vec![Property::always("NoAckedLost", |_, _| true)];\n',
+                  "    vec![];\n")
+        self.commit("drop invariant")
+        self.assert_flags("invariant-removed", 'Property::always("NoAckedLost"')
+
+        self.write("crates/spec_models/src/bucket.rs", model)
+        self.base = self.commit("restore")
+        self.edit("crates/spec_models/src/bucket.rs",
+                  '    check_mutation("bucket/NoFences", DEFAULT, "NoAckedLost", |_, _| true, t);\n',
+                  "")
+        self.commit("drop mutation")
+        self.assert_flags("mutant-removed", 'check_mutation("bucket/NoFences"')
+
 
 if __name__ == "__main__":
     unittest.main()

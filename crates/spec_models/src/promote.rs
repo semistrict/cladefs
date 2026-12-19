@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Stateright translation of `specs/promote/Promote.tla`.
+//! Stateright model for ephemeral-to-bucket promotion and `collector::abandon` handoff.
 
 use stateright::{Model, Property};
 
@@ -15,6 +15,7 @@ pub struct Rules {
     pub retire_only_after_flip: bool,
     pub incarnation_match: bool,
     pub transfer_head_on_migrate: bool,
+    pub abandon_prefixes: bool,
 }
 
 impl Rules {
@@ -26,6 +27,7 @@ impl Rules {
         retire_only_after_flip: true,
         incarnation_match: true,
         transfer_head_on_migrate: true,
+        abandon_prefixes: true,
     };
 }
 
@@ -494,4 +496,166 @@ pub fn run_all(threads: usize) {
         },
         threads,
     );
+
+    // Paged-listing handoff projection (`PromoteHandoff`, `NoAbandonPrefixes`,
+    // `ReachesAbandonHandoff`, `ReachesDeadStagedAbandon`).
+    check_intact(AbandonHandoffModel::DEFAULT, threads);
+    check_mutation(
+        "promote/NoAbandonPrefixes",
+        AbandonHandoffModel {
+            rules: Rules { abandon_prefixes: false, ..Rules::ALL },
+            ..AbandonHandoffModel::DEFAULT
+        },
+        "LivePromotionNotDeleted",
+        |_, s| s.live_promotion_not_deleted(),
+        threads,
+    );
+    check_reaches(
+        "promote/ReachesAbandonHandoff",
+        AbandonHandoffModel::DEFAULT,
+        "PagedAbandonHandoff",
+        |_, s| {
+            s.transferred
+                && !s.eref
+                && s.gnamed
+                && s.cref
+                && s.head == HeadState::Ready
+                && s.gphase == GPhase::Idle
+                && s.passes > 0
+        },
+        threads,
+    );
+    check_reaches(
+        "promote/ReachesDeadStagedAbandon",
+        AbandonHandoffModel::DEFAULT,
+        "DeadStagedAbandon",
+        |_, s| {
+            s.lst == LocalState::Lost
+                && s.head == HeadState::Deleted
+                && !s.cref
+                && s.gphase == GPhase::Idle
+                && s.passes > 0
+        },
+        threads,
+    );
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct AbandonHandoffModel {
+    pub max_passes: u8,
+    pub rules: Rules,
+}
+
+impl AbandonHandoffModel {
+    pub const DEFAULT: Self = Self { max_passes: 1, rules: Rules::ALL };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum AbandonHandoffAction {
+    MigrateWriteTarget,
+    MigrateRetireSource,
+    ScanSinglePage,
+    ScanPage1,
+    ScanPage2,
+    Decide,
+}
+
+impl Model for AbandonHandoffModel {
+    type State = State;
+    type Action = AbandonHandoffAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        let base = State {
+            named: false,
+            data: true,
+            eref: false,
+            eref_inc: 0,
+            cref: true,
+            decomm: 1u8 << 1,
+            inc: 1,
+            phase: Phase::Serving,
+            lst: LocalState::Lost,
+            llog: 0,
+            told: 0,
+            head: HeadState::Ready,
+            head_inc: 1,
+            hlog: 0,
+            gphase: GPhase::Idle,
+            gnamed: false,
+            grefs: false,
+            passes: 0,
+            crashes: 0,
+            losses: 0,
+            migrations: 0,
+            transferred: false,
+        };
+        vec![State { lst: LocalState::Ephemeral, eref: true, eref_inc: 2, inc: 2, ..base }, base]
+    }
+
+    fn actions(&self, s: &Self::State, actions: &mut Vec<Self::Action>) {
+        if s.lst == LocalState::Ephemeral && s.eref && !s.gnamed && s.migrations == 0 {
+            actions.push(AbandonHandoffAction::MigrateWriteTarget);
+        }
+        if s.lst == LocalState::Ephemeral && s.eref && s.gnamed {
+            actions.push(AbandonHandoffAction::MigrateRetireSource);
+        }
+        if self.rules.abandon_prefixes && s.gphase == GPhase::Idle && s.passes < self.max_passes {
+            actions.push(AbandonHandoffAction::ScanSinglePage);
+        }
+        if s.gphase == GPhase::Idle && s.passes < self.max_passes {
+            actions.push(AbandonHandoffAction::ScanPage1);
+        }
+        if s.gphase == GPhase::Read {
+            actions.push(AbandonHandoffAction::ScanPage2);
+        }
+        if s.gphase == GPhase::Listed {
+            actions.push(AbandonHandoffAction::Decide);
+        }
+    }
+
+    fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut s = *last;
+        match action {
+            AbandonHandoffAction::MigrateWriteTarget => {
+                s.gnamed = true;
+                s.migrations = 1;
+                s.transferred = last.gphase == GPhase::Read;
+            }
+            AbandonHandoffAction::MigrateRetireSource => {
+                s.eref = false;
+                s.inc = 3;
+                s.eref_inc = 3;
+                s.transferred = last.transferred && last.gphase == GPhase::Read;
+            }
+            AbandonHandoffAction::ScanSinglePage => {
+                s.gphase = GPhase::Listed;
+                s.passes = last.passes + 1;
+                s.grefs = last.eref || last.gnamed;
+            }
+            AbandonHandoffAction::ScanPage1 => {
+                s.gphase = GPhase::Read;
+                s.passes = last.passes + 1;
+                s.grefs = if self.rules.abandon_prefixes { true } else { last.gnamed };
+            }
+            AbandonHandoffAction::ScanPage2 => {
+                s.gphase = GPhase::Listed;
+                s.grefs = last.grefs || if self.rules.abandon_prefixes { true } else { last.eref };
+            }
+            AbandonHandoffAction::Decide => {
+                if !last.grefs {
+                    s.head = HeadState::Deleted;
+                    s.head_inc = 0;
+                    s.cref = false;
+                }
+                s.gphase = GPhase::Idle;
+            }
+        }
+        Some(s)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![Property::always("LivePromotionNotDeleted", |_, s: &State| {
+            s.live_promotion_not_deleted()
+        })]
+    }
 }

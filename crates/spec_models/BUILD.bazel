@@ -57,18 +57,11 @@ _SPECS = [
     "placed-parts",
     "fdisk-reclaim",
     "promote",
+    "host-migration",
     "version-readers",
     "part-slabs",
     "dax-revocation",
     "wal",
-    "reader-pins",
-    "ephemeral",
-    "buckets",
-    "bucket",
-]
-
-_DEEP_SPECS = [
-    "part-slabs",
     "reader-pins",
     "ephemeral",
     "buckets",
@@ -85,26 +78,12 @@ _DEEP_SPECS = [
             "SPEC_MODELS_BIN": "$(rootpath :spec_models_runner_opt)",
         },
         local = True,
-        tags = ["manual", "spec_models"],
-        timeout = "long" if spec in ["bucket", "buckets"] else "moderate",
+        tags = ["manual", "spec_models"] + (
+            ["exclusive"] if spec in ["bucket", "buckets", "ephemeral", "part-slabs", "reader-pins"] else []
+        ),
+        timeout = "eternal" if spec in ["bucket", "buckets"] else ("long" if spec in ["ephemeral", "part-slabs"] else "moderate"),
     )
     for spec in _SPECS
-]
-
-[
-    sh_test(
-        name = spec.replace("-", "_") + "_deep_spec_test",
-        srcs = ["//tools/bazel:run_spec_model.sh"],
-        args = ["--deep", spec],
-        data = [":spec_models_runner_opt"],
-        env = {
-            "SPEC_MODELS_BIN": "$(rootpath :spec_models_runner_opt)",
-        },
-        local = True,
-        tags = ["manual", "spec_models", "spec_models_deep"],
-        timeout = "eternal",
-    )
-    for spec in _DEEP_SPECS
 ]
 
 test_suite(

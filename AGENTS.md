@@ -218,9 +218,9 @@ Every tool below runs through Bazel (never raw `cargo`):
   code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`),
   and record protocol violations with `buggify::violated(...)`.
 - **Stateright (`bazel test //crates/spec_models:all_specs` or `//crates/spec_models:<name>_spec_test`):**
-  Model-checked protocol specs in `crates/spec_models/` (with `*_deep_spec_test` targets for larger
-  state spaces and exact `WF`/`SF` liveness checking in `liveness.rs`). Every rule/guard must ship
-  with a failing mutation (`check_mutation`) and reachability witness (`check_reaches`).
+  Model-checked protocol specs in `crates/spec_models/` (with `SYMMETRY`/`VIEW` reduction via
+  `Representative` and exact `WF`/`SF` liveness checking in `liveness.rs`). Every rule/guard must
+  ship with a failing mutation (`check_mutation`) and reachability witness (`check_reaches`).
 - **Shuttle (`bazel test --config=shuttle ...`):** Deterministic thread-interleaving explorer for
   concurrent lock, lifecycle, and drain state machines without requiring special kernel devices.
 - **Loom (`//crates/...:*_loom_test`, `scripts/loom-mutants.sh --check`):** Exhaustive atomic memory

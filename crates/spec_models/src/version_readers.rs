@@ -593,7 +593,8 @@ pub fn run_all(threads: usize) {
         (Rule::TrackCreate, "Tracked", |_, s| s.tracked()),
     ];
     for &(rule, prop, pred) in mutations {
-        check_mutation(prop, VersionReadersModel { omit: Some(rule) }, prop, pred, threads);
+        let label = format!("version-readers/No{rule:?}");
+        check_mutation(&label, VersionReadersModel { omit: Some(rule) }, prop, pred, threads);
     }
 
     // Liveness (VersionReadersLive.cfg) and liveness mutation (NoReapLate.cfg).

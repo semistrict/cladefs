@@ -962,8 +962,8 @@ pub fn run_all(threads: usize) {
         rules: Rules { watchdog: false, ..Rules::ALL },
     };
     assert!(quarantine_drains_violated(no_watchdog), "NoWatchdog must violate QuarantineDrains");
-}
 
-pub fn run_deep(threads: usize) {
-    crate::check::check_intact(PartSlabsModel::WIDE, threads);
+    // Wide intact model (`PartSlabsWide.cfg`).
+    let (wide_unique, _) = crate::check::check_intact(PartSlabsModel::WIDE, threads);
+    assert_eq!(wide_unique, 99_232_582);
 }

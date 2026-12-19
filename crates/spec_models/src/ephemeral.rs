@@ -93,35 +93,9 @@ impl EphemeralModel {
         rules: Rules::ALL,
     };
 
-    /// Fast intact 2-host regression config (`max_migrations: 2`, all rules,
-    /// including `aborts_handing: true`).
-    pub const SMALL: Self = Self {
-        num_hosts: 2,
-        max_commits: 1,
-        max_migrations: 2,
-        max_crashes: 1,
-        max_losses: 1,
-        max_passes: 1,
-        aborts_handing: true,
-        rules: Rules::ALL,
-    };
-
-    /// Fast intact 3-host regression config matching the scale of
-    /// `NoRemembersAccepted.cfg` / `ReachesHandOverThree.cfg`.
-    pub const SMALL_THREE: Self = Self {
-        num_hosts: 3,
-        max_commits: 1,
-        max_migrations: 2,
-        max_crashes: 0,
-        max_losses: 0,
-        max_passes: 1,
-        aborts_handing: true,
-        rules: Rules::ALL,
-    };
-
-    /// Base 2-host configuration used by `mutations/No*.cfg` (except
-    /// `NoAbortAsksTarget.cfg` and `NoRemembersAccepted.cfg`) and
-    /// `mutations/Reaches*.cfg` (except `ReachesHandOverThree.cfg`).
+    /// Base 2-host configuration used by `No*` mutations (except
+    /// `NoAbortAsksTarget` and `NoRemembersAccepted`) and `Reaches*` witnesses
+    /// (except `ReachesHandOverThree`).
     pub const MUTATION_TWO: Self = Self {
         num_hosts: 2,
         max_commits: 2,
@@ -996,14 +970,15 @@ impl Model for EphemeralModel {
     }
 }
 
-/// Runs fast regression checks: small intact 2-host and 3-host models, all 11
-/// `specs/ephemeral/mutations/No*.cfg` rule-removal mutations, and all 5
-/// `specs/ephemeral/mutations/Reaches*.cfg` reachability witnesses.
-pub fn run_fast(threads: usize) {
-    check_intact_sym(EphemeralModel::SMALL, threads);
-    check_intact_sym(EphemeralModel::SMALL_THREE, threads);
+/// Runs both full intact models (`Ephemeral` and `EphemeralThree`), all 11
+/// `No*` rule-removal mutations, and all 5 `Reaches*` reachability witnesses.
+pub fn run_all(threads: usize) {
+    let (u_default, _) = check_intact_sym(EphemeralModel::DEFAULT, threads);
+    assert_eq!(u_default, 156_577_650);
+    let (u_three, _) = check_intact_sym(EphemeralModel::THREE, threads);
+    assert_eq!(u_three, 116_091_514);
 
-    // All 11 rule-removal mutations (`specs/ephemeral/mutations/No*.cfg`).
+    // All 11 rule-removal mutations (`No*`).
     check_mutation_sym(
         "ephemeral/NoAbortAsksTarget",
         EphemeralModel {
@@ -1152,11 +1127,4 @@ pub fn run_fast(threads: usize) {
         |_, s| s.retired > 0,
         threads,
     );
-}
-
-/// Runs the full exhaustive intact models matching `specs/ephemeral/Ephemeral.cfg`
-/// (~157M states in tlx) and `specs/ephemeral/EphemeralThree.cfg` (~116M states in tlx).
-pub fn run_deep(threads: usize) {
-    check_intact_sym(EphemeralModel::DEFAULT, threads);
-    check_intact_sym(EphemeralModel::THREE, threads);
 }

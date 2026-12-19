@@ -659,7 +659,8 @@ impl Model for DaxRevocationModel {
 
 pub fn run_all(threads: usize) {
     // Intact DaxRevocation.cfg
-    check_intact(DaxRevocationModel::INTACT, threads);
+    let (unique, _) = check_intact(DaxRevocationModel::INTACT, threads);
+    assert_eq!(unique, 455_526);
 
     // Mutations (mutations/No*.cfg)
     check_mutation(

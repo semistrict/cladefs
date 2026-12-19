@@ -1,4 +1,4 @@
-# Explicit-state Stateright protocol models ported from specs/*.tla to compare against tlx.
+# Explicit-state Stateright protocol models for cladefs.
 [package]
 name = "spec_models"
 version = "0.1.0"

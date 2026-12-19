@@ -5,17 +5,16 @@
 //! CLI runner for cladefs's Stateright protocol models.
 //!
 //! Usage:
-//!   spec_models [--threads N] [--deep] [SPEC...|all]
+//!   spec_models [--threads N] [SPEC...|all]
 
 use std::env;
 use std::time::Instant;
 
-use spec_models::{ALL_SPECS, DEEP_SPECS, check::default_threads, run_deep_spec, run_spec};
+use spec_models::{ALL_SPECS, check::default_threads, run_spec};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut threads = default_threads();
-    let mut deep = false;
     let mut specs: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -29,31 +28,21 @@ fn main() {
                     .parse()
                     .expect("invalid --threads value");
             }
-            "--deep" => deep = true,
-            "all" => {
-                let list = if deep { DEEP_SPECS } else { ALL_SPECS };
-                specs.extend(list.iter().map(|s| (*s).to_string()));
-            }
+            "all" => specs.extend(ALL_SPECS.iter().map(|s| (*s).to_string())),
             other => specs.push(other.to_string()),
         }
         i += 1;
     }
 
     if specs.is_empty() {
-        let list = if deep { DEEP_SPECS } else { ALL_SPECS };
-        specs.extend(list.iter().map(|s| (*s).to_string()));
+        specs.extend(ALL_SPECS.iter().map(|s| (*s).to_string()));
     }
 
     let total_start = Instant::now();
     for spec in &specs {
         let t0 = Instant::now();
-        if deep {
-            run_deep_spec(spec, threads);
-            println!("PASS {spec} (deep): {:.3}s", t0.elapsed().as_secs_f64());
-        } else {
-            run_spec(spec, threads);
-            println!("PASS {spec}: {:.3}s", t0.elapsed().as_secs_f64());
-        }
+        run_spec(spec, threads);
+        println!("PASS {spec}: {:.3}s", t0.elapsed().as_secs_f64());
     }
     println!(
         "ALL {} spec suite(s) passed in {:.3}s (threads={threads})",

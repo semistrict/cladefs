@@ -271,11 +271,6 @@ const fn has_seg(mask: u8, seg: u8) -> bool {
 }
 
 #[inline]
-const fn run_bit(run: u8) -> u8 {
-    1u8 << (run - 1)
-}
-
-#[inline]
 const fn is_stale(modified: u8, clock: u8) -> bool {
     modified + PIN_STALE <= clock
 }
@@ -773,13 +768,14 @@ impl Model for ReaderPinsModel {
                         } else {
                             stale_now || stale_first
                         };
+                        // Pass 1 keeps origins with stale pins active while reaping only the
+                        // stale pins; pass 2 reclaims the origin once refs/<at>/ is empty.
+                        active_ats |= seg_bit(p.at);
                         if reap {
                             reap_runs |= rbit;
                             if !stale_now {
                                 reaped_fresh_now = true;
                             }
-                        } else {
-                            active_ats |= seg_bit(p.at);
                         }
                     }
                 }
@@ -821,11 +817,15 @@ impl Model for ReaderPinsModel {
                     }
                 }
 
-                let reaped_crashed = (0..self.num_readers).any(|r| {
+                let deleted_segs = last.segs[ci] & !keep_segs;
+                let crashed_reclaimed = (0..self.num_readers).any(|r| {
                     let rs = last.readers[r];
                     rs.pc == ReaderPc::Crashed
                         && rs.pin_run > 0
-                        && (last.gc_reap_runs & run_bit(rs.pin_run)) != 0
+                        && last.pins[(rs.pin_run - 1) as usize].is_none()
+                        && rs.need_cell == Some(c)
+                        && rs.need_seg > 0
+                        && (deleted_segs & seg_bit(rs.need_seg)) != 0
                 });
 
                 let recorded_digest =
@@ -841,8 +841,7 @@ impl Model for ReaderPinsModel {
                 }
                 s.skip_digest[ci] = recorded_digest;
                 s.reaped_fresh_pin = last.reaped_fresh_pin || reaping_fresh_now;
-                s.reclaimed_after_crash =
-                    last.reclaimed_after_crash || (reaped_crashed && deleted_any);
+                s.reclaimed_after_crash = last.reclaimed_after_crash || crashed_reclaimed;
                 s.gc_pc = GcPc::Idle;
                 s.gc_cell = None;
                 s.gc_state_end = 0;
@@ -874,30 +873,18 @@ impl Model for ReaderPinsModel {
     }
 }
 
-/// Runs fast regression checks: intact 1-reader models (coupled and decoupled),
-/// all 7 `mutations/No*.cfg` rule-removal mutations, and all 4 `mutations/Reaches*.cfg`
+/// Runs all intact models (`ReaderPinsUnpublished`, `ReaderPinsUnpublishedMulti`,
+/// `ReaderPins`), all 7 `No*` rule-removal mutations, and all 4 `Reaches*`
 /// reachability witnesses.
-pub fn run_fast(threads: usize) {
-    let small_coupled = ReaderPinsModel {
-        num_readers: 1,
-        max_seg: 2,
-        max_time: 2,
-        max_runs: 1,
-        decouple_state: false,
-        rules: Rules::ALL,
-    };
-    let small_unpublished = ReaderPinsModel {
-        num_readers: 1,
-        max_seg: 2,
-        max_time: 1,
-        max_runs: 1,
-        decouple_state: true,
-        rules: Rules::ALL,
-    };
-    check_intact_sym(small_coupled, threads);
-    check_intact_sym(small_unpublished, threads);
+pub fn run_all(threads: usize) {
+    let (u1, _) = check_intact_sym(ReaderPinsModel::UNPUBLISHED, threads);
+    assert_eq!(u1, 6_172_068);
+    let (u2, _) = check_intact_sym(ReaderPinsModel::UNPUBLISHED_MULTI, threads);
+    assert_eq!(u2, 18_557_724);
+    let (u3, _) = check_intact_sym(ReaderPinsModel::DEFAULT, threads);
+    assert_eq!(u3, 47_967_057);
 
-    // All 7 rule-removal mutations (`specs/reader-pins/mutations/No*.cfg`).
+    // All 7 rule-removal mutations (`No*`).
     check_mutation(
         "reader-pins/NoEndZeroOriginPin",
         ReaderPinsModel {
@@ -1056,12 +1043,4 @@ pub fn run_fast(threads: usize) {
         |_, s| s.skipped_after_refresh,
         threads,
     );
-}
-
-/// Runs the full multi-million-state intact models (`ReaderPins.cfg`,
-/// `ReaderPinsUnpublished.cfg`, `ReaderPinsUnpublishedMulti.cfg`).
-pub fn run_deep(threads: usize) {
-    check_intact_sym(ReaderPinsModel::UNPUBLISHED, threads);
-    check_intact_sym(ReaderPinsModel::UNPUBLISHED_MULTI, threads);
-    check_intact_sym(ReaderPinsModel::DEFAULT, threads);
 }
