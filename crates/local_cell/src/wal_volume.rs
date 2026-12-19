@@ -1002,8 +1002,35 @@ mod tests {
             std::fs::create_dir_all(&cell_dir).unwrap();
             std::fs::write(cell_dir.join(DESCRIPTION), bytes).unwrap();
         }
+        // A readable cell beside them, which the scan goes on to find.
+        let cell = CellId { tenant: 1, id: 0x1234 };
+        let readable = CellFile {
+            block_size: 4096,
+            cell,
+            bucket: Some("gs://cladefs-test/cells".to_owned()),
+            capacity: 1 << 30,
+            token: None,
+            forced: None,
+            forced_after: None,
+            writer_copies: Vec::new(),
+            kind: Some(bucket_cell::cell::Kind::Disk),
+            version: None,
+            ephemeral: false,
+        };
+        let cell_dir = dir
+            .path()
+            .join(base32_id::Padded(cell.tenant).to_string())
+            .join(base32_id::Padded(cell.id).to_string());
+        std::fs::create_dir_all(&cell_dir).unwrap();
+        let text = readable.text_for_storage(formats::gates::CURRENT_STORAGE).unwrap();
+        std::fs::write(cell_dir.join(DESCRIPTION), text).unwrap();
         let found = discover_cells(dir.path()).await.expect("a scan past unreadable descriptions");
-        assert!(found.is_empty(), "nothing named by an unreadable description: {found:?}");
+        let named: Vec<CellId> = found.iter().map(|found| found.cell).collect();
+        assert_eq!(
+            named,
+            [cell],
+            "the readable cell alone, none named by an unreadable description"
+        );
     }
 
     #[test]
