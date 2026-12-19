@@ -26,6 +26,8 @@ mod budgets;
 mod cold_base;
 #[path = "madsim/device.rs"]
 mod device;
+#[path = "madsim/post_copy.rs"]
+mod post_copy;
 #[path = "madsim/read_only.rs"]
 mod read_only;
 #[path = "madsim/regions.rs"]
@@ -908,6 +910,9 @@ struct Told {
     forks: Arc<workloads::forks::Forks>,
     /// cladefs: the stale family's episodes (`workloads::stale`, board 14566).
     stale: workloads::stale::Episodes,
+    /// Open version readers and read-only SQLite handles pinned during `workloads::cleanup`,
+    /// verified byte-for-byte against the fault-free bucket in `cleanup::healed` (review 1430 #6256).
+    cleanup: workloads::cleanup::Cleanup,
     /// cladefs: what the run found done that none may ([`violated`]), which fails it once healed.
     found: std::sync::Mutex<Vec<String>>,
     /// cladefs: each extent a writer wrote, and the round whose writer did: a writer mints its
@@ -1754,6 +1759,8 @@ struct Profile {
     forks: bool,
     /// The collector killed midway through its passes, and relocations (`workloads::collector`).
     collector_dies: bool,
+    /// Writer inline cleanup racing version readers and read-only opens (`workloads::cleanup`).
+    cleanup: bool,
     /// cladefs: whether writers write a large extent now and then ([`Told::large`]), an object of
     /// its own uploaded ahead of the segment naming it, which a pass may list first.
     large: bool,
@@ -1787,6 +1794,7 @@ impl Profile {
         stale: false,
         forks: false,
         collector_dies: false,
+        cleanup: false,
         large: false,
         gcs: false,
         grpc_gcs: None,
@@ -1857,6 +1865,7 @@ impl Profile {
             } else {
                 host_fs::faults::Latency::NONE
             },
+            cleanup: rng.gen_bool(0.3),
         };
         eprintln!("swarm: {profile:?}");
         profile
@@ -3947,8 +3956,8 @@ async fn lost_history_with_standing_references() {
 /// When an ancestor's origin history is missing, `needing()` must still fail safe if a
 /// referencing child is a deleted intermediate clone holding standing references of its own
 /// (e.g. grandchildren, ephemeral forks, or pins), or if a single-bucket collector cannot read a
-/// foreign-bucket child's head. Once a deleted local intermediate has no standing references left,
-/// collection may proceed.
+/// foreign-bucket child's head. Once a deleted local intermediate has no standing references left
+/// and its own pass has retired its reference, collection may proceed.
 #[madsim::test]
 async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     use bucket_cell::Bucket as _;
@@ -4007,8 +4016,17 @@ async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     own.delete(&foreign_ref).await.unwrap();
 
     // With no foreign ref and no standing references left under the deleted intermediate, the
-    // origin is dead and collection reclaims the unreferenced data.
-    collector::collect_cell(&own, parent, 4).await.unwrap();
+    // origin is dead. The parent's pass does not judge that itself: a child whose head still
+    // names the origin has its reference retired by its own pass alone (board 18894), so the
+    // parent's pass stays failed, its data whole, until the intermediate's has run.
+    let result = collector::collect_cell(&own, parent, 4).await;
+    assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "before its child's pass: {result:?}");
+    assert!(bucket::head(&own, &segment).await.unwrap().is_some());
+    assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
+    collector::collect_cell(&own, intermediate, 5).await.unwrap();
+    assert!(bucket::head(&own, &parent_ref).await.unwrap().is_none());
+    // Then collection reclaims the unreferenced data.
+    collector::collect_cell(&own, parent, 6).await.unwrap();
     assert!(bucket::head(&own, &segment).await.unwrap().is_none());
     assert!(bucket::head(&own, &checkpoint).await.unwrap().is_none());
 }
