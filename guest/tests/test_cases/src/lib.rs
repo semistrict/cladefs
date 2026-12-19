@@ -12,6 +12,12 @@
 pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
+#[cfg(feature = "guest")]
+#[allow(dead_code)]
+pub(crate) mod sys {
+    use nix::libc;
+    include!("../../../../crates/cladefs_lisafs_guest/src/sys.rs");
+}
 
 mod crash_harness;
 mod test_cells_per_host;
@@ -284,7 +290,12 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new(
             "dax-disk-live-migration",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskLiveMigration),
+            Box::new(TestDaxDiskLiveMigration { post_copy: false }),
+        ),
+        TestCase::new(
+            "dax-disk-post-copy",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskLiveMigration { post_copy: true }),
         ),
         TestCase::new(
             "dax-disk-fio-powerloss-xfs",
@@ -708,6 +719,7 @@ mod tests {
                 ("cells-per-host-dax", LINUX_ONLY_HOST_MEASURES),
                 ("cells-per-host-dax-zygote", LINUX_ONLY_HOST_MEASURES),
                 ("dax-disk-version", "Firecracker KVM read-only pmem slots"),
+                ("dax-disk-post-copy", "post-copy requires Firecracker userfaultfd"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
                 ("sqlite-xfs-dax-disk", "libsqlite_cladefs_ext.so, Linux's alone"),

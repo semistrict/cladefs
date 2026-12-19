@@ -201,6 +201,9 @@ pub struct Daemon {
     pub(super) upload_intervals: Mutex<std::collections::HashMap<PathBuf, std::time::Duration>>,
     /// Default upload interval for new cells (`[bucket].upload_interval_secs`).
     pub(super) default_upload_interval: OnceLock<std::time::Duration>,
+    /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
+    /// board 18874). Default off in production config, on in tests and `madsim`.
+    pub(super) inline_cleanup: OnceLock<bool>,
     /// Explicit uploader backpressure for the degraded-bucket soak (board 17411).
     #[cfg(test)]
     pub(super) max_lag_bytes: OnceLock<u64>,
@@ -229,8 +232,11 @@ pub struct Daemon {
     pub(super) accepting: Mutex<Vec<(std::os::fd::RawFd, Arc<server::StopAccepting>)>>,
     /// Total active VM connections across all tenants.
     pub(super) connected: Mutex<usize>,
-    /// Default tenant, created on first VM connection to the daemon's own socket.
-    pub(super) default_tenant: OnceLock<Arc<server::Tenant>>,
+    /// Default tenant's shared memory (arena, connection counter, in-flight budget, DAX windows),
+    /// created on first VM connection to the daemon's own socket. Storing `Memory` rather than
+    /// `Arc<server::Tenant>` avoids a strong `Daemon -> default_tenant -> Tenant.daemon -> Daemon`
+    /// reference cycle that pinned every daemon, its page-cache slabs, and its bucket forever.
+    pub(super) default_tenant_memory: OnceLock<Arc<server::Memory>>,
     /// Resolved `CLADEFSD_ROOTS` directories, if configured.
     pub(super) roots: OnceLock<Result<Option<Arc<[PathBuf]>>, String>>,
     /// Concurrency semaphore for background cell flushes (`server::FLUSHES`).
@@ -303,6 +309,9 @@ pub struct Daemon {
     /// without killing its VM process.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(super) memory_backends: crate::memory_backend::LiveBackends,
+    /// Simulated VMMs use the same exports without a userfaultfd listener.
+    #[cfg(madsim)]
+    pub(crate) ram_exports: crate::post_copy::Exports,
     /// Active VM connection reports for `GetStats` and `/metrics`.
     pub(super) stats_reports: Mutex<Vec<Weak<stats::Report>>>,
     /// Process memory budget and RSS/CPU sample state.
@@ -362,6 +371,7 @@ const _: () = {
             table,
             upload_intervals,
             default_upload_interval,
+            inline_cleanup,
             #[cfg(test)]
             max_lag_bytes,
             bucket,
@@ -373,7 +383,7 @@ const _: () = {
             wal_drainers,
             accepting,
             connected,
-            default_tenant,
+            default_tenant_memory,
             roots,
             flush_turns,
             vm_peers,
@@ -405,6 +415,8 @@ const _: () = {
             fuse,
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             memory_backends,
+            #[cfg(madsim)]
+            ram_exports,
             stats_reports,
             process,
             stats_written,
@@ -436,6 +448,7 @@ const _: () = {
         assert_send_sync(table);
         assert_send_sync(upload_intervals);
         assert_send_sync(default_upload_interval);
+        assert_send_sync(inline_cleanup);
         #[cfg(test)]
         assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
@@ -447,7 +460,7 @@ const _: () = {
         assert_send_sync(wal_drainers);
         assert_send_sync(accepting);
         assert_send_sync(connected);
-        assert_send_sync(default_tenant);
+        assert_send_sync(default_tenant_memory);
         assert_send_sync(roots);
         assert_send_sync(flush_turns);
         assert_send_sync(vm_peers);
@@ -479,6 +492,8 @@ const _: () = {
         assert_send_sync(fuse);
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         assert_send_sync(memory_backends);
+        #[cfg(madsim)]
+        assert_send_sync(ram_exports);
         assert_send_sync(stats_reports);
         assert_send_sync(process);
         assert_send_sync(stats_written);
@@ -522,6 +537,7 @@ impl Daemon {
             table: cells::Table::new(),
             upload_intervals: Mutex::new(std::collections::HashMap::new()),
             default_upload_interval: OnceLock::new(),
+            inline_cleanup: OnceLock::new(),
             #[cfg(test)]
             max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
@@ -533,7 +549,7 @@ impl Daemon {
             wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord::new(),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
-            default_tenant: OnceLock::new(),
+            default_tenant_memory: OnceLock::new(),
             roots: OnceLock::new(),
             flush_turns: Semaphore::new(server::FLUSHES),
             vm_peers: Mutex::new(Vec::new()),
@@ -565,6 +581,8 @@ impl Daemon {
             fuse: crate::fuse::State::default(),
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             memory_backends: crate::memory_backend::LiveBackends::new(),
+            #[cfg(madsim)]
+            ram_exports: crate::post_copy::Exports::default(),
             stats_reports: Mutex::new(Vec::new()),
             process: process::State::new(),
             stats_written: AtomicU64::new(0),
@@ -606,6 +624,12 @@ impl Daemon {
     /// `None` keeps `Record::wal` attached while writable, board 17272).
     pub(super) fn wal_detach_idle(&self) -> Option<std::time::Duration> {
         self.wal_detach_idle.get().copied().flatten()
+    }
+
+    /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
+    /// board 18874). Defaults to `true`.
+    pub(super) fn inline_cleanup(&self) -> bool {
+        self.inline_cleanup.get().copied().unwrap_or(true)
     }
 
     /// Configured `SIGTERM` drain mode (`[daemon].drain_mode`, defaulting to `Bucket`; board

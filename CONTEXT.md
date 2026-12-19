@@ -318,7 +318,7 @@ A `Kind::Disk` cell (live writable or read-only, or an immutable read-only versi
 A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
 
 **Fused guest**:
-An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest programs it runs (`cladefs-lisafsd`, `cladefs-9pd`, `cladefs-nfsd`), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
+An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest program it runs (`cladefs-guest`, whose subcommands `lisafsd`, `9pd` and `nfsd` are the servers), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
 _Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest (what it replaces)
 
 **Shared version**:
@@ -340,8 +340,14 @@ _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), s
 Migrating an ephemeral disk cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`, board 14975): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and retiring its ephemeral reference.
 
 **Hand over**:
-Moving an ephemeral cell's writing from one host to another in a live migration: the source gives the cell up, then names its last commit, from which alone the target opens it.
+Moving a cell's writing between hosts during live migration. An ephemeral cell's source gives the cell up and names the last commit from which the target opens it. A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token. The first cell in the group records one decision for all members (bucket layout 42, storage 10).
 _Avoid_: take (a bucket cell's, by its head), failover
+
+**Post-copy** (guest memory):
+Resuming a VM on a peer before all its RAM arrives. The receiving memory backend reads faulting pages from the paused source and actively copies the remaining pages, including any that the guest never touches. The VM manager waits for completion before retiring the source.
+
+**Host migration**:
+Moving the running VMs off a source host. The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells. It limits concurrent moves. `FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM. Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends. Decommissioning the host is a separate step.
 
 **Decommission** (a host):
 The VM manager's saying a host is gone for good, which retires every reference naming its incarnation, in every bucket, and leaves its tombstone there, which refuses that incarnation's references from then on.
@@ -466,8 +472,11 @@ _Avoid_: checkpoint for Fxfs's (say **journal checkpoint**)
 A writer's commit copying live extents of its own cell's sparse segments into its open segment, acknowledged like any other commit: compaction, done by writers alone (doc-27; `local_cell::relocations`).
 _Avoid_: moves (the collector's, which relocations replace), cleaning
 
+**Inline cleanup**:
+A layout-39+ writer deleting its own cell's dead data objects (segments, own extents, checkpoints, and superseded per-epoch states) during its uploader's checkpoint round, and clearing predecessor-epoch leftovers its take's freeze already listed once its first state counts (`bucket_cell::cleanup`, `[bucket].inline_cleanup`, board 18874). Uses the collector's shared `CellData` decision against a counted state and a post-count delimiter listing of `<C>refs/`; never runs on a commit's reply path and never touches keepers, taking records, evidence, or other cells.
+
 **Collector**:
-The only thing that deletes from the bucket; it copies nothing and holds no key (doc-27). **gc** is its short name, in its binary (`cladefs-gc`), keys and metrics.
+The asynchronous backstop that deletes from the bucket across all cells, and the only thing that removes dead cells, retires references, reaps stale reader pins, trims read evidence, or cleans objects dead before a cell's current take; it copies nothing and holds no key (doc-27, board 18874). **gc** is its short name, in its binary (`cladefs-gc`), keys and metrics.
 _Avoid_: cleaner
 
 **Pass**:

@@ -26,6 +26,8 @@ mod budgets;
 mod cold_base;
 #[path = "madsim/device.rs"]
 mod device;
+#[path = "madsim/post_copy.rs"]
+mod post_copy;
 #[path = "madsim/read_only.rs"]
 mod read_only;
 #[path = "madsim/regions.rs"]
@@ -282,6 +284,30 @@ async fn cells_made_on_their_hosts_reach_the_bucket_head_first() {
                 );
                 madsim::time::sleep(Duration::from_millis(100)).await;
             }
+        }
+        // Board 19026: its VM opens it again on its host, restarted. The daemon's own upload of
+        // the commits its last run left (its making resumed, or its head made after its last
+        // opening closed) is parked, which the opening adopts or displaces: never `EBUSY`, for
+        // however long that upload takes. Few seeds here leave that upload under way as the VM
+        // opens: the reopen workload's seed 27 does (madsim-seeds), and board 19056 makes one that
+        // reaches it every time.
+        let host = handle.get_node(nodes[0].id()).unwrap();
+        let reopened = host.spawn(async move {
+            let guest = guest().await;
+            let until = madsim::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                match guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await {
+                    Ok(_) => return Ok(()),
+                    Err(cladefs::Errno::EBUSY) => return Err("EBUSY".to_owned()),
+                    Err(errno) if madsim::time::Instant::now() >= until => {
+                        return Err(format!("{errno:?} for 60 s"));
+                    }
+                    Err(_) => madsim::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        });
+        if let Err(why) = reopened.await.unwrap() {
+            panic!("round {round}: cell {cell}, opened again on its host restarted: {why}");
         }
         let taken = manager.spawn(try_take(2, cell, round + 2)).await.unwrap();
         if let Err(lost) = taken {
@@ -884,6 +910,9 @@ struct Told {
     forks: Arc<workloads::forks::Forks>,
     /// cladefs: the stale family's episodes (`workloads::stale`, board 14566).
     stale: workloads::stale::Episodes,
+    /// Open version readers and read-only SQLite handles pinned during `workloads::cleanup`,
+    /// verified byte-for-byte against the fault-free bucket in `cleanup::healed` (review 1430 #6256).
+    cleanup: workloads::cleanup::Cleanup,
     /// cladefs: what the run found done that none may ([`violated`]), which fails it once healed.
     found: std::sync::Mutex<Vec<String>>,
     /// cladefs: each extent a writer wrote, and the round whose writer did: a writer mints its
@@ -1730,6 +1759,8 @@ struct Profile {
     forks: bool,
     /// The collector killed midway through its passes, and relocations (`workloads::collector`).
     collector_dies: bool,
+    /// Writer inline cleanup racing version readers and read-only opens (`workloads::cleanup`).
+    cleanup: bool,
     /// cladefs: whether writers write a large extent now and then ([`Told::large`]), an object of
     /// its own uploaded ahead of the segment naming it, which a pass may list first.
     large: bool,
@@ -1763,6 +1794,7 @@ impl Profile {
         stale: false,
         forks: false,
         collector_dies: false,
+        cleanup: false,
         large: false,
         gcs: false,
         grpc_gcs: None,
@@ -1833,6 +1865,7 @@ impl Profile {
             } else {
                 host_fs::faults::Latency::NONE
             },
+            cleanup: rng.gen_bool(0.3),
         };
         eprintln!("swarm: {profile:?}");
         profile
@@ -3918,6 +3951,84 @@ async fn lost_history_with_standing_references() {
     }
     collector::collect_cell(&own, parent, 3).await.unwrap();
     assert!(bucket::head(&own, &segment).await.unwrap().is_none());
+}
+
+/// When an ancestor's origin history is missing, `needing()` must still fail safe if a
+/// referencing child is a deleted intermediate clone holding standing references of its own
+/// (e.g. grandchildren, ephemeral forks, or pins), or if a single-bucket collector cannot read a
+/// foreign-bucket child's head. Once a deleted local intermediate has no standing references left
+/// and its own pass has retired its reference, collection may proceed.
+#[madsim::test]
+async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::bucket::PutMode;
+    use bucket_cell::record::Made;
+    use bucket_cell::{bucket, collector, identity, layout, lifecycle};
+
+    let (_, _, objects) = world_of_objects();
+    let own = ObjectBucket::new(objects, "");
+    let id = identity::format(&own, &identity::Details::default()).await.unwrap();
+    let parent = cladefs::CellId { tenant: 0, id: (u64::from(id.number) << 48) | 1 };
+    let intermediate = cladefs::CellId { tenant: 0, id: (u64::from(id.number) << 48) | 2 };
+    let grandchild = cladefs::CellId { tenant: 0, id: (u64::from(id.number) << 48) | 3 };
+    let foreign = cladefs::CellId { tenant: 0, id: (u64::from(id.number + 1) << 48) | 4 };
+
+    lifecycle::delete(&own, parent, 1, 1).await.unwrap();
+    let segment = layout::flat::segment(parent, 0, 1);
+    let checkpoint = layout::flat::checkpoint(parent, 1, 1);
+    bucket::create(&own, &segment, vec![1]).await.unwrap();
+    bucket::create(&own, &checkpoint, vec![2]).await.unwrap();
+
+    // Deleted intermediate clone whose own prefix still holds standing references.
+    let origin = layout::Origin { parent, at: 1, epoch: 1 };
+    let mut inter_record = layout::Record::of(&layout::Head::of(Made::Clone(origin), 1));
+    inter_record.epoch = layout::Head::FINAL;
+    inter_record.token = u64::MAX;
+    inter_record.paths_from = 1;
+    let storage = own.ratchet().storage();
+    let (_, inter_bytes) = inter_record.encode_for_storage(storage).unwrap();
+    own.put(&layout::head(intermediate), inter_bytes.into(), PutMode::Create).await.unwrap();
+
+    let parent_ref = layout::reference(parent, 1, intermediate);
+    bucket::create(&own, &parent_ref, vec![]).await.unwrap();
+
+    for child_ref in [
+        layout::reference(intermediate, 2, grandchild),
+        layout::ephemeral_reference(intermediate, 2, 12, grandchild),
+        layout::reader_pin(intermediate, 2, 11),
+        format!("{}future", layout::origin(intermediate, 2)),
+    ] {
+        bucket::create(&own, &child_ref, vec![]).await.unwrap();
+        let result = collector::collect_cell(&own, parent, 2).await;
+        assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "{child_ref}: {result:?}");
+        assert!(bucket::head(&own, &segment).await.unwrap().is_some());
+        assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
+        own.delete(&child_ref).await.unwrap();
+    }
+
+    // Foreign-bucket child in a single-bucket collector cannot be proven dead from this bucket.
+    let foreign_ref = layout::reference(parent, 1, foreign);
+    bucket::create(&own, &foreign_ref, vec![]).await.unwrap();
+    let result = collector::collect_cell(&own, parent, 3).await;
+    assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "foreign: {result:?}");
+    assert!(bucket::head(&own, &segment).await.unwrap().is_some());
+    assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
+    own.delete(&foreign_ref).await.unwrap();
+
+    // With no foreign ref and no standing references left under the deleted intermediate, the
+    // origin is dead. The parent's pass does not judge that itself: a child whose head still
+    // names the origin has its reference retired by its own pass alone (board 18894), so the
+    // parent's pass stays failed, its data whole, until the intermediate's has run.
+    let result = collector::collect_cell(&own, parent, 4).await;
+    assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "before its child's pass: {result:?}");
+    assert!(bucket::head(&own, &segment).await.unwrap().is_some());
+    assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
+    collector::collect_cell(&own, intermediate, 5).await.unwrap();
+    assert!(bucket::head(&own, &parent_ref).await.unwrap().is_none());
+    // Then collection reclaims the unreferenced data.
+    collector::collect_cell(&own, parent, 6).await.unwrap();
+    assert!(bucket::head(&own, &segment).await.unwrap().is_none());
+    assert!(bucket::head(&own, &checkpoint).await.unwrap().is_none());
 }
 
 /// Board 17174: torn mid-syscall local disk crashes injected directly inside `host_fs::aio`
