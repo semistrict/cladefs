@@ -945,6 +945,7 @@ pub(crate) async fn write_if_unchanged(
 /// Makes `cell`'s head `head`, its maker's: one create, which decides whose the cell is, its swaps
 /// none yet. One there already, another's, is what it fails with ([`Unwritten::Changed`]);
 /// refused, [`Unwritten::Refused`].
+#[cfg(feature = "full")]
 pub(crate) async fn birth(
     bucket: &impl Bucket,
     cell: CellId,

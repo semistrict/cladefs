@@ -2941,11 +2941,14 @@ mod handoff {
                 lifecycle::Promoted::Ready(head) => head,
                 other => panic!("expected Promoted::Ready, got {other:?}"),
             };
+            let stored_a = bucket_cell::head::get(&*inner_a, child_a).await.unwrap().unwrap();
             assert!(
                 head_a.format < layout::format_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)
-                    || inner_a.0.keys().contains(&keeper_a),
-                "promote_ephemeral wrote format-{} staged head without ensuring v42 keeper",
-                head_a.format
+                    && stored_a.format
+                        < layout::format_for_storage(layout::STORAGE_EPHEMERAL_KEEPER),
+                "promote_ephemeral wrote format-{}/stored-{} staged head without ensuring v42 keeper",
+                head_a.format,
+                stored_a.format
             );
 
             // Sub-case B: `transfer_promotion` sees storage 9, skips `ensure_ephemeral_keeper`,

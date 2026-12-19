@@ -764,7 +764,7 @@ mod full_ops {
         head.deks = keys.deks.clone();
         head.inherited = keys.inherited.clone();
         failpoint!("ephemeral::promote_before_head_write");
-        let promoted = change_capped(
+        let (promoted, left) = head::change_leaving_capped(
             bucket,
             child,
             Start::Create,
@@ -791,6 +791,10 @@ mod full_ops {
             },
         )
         .await?;
+        let promoted = match (promoted, left.head()?) {
+            (Promoted::Ready(_), Some(written)) => Promoted::Ready(written),
+            (other, _) => other,
+        };
         failpoint!("ephemeral::promote_head");
         if let Some(origin) = origin {
             refer_in_parent(bucket, origin, child, keys.owner).await?;

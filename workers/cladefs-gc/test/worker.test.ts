@@ -378,7 +378,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(await env.BUCKET.head(indexKey)).toBeNull();
 	});
 
-	it("bounds ephemeral index walk per sweep and enqueues with fail-safe scope on truncation or error", async () => {
+	it("bounds ephemeral index walk and falls back to fail-safe scope on error", async () => {
 		const { sweep } = await import("../src/collector.ts");
 		await env.BUCKET.put(
 			"metadata.json",
@@ -393,10 +393,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		const tombstoneKey = `ephemeral/0000000000000/${inc}.decommissioned`;
 		await env.BUCKET.put(tombstoneKey, new Uint8Array());
 		// Keep cell 0/5 discoverable across all three sweeps even after its keepers are retired.
-		await env.BUCKET.put(
-			`tenants/${parentTenant}/cells/${parentCell}/note`,
-			new Uint8Array([1]),
-		);
+		await env.BUCKET.put(`tenants/${parentTenant}/cells/${parentCell}/note`, new Uint8Array([1]));
 		// Seed 4 dead ephemeral index entries + keepers under cell 0/5.
 		const children = ["0000000000011", "0000000000012", "0000000000013", "0000000000014"];
 		for (const childCell of children) {
@@ -454,9 +451,7 @@ describe("cladefs-gc Worker + WASM", () => {
 				if (prop === "list") {
 					return (options?: R2ListOptions) => {
 						if (options?.prefix?.startsWith("ephemeral/")) {
-							const err = new Error("injected ephemeral walk failure") as Error & { code: string };
-							err.code = "Denied";
-							return Promise.reject(err);
+							return Promise.reject(Object.assign(new Error("walk failed"), { code: "Denied" }));
 						}
 						return target.list(options);
 					};
