@@ -269,7 +269,7 @@ PromoteStage ==
     /\ head = "none"
     /\ \E i \in live :
         /\ i \notin decomm
-        /\ view[i] = 10
+        /\ view[i] = "keeper"
         /\ head' = "ready"
         /\ head_inc' = i
         /\ head_ver' = head_ver + 1
