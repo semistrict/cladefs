@@ -945,6 +945,18 @@ pub fn seeded_bucket(
     odds: bucket_cell::faults::Odds,
     every: Duration,
 ) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
+    let (bucket, gate, _scheduler) = seeded_bucket_with_scheduler(objects, odds, every);
+    (bucket, gate)
+}
+
+/// Like [`seeded_bucket`], also returning the scheduler task's [`madsim::task::AbortHandle`] so
+/// repeated simulations in one process can abort and drain the runner-node scheduler before
+/// dropping the madsim runtime.
+pub fn seeded_bucket_with_scheduler(
+    objects: Arc<object_store::memory::InMemory>,
+    odds: bucket_cell::faults::Odds,
+    every: Duration,
+) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, madsim::task::AbortHandle) {
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
     // Boards 18881/18894 (review 1467 finding 6293): on half of seeds (drawn from the madsim
@@ -957,11 +969,11 @@ pub fn seeded_bucket(
         seeded = seeded.with_list_page(2);
     }
     let seeded = Arc::new(seeded);
-    madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
+    let scheduler = madsim::task::spawn(seeded.gate().schedule(SCHEDULED_EVERY)).abort_handle();
     let backend = Arc::new(bucket_cell::faults::SeededBackend(seeded.clone()));
     let pages = paged.then(|| backend.clone() as Arc<dyn object_store::list::PaginatedListStore>);
     let bucket = ObjectBucket::paged(backend, pages, "").rewriting_every(every);
-    (Arc::new(bucket.unrouted()), seeded.gate())
+    (Arc::new(bucket.unrouted()), seeded.gate(), scheduler)
 }
 
 /// Board 18667: [`Cuts`] are counted: of two windows cutting one link, the first to end mends it
