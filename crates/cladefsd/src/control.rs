@@ -1291,34 +1291,13 @@ impl Control {
         reply(done)
     }
 
-    /// Resolves `(tenant, cell)` for migration hand-over / abort, falling back to the ephemeral
-    /// host journal's recorded path when a prior crash already deleted the local cell directory.
+    /// Resolves `(tenant, cell)` for migration hand-over / abort.
     async fn resolve_migrating_cell(
         &self,
         tenant: u64,
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
-        let id = cell_id(tenant, cell)?;
-        let pool = self.disk_pool()?;
-        let host = Arc::clone(&self.daemon.host);
-        let found = cells::find_managed_cell(pool, id).await.map_err(status)?;
-        let path = if let Some(found) = found {
-            found
-        } else {
-            match cladefs_core::ephemeral_host::host_on(&host) {
-                Ok(ephemeral) => match ephemeral.entry(id).await {
-                    Ok(Some(entry)) => entry.path,
-                    Ok(None) => return Err(status(Errno::ENOENT)),
-                    Err(err) => {
-                        log::warn!("cladefsd: reading ephemeral journal for {id}: {err:#}");
-                        return Err(status(Errno::EIO));
-                    }
-                },
-                Err(Errno::ENOTSUP) => return Err(status(Errno::ENOENT)),
-                Err(err) => return Err(status(err)),
-            }
-        };
-        Ok((id, path))
+        self.resolve_cell(tenant, cell).await
     }
 }
 

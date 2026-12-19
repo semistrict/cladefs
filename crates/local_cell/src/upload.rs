@@ -950,21 +950,22 @@ pub(crate) fn keys_fingerprint() -> String {
     <EphemeralKeys as TypeFingerprint>::fingerprint()
 }
 
-/// cladefs: creates the initial local checkpoint, encryption ring, and ring hold for a new
-/// standalone (parentless) host-local ephemeral cell of `capacity` bytes (cell-directory v19):
-/// wraps a fresh cell KEK under its tenant's KEK via `runtime.keys.kms`, wraps a fresh DEK under
-/// it, and registers the ring so `ForgetTenantKeys`/`ShredTenant` revokes it immediately. Writes
-/// nothing to `bucket`.
+/// cladefs: creates the initial bucket head (`ephemeral_owner: Some(incarnation)`), local
+/// checkpoint, encryption ring, and ring hold for a new standalone (parentless) ephemeral cell of
+/// `capacity` bytes (storage v11 / bucket layout 43).
 pub async fn create_standalone_ephemeral(
     bucket: &RoutedBucket,
     runtime: &Runtime,
     cell: CellId,
     capacity: u64,
     owner: u64,
+    kind: bucket_cell::cell::Kind,
+    incarnation: u64,
 ) -> Result<(crate::LocalCheckpoint, Arc<Ring>, RingHold), Failure> {
     let (kek_secret, kek) = keys::new_cell_kek(&runtime.keys.kms, cell).await?;
     let dek =
         keys::wrap_dek((&kek_secret, kek.generation), cell, 1, &extent_frame::Secret::random());
+    lifecycle::create_ephemeral(bucket, cell, owner, kind, incarnation).await?;
     let ephemeral_keys = EphemeralKeys {
         owner,
         kek: Some(kek.clone()),
@@ -1731,6 +1732,7 @@ impl VersionSource {
     pub async fn forked_ephemeral(
         &self,
         child: Child,
+        kind: bucket_cell::cell::Kind,
         mut inheriting: keys::Inheriting,
         incarnation: u64,
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
@@ -1750,13 +1752,15 @@ impl VersionSource {
             child.cell,
             at.version,
             at.origin,
+            child.owner,
+            kind,
             (incarnation, keys::Parents::Held(&sealing)),
             hint,
         );
         match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
-            Ok(()) => {}
+            Ok(_) => {}
         }
         at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         let (deks, inherited) = given.deks.unwrap_or_default();
@@ -2175,10 +2179,11 @@ impl<D: Dir> Uploader<D> {
     pub async fn forked_ephemeral(
         &self,
         child: Child,
+        kind: bucket_cell::cell::Kind,
         inheriting: keys::Inheriting,
         incarnation: u64,
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
-        self.version_source()?.forked_ephemeral(child, inheriting, incarnation).await
+        self.version_source()?.forked_ephemeral(child, kind, inheriting, incarnation).await
     }
 
     /// cladefs: what a fork of the cell to `child` gives its child, asked for before anything of

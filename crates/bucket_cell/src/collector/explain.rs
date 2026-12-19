@@ -379,7 +379,11 @@ impl Collector {
             return Err(Error::Read("unrecognized reference entry under refs/".to_owned()));
         }
         let head = pass.record.as_ref().ok_or(Error::NoCell)?;
-        if pass.taking() || head.forking().is_some() || head.promoting.is_some() {
+        if pass.taking()
+            || head.forking().is_some()
+            || head.promoting.is_some()
+            || head.ephemeral_owner.is_some()
+        {
             return Err(Error::Raced);
         }
         let parent = head.origin().map(|o| visible(cell, o.parent));

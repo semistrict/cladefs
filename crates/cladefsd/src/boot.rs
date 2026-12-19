@@ -346,10 +346,39 @@ pub(super) async fn boot_embedded_with_vars(
 
     if let Some(dir) = &config.disk.ephemeral_journal {
         let ephemeral = cladefs_core::ephemeral_host::open_on(&daemon.host, dir).await?;
-        let let_go = crate::migration::let_go_handed_over_on(daemon, &ephemeral).await?;
-        log::info!("cladefsd: let go of {let_go} ephemeral cells handed over");
-        let retired = ephemeral.retire_stale().await?;
-        log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
+        let incarnation = ephemeral.incarnation();
+        let numbers = tokio::select! {
+            biased;
+            _ = crate::drain::started(daemon) => {
+                anyhow::bail!("draining during ephemeral incarnation check")
+            }
+            result = startup_meta_read(
+                || home.bucket.ephemeral_buckets(),
+                "listing ephemeral buckets",
+            ) => result?,
+        };
+        for number in numbers {
+            let key = bucket_cell::layout::decommissioned(number, incarnation);
+            let dead = tokio::select! {
+                biased;
+                _ = crate::drain::started(daemon) => {
+                    anyhow::bail!("draining during ephemeral incarnation check")
+                }
+                result = startup_meta_read(
+                    || async {
+                        bucket_cell::bucket::head(&*home.bucket, &key)
+                            .await
+                            .map_err(bucket_cell::Error::from)
+                    },
+                    "checking ephemeral incarnation decommission",
+                ) => result?.is_some(),
+            };
+            anyhow::ensure!(
+                !dead,
+                "ephemeral host incarnation {incarnation:x} was decommissioned and must not be \
+                 reused"
+            );
+        }
     }
 
     // Record configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while
