@@ -317,8 +317,8 @@ fn v39_records_convert_and_wal_is_gated_until_storage_v7() {
     assert_eq!(decoded7.wal, Some(GOLDEN_WAL_UUID));
 }
 
-/// Checks format 40 records and states remain readable at format 41, storage v7 still writes
-/// format 40, and expiring GC `ReaderPin` creation is gated until storage v8 (board 16957).
+/// Checks format 40 records and states remain readable at format 41, and storage v7 still writes
+/// format 40.
 #[test]
 fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
     let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 40);
@@ -341,35 +341,12 @@ fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
     assert_eq!(fmt8, 41);
     assert_eq!(Record::decode(CELL, &bytes8).unwrap().format, 41);
 
-    futures::executor::block_on(async {
-        let base = crate::testing::SimBucket::new();
-        let v7 = crate::testing::Direct(
-            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_WAL)),
-        );
-        let err = crate::reader_pin::ReaderPin::acquire(&v7, CELL, 0)
-            .await
-            .expect_err("storage v7 must refuse ReaderPin::acquire");
-        assert!(
-            matches!(
-                err,
-                crate::Error::FormatGated {
-                    family: "storage",
-                    needed: layout::STORAGE_READER_PINS,
-                    gated: layout::STORAGE_WAL,
-                }
-            ),
-            "unexpected error for storage v7 ReaderPin::acquire: {err:?}"
-        );
-        let v8 = crate::testing::Direct(
-            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_READER_PINS)),
-        );
-        let pin = crate::reader_pin::ReaderPin::acquire(&v8, CELL, 0).await.unwrap();
-        assert!(matches!(
-            layout::kind(pin.key()),
-            Kind::ReaderPin { parent, at: 0 } if parent == CELL
-        ));
-        pin.release(&v8).await.unwrap();
-    });
+    let legacy_pin = layout::reader_pin(CELL, 0, 1);
+    assert!(matches!(
+        layout::kind(&legacy_pin),
+        Kind::ReaderPin { parent, at: 0 } if parent == CELL
+    ));
+    assert_eq!(layout::kind(&legacy_pin).role(), layout::Role::Ignored);
 }
 
 /// The record of `head`, a cell made of 39: every epoch's objects under its own path.

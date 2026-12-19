@@ -16,7 +16,7 @@ use super::{Collector, DrySurvey, Pass, fenced, terminal};
 use crate::bucket::{self, Bucket};
 use crate::layout::{self, CellData, CellId, Keeper, Location, Role};
 use crate::recovery::{self, Checkpoints, State};
-use crate::{Error, passed, reader_pin};
+use crate::{Error, passed};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -327,6 +327,7 @@ impl Trace {
                 | Role::CollectorLease { .. }
                 | Role::Former { .. }
                 | Role::External
+                | Role::Ignored
                 | Role::Unknown => continue,
             };
             let fate = if before.contains(key) {
@@ -502,20 +503,7 @@ impl Collector {
                             reference.status = "stale, awaiting mirror recovery";
                         }
                     }
-                    Role::Keeper(Keeper::ReaderPin { .. }) => {
-                        reference.kind = "reader_pin";
-                        let expired = reader_pin::stale(bucket, meta);
-                        if parent == pass.cell
-                            && expired != pass.reapable_reader_pins.contains(&meta.key)
-                        {
-                            return Err(Error::Raced);
-                        }
-                        if expired {
-                            reference.status = "expired";
-                            result.push(reference);
-                            continue;
-                        }
-                    }
+                    Role::Ignored => continue,
                     Role::Former { cell, format } => return Err(Error::Format { cell, format }),
                     Role::CellData(_)
                     | Role::Head { .. }
@@ -537,9 +525,7 @@ impl Collector {
     }
 }
 
-/// The skip digest alone deliberately ignores reader refreshes, recordings and the lease.
-/// Compare those too. Expiry can change the result even if no object changed.
-#[deny(clippy::wildcard_enum_match_arm)]
+/// Verify the cell listing and collector lease did not change during the dry-run explain pass.
 async fn check_cut(
     bucket: &impl Bucket,
     pass: &Pass,
@@ -550,26 +536,6 @@ async fn check_cut(
     if Some(listed.digest) != first
         || listed.objects != pass.objects
         || fenced(bucket, pass.cell, epoch).await?
-        || listed.objects.values().any(|meta| match layout::kind(&meta.key).role() {
-            Role::Keeper(Keeper::ReaderPin { .. }) => {
-                reader_pin::stale(bucket, meta) != pass.reapable_reader_pins.contains(&meta.key)
-            }
-            Role::Keeper(
-                Keeper::Fork { .. }
-                | Keeper::Ephemeral { .. }
-                | Keeper::MirrorHold { .. }
-                | Keeper::MirrorPin { .. },
-            )
-            | Role::CellData(_)
-            | Role::Head { .. }
-            | Role::Evidence { .. }
-            | Role::Retired { .. }
-            | Role::Mirror { .. }
-            | Role::CollectorLease { .. }
-            | Role::Former { .. }
-            | Role::External
-            | Role::Unknown => false,
-        })
     {
         return Err(Error::Raced);
     }

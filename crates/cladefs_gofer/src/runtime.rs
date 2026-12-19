@@ -55,6 +55,9 @@ pub struct GoferVmConfig {
     /// reclaim).
     pub dax_private_mib: u64,
     pub read_only: bool,
+    /// Optional immutable uploaded version of the cell to open strictly read-only via
+    /// `Opening::DiskVersion` (requires `read_only = true` and a non-zero version).
+    pub version: Option<u64>,
     pub vsock_port: u32,
     /// Negotiate `/dev/kwshm` sealed-memfd bulk slots at boot (default `true`). When enabled,
     /// setup failures fail hard instead of silently falling back to inline vsock.
@@ -76,6 +79,7 @@ impl GoferVmConfig {
             memory_mib: 256,
             dax_private_mib: DEFAULT_DAX_PRIVATE_MIB,
             read_only: false,
+            version: None,
             vsock_port: DEFAULT_VSOCK_PORT,
             enable_shm: false,
             #[cfg(test)]
@@ -216,12 +220,23 @@ impl GoferVm {
         #[cfg(not(test))]
         let ready_timeout = READY_TIMEOUT;
 
+        let cell_arg = match cfg.version {
+            Some(0) => bail!("version must be non-zero"),
+            Some(version) => {
+                if !cfg.read_only {
+                    bail!("opening a version ({cell}@{version}) requires read_only = true");
+                }
+                format!("{cell}@{version}")
+            }
+            None => cell.to_string(),
+        };
         let mut proc_cfg = W2cDaxProcessConfig::for_vm_socket(
             cfg.kernel.clone(),
             vm_socket.to_path_buf(),
-            cell.to_string(),
+            cell_arg,
         );
         proc_cfg.read_only = cfg.read_only;
+        proc_cfg.read_only_cell = cfg.version.is_some();
         proc_cfg.memory_mib = cfg.memory_mib;
         proc_cfg.dax_private_mib = cfg.dax_private_mib;
         proc_cfg.initrd = Some(build_pid1_initrd_cpio(&bin_bytes)?);

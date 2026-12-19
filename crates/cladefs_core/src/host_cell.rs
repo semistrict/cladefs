@@ -1685,82 +1685,7 @@ pub async fn fork_local_on(
         .await
 }
 
-/// cladefs: forks an uploaded scratch version `version` of the writable cell `local`, whose
-/// uploader is `uploader`, to `child` made on this host (board 16541): when the writer retains
-/// `version`'s in-memory state, opens the child at `path` immediately on that state and runs the
-/// fork's bucket protocol in the background ([`upload::First::Fork`]), holding `scratch` pinned
-/// until the protocol completes and then releasing `version` into the parent's background drop
-/// queue. Falls back to synchronous `fork_with_on` (returning `Ok(None)`) while keeping `scratch`
-/// continuously pinned if the writer did not retain an in-memory snapshot for `version` (review
-/// 897 #5259).
-pub async fn fork_local_version_on(
-    host: &crate::Host,
-    local: &LocalCell<HostDir>,
-    uploader: &Uploader<HostDir>,
-    (version, path, child, token): (u64, &Path, Child, Option<u64>),
-    scratch: upload::ScratchVersionHold,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
-    keeping: upload::Options,
-) -> Result<Option<Opened>, Error> {
-    if let Err(err) = may_fork_into(local.description().cell, uploader, child.cell.tenant) {
-        if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
-            log::error!(
-                "cladefs: live fork of {:?} to {:?} refused and its version {version:x} was not \
-                 dropped: {failure}",
-                local.description().cell,
-                child.cell,
-            );
-        }
-        return Err(err);
-    }
-    let fork = match uploader.local_fork_version(version, child, scratch).await {
-        Ok(upload::LocalForkAttempt::Local(fork)) => fork,
-        Ok(upload::LocalForkAttempt::Fallback(scratch)) => {
-            let forked = fork_with_on(
-                host,
-                ChildBase::local(local)?,
-                ForkSource::Local(local, uploader),
-                path,
-                child,
-                prepare,
-                |child, inheriting| uploader.fork_version(version, child, inheriting),
-            )
-            .await;
-            if forked.is_ok() {
-                // Dropping `scratch` atomically moves `version` from `pending_drops.held` into
-                // `pending_drops.queued` with no unguarded window (review 897 #5259).
-                drop(scratch);
-                return Ok(None);
-            }
-            if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
-                log::error!(
-                    "cladefs: fallback live fork of {:?} to {:?} failed and its version \
-                     {version:x} was not dropped: {failure}",
-                    local.description().cell,
-                    child.cell,
-                );
-            }
-            return Err(forked.unwrap_err());
-        }
-        Err((err, scratch)) => {
-            if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
-                log::error!(
-                    "cladefs: live fork of {:?} to {:?} failed before starting local fork and its \
-                     version {version:x} was not dropped: {failure}",
-                    local.description().cell,
-                    child.cell,
-                );
-            }
-            return Err(err.into());
-        }
-    };
-    fork_local_with_on(host, ChildBase::local(local)?, (path, child, token), prepare, keeping, fork)
-        .await
-        .map(Some)
-}
-
-/// Shared local child directory creation and unborn opening used by [`fork_local_on`] and
-/// [`fork_local_version_on`] (boards 16305, 16541).
+/// Local child directory creation and unborn opening used by [`fork_local_on`] (board 16305).
 pub(crate) async fn fork_local_with_on(
     host: &crate::Host,
     base: ChildBase,
@@ -1971,58 +1896,6 @@ pub fn versions_made() -> usize {
 /// cladefs: where the cell `host` made the version `version` of `cell` of is, if it did.
 pub fn version_made_of_on(host: &crate::Host, cell: CellId, version: u64) -> Option<PathBuf> {
     host.host_cells().versions_made.lock().unwrap().get(&(cell, version)).cloned()
-}
-
-/// Forks `local`, its cell's version `version` made and uploaded, directly in the bucket to
-/// `child` on `host`, without materializing a temporary version directory on disk (board 11701).
-pub async fn fork_through_on(
-    host: &crate::Host,
-    local: &LocalCell<HostDir>,
-    uploader: &Uploader<HostDir>,
-    version: u64,
-    path: &Path,
-    child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
-) -> Result<(), Error> {
-    let forked = fork_with_on(
-        host,
-        ChildBase::local(local)?,
-        ForkSource::Local(local, uploader),
-        path,
-        child,
-        prepare,
-        |child, inheriting| uploader.fork_version(version, child, inheriting),
-    )
-    .await;
-    // On success, drop the fork's scratch version asynchronously on the uploader loop so `ForkCell`
-    // does not wait on the drop's bucket state write and confirmation GET (board 16542). On
-    // failure, drop it synchronously before returning the error (TASK-609).
-    if forked.is_ok() {
-        uploader.drop_versions_background(std::collections::BTreeSet::from([version]));
-        return Ok(());
-    }
-    let dropped = uploader.drop_versions(&std::collections::BTreeSet::from([version])).await;
-    if let Err(failure) = dropped {
-        log::error!(
-            "cladefs: fork of {:?} to {:?} failed and its version {version:x} was not dropped: \
-             {failure}",
-            local.description().cell,
-            child.cell,
-        );
-    }
-    forked
-}
-
-#[cfg(test)]
-pub async fn fork_through(
-    local: &LocalCell<HostDir>,
-    uploader: &Uploader<HostDir>,
-    version: u64,
-    path: &Path,
-    child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
-) -> Result<(), Error> {
-    fork_through_on(crate::Host::process(), local, uploader, version, path, child, prepare).await
 }
 
 /// cladefs: the error of a fork to `cell` that failed with `err`: `EEXIST` for an ID another cell

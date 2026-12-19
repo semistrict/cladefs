@@ -35,7 +35,6 @@ use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
 use crate::dax::{Dax, DaxMapping, DaxWindow, SecondStage, Source, WindowChangeKind};
 use crate::error::{Errno, Error, Result};
-use crate::faults::failpoint;
 use crate::halt::{CellRwLock, Halt};
 use crate::host_cell;
 #[cfg(not(madsim))]
@@ -60,7 +59,6 @@ mod forks;
 mod versions;
 mod window;
 
-pub use forks::*;
 pub use versions::*;
 pub use window::*;
 

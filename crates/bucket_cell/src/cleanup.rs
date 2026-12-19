@@ -800,21 +800,20 @@ mod tests {
         write_commit(&writer, vec![(e2, b2.clone())], vec![e1]).await;
         writer.checkpoint().await.unwrap();
 
-        // Install an ALREADY-EXPIRED (stale) reader pin at s0.
-        let pin = crate::reader_pin::ReaderPin::acquire(&*bucket, CELL, s0).await.unwrap();
-        sim.advance(crate::reader_pin::PIN_STALE + 1);
-        let pin_meta = bucket.head(pin.key()).await.unwrap();
-        assert!(crate::reader_pin::stale(&*bucket, &pin_meta));
+        // Install a legacy reader pin key directly under refs/<s0>/: inline cleanup uses a
+        // delimiter listing of refs/ so any key under refs/<s0>/ conservatively keeps s0.
+        let pin_key = layout::reader_pin(CELL, s0, 1);
+        bucket::create(&*bucket, &pin_key, Vec::new()).await.unwrap();
 
-        // Writer inline cleanup is conservative: even stale reader pins keep s0.
+        // Writer inline cleanup is conservative: any key under refs/<s0>/ keeps s0.
         let _ = run_cleanup(&*bucket, &writer).await.unwrap();
         assert!(
             bucket.head(&s0_key).await.is_ok(),
-            "stale reader pin must keep its origin's segment"
+            "ref key under refs/<s0>/ must keep its origin's segment"
         );
 
         // Remove the pin, add an unrecognized direct key under refs/: cleanup must abort.
-        bucket.delete(pin.key()).await.unwrap();
+        bucket.delete(&pin_key).await.unwrap();
         let bogus = format!("{}future-direct-key", layout::references(CELL));
         bucket::create(&*bucket, &bogus, Vec::new()).await.unwrap();
         let result = run_cleanup(&*bucket, &writer).await.unwrap();

@@ -3179,7 +3179,7 @@ async fn fork_ephemeral(
 async fn ephemeral_reopens_after_base_retirement() {
     use bucket_cell::{
         Bucket as _, bucket, bucket::PutMode, collector::Collector, layout, layout::Keys as _,
-        lifecycle, reader_pin::ReaderPin,
+        lifecycle,
     };
     use cladefs::cladefsd::control::proto::DropCellRequest;
 
@@ -3291,8 +3291,10 @@ async fn ephemeral_reopens_after_base_retirement() {
         .await
         .unwrap();
 
-    // A reader can pin an earlier segment without any checkpoint of its own.
-    let pin = ReaderPin::acquire(&*bucket, base, 0).await.unwrap();
+    // A standing ephemeral reference can keep an earlier segment without any checkpoint of its own.
+    let earlier_ref =
+        layout::ephemeral_reference(base, 0, 99, cladefs::CellId { tenant: 0, id: child + 1 });
+    bucket::create(&*bucket, &earlier_ref, Vec::new()).await.unwrap();
     manager
         .spawn(async move {
             connect(1).await.drop_cell(DropCellRequest { tenant: 0, cell: child }).await.unwrap();
@@ -3302,7 +3304,7 @@ async fn ephemeral_reopens_after_base_retirement() {
     let segment = layout::flat::segment(base, 0, head.epoch_of(0).unwrap());
     gc.collect_cell(&*bucket, base, 11).await.unwrap();
     assert!(bucket::head(&*bucket, &segment).await.unwrap().is_some());
-    pin.release(&*bucket).await.unwrap();
+    bucket.delete(&earlier_ref).await.unwrap();
     gc.collect_cell(&*bucket, base, 12).await.unwrap();
     for key in [&exact, &other, &segment] {
         assert!(bucket::head(&*bucket, key).await.unwrap().is_none(), "{key}");
@@ -3937,7 +3939,6 @@ async fn lost_history_with_standing_references() {
     let segment = layout::flat::segment(parent, 0, 1);
     bucket::create(&own, &segment, vec![1]).await.unwrap();
     for key in [
-        layout::reader_pin(parent, 1, 11),
         layout::ephemeral_reference(parent, 1, 12, child),
         layout::hold(parent, 1, 2, 13),
         layout::legacy_hold(parent, 1, 2),
@@ -3949,6 +3950,9 @@ async fn lost_history_with_standing_references() {
         assert!(bucket::head(&own, &segment).await.unwrap().is_some());
         own.delete(&key).await.unwrap();
     }
+    // Legacy ReaderPin keys in old data are ignored by GC and do not block collection.
+    let legacy_pin = layout::reader_pin(parent, 1, 11);
+    bucket::create(&own, &legacy_pin, vec![]).await.unwrap();
     collector::collect_cell(&own, parent, 3).await.unwrap();
     assert!(bucket::head(&own, &segment).await.unwrap().is_none());
 }
@@ -3995,7 +3999,6 @@ async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     for child_ref in [
         layout::reference(intermediate, 2, grandchild),
         layout::ephemeral_reference(intermediate, 2, 12, grandchild),
-        layout::reader_pin(intermediate, 2, 11),
         format!("{}future", layout::origin(intermediate, 2)),
     ] {
         bucket::create(&own, &child_ref, vec![]).await.unwrap();

@@ -81,23 +81,25 @@ pub fn over(cell: Arc<CellClient>, window: u64, options: Options) -> Result<Arc<
     }
 }
 
-/// The database on the existing SQLite cell `cell` that the daemon listening at `socket` serves,
-/// mapped as [`open`] maps it, into a window as large as the cell's capacity; and its opening, told
-/// if the daemon goes. A cell of another kind is refused (`EINVAL`). When `read_only`, opens the
-/// cell's latest uploaded bucket state without placing it or taking a fencing token (board 16957).
+/// The database on the existing SQLite cell `cell` (or immutable `version`, strictly read-only)
+/// that the daemon listening at `socket` serves, mapped as [`open`] maps it, into a window as large
+/// as the cell's capacity; and its opening, told if the daemon goes. A cell of another kind is
+/// refused (`EINVAL`).
 fn open_cell(
     socket: &Path,
     cell: CellId,
-    read_only: bool,
+    version: Option<u64>,
     options: Options,
 ) -> Result<(Opened, Arc<Database>), Error> {
-    let opened = cladefs::DaemonConnection::connect(socket).and_then(|daemon| match read_only {
-        true => daemon.open_sqlite_cell_read_only(cell),
-        false => daemon.open_sqlite_cell(cell),
+    let opened = cladefs::DaemonConnection::connect(socket).and_then(|daemon| match version {
+        Some(version) => daemon.open_sqlite_version(cell, version),
+        None => daemon.open_sqlite_cell(cell),
     });
-    let client = opened.map_err(Error::new).with_context(|| {
-        let mode = if read_only { " read-only" } else { "" };
-        format!("opening SQLite cell {cell}{mode} on the daemon at {}", socket.display())
+    let client = opened.map_err(Error::new).with_context(|| match version {
+        Some(version) => {
+            format!("opening SQLite cell {cell}@{version} read-only on {}", socket.display())
+        }
+        None => format!("opening SQLite cell {cell} on the daemon at {}", socket.display()),
     })?;
     let lost = Arc::new(AtomicBool::new(false));
     let told = lost.clone();
@@ -137,7 +139,7 @@ pub struct Cells {
 struct Grant {
     socket: PathBuf,
     cell: CellId,
-    read_only: bool,
+    version: Option<u64>,
 }
 
 /// The cells granted: each by its name, and each name by its cell, so that a cell granted again
@@ -206,20 +208,30 @@ impl Cells {
     /// was. The name is what lets SQL open the cell: give it to no SQL but the connections that are
     /// to reach the cell.
     pub fn grant(&self, socket: &Path, cell: CellId) -> Result<String, Error> {
-        self.grant_with(socket, cell, false)
+        self.grant_with(socket, cell, None)
     }
 
-    /// Grants SQLite cell `cell` on the daemon at `socket` for strictly read-only opens at its
-    /// latest uploaded bucket state, requiring no placement or fencing token (board 16957).
-    ///
-    /// Returns a distinct capability name from [`Cells::grant`]; granting the same `(socket, cell)`
-    /// read-only again returns the same read-only name.
-    pub fn grant_read_only(&self, socket: &Path, cell: CellId) -> Result<String, Error> {
-        self.grant_with(socket, cell, true)
+    /// Grants an uploaded immutable `version` of SQLite cell `cell` on the daemon at `socket` for
+    /// strictly read-only opens without placing the cell.
+    pub fn grant_read_only(
+        &self,
+        socket: &Path,
+        cell: CellId,
+        version: u64,
+    ) -> Result<String, Error> {
+        if version == 0 {
+            anyhow::bail!("version must be non-zero");
+        }
+        self.grant_with(socket, cell, Some(version))
     }
 
-    fn grant_with(&self, socket: &Path, cell: CellId, read_only: bool) -> Result<String, Error> {
-        let grant = Grant { socket: socket.to_owned(), cell, read_only };
+    fn grant_with(
+        &self,
+        socket: &Path,
+        cell: CellId,
+        version: Option<u64>,
+    ) -> Result<String, Error> {
+        let grant = Grant { socket: socket.to_owned(), cell, version };
         let mut grants = self.grants.lock().unwrap();
         if let Some(name) = grants.names.get(&grant) {
             return Ok(name.clone());
@@ -265,8 +277,8 @@ impl Cells {
             None => {
                 // Revoked since `open` looked: as if it had been before.
                 let granted = self.grants.lock().unwrap().by_name.get(name).cloned();
-                let Grant { socket, cell, read_only } = granted.ok_or(NotGranted)?;
-                let (opening, database) = open_cell(&socket, cell, read_only, self.options)?;
+                let Grant { socket, cell, version } = granted.ok_or(NotGranted)?;
+                let (opening, database) = open_cell(&socket, cell, version, self.options)?;
                 *opened = opening;
                 database
             }

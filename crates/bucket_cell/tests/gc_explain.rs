@@ -12,7 +12,7 @@ use bucket_cell::collector::{
 use bucket_cell::evidence::{self, Of, Unit};
 use bucket_cell::layout::{CellId, NewVersion, Origin, test_cell};
 use bucket_cell::testing::{self, Direct, Fault, SimBucket, VERSION};
-use bucket_cell::{Bucket, Commit, Error, SegmentBuilder, Writer, layout, lifecycle, reader_pin};
+use bucket_cell::{Bucket, Commit, Error, SegmentBuilder, Writer, bucket, layout, lifecycle};
 use extent_device::ExtentId;
 use futures::executor::block_on;
 use std::collections::{BTreeMap, BTreeSet};
@@ -225,17 +225,16 @@ fn nested_and_cross_tenant_forks_keep_the_origin_without_disclosing_the_other_te
         let private = CellId { tenant: 987654, id: 124578 };
         writer.share_version(VERSION, true).await.unwrap();
         testing::fork_version(&*bucket, private, VERSION, origin, 29).await.unwrap();
-        // Relisting an expired reader at a still-referenced origin inhibits pass caching.
-        // It must not hide the surviving forks or count the reader as a live hold.
-        reader_pin::ReaderPin::acquire(&*bucket, cell, origin.at).await.unwrap();
-        bucket.0.advance(reader_pin::PIN_STALE + 1);
+        // Legacy reader-pin keys in old buckets are ignored by GC and do not hide surviving forks.
+        bucket::create(&*bucket, &layout::reader_pin(cell, origin.at, 1), Vec::new())
+            .await
+            .unwrap();
         let (report, requests) =
             bucket.0.served(Collector::new().explain_cell(&*bucket.0, cell, None));
         let report = report.unwrap();
         assert!(requests.iter().all(|r| !r.contains(&private.prefix())
             && !r.starts_with("put ")
             && !r.starts_with("delete ")));
-        assert!(report.references.iter().any(|r| r.status == "expired"));
         let text = serde_json::to_string(&report).unwrap();
         assert!(!text.contains(&private.to_string()));
         assert!(report.references.iter().any(|r| r.child.as_deref() == Some("other tenant")));
@@ -251,20 +250,8 @@ fn nested_and_cross_tenant_forks_keep_the_origin_without_disclosing_the_other_te
 }
 
 #[test]
-fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries() {
+fn decommissioned_host_retirement_reclaims_on_next_pass() {
     block_on(async {
-        for expired in [false, true] {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
-            let bucket = Arc::new(Direct(sim.clone()));
-            let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
-            let pin =
-                reader_pin::ReaderPin::acquire(&*bucket, writer.cell(), origin.at).await.unwrap();
-            sim.advance(reader_pin::PIN_STALE + u64::from(expired));
-            let report = compare(&bucket, &writer, VERSION).await;
-            assert_eq!(report.drop.unwrap().reclaimable_bytes > 0, expired);
-            assert_eq!(report.references.iter().any(|r| r.status == "expired"), expired);
-            assert_eq!(!sim.keys().contains(&pin.key().to_owned()), expired);
-        }
         let bucket = Arc::new(Direct(SimBucket::new()));
         let (writer, origin) = image(&bucket, test_cell(1), &[VERSION]).await;
         lifecycle::refer_ephemeral(&*bucket, origin, 42, test_cell(4)).await.unwrap();
@@ -304,7 +291,7 @@ fn mirror_hold_keeps_original_without_counting_or_mutating_copy() {
 }
 
 #[test]
-fn pin_appearing_after_survey_invalidates_estimate() {
+fn reference_appearing_after_survey_invalidates_estimate() {
     let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
     let bucket = Arc::new(Direct(sim.clone()));
     let (writer, origin) = block_on(image(&bucket, test_cell(1), &[VERSION]));
@@ -319,7 +306,7 @@ fn pin_appearing_after_survey_invalidates_estimate() {
         let request = sim.describe(0);
         sim.complete(0, Fault::None);
         if request == format!("list {}", layout::references(writer.cell())) {
-            block_on(reader_pin::ReaderPin::acquire(&*bucket, writer.cell(), origin.at)).unwrap();
+            block_on(lifecycle::refer_ephemeral(&*bucket, origin, 42, test_cell(4))).unwrap();
             inserted = true;
         }
     };
@@ -557,8 +544,7 @@ mod handoff {
         let (writer, origin) = image(&inner, cell, &[VERSION]).await;
         lifecycle::refer_ephemeral(&*inner, origin, 42, test_cell(4)).await.unwrap();
         let pin_at = if relist { origin.at } else { origin.at + 1 };
-        reader_pin::ReaderPin::acquire(&*inner, cell, pin_at).await.unwrap();
-        sim.advance(reader_pin::PIN_STALE + 1);
+        bucket::create(&*inner, &layout::reader_pin(cell, pin_at, 1), Vec::new()).await.unwrap();
         writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
         let split = if relist { layout::origin(cell, origin.at) } else { layout::references(cell) };
         (writer, Pages { inner, origin, split, transfer })
@@ -569,8 +555,7 @@ mod handoff {
     }
 
     #[test]
-    #[ignore = "board 18881: collector::active_referenced flat-lists <C>refs/<at>/ and misses a migrating origin across pages"]
-    fn stale_pin_relist_preserves_migrating_origin() {
+    fn legacy_pin_preserves_migrating_origin() {
         block_on(async {
             let pages = setup(true, Transfer::Migrate).await;
             let cell = pages.origin.parent;
@@ -592,8 +577,7 @@ mod handoff {
     }
 
     #[test]
-    #[ignore = "board 18881: collector::active_referenced flat-lists <C>refs/<at>/ and misses a promoting origin across pages"]
-    fn stale_pin_relist_preserves_promoting_origin() {
+    fn legacy_pin_preserves_promoting_origin() {
         block_on(async {
             let pages = setup(true, Transfer::Promote).await;
             let cell = pages.origin.parent;
@@ -619,7 +603,7 @@ mod handoff {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
             let bucket = Direct(sim);
             let cell = test_cell(1);
-            reader_pin::ReaderPin::acquire(&bucket, cell, 1).await.unwrap();
+            bucket::create(&bucket, &layout::reader_pin(cell, 1, 1), Vec::new()).await.unwrap();
             let unknown = format!("{}future", layout::origin(cell, 2));
             bucket.put(&unknown, bytes::Bytes::new(), PutMode::Create).await.unwrap();
             let held = bucket_cell::cleanup::list_refs(&bucket, cell).await.unwrap().ats;

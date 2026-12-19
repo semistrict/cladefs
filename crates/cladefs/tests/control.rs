@@ -378,9 +378,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     let vm_a2 = host_a.open(cell);
     let payload_v2 = pattern(42);
     let extent2 = cladefs::ExtentId { cell: cell.id, sequence: 2 };
-    vm_a2
-        .write(extent2, 0, &[cladefs::VolatileSlice::from(&payload_v2[..])])
-        .unwrap();
+    vm_a2.write(extent2, 0, &[cladefs::VolatileSlice::from(&payload_v2[..])]).unwrap();
     vm_a2.commit(Some(b"v2")).unwrap();
     drop(vm_a2);
     host_a.wait_closed(cell);
@@ -419,7 +417,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     let read_disk = |host: &Daemon| {
         let reader = cladefs::DaemonConnection::connect(&host.vms)
             .unwrap()
-            .open_disk_read_only(cell)
+            .open_disk_version(cell.to_string(), v2.version)
             .unwrap();
         assert!(reader.is_read_only());
         assert_eq!(reader.root().unwrap(), b"v2");
@@ -427,14 +425,17 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
         reader
     };
     let local_reader = read_disk(&host_a);
-    let standalone = host_a
-        .runtime
-        .block_on(cladefs::Storage::read_disk_on(host_a.inner.host(), &host_a.cell_path(cell)))
-        .unwrap();
-    assert!(standalone.is_read_only());
-    assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
     let after = epoch(&host_a);
     assert_eq!(after, before);
+
+    // ForkCell with version == 0 (live fork of mutable cell) is refused with INVALID_ARGUMENT.
+    let live_fork = host_a.runtime.block_on(host_a.client.fork_cell(ForkCellRequest {
+        tenant: cell.tenant,
+        cell: cell.id,
+        version: 0,
+        ..Default::default()
+    }));
+    assert_eq!(failure(live_fork), (Code::InvalidArgument, Errno::EINVAL));
 
     // A higher placement on the cold host fences the old epoch. Listing must
     // still work when it needs to recover that unfinished take.
@@ -463,16 +464,12 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
 
     // Host A's active writer was not fenced and can still commit and sync.
     let extent3 = cladefs::ExtentId { cell: cell.id, sequence: 3 };
-    vm_a_live
-        .write(extent3, 0, &[cladefs::VolatileSlice::from(&pattern(43)[..])])
-        .unwrap();
+    vm_a_live.write(extent3, 0, &[cladefs::VolatileSlice::from(&pattern(43)[..])]).unwrap();
     vm_a_live.commit(Some(b"after-list")).unwrap();
     drop(vm_a_live);
     host_a.wait_closed(cell);
     host_a.sync(cell).unwrap();
 
-    assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
-    drop(standalone);
     for reader in [local_reader, remote_reader] {
         assert_eq!(reader.root().unwrap(), b"v2");
         let mut bytes = vec![0; payload_v2.len()];
@@ -589,10 +586,12 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     host_a.sync(shredded_cell).unwrap();
     host_a
         .runtime
-        .block_on(host_a.client.shred_cell(ShredCellRequest {
-            tenant: shredded_cell.tenant,
-            cell: shredded_cell.id,
-        }))
+        .block_on(
+            host_a.client.shred_cell(ShredCellRequest {
+                tenant: shredded_cell.tenant,
+                cell: shredded_cell.id,
+            }),
+        )
         .unwrap();
     assert_eq!(
         failure(host_b.list_versions(shredded_cell)),
@@ -662,7 +661,10 @@ fn upload_dispatch_and_framing_metrics_exported_per_host() {
     assert_eq!(parse_sample(&after, "cladefsd_upload_puts_in_flight"), 0.0);
     let put_count = parse_sample(&after, "cladefsd_upload_put_duration_seconds_count");
     assert!(put_count >= 1.0, "expected >= 1 completed upload PUT, got {put_count}");
-    assert_eq!(parse_sample(&after, "cladefsd_upload_put_duration_seconds_bucket{le=\"+Inf\"}"), put_count);
+    assert_eq!(
+        parse_sample(&after, "cladefsd_upload_put_duration_seconds_bucket{le=\"+Inf\"}"),
+        put_count
+    );
     assert_eq!(parse_sample(&after, "cladefsd_upload_put_bytes_count"), put_count);
     assert_eq!(parse_sample(&after, "cladefsd_upload_put_bytes_bucket{le=\"+Inf\"}"), put_count);
     assert!(parse_sample(&after, "cladefsd_upload_put_bytes_sum") > 0.0);

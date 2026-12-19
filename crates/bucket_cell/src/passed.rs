@@ -235,9 +235,7 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
                 | layout::Keeper::MirrorPin { .. }
                 | layout::Keeper::MirrorHold { .. },
             ) => references.push(meta.key),
-            layout::Role::Keeper(
-                layout::Keeper::Ephemeral { .. } | layout::Keeper::ReaderPin { .. },
-            )
+            layout::Role::Keeper(layout::Keeper::Ephemeral { .. })
             | layout::Role::CellData(_)
             | layout::Role::Head { .. }
             | layout::Role::Evidence { .. }
@@ -246,6 +244,7 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
             | layout::Role::CollectorLease { .. }
             | layout::Role::Former { .. }
             | layout::Role::External
+            | layout::Role::Ignored
             | layout::Role::Unknown => drop(objects.insert(meta.key.clone(), meta)),
         }
     }
@@ -285,13 +284,7 @@ fn digest_of(digest: &mut Sha256, meta: &Meta) {
     text(digest, Some(&meta.key));
     digest.update(meta.size.to_le_bytes());
     match layout::kind(&meta.key).role() {
-        layout::Role::Keeper(layout::Keeper::ReaderPin { .. }) => {
-            // Expiring reader pins rewrite the same key periodically to renew their TTL; omitting
-            // `modified` and `version` lets idle cells with live readers still skip via
-            // `Looked::Unchanged`, while `has_stale_reader_pins` checks `meta.modified` directly to
-            // break the skip as soon as any pin expires (board 16957, review 1004 #5603).
-            return;
-        }
+        layout::Role::Ignored => return,
         layout::Role::Keeper(
             layout::Keeper::Fork { .. }
             | layout::Keeper::Ephemeral { .. }

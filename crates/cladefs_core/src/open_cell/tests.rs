@@ -224,12 +224,15 @@ fn serves_whatever_a_guest_asks() {
                         Request::Free(e) => cell.free(extent(e)),
                         Request::Fork => {
                             let (path, fork) = forks.next().unwrap();
-                            cell.fork_to(
-                                path,
-                                crate::CellId { id: cell.cell().id + fork, ..cell.cell() },
-                            )
-                            .await
-                            .map_err(|_| Errno::EIO)
+                            let err = cell
+                                .fork_to(
+                                    path,
+                                    crate::CellId { id: cell.cell().id + fork, ..cell.cell() },
+                                )
+                                .await
+                                .expect_err("forking a live mutable cell must be refused");
+                            prop_assert_eq!(err.errno(), Some(Errno::EINVAL));
+                            Err(Errno::EINVAL)
                         }
                     };
                 }
