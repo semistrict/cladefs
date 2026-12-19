@@ -410,24 +410,46 @@ pub async fn retire_decommissioned_ephemeral_indexes(
     // per-child keeper.
     let per_child_keeper = bucket.ratchet().storage() >= layout::STORAGE_EPHEMERAL_KEEPER;
     let mut retired = 0usize;
+    let mut failed = 0u64;
+    // Board 19141: charge `budget` only on successful retirements so permanently failing entries
+    // at the front of an incarnation's listing cannot starve healthy entries behind them, while
+    // bounding failed/skipped entries separately (`4 * retirement_cap`, clamped to `[64, 256]`)
+    // so total bucket requests per bounded invocation stay strictly capped (well under Workers'
+    // 1000-subrequest limit at the default 64-retirement cap).
+    let max_failed = budget
+        .and_then(Budget::remaining_objects)
+        .map(|rem| if rem == 0 { 0 } else { rem.saturating_mul(4).clamp(64, 256) });
     for &inc in tombstones.intersection(&indexed_incs) {
         let dead = BTreeSet::from([inc]);
         let inc_prefix = layout::ephemeral_indexes(bucket_number, inc);
         let mut after: Option<String> = None;
         loop {
-            let page_max = match budget.and_then(Budget::remaining_objects) {
-                Some(0) => {
-                    return Ok(EphemeralIndexWalk {
-                        retired,
-                        decommissioned: tombstones,
-                        truncated: true,
-                    });
-                }
-                Some(left) => usize::try_from(left)
+            let left = budget.and_then(Budget::remaining_objects);
+            if left == Some(0) {
+                return Ok(EphemeralIndexWalk {
+                    retired,
+                    decommissioned: tombstones,
+                    truncated: true,
+                });
+            }
+            let failed_left = max_failed.map(|limit| limit.saturating_sub(failed));
+            if failed_left == Some(0) {
+                return Ok(EphemeralIndexWalk {
+                    retired,
+                    decommissioned: tombstones,
+                    truncated: true,
+                });
+            }
+            let page_max = match (left, failed_left) {
+                (Some(r), Some(f)) => usize::try_from(r.saturating_add(f))
                     .unwrap_or(bucket::LIST_PAGE)
                     .saturating_add(1)
                     .min(bucket::LIST_PAGE),
-                None => bucket::LIST_PAGE,
+                (Some(r), None) => usize::try_from(r)
+                    .unwrap_or(bucket::LIST_PAGE)
+                    .saturating_add(1)
+                    .min(bucket::LIST_PAGE),
+                _ => bucket::LIST_PAGE,
             };
             let page = bucket::list_delimited_page(
                 bucket,
@@ -442,7 +464,9 @@ pub async fn retire_decommissioned_ephemeral_indexes(
                 if of != inc {
                     continue;
                 }
-                if budget.is_some_and(|b| !b.take(1, 0)) {
+                if budget.is_some_and(|b| b.remaining_objects() == Some(0))
+                    || max_failed.is_some_and(|limit| failed >= limit)
+                {
                     return Ok(EphemeralIndexWalk {
                         retired,
                         decommissioned: tombstones,
@@ -463,9 +487,21 @@ pub async fn retire_decommissioned_ephemeral_indexes(
                 }
                 .await;
                 match step {
-                    Ok(()) => retired += 1,
+                    Ok(()) => {
+                        retired += 1;
+                        if let Some(b) = budget
+                            && !b.take(1, 0)
+                        {
+                            return Ok(EphemeralIndexWalk {
+                                retired,
+                                decommissioned: tombstones,
+                                truncated: true,
+                            });
+                        }
+                    }
                     Err(err @ Error::Refused(_)) => return Err(err),
                     Err(err) => {
+                        failed = failed.saturating_add(1);
                         log::warn!(
                             "cladefs-gc: skipping dead ephemeral index {} (left for retry): {err}",
                             meta.key

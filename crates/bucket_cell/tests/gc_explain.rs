@@ -2348,54 +2348,54 @@ mod handoff {
     // - 0 keeper GETs on an idle parent,
     // - 0 keeper GETs on a named version with N live forks (even when tombstones exist),
     // - at most N - 1 keeper GETs on a dropped version with N live forks after one closes.
+    struct CountingKeeperGets {
+        inner: Arc<Direct>,
+        keeper_gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Bucket for CountingKeeperGets {
+        async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+            self.inner.list(prefix).await
+        }
+        async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+            self.inner.list_delimited(prefix, page).await
+        }
+        async fn get(&self, key: &str) -> Result<Object, Error> {
+            if matches!(layout::kind(key), layout::Kind::EphemeralKeeper { .. }) {
+                self.keeper_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+        async fn head(&self, key: &str) -> Result<Meta, Error> {
+            self.inner.head(key).await
+        }
+        async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+            self.inner.get_range(key, range).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            bytes: bytes::Bytes,
+            mode: PutMode,
+        ) -> Result<Version, Error> {
+            self.inner.put(key, bytes, mode).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), Error> {
+            self.inner.delete(key).await
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        async fn stopping(&self) {
+            self.inner.stopping().await
+        }
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
+    }
+
     #[test]
     fn collector_ephemeral_keeper_get_bounds_on_idle_named_and_dropped_origins() {
-        struct CountingKeeperGets {
-            inner: Arc<Direct>,
-            keeper_gets: std::sync::atomic::AtomicUsize,
-        }
-
-        impl Bucket for CountingKeeperGets {
-            async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
-                self.inner.list(prefix).await
-            }
-            async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
-                self.inner.list_delimited(prefix, page).await
-            }
-            async fn get(&self, key: &str) -> Result<Object, Error> {
-                if matches!(layout::kind(key), layout::Kind::EphemeralKeeper { .. }) {
-                    self.keeper_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                self.inner.get(key).await
-            }
-            async fn head(&self, key: &str) -> Result<Meta, Error> {
-                self.inner.head(key).await
-            }
-            async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
-                self.inner.get_range(key, range).await
-            }
-            async fn put(
-                &self,
-                key: &str,
-                bytes: bytes::Bytes,
-                mode: PutMode,
-            ) -> Result<Version, Error> {
-                self.inner.put(key, bytes, mode).await
-            }
-            async fn delete(&self, key: &str) -> Result<(), Error> {
-                self.inner.delete(key).await
-            }
-            fn now(&self) -> u64 {
-                self.inner.now()
-            }
-            async fn stopping(&self) {
-                self.inner.stopping().await
-            }
-            fn ratchet(&self) -> &formats::Ratchet {
-                self.inner.ratchet()
-            }
-        }
-
         block_on(async {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
             let inner = Arc::new(Direct(sim));
@@ -2774,9 +2774,10 @@ mod handoff {
         });
     }
 
-    // Review 1505 finding 6393: a single corrupt per-child keeper referenced by a decommissioned
-    // index entry must NOT halt bucket GC — valid dead keepers and other cells in the bucket must
-    // still be collected while the corrupt entry's index stays intact for retry.
+    // Review 1505 finding 6393 & board 19141: corrupt per-child keepers referenced by
+    // decommissioned index entries must NOT halt bucket GC or starve a bounded index walk — valid
+    // dead keepers behind them are still retired up to the retirement budget, while a separate cap
+    // on failed entries keeps total bucket requests per invocation bounded.
     #[test]
     fn corrupt_ephemeral_keeper_in_index_walk_does_not_halt_bucket_gc() {
         block_on(async {
@@ -2784,37 +2785,85 @@ mod handoff {
             let inner = Arc::new(Direct(sim));
             let parent1 = test_cell(1);
             let parent2 = test_cell(2);
-            let child_bad = test_cell(4);
-            let child_good = test_cell(5);
             let (_, origin1) = image(&inner, parent1, &[VERSION]).await;
             let (writer2, origin2) = image(&inner, parent2, &[VERSION]).await;
 
-            // Seed a corrupt per-child keeper + decommissioned index on parent1.
-            let bad_keeper = layout::ephemeral_keeper(parent1, origin1.at, child_bad);
-            let bad_idx = layout::ephemeral_index(42, parent1, origin1.at, child_bad);
-            inner
-                .put(&bad_keeper, bytes::Bytes::from_static(b"{not valid json"), PutMode::Create)
-                .await
-                .unwrap();
-            inner.put(&bad_idx, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+            // Seed 3 corrupt per-child keepers on parent1 (sorting before parent2's entries) under
+            // decommissioned incarnation 42 — more than a 2-retirement budget.
+            let mut bad_idxs = Vec::new();
+            for child_num in 4..=6 {
+                let child_bad = test_cell(child_num);
+                let bad_keeper = layout::ephemeral_keeper(parent1, origin1.at, child_bad);
+                let bad_idx = layout::ephemeral_index(42, parent1, origin1.at, child_bad);
+                inner
+                    .put(
+                        &bad_keeper,
+                        bytes::Bytes::from_static(b"{not valid json"),
+                        PutMode::Create,
+                    )
+                    .await
+                    .unwrap();
+                inner.put(&bad_idx, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+                bad_idxs.push(bad_idx);
+            }
 
-            // Seed a valid dead per-child keeper on parent2 and drop parent2's version.
-            lifecycle::refer_ephemeral(&*inner, origin2, 42, child_good).await.unwrap();
-            let good_keeper = layout::ephemeral_keeper(parent2, origin2.at, child_good);
-            let good_idx = layout::ephemeral_index(42, parent2, origin2.at, child_good);
+            // Seed 3 valid dead per-child keepers on parent2 behind the 3 corrupt entries.
+            let mut good_keepers = Vec::new();
+            let mut good_idxs = Vec::new();
+            for child_num in 10..=12 {
+                let child_good = test_cell(child_num);
+                lifecycle::refer_ephemeral(&*inner, origin2, 42, child_good).await.unwrap();
+                good_keepers.push(layout::ephemeral_keeper(parent2, origin2.at, child_good));
+                good_idxs.push(layout::ephemeral_index(42, parent2, origin2.at, child_good));
+            }
             lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42, 0).await.unwrap();
             writer2.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
 
-            // Full bucket collect must still retire good_keeper/good_idx and reclaim parent2 even
-            // though bad_keeper is corrupt, while leaving bad_idx intact for retry.
+            // Board 19141: bounded walk with retirement cap 2 (over a 2-entry paged bucket so the
+            // listing must resume across pages past failures) MUST NOT be starved by the 3 leading
+            // corrupt entries; it skips all 3, retires 2 healthy entries, and reports truncated.
+            let paged = PagedBucket {
+                inner: Arc::clone(&inner),
+                page_size: 2,
+                handoffs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            };
+            let budget = bucket_cell::collector::Budget::new(Some(2), None);
+            let walk = bucket_cell::collector::retire_decommissioned_ephemeral_indexes(
+                &paged,
+                0,
+                Some(&budget),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                walk.retired, 2,
+                "3 leading poisoned entries must not starve a 2-retirement bounded walk"
+            );
+            assert!(walk.truncated, "walk must report truncated when a 3rd healthy entry remains");
+            assert_eq!(budget.refused(), 0, "clean truncation must not poison Budget::refused");
+
+            // Full bucket collect finishes retiring the 3rd valid keeper and reclaims parent2 while
+            // leaving all corrupt index entries intact for retry.
             let mut gc = Collector::new();
             let _ = gc.collect(&*inner, 81).await;
-            assert!(!inner.0.keys().contains(&good_keeper), "valid dead keeper was not retired");
-            assert!(!inner.0.keys().contains(&good_idx), "valid dead index was not retired");
-            assert!(
-                inner.0.keys().contains(&bad_idx),
-                "corrupt keeper's index entry must stay intact for retry"
-            );
+            for good_keeper in &good_keepers {
+                assert!(
+                    !inner.0.keys().contains(good_keeper),
+                    "valid dead keeper {good_keeper} was not retired"
+                );
+            }
+            for good_idx in &good_idxs {
+                assert!(
+                    !inner.0.keys().contains(good_idx),
+                    "valid dead index {good_idx} was not retired"
+                );
+            }
+            for bad_idx in &bad_idxs {
+                assert!(
+                    inner.0.keys().contains(bad_idx),
+                    "corrupt keeper's index entry {bad_idx} must stay intact for retry"
+                );
+            }
             let p2_ckpts: Vec<_> = inner
                 .0
                 .keys()
@@ -2830,6 +2879,53 @@ mod handoff {
             assert!(
                 p2_ckpts.is_empty(),
                 "parent2 dropped checkpoint was blocked by corrupt keeper on parent1: {p2_ckpts:?}"
+            );
+
+            // Board 19141: verify the separate failed-entry cap still bounds total requests per
+            // invocation when poisoned entries exceed the skip bound (70 poisoned entries ahead of
+            // a healthy entry under a 2-retirement budget -> stops at 64 failures, truncated=true).
+            let sim_cap = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner_cap = Arc::new(Direct(sim_cap));
+            let (_, origin_cap) = image(&inner_cap, parent1, &[VERSION]).await;
+            for child_num in 100..170 {
+                let c = test_cell(child_num);
+                inner_cap
+                    .put(
+                        &layout::ephemeral_keeper(parent1, origin_cap.at, c),
+                        bytes::Bytes::from_static(b"{corrupt"),
+                        PutMode::Create,
+                    )
+                    .await
+                    .unwrap();
+                inner_cap
+                    .put(
+                        &layout::ephemeral_index(99, parent1, origin_cap.at, c),
+                        bytes::Bytes::new(),
+                        PutMode::Create,
+                    )
+                    .await
+                    .unwrap();
+            }
+            lifecycle::refer_ephemeral(&*inner_cap, origin_cap, 99, test_cell(200)).await.unwrap();
+            lifecycle::decommission(&*inner_cap, &BTreeSet::from([0]), 99, 0).await.unwrap();
+            let counting = CountingKeeperGets {
+                inner: inner_cap,
+                keeper_gets: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let cap_budget = bucket_cell::collector::Budget::new(Some(2), None);
+            let capped = bucket_cell::collector::retire_decommissioned_ephemeral_indexes(
+                &counting,
+                0,
+                Some(&cap_budget),
+            )
+            .await
+            .unwrap();
+            assert_eq!(capped.retired, 0);
+            assert!(capped.truncated, "hitting the failed-entry bound must report truncated");
+            assert_eq!(
+                counting.keeper_gets.load(std::sync::atomic::Ordering::Relaxed),
+                64,
+                "failed-entry bound must cap total keeper GETs per bounded invocation"
             );
         });
     }
