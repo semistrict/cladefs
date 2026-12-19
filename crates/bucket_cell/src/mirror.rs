@@ -8,7 +8,7 @@
 //! child of the version in that bucket.
 //!
 //! A mirror of `parent`'s version at `at` into this bucket, B, from the parent's, A, in the order
-//! `specs/buckets` checks:
+//! `spec_models::buckets` checks:
 //!
 //! 1. In B, a best-effort prefix `LIST` on [`layout::pins`] checks for an active (non-stale) pin
 //!    from another mirror run to avoid duplicate cross-region copy egress ([`Mirrored::UnderWay`]).
@@ -734,6 +734,9 @@ async fn refer_here(
     at: u64,
 ) -> Result<(usize, usize), Error> {
     let own_format = layout::format_for_storage(own.ratchet().storage())?;
+    // flat-refs-list: best-effort migration of fork references to `own`; only retires exact keys
+    // already copied to `own`, never decides origin emptiness (a newly created key stays safely
+    // in `bucket`).
     let listed = bucket::list(bucket, &layout::origin(parent, at)).await?;
     let mut moved = Vec::new();
     for meta in listed {

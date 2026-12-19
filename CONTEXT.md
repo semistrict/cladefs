@@ -293,18 +293,15 @@ A read-only state of a bucket-backed cell, made by its writer with a local commi
 _Avoid_: checkpoint (recovery's)
 
 **Version reader** ([board 17046](docs/design/version-readers.md)):
-An authorized handle to one named version. Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open must hold a reference and recheck the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The reference lasts through outstanding reads, mapping teardown and handoff to a fork's own reference. Cached metadata alone grants no access and keeps no objects alive.
-_Avoid_: reader pin (the expiring protection for latest uploaded state)
-
-**Reader incarnation** (board 17046):
-An identity for a group of version readers on one daemon, separate from its recoverable ephemeral cells. Each reference lifetime uses a fresh ID and survives a bucket outage. The daemon can retire the incarnation when all users and publishers are gone. After a crash, its replacement or an operator can retire it once the former owner has stopped.
+An authorized handle to one named version (`VersionReader`, `cladefsd::versions`). Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open holds an expiring storage-v8 **reader pin** (`ReaderPin` + `PinKeeper`, `ENOTSUP` below storage v8) and rechecks the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The pin refreshes in the background within its local monotonic lease (`PIN_LIVE`), lasts through outstanding reads, mapping teardown and handoff to a provisional local fork's hold, deletes on last drop, and is reaped automatically by `cladefs-gc` after `PIN_STALE` (10 min) on crash or outage. Cached metadata alone grants no access and keeps no objects alive.
+_Avoid_: reader incarnation (retired: version readers now use expiring reader pins)
 
 **SQLite extension**:
 `libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for a placement-free read-only snapshot of its latest uploaded bucket state without a fencing token or head write, board 16957) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
 
 **Reader pin**:
-A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
+A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`) or a **version reader** (`VersionReader`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
 _Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin under `refs/<at>/pins/`)
 
 **FUSE disk file**:
@@ -318,7 +315,7 @@ A `Kind::Disk` cell (live writable or read-only, or an immutable read-only versi
 A `Kind::Disk` cell (live writable or read-only, or an immutable read-only version via a temporary ephemeral fork) the daemon exposes remotely over NFSv4 (`ServeNfs` / `StopNfs` / `ListNfsExports`, board 16074) through a sandboxed `cladefs-unkernel-dax` helper process, as a 9P export is, running Linux `knfsd` (`cladefs-nfsd`) and sharing the daemon's DAX page cache, mounted by remote Linux hosts (`mount -t nfs4`) or macOS hosts (`mount_nfs -o vers=4`).
 
 **Fused guest**:
-An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest programs it runs (`cladefs-lisafsd`, `cladefs-9pd`, `cladefs-nfsd`), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
+An `unkernel` helper's guest built the rekernel way: the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`) and the guest program it runs (`cladefs-guest`, whose subcommands `lisafsd`, `9pd` and `nfsd` are the servers), compiled to wasm64 against unkernel's musl and linked into one module, which `wasm2c` compiles ahead of time with ThinLTO and PGO. A guest program's system call is a call into the kernel, and no Arm code runs (board 18844; AGENTS.md bans the `kwemu` guests it replaces).
 _Avoid_: unikernel alone (unkernel's word, which also names its Node runner), kwemu guest (what it replaces)
 
 **Shared version**:
@@ -340,8 +337,14 @@ _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), s
 Migrating an ephemeral disk cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`, board 14975): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and retiring its ephemeral reference.
 
 **Hand over**:
-Moving an ephemeral cell's writing from one host to another in a live migration: the source gives the cell up, then names its last commit, from which alone the target opens it.
+Moving a cell's writing between hosts during live migration. An ephemeral cell's source gives the cell up and names the last commit from which the target opens it. A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token. The first cell in the group records one decision for all members (bucket layout 42, storage 10).
 _Avoid_: take (a bucket cell's, by its head), failover
+
+**Post-copy** (guest memory):
+Resuming a VM on a peer before all its RAM arrives. The receiving memory backend reads faulting pages from the paused source and actively copies the remaining pages, including any that the guest never touches. The VM manager waits for completion before retiring the source.
+
+**Host migration**:
+Moving the running VMs off a source host. The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells. It limits concurrent moves. `FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM. Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends. Decommissioning the host is a separate step.
 
 **Decommission** (a host):
 The VM manager's saying a host is gone for good, which retires every reference naming its incarnation, in every bucket, and leaves its tombstone there, which refuses that incarnation's references from then on.
@@ -399,13 +402,11 @@ _Avoid_: owner, leader, primary
 To become a cell's writer by swapping its taking record to the next epoch (the **claim**, doc-33); the take then freezes where the epoch it goes on from ends, recovers, writes its first state and reads the taking record (the open), acknowledging nothing before. That claim is the writer's **taking**.
 _Avoid_: lease, acquire
 
-**Unborn cell**:
-A cell made on its host (CreateCell's, a VM's new cell, ForkCell's **local fork**) whose head its **making** creates in the background, in its final form, claimed by its first writer (doc-33 "Cells made off the bucket path"); for a local fork the making is the fork's protocol, its child opened at once on the version's state as the host holds it. Nothing of it is uploaded before its head is made. Closed before then, it stays on its host, its commits in its local log, and its next opening there **adopts** it, waiting for nothing (`local_cell`'s takings, board 16305). Its making is kept in its cell's directory too, its **making record**, from before it is told made until its making ends: a daemon that stops first, drained, killed or crashed, resumes it as it boots, its next opening waiting for it, so that a cell told made is lost with its host's disk alone (board 18522). A drain waits for makings, but one waiting on another host's take of its parent stops at once, **left to the next boot**. A local fork whose head was created being made, its making record gone (a build before 18522's, or a host that lost it), is finished by its child's next opening there, from its head and its version (`lifecycle::resume_claimed`, board 17659).
-_Avoid_: pending cell, draft; created (say made: its head is created by its making)
+**Unborn cell** _(retired)_:
+Previously, a cell made on its host whose head was created asynchronously in the background. Retired: `CreateCell`, durable `ForkCell`, and `DeleteCell` all commit synchronously in the bucket before returning.
 
-**Making record**:
-The file `making` in an unborn cell's directory (`local_cell::making_record`, family `unborn making`): its head as planned, its keys wrapped in it, and of a local fork the version it forks. Written durably before the cell is told made, removed once its making ends (its head landed, given up, or found another's); a boot resumes the making of every one it finds (board 18522). Never in the cache directory.
-_Avoid_: making file, intent, journal
+**Making record** _(retired)_:
+Previously, the file `making` in an unborn cell's directory (`local_cell::making_record`, frozen format family `unborn making`). No longer written; `local_cell::making_record` retains only the read-only decoder and golden corpus tests for `formats/unborn-making/`.
 
 **Epoch**:
 The number of a taking: a writer's of a cell, a placement's, a pass's of its collector lease.
@@ -466,8 +467,11 @@ _Avoid_: checkpoint for Fxfs's (say **journal checkpoint**)
 A writer's commit copying live extents of its own cell's sparse segments into its open segment, acknowledged like any other commit: compaction, done by writers alone (doc-27; `local_cell::relocations`).
 _Avoid_: moves (the collector's, which relocations replace), cleaning
 
+**Inline cleanup**:
+A layout-39+ writer deleting its own cell's dead data objects (segments, own extents, checkpoints, and superseded per-epoch states) during its uploader's checkpoint round, and clearing predecessor-epoch leftovers its take's freeze already listed once its first state counts (`bucket_cell::cleanup`, `[bucket].inline_cleanup`, board 18874). Uses the collector's shared `CellData` decision against a counted state and a post-count delimiter listing of `<C>refs/`; never runs on a commit's reply path and never touches keepers, taking records, evidence, or other cells.
+
 **Collector**:
-The only thing that deletes from the bucket; it copies nothing and holds no key (doc-27). **gc** is its short name, in its binary (`cladefs-gc`), keys and metrics.
+The asynchronous backstop that deletes from the bucket across all cells, and the only thing that removes dead cells, retires references, reaps stale reader pins, trims read evidence, or cleans objects dead before a cell's current take; it copies nothing and holds no key (doc-27, board 18874). **gc** is its short name, in its binary (`cladefs-gc`), keys and metrics.
 _Avoid_: cleaner
 
 **Pass**:
@@ -637,7 +641,7 @@ _Avoid_: phase (a segment's life)
 A deliberate change that a test must catch. A **hand mutant** is a patch paired with named tests that must fail when it is applied.
 
 **Spec mutation**:
-A TLA+ spec with one rule removed, whose violation TLC must find.
+A Stateright model (`crates/spec_models/`) with one rule removed, whose invariant violation the model checker must find.
 
 **Dead end**:
 An approach tried and given up on, kept with why.

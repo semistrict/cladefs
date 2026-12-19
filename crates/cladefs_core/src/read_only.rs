@@ -30,18 +30,12 @@ use bucket_cell::cell::Kind;
 use bucket_cell::keys::{CellKeys, Ring, RingHold};
 use bucket_cell::layout::CellId;
 use bucket_cell::object_bucket::RoutedBucket;
-use bucket_cell::reader_pin::{PIN_LIVE_MS, PIN_REFRESH, ReaderPin};
+use bucket_cell::reader_pin::{PinKeeper, PinLease, PinStatus, ReaderPin};
 use bucket_cell::recovery::State;
 use extent_device::{ExtentId, NoExtent};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::Notify;
-
-#[cfg(madsim)]
-type Monotonic = tokio::time::Instant;
-#[cfg(not(madsim))]
-type Monotonic = std::time::Instant;
 
 /// Maximum open retry attempts when the cell head advances or is mid-take during open.
 const MAX_OPEN_RETRIES: usize = 8;
@@ -56,10 +50,7 @@ async fn retry_after_take(bucket: &impl bucket_cell::Bucket, attempt: usize) -> 
     }
 }
 
-/// Retry interval when a background pin refresh hits a transient bucket error.
-const TRANSIENT_REFRESH_RETRY: Duration = Duration::from_secs(5);
-
-/// Maximum simulated hold injected under BUGGIFY to widen read-only open and refresh race windows.
+/// Maximum simulated hold injected under BUGGIFY to widen read-only open race windows.
 const BUGGIFY_HOLD: Duration = Duration::from_secs(2);
 
 /// Maximum extent size enforced on read ranges (matching [`crate::OpenCell::MAX_EXTENT`]).
@@ -68,68 +59,16 @@ const MAX_EXTENT: u64 = 1 << 30;
 /// Piece size for chunked reads (matching [`crate::OpenCell`]).
 const READ_PIECE: usize = 1 << 20;
 
-/// Local monotonic lease tracking the start of the last confirmed pin write (`acquire` or
-/// `refresh`). Once `now - confirmed >= PIN_LIVE_MS`, the reader halts (`ESTALE`) and refuses to
-/// send or accept further refreshes so it can never resurrect a pin the collector has already
-/// decided to reap (review 1006 #5606).
-struct PinLease {
-    base: Monotonic,
-    /// Milliseconds since `base` when the last confirmed pin write was sent (before the RPC).
-    confirmed_ms: AtomicU64,
-}
-
-impl PinLease {
-    fn new(acquired_at: Monotonic) -> Self {
-        Self { base: acquired_at, confirmed_ms: AtomicU64::new(0) }
-    }
-
-    fn elapsed_ms(&self, now: Monotonic) -> u64 {
-        let ms = now.saturating_duration_since(self.base).as_millis();
-        u64::try_from(ms).unwrap_or(u64::MAX)
-    }
-
-    fn is_expired_at(&self, now: Monotonic) -> bool {
-        let confirmed = self.confirmed_ms.load(Ordering::Acquire);
-        self.elapsed_ms(now).saturating_sub(confirmed) >= PIN_LIVE_MS
-    }
-
-    fn remaining_at(&self, now: Monotonic) -> Duration {
-        let confirmed = self.confirmed_ms.load(Ordering::Acquire);
-        let age = self.elapsed_ms(now).saturating_sub(confirmed);
-        Duration::from_millis(PIN_LIVE_MS.saturating_sub(age))
-    }
-
-    fn next_refresh_wait(&self, now: Monotonic) -> Duration {
-        let confirmed = self.confirmed_ms.load(Ordering::Acquire);
-        let age = Duration::from_millis(self.elapsed_ms(now).saturating_sub(confirmed));
-        PIN_REFRESH.saturating_sub(age).min(self.remaining_at(now))
-    }
-
-    /// Accepts a completed refresh only if `done` is still strictly within the previous lease
-    /// window (`done - prev_confirmed < PIN_LIVE_MS`). If so, advances `confirmed_ms` to `sent`
-    /// (captured before the RPC left the host) and returns `true`; otherwise returns `false`.
-    fn confirm_refresh(&self, sent: Monotonic, done: Monotonic) -> bool {
-        let prev = self.confirmed_ms.load(Ordering::Acquire);
-        if self.elapsed_ms(done).saturating_sub(prev) >= PIN_LIVE_MS {
-            return false;
-        }
-        let sent_ms = self.elapsed_ms(sent);
-        self.confirmed_ms.fetch_max(sent_ms, Ordering::Release);
-        true
-    }
-}
-
 /// Immutable in-memory snapshot state shared with [`crate::cache::ExtentCache`] holders so cached
 /// extents can page in through [`crate::bucket::HostFetcher`] without any local cell directory.
 pub(crate) struct BucketSnapshot {
     cell: CellId,
     state: Arc<State>,
     keys: Arc<Ring>,
-    /// Local monotonic deadline for the active GC pin (`None` only for empty root cells with no
-    /// segments or origin).
-    pin_lease: Option<PinLease>,
-    /// Set if the background GC pin was reaped or exceeded its local lease deadline.
-    pin_lost: AtomicBool,
+    /// Shared liveness state for the active expiring GC pin (`None` for empty root cells).
+    pin_status: Option<Arc<PinStatus>>,
+    /// Set if the reader was explicitly halted/retired.
+    retired: AtomicBool,
 }
 
 impl BucketSnapshot {
@@ -138,38 +77,20 @@ impl BucketSnapshot {
     }
 
     pub(crate) fn halt_pin_lost(&self) {
-        self.pin_lost.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn is_pin_lost(&self) -> bool {
-        self.pin_lost.load(Ordering::Acquire)
-    }
-
-    fn is_lease_expired_at(&self, now: Monotonic) -> bool {
-        self.pin_lease.as_ref().is_some_and(|lease| lease.is_expired_at(now))
-    }
-
-    fn lease_remaining_at(&self, now: Monotonic) -> Duration {
-        self.pin_lease.as_ref().map_or(PIN_REFRESH, |lease| lease.remaining_at(now))
-    }
-
-    fn next_refresh_wait(&self, now: Monotonic) -> Duration {
-        self.pin_lease.as_ref().map_or(PIN_REFRESH, |lease| lease.next_refresh_wait(now))
-    }
-
-    fn confirm_refresh(&self, sent: Monotonic, done: Monotonic) -> bool {
-        self.pin_lease.as_ref().is_none_or(|lease| lease.confirm_refresh(sent, done))
+        self.retired.store(true, Ordering::Release);
+        if let Some(status) = &self.pin_status {
+            status.mark_lost();
+        }
     }
 
     fn check_live(&self) -> Result<()> {
         if self.keys.is_revoked() {
             return Err(Errno::EACCES);
         }
-        if self.is_pin_lost() {
+        if self.retired.load(Ordering::Acquire) {
             return Err(Errno::ESTALE);
         }
-        if self.is_lease_expired_at(Monotonic::now()) {
-            self.halt_pin_lost();
+        if self.pin_status.as_ref().is_some_and(|status| !status.is_live()) {
             return Err(Errno::ESTALE);
         }
         Ok(())
@@ -205,158 +126,9 @@ impl BucketSnapshot {
     }
 }
 
-/// Active GC pin lifecycle owned by a [`ReadOnlyCell`].
-struct PinKeeper {
-    key: String,
-    stop: Arc<Notify>,
-    task: Option<tokio::task::JoinHandle<()>>,
-    incarnation: node_local::Incarnation,
-}
-
-impl PinKeeper {
-    fn start(
-        runtime: &tokio::runtime::Handle,
-        bucket: Arc<RoutedBucket>,
-        mut pin: ReaderPin,
-        snapshot: Arc<BucketSnapshot>,
-    ) -> Self {
-        let key = pin.key().to_owned();
-        let stop = Arc::new(Notify::new());
-        let stop_rx = Arc::clone(&stop);
-        let incarnation = node_local::Incarnation::now();
-        let task = runtime.spawn(async move {
-            let next_wait = |now: Monotonic| {
-                let wait = snapshot.next_refresh_wait(now);
-                if bucket_cell::buggify!(0.25) {
-                    wait.min(Duration::from_secs(1))
-                } else {
-                    wait
-                }
-            };
-            let mut wait = next_wait(Monotonic::now());
-            loop {
-                tokio::select! {
-                    biased;
-                    () = stop_rx.notified() => break,
-                    () = tokio::time::sleep(wait) => {
-                        if snapshot.is_pin_lost() {
-                            break;
-                        }
-                        let sent = Monotonic::now();
-                        let remaining = snapshot.lease_remaining_at(sent);
-                        if remaining.is_zero() {
-                            log::warn!(
-                                "cladefs: reader pin {} for cell {} exceeded local lease deadline; halting snapshot",
-                                pin.key(),
-                                pin.cell(),
-                            );
-                            bucket_cell::buggify::probe("read_only_pin_lease_expired");
-                            snapshot.halt_pin_lost();
-                            return;
-                        }
-                        let refresh = async {
-                            bucket_cell::buggify::maybe_yield("read_only::before_refresh").await;
-                            if bucket_cell::buggify!(0.25) {
-                                bucket_cell::buggify::hold(BUGGIFY_HOLD).await;
-                            }
-                            pin.refresh(&*bucket).await
-                        };
-                        match tokio::time::timeout(remaining, refresh).await {
-                            Ok(Ok(true)) => {
-                                let done = Monotonic::now();
-                                if !snapshot.confirm_refresh(sent, done) || snapshot.is_pin_lost() {
-                                    log::warn!(
-                                        "cladefs: reader pin {} for cell {} refresh completed past local lease deadline; halting snapshot",
-                                        pin.key(),
-                                        pin.cell(),
-                                    );
-                                    bucket_cell::buggify::probe("read_only_pin_lease_expired");
-                                    snapshot.halt_pin_lost();
-                                    break;
-                                }
-                                bucket_cell::buggify::probe("read_only_pin_refreshed");
-                                wait = next_wait(done);
-                            }
-                            Ok(Ok(false)) => {
-                                log::warn!(
-                                    "cladefs: reader pin {} for cell {} was reaped; halting snapshot",
-                                    pin.key(),
-                                    pin.cell(),
-                                );
-                                bucket_cell::buggify::probe("read_only_pin_reaped");
-                                snapshot.halt_pin_lost();
-                                return;
-                            }
-                            Ok(Err(err)) => {
-                                let now = Monotonic::now();
-                                if snapshot.is_lease_expired_at(now) {
-                                    log::warn!(
-                                        "cladefs: reader pin {} for cell {} exceeded local lease deadline during refresh error ({err}); halting snapshot",
-                                        pin.key(),
-                                        pin.cell(),
-                                    );
-                                    bucket_cell::buggify::probe("read_only_pin_lease_expired");
-                                    snapshot.halt_pin_lost();
-                                    return;
-                                }
-                                log::warn!(
-                                    "cladefs: refreshing reader pin {} for cell {}: {err}",
-                                    pin.key(),
-                                    pin.cell(),
-                                );
-                                wait = TRANSIENT_REFRESH_RETRY.min(snapshot.lease_remaining_at(now));
-                            }
-                            // A timeout halts the snapshot just like an expired lease.
-                            Err(_) => {
-                                log::warn!(
-                                    "cladefs: reader pin {} for cell {} refresh timed out at local lease deadline; halting snapshot",
-                                    pin.key(),
-                                    pin.cell(),
-                                );
-                                bucket_cell::buggify::probe("read_only_pin_lease_expired");
-                                snapshot.halt_pin_lost();
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            let pin_key = pin.key().to_owned();
-            let pin_cell = pin.cell();
-            if let Err(err) = pin.release(&*bucket).await {
-                log::warn!(
-                    "cladefs: releasing reader pin {pin_key} for cell {pin_cell}: {err}",
-                );
-            }
-        });
-        Self { key, stop, task: Some(task), incarnation }
-    }
-
-    async fn close(mut self) {
-        if cfg!(madsim) && self.incarnation.is_gone() {
-            return;
-        }
-        self.stop.notify_one();
-        if let Some(task) = self.task.take() {
-            // Best-effort join: cancellation or panic already logged inside the task.
-            let _ = task.await;
-        }
-    }
-}
-
-impl Drop for PinKeeper {
-    fn drop(&mut self) {
-        if cfg!(madsim) && self.incarnation.is_gone() {
-            return;
-        }
-        // Wake the background task so it deletes the pin asynchronously without blocking Drop.
-        self.stop.notify_one();
-    }
-}
-
-/// A named cut has one recovered extent map, one private arena and a
-/// non-expiring reference. The extent cache can retain metadata after the
-/// last reader closes, but never owns the reference.
+/// A named cut has one recovered extent map, one private arena and an expiring
+/// [`bucket_cell::reader_pin::ReaderPin`] managed by `PinKeeper`. The extent cache can retain
+/// metadata after the last reader closes, but never owns the pin.
 pub struct VersionReader {
     reader: ReadOnlyCell,
     source: local_cell::upload::VersionSource,
@@ -371,7 +143,8 @@ impl std::ops::Deref for VersionReader {
 }
 
 impl VersionReader {
-    /// The caller published protection and revalidated this trusted head.
+    /// The caller acquired `hold` (e.g. an expiring `ReaderPin` managed by `PinKeeper`) and
+    /// revalidated this trusted head.
     pub async fn recover(
         host: Arc<crate::Host>,
         bucket: Arc<RoutedBucket>,
@@ -379,17 +152,18 @@ impl VersionReader {
         version: u64,
         head: bucket_cell::layout::Head,
         cache: Option<Arc<bucket_cell::cache::Cache>>,
-        protection: Arc<dyn Send + Sync>,
+        hold: local_cell::upload::VersionHold,
     ) -> Result<Self, Error> {
         let kind = head.kind.ok_or(Errno::ENOENT)?;
         let runtime = crate::bucket::runtime_on(&host).map_err(failure_err)?;
+        let pin_status = hold.pin_status().cloned();
         let (source, ring) = local_cell::upload::VersionSource::recover(
             bucket.clone(),
             cell,
             head,
             version,
             &runtime,
-            protection,
+            hold,
         )
         .await
         .map_err(failure_err)?;
@@ -423,8 +197,8 @@ impl VersionReader {
             cell,
             state,
             keys: ring,
-            pin_lease: None,
-            pin_lost: AtomicBool::new(false),
+            pin_status,
+            retired: AtomicBool::new(false),
         });
         let reader = ReadOnlyCell {
             host,
@@ -445,6 +219,11 @@ impl VersionReader {
 
     pub fn origin(&self) -> bucket_cell::layout::Origin {
         self.source.origin()
+    }
+
+    /// Bucket key of this version reader's active [`ReaderPin`], if backed by one.
+    pub fn pin_key(&self) -> Option<&str> {
+        self.source.pin_key()
     }
 
     /// Returns this version reader's private slab arena, if allocated.
@@ -546,27 +325,6 @@ impl VersionReader {
         }
     }
 
-    pub async fn fork_local(
-        &self,
-        path: &std::path::Path,
-        (cell, token): (CellId, Option<u64>),
-        opening: crate::Opening,
-    ) -> Result<crate::OpenCell, Error> {
-        let child = Self::child(cell);
-        let base = self.base(path)?;
-        let fork = self.source.local_fork(child).await?;
-        let opened = Box::pin(crate::host_cell::fork_local_with_on(
-            &self.host,
-            base,
-            (path, child, token),
-            |m| crate::cell_dir::inherit_version(&self.public, m),
-            opening.keeping.clone(),
-            fork,
-        ))
-        .await?;
-        Box::pin(crate::OpenCell::new(path, opened, opening)).await
-    }
-
     pub async fn fork_into(&self, path: &std::path::Path, cell: CellId) -> Result<(), Error> {
         crate::host_cell::fork_with_on(
             &self.host,
@@ -587,9 +345,9 @@ impl VersionReader {
     }
 
     pub fn retire(&self) {
-        // Every open view shares the snapshot but has its own DAX halt state.
+        // Every open view shares the snapshot (and its pin status) but has its own DAX halt state.
         self.snapshot.halt_pin_lost();
-        self.halt.halt(|| "version reader incarnation decommissioned".to_owned());
+        self.halt.halt(|| "version reader pin lost".to_owned());
     }
 
     pub(crate) fn source(&self) -> &local_cell::upload::VersionSource {
@@ -766,7 +524,7 @@ impl ReadOnlyCell {
                 found.origin().map(|origin| (origin.parent, origin.at))
             };
             let pin_and_lease = if let Some((pin_cell, at)) = pin_target {
-                let acquired_at = Monotonic::now();
+                let acquired_at = PinLease::now();
                 let pin = ReaderPin::acquire(&*bucket, pin_cell, at).await.map_err(bucket_err)?;
                 // Widen the pin -> post-pin `states::read_trusted` window under simulation.
                 bucket_cell::buggify::maybe_yield("read_only::after_pin").await;
@@ -809,7 +567,7 @@ impl ReadOnlyCell {
                 });
                 let version_same = read.version() == after.version();
                 let lease = PinLease::new(acquired_at);
-                if !(head_same && version_same) || lease.is_expired_at(Monotonic::now()) {
+                if !(head_same && version_same) || lease.is_expired_at(PinLease::now()) {
                     bucket_cell::buggify::probe("read_only_open_retried");
                     // Preserve the open error. An unreleased pin expires with its lease.
                     let _ = pin.release(&*bucket).await;
@@ -858,9 +616,7 @@ impl ReadOnlyCell {
                 }
                 return Err(Errno::EACCES.into());
             }
-            if pin_and_lease
-                .as_ref()
-                .is_some_and(|(_, lease)| lease.is_expired_at(Monotonic::now()))
+            if pin_and_lease.as_ref().is_some_and(|(_, lease)| lease.is_expired_at(PinLease::now()))
             {
                 if let Some((pin, _)) = pin_and_lease {
                     // Preserve the open error. An unreleased pin expires with its lease.
@@ -868,10 +624,10 @@ impl ReadOnlyCell {
                 }
                 continue;
             }
-            let (pin, pin_lease) = match pin_and_lease {
-                Some((pin, lease)) => (Some(pin), Some(lease)),
-                None => (None, None),
-            };
+            let pin_keeper = pin_and_lease.map(|(pin, lease)| {
+                PinKeeper::start(&runtime.handle, Arc::clone(&bucket), pin, lease)
+            });
+            let pin_status = pin_keeper.as_ref().map(|keeper| Arc::clone(keeper.status()));
 
             let used: u64 = recovered.state.extents.values().map(|loc| loc.len).sum();
             let min_cap = crate::pages::page_size().max(u64::from(crate::OpenCell::BLOCK_SIZE));
@@ -880,11 +636,8 @@ impl ReadOnlyCell {
                 cell,
                 state: Arc::new(recovered.state),
                 keys: ring,
-                pin_lease,
-                pin_lost: AtomicBool::new(false),
-            });
-            let pin_keeper = pin.map(|p| {
-                PinKeeper::start(&runtime.handle, Arc::clone(&bucket), p, Arc::clone(&snapshot))
+                pin_status,
+                retired: AtomicBool::new(false),
             });
             bucket_cell::buggify::probe("read_only_opened");
 
@@ -923,7 +676,7 @@ impl ReadOnlyCell {
     }
 
     pub fn pin_key(&self) -> Option<&str> {
-        self.pin.as_ref().map(|p| p.key.as_str())
+        self.pin.as_ref().map(PinKeeper::key)
     }
 
     pub fn is_halted(&self) -> bool {
@@ -938,7 +691,7 @@ impl ReadOnlyCell {
         self.arena.as_ref().map_or(ArenaId::DEFAULT, |a| a.id())
     }
 
-    fn check_live(&self) -> Result<()> {
+    pub(crate) fn check_live(&self) -> Result<()> {
         self.halt.check()?;
         self.snapshot.check_live()
     }
@@ -1279,7 +1032,7 @@ mod tests {
     use bucket_cell::collector::Collector;
     use bucket_cell::layout::{self, CellId, Kind as LayoutKind, NewVersion};
     use bucket_cell::object_bucket::ObjectBucket;
-    use bucket_cell::writer::{Open, Writer};
+    use bucket_cell::writer::Writer;
     use std::collections::BTreeSet;
 
     async fn setup_bucket_and_host()
@@ -1308,7 +1061,7 @@ mod tests {
         let (held, keys) =
             bucket_cell::keys::taking(&**bucket, kms, cell, read, taking).await.unwrap();
         let ring = bucket_cell::keys::ring(&**bucket, &keys, cell, &held.head, true).await.unwrap();
-        Writer::holding(Arc::clone(bucket), cell, held, None, ring, Open::Eager).await.unwrap()
+        Writer::holding(Arc::clone(bucket), cell, held, None, ring).await.unwrap()
     }
 
     async fn write_commit(
@@ -1481,7 +1234,7 @@ mod tests {
                 .await
                 .unwrap();
         let child_writer =
-            Writer::holding(Arc::clone(&bucket), child, child_held, None, child_ring, Open::Eager)
+            Writer::holding(Arc::clone(&bucket), child, child_held, None, child_ring)
                 .await
                 .unwrap();
         assert_eq!(child_writer.state().through, None, "child must have end == 0");

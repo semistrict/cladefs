@@ -146,13 +146,6 @@
 //!   OK, or none, their stream cut; and how long they took, to their answer's end (a stream's
 //!   whole life). `cladefsd_grpc_client_*`, alike, the calls it made of its peers
 //!   (`super::grpc`).
-//! - `cladefsd_bucket_rewritable_wait_seconds{service,method}`, a histogram (board 16307): the
-//!   time serving a call of each method waited for the bucket's backend to take another write of
-//!   a key (`bucket_cell::waits`: GCS's second, or a file bucket's as `CLADEFS_BUCKET_REWRITE_EVERY`
-//!   says), a wait each, zero for one taken at once, while the call is in flight, on whatever task
-//!   its work runs (`bucket_cell::trace::Parent`), a cell's uploader opened for it among them; and
-//!   `service="none",method="none"`, the waits of no call's. Each 0 while the bucket spaces no
-//!   writes.
 //! - `cladefsd_migrations{state}`: live migrations under way, from this host `preparing` or
 //!   `moving`, to it `taking`; `cladefsd_migrations_total{outcome}`, those from it `prepared`,
 //!   `aborted` (their prepare failed), `accepted`, `refused` and `given_up` by their targets;
@@ -202,7 +195,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The kinds of request metrics are kept of, and their names.
-const KINDS: [(u32, &str); 16] = [
+const KINDS: [(u32, &str); 20] = [
     (OPEN, "open"),
     (READ, "read"),
     (WRITE, "write"),
@@ -220,6 +213,10 @@ const KINDS: [(u32, &str); 16] = [
     (TRANSFER, "transfer"),
     // cladefs: TASK-111.4.
     (STATS, "stats"),
+    (BLOCK_ATTACH, "block_attach"),
+    (BLOCK_FAULT, "block_fault"),
+    (BLOCK_COMMIT, "block_commit"),
+    (BLOCK_DISCARD, "block_discard"),
 ];
 
 /// The upper bounds of the requests' duration histograms' buckets, in seconds: from what the
@@ -241,14 +238,6 @@ pub(super) struct Timed {
     buckets: Box<[AtomicU64]>,
     nanos: AtomicU64,
     errors: AtomicU64,
-}
-
-/// cladefs: a request path's waits for its bucket's backend, charged to what a `Timed` counts: a
-/// gRPC method's served (`super::grpc`, board 16307).
-impl bucket_cell::waits::Waited for Timed {
-    fn rewritable(&self, took: Duration) {
-        self.record(took, false);
-    }
 }
 
 impl Timed {
@@ -1356,20 +1345,6 @@ fn render_grpc(out: &mut String) {
             timed.render(out, &name, labels, counts);
         }
     }
-    let name = "cladefsd_bucket_rewritable_wait_seconds";
-    let help = "How long serving gRPC calls waited for the bucket's backend to take another write \
-                of a key, a wait each, by service and method; service and method none, waits of \
-                no call's.";
-    family(out, name, "histogram", help);
-    let charged = crate::grpc::calls().flat_map(|calls| {
-        calls.rewritable().map(move |(method, timed)| {
-            (format!("service=\"{}\",method=\"{method}\"", calls.service()), timed)
-        })
-    });
-    let uncharged = ("service=\"none\",method=\"none\"".to_owned(), crate::grpc::uncharged());
-    for (labels, timed) in charged.chain([uncharged]) {
-        timed.render(out, name, &labels, &timed.counts());
-    }
 }
 
 /// cladefs: one series of no labels, `name`, of `kind`, with its family's lines, appended to `out`.
@@ -1503,6 +1478,49 @@ fn render_upload_dispatch(daemon: &Daemon, out: &mut String) {
     );
     let _ = writeln!(out, "{name}{{kind=\"new\"}} {}", local.sealed_bytes_new);
     let _ = writeln!(out, "{name}{{kind=\"copied\"}} {}", local.sealed_bytes_copied);
+
+    single(
+        out,
+        "cladefsd_writer_cleanup_rounds_total",
+        "counter",
+        "Inline writer cleanup rounds that evaluated deletion on this host.",
+        local.cleanup_rounds,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_deleted_objects_total",
+        "counter",
+        "Dead cell data objects deleted inline by writers on this host.",
+        local.cleanup_deleted_objects,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_list_errors_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because listing refs/ failed.",
+        local.cleanup_list_errors,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_unrecognized_refs_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because refs/ held an unrecognized key or prefix.",
+        local.cleanup_unrecognized_refs,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_origin_errors_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because a kept origin could not be recovered.",
+        local.cleanup_origin_errors,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_delete_errors_total",
+        "counter",
+        "Inline writer cleanup delete batches that failed and remain queued for retry.",
+        local.cleanup_delete_errors,
+    );
 }
 
 /// cladefs: the metrics of the daemon's live migrations, its FUSE mount of cells, its page cache,

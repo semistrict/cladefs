@@ -12,6 +12,12 @@
 pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
+#[cfg(feature = "guest")]
+#[allow(dead_code)]
+pub(crate) mod sys {
+    use nix::libc;
+    include!("../../../../crates/cladefs_lisafs_guest/src/sys.rs");
+}
 
 mod crash_harness;
 mod test_cells_per_host;
@@ -50,6 +56,8 @@ mod test_pgbench;
 use test_pgbench::{Database as PgbenchDatabase, Probe, Storage as PgbenchStorage, TestPgbench};
 mod test_runner_deadlock;
 use test_runner_deadlock::TestRunnerDeadlock;
+mod test_sqlite;
+use test_sqlite::TestSqlite;
 
 // cladefs: what a VM costs its host's memory, measured when its guest asks (TASK-164.5).
 mod measure;
@@ -282,7 +290,12 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new(
             "dax-disk-live-migration",
             &[Tag::E2e, Tag::Nightly],
-            Box::new(TestDaxDiskLiveMigration),
+            Box::new(TestDaxDiskLiveMigration { post_copy: false }),
+        ),
+        TestCase::new(
+            "dax-disk-post-copy",
+            &[Tag::E2e, Tag::Nightly],
+            Box::new(TestDaxDiskLiveMigration { post_copy: true }),
         ),
         TestCase::new(
             "dax-disk-fio-powerloss-xfs",
@@ -369,6 +382,9 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::Manual],
             Box::new(TestPgbench::on(PgbenchStorage::Ext4LoopUnsafe)),
         ),
+        // SQLite through libsqlite_cladefs_ext.so on the host against SQLite in a VM on XFS with DAX,
+        // one daemon serving both: a measurement.
+        TestCase::new("sqlite-xfs-dax-disk", &[Tag::Manual], Box::new(TestSqlite)),
         TestCase::new("runner-deadlock", &[Tag::Manual], Box::new(TestRunnerDeadlock)),
         TestCase::new(
             "live-migration-ephemeral-multi-hop",
@@ -703,8 +719,10 @@ mod tests {
                 ("cells-per-host-dax", LINUX_ONLY_HOST_MEASURES),
                 ("cells-per-host-dax-zygote", LINUX_ONLY_HOST_MEASURES),
                 ("dax-disk-version", "Firecracker KVM read-only pmem slots"),
+                ("dax-disk-post-copy", "post-copy requires Firecracker userfaultfd"),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
+                ("sqlite-xfs-dax-disk", "libsqlite_cladefs_ext.so, Linux's alone"),
                 ("live-migration-ephemeral-multi-hop", LINUX_ONLY_TAP),
                 ("ext4-loop-persists", looped),
                 ("free-page-reporting-paused", "Firecracker's balloon metrics"),

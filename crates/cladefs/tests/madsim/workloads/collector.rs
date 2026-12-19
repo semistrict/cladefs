@@ -200,9 +200,32 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     }
     let node = collector_node(healed.bucket, HEALED_AT);
     let bucket = healed.bucket.clone();
-    if quiesced && !healed.profile.kept.ephemeral {
-        let fenced = bucket.clone();
-        node.spawn(async move { crate::retire_fenced_readers(&fenced).await }).await.unwrap()?;
+    if quiesced {
+        // Every host is now fenced; any remaining `ReaderPin` was orphaned by a host crash
+        // during attrition or a fault-window open retry and is reaped by the collector once
+        // `PIN_STALE` elapses (`reader_pin.rs`). Advance the simulated clock past `PIN_STALE`
+        // only when such an orphaned pin exists so `collect_until_quiet` reaps it cleanly.
+        let check = bucket.clone();
+        let has_orphaned_pin = node
+            .spawn(async move {
+                bucket_cell::bucket::list(&*check, "")
+                    .await
+                    .map(|metas| {
+                        metas.iter().any(|m| {
+                            matches!(
+                                bucket_cell::layout::kind(&m.key),
+                                bucket_cell::layout::Kind::ReaderPin { .. }
+                            )
+                        })
+                    })
+                    .map_err(|err| format!("listing bucket for orphaned reader pins: {err}"))
+            })
+            .await
+            .unwrap()?;
+        if has_orphaned_pin {
+            madsim::time::sleep(Duration::from_millis(bucket_cell::reader_pin::PIN_STALE + 1))
+                .await;
+        }
     }
     let sweeping =
         async move { bucket_cell::testing::collect_until_quiet(&*bucket).await.map(drop) };
@@ -306,7 +329,7 @@ async fn collectors_killed_midway_keep_what_is_live() {
 // The collector deletes, of a live cell, objects of the head's epoch it may yet name (also
 // `collection_needs_epochs`, over plain passes): with passes killed midway too.
 needs!(dying_collectors_needs_epochs, collector_epochs, COLLECTOR_DIES);
-// `candidates_first` has no search, as `collection_needs_epochs`' comment says: specs/bucket's
+// `candidates_first` has no search, as `collection_needs_epochs`' comment says: spec_models::bucket's
 // NoCandidatesFirst shows it needed.
 // A pass of the collector gives up on the restores of versions dropped, which a pass killed midway
 // leaves for the next. Depends on `workloads::forks` making restores that a version's drop

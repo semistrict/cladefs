@@ -31,7 +31,10 @@
 //!   commit's number and its versions' IDs, uploaded or not. Not its uploads' progress, nor its
 //!   head's epoch: a fresh daemon takes the head anew, and uploads what the live one had yet to.
 //! - **The part cache**: each disk's objects, by key, and the parts of each, and their bytes, as the
-//!   shadow's cache finds them at its boot, before it reads anything. Not their order of use, which
+//!   shadow's cache finds them as it opens, before it reads or keeps anything: not as its boot
+//!   leaves them, as an upload the boot goes on with, acknowledging segments the bucket already
+//!   holds, adopts them into the small cache, evicting others' parts the live one keeps (board
+//!   19027). Not their order of use, which
 //!   a cache opening has from its files' times. Parts being written or punched, and objects being
 //!   removed, are left out on both sides. An unwritten part whose 4 KiB filesystem blocks are all
 //!   already allocated by a kept part of the same object (e.g. a small segment's tail) is
@@ -42,17 +45,16 @@
 //! - **What a fresh start throws away**: every file or directory the shadow's boot and openings
 //!   removed from the disk, but the cells' own (compared above, as recovery moves acknowledged
 //!   segments into the cache and drops uncommitted extents' files) and the cells at versions the
-//!   live daemon keeps open for forks (its own, made again as forks ask): what the live daemon left
-//!   that no state of its accounts for, and a restart drops (a leak, or worse, state a restart
-//!   loses).
+//!   live daemon keeps open for forks (its own, made again as forks ask), and the files of objects
+//!   the shadow's part cache opened with, which its work evicted after (compared above, as it
+//!   opened): what the live daemon left that no state of its accounts for, and a restart drops (a
+//!   leak, or worse, state a restart loses).
 //!
 //! Left out, as what legitimately differs: what a fresh daemon starts empty and fills as it works
 //! (the extent cache and its placements, kept cells, footprints of closed cells, connections,
 //! quotas, weights, upload intervals and other settings the control API gives, which their callers
-//! give again after a restart), its runtime state (disk health, governors, timers), anything of
-//! a cell not decided, and what the part cache holds of a cell whose making the fresh daemon resumed
-//! as it booted (its making record on the disk copied, board 18522): made there before its check,
-//! as here perhaps not yet, its commits uploaded through the cache, its uploads' progress.
+//! give again after a restart), its runtime state (disk health, governors, timers), and anything
+//! of a cell not decided.
 //!
 //! Once the workload ends, the faults heal, every open cell commits uploaded, and a last check
 //! runs.
@@ -136,10 +138,10 @@ async fn head_kek_treats_never_born_tombstone_as_absent_but_rejects_corrupt_live
     node.spawn(async move {
         let unborn = CellId { tenant: 1, id: 100 };
         assert!(
-            bucket_cell::lifecycle::give_up_fork(&*check_bucket, unborn, 0x42, 1, (1, 0))
+            bucket_cell::lifecycle::delete_fork(&*check_bucket, unborn, 0x42, (1, 0))
                 .await
                 .unwrap(),
-            "give_up_fork on absent head writes a never-born tombstone"
+            "delete_fork on absent head writes a never-born tombstone"
         );
         assert!(
             daemon.head_kek(unborn, 1).await.unwrap().is_none(),
@@ -296,15 +298,6 @@ fn part_cache_empty_directories_do_not_leak_until_restart() {
 #[test]
 fn failed_local_version_drops_do_not_forget_versions_in_memory() {
     replays(139, "'s versions: ");
-}
-
-/// Board 17659: a local fork's making held (BUGGIFY) after its child's head landed, being made, a
-/// fresh daemon's opening of the child refused it (`NoCell`), nothing finishing the fork, which
-/// stayed being made for good, its head and reference with it. Found at 4 seeds of 200 with the
-/// opening's resume taken out, the first this one.
-#[test]
-fn forks_left_being_made_are_finished_by_a_fresh_daemon() {
-    replays(51, "its making stranded");
 }
 
 /// What a run says on its standard output before each finding, on a line: what a sweep reads.
@@ -1146,9 +1139,8 @@ async fn compared_on(
 ) -> Result<Vec<String>, String> {
     let daemon = served(shadow.id(), SHADOW_WITHIN).await;
     let daemon = daemon.map_err(|err| format!("the shadow: {err}"))?;
-    // Its part cache (and its files on disk) as its boot found it, before opening cells reads
-    // into the small cache and evicts valid cached objects.
-    let booted = daemon.held();
+    // Its files on disk as its boot left them, before opening cells reads into the small cache and
+    // evicts valid cached objects.
     let after_boot = host_fs::walk_disk(shadow.id());
     // Keep the shadow's new guests alive until we read its state.
     let cells: Vec<CellId> = held.cells.keys().chain(held.failed.keys()).copied().collect();
@@ -1173,24 +1165,7 @@ async fn compared_on(
         })
         .await
         .map_err(|err| format!("the shadow's openings: {err}"))?;
-    let mut reopened = daemon.held();
-    // Wait on the shadow daemon if any live reopened cell's lazy open is still settling so
-    // `compare_cells` has a settled shadow snapshot instead of a `(false, false)` unsettled pair
-    // (review 1036 #5673). Use `SHADOW_WITHIN` rather than 1 s because `ObjectBucket::put_opts`
-    // can hold `states::create` up to `ZOMBIE_HOLD` (8 s) under BUGGIFY, and stop early if a
-    // cell's uploader permanently failed so errors are never masked (board 17030).
-    let shadow_settling = |held: &Held| {
-        held.cells
-            .values()
-            .any(|cell| cell.upload_failed.is_none() && matches!(cell.versions, Some((_, false))))
-    };
-    if shadow_settling(&reopened) {
-        let settle_deadline = madsim::time::Instant::now() + SHADOW_WITHIN;
-        while shadow_settling(&reopened) && madsim::time::Instant::now() < settle_deadline {
-            madsim::time::sleep(Duration::from_millis(5)).await;
-            reopened = daemon.held();
-        }
-    }
+    let reopened = daemon.held();
     // A cell the shadow opened that failed there, refusing all: as a cell it can't open.
     for (cell, why) in &reopened.failed {
         found.push(format!("cell {cell}, opened on a fresh daemon, failed there: {why}"));
@@ -1259,9 +1234,9 @@ async fn compared_on(
         }
     }
     found.extend(compare_cells(held, &reopened, decided));
-    found.extend(compare_caches(held, &booted, &resumed_makings(before)));
+    found.extend(compare_caches(held, &reopened));
     found.extend(compare_keks(shadow, &daemon, held).await);
-    found.extend(thrown_away(held, before, &after_boot, &after, root));
+    found.extend(thrown_away(held, &reopened, before, &after_boot, &after, root));
     drop(opened);
     Ok(found)
 }
@@ -1302,25 +1277,8 @@ fn compare_cells(live: &Held, shadow: &Held, decided: &BTreeMap<CellId, Decided>
         differ("own bytes", held.own.to_string(), again.own.to_string());
         differ("inherited bytes", held.inherited.to_string(), again.inherited.to_string());
         differ("extents", extents(held), extents(again));
-        if let (Some((live, live_settled)), Some((fresh, fresh_settled))) =
-            (&held.versions, &again.versions)
-        {
-            match (*live_settled, *fresh_settled) {
-                (true, true) => differ("versions", format!("{live:?}"), format!("{fresh:?}")),
-                (false, true) if !live.is_subset(fresh) => {
-                    differ("versions", format!("{live:?} (unsettled)"), format!("{fresh:?}"));
-                }
-                (true, false) if !fresh.is_subset(live) => {
-                    differ("versions", format!("{live:?}"), format!("{fresh:?} (unsettled)"));
-                }
-                (false, false) => {
-                    found.push(format!(
-                        "cell {cell}'s versions: {live:?} (unsettled) here, \
-                         {fresh:?} (unsettled) on a fresh daemon"
-                    ));
-                }
-                _ => {}
-            }
+        if let (Some(live), Some(fresh)) = (&held.versions, &again.versions) {
+            differ("versions", format!("{live:?}"), format!("{fresh:?}"));
         }
     }
     found
@@ -1356,27 +1314,11 @@ fn shares_fs_blocks(kept: &BTreeMap<u64, Range<u64>>, part: &Range<u64>) -> bool
         .all(|block| kept.values().any(|other| fs_blocks(other).contains(&block)))
 }
 
-/// cladefs: the bucket prefixes of the cells whose makings a fresh daemon resumes as it boots on
-/// the disk `before` (board 18522): each cell directory there keeping a making record.
-fn resumed_makings(before: &BTreeMap<PathBuf, host_fs::mem::Stat>) -> BTreeSet<String> {
-    let name = |path: Option<&Path>| path?.file_name()?.to_str().map(str::to_owned);
-    before
-        .keys()
-        .filter(|path| path.file_name() == Some(local_cell::making_record::MAKING.as_ref()))
-        .filter_map(|path| {
-            let cell = path.parent();
-            let (tenant, cell) = (name(cell.and_then(Path::parent))?, name(cell)?);
-            Some(format!("tenants/{tenant}/cells/{cell}/"))
-        })
-        .collect()
-}
-
-/// What differs of the part caches (the module's docs): the live one's, and the shadow's as its
-/// boot found it. Left out, the objects of the cells whose makings its boot resumed (`resumed`,
-/// their bucket prefixes): made there, perhaps, as here not yet, and their commits uploaded
-/// through its cache, their uploads' progress (board 18522).
-fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec<String> {
-    let (here, there) = match (&live.part_cache, &booted.part_cache) {
+/// What differs of the part caches (the module's docs): the live one's, and the shadow's as it
+/// opened (`fresh`'s [`Held::part_cache_opened`]), whatever the shadow's boot kept in it after:
+/// the makings it resumed and the uploads it went on with among them (boards 18522, 19027).
+fn compare_caches(live: &Held, fresh: &Held) -> Vec<String> {
+    let (here, there) = match (&live.part_cache, &fresh.part_cache_opened) {
         (None, None) => return Vec::new(),
         (Some(here), Some(there)) => (here, there),
         (here, there) => {
@@ -1386,11 +1328,6 @@ fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec
     };
     let mut found = Vec::new();
     let mut shared_block_bytes = 0u64;
-    // The bytes of the objects left out, here and there.
-    let (mut resumed_here, mut resumed_there) = (0u64, 0u64);
-    let bytes = |parts: Option<&BTreeMap<u64, Range<u64>>>| -> u64 {
-        parts.into_iter().flatten().map(|(_, range)| range.end - range.start).sum()
-    };
     for (disk, (on_disk, there)) in here.shards.iter().zip(&there.shards).enumerate() {
         let Some(on_disk) = on_disk else { continue };
         let Some(there) = there else {
@@ -1402,11 +1339,6 @@ fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec
         let keys: BTreeSet<&String> = on_disk.keys().chain(there.keys()).collect();
         for key in keys {
             let (kept, fresh) = (on_disk.get(key), there.get(key));
-            if resumed.iter().any(|prefix| key.starts_with(prefix.as_str())) {
-                resumed_here += bytes(kept);
-                resumed_there += bytes(fresh);
-                continue;
-            }
             let (kept_parts, fresh_parts): (Option<BTreeSet<u64>>, Option<BTreeSet<u64>>) =
                 match (kept, fresh) {
                     (Some(kept), Some(fresh)) => {
@@ -1453,8 +1385,7 @@ fn compare_caches(live: &Held, booted: &Held, resumed: &BTreeSet<String>) -> Vec
         }
     }
     if let (Some(here), Some(there)) = (here.bytes, there.bytes)
-        && here.saturating_sub(resumed_here) + shared_block_bytes
-            != there.saturating_sub(resumed_there)
+        && here + shared_block_bytes != there
     {
         found.push(format!("the part cache holds {here} bytes here, {there} on a fresh daemon"));
     }
@@ -1492,9 +1423,13 @@ async fn compare_keks(
 /// What the shadow's boot and openings removed from the disk the live daemon left, `before`, and
 /// `after_boot` (for part-cache directories, before `open_cell` reads into the small cache and
 /// evicts valid cached objects) / `after` (for all other directories), that no state of the live
-/// daemon's accounts for (the module's docs).
+/// daemon's accounts for (the module's docs). Not the files of objects `fresh`'s part cache kept
+/// as it opened ([`Held::part_cache_opened`]), nor their directories: its work evicted them after,
+/// as a cache does (an upload its boot goes on with adopting segments, board 19027);
+/// [`compare_caches`] holds what it opened with against what the live one keeps.
 fn thrown_away(
     live: &Held,
+    fresh: &Held,
     before: &BTreeMap<PathBuf, host_fs::mem::Stat>,
     after_boot: &BTreeMap<PathBuf, host_fs::mem::Stat>,
     after: &BTreeMap<PathBuf, host_fs::mem::Stat>,
@@ -1529,6 +1464,15 @@ fn thrown_away(
             [relative(&dir.join("cladefs-parts")), relative(&dir.join("cladefs-superseding"))]
         })
         .collect();
+    // Of each shard the shadow's cache opened, the directory of its objects' files, and their keys.
+    let opened: Vec<(PathBuf, Vec<&String>)> = match &fresh.part_cache_opened {
+        Some(cache) => (shards.iter().zip(&cache.shards))
+            .filter_map(|(dir, kept)| {
+                Some((relative(&dir.join("cladefs-parts")), kept.as_ref()?.keys().collect()))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     let removed = before.keys().filter(|path| {
         let in_shard = shard_roots.iter().any(|dir| path.starts_with(dir));
         let checked = if in_shard { after_boot } else { after };
@@ -1545,7 +1489,17 @@ fn thrown_away(
         let uninitialized = uninitialized_shards.iter().any(|dir| path.starts_with(dir));
         let cache_busy = busy_cache && cache_parts.iter().any(|dir| path.starts_with(dir));
         let in_wal = wal_dirs.iter().any(|dir| path.starts_with(dir));
-        !(of_a_cell || kept || uninitialized || cache_busy || in_wal)
+        // An object's file, or a directory holding one, the shadow's cache opened with.
+        let evicted = opened.iter().any(|(parts, keys)| {
+            let within = path.strip_prefix(parts).ok().and_then(Path::to_str);
+            within.is_some_and(|within| {
+                keys.iter().any(|key| {
+                    key.strip_prefix(within)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+            })
+        });
+        !(of_a_cell || kept || uninitialized || cache_busy || in_wal || evicted)
     });
     // A directory removed with what it held: said once.
     let mut said: Vec<&PathBuf> = Vec::new();

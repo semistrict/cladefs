@@ -34,6 +34,7 @@ for the libmachine path.
   - [Encryption, KMS backends, and shredding](#encryption-kms-backends-and-shredding)
   - [Peer networking and sites](#peer-networking-and-sites)
 - [Part III: Integrator Guide](#part-iii-integrator-guide)
+  - [LangSmith sandbox persistence](#langsmith-sandbox-persistence)
   - [Per-host VM manager setup and isolation](#per-host-vm-manager-setup-and-isolation)
   - [Booting a VM: memory cell, extent-device streams, and DAX pmem windows](#booting-a-vm-memory-cell-extent-device-streams-and-dax-pmem-windows)
   - [Snapshotting and restoring across hosts](#snapshotting-and-restoring-across-hosts)
@@ -73,8 +74,7 @@ Configuration is strictly separated into three tiers (`crates/cladefs_config/src
    `CLADEFS_KMS_OPENBAO_TOKEN_FILE`, `CLADEFS_KMS_GCP_TOKEN`, `CLADEFS_KMS_AZURE_TOKEN`,
    `CLADEFSD_BUCKET_<N>_*`), bootstrap (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`, and for `cladefsctl`,
    `CLADEFSD_GRPC` / `CLADEFSCTL_TIMEOUT`), and test/chaos hooks (`FAILPOINTS`,
-   `CLADEFS_FAULT_SEED`, `CLADEFS_BUCKET_LATENCY_MS`, `CLADEFS_BUCKET_FAULTS`,
-   `CLADEFS_BUCKET_REWRITE_EVERY`: spaces writes of one key on a file bucket as GCS does, e.g. `1s`).
+   `CLADEFS_FAULT_SEED`, `CLADEFS_BUCKET_LATENCY_MS`, `CLADEFS_BUCKET_FAULTS`).
 
 ```sh
 cladefsd --config /etc/cladefs/cladefs.toml
@@ -712,6 +712,31 @@ daemon's errno to returned errors (`errors.Is(err, syscall.ENOENT)`):
 go get "github.com/semistrict/cladefs/go@${CLADEFS_COMMIT:?set the daemon commit}"
 ```
 
+## LangSmith sandbox persistence
+
+For a normal LangSmith sandbox, **the disk persists across stops. Saving RAM is opt-in.**
+`sandbox-host` chooses whether to save memory when it stops the VM. It can use a
+bucket-backed memory cell with `ServeMemory` in either case.
+
+| Operation | What happens to the disk and RAM |
+| --- | --- |
+| Run | Disk writes follow the cell's configured durability and upload in the background. Guest writes to RAM stay private to the VM process. Serving memory does not stream those writes to the bucket. |
+| Stop (default) | Keep the disk. Skip the memory snapshot and discard the VM's RAM. The next start boots from the disk with fresh RAM. |
+| Stop and save memory | Pause the VM, [take a persistent snapshot](#snapshotting-and-restoring-across-hosts) and keep the Firecracker state file. Wait for `SyncCell` on both disk and memory before relying on the bucket for restore. |
+| Live migration (required behavior) | Resume the same running VM on a peer. Transfer live RAM directly between hosts. Migration alone must never cause a RAM upload, even after resume. Disk uploads can continue in the background. |
+
+**Current limitation.** [Bucket-backed migration](#live-migration-of-bucket-backed-cells)
+can upload a memory version and waits for outstanding disk uploads. It does not yet meet
+the LangSmith live migration contract.
+
+The `cladefsd` memory governor budgets the shared pages that back guest mappings. Private
+pages count against the VM process. Allow for both when sizing a host.
+
+With LangSmith `persistent=false`, both the sandbox's disk changes and its RAM stay local.
+The `ephemeral` flag on `CreateCell` applies to one cell. For example, an
+[ephemeral memory cell](#host-local-suspendresume-zero-bucket-uploads) can checkpoint RAM
+on the host's disk without uploading it.
+
 ## Per-host VM manager setup and isolation
 
 1. Start `cladefsd --config /etc/cladefs/cladefs.toml` with `[[disks]]` and `[daemon].control_socket`.
@@ -989,8 +1014,10 @@ cell ID and encryption keys (requires `storage >= 2`):
 
 ## Live migration of bucket-backed cells
 
-Bucket-backed cells move between hosts through the bucket itself using control RPCs (no peer mTLS
-hand-over):
+The bucket path works without peer networking. For a host drain with direct transfer,
+see [Retiring a source host](#retiring-a-source-host) below.
+
+### Moving through the bucket
 
 1. **Optional pre-copy (memory):** while the VM is running, you may pause briefly, run
    `PUT /snapshot/create` with `"snapshot_type": "Full"` and `"for_migration": true` (persisting
@@ -1021,6 +1048,174 @@ hand-over):
      the bucket cell intact) and stop the paused source VM process.
    - To **abort** before step 4, reopen the released cell on the paused source VM with
      `PATCH /cladefs/{id}` `{"state": "Open"}` and resume (`PATCH /vm` `{"state": "Resumed"}`).
+
+Storage version 10 adds the taking record for a pending group hand-over. Upgrade all
+readers and writers before advancing a bucket to 10. Each member's home bucket must
+be at 10 before preparation. The reservation preserves the current holder and WAL
+while blocking ordinary takes, including a forced WAL takeover. The first member's
+record carries the group decision until all other placements have been published.
+While the decision is pending, keep the source paused. A timeout leaves the
+outcome unknown. The direct path below uses the same bucket record to choose
+between acceptance and abort.
+
+### Transferring live RAM directly between Linux hosts
+
+With the post-copy Firecracker build and two Linux daemons in the same
+[peer site](#peer-networking-and-sites), you can replace the memory steps above.
+To move only RAM directly, keep steps 3 and 4 for disk and SQLite cells.
+Use mTLS for guest data. Anyone able to observe an insecure peer connection
+can read RAM and the transfer ticket.
+
+1. Prepare a fresh, empty memory cell for the same tenant on the destination.
+   Skip the optional memory snapshot. Keep the source `ServeMemory` session open.
+2. Pause the source and send `PUT /snapshot/create` with
+   `{"snapshot_type":"Full","snapshot_path":"vm.state","for_migration":true,"post_copy":true}`.
+   Omit `mem_file_path`. This captures CPU and device state and leaves RAM in the
+   paused VM. Call `StartMemoryPostCopy(tenant, cell)` on its daemon. Treat the
+   returned ticket as a secret. Release the disks as above.
+3. Call `ServePostCopyMemory` on the destination with the new cell's
+   `ServeMemoryRequest`, the source peer address and the ticket. Omit diff files.
+   After taking the disks, load the state file with the new Mappings socket,
+   disk overrides and vsock override. Resume the destination. Leave the source paused.
+4. Call `WaitMemoryPostCopy` on the destination with its cell and the ticket.
+   The destination actively copies every region while serving faults, including
+   pages the guest never touches. The source checks every RAM block and omits
+   zero blocks from the payload. The fresh receiver reconstructs those locally.
+   Nonzero pages still travel over the peer connection even if a saved memory
+   version contains the same bytes. Block host termination on this wait for every
+   VM and on completion of every disk and SQLite hand-over. Do this before
+   sending SIGTERM to the source daemon. Resume alone is insufficient.
+   Until the wait succeeds, missing pages depend on the paused source. A lost source or
+   prolonged peer outage can lose the running VM. A failed wait never authorizes
+   resuming the old VM after cutover. Once the wait succeeds, call
+   `EndMemoryPostCopy` on the source with its cell and the ticket, then stop it.
+   The transferred pages remain volatile. Only an explicit memory save persists them.
+
+To abort **before taking any disk and before starting the destination**, discard
+the destination listener and cell, revoke the ticket with `EndMemoryPostCopy`,
+reopen the released disks and resume the source. Retry a busy revoke while the
+source remains paused. A new attempt needs a new ticket and a fresh target cell.
+
+### Retiring a source host
+
+The VM manager fences scheduling on the source first. Keep that fence across
+daemon restarts. Inventory every running VM, its writable disks and its SQLite
+cell. The daemon knows which memory backends are live. Only the manager knows
+which disks belong to each VM. Drain any independent workloads and finish any
+ephemeral hand-overs separately. Keep each destination stable until its
+own VM finishes. Use peers in the same site and bucket with mTLS. Setting
+`insecure_disable_mtls` exposes live data and capabilities to the network.
+
+The manager limits how many VMs migrate at once. For example, on a host with
+1,000 VMs and four slots, start four moves. Whenever one finishes, stop its
+source VM and start the next move immediately. A stalled VM occupies only
+its own slot. Keep queued VMs running. Each slot covers pre-copy through
+RAM completion, so the limit also bounds the number of paused sources.
+Choose the limit for the available network, disk and memory capacity.
+
+For **each VM**, use the following sequence with storage 10 on all home buckets.
+
+1. Record one `CellHandover` plan in the manager's durable inventory. Set
+   `source_memory_cell` to the ID of this VM's memory cell. Include only
+   this VM's writable disks and SQLite cells. No two plans may claim the
+   same cell. Use a fresh secret of 32 random bytes, one tenant, and 1–64
+   disk and SQLite cells in increasing ID order. Include each current
+   placement token and a strictly higher target token. For WAL cells
+   supply the destination disk's WAL UUID from `ListDisks`
+   as 16 bytes. Leave it empty for Ordered. Keep secrets, tickets, and receipts
+   out of logs. Give the plan to exactly one destination.
+2. **While the VM is running**, call `AllowCellPreCopy` on the source with
+   that plan. Leave `committed` and `writer_epoch` zero for now. Call
+   `PreCopyCellHandover` on the destination with the same plan, the source
+   peer address, `max_rounds` (1–16) and `stop_below_bytes`. Each round makes
+   ordered commits local, then copies new or changed 1 MiB chunks directly
+   from the source. The VM and SQLite can keep writing. The source remains
+   the sole writer and its normal uploads continue.
+
+   A round stops the loop if its new payload is at most the threshold.
+   `transferred_bytes` counts all payload sent in the call. Compare
+   `last_round_bytes` and `reused_bytes` to decide whether to pause, run more
+   rounds or defer the move. Wait for the call to finish before pausing.
+   Pre-copy is optional. Skipping it means sending the full local tail during
+   the pause.
+3. Prepare fresh memory, pause, capture state with `post_copy` and start the
+   RAM export as above. Stop writes to SQLite. **Before releasing each open
+   cell**, call `QuiesceCellHandover` on the source with its tenant, ID and
+   current token. Put both `committed` and `writer_epoch` in its plan
+   entry. Use zeros only for a cell that was already closed. If the writer
+   has yet to acquire the cell, retry `EAGAIN` before release. The barrier
+   makes the last commit local and lets close skip waiting for upload.
+   Release disks with `PATCH /cladefs/{id}` and close SQLite. Even on
+   cancellation, close and reopen quiesced cells before allowing writes again.
+4. Save the final plan durably, then pass the RAM ticket and plan to
+   `StartCellHandover` on the source. It checks that the ticket belongs to
+   the plan's memory cell before reserving the group, then returns
+   file digests in plan order. The closed log must reach at least the
+   quiesced commit. A change of writer invalidates the plan even if the
+   placement token stayed the same and all commits uploaded. Save the
+   digests with the plan. Keep the source paused and its memory export live.
+5. Send that plan, the digests and the source peer address to
+   `ReceiveCellHandover` on the destination. The receiver asks for chunks it lacks or whose
+   contents changed, including writes captured at the pause. It removes
+   files that disappeared during upload, verifies the entire reconstructed
+   directory against each closed source digest and syncs it to disk. It publishes
+   acceptance once for the group, installs all directories, then settles the
+   placements and WAL identities. The source WAL remains authoritative until
+   acceptance. The destination holds a durable copy by then. No `SyncCell` or
+   `CreateCell` is needed for those disks. Existing bucket data stays in the
+   bucket. The hosts skip spare logs and temporary frames. A segment
+   still needed by local recovery can overlap data already uploaded.
+   The receive response reports transferred and reused payload for this
+   attempt. An already completed retry returns the receipt and zero bytes.
+6. Save the receipt from `ReceiveCellHandover`. Set up `ServePostCopyMemory`,
+   load the captured state and resume on the destination as above. Wait
+   for `WaitMemoryPostCopy` and retain its receiver ID.
+7. Save a `FinishVmMigrationRequest` with the plan, RAM ticket, receiver ID,
+   installation receipt and destination peer.
+   Call **`FinishVmMigration` on the source**. It checks the live receiver,
+   installed cells and settled placements, then revokes only this VM's export.
+   Skip `EndMemoryPostCopy` on this path. Retry the same request on reply
+   loss or while a read is in flight. After success, record completion and
+   stop this paused source VM. Other VMs can still be running or copying.
+
+After all source VMs have exited, call **`FinishHostMigration`** on the
+source with the RAM tickets from the entire inventory, once each in any
+order. The daemon checks the tickets against its completed moves, requires
+no live memory backends or active exports and closes admission under the
+same lock as registration. It does no peer or bucket I/O. Only success
+permits shutting down the source daemon. Retry while the last backend
+unregisters. Keep the manager's inventory across restarts. A source daemon
+restart loses volatile RAM, tickets and completion records. A fresh daemon
+cannot certify a previous drain, even if it has no live VMs.
+
+**To cancel while the VM is still running**, stop scheduling rounds and call
+`CancelCellPreCopy` on the source and then the destination with the original
+plan. This revokes the grant and discards staging without changing the bucket
+head. Live grants and temporary files expire after `[peers].migration_idle_secs`
+of inactivity (five minutes by default) or a daemon restart. Repeat pre-copy
+with a fresh grant before pausing if staging was lost. Use the same secret,
+cell list, tokens and target WALs when filling in the writer barriers.
+
+If a receive times out or the destination restarts, retry the same receive
+with the original plan and digests before opening any cells. After acceptance
+the destination can finish installation from its own disk. To cancel before
+acceptance, stop the destination attempt, call `AbortCellHandover` on the
+source and retry a lost reply with the same plan. Once that succeeds, call
+`AbortCellHandover` on the destination to remove staged files. Revoke the RAM
+export, reopen the source cells and resume. Use a fresh plan for another move.
+An accepted group cannot roll back. If the outcome is ambiguous, leave the
+source paused. Never force-drop the WAL to unblock migration.
+
+The bucket must be reachable for metadata operations. The pause includes
+reading and hashing the local files, sending changed chunks, checking and
+syncing the destination and switching ownership. A large final write burst,
+dirty guest pages first committed at pause, or lost staging can make this
+expensive. The previous round's byte count is only an estimate.
+RAM transfer continues after resume, so losing the source before the last
+page arrives can lose the running VM. No bound on either interval has been
+established. A normal stop discards live RAM unless you explicitly save it.
+With `persistent=false`, both disk and memory are local. Use the existing
+ephemeral hand-over for supported forks.
 
 ## Host and remote storage interfaces
 
@@ -1058,15 +1253,15 @@ true`, `listen`, optional mTLS `tls_dir`, guest binary, `kernel`/`initrd`, `max_
 `threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
 `serve-nfs|stop-nfs|list-nfs|mount-nfs`.
 
-A named version is always read-only. Mounts, 9P and NFS exports share one
-[version reader](design/version-readers.md) per host. Dropping the name
-prevents new opens. Existing readers can still fetch untouched blocks,
-including after a bucket outage. Their references appear in
-`ListEphemeralHosts` under the reader incarnation logged by the daemon.
-The daemon retires old readers at restart. If its disk is permanently
-lost, verify that the old host has stopped before using
-`DecommissionHost` for that incarnation. A network timeout alone is
-insufficient.
+A named version is always read-only (requires bucket ratchet `storage >= 8`,
+else `ENOTSUP`). Mounts, 9P and NFS exports share one
+[version reader](design/version-readers.md) per host backed by an expiring
+`ReaderPin` refreshed in the background. Dropping the name prevents new
+opens; existing readers can still fetch untouched blocks while their pin
+lease remains live, and halt with `ESTALE` if the bucket is unreachable past
+the 9-minute local lease deadline. Closing the last reader deletes the pin,
+and `cladefs-gc` automatically reaps orphaned pins after 10 minutes on crash
+(no reader journal or `DecommissionHost` is required).
 
 ### 4. SQLite loadable extension (`libsqlite_cladefs_ext.so`)
 
@@ -1192,7 +1387,6 @@ Key metric families present from boot:
 |---|---|
 | `cladefsd_grpc_server_calls_total`, `_errors_total`, `_duration_seconds` | Control (`cladefs.cladefsd.v1.Cladefsd`) and peer (`cladefs.peer.v1.Peer`) gRPC calls, errors (including drain `UNAVAILABLE`), and full-lifecycle durations by `service` and `method`. |
 | `cladefsd_grpc_client_calls_total`, `_errors_total`, `_duration_seconds` | Outbound peer gRPC calls (parts, migrations). |
-| `cladefsd_bucket_rewritable_wait_seconds` | Time spent waiting for per-object rewrite spacing (e.g. GCS's ~1/s per-object limit or `CLADEFS_BUCKET_REWRITE_EVERY`), labelled by `service` and `method` (`none` for background tasks). |
 | `cladefsd_migrations{state}`, `cladefsd_migrations_total{outcome}`, `cladefsd_migration_rounds_total`, `cladefsd_migration_sent_bytes_total`, `cladefsd_migration_taken_bytes_total`, `cladefsd_migrations_taken_given_up_total` | In-flight ephemeral migrations (`preparing`, `moving`, `taking`), outcomes (`prepared`, `aborted`, `accepted`, `refused`, `given_up`), rounds, bytes transferred, and timed-out/aborted incoming migrations (`[peers].migration_idle_secs`). |
 | `cladefsd_page_cache_bytes`, `_dirty_bytes`, `_writeback_bytes`, `_stuck_bytes`, `_limit_bytes`, `_dirty_limit_bytes`, `_flush_stalls_total`, `_flush_stalled_seconds_total`, `_flusher_died` | Cell page cache residency, dirty/writeback/stuck bytes, limits, writer stalls, and flusher health. |
 | `cladefsd_memory_full`, `_pressure`, `_thrashing`, `_full_entered_total`, `_refaults_total`, `_refaults_per_second`, `_floor_bytes`, `_target_bytes`, `_psi_some_avg10_bps`, `_psi_full_avg10_bps`, `_kernel_cold_harvested_bytes_total`, `cladefsd_vm_reclaim_bytes_total`, `_attempts_total`, `_errors_total` | Memory governor state, floor/target, PSI (basis points), refaults, `cachestat(2)` cold-slab harvests, and proactive VM `memory.reclaim` activity (also returned by `GetStats`). |
@@ -1269,6 +1463,13 @@ emit a single JSON object; otherwise `name value` lines.
 
 ## Explaining collection
 
+Live cell writers delete their own dead data objects (segments, own extents, checkpoints, and
+superseded per-epoch states) inline during checkpoint rounds and clear predecessor leftovers after
+a take by default (`[bucket].inline_cleanup = true`; set `inline_cleanup = false` under `[bucket]`
+to defer all deletion to the collector). `cladefs-gc` sweeps continue on their 6-hour cadence as a
+backstop for deleted cells, unmounted bases, expired reader pins, retired references, and any
+dead candidates exceeding a writer's in-memory tracking cap.
+
 Run against the cell's home bucket with bucket operator read credentials. Cell IDs use
 Crockford base 32. Copy the hexadecimal ID of an uploaded version from `cladefsctl versions`.
 
@@ -1335,26 +1536,26 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 
 - **Old versions stay readable indefinitely, and `storage_versions` is checked at open:** every
   later build reads every version from each family's frozen `oldest` through `current`
-  (`oldest..=current`, with `storage` `6..=9`), converting on read without in-place rewrites. When
+  (`oldest..=current`, with `storage` `6..=11`), converting on read without in-place rewrites. When
   opening a bucket for cells (readers and writers alike), every build also checks `metadata.json`'s
   `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` and refuses hard
   (`UnreadableStorageVersions`) if any listed version is outside its readable range.
   `cladefsctl formats`, `cladefsctl buckets`, and `cladefsctl ratchet` keep working so operators
   can inspect why a bucket was refused.
 - **New versions wait for the ratchet, with a two-version write floor (`CURRENT_STORAGE - 1..=CURRENT_STORAGE`):**
-  each bucket stores a monotonic ratchet in its `metadata.json` (`storage` version `6..=9`, the
+  each bucket stores a monotonic ratchet in its `metadata.json` (`storage` version `6..=11`, the
   frozen retired `fxfs` 66, and `storage_versions`: every storage version the bucket may hold
   objects of, shown by `cladefsctl formats`). Buckets gated below `storage` 6 or lacking gates
   while non-empty are refused hard (`IncompatibleGate`). A build writes only `CURRENT_STORAGE` and
-  `CURRENT_STORAGE - 1` (`8..=9` in this build), which supports rolling upgrades and one-step
+  `CURRENT_STORAGE - 1` (`10..=11` in this build), which supports rolling upgrades and one-step
   rollbacks while mixed old and new hosts interoperate. Any writer (`cladefsd` boot for its home
   and registry buckets, `cladefs-gc` write commands, `cladefsctl` writing commands, mirrors)
-  refuses hard to write to a readable bucket ratcheted below the floor (`6` or `7`):
+  refuses hard to write to a readable bucket ratcheted below the floor (`6..=9`):
   ```text
-  bucket storage version 7 is below this build's write floor (8..=9); run `cladefsctl ratchet` to raise it
+  bucket storage version 9 is below this build's write floor (10..=11); run `cladefsctl ratchet` to raise it
   ```
   Read-only paths (`cladefs-gc --dry-run` / `--explain` / `--cells` / `--usage`, version readers)
-  and `cladefsctl ratchet` still work on buckets in `6..=7`. Upgrading a bucket across more than
+  and `cladefsctl ratchet` still work on buckets in `6..=9`. Upgrading a bucket across more than
   one storage version takes a two-step path: either step through the last build that writes each
   version in turn, or stop older writers and run `cladefsctl ratchet` first (or boot with
   `[bucket] ratchet = "latest"`).
@@ -1403,7 +1604,7 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
 |---|---|---|
 | VM process ↔ daemon wire (`cladefs_wire::VERSION`) | `42` (unfrozen, exact) | Upgrade `cladefsd`, Firecracker, and `libsqlite_cladefs_ext.so` together. A version mismatch fails `OPEN` with `EPROTONOSUPPORT`. |
 | Virtio device protocol (`VIRTIO_EXTENT_VERSION`) | `10` (unfrozen, exact) | Guest `virtio_extent` driver and Firecracker must match, and restored snapshots must match the VMM's protocol version. |
-| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `39..=41` | Reads 39–41; writes version gated by `storage` ratchet (`39`–`41`, `storage` `6..=9`). Refuses `< 39` or `> 41` with `ENOTSUP`. |
+| Bucket layout (`bucket_cell::layout::FORMAT`) | Frozen `39..=42` | Reads 39–42; writes version gated by `storage` ratchet (`39`–`42`, `storage` `6..=10`). Refuses `< 39` or `> 42` with `ENOTSUP`. |
 | Format gates (`formats::gates::FORMAT`) | Frozen `1..=2` | Bucket `formats` object: v1 held the gates before `metadata.json`; v2 marks a bucket moved to it, refused by builds before the move. |
 | Bucket metadata (`bucket_cell::metadata::FORMAT`) | Frozen `1..=1` | `metadata.json`: gates and `storage_versions`. Unknown fields are read past and kept; a field is added with no version bump. |
 | Bucket events (`bucket_cell::events::FORMAT`) | Frozen `1..=1` | Global control-plane bucket events. |

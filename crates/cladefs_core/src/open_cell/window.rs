@@ -91,6 +91,7 @@ impl OpenCell {
         size: u64,
         second_stage: Option<Arc<dyn SecondStage>>,
     ) -> Result<DaxWindow, Error> {
+        self.check_live()?;
         self.window.install_with(&self.halt, || {
             Ok(Dax::new_on(
                 &self.host,
@@ -169,6 +170,9 @@ impl OpenCell {
         let (cached, within) = self.mapped_of(extent, offset, len, window_offset).await?;
         let mut dax = self.window.dax.lock(&self.halt)?;
         let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
+        // Recheck reader-pin liveness under the DAX lock after async cache lookup so an expired
+        // or reaped pin never publishes a new mapping (review 1478 #6351).
+        self.check_live()?;
         // Held still, as of the window's lock, which a free takes after its cell lets the extent
         // go: one freed since it was looked up maps not (board 14723).
         self.held_sealed(extent)?;
@@ -224,7 +228,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<(Arc<CachedExtent>, u64)> {
-        self.halt.check()?;
+        self.check_live()?;
         // cladefs: an open extent maps nowhere: a guest's bug, counted, as a tripwire
         // (`open_maps_refused`).
         let extent_len = match self.local.extent(extent).map_err(errno)? {
@@ -238,6 +242,7 @@ impl OpenCell {
             return Err(Errno::EINVAL);
         }
         let cached = self.cached(extent, extent_len).await?;
+        self.check_live()?;
         let within = end.min(extent_len.next_multiple_of(unit)).max(offset);
         Ok((cached, within - offset))
     }
@@ -252,7 +257,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
-        self.halt.check()?;
+        self.check_live()?;
         let extent_len = match self.local.extent(extent).map_err(errno)? {
             Some((_, true)) => return Err(refuse_open_map(extent)),
             Some((len, false)) => len,
@@ -282,7 +287,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
-        self.halt.check()?;
+        self.check_live()?;
         let extent_len = match self.local.extent(extent).map_err(errno)? {
             Some((_, true)) => return Err(refuse_open_map(extent)),
             Some((len, false)) => len,
@@ -331,6 +336,13 @@ impl OpenCell {
         self.map_many_with(mappings, true, crate::dax::Private::End, false).await
     }
 
+    /// Maps and warms `mappings` atomically while keeping existing private pages in the stage
+    /// (`Private::Keep`): used by daemon-managed `BlockImage` fault resolution so warming cold
+    /// shared pages never discards neighboring dirty or clean-private pages.
+    pub async fn map_many_warm_keeping_private(&self, mappings: &[WindowMapping]) -> Result<()> {
+        self.map_many_with(mappings, true, crate::dax::Private::Keep, true).await
+    }
+
     pub(super) async fn map_many_with(
         &self,
         mappings: &[WindowMapping],
@@ -338,6 +350,7 @@ impl OpenCell {
         private: crate::dax::Private,
         atomic: bool,
     ) -> Result<()> {
+        self.check_live()?;
         let start = std::time::Instant::now();
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
         // `MAP_MANY` avoids 2x Vec growth overhead above `MAP_MANY_HELD` (TASK-614, board 2624).
@@ -448,6 +461,9 @@ impl OpenCell {
             let post_warm: Option<Vec<(Arc<CachedExtent>, u64, u64)>> = {
                 let mut dax_guard = self.window.dax.lock(&self.halt)?;
                 let dax = dax_guard.as_mut().ok_or(Errno::ENOSYS)?;
+                // Recheck reader-pin liveness under the DAX lock after async lookup/warming
+                // before publishing any mappings (review 1478 #6351).
+                self.check_live()?;
                 // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723):
                 // the first freed since it was looked up fails there, as its lookup would have.
                 let looked_up = failed.map_or(mappings.len(), |(at, _)| at);
@@ -573,6 +589,7 @@ impl OpenCell {
     /// Maps zeros, read-only, at `len` bytes of the DAX window at `window_offset`, as a mapping a
     /// snapshot recorded did ([`MappingContents::Zeros`]).
     pub fn map_zeros_at(&self, window_offset: u64, len: u64) -> Result<()> {
+        self.check_live()?;
         self.window.map_zeros_at(&self.halt, window_offset, len)
     }
 
@@ -595,6 +612,7 @@ impl OpenCell {
     /// window, none. cladefs: a VM process with private pages, which no mapping names the bytes
     /// of, asks for none, as it refuses its snapshot then (TASK-203, doc-26).
     pub fn window_mappings(&self) -> Result<Vec<WindowMapping>> {
+        self.check_live()?;
         self.window.mappings(&self.halt)
     }
 

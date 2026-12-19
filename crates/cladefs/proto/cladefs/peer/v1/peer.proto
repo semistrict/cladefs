@@ -32,6 +32,13 @@ syntax = "proto3";
 package cladefs.peer.v1;
 
 service Peer {
+  // A reserved closed cell. The source never accepts a path from the peer.
+  rpc ReadCellTail(ReadCellTailRequest) returns (stream CellTailChunk);
+  rpc CheckCellHandover(CheckCellHandoverRequest) returns (CheckCellHandoverResponse);
+  // Read a paused guest RAM range. The initial zero-length request checks the
+  // entire guest layout and binds one receiver before any vCPU can run.
+  rpc ReadGuestRam(ReadGuestRamRequest) returns (ReadGuestRamResponse);
+
   // The stored bytes of a part of an object of the bucket: from this host's memory or part cache,
   // or fetched from the bucket once, however many hosts ask at once, and kept. NOT_FOUND if this
   // host has no such part: the object gone, or holding no part of that number. INVALID_ARGUMENT
@@ -43,7 +50,7 @@ service Peer {
   rpc GetPart(GetPartRequest) returns (GetPartResponse);
 
   // Live migration of an ephemeral cell to this host (backlog doc-25, TASK-698.4;
-  // specs/ephemeral): the source prepares it here, which writes this host's reference to the
+  // spec_models::ephemeral): the source prepares it here, which writes this host's reference to the
   // cell's origin before taking anything (targetRefersFirst); sends its cell's files, kept
   // segments first, as rounds while its guest runs, the rest once it gave the cell up; then asks
   // this host to take it over, naming every file it sent. FAILED_PRECONDITION on a host keeping no
@@ -78,6 +85,13 @@ service Peer {
   // Forgets this host accepted the migration: its source let the cell go, and asks no more
   // (board 5734).
   rpc MigrateRelease(MigrateReleaseRequest) returns (MigrateReleaseResponse);
+
+  // Storage v11 unified ephemeral handover peer RPCs (backing the MigrateEphemeralCell /
+  // HandOverEphemeralCell / AbortEphemeralMigration facade over bucket-fenced Transfer CAS).
+  rpc PeerIncarnation(PeerIncarnationRequest) returns (PeerIncarnationResponse);
+  rpc PreCopyEphemeralHandover(PreCopyEphemeralHandoverRequest) returns (PreCopyEphemeralHandoverResponse);
+  rpc CancelEphemeralPreCopy(CancelEphemeralPreCopyRequest) returns (CancelEphemeralPreCopyResponse);
+  rpc ReceiveEphemeralHandover(ReceiveEphemeralHandoverRequest) returns (ReceiveEphemeralHandoverResponse);
 }
 
 // The versions of the format families a peer's calls carry (doc-28, board 10054): each family
@@ -155,7 +169,7 @@ message MigratePrepareResponse {
   // This host's incarnation, which its reference to the cell names, and the hand-over must name.
   uint64 incarnation = 1;
   // This host's token for its take of the migration, new to it, which the hand-over must name
-  // (specs/ephemeral, boundToPrepare).
+  // (spec_models::ephemeral, boundToPrepare).
   uint64 token = 2;
   // This target host's peer site (`[peers].site`), echoed so a site-scoped source can verify the
   // target enforced intra-site admission even during rolling upgrades against older daemons.
@@ -281,4 +295,88 @@ message GetPartRequest {
 message GetPartResponse {
   // Its stored bytes.
   bytes bytes = 1;
+}
+
+message RamRegion {
+  uint64 offset = 1;
+  uint64 size = 2;
+  optional uint64 guest_phys_addr = 3;
+}
+
+message ReadGuestRamRequest {
+  bytes transfer = 1;
+  bytes receiver = 2;
+  string site = 3;
+  uint64 tenant = 4;
+  repeated RamRegion layout = 5;
+  uint64 offset = 6;
+  uint32 length = 7;
+  bool omit_zero_blocks = 8;
+}
+
+message ReadGuestRamResponse {
+  bytes data = 1;
+  // Bit i omits the i-th 4096-byte block from data. A missing bit means
+  // the corresponding block must be present, including in older replies.
+  uint32 zero_blocks = 2;
+}
+
+message ReadCellTailRequest {
+  string site = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  bytes secret = 4;
+  bool live = 5; // granted by AllowCellPreCopy, never authoritative
+  bytes have = 6; // concatenated SHA-256 fingerprints of staged chunks
+}
+message CellTailChunk {
+  Formats versions = 1;
+  MigrateFileRequest piece = 2;
+  bytes digest = 3;
+  uint32 reused = 4; // length of a matching chunk, no payload
+}
+message CheckCellHandoverRequest {
+  string site = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  uint64 token = 4;
+  bytes receiver = 5;
+}
+message CheckCellHandoverResponse {}
+
+message PeerIncarnationRequest {
+  string site = 1;
+}
+message PeerIncarnationResponse {
+  uint64 incarnation = 1;
+  string site = 2;
+}
+message PreCopyEphemeralHandoverRequest {
+  string site = 1;
+  bytes plan = 2;
+  string peer = 3;
+  uint32 max_rounds = 4;
+  uint64 stop_below_bytes = 5;
+}
+message PreCopyEphemeralHandoverResponse {
+  uint32 rounds = 1;
+  uint64 transferred_bytes = 2;
+  uint64 last_round_bytes = 3;
+  uint64 reused_bytes = 4;
+}
+message CancelEphemeralPreCopyRequest {
+  string site = 1;
+  bytes plan = 2;
+}
+message CancelEphemeralPreCopyResponse {}
+message ReceiveEphemeralHandoverRequest {
+  string site = 1;
+  bytes plan = 2;
+  string peer = 3;
+  repeated bytes digests = 4;
+}
+message ReceiveEphemeralHandoverResponse {
+  bytes receipt = 1;
+  uint64 transferred_bytes = 2;
+  uint64 reused_bytes = 3;
 }

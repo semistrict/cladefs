@@ -211,6 +211,8 @@ pub(super) async fn boot_embedded_with_vars(
         // Once initialized, keep the first registration.
         let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
     }
+    // Once initialized, keep the first registration.
+    let _ = daemon.inline_cleanup.set(config.bucket.inline_cleanup);
     if let Some(disk_private) = config.memory.disk_private_bytes {
         // Once initialized, keep the first registration.
         let _ = daemon.disk_private_bytes.set(disk_private.bytes());
@@ -344,13 +346,43 @@ pub(super) async fn boot_embedded_with_vars(
 
     if let Some(dir) = &config.disk.ephemeral_journal {
         let ephemeral = cladefs_core::ephemeral_host::open_on(&daemon.host, dir).await?;
-        let let_go = crate::migration::let_go_handed_over_on(daemon, &ephemeral).await?;
-        log::info!("cladefsd: let go of {let_go} ephemeral cells handed over");
-        let retired = ephemeral.retire_stale().await?;
-        log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
+        let incarnation = ephemeral.incarnation();
+        let numbers = tokio::select! {
+            biased;
+            _ = crate::drain::started(daemon) => {
+                anyhow::bail!("draining during ephemeral incarnation check")
+            }
+            result = startup_meta_read(
+                || home.bucket.ephemeral_buckets(),
+                "listing ephemeral buckets",
+            ) => result?,
+        };
+        for number in numbers {
+            let key = bucket_cell::layout::decommissioned(number, incarnation);
+            let dead = tokio::select! {
+                biased;
+                _ = crate::drain::started(daemon) => {
+                    anyhow::bail!("draining during ephemeral incarnation check")
+                }
+                result = startup_meta_read(
+                    || async {
+                        bucket_cell::bucket::head(&*home.bucket, &key)
+                            .await
+                            .map_err(bucket_cell::Error::from)
+                    },
+                    "checking ephemeral incarnation decommission",
+                ) => result?.is_some(),
+            };
+            anyhow::ensure!(
+                !dead,
+                "ephemeral host incarnation {incarnation:x} was decommissioned and must not be \
+                 reused"
+            );
+        }
     }
-
-    crate::versions::Versions::recover_on_boot(daemon);
+    crate::migration::handover::recover_all_boot_staging(daemon, &pool)
+        .await
+        .context("recovering ephemeral handover staging directories on boot")?;
 
     // Record configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while
     // writable, board 17272).
@@ -655,14 +687,6 @@ pub(super) async fn boot_embedded_with_vars(
             task.finish().await?;
         }
     }
-
-    // Resume any bucket-backed cell deletions whose durable `delete.bucket` + `store.deleted`
-    // tombstone survived a daemon crash before `FINAL` landed in the bucket (board 16430).
-    crate::cells::resume_tombstoned_deletions(daemon).await?;
-
-    // cladefs: the makings of cells made here, their heads not made as the daemon's last run
-    // ended, drained, killed or crashed: resumed before it serves (board 18522).
-    crate::cells::resume_makings(daemon).await;
 
     // Prepare the control tenants directory and bind HTTP, VM, and control listeners BEFORE
     // mounting FUSE or spawning any accept loop (review 884 #5194/#5195):

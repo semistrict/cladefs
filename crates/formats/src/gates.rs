@@ -71,7 +71,10 @@ pub const OLDEST_STORAGE: u32 = 6;
 /// 8 (board 16957): `bucket layout` v41 (`Kind::ReaderPin` expiring GC pins for read-only opens).
 /// 9 (board 17310): `cell directory` v21 (in-place `Encryption::Sectors` local segments and
 /// authenticated local punch-tail journals for bucket-backed cells' un-uploaded tails).
-pub const CURRENT_STORAGE: u32 = 9;
+/// 10: `bucket layout` v42 (a pending peer hand-over in the taking record).
+/// 11: `bucket layout` v43 (`Record::ephemeral_owner` unifying ephemeral cell ownership,
+/// promotion, and live migration onto `<C>head` + `Transfer` CAS).
+pub const CURRENT_STORAGE: u32 = 11;
 
 /// Oldest host `storage` version this build writes: `CURRENT_STORAGE - 1`, never below
 /// [`OLDEST_STORAGE`] (the user, 2026-12-17; board 18791). Reading stays

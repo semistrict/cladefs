@@ -116,6 +116,16 @@ impl Vm {
     /// a VM restored from the version maps its windows from; then each range of them mapped anew
     /// from the image, shared again, as its windows' budget allows.
     pub(super) fn persist(&mut self, asked: PersistAsked) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if self.incoming.is_some() {
+            let result = serde_json::json!({"error": "RAM transfer still in progress"});
+            return protocol::send(
+                &self.writer.lock().unwrap(),
+                &ToVmm::Persisted { id: asked.id, result },
+                &[],
+            )
+            .map_err(|err| err.to_string());
+        }
         let _deadline =
             Deadline::arm(&self.runtime, &self.peer, &self.writer, self.persist_deadline)
                 .map_err(|err| format!("a persist's deadline: {err}"))?;
@@ -216,6 +226,8 @@ impl Vm {
             (Filling::Faults(_), Some(_)) => Err(PersistError::Recoverable(
                 "private pages sent by a VM process whose memory is read here".into(),
             )),
+            #[cfg(target_os = "linux")]
+            (Filling::Closed, _) => Err(PersistError::Fatal("userfaultfd closed (VM gone)".into())),
             (Filling::Eager, Some((pages, file))) => {
                 keep_sent_pages(&self.regions, self.blocks(), pages, &file)
                     .map_err(PersistError::Recoverable)
@@ -425,9 +437,11 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn keep_private_pages_serving_faults(&mut self) -> Result<Kept, PersistError> {
         let ps = page_size();
-        let mut uffd = match std::mem::replace(&mut self.filling, Filling::Eager) {
+        let mut uffd = match std::mem::replace(&mut self.filling, Filling::Closed) {
             Filling::Faults(uffd) => Some(uffd),
-            Filling::Eager => unreachable!("keep_private_pages_serving_faults requires UFFD"),
+            Filling::Closed | Filling::Eager => {
+                unreachable!("keep_private_pages_serving_faults requires UFFD")
+            }
         };
         let mut materialized_nodes: Vec<(usize, u64, Range<u64>)> = Vec::new();
         let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();

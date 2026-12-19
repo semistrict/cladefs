@@ -35,12 +35,6 @@
 # CLADEFS_E2E_ROOT names the tree whose code it builds and boots, and whose helpers it runs (default:
 # this script's), so that this script's modes serve a tree of before them, an A/B's base.
 #
-# cladefs: every bucket of the run, its daemon's and its cases' daemons', spaces its writes of one
-# key a second apart, as GCS takes them (CLADEFS_BUCKET_REWRITE_EVERY=1s unless set; board 16307):
-# what waits on that spacing, as a VM's boot's control RPCs did on GCS (board 16305), shows in every
-# run, its bucket a file bucket or not. CLADEFS_BUCKET_REWRITE_EVERY=0 turns it off, as for an A/B
-# against measurements taken before it.
-#
 # The guests' extent stores are served by cladefs's extent daemon, which this
 # starts, as CLADEFSD tells the tests; its control API is beside it, at
 # cladefsd.control, in a directory of their own under /tmp. Its memory is governed, as
@@ -243,6 +237,9 @@ if [[ -n $prebuilt ]]; then
     if [[ -n ${CLADEFS_FIRECRACKER_JAIL:-} ]]; then
         export CLADEFS_FIRECRACKER_JAILER="$prebuilt/jailer"
     fi
+    if [[ -z ${SQLITE_CLADEFS_EXT:-} && -f "$prebuilt/libsqlite_cladefs_ext.so" ]]; then
+        export SQLITE_CLADEFS_EXT="$prebuilt/libsqlite_cladefs_ext.so"
+    fi
 fi
 if [[ -z $prebuilt && -n ${CLADEFS_FAILPOINTS:-}${CLADEFS_FAULT_SEED:-}${CLADEFSD_FAILPOINTS:-} ]]; then
     cladefsd_features=(--features failpoints) cladefsd_profile=sim
@@ -284,6 +281,13 @@ export CLADEFSCTL_BIN="$root_target/$MUSL_TARGET/$cladefsd_profile/cladefsctl"
     -p bucket_cell --bin cladefs-gc)
 export CLADEFS_GC_BIN="$root_target/$MUSL_TARGET/release/cladefs-gc"
 musl_verify_static "$cladefsd_bin" "$CLADEFSCTL_BIN" "$CLADEFS_GC_BIN"
+# cladefs: SQLite's loadable extension, libsqlite_cladefs_ext.so, built for this host as a program
+# here loads it, for sqlite-xfs-dax-disk, which measures SQLite through it (SQLITE_CLADEFS_EXT):
+# only for a run selecting that case, as no other loads it, unless SQLITE_CLADEFS_EXT names one.
+if [[ -z ${SQLITE_CLADEFS_EXT:-} ]] && printf '%s\n' ${tests[@]+"${tests[@]}"} | grep -qx sqlite-xfs-dax-disk; then
+    (cd "$root" && cargo build --locked --release -p sqlite_cladefs_ext)
+    export SQLITE_CLADEFS_EXT="$root_target/release/libsqlite_cladefs_ext.so"
+fi
 # As cladefs builds it, with its cladefs feature (scripts/firecracker-cargo.sh), in the copy of
 # vendor/firecracker that builds in, whose .cargo/config.toml sets its target directory, unless
 # CARGO_TARGET_DIR does, and build environment. CLADEFS_FIRECRACKER_SECCOMP builds Firecracker as production does, for musl, which compiles in its
@@ -616,8 +620,6 @@ fi
 # daemon of its own forks a version the run's daemon made reads it there (bench-fork's cold and
 # predicted forks).
 export CLADEFS_E2E_BUCKET="${CLADEFSD_BUCKET:-file://$bucket_data}"
-# Its writes of one key spaced as GCS's are, unless the caller says otherwise (board 16307).
-export CLADEFS_BUCKET_REWRITE_EVERY="${CLADEFS_BUCKET_REWRITE_EVERY:-1s}"
 cladefsd_toml="$sockets/cladefsd.toml"
 part_cache_enabled=true
 if [[ ${CLADEFSD_PART_CACHE+set} == set && -z ${CLADEFSD_PART_CACHE} ]]; then

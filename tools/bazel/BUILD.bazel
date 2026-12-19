@@ -18,13 +18,16 @@ rust_lld_link_dep(
 )
 
 exports_files([
+    "cargo_manifests.bzl",
     "firecracker_seccomp_build.rs",
     "guest_kernel.bzl",
     "rewind-cov.ld",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",
-    "run_tla.sh",
+    "run_spec_model.sh",
     "run_worker_check.sh",
+    "unkernel_kit_lds.py",
+    "wasm_function_names.py",
 ])
 
 # Enables the deterministic madsim simulation build (doc-24, --config=madsim).
