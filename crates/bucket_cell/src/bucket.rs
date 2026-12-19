@@ -830,11 +830,37 @@ pub enum Created {
 /// Writes `bytes` at `key` unless an object is there: held once, however often it is tried
 /// (TASK-317).
 pub async fn create(bucket: &impl Bucket, key: &str, bytes: Vec<u8>) -> Result<Created, Refused> {
+    Ok(match creation(bucket, key, bytes).await? {
+        Creation::Wrote(version) | Creation::Found(version) => Created::Created(version),
+        Creation::Exists(object) => Created::Exists(object),
+    })
+}
+
+/// cladefs: what [`creation`] left at its key: what [`create`] tells, and whether its bytes were
+/// there before its write's answer came.
+pub enum Creation {
+    /// Its write's: the bucket said this call's write created it.
+    Wrote(Version),
+    /// The same bytes, found there: this call's write, which landed though its answer was lost, or
+    /// one before it that wrote the same, which no create can tell apart.
+    Found(Version),
+    /// Another object was there.
+    Exists(Object),
+}
+
+/// cladefs: [`create`], telling whether the object it holds was its write's or found there, the
+/// same bytes ([`Creation`]): what a maker begun again, whose bytes are the first's, needs to know
+/// that a maker may have come before it (board 19133).
+pub async fn creation(
+    bucket: &impl Bucket,
+    key: &str,
+    bytes: Vec<u8>,
+) -> Result<Creation, Refused> {
     let bytes = Bytes::from(bytes);
     let mut failures = 0;
     loop {
         match bucket.put(key, bytes.clone(), PutMode::Create).await {
-            Ok(version) => return Ok(Created::Created(version)),
+            Ok(version) => return Ok(Creation::Wrote(version)),
             // Perhaps this one's own write, which landed though its answer was lost; deleted
             // since, tried again.
             Err(Error::AlreadyExists) => {
@@ -857,14 +883,14 @@ async fn landed(
     bucket: &impl Bucket,
     key: &str,
     bytes: &Bytes,
-) -> Result<Option<Created>, Refused> {
+) -> Result<Option<Creation>, Refused> {
     if let Some(trailer) = extent_frame::trailer_of(bytes) {
         let Some(meta) = head(bucket, key).await? else { return Ok(None) };
         if meta.size == bytes.len() as u64 {
             let suffix = ByteRange::Suffix(trailer.len() as u64);
             match get_range(bucket, key, suffix).await {
                 Ok(Some(tail)) if tail == trailer => {
-                    return Ok(Some(Created::Created(meta.version)));
+                    return Ok(Some(Creation::Found(meta.version)));
                 }
                 Ok(None) => return Ok(None),
                 Err(Unread::Refused(refused)) => return Err(refused),
@@ -873,8 +899,8 @@ async fn landed(
         }
     }
     Ok(get(bucket, key).await?.map(|object| match object {
-        object if *bytes == object.bytes => Created::Created(object.meta.version),
-        object => Created::Exists(object),
+        object if *bytes == object.bytes => Creation::Found(object.meta.version),
+        object => Creation::Exists(object),
     }))
 }
 

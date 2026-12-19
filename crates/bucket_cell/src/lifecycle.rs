@@ -156,7 +156,8 @@ pub async fn create_taken(
     cell: CellId,
     head: Head,
 ) -> Result<head::Held, Error> {
-    head::birth(bucket, cell, head).await.map_err(|unwritten| match unwritten {
+    head::birth(bucket, cell, head).await.map(|(held, _)| held).map_err(|unwritten| match unwritten
+    {
         head::Unwritten::Changed => Error::IdTaken(cell),
         head::Unwritten::Refused(refused) => refused.into(),
         head::Unwritten::FormatGated(err) => err,
@@ -223,10 +224,14 @@ async fn refer_in_parent(
 
 /// cladefs: where a fork's reference went ([`refer`]): `here`, in the child's bucket, its version's
 /// mirror marked there; else in the parent's. `again`: its making found the child's head there
-/// already being made, its own, so that a making before it may have referred in the parent's
+/// already, its own and being made, so that a making before it may have referred in the parent's
 /// bucket and stopped (a crash, a drain timed out, or a try that raced its parent's take): its
-/// child's opening resuming it ([`resume_claimed`]), or a try after the first. A making can't tell
-/// that head from its own create whose answer was lost, so `again` says only that one may have.
+/// child's opening resuming it ([`resume_claimed`]), its host's next boot ([`fork_claimed`]'s
+/// maker's), or a try after the first. Found by its read, or by its create finding the same bytes
+/// there ([`bucket::Creation::Found`]), which a making begun again writes as the first did: told
+/// by the bucket, never by what its caller knows, which missed a boot's resuming (board 19133). A
+/// making can't tell that head from its own create whose answer was lost, so `again` says only
+/// that one may have.
 #[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug)]
 struct Referred {
@@ -1035,14 +1040,7 @@ mod full_ops {
         };
         let head = Head::of(made, owner);
         let forking = (child, version, origin, head);
-        // Taken as begun again, always: a pending fork may be tried again by its caller with the
-        // same arguments ([`fork_version`]), whose create then finds its own head's bytes and takes
-        // them for this write's (`bucket::create`), so that nothing else would say that a making
-        // before it may have referred (hotbed review 1461). Its cost: a HEAD in the parent's bucket
-        // of a fork referring here, beside the checkpoint its finishing reads there unless its
-        // caller says it confirmed it ([`CheckpointHint::Confirmed`]; [`fork_version`] never does).
-        let start = (Start::Create, true);
-        fork_version_from(bucket, forking, inheriting, keys, checkpoint, start, None)
+        fork_version_from(bucket, forking, inheriting, keys, checkpoint, Start::Create, None)
             .await
             .map(drop)
     }
@@ -1171,11 +1169,6 @@ mod full_ops {
             // The read found, first; then, as each try after, a create, which finds the head there,
             // its own, as the last try left it.
             let start = found.take().map_or(Start::Create, Start::Found);
-            // Begun again: resumed, or a try after one that raced, whose create of the same head
-            // finds its bytes there and takes them for its own write's (`bucket::create`), so
-            // that only this says that a try before it may have referred (hotbed review 1460).
-            let again = raced > 0 || matches!(start, Start::Found(_));
-            let start = (start, again);
             let trying =
                 fork_version_from(bucket, forking, None, keys, checkpoint, start, live_token);
             match trying.await {
@@ -1349,8 +1342,8 @@ mod full_ops {
     /// [`fork_version_keyed_with`] of `head`, the child's head as created, given its keys by
     /// `inheriting` if any: returns the child's head as the fork left it. The child's head created
     /// from `start` ([`Start::Create`]), or gone on from as a read of it found it
-    /// ([`resume_fork`]); begun again if `start` says so, a making before it perhaps stopped
-    /// after referring ([`Referred`]).
+    /// ([`resume_fork`]); begun again if it found that head there, a making before it perhaps
+    /// stopped after referring ([`Referred`]).
     #[allow(clippy::too_many_arguments)]
     async fn fork_version_from(
         bucket: &impl Bucket,
@@ -1358,7 +1351,7 @@ mod full_ops {
         mut inheriting: Option<&mut crate::keys::Inheriting>,
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
-        (start, begun_again): (Start<Read>, bool),
+        start: Start<Read>,
         live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let owner = head.owner;
@@ -1414,13 +1407,13 @@ mod full_ops {
         }
         // A head found that refused the fork.
         let mut refused = None;
-        // Begun again, or the child's head found being made, ours: a making before this one's may
-        // have referred.
-        let mut again = begun_again;
+        // The child's head found being made, ours, by a read or by a create of the same bytes: a
+        // making before this one's may have referred.
+        let mut again = false;
         // The KEKs of the child's head as the fork leaves it: its own write's, or, resumed, an
         // earlier attempt's, made under another KEK of the pool's (board 14773).
         let mut left_keks = Vec::new();
-        let making = change_leaving(bucket, child, start, |found| match found {
+        let making = head::change_finding(bucket, child, start, |found| match found {
             None => {
                 left_keks.clone_from(&head.keks);
                 Ok(Step::Write(head.clone(), true))
@@ -1446,7 +1439,9 @@ mod full_ops {
         if let Some(found) = refused.filter(|_| refers_first) {
             take_back(bucket, origin, child, &found).await?;
         }
-        let (making, left) = making?;
+        let (making, left, found_there) = making?;
+        // Its create found the head there, its bytes: a making begun again writes the first's.
+        again |= found_there;
         if let Some(inheriting) = inheriting.as_deref_mut() {
             inheriting.left(&left_keks);
         }

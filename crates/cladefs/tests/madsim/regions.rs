@@ -2039,6 +2039,107 @@ fn collector_resumes_failed_reference_move() {
     println!("reference move recovered");
 }
 
+/// Board 19133. A fork into another region whose making referred in its version's cell's bucket,
+/// its version's mirror unmarked, then stopped as it left that bucket (`version::rechecked`), the
+/// mirror marked meanwhile, is resumed by its host's next boot, whose making refers in the child's
+/// own bucket. Begun again, it writes the first making's head, which its create takes for its own
+/// write: it must leave the version's cell's bucket all the same, or the child refers in both for
+/// good (`MirroredChildrenOnB`). Before it, only a resuming opening, or a try after a raced one,
+/// left there (board 18947): a boot's resuming did not. Its failpoints are the process's, so it
+/// runs in a process of its own, as [`collector_resumes_failed_reference_move`] does.
+#[test]
+fn a_fork_resumed_by_its_hosts_boot_leaves_its_versions_bucket() {
+    if std::env::var_os(SEARCH_SEED).is_none() {
+        let name = test_path(
+            module_path!(),
+            "a_fork_resumed_by_its_hosts_boot_leaves_its_versions_bucket",
+        );
+        let said = searched(&std::env::current_exe().unwrap(), &name, 1, Duration::from_secs(300))
+            .expect("the resumed fork timed out");
+        assert!(said.contains("resumed fork left its version's bucket"), "{said}");
+        return;
+    }
+    let runtime = madsim::runtime::Runtime::with_seed_and_config(1, Default::default());
+    runtime.block_on(async {
+        let (world, manager, cell, version) = mirrored_base().await;
+        let [x, y] = hosts_of(2).map(|host| (host, world.nodes[usize::from(host) - 1].id()));
+        let stopped_at =
+            async |step: &'static str, stopping: Arc<Mutex<Option<madsim::task::NodeId>>>| {
+                for _ in 0..600 {
+                    if stopping.lock().unwrap().is_some() {
+                        break;
+                    }
+                    madsim::time::sleep(Duration::from_millis(100)).await;
+                }
+                fail::remove(step);
+                assert_eq!(
+                    *stopping.lock().unwrap(),
+                    Some(x.1),
+                    "host {} never came to {step}",
+                    x.0
+                );
+            };
+        // The first making reads no marker, and is stopped before it refers in the version's
+        // cell's bucket, so that the mirror's listing there, which moves references, misses it.
+        let unmarked = stop_at("version::unmarked", vec![x.1]);
+        let _forking = manager.spawn(fork_on(x, world.seen_each(), cell, version));
+        stopped_at("version::unmarked", unmarked).await;
+        // The other host's fork, whose mirror, or the collector's once the first's pin is stale,
+        // marks the version in the child's bucket.
+        let sibling = manager.spawn(fork_on(y, world.seen_each(), cell, version));
+        let sibling = sibling.await.unwrap().unwrap().expect("the sibling fork made");
+        let origin = world.head(CellId { tenant: 0, id: sibling }).await.unwrap().origin().unwrap();
+        let stale = Duration::from_millis(bucket_cell::mirror::PIN_STALE) + Duration::from_secs(30);
+        let collector = collector_of(2);
+        madsim::time::timeout(stale * 4, async {
+            while !world.marked(2, origin).await {
+                madsim::time::sleep(Duration::from_secs(10)).await;
+                on(collector.clone(), sweep(2)).await;
+            }
+        })
+        .await
+        .expect("the version never marked mirrored in the child's bucket");
+        // The first making goes on: it refers in the version's cell's bucket, finds the mirror
+        // marked as it leaves it, and stops there, its reference in the child's bucket written.
+        let rechecked = stop_at("version::rechecked", vec![x.1]);
+        node_local::resume(x.1);
+        stopped_at("version::rechecked", rechecked).await;
+        let _ = node_local::kill(x.1).await;
+        madsim::time::sleep(Duration::from_secs(1)).await;
+        node_local::restart(x.1).await;
+        // Its host's boot resumes the making, which refers in the child's bucket, the mirror
+        // marked: the child it made, the one beside the sibling.
+        let referring = async |region: u16| {
+            let prefix = layout::origin(origin.parent, origin.at);
+            let listed = bucket_cell::bucket::list(&*world.region(region).seen, &prefix).await;
+            let children =
+                listed.unwrap().into_iter().filter_map(|meta| match layout::kind(&meta.key) {
+                    Kind::Reference { child, .. } if child.id != sibling => Some(child),
+                    _ => None,
+                });
+            children.collect::<BTreeSet<CellId>>()
+        };
+        let child = madsim::time::timeout(Duration::from_secs(600), async {
+            loop {
+                if let Some(&child) = referring(2).await.first()
+                    && world.head(child).await.is_some_and(|head| head.forking().is_none())
+                {
+                    break child;
+                }
+                madsim::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the resumed making never made its child");
+        assert_eq!(
+            referring(1).await,
+            BTreeSet::new(),
+            "child {child}, made by its host's boot, refers in its version's cell's bucket still"
+        );
+    });
+    println!("resumed fork left its version's bucket");
+}
+
 async fn mirrored_base() -> (Regions, NodeHandle, u64, u64) {
     let world = Regions::boot(vec![Kms::trusting(); 2], Odds::NONE).await;
     let manager = manager();

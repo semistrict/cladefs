@@ -877,7 +877,7 @@ pub async fn make_head(
     cell: CellId,
     head: layout::Head,
 ) -> Option<crate::head::Held> {
-    crate::head::birth(bucket, cell, head).await.ok()
+    crate::head::birth(bucket, cell, head).await.ok().map(|(held, _)| held)
 }
 
 /// cladefs: takes `cell`'s head as `holder`, of the placement of `token`, giving it nothing

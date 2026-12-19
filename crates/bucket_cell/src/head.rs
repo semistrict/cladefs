@@ -19,7 +19,7 @@
 //! back. A deletion swaps the record to [`Head::FINAL`], which no writer takes and nothing swaps
 //! after. [`read`] joins the taking record with its newest per-epoch state into a [`Head`] view.
 
-use crate::bucket::{self, Bucket, Created, PutMode, Version};
+use crate::bucket::{self, Bucket, PutMode, Version};
 use crate::cell::Kind;
 use crate::keys::{Dek, InheritedDek, Kek};
 use crate::layout::{self, CellId, Head, Joined, Record};
@@ -942,27 +942,31 @@ fn unprogressed(cell: CellId, found: &Head, next: &Head) -> Result<(), Error> {
 
 /// Makes `cell`'s head `head`, its maker's: one create, which decides whose the cell is, its swaps
 /// none yet. One there already, another's, is what it fails with ([`Unwritten::Changed`]);
-/// refused, [`Unwritten::Refused`].
+/// refused, [`Unwritten::Refused`]. With whether it found its bytes there already
+/// ([`bucket::Creation::Found`]): its own write whose answer was lost, or a making's before it.
 pub(crate) async fn birth(
     bucket: &impl Bucket,
     cell: CellId,
     head: Head,
-) -> Result<Held, Unwritten> {
+) -> Result<(Held, bool), Unwritten> {
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
     let (head, bytes) = born(head, storage).map_err(Unwritten::FormatGated)?;
-    match bucket::create(bucket, &layout::head(cell), bytes).await? {
-        Created::Created(version) => Ok(Held {
-            head,
-            version,
-            #[cfg(feature = "full")]
-            opens_later: false,
-            #[cfg(feature = "full")]
-            take_leftovers: std::collections::BTreeSet::new(),
-            ordered_recovery_origin: None,
-            prior_level: None,
-        }),
-        Created::Exists(_) => Err(Unwritten::Changed),
-    }
+    let (version, found) = match bucket::creation(bucket, &layout::head(cell), bytes).await? {
+        bucket::Creation::Wrote(version) => (version, false),
+        bucket::Creation::Found(version) => (version, true),
+        bucket::Creation::Exists(_) => return Err(Unwritten::Changed),
+    };
+    let held = Held {
+        head,
+        version,
+        #[cfg(feature = "full")]
+        opens_later: false,
+        #[cfg(feature = "full")]
+        take_leftovers: std::collections::BTreeSet::new(),
+        ordered_recovery_origin: None,
+        prior_level: None,
+    };
+    Ok((held, found))
 }
 
 /// cladefs: `head` as its making at `storage` creates it ([`birth`]), and the bytes it creates: a
@@ -1013,8 +1017,21 @@ pub(crate) async fn change_leaving<R>(
     bucket: &impl Bucket,
     cell: CellId,
     start: Start<Read>,
-    mut step: impl FnMut(Option<Head>) -> Result<Step<Head, R>, Error>,
+    step: impl FnMut(Option<Head>) -> Result<Step<Head, R>, Error>,
 ) -> Result<(R, Read), Error> {
+    let (result, left, _) = change_finding(bucket, cell, start, step).await?;
+    Ok((result, left))
+}
+
+/// [`change_leaving`], with whether the head it made ([`birth`]) was found there already, its
+/// bytes the same: its create's own write whose answer was lost, or a making's before it of the
+/// same head, which no create can tell apart (board 19133).
+pub(crate) async fn change_finding<R>(
+    bucket: &impl Bucket,
+    cell: CellId,
+    start: Start<Read>,
+    mut step: impl FnMut(Option<Head>) -> Result<Step<Head, R>, Error>,
+) -> Result<(R, Read, bool), Error> {
     let record_only = matches!(start, Start::ReadRecord);
     let mut found = match start {
         Start::Read => read(bucket, cell).await?,
@@ -1025,15 +1042,15 @@ pub(crate) async fn change_leaving<R>(
     loop {
         let current = found.head()?;
         let (next, result) = match step(current.clone())? {
-            Step::Stop(result) => return Ok((result, found)),
+            Step::Stop(result) => return Ok((result, found, false)),
             Step::Write(next, result) => (next, result),
         };
         let written = match &current {
             None => birth(bucket, cell, next).await,
-            Some(_) => write(bucket, cell, &found, next).await,
+            Some(_) => write(bucket, cell, &found, next).await.map(|held| (held, false)),
         };
         match written {
-            Ok(held) => return Ok((result, held.read())),
+            Ok((held, found)) => return Ok((result, held.read(), found)),
             Err(Unwritten::Changed) if record_only => found = read_record(bucket, cell).await?,
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
