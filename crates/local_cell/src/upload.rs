@@ -936,10 +936,7 @@ pub async fn open_first_cancellable<D: Dir>(
         // imported made (TASK-165.6).
         drop(uploader);
     };
-    // A task, not a thread of its own (TASK-34). cladefs: its waits for the bucket charged to the
-    // control RPC opening the cell, while that is in flight, as its take and the head writes it
-    // asks for are the RPC's (board 16307).
-    let task = bucket_cell::waits::Charge::current().around(task);
+    // A task, not a thread of its own (TASK-34).
     // Board 16434: guard `shared` from before spawning the uploader task until `Uploader` takes
     // ownership so cancelling `open_cancellable` after `started.send(Ok(...))` succeeds (or an
     // early error from `opened.hold_dir()`) stops the spawned task instead of stranding it and

@@ -81,9 +81,9 @@ pub(crate) struct Reached {
     pub pages: Pages,
     /// The prefix the URL names in it.
     pub prefix: String,
-    /// cladefs: how far apart its backend takes writes of one key ([`Rewrites`], TASK-690): GCS's
-    /// [`GCS_REWRITE_EVERY`], or a degraded backend's that refuses them faster
-    /// ([`crate::faults::Fault::rewrite_every`]).
+    /// cladefs: reactive cooldown duration applied after the backend returns a rate-limit error
+    /// (HTTP 429 or gRPC `ResourceExhausted`, [`Rewrites`], TASK-690): zero defaults to
+    /// [`GCS_REWRITE_EVERY`], or matches [`crate::faults::Fault::rewrite_every`] when degraded.
     pub rewrite_every: std::time::Duration,
     /// cladefs: its clock, as it dates objects (board 8467): the host's, of files and memory; of a
     /// cloud's, as its responses date them.
@@ -489,7 +489,7 @@ pub(crate) fn reach<V: AsRef<str>>(
         }
         _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
     };
-    let mut rewrite_every = rewrite_every_of(provider_of(url.as_str())?)?;
+    let mut rewrite_every = std::time::Duration::ZERO;
     // cladefs: degraded as the environment says, its pages too (board 5740).
     let (objects, no_retry, pages, file_create): (
         Arc<dyn ObjectStore>,
@@ -498,7 +498,7 @@ pub(crate) fn reach<V: AsRef<str>>(
         FileCreate,
     ) = match crate::faults::Faults::from_env()? {
         Some(faults) => {
-            rewrite_every = rewrite_every.max(faults.now().rewrite_every);
+            rewrite_every = faults.now().rewrite_every;
             let pages = pages.map(|pages| -> Arc<dyn PaginatedListStore> {
                 Arc::new(crate::faults::FaultyPages::new(pages, faults.clone()))
             });

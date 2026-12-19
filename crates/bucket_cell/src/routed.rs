@@ -714,19 +714,6 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         }
     }
 
-    async fn rewritable(&self, key: &str) {
-        match self.member(key).await {
-            Ok(Some(member)) => member.rewritable(key).await,
-            // Out of reach: spaced as this bucket's writes are; the write itself goes to its own
-            // bucket, which answers for it.
-            Ok(None) | Err(_) => self.home.rewritable(key).await,
-        }
-    }
-
-    fn rewrites_spaced(&self) -> bool {
-        self.home.rewrites_spaced()
-    }
-
     async fn delete(&self, key: &str) -> Result<(), Error> {
         match self.member(key).await? {
             Some(member) => member.delete(key).await,

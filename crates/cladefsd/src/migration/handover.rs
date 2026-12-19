@@ -314,7 +314,6 @@ pub(crate) async fn abort(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
                     {
                         return Err(stale());
                     } else if first.writer_epoch == 0 || current.head.epoch == first.writer_epoch {
-                        b.rewritable(&bucket_cell::layout::head(p.first)).await;
                         head::swap(&*b, p.first, &current, current.head.clone())
                             .await
                             .map_err(failed)?;

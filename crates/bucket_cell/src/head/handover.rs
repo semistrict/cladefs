@@ -57,7 +57,6 @@ pub async fn prepare(
     }
     let mut reserved = Vec::with_capacity(members.len());
     for (member, next) in members.iter().zip(plans) {
-        bucket.rewritable(&layout::head(member.cell)).await;
         reserved.push(swap(bucket, member.cell, &member.source, next).await?);
     }
     Ok(reserved)
@@ -99,7 +98,6 @@ pub async fn publish(
         }
     }
     let next = Head { transfer: Some(plan.decided(decision)), ..source.head.clone() };
-    bucket.rewritable(&layout::head(first)).await;
     write_record(bucket, first, &source.read(), next, true).await.map_err(swap_error)?;
     Ok(())
 }
@@ -129,7 +127,6 @@ pub async fn recover(
             None if decision == Decision::Abort && old.head.swaps == before => {
                 // A prepare whose reply was lost could still land. Fence its
                 // ETag before removing the decision on the coordinator.
-                bucket.rewritable(&layout::head(cell)).await;
                 swap(bucket, cell, &old, old.head.clone()).await?;
             }
             _ => return Err(Error::Stale),
@@ -157,7 +154,6 @@ async fn settle(
             next.legacy = None;
         }
     }
-    bucket.rewritable(&layout::head(cell)).await;
     write_record(bucket, cell, &old.read(), next, true).await.map_err(swap_error)?;
     Ok(())
 }

@@ -603,9 +603,6 @@ impl Daemon {
                 crate::cells::sync_unuploaded(&daemon, cell);
             }
         }));
-        // What it waits for its bucket's backend serving no call counted, from before it opens its
-        // bucket (board 16307).
-        crate::grpc::charge_uncharged();
         daemon
     }
 

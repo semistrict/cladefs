@@ -1102,7 +1102,7 @@ impl<B: Bucket> Writer<B> {
     }
 
     /// Conditionally updates `Record::wal` on `<C>head` to `wal` (board 16717), respecting the
-    /// bucket's rewrite pacing (`Bucket::rewritable`) and `storage >= STORAGE_WAL` ratchet gate.
+    /// `storage >= STORAGE_WAL` ratchet gate.
     ///
     /// Returns `Ok(true)` if the head object was swapped, `Ok(false)` if `Record::wal` already
     /// equaled `wal`, `Err(Error::FormatGated)` if setting `Some(_)` before the bucket is ratcheted
@@ -1140,7 +1140,6 @@ impl<B: Bucket> Writer<B> {
             }
         }
         failpoint!("writer::set_wal");
-        self.bucket.rewritable(&layout::head(self.cell)).await;
         let mut held = self.held.lock().await;
         if let Some(error) = &self.inner().stopped {
             return Err(error.clone());

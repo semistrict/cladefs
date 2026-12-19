@@ -1071,11 +1071,10 @@ mod full_ops {
         fork_claimed_with_token(bucket, forking, head, keys, checkpoint, None, None).await
     }
 
-    /// Like [`fork_claimed`], but right before publishing the live `Made::Clone` head (after any
-    /// per-key rewrite spacing completes via [`Bucket::rewritable`]), marks `published = true` and
-    /// reads the latest requested placement token with `SeqCst` ordering so a `PlaceCell` arriving
-    /// while the fork is still unpublished returns immediately without waiting out per-key
-    /// spacing and is folded into the single publish write (review 862 finding 5060).
+    /// Like [`fork_claimed`], but right before publishing the live `Made::Clone` head, marks
+    /// `published = true` and reads the latest requested placement token with `SeqCst` ordering so
+    /// a `PlaceCell` arriving while the fork is still unpublished returns immediately and is folded
+    /// into the single publish write (review 862 finding 5060).
     ///
     /// cladefs: `deleted`, if given, says once its child's deletion is waiting for it (board
     /// 17464): a protocol waiting out its parent's take mid-way stops then, [`Error::Deleted`].
@@ -1573,12 +1572,6 @@ mod full_ops {
         // checkpoint (doc-33, Keys; hotbed question 694). Read none (rules off), none known: its
         // recovery tries either layout's key.
         let origin_paths = parent_head.as_ref().map(|head| head.paths);
-        // Wait out per-key rewrite spacing BEFORE flipping `published = true` so a `PlaceCell`
-        // arriving during spacing returns immediately and its token is folded into the single live
-        // `Made::Clone` write (review 862 finding 5060).
-        if live_token.is_some() {
-            bucket.rewritable(&layout::head(child)).await;
-        }
         // Conditional, against its being deleted, or given up on ([`abandon`]). A head's bytes
         // repeat only for the same change, which is then made.
         let (made, left) = change_leaving(bucket, child, start, |found| match found {
