@@ -1564,7 +1564,10 @@ async fn survey(
     // cell's checkpoints, that the pass makes (TASK-395.16).
     let objects = listed.as_ref().map(|listed| &listed.objects);
     let checkpoints = Checkpoints::new(bucket, 0).listed(objects);
-    let mut record = read_pass_record(bucket, cell, objects).await?;
+    let (mut record, head_version) = match read_pass_record(bucket, cell, objects).await? {
+        Some((head, version)) => (Some(head), Some(version)),
+        None => (None, None),
+    };
     if shredded_cell
         && let Some(head) = &mut record
         && !head.deleted()
@@ -1578,7 +1581,15 @@ async fn survey(
     let mut reapable_reader_pins = BTreeSet::new();
     let mut saw_new_ref = false;
     let mut unrecognized_ref = None;
-    let read = read_pass(bucket, &checkpoints, cell, &mut record, &mut live, writes);
+    let read = read_pass(
+        bucket,
+        &checkpoints,
+        cell,
+        &mut record,
+        head_version.as_ref(),
+        &mut live,
+        writes,
+    );
     let read = match read.await {
         // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
         Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
@@ -1674,6 +1685,7 @@ async fn read_pass(
     checkpoints: &Checkpoints<'_, impl Bucket>,
     cell: CellId,
     record: &mut Option<Head>,
+    head_version: Option<&bucket::Version>,
     live: &mut Live,
     writes: Writes,
 ) -> Result<(), Error> {
@@ -1687,7 +1699,7 @@ async fn read_pass(
         FORKING_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if rules().collector_abandons {
-        abandon(bucket, cell, record, writes).await?;
+        abandon(bucket, cell, record, head_version, writes).await?;
     }
     // cladefs: a take mid-way (doc-33, rule `states_trusted`): nothing of the cell read further
     // nor deleted ([`Pass::taking`]), its states trusted by none. Record transitions run
@@ -1712,7 +1724,7 @@ async fn read_pass_record(
     bucket: &impl Bucket,
     cell: CellId,
     listed: Option<&BTreeMap<String, Meta>>,
-) -> Result<Option<Head>, Error> {
+) -> Result<Option<(Head, bucket::Version)>, Error> {
     let key = layout::head(cell);
     if let Some(objects) = listed
         && !objects.contains_key(&key)
@@ -1721,7 +1733,10 @@ async fn read_pass_record(
     }
     match bucket::get(bucket, &key).await? {
         None => Ok(None),
-        Some(object) => Ok(Some(trusted_record(bucket, cell, object).await?)),
+        Some(object) => {
+            let version = object.meta.version.clone();
+            Ok(Some((trusted_record(bucket, cell, object).await?, version)))
+        }
     }
 }
 
@@ -1950,6 +1965,7 @@ async fn abandon(
     bucket: &impl Bucket,
     cell: CellId,
     record: &mut Option<Head>,
+    head_version: Option<&bucket::Version>,
     writes: Writes,
 ) -> Result<(), Error> {
     let Some(head) = record.as_ref().filter(|head| !head.deleted()) else { return Ok(()) };
@@ -1999,7 +2015,27 @@ async fn abandon(
             }
         }
         let abandoned = match writes {
-            Writes::Some => lifecycle::abandon_promotion(bucket, cell, incarnation).await?.0,
+            Writes::Some => {
+                let Some(version) = head_version else {
+                    return Err(Error::Left(Left::Reread));
+                };
+                match lifecycle::abandon_promotion_if_unchanged(
+                    bucket,
+                    cell,
+                    head,
+                    version,
+                    incarnation,
+                )
+                .await?
+                {
+                    Some(abandoned) => abandoned,
+                    // `<C>head` changed between `read_pass_record` and the keeper check (e.g.
+                    // promotion completed or transferred): abort this pass with `Left::Reread`
+                    // rather than retrying against a newer head or continuing on stale state
+                    // (board 19099).
+                    None => return Err(Error::Left(Left::Reread)),
+                }
+            }
             Writes::None => {
                 let made = match head.made {
                     crate::record::Made::Clone(origin) => {

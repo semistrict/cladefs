@@ -895,6 +895,23 @@ fn unprogressed(cell: CellId, found: &Head, next: &Head) -> Result<(), Error> {
     }
 }
 
+/// Writes `next` as `cell`'s head conditionally on `found`'s version alone, without retrying:
+/// returns `Ok(Some(held))` if the conditional write succeeded, or `Ok(None)` if the head changed
+/// since `found` was read (`Unwritten::Changed`).
+pub(crate) async fn write_if_unchanged(
+    bucket: &impl Bucket,
+    cell: CellId,
+    found: &Read,
+    next: Head,
+) -> Result<Option<Held>, Error> {
+    match write(bucket, cell, found, next).await {
+        Ok(held) => Ok(Some(held)),
+        Err(Unwritten::Changed) => Ok(None),
+        Err(Unwritten::Refused(refused)) => Err(refused.into()),
+        Err(Unwritten::FormatGated(err)) => Err(err),
+    }
+}
+
 /// Makes `cell`'s head `head`, its maker's: one create, which decides whose the cell is, its swaps
 /// none yet. One there already, another's, is what it fails with ([`Unwritten::Changed`]);
 /// refused, [`Unwritten::Refused`].

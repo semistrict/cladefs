@@ -1883,4 +1883,123 @@ mod handoff {
             );
         });
     }
+
+    // Board 19099: collector::abandon must condition its head write on the exact head version read
+    // before inspecting ephemeral keepers. If a promotion completes (or `<C>head` mutates under the
+    // same or new incarnation) between `read_pass_record` and the keeper check so the keeper is
+    // gone, abandon must fail closed (`Left::Reread`) and leave the live head untouched.
+    #[test]
+    fn abandon_promotion_fails_closed_when_head_changes_before_keeper_check() {
+        struct MutateHeadBeforeKeeperCheck {
+            inner: Arc<Direct>,
+            trigger_prefix: String,
+            origin: Origin,
+            child: CellId,
+            fired: std::sync::atomic::AtomicBool,
+        }
+
+        impl Bucket for MutateHeadBeforeKeeperCheck {
+            async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+                self.inner.list(prefix).await
+            }
+            async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+                if prefix == self.trigger_prefix
+                    && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    // Simulate `<C>head` changing (swaps/promoting) and keeper retiring between
+                    // `read_pass_record` and `abandon`'s keeper check: even if `<C>head` is
+                    // re-staged under incarnation 10 with a newer version, abandon MUST fail
+                    // closed against the pre-check version rather than re-reading and ending it.
+                    let head_key = layout::head(self.child);
+                    let obj = self.inner.get(&head_key).await.unwrap();
+                    let mut rec = layout::Record::decode(self.child, &obj.bytes).unwrap();
+                    rec.swaps += 1;
+                    let (_, bytes) = rec
+                        .encode_for_storage(self.inner.ratchet().storage())
+                        .unwrap();
+                    self.inner
+                        .put(&head_key, bytes::Bytes::from(bytes), PutMode::Update(obj.meta.version))
+                        .await
+                        .unwrap();
+                    lifecycle::unrefer_ephemeral(&*self.inner, self.origin, 10, self.child)
+                        .await
+                        .unwrap();
+                }
+                self.inner.list_delimited(prefix, page).await
+            }
+            async fn get(&self, key: &str) -> Result<Object, Error> {
+                self.inner.get(key).await
+            }
+            async fn head(&self, key: &str) -> Result<Meta, Error> {
+                self.inner.head(key).await
+            }
+            async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+                self.inner.get_range(key, range).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                bytes: bytes::Bytes,
+                mode: PutMode,
+            ) -> Result<Version, Error> {
+                self.inner.put(key, bytes, mode).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), Error> {
+                self.inner.delete(key).await
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            async fn stopping(&self) {
+                self.inner.stopping().await
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
+            }
+        }
+
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (_, origin) = image(&inner, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            let keys = lifecycle::PromoteKeys {
+                owner: 99,
+                kek: None,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+            };
+            lifecycle::promote_ephemeral(
+                &*inner,
+                child,
+                bucket_cell::cell::Kind::Disk,
+                Some(origin),
+                10,
+                &keys,
+            )
+            .await
+            .unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 0).await.unwrap();
+
+            let wrapper = MutateHeadBeforeKeeperCheck {
+                inner: Arc::clone(&inner),
+                trigger_prefix: layout::origin(parent, origin.at),
+                origin,
+                child,
+                fired: std::sync::atomic::AtomicBool::new(false),
+            };
+            let result = bucket_cell::collector::collect_cell(&wrapper, child, 81).await;
+            assert!(
+                matches!(result, Err(bucket_cell::Error::Left(bucket_cell::Left::Reread))),
+                "abandon must abort with Left::Reread when head changed before keeper check, got {result:?}"
+            );
+            let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+            assert!(
+                !head.deleted(),
+                "abandon must leave head untouched when its version changed before keeper check"
+            );
+        });
+    }
 }

@@ -1661,12 +1661,33 @@ pub(crate) async fn abandon(bucket: &impl Bucket, child: CellId) -> Result<Head,
     .await
 }
 
+/// cladefs: ends `child`'s unpromoted ephemeral-promotion head conditionally against the exact
+/// `version` of `head` read before inspecting ephemeral keepers (board 19099): returns
+/// `Ok(Some(abandoned))` if the conditional update landed, or `Ok(None)` (failing closed without
+/// retrying) if `<C>head` changed concurrently (e.g. promotion completed or transferred between
+/// reading the staged head and reading the keeper).
+pub(crate) async fn abandon_promotion_if_unchanged(
+    bucket: &impl Bucket,
+    child: CellId,
+    head: &Head,
+    version: &bucket::Version,
+    incarnation: u64,
+) -> Result<Option<Head>, Error> {
+    if head.deleted() || head.end != 0 || head.promoting != Some(incarnation) {
+        return Ok(None);
+    }
+    let found = Read::trusted(Some((version.clone(), head.clone())));
+    let abandoned = ended(head.clone(), head.holder);
+    Ok(head::write_if_unchanged(bucket, child, &found, abandoned).await?.map(|held| held.head))
+}
+
 /// cladefs: ends `child`'s unpromoted ephemeral-promotion head if and only if it is still staged
 /// empty by `incarnation` (`!deleted && end == 0 && promoting == Some(incarnation)`, board 15005 /
 /// review 236, board 15048 / review 241 findings 1254 & 1258).
 /// Called by the collector once `incarnation` is decommissioned and by [`promote_ephemeral`]'s
 /// post-write decommission rollback; if cutover already cleared `promoting` or another host took
 /// over after migration, leaves the head untouched and returns it.
+#[cfg(feature = "full")]
 pub(crate) async fn abandon_promotion(
     bucket: &impl Bucket,
     child: CellId,
