@@ -1649,11 +1649,8 @@ async fn survey(
         || listed.as_ref().is_some_and(|listed| {
             referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
         });
-    let settled = early
-        && !live.unsettled
-        && !forking_elsewhere
-        && !new_reference
-        && deferred.is_none();
+    let settled =
+        early && !live.unsettled && !forking_elsewhere && !new_reference && deferred.is_none();
     let listed = match listed {
         Some(listed) => listed,
         None => passed::list(bucket, cell).await?,

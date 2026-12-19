@@ -898,10 +898,22 @@ mod handoff {
                 ("a fork given up on", forking, true, None, Pass::Whole),
                 ("a fork being made", forking, false, None, Pass::Whole),
                 ("a deleted clone", Made::Clone(origin), true, None, Pass::Whole),
-                ("a deleted clone read through", Made::Clone(origin), true, Some(&grandchild), Pass::Lost),
+                (
+                    "a deleted clone read through",
+                    Made::Clone(origin),
+                    true,
+                    Some(&grandchild),
+                    Pass::Lost,
+                ),
                 ("a live clone", Made::Clone(origin), false, None, Pass::Lost),
                 ("a fork given up on beside a reader", forking, true, Some(&pin), Pass::Lost),
-                ("a fork given up on, retired, written again", forking, true, Some(&mark), Pass::Retires),
+                (
+                    "a fork given up on, retired, written again",
+                    forking,
+                    true,
+                    Some(&mark),
+                    Pass::Retires,
+                ),
             ];
             for (case, made, deleted, beside, pass) in cases {
                 let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
@@ -909,7 +921,10 @@ mod handoff {
                 let child = test_cell(4);
                 lifecycle::delete(&bucket, parent, 1, 1).await.unwrap();
                 let segment = layout::flat::segment(parent, 0, 1);
-                bucket.put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create).await.unwrap();
+                bucket
+                    .put(&segment, bytes::Bytes::from_static(&[1]), PutMode::Create)
+                    .await
+                    .unwrap();
                 put_head(&bucket, child, made, deleted).await;
                 let reference = layout::reference(parent, origin.at, child);
                 bucket.put(&reference, bytes::Bytes::new(), PutMode::Create).await.unwrap();
