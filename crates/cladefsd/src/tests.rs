@@ -1970,10 +1970,12 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
         vm.next += 1;
         vm.sender.send(header, &[], &[]).unwrap();
     }
-    // Pipelined mutating write + commit behind the read backlog: must still land.
+    // Pipelined mutating write+commit (atomic via `WRITE_COMMIT`, avoiding a worker-order race
+    // between separate concurrent `WRITE` and `COMMIT` requests) and `FORK_DROP` behind the read
+    // backlog: both must still run after `peer_gone`.
     let write_seq = extent.sequence + 1;
     let write_data = pattern(42, BLOCK);
-    let write_hdr = Header::new(WRITE, vm.next).with_body(&WriteBody {
+    let write_hdr = Header::new(WRITE, vm.next).with_flags(WRITE_COMMIT).with_body(&WriteBody {
         cell: extent.cell,
         sequence: write_seq,
         data_len: BLOCK as u64,
@@ -1981,16 +1983,13 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
     });
     vm.next += 1;
     vm.sender.send(write_hdr, &write_data, &[]).unwrap();
-    let commit_hdr = Header::new(COMMIT, vm.next);
-    vm.next += 1;
-    vm.sender.send(commit_hdr, &[], &[]).unwrap();
     let drop_hdr =
         Header::new(FORK, vm.next).with_flags(FORK_DROP).with_body(&DropVersionBody { version });
     vm.next += 1;
     vm.sender.send(drop_hdr, &[], &[]).unwrap();
 
     // Wait until all 8 workers are parked inside `cladefsd::read` and all remaining pipelined
-    // requests (24 reads + WRITE + COMMIT + FORK_DROP) are queued in `requests.waiting`, then
+    // requests (24 reads + WRITE_COMMIT + FORK_DROP) are queued in `requests.waiting`, then
     // kill the VM.
     let key = crate::cells::cell_dir_key(&path);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1999,7 +1998,7 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
             .table
             .writer(&key)
             .and_then(|w| w.connection())
-            .is_none_or(|c| c.waiting_len() < EXTRA_QUEUED_READS + 3)
+            .is_none_or(|c| c.waiting_len() < EXTRA_QUEUED_READS + 2)
     {
         assert!(std::time::Instant::now() < deadline, "workers/backlog never reached target state");
         std::thread::sleep(Duration::from_millis(5));
