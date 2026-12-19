@@ -754,8 +754,8 @@ async fn take(daemon: Arc<Daemon>, prepare: Prepare) -> Result<(u64, u64), Statu
     let incarnation = host.incarnation();
     // Board 19117: if this target opened the home bucket before a live ratchet to
     // `STORAGE_EPHEMERAL_KEEPER`, reload the home bucket's gates before joining so a target never
-    // writes only a legacy `ephemeral.<inc>.<child>` key while the source holds a v42 keeper and
-    // format-42 staged head.
+    // writes only a legacy `ephemeral.<inc>.<child>` key while the source holds a per-child keeper
+    // and keeper-layout staged head.
     let referring = async {
         use bucket_cell::Bucket as _;
         if opened.ratchet().storage() < bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER {
@@ -1412,7 +1412,7 @@ async fn take_over(daemon: Arc<Daemon>, request: MigrateHandOverRequest) -> Resu
     let (origin, child) = (entry.origin, entry.child);
     // Board 19117: reload the home bucket's gates before re-joining at HandOver as well, in case
     // the bucket ratcheted between Prepare and HandOver (or this target booted before a live
-    // ratchet) and the source upgraded to a v42 keeper + format-42 staged head.
+    // ratchet) and the source upgraded to a per-child keeper + keeper-layout staged head.
     let referring = async {
         use bucket_cell::Bucket as _;
         if bucket.ratchet().storage() < bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER {

@@ -2353,7 +2353,7 @@ impl Cladefsd for Control {
             let what = format!("decommissioning host {said}");
             // Board 19117: if this daemon opened its home bucket before a live ratchet to
             // `STORAGE_EPHEMERAL_KEEPER`, reload gates before decommissioning another host so
-            // `lifecycle::decommission` CAS-retires v42 keepers instead of skipping them and
+            // `lifecycle::decommission` CAS-retires per-child keepers instead of skipping them and
             // deleting their index entries.
             {
                 use bucket_cell::Bucket as _;

@@ -288,7 +288,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(usage.objects).toBe(2); // note + gc/lease
 	});
 
-	it("retires decommissioned v43 ephemeral keepers during sweep and single-cell passes", async () => {
+	it("retires decommissioned per-child ephemeral keepers during sweep and single-cell passes", async () => {
 		await env.BUCKET.put(
 			"metadata.json",
 			new TextEncoder().encode(
@@ -327,7 +327,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(await env.BUCKET.head(keeperKey)).toBeNull();
 		expect(await env.BUCKET.head(indexKey)).toBeNull();
 
-		// Queue pass with `hasDecommissioned: true` retires a late v43 keeper (no index entry)
+		// Queue pass with `hasDecommissioned: true` retires a late per-child keeper (no index entry)
 		// without re-walking `ephemeral/<B>/` or carrying the full tombstone list in the message.
 		await env.BUCKET.put(
 			keeperKey,

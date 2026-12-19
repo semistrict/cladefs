@@ -284,7 +284,7 @@ fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries(
             bucket_cell::collector::collect_cell(&*bucket, writer.cell(), 81).await.unwrap();
         assert!(first.retired > 0);
         // Under Option 2A, single-cell `collect_cell` runs the decommissioned ephemeral index walk
-        // before surveying `refs/`, so the dead v42 keeper is retired before the parent's `refs/`
+        // before surveying `refs/`, so the dead per-child keeper is retired before the parent's `refs/`
         // scan and the dropped origin reclaims on pass 1 (whereas an expired reader pin still
         // retires after the scan and reclaims on pass 2).
         assert!(first.deleted_bytes > 0);
@@ -1895,7 +1895,7 @@ mod handoff {
     // before inspecting ephemeral keepers. If a promotion completes (or `<C>head` mutates under the
     // same or new incarnation) between `read_pass_record` and the keeper check so the keeper is
     // gone, abandon must fail closed (`Left::Reread`) and leave the live head untouched — on both
-    // legacy storage 9 and v42 storage 10.
+    // pre-keeper legacy storage and `STORAGE_EPHEMERAL_KEEPER`.
     #[test]
     fn abandon_promotion_fails_closed_when_head_changes_before_keeper_check() {
         struct MutateHeadBeforeKeeperCheck {
@@ -2053,8 +2053,9 @@ mod handoff {
 
     // Bug 1 (board 18999): a folding directory adapter that folds multiple 2-entry backend pages
     // into one short non-atomic listing must never cause `collector::abandon` to end a live
-    // staged head. At storage 9 the incoherent flag makes the legacy listing fail closed; at
-    // storage 10 `abandon` uses a single atomic GET on `ephemeral/<child>` with no listing at all,
+    // staged head. Below `STORAGE_EPHEMERAL_KEEPER` the incoherent flag makes the legacy listing
+    // fail closed; at `STORAGE_EPHEMERAL_KEEPER`, `abandon` uses a single atomic GET on
+    // `ephemeral/<child>` with no listing at all,
     // so live children stay live AND dead children still abandon cleanly even through a folding
     // adapter.
     #[test]
@@ -2191,8 +2192,9 @@ mod handoff {
 
     // Bug 1 (board 18999) on the real `Local` backend: a migration racing `readdir` -> `stat`
     // (removing 42 and creating 40 between readdir and stat) must never abandon a live staged
-    // head — at storage 9 `Local` flags `incoherent` and fails closed; at storage 10 `abandon`
-    // reads `ephemeral/<child>` via atomic GET without listing the directory.
+    // head — below `STORAGE_EPHEMERAL_KEEPER`, `Local` flags `incoherent` and fails closed; at
+    // `STORAGE_EPHEMERAL_KEEPER`, `abandon` reads `ephemeral/<child>` via atomic GET without
+    // listing the directory.
     #[test]
     fn abandon_promotion_preserves_head_on_local_readdir_stat_race() {
         let _guard = fail::FailScenario::setup();
@@ -2279,8 +2281,8 @@ mod handoff {
     }
 
     // Bug 2 (board 19000): 3 staged forks at one origin on a paged bucket with page size 2, host
-    // decommissioned, parent version dropped. Under storage 10 (`EphemeralKeeper`), `abandon`
-    // checks each child with a single GET on `ephemeral/<child>`, never listing sibling keys, so
+    // decommissioned, parent version dropped. At `STORAGE_EPHEMERAL_KEEPER` (`EphemeralKeeper`),
+    // `abandon` checks each child with a single GET on `ephemeral/<child>`, never listing sibling keys, so
     // all 3 dead staged siblings abandon and the parent reclaims its dropped checkpoint.
     #[test]
     fn dead_staged_siblings_reclaim_on_small_pages() {
@@ -2347,7 +2349,7 @@ mod handoff {
     // - 0 keeper GETs on a named version with N live forks (even when tombstones exist),
     // - at most N - 1 keeper GETs on a dropped version with N live forks after one closes.
     #[test]
-    fn v42_collector_keeper_get_bounds_on_idle_named_and_dropped_origins() {
+    fn collector_ephemeral_keeper_get_bounds_on_idle_named_and_dropped_origins() {
         struct CountingKeeperGets {
             inner: Arc<Direct>,
             keeper_gets: std::sync::atomic::AtomicUsize,
@@ -2473,7 +2475,7 @@ mod handoff {
     // dropped-origin body-read backstop discovers and retires the dead keeper so the parent
     // reclaims its dropped checkpoint.
     #[test]
-    fn late_v42_keeper_put_after_decommission_reclaimed_on_dropped_origin() {
+    fn late_ephemeral_keeper_put_after_decommission_reclaimed_on_dropped_origin() {
         block_on(async {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
             let inner = Arc::new(Direct(sim));
@@ -2509,12 +2511,12 @@ mod handoff {
             bucket_cell::collector::collect_cell(&*inner, parent, 81).await.unwrap();
             assert!(
                 !inner.0.keys().contains(&keeper_key),
-                "late v42 keeper {keeper_key} was not retired by dropped-origin backstop"
+                "late per-child keeper {keeper_key} was not retired by dropped-origin backstop"
             );
             bucket_cell::collector::collect_cell(&*inner, parent, 82).await.unwrap();
             assert!(
                 !inner.0.keys().contains(&checkpoint),
-                "parent checkpoint {checkpoint} stayed pinned after late v42 keeper retirement"
+                "parent checkpoint {checkpoint} stayed pinned after late per-child keeper retirement"
             );
         });
     }
@@ -2592,15 +2594,16 @@ mod handoff {
             Collector::new().collect_cell(&*inner, parent, 81).await.unwrap();
             assert!(
                 !inner.0.keys().contains(&keeper_key),
-                "collect_cell did not retire v42 keeper"
+                "collect_cell did not retire per-child keeper"
             );
             assert!(!inner.0.keys().contains(&idx_key), "collect_cell did not retire index entry");
         });
     }
 
-    // In-flight migration across a storage 9 -> 10 ratchet with a target crash in between:
-    // source starts at storage 9 (legacy `ephemeral.<inc>.<child>`), bucket ratchets to 10,
-    // `ensure_ephemeral_keeper` upgrades to v42 `ephemeral/<child>` and deletes legacy key,
+    // In-flight migration across a ratchet to `STORAGE_EPHEMERAL_KEEPER` with a target crash in
+    // between: source starts below `STORAGE_EPHEMERAL_KEEPER` (legacy `ephemeral.<inc>.<child>`),
+    // bucket ratchets to `STORAGE_EPHEMERAL_KEEPER`, `ensure_ephemeral_keeper` upgrades to
+    // `ephemeral/<child>` and deletes legacy key,
     // target joins, target crashes and is decommissioned -> source stays live -> source closes ->
     // parent reclaims completely.
     #[test]
@@ -2619,21 +2622,21 @@ mod handoff {
             let child = test_cell(4);
             let (writer, origin) = image(&inner, parent, &[VERSION]).await;
 
-            // 1. Fork begins at storage 9 (writes legacy key).
+            // 1. Fork begins before the keeper ratchet (writes legacy key).
             lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
             let legacy_key = layout::ephemeral_reference(parent, origin.at, 42, child);
-            let v42_key = layout::ephemeral_keeper(parent, origin.at, child);
+            let keeper_key = layout::ephemeral_keeper(parent, origin.at, child);
             assert!(inner.0.keys().contains(&legacy_key));
-            assert!(!inner.0.keys().contains(&v42_key));
+            assert!(!inner.0.keys().contains(&keeper_key));
 
-            // 2. Bucket ratchets to storage 10 mid-life before migration begins.
+            // 2. Bucket ratchets to `STORAGE_EPHEMERAL_KEEPER` mid-life before migration begins.
             ratchet.advance(formats::Gates::current()).unwrap();
 
-            // 3. Source ensures v42 keeper (removing redundant legacy key) and target 50 joins.
+            // 3. Source ensures per-child keeper (removing redundant legacy key) and target 50 joins.
             let created =
                 lifecycle::ensure_ephemeral_keeper(&*inner, origin, 42, child).await.unwrap();
             assert!(created.is_some());
-            assert!(inner.0.keys().contains(&v42_key));
+            assert!(inner.0.keys().contains(&keeper_key));
             assert!(!inner.0.keys().contains(&legacy_key));
             let joined =
                 lifecycle::join_ephemeral_reference(&*inner, origin, 50, child).await.unwrap();
@@ -2645,13 +2648,13 @@ mod handoff {
                 lifecycle::has_ephemeral_reference(&*inner, origin, child).await.unwrap(),
                 "source 42 must still hold keeper after target 50 crashed"
             );
-            let body = inner.get(&v42_key).await.unwrap().bytes;
+            let body = inner.get(&keeper_key).await.unwrap().bytes;
             let keeper = layout::EphemeralKeeper::decode(&body).unwrap();
             assert_eq!(keeper.incarnations, BTreeSet::from([42]));
 
             // 5. Source 42 closes cleanly via CAS; parent drops version and reclaims.
             lifecycle::unrefer_ephemeral(&*inner, origin, 42, child).await.unwrap();
-            assert!(!inner.0.keys().contains(&v42_key));
+            assert!(!inner.0.keys().contains(&keeper_key));
             writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
             bucket_cell::collector::collect_cell(&*inner, parent, 81).await.unwrap();
             let checkpoints: Vec<_> = inner
@@ -2771,11 +2774,11 @@ mod handoff {
         });
     }
 
-    // Review 1505 finding 6393: a single corrupt v42 keeper referenced by a decommissioned index
-    // entry must NOT halt bucket GC — valid dead keepers and other cells in the bucket must still
-    // be collected while the corrupt entry's index stays intact for retry.
+    // Review 1505 finding 6393: a single corrupt per-child keeper referenced by a decommissioned
+    // index entry must NOT halt bucket GC — valid dead keepers and other cells in the bucket must
+    // still be collected while the corrupt entry's index stays intact for retry.
     #[test]
-    fn corrupt_v42_keeper_in_index_walk_does_not_halt_bucket_gc() {
+    fn corrupt_ephemeral_keeper_in_index_walk_does_not_halt_bucket_gc() {
         block_on(async {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
             let inner = Arc::new(Direct(sim));
@@ -2786,7 +2789,7 @@ mod handoff {
             let (_, origin1) = image(&inner, parent1, &[VERSION]).await;
             let (writer2, origin2) = image(&inner, parent2, &[VERSION]).await;
 
-            // Seed a corrupt v42 keeper + decommissioned index on parent1.
+            // Seed a corrupt per-child keeper + decommissioned index on parent1.
             let bad_keeper = layout::ephemeral_keeper(parent1, origin1.at, child_bad);
             let bad_idx = layout::ephemeral_index(42, parent1, origin1.at, child_bad);
             inner
@@ -2795,7 +2798,7 @@ mod handoff {
                 .unwrap();
             inner.put(&bad_idx, bytes::Bytes::new(), PutMode::Create).await.unwrap();
 
-            // Seed a valid dead v42 keeper on parent2 and drop parent2's version.
+            // Seed a valid dead per-child keeper on parent2 and drop parent2's version.
             lifecycle::refer_ephemeral(&*inner, origin2, 42, child_good).await.unwrap();
             let good_keeper = layout::ephemeral_keeper(parent2, origin2.at, child_good);
             let good_idx = layout::ephemeral_index(42, parent2, origin2.at, child_good);
@@ -2831,12 +2834,12 @@ mod handoff {
         });
     }
 
-    // Review 1505 finding 6397: a zombie decommissioned incarnation left in a v42 keeper with no
-    // index entry on a still-named origin must be CAS-retired by `collector::abandon` so the dead
-    // staged head is not leaked forever (while a concurrent live migration still causes CAS
-    // Precondition and preserves the staged head).
+    // Review 1505 finding 6397: a zombie decommissioned incarnation left in a per-child keeper
+    // with no index entry on a still-named origin must be CAS-retired by `collector::abandon` so
+    // the dead staged head is not leaked forever (while a concurrent live migration still causes
+    // CAS Precondition and preserves the staged head).
     #[test]
-    fn abandon_cleans_zombie_v42_keeper_on_named_origin() {
+    fn abandon_cleans_zombie_ephemeral_keeper_on_named_origin() {
         block_on(async {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
             let inner = Arc::new(Direct(sim));
@@ -2876,25 +2879,26 @@ mod handoff {
             let head = bucket_cell::head::get(&*inner, child).await.unwrap();
             assert!(
                 head.as_ref().is_none_or(|h| h.deleted()),
-                "abandon must CAS-retire zombie v42 keeper and abandon staged head: {head:?}"
+                "abandon must CAS-retire zombie per-child keeper and abandon staged head: {head:?}"
             );
             assert!(
                 !inner.0.keys().contains(&keeper_key),
-                "abandon must delete terminal zombie v42 keeper {keeper_key}"
+                "abandon must delete terminal zombie per-child keeper {keeper_key}"
             );
         });
     }
 
-    // Board 19118: if the shared bucket ratchet advances from storage 9 to 10 between the
+    // Board 19118: if the shared bucket ratchet advances to `STORAGE_EPHEMERAL_KEEPER` between the
     // `ensure_ephemeral_keeper` check and the head write in `promote_ephemeral` or
-    // `transfer_promotion`, the staged head MUST NOT land at format 42 without an ensured v42
-    // keeper (otherwise `collector::abandon` would decide by `GET ephemeral/<child>` alone and
-    // abandon a live cell).
+    // `transfer_promotion`, the staged head MUST NOT land at `EPHEMERAL_KEEPER_MIN_FORMAT` without
+    // an ensured per-child keeper (otherwise `collector::abandon` would decide by
+    // `GET ephemeral/<child>` alone and abandon a live cell).
     #[test]
-    fn promote_and_transfer_never_write_v42_head_without_keeper_on_live_ratchet() {
+    fn promote_and_transfer_never_write_keeper_head_without_keeper_on_live_ratchet() {
         block_on(async {
-            // Sub-case A: `promote_ephemeral` sees storage 9, skips `ensure_ephemeral_keeper`,
-            // then ratchet advances to 10 before `head::birth`.
+            // Sub-case A: `promote_ephemeral` sees pre-keeper storage, skips
+            // `ensure_ephemeral_keeper`, then ratchet advances to `STORAGE_EPHEMERAL_KEEPER`
+            // before `head::birth`.
             let ratchet_a = Arc::new(
                 formats::Ratchet::from_gates(formats::Gates {
                     storage: layout::STORAGE_EPHEMERAL_KEEPER - 1,
@@ -2946,13 +2950,14 @@ mod handoff {
                 head_a.format < layout::format_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)
                     && stored_a.format
                         < layout::format_for_storage(layout::STORAGE_EPHEMERAL_KEEPER),
-                "promote_ephemeral wrote format-{}/stored-{} staged head without ensuring v42 keeper",
+                "promote_ephemeral wrote format-{}/stored-{} staged head without ensuring per-child keeper",
                 head_a.format,
                 stored_a.format
             );
 
-            // Sub-case B: `transfer_promotion` sees storage 9, skips `ensure_ephemeral_keeper`,
-            // then ratchet advances to 10 before `head::write`.
+            // Sub-case B: `transfer_promotion` sees pre-keeper storage, skips
+            // `ensure_ephemeral_keeper`, then ratchet advances to `STORAGE_EPHEMERAL_KEEPER`
+            // before `head::write`.
             let ratchet_b = Arc::new(
                 formats::Ratchet::from_gates(formats::Gates {
                     storage: layout::STORAGE_EPHEMERAL_KEEPER - 1,
@@ -2979,7 +2984,7 @@ mod handoff {
             let keeper_b = layout::ephemeral_keeper(parent, origin_b.at, child_b);
             assert!(
                 !inner_b.0.keys().contains(&keeper_b),
-                "pre-ratchet staged head has no v42 keeper"
+                "pre-ratchet staged head has no per-child keeper"
             );
             let ratchet_cb = ratchet_b.clone();
             fail::cfg_callback("ephemeral::transfer_promotion_before_head_write", move || {
@@ -2997,7 +3002,7 @@ mod handoff {
             assert!(
                 head_b.format < layout::format_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)
                     || inner_b.0.keys().contains(&keeper_b),
-                "transfer_promotion wrote format-{} staged head without ensuring v42 keeper",
+                "transfer_promotion wrote format-{} staged head without ensuring per-child keeper",
                 head_b.format
             );
         });

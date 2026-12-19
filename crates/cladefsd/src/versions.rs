@@ -391,9 +391,9 @@ struct Reference {
     id: CellId,
     publications: Arc<Publications>,
     published: Published,
-    /// True when this reader published a v42 per-child `EphemeralKeeper` (`ephemeral/<id>`),
+    /// True when this reader published a per-child `EphemeralKeeper` (`ephemeral/<id>`),
     /// false for a legacy `ephemeral.<inc>.<id>` reference.
-    v42: bool,
+    per_child_keeper: bool,
 }
 
 /// How far a [`Reference`]'s publication got, which says what letting it go deletes.
@@ -460,7 +460,7 @@ impl Reference {
             id,
             publications: daemon.versions.publications.clone(),
             published: Published::Unreferred,
-            v42: false,
+            per_child_keeper: false,
         };
         owner.publications.members.lock().unwrap().insert(layout::ephemeral_bucket(origin.parent));
         owner.publications.active.lock().unwrap().insert(id);
@@ -479,7 +479,7 @@ impl Reference {
         // and retires only its own legacy `ephemeral.<inc>.<id>` key, which parent GC keeps at all
         // storage versions.
         let (key, body) = if storage >= layout::STORAGE_EPHEMERAL_KEEPER {
-            owner.v42 = true;
+            owner.per_child_keeper = true;
             let keeper =
                 layout::EphemeralKeeper::initial(incarnation, layout::format_for_storage(storage));
             let (_, bytes) = keeper
@@ -639,7 +639,9 @@ impl Publications {
                     // this daemon means this incarnation could only have published legacy keys
                     // (ratchets are monotonic and never regress).
                     let storage = bucket.storage_for(parent).await.map_err(failed)?;
-                    let (found_v42, found_legacy) = if storage >= layout::STORAGE_EPHEMERAL_KEEPER {
+                    let (found_keeper, found_legacy) = if storage
+                        >= layout::STORAGE_EPHEMERAL_KEEPER
+                    {
                         let keeper_key = layout::ephemeral_keeper(parent, at, child);
                         if bucket::head(bucket, &keeper_key).await.map_err(failed)?.is_some() {
                             (true, false)
@@ -656,7 +658,7 @@ impl Publications {
                         (false, legacy)
                     };
                     // A negative observation cannot exclude a late PUT.
-                    if !found_v42 && !found_legacy {
+                    if !found_keeper && !found_legacy {
                         pending = pending.saturating_add(1);
                         continue;
                     }
@@ -670,7 +672,7 @@ impl Publications {
                         origin,
                         inc,
                         child,
-                        found_v42,
+                        found_keeper,
                         found_legacy,
                         &ambiguous,
                     )
@@ -716,14 +718,19 @@ impl Drop for Reference {
             work.overflowed.notify_one();
             return;
         }
-        let (bucket, readers, origin, id, v42) =
-            (self.bucket.clone(), self.readers.clone(), self.origin, self.id, self.v42);
+        let (bucket, readers, origin, id, per_child_keeper) = (
+            self.bucket.clone(),
+            self.readers.clone(),
+            self.origin,
+            self.id,
+            self.per_child_keeper,
+        );
         let cleanup = daemon.cleanup_work.track();
         drop(daemon.spawn(async move {
             let _cleanup = cleanup;
             let incarnation = readers.incarnation;
             let released = if withdraw {
-                if v42 {
+                if per_child_keeper {
                     lifecycle::withdraw_ephemeral_keeper(&*bucket, origin, id).await
                 } else {
                     lifecycle::withdraw_ephemeral_reference(&*bucket, origin, incarnation, id).await
@@ -737,8 +744,8 @@ impl Drop for Reference {
                     origin,
                     incarnation,
                     id,
-                    v42,
-                    !v42,
+                    per_child_keeper,
+                    !per_child_keeper,
                     &ambiguous,
                 )
                 .await

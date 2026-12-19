@@ -869,11 +869,12 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
 }
 
 /// Verifies that an unmigrated ephemeral fork's whole lifecycle (fork, open, local write/commit,
-/// close, delete) asks the exact same number of bucket requests and round trips under storage v11
-/// (per-child v43 `EphemeralKeeper` with sole-owner plain `DELETE`) as under storage v10 (legacy
-/// `ephemeral.<inc>.<child>`), with 0 GETs and 0 PUTs on delete.
+/// close, delete) asks the exact same number of bucket requests and round trips at
+/// `STORAGE_EPHEMERAL_KEEPER` (per-child `EphemeralKeeper` with sole-owner plain `DELETE`) as at
+/// `STORAGE_EPHEMERAL_KEEPER - 1` (legacy `ephemeral.<inc>.<child>`), with 0 GETs and 0 PUTs on
+/// delete.
 #[tokio::test(flavor = "multi_thread")]
-async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_at_v10_and_v11() {
+async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_before_and_after_keeper_ratchet() {
     use std::collections::BTreeMap;
 
     let measure = async |storage: u32| {
@@ -924,18 +925,24 @@ async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_at_v10_and_v11()
         (fork_asked.cost(), fork_verbs, open_asked.cost(), open_verbs, del_asked.cost(), del_verbs)
     };
 
-    let legacy = measure(bucket_cell::layout::STORAGE_TRANSFER).await;
+    let legacy = measure(bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER - 1).await;
     let keeper = measure(bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER).await;
 
-    assert_eq!(keeper.0, legacy.0, "fork cost must match between storage v10 and v11");
-    assert_eq!(keeper.1, legacy.1, "fork request verbs must match between storage v10 and v11");
-    assert_eq!(keeper.2, legacy.2, "open/write/close cost must match between storage v10 and v11");
+    assert_eq!(keeper.0, legacy.0, "fork cost must match before and after keeper ratchet");
+    assert_eq!(keeper.1, legacy.1, "fork request verbs must match before and after keeper ratchet");
+    assert_eq!(
+        keeper.2, legacy.2,
+        "open/write/close cost must match before and after keeper ratchet"
+    );
     assert_eq!(
         keeper.3, legacy.3,
-        "open/write/close request verbs must match between storage v10 and v11"
+        "open/write/close request verbs must match before and after keeper ratchet"
     );
-    assert_eq!(keeper.4, legacy.4, "delete cost must match between storage v10 and v11");
-    assert_eq!(keeper.5, legacy.5, "delete request verbs must match between storage v10 and v11");
+    assert_eq!(keeper.4, legacy.4, "delete cost must match before and after keeper ratchet");
+    assert_eq!(
+        keeper.5, legacy.5,
+        "delete request verbs must match before and after keeper ratchet"
+    );
     assert_eq!(keeper.5.get("get").copied().unwrap_or(0), 0, "sole-owner delete must issue 0 GETs");
     assert_eq!(keeper.5.get("put").copied().unwrap_or(0), 0, "sole-owner delete must issue 0 PUTs");
     assert_eq!(

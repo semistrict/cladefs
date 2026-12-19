@@ -3872,7 +3872,7 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         base32_id::Padded(0),
         base32_id::Padded(child),
     );
-    let expected_v42_suffix =
+    let expected_keeper_suffix =
         format!("ephemeral/{}.{}", base32_id::Padded(0), base32_id::Padded(child));
     let listed = futures::TryStreamExt::try_collect::<Vec<_>>(object_store::ObjectStore::list(
         &*objects, None,
@@ -3883,7 +3883,7 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         listed.iter().any(|meta| meta.location.to_string().ends_with(&expected_legacy_suffix));
     if !has_target_ref {
         for meta in &listed {
-            if meta.location.to_string().ends_with(&expected_v42_suffix) {
+            if meta.location.to_string().ends_with(&expected_keeper_suffix) {
                 let bytes = object_store::ObjectStoreExt::get(&*objects, &meta.location)
                     .await
                     .unwrap()
@@ -3901,7 +3901,7 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     if !has_target_ref {
         return Err(format!(
             "final host {} (incarnation {target_incarnation}) is missing bucket reference ending in \
-             {expected_v42_suffix} or {expected_legacy_suffix}",
+             {expected_keeper_suffix} or {expected_legacy_suffix}",
             host + 1
         ));
     }
@@ -3974,17 +3974,17 @@ async fn lost_history_with_standing_references() {
     assert!(bucket::head(&own, &segment).await.unwrap().is_none());
 }
 
-/// Exercises the v43 set-valued per-child ephemeral keeper end to end in madsim:
-/// 1. Fork an ephemeral cell on a `storage = 10` bucket (legacy `ephemeral.<inc>.<child>` key).
-/// 2. Live-ratchet the bucket `10 -> 11` (`STORAGE_EPHEMERAL_KEEPER`) while the cell is live.
-/// 3. Begin a migration to host 2 (`ensure_ephemeral_keeper` upgrades to v43 `ephemeral/<child>`
+/// Exercises the set-valued per-child ephemeral keeper end to end in madsim:
+/// 1. Fork an ephemeral cell before `STORAGE_EPHEMERAL_KEEPER` (legacy `ephemeral.<inc>.<child>` key).
+/// 2. Live-ratchet the bucket to `STORAGE_EPHEMERAL_KEEPER` while the cell is live.
+/// 3. Begin a migration to host 2 (`ensure_ephemeral_keeper` upgrades to `ephemeral/<child>`
 ///    and removes the legacy key; host 2 joins via conditional write), kill host 2 mid-migration,
 ///    and decommission host 2's incarnation — host 1 stays in the keeper set and keeps serving.
 /// 4. Abort the stalled migration on host 1, migrate cleanly to host 3 while racing a
 ///    decommission of host 1 against host 3's hand-over, verify all written and inherited blocks
 ///    on host 3, then delete the ephemeral cell and verify full parent reclamation.
 #[madsim::test]
-async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
+async fn ephemeral_keeper_migration_crash_decommission_and_ratchet() {
     use bucket_cell::Bucket as _;
     use bucket_cell::{collector, layout, lifecycle};
     use cladefs::cladefsd::control::proto::{
@@ -4021,14 +4021,14 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
     let inc2 = wait_inc(nodes[1].id()).await;
     let inc3 = wait_inc(nodes[2].id()).await;
 
-    let keys_v9: Vec<String> = bucket
+    let keys_legacy: Vec<String> = bucket
         .list(&layout::references(parent_id))
         .await
         .unwrap()
         .into_iter()
         .map(|m| m.key)
         .collect();
-    let origin_at = keys_v9
+    let origin_at = keys_legacy
         .iter()
         .find_map(|k| match layout::kind(k) {
             layout::Kind::Ephemeral { parent: p, at, child: c, .. }
@@ -4038,11 +4038,11 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
             }
             _ => None,
         })
-        .expect("storage 9 fork must write legacy ephemeral.<inc>.<child> key");
+        .expect("pre-keeper fork must write legacy ephemeral.<inc>.<child> key");
     let legacy_key = layout::ephemeral_reference(parent_id, origin_at, inc1, child_id);
-    let v42_key = layout::ephemeral_keeper(parent_id, origin_at, child_id);
-    assert!(keys_v9.contains(&legacy_key));
-    assert!(!keys_v9.contains(&v42_key));
+    let keeper_key = layout::ephemeral_keeper(parent_id, origin_at, child_id);
+    assert!(keys_legacy.contains(&legacy_key));
+    assert!(!keys_legacy.contains(&keeper_key));
 
     let block1 = block_of(7, 1);
     node(0)
@@ -4062,25 +4062,26 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
         .await
         .unwrap();
 
-    // 2. Ratchet the bucket 9 -> 10 mid-life.
+    // 2. Ratchet the bucket to `STORAGE_EPHEMERAL_KEEPER` mid-life.
     ratchet_live(&bucket, layout::STORAGE_EPHEMERAL_KEEPER).await;
 
-    // 3. Migrate host 1 -> host 2; verify upgrade to v42 keeper containing {inc1, inc2} and
+    // 3. Migrate host 1 -> host 2; verify upgrade to per-child keeper containing {inc1, inc2} and
     // removal of legacy key; then crash host 2 and decommission inc2.
     mgr.spawn(migrating(1, 2, child)).await.unwrap().unwrap();
-    let obj = bucket.get(&v42_key).await.expect("migration after ratchet must write v42 keeper");
+    let obj =
+        bucket.get(&keeper_key).await.expect("migration after ratchet must write per-child keeper");
     let keeper = layout::EphemeralKeeper::decode(&obj.bytes).unwrap();
     assert_eq!(keeper.incarnations, [inc1, inc2].into_iter().collect());
     assert!(
         bucket.head(&legacy_key).await.is_err(),
-        "upgrade to v42 keeper must remove redundant legacy key {legacy_key}"
+        "upgrade to per-child keeper must remove redundant legacy key {legacy_key}"
     );
 
     kill_down(nodes[1].id()).await;
     let eph_buckets = [layout::ephemeral_bucket(parent_id)].into_iter().collect();
     lifecycle::decommission(&*bucket, &eph_buckets, inc2, 100).await.unwrap();
     let after_kill =
-        layout::EphemeralKeeper::decode(&bucket.get(&v42_key).await.unwrap().bytes).unwrap();
+        layout::EphemeralKeeper::decode(&bucket.get(&keeper_key).await.unwrap().bytes).unwrap();
     assert_eq!(
         after_kill.incarnations,
         [inc1].into_iter().collect(),
@@ -4149,7 +4150,7 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
     decomm.unwrap();
 
     let after_move =
-        layout::EphemeralKeeper::decode(&bucket.get(&v42_key).await.unwrap().bytes).unwrap();
+        layout::EphemeralKeeper::decode(&bucket.get(&keeper_key).await.unwrap().bytes).unwrap();
     assert_eq!(
         after_move.incarnations,
         [inc3].into_iter().collect(),
@@ -4184,9 +4185,9 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
         .unwrap();
 
     // 5. Delete ephemeral cell on host 3, delete parent, collect, and verify clean retirement.
-    // Board 19119: seed a pre-ratchet legacy key for `inc3` (modeling a target that Prepared at
-    // storage 9 before the live ratchet and joined the v42 keeper at HandOver after it) to verify
-    // migrated retirement deletes BOTH the cached v42 keeper and any legacy key for `inc3`.
+    // Board 19119: seed a pre-ratchet legacy key for `inc3` (modeling a target that Prepared
+    // before the live ratchet and joined the per-child keeper at HandOver after it) to verify
+    // migrated retirement deletes BOTH the cached keeper and any legacy key for `inc3`.
     let legacy_inc3_key = layout::ephemeral_reference(parent_id, origin_at, inc3, child_id);
     bucket_cell::bucket::create(&*bucket, &legacy_inc3_key, Vec::new()).await.unwrap();
     mgr.spawn(async move {
@@ -4199,12 +4200,12 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
     .await
     .unwrap();
     assert!(
-        bucket.head(&v42_key).await.is_err(),
-        "deleting migrated ephemeral cell must retire v42 keeper {v42_key}"
+        bucket.head(&keeper_key).await.is_err(),
+        "deleting migrated ephemeral cell must retire per-child keeper {keeper_key}"
     );
     assert!(
         bucket.head(&legacy_inc3_key).await.is_err(),
-        "deleting migrated ephemeral cell with cached v42 keeper must also delete legacy key {legacy_inc3_key}"
+        "deleting migrated ephemeral cell with cached keeper must also delete legacy key {legacy_inc3_key}"
     );
     lifecycle::delete(&*bucket, parent_id, 99, 10).await.unwrap();
     collector::collect_cell(&*bucket, parent_id, 500).await.unwrap();

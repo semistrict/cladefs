@@ -159,8 +159,9 @@ pub async fn has_any(bucket: &impl Bucket, cell: CellId) -> Result<bool, Refused
 /// - any direct object parses as [`layout::Kind::Unknown`], or
 /// - any common prefix under `<parent>/refs/<at>/` is not a recognized origin sub-prefix.
 ///
-/// Legacy fallback for pre-ratchet staged heads only: storage v10+ staged heads decide
-/// abandonment with a single atomic `GET` on the per-child keeper instead of listing.
+/// Legacy fallback for pre-ratchet staged heads only: staged heads written at
+/// `STORAGE_EPHEMERAL_KEEPER` or above decide abandonment with a single atomic `GET` on the
+/// per-child keeper instead of listing.
 pub async fn list_origin_single_page(
     bucket: &impl Bucket,
     parent: CellId,

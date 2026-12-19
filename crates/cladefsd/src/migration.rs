@@ -850,9 +850,9 @@ pub(super) async fn migrate_on(
     if crate::drain::draining(daemon) {
         return Err(draining_status());
     }
-    // If this host does not already cache a v42 per-child keeper for `cell` (e.g. a fork created
+    // If this host does not already cache a per-child keeper for `cell` (e.g. a fork created
     // before the bucket ratcheted to `STORAGE_EPHEMERAL_KEEPER` or after a restart), ensure the
-    // v42 keeper exists before inviting a migration target to join it.
+    // per-child keeper exists before inviting a migration target to join it.
     if !host.has_keeper(cell) {
         use bucket_cell::Bucket as _;
         let opened = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &entry.bucket)
@@ -862,8 +862,9 @@ pub(super) async fn migrate_on(
             control_errno(Errno::EIO)
         })?;
         // If this daemon booted before a live ratchet to `STORAGE_EPHEMERAL_KEEPER`, reload the
-        // home bucket's gates before `ensure_ephemeral_keeper` so a legacy fork upgrades to v42
-        // instead of failing `MigratePrepare` on a post-ratchet target (review 1505 finding 6396).
+        // home bucket's gates before `ensure_ephemeral_keeper` so a legacy fork upgrades to the
+        // per-child keeper layout instead of failing `MigratePrepare` on a post-ratchet target
+        // (review 1505 finding 6396).
         if opened.ratchet().storage() < bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER {
             let own = opened.own();
             bucket_cell::gates::load_for_host(&*own, own.ratchet()).await.map_err(|err| {

@@ -4,7 +4,7 @@
 (* Use of this source code is governed by a BSD-style license that can be  *)
 (* found in the LICENSE file.                                              *)
 (*                                                                         *)
-(* Set-valued per-child ephemeral keeper protocol (bucket layout v42,      *)
+(* Set-valued per-child ephemeral keeper protocol (`EphemeralKeeper`,      *)
 (* `refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>`):                       *)
 (*                                                                         *)
 (* Each rule below has a reachability witness (`Reaches*.cfg`) and a       *)
@@ -29,11 +29,12 @@
 (*   parent collector's dropped-origin body read, letting parent data be   *)
 (*   reclaimed.                                                            *)
 (* - targetReloadOnJoin: a migration target whose cached bucket storage    *)
-(*   view lags behind storage 10 (`view[2] = 9`) reloads the home bucket's *)
-(*   gates before joining so it joins the v42 keeper instead of writing    *)
-(*   only a legacy `ephemeral.<inc>.<child>` key. Without it, a source     *)
-(*   decommissioned after handover leaves `keeper` empty/deleted and lets  *)
-(*   `collector::abandon` end the format-42 staged head of a live cell.    *)
+(*   view lags behind `STORAGE_EPHEMERAL_KEEPER` (`view[2] = "legacy"`)    *)
+(*   reloads the home bucket's gates before joining so it joins the        *)
+(*   per-child keeper instead of writing only a legacy                     *)
+(*   `ephemeral.<inc>.<child>` key. Without it, a source decommissioned    *)
+(*   after handover leaves `keeper` empty/deleted and lets                 *)
+(*   `collector::abandon` end the keeper-layout staged head of a live cell.*)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -61,7 +62,7 @@ VARIABLES
     keeper,         \* NoneKeeper ({0}) or subset of Incs; {} is terminal Retired (swaps >= 1)
     kver,           \* monotonic ETag/version of keeper (0 when never written)
     legacy,         \* subset of Incs holding a legacy `ephemeral.<inc>.<child>` key
-    view,           \* per-host cached bucket storage view ([Incs -> {9, 10}], may lag bucket=10)
+    view,           \* per-host cached bucket storage view ([Incs -> {"legacy", "keeper"}], may lag bucket="keeper")
     index,          \* subset of Incs having an ephemeral/<B>/<INC>/... index entry
     decomm,         \* subset of Incs with a .decommissioned tombstone
     live,           \* subset of Incs currently serving the ephemeral fork on disk
@@ -95,7 +96,7 @@ TypeOK ==
     /\ keeper \in KeeperVals
     /\ kver \in Nat
     /\ legacy \subseteq Incs
-    /\ view \in [Incs -> {9, 10}]
+    /\ view \in [Incs -> {"legacy", "keeper"}]
     /\ index \subseteq Incs
     /\ decomm \subseteq Incs
     /\ live \subseteq Incs
@@ -114,13 +115,13 @@ TypeOK ==
     /\ late_landed \in BOOLEAN
     /\ reloaded_target \in BOOLEAN
 
-\* ---- Initial state: newly forked ephemeral cell on host 1 (v42); host 2 lags at view 9 ----
+\* ---- Initial state: newly forked ephemeral cell on host 1 (keeper view); host 2 lags at legacy view ----
 
 Init ==
     /\ keeper = {1}
     /\ kver = 1
     /\ legacy = {}
-    /\ view = [i \in Incs |-> IF i = 1 THEN 10 ELSE 9]
+    /\ view = [i \in Incs |-> IF i = 1 THEN "keeper" ELSE "legacy"]
     /\ index = {1}
     /\ decomm = {}
     /\ live = {1}
@@ -154,24 +155,24 @@ BeginMigrate ==
                    reloaded_target>>
 
 \* Host 2 writes index and joins:
-\* - With `targetReloadOnJoin`: if `view[2] < 10`, reloads home bucket gates (`view'[2] = 10`)
+\* - With `targetReloadOnJoin`: if `view[2] = "legacy"`, reloads home bucket gates (`view'[2] = "keeper"`)
 \*   before calling `join_ephemeral_reference`, so it CAS-joins `keeper` (refusing `{}`/None).
-\* - Without `targetReloadOnJoin`: uses stale `view[2] = 9`, writing only `legacy' = legacy \cup {2}`
+\* - Without `targetReloadOnJoin`: uses stale `view[2] = "legacy"`, writing only `legacy' = legacy \cup {2}`
 \*   without joining `keeper`!
 TargetJoin ==
     /\ migrated /\ 2 \notin live /\ 2 \notin decomm
-    /\ IF On("targetReloadOnJoin") \/ view[2] = 10 THEN
+    /\ IF On("targetReloadOnJoin") \/ view[2] = "keeper" THEN
            /\ keeper \notin {NoneKeeper, {}}
            /\ 2 \notin keeper
-           /\ view' = [view EXCEPT ![2] = 10]
-           /\ reloaded_target' = (reloaded_target \/ view[2] < 10)
+           /\ view' = [view EXCEPT ![2] = "keeper"]
+           /\ reloaded_target' = (reloaded_target \/ view[2] = "legacy")
            /\ index' = index \cup {2}
            /\ keeper' = keeper \cup {2}
            /\ kver' = kver + 1
            /\ live' = live \cup {2}
            /\ UNCHANGED legacy
        ELSE
-           \* Broken mutation: stale target view 9 skips v42 keeper and writes legacy key alone!
+           \* Broken mutation: stale target legacy view skips per-child keeper and writes legacy key alone!
            /\ 2 \notin legacy
            /\ index' = index \cup {2}
            /\ legacy' = legacy \cup {2}
@@ -371,7 +372,7 @@ LateKeeperInit ==
     /\ keeper = NoneKeeper
     /\ kver = 0
     /\ legacy = {}
-    /\ view = [i \in Incs |-> 10]
+    /\ view = [i \in Incs |-> "keeper"]
     /\ index = {}
     /\ decomm = {1}
     /\ live = {}

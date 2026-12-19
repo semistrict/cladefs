@@ -1297,10 +1297,11 @@ fn prepare_refuses_zero_epoch() {
     assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
 }
 
-/// On a storage v10 bucket, `MigratePrepare` must fail closed if the source's v42 `ephemeral/<child>`
-/// keeper is already missing (deleted/retired) rather than resurrecting a legacy key.
+/// On a bucket at `STORAGE_EPHEMERAL_KEEPER` or above, `MigratePrepare` must fail closed if the
+/// source's per-child `ephemeral/<child>` keeper is already missing (deleted/retired) rather than
+/// resurrecting a legacy key.
 #[test]
-fn prepare_refuses_missing_v42_keeper() {
+fn prepare_refuses_missing_ephemeral_keeper() {
     let daemon = Daemon::new();
     let dir = crate::tests::isolated_test_dir();
     let (_host, root) = target_host(&daemon, dir.path());
@@ -1308,16 +1309,20 @@ fn prepare_refuses_missing_v42_keeper() {
     let err = runtime
         .block_on(prepare(&daemon, prepare_of(0x71, &root.join("vm-missing-keeper"))))
         .unwrap_err();
-    assert!(err.message().contains("deleted"), "expected missing v42 keeper refusal, got {err:?}");
+    assert!(
+        err.message().contains("deleted"),
+        "expected missing ephemeral keeper refusal, got {err:?}"
+    );
 }
 
-/// Board 19117: when a bucket ratchets live from storage 9 to 10, a migration target whose cached
-/// `Ratchet` is still 9 MUST reload the home bucket's gates before joining `ephemeral/<child>` at
-/// Prepare and HandOver. Otherwise the target writes only a legacy `ephemeral.<inc>.<child>` key;
-/// decommissioning the source before `transfer_promotion` deletes the v42 keeper and lets
-/// `collector::abandon` abandon the live cell's format-42 staged head.
+/// Board 19117: when a bucket ratchets live to `STORAGE_EPHEMERAL_KEEPER`, a migration target
+/// whose cached `Ratchet` is still below `STORAGE_EPHEMERAL_KEEPER` MUST reload the home bucket's
+/// gates before joining `ephemeral/<child>` at Prepare and HandOver. Otherwise the target writes
+/// only a legacy `ephemeral.<inc>.<child>` key; decommissioning the source before
+/// `transfer_promotion` deletes the per-child keeper and lets `collector::abandon` abandon the
+/// live cell's keeper-layout staged head.
 #[test]
-fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
+fn stale_target_ratchet_joins_ephemeral_keeper_and_preserves_staged_head() {
     use bucket_cell::Bucket as _;
     use bucket_cell::layout::{self, STORAGE_EPHEMERAL_KEEPER};
 
@@ -1332,7 +1337,7 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
 
-    // 1. Format the bucket at storage 9 (`STORAGE_EPHEMERAL_KEEPER - 1`).
+    // 1. Format the bucket below `STORAGE_EPHEMERAL_KEEPER`.
     runtime.block_on(async {
         let local = bucket_cell::object_bucket::ObjectBucket::new(
             Arc::new(bucket_cell::local::Local::new(&bucket_dir).unwrap()),
@@ -1346,8 +1351,8 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
         .unwrap();
     });
 
-    // 2. Boot the target daemon and open the bucket while it is still at storage 9 (target's
-    //    cached `Ratchet` is stuck at 9).
+    // 2. Boot the target daemon and open the bucket before the live ratchet (target's cached
+    //    `Ratchet` lags behind `STORAGE_EPHEMERAL_KEEPER`).
     let target_daemon = Daemon::new();
     let target_disk = dir.path().join("target-disk");
     std::fs::create_dir_all(&target_disk).unwrap();
@@ -1371,10 +1376,10 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
     assert_eq!(
         target_bucket.ratchet().storage(),
         STORAGE_EPHEMERAL_KEEPER - 1,
-        "target daemon must start with stale view 9"
+        "target daemon must start with stale pre-keeper view"
     );
 
-    // 3. Ratchet the bucket live to storage 10 (`STORAGE_EPHEMERAL_KEEPER`).
+    // 3. Ratchet the bucket live to `STORAGE_EPHEMERAL_KEEPER`.
     runtime.block_on(async {
         let local = bucket_cell::object_bucket::ObjectBucket::new(
             Arc::new(bucket_cell::local::Local::new(&bucket_dir).unwrap()),
@@ -1383,9 +1388,9 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
         bucket_cell::gates::ratchet(&local, Some(STORAGE_EPHEMERAL_KEEPER), None).await.unwrap();
     });
 
-    // 4. Boot the source daemon AFTER the ratchet (source view = 10), create a parent + version,
-    //    fork an ephemeral cell (writing v42 keeper `{source_inc}`), and stage a format-42
-    //    promotion head (`promoting = Some(source_inc)`).
+    // 4. Boot the source daemon AFTER the ratchet, create a parent + version, fork an ephemeral
+    //    cell (writing per-child keeper `{source_inc}`), and stage a keeper-layout promotion head
+    //    (`promoting = Some(source_inc)`).
     let source_daemon = Daemon::new();
     let source_disk = dir.path().join("source-disk");
     std::fs::create_dir_all(&source_disk).unwrap();
@@ -1410,7 +1415,7 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
     assert_eq!(
         source_bucket.ratchet().storage(),
         STORAGE_EPHEMERAL_KEEPER,
-        "source daemon must see storage 10"
+        "source daemon must see STORAGE_EPHEMERAL_KEEPER"
     );
 
     let src_cell_dir = source_cells_root.join("src-vm");
@@ -1460,7 +1465,7 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
                 assert_eq!(
                     head.format,
                     layout::format_for_storage(STORAGE_EPHEMERAL_KEEPER),
-                    "source at view 10 must write format-42 staged head"
+                    "source at STORAGE_EPHEMERAL_KEEPER must write keeper-layout staged head"
                 );
             }
             other => panic!("expected Promoted::Ready, got {other:?}"),
@@ -1468,7 +1473,7 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
         (child, entry.origin)
     });
 
-    // 5. Migrate from source to target (target's cached Ratchet is still 9). Pause right before
+    // 5. Migrate from source to target (target's cached Ratchet still lags). Pause right before
     //    `transfer_promotion` so the staged head still names `source_inc` while target holds the
     //    cell live after HandOver.
     let migration = 0x99;
@@ -1536,7 +1541,7 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
     fail::remove("ephemeral_host::transfer_promotion");
 
     // 6. Decommission the source host after handover and run a collector pass: the staged head
-    //    MUST survive because target_inc is alive and joined the v42 keeper.
+    //    MUST survive because target_inc is alive and joined the per-child keeper.
     runtime.block_on(async {
         let eph_buckets = bucket_cell::lifecycle::ephemeral_buckets(&*source_bucket).await.unwrap();
         bucket_cell::lifecycle::decommission(&*source_bucket, &eph_buckets, source_inc, 100)

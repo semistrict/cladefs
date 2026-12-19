@@ -1,5 +1,5 @@
-# Mutant (storage v10 / v42 per-child keeper): bypass `GET ephemeral/<child>` in
-# `collector::abandon` and fall back to `list_origin_single_page`, breaking v42 abandonment on
+# Mutant (per-child keeper layout): bypass `GET ephemeral/<child>` in
+# `collector::abandon` and fall back to `list_origin_single_page`, breaking keeper abandonment on
 # non-atomic short listings and on origins with many staged siblings.
 # Killer: handoff::dead_staged_siblings_reclaim_on_small_pages
 --- a/crates/bucket_cell/src/collector.rs

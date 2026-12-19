@@ -923,9 +923,9 @@ async fn write_record_capped(
     if let Some(cap) = storage_cap {
         effective_storage = effective_storage.min(cap);
     }
-    // A cross-bucket staged promotion head may reach format 42 (telling `collector::abandon` to
-    // decide via `GET ephemeral/<child>` alone) only when `origin.parent`'s bucket has also
-    // ratcheted to `STORAGE_EPHEMERAL_KEEPER`.
+    // A cross-bucket staged promotion head may reach `EPHEMERAL_KEEPER_MIN_FORMAT` (telling
+    // `collector::abandon` to decide via `GET ephemeral/<child>` alone) only when
+    // `origin.parent`'s bucket has also ratcheted to `STORAGE_EPHEMERAL_KEEPER`.
     if next.promoting.is_some()
         && let Some(origin) = next.origin()
         && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)

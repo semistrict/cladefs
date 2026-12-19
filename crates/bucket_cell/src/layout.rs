@@ -1316,7 +1316,7 @@ pub const MAX_EPHEMERAL_KEEPER_BYTES: usize = 4 << 10;
 pub const MAX_EPHEMERAL_INCARNATIONS: usize = 64;
 
 /// cladefs: set-valued per-child ephemeral keeper body at [`ephemeral_keeper`]
-/// (`<parent>/refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>`, bucket layout v42+,
+/// (`<parent>/refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>`, [`EPHEMERAL_KEEPER_MIN_FORMAT`]+,
 /// [`STORAGE_EPHEMERAL_KEEPER`]).
 ///
 /// JSON carrying its format version, monotonic `swaps` counter (so distinct states produce distinct

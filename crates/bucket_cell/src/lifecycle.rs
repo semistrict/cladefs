@@ -396,7 +396,7 @@ pub async fn decommissioned(
     Ok(bucket::head(bucket, &tombstone).await?.is_some())
 }
 
-/// Outcome of retiring dead host incarnation(s) from a v42 per-child
+/// Outcome of retiring dead host incarnation(s) from a per-child
 /// [`layout::EphemeralKeeper`] (`<parent>/refs/<at>/ephemeral/<child>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeeperRetired {
@@ -411,7 +411,7 @@ pub enum KeeperRetired {
     Deleted,
 }
 
-/// Conditionally removes every incarnation in `dead` from `child`'s v42 per-child ephemeral keeper
+/// Conditionally removes every incarnation in `dead` from `child`'s per-child ephemeral keeper
 /// at `<parent>/refs/<at>/ephemeral/<child>`.
 ///
 /// Always transitions to terminal `{}` (`swaps >= 1`) via conditional `PutMode::Update` before
@@ -458,7 +458,7 @@ pub async fn retire_ephemeral_keeper_incarnations(
         let Some(next) = keeper.without(dead)? else {
             return Ok(KeeperRetired::Unchanged);
         };
-        // `keeper` is already a decoded v42+ object: preserve its observed `format` and `unknown`
+        // `keeper` is already a decoded keeper-layout object: preserve its observed `format` and `unknown`
         // fields without a cross-bucket `storage_for(parent)` metadata GET (review 1505 finding
         // 6395, review 1506 finding 6399).
         let bytes = next.encode_preserving_format()?;
@@ -555,7 +555,7 @@ mod full_ops {
             .map(drop)
     }
 
-    /// Like [`fork_ephemeral_with`], also returning the created v42 [`layout::EphemeralKeeper`]
+    /// Like [`fork_ephemeral_with`], also returning the created [`layout::EphemeralKeeper`]
     /// and its object [`bucket::Version`] when `origin.parent`'s bucket has ratcheted to
     /// [`layout::STORAGE_EPHEMERAL_KEEPER`] (so the owning host can cache it and retire without
     /// extra bucket requests).
@@ -719,12 +719,12 @@ mod full_ops {
         if check_decommissioned().await? {
             return Err(Error::Decommissioned(incarnation));
         }
-        // Before writing a format-42 staged promotion head (telling `collector::abandon` to decide
+        // Before writing a keeper-layout staged promotion head (telling `collector::abandon` to decide
         // by `GET ephemeral/<child>` alone), ensure `ephemeral/<child>` exists in `origin.parent`'s
         // bucket whenever both buckets have ratcheted to `STORAGE_EPHEMERAL_KEEPER` (upgrades a
         // fork created before the ratchet). Cap the head write below at this exact decision storage
         // so a concurrent ratchet advance between this check and `head::birth`/`head::write` can
-        // never write a format-42 staged head without an ensured keeper (board 19118).
+        // never write a keeper-layout staged head without an ensured keeper (board 19118).
         let head_storage_cap = match (origin, incarnation) {
             (Some(_), 0) => storage.min(layout::STORAGE_EPHEMERAL_KEEPER - 1),
             (Some(origin), inc) => {
@@ -865,7 +865,7 @@ mod full_ops {
         refused_if_decommissioned(bucket, origin, incarnation, child, created.is_some()).await
     }
 
-    /// CAS-joins `incarnation` into an existing v42 [`layout::EphemeralKeeper`] at `key`, starting
+    /// CAS-joins `incarnation` into an existing [`layout::EphemeralKeeper`] at `key`, starting
     /// from `object`. Refuses terminal `{}` with [`Error::Deleted`].
     async fn join_existing_keeper(
         bucket: &impl Bucket,
@@ -890,7 +890,7 @@ mod full_ops {
         }
     }
 
-    /// The writing half of [`refer_ephemeral`]: its index entry, then either a v42 per-child
+    /// The writing half of [`refer_ephemeral`]: its index entry, then either a per-child
     /// [`layout::EphemeralKeeper`] (when `origin.parent`'s bucket is gated at
     /// `STORAGE_EPHEMERAL_KEEPER` or above; joining via CAS if it already exists) or a legacy
     /// per-incarnation `ephemeral.<inc>.<child>` reference.
@@ -906,7 +906,8 @@ mod full_ops {
         // Stale-ratchet safety (board 19117): a new fork has no staged promotion head yet. If this
         // host's cached view is still `< STORAGE_EPHEMERAL_KEEPER`, writing the legacy key is safe:
         // parent GC preserves legacy keys at every storage version, and any later migration or
-        // promotion either reloads gates + ensures the v42 keeper or caps the staged head `< 42`.
+        // promotion either reloads gates + ensures the keeper or caps the staged head below
+        // `EPHEMERAL_KEEPER_MIN_FORMAT`.
         if storage < layout::STORAGE_EPHEMERAL_KEEPER {
             let reference =
                 layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
@@ -926,10 +927,10 @@ mod full_ops {
         Ok(Some(held))
     }
 
-    /// Ensures `child` has a v42 per-child [`layout::EphemeralKeeper`] containing `incarnation`
+    /// Ensures `child` has a per-child [`layout::EphemeralKeeper`] containing `incarnation`
     /// when `origin.parent`'s bucket is gated at [`layout::STORAGE_EPHEMERAL_KEEPER`] or above:
     /// upgrades a pre-ratchet legacy fork (creating `ephemeral/<child>` and removing its redundant
-    /// legacy `ephemeral.<inc>.<child>` key once the v42 keeper has landed), or CAS-joins
+    /// legacy `ephemeral.<inc>.<child>` key once the per-child keeper has landed), or CAS-joins
     /// `incarnation` if the keeper already exists (refusing terminal `{}`).
     pub async fn ensure_ephemeral_keeper(
         bucket: &impl Bucket,
@@ -968,8 +969,8 @@ mod full_ops {
             return Err(Error::Decommissioned(incarnation));
         }
         if created_fresh {
-            // Once the v42 keeper has landed, remove any pre-ratchet legacy key for this
-            // incarnation so retiring via the v42 path cannot leave an orphaned legacy key behind.
+            // Once the per-child keeper has landed, remove any pre-ratchet legacy key for this
+            // incarnation so retiring via the keeper path cannot leave an orphaned legacy key behind.
             let legacy = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
             bucket::delete(bucket, &legacy).await?;
         }
@@ -977,7 +978,7 @@ mod full_ops {
     }
 
     /// Migration target's referral (`MigratePrepare` and `MigrateHandOver`): writes this host's
-    /// index entry first, then joins `child`'s existing v42 [`layout::EphemeralKeeper`] via CAS.
+    /// index entry first, then joins `child`'s existing [`layout::EphemeralKeeper`] via CAS.
     /// When `origin.parent`'s bucket is gated at `storage >= STORAGE_EPHEMERAL_KEEPER` and
     /// `ephemeral/<child>` is missing or terminally retired `{}`, deletes the just-written index
     /// entry and returns [`Error::Deleted`] so a stale migration cannot resurrect a deleted keeper
@@ -1037,10 +1038,10 @@ mod full_ops {
         origin: Origin,
         incarnation: u64,
         child: CellId,
-        v42: bool,
+        per_child_keeper: bool,
     ) -> Result<(), Error> {
         if decommissioned(bucket, incarnation, origin.parent).await? {
-            if v42 {
+            if per_child_keeper {
                 unrefer_ephemeral(bucket, origin, incarnation, child).await?;
             } else {
                 let ambiguous = std::sync::atomic::AtomicBool::new(false);
@@ -1076,7 +1077,7 @@ mod full_ops {
 
     /// cladefs: like [`unrefer_ephemeral`], recording in `ambiguous` whether any remote `DELETE`
     /// suffered any failed/retried attempt (review 477 #3011). Uses the conditional CAS path for
-    /// v42 keepers (safe for migrated cells and reapers).
+    /// per-child keepers (safe for migrated cells and reapers).
     pub async fn unrefer_ephemeral_tracked(
         bucket: &impl Bucket,
         origin: Origin,
@@ -1110,15 +1111,16 @@ mod full_ops {
     ) -> Result<(), Error> {
         let mut need_legacy = delete_legacy;
         // Stale-ratchet safety (board 19117): this path retires `incarnation`'s own membership. A
-        // host can only have joined a v42 keeper if its ratchet was already `>= 10` (and ratchets
-        // are monotonic; restarts reload `metadata.json`), so a stale view `< 10` with `hint.is_none()`
+        // host can only have joined a per-child keeper if its ratchet was already at
+        // `STORAGE_EPHEMERAL_KEEPER` or above (and ratchets are monotonic; restarts reload
+        // `metadata.json`), so a stale view below `STORAGE_EPHEMERAL_KEEPER` with `hint.is_none()`
         // implies this host only ever wrote a legacy key for `child`.
-        let use_v42 = if hint.is_some() {
+        let use_keeper = if hint.is_some() {
             true
         } else {
             bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
         };
-        if use_v42 {
+        if use_keeper {
             let dead = BTreeSet::from([incarnation]);
             let retired = retire_ephemeral_keeper_incarnations(
                 bucket,
@@ -1155,11 +1157,11 @@ mod full_ops {
         origin: Origin,
         incarnation: u64,
         child: CellId,
-        delete_v42: bool,
+        delete_keeper: bool,
         delete_legacy: bool,
         ambiguous: &std::sync::atomic::AtomicBool,
     ) -> Result<(), bucket::Refused> {
-        if delete_v42 {
+        if delete_keeper {
             let keeper = layout::ephemeral_keeper(origin.parent, origin.at, child);
             bucket::delete_tracked(bucket, &keeper, ambiguous).await?;
         }
@@ -1189,7 +1191,7 @@ mod full_ops {
         bucket::delete(bucket, &reference).await
     }
 
-    /// Like [`withdraw_ephemeral_reference`] for a v42 per-child keeper published by a sole-owner
+    /// Like [`withdraw_ephemeral_reference`] for a per-child keeper published by a sole-owner
     /// version reader whose `Create` PUT went unanswered, leaving the index entry intact.
     pub async fn withdraw_ephemeral_keeper(
         bucket: &impl Bucket,
@@ -1201,7 +1203,7 @@ mod full_ops {
     }
 
     /// cladefs: whether any host incarnation currently holds an ephemeral GC reference in `bucket`
-    /// for `child` forked from `origin`: checks the v42 per-child keeper via one atomic `GET`
+    /// for `child` forked from `origin`: checks the per-child keeper via one atomic `GET`
     /// first (`!keeper.is_retired()`), falling back to streaming legacy keys on `NotFound`
     /// (review 341 #2029, review 342 #2050, review 344 #2058).
     pub async fn has_ephemeral_reference(
@@ -1382,7 +1384,7 @@ mod full_ops {
                     // reader incarnation (monotonic ratchet), and foreign member buckets are read
                     // fresh by `RoutedBucket::storage_for`. Even if a bucket ratchets mid-call, the
                     // tombstone written above ensures dropped-origin GC and `abandon` still retire
-                    // any v42 keeper.
+                    // any per-child keeper.
                     if bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
                     {
                         retire_ephemeral_keeper_incarnations(
@@ -2074,7 +2076,7 @@ mod full_ops {
         let initial = head::read(bucket, child).await?;
         // Cap the head write below at the exact storage value used to decide
         // `ensure_ephemeral_keeper` so a live ratchet advancing the shared `Ratchet` in between
-        // cannot land a format-42 staged head without an ensured keeper (board 19118).
+        // cannot land a keeper-layout staged head without an ensured keeper (board 19118).
         let mut head_storage_cap: Option<u32> = None;
         if let Some(found) = initial.head()?
             && !found.deleted()

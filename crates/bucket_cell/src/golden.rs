@@ -376,11 +376,12 @@ fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
     });
 }
 
-/// Checks format 41 records and states remain readable at format 42, storage v9 still writes
-/// format 41 and refuses v42 `EphemeralKeeper` encoding (`FormatGated`), storage v10 writes
-/// format 42, and `EphemeralKeeper` preserves unknown fields across rewrites (board 17515).
+/// Checks prior-layout records and states remain readable, storage below
+/// `STORAGE_EPHEMERAL_KEEPER` writes its prior format and refuses `EphemeralKeeper` encoding
+/// (`FormatGated`), `STORAGE_EPHEMERAL_KEEPER` writes `EPHEMERAL_KEEPER_MIN_FORMAT`, and
+/// `EphemeralKeeper` preserves unknown fields across rewrites (board 17515).
 #[test]
-fn v41_records_convert_and_ephemeral_keeper_is_gated_until_storage_v10() {
+fn prior_records_convert_and_ephemeral_keeper_is_gated_until_storage_ratchet() {
     let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 41);
     for (name, bytes) in cases {
         if name.starts_with("head-") {

@@ -64,11 +64,11 @@ pub struct Host {
     /// without synchronous disk I/O and unlinked asynchronously by the next `write_durably`,
     /// review #950 #5468).
     abandoned: Mutex<Vec<PathBuf>>,
-    /// Per-host cache of the last written v42 `EphemeralKeeper` and its bucket object `Version`
+    /// Per-host cache of the last written `EphemeralKeeper` and its bucket object `Version`
     /// per cell (stored on `Host`, never a process-wide static). Lets an unmigrated sole owner
     /// retire with 2 plain `DELETE`s (0 `GET`s, 0 `PUT`s) and lets a migrated owner skip the
     /// initial `GET` on conditional CAS retirement.
-    v42_keepers: Mutex<
+    ephemeral_keepers: Mutex<
         std::collections::HashMap<
             CellId,
             (bucket_cell::layout::EphemeralKeeper, bucket_cell::bucket::Version),
@@ -226,7 +226,7 @@ pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Er
         host_cells: host_ctx.host_cells().clone(),
         staging: Mutex::new(std::collections::HashSet::new()),
         abandoned: Mutex::new(Vec::new()),
-        v42_keepers: Mutex::new(std::collections::HashMap::new()),
+        ephemeral_keepers: Mutex::new(std::collections::HashMap::new()),
         #[cfg(any(test, feature = "testing"))]
         verify_calls: std::sync::atomic::AtomicU64::new(0),
     });
@@ -369,26 +369,26 @@ impl Host {
         self.incarnation
     }
 
-    /// Caches the last written v42 `EphemeralKeeper` and object version for `child` on this host.
+    /// Caches the last written `EphemeralKeeper` and object version for `child` on this host.
     pub fn note_keeper(
         &self,
         child: CellId,
         keeper: (bucket_cell::layout::EphemeralKeeper, bucket_cell::bucket::Version),
     ) {
-        self.v42_keepers.lock().unwrap().insert(child, keeper);
+        self.ephemeral_keepers.lock().unwrap().insert(child, keeper);
     }
 
-    /// Whether this host currently holds a cached v42 `EphemeralKeeper` for `child`.
+    /// Whether this host currently holds a cached `EphemeralKeeper` for `child`.
     pub fn has_keeper(&self, child: CellId) -> bool {
-        self.v42_keepers.lock().unwrap().contains_key(&child)
+        self.ephemeral_keepers.lock().unwrap().contains_key(&child)
     }
 
-    /// Removes and returns the cached v42 `EphemeralKeeper` and object version for `child`.
+    /// Removes and returns the cached `EphemeralKeeper` and object version for `child`.
     pub fn take_keeper(
         &self,
         child: CellId,
     ) -> Option<(bucket_cell::layout::EphemeralKeeper, bucket_cell::bucket::Version)> {
-        self.v42_keepers.lock().unwrap().remove(&child)
+        self.ephemeral_keepers.lock().unwrap().remove(&child)
     }
 
     fn entry_path(&self, child: CellId) -> PathBuf {
@@ -435,7 +435,7 @@ impl Host {
     /// again: forgetting an entry gone already syncs its directory still, finishing a removal whose
     /// sync failed.
     pub async fn forget(&self, child: CellId) -> Result<(), Error> {
-        self.v42_keepers.lock().unwrap().remove(&child);
+        self.ephemeral_keepers.lock().unwrap().remove(&child);
         let path = self.entry_path(child);
         match aio::remove_file(&path).await {
             Ok(()) => {}
@@ -856,12 +856,12 @@ impl Host {
             // Unmigrated sole owner: no migration ever started for `child` (`Entry::epoch == 0`
             // and `Prepare::decode` rejects `epoch == 0`), so plain `DELETE` skips GET and
             // conditional PUT (exact 2-DELETE parity on the hot path). When `cached.is_some()` we
-            // already know this host created a v42 keeper, avoiding a cross-bucket
+            // already know this host created a per-child keeper, avoiding a cross-bucket
             // `storage_for(origin.parent)` metadata GET (review 1505 finding 6395).
             // Stale-ratchet safety (board 19117): if `cached.is_none()` and the host's view is
             // still `< STORAGE_EPHEMERAL_KEEPER`, ratchets are monotonic and restarts reload
             // `metadata.json`, so this unmigrated sole owner could only have written a legacy key.
-            let (delete_v42, delete_legacy) = if cached.is_some() {
+            let (delete_keeper, delete_legacy) = if cached.is_some() {
                 (true, false)
             } else if bucket.storage_for(origin.parent).await?
                 >= bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER
@@ -875,7 +875,7 @@ impl Host {
                 origin,
                 self.incarnation,
                 child,
-                delete_v42,
+                delete_keeper,
                 delete_legacy,
                 ambiguous,
             )
@@ -883,9 +883,9 @@ impl Host {
             .map_err(bucket_cell::Error::from)?;
         } else {
             // Board 19119: always delete any legacy `ephemeral.<inc>.<child>` key on the migrated
-            // path, even when `cached.is_some()`: a target that Prepared at storage 9 (writing a
-            // legacy key) and joined the v42 keeper at HandOver after a live ratchet holds both,
-            // and leaving the legacy key behind after deleting the index entry would pin the
+            // path, even when `cached.is_some()`: a target that Prepared before a ratchet (writing
+            // a legacy key) and joined the per-child keeper at HandOver after a live ratchet holds
+            // both, and leaving the legacy key behind after deleting the index entry would pin the
             // parent's version until decommission. Costs one DELETE on the rare migrated path and
             // zero requests on the unmigrated sole-owner hot path.
             bucket_cell::lifecycle::unrefer_ephemeral_with_hint_tracked(

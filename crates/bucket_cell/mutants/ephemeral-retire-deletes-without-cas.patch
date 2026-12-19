@@ -13,6 +13,6 @@
 +            delete_keeper(ambiguous).await?;
 +            return Ok(KeeperRetired::Deleted);
 +        }
-         // `keeper` is already a decoded v42+ object: preserve its observed `format` and `unknown`
+         // `keeper` is already a decoded keeper-layout object: preserve its observed `format` and `unknown`
          // fields without a cross-bucket `storage_for(parent)` metadata GET (review 1505 finding
          // 6395, review 1506 finding 6399).

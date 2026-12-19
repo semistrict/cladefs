@@ -398,7 +398,7 @@ impl RoutedBucket<ObjectBucket> {
         self.create_reader_reference_bytes(key, Vec::new()).await
     }
 
-    /// Single dispatch for a unique reader reference carrying `bytes` (e.g. a v42
+    /// Single dispatch for a unique reader reference carrying `bytes` (e.g. an
     /// [`crate::layout::EphemeralKeeper`] JSON body).
     pub async fn create_reader_reference_bytes(
         &self,

@@ -35,7 +35,7 @@ pub(super) const MIRROR_HOLDS: &str = "mirror-holds/";
 /// references by bucket and incarnation ([`ephemeral_index`]) and of incarnations' tombstones
 /// ([`decommissioned`]).
 pub(super) const EPHEMERAL: &str = "ephemeral";
-/// cladefs: v42 `/`-terminated prefix of set-valued per-child ephemeral keepers under
+/// cladefs: `/`-terminated prefix of set-valued per-child ephemeral keepers under
 /// `refs/<at>/` ([`ephemeral_keepers`], [`ephemeral_keeper`]).
 pub(super) const EPHEMERAL_KEEPERS: &str = "ephemeral/";
 /// cladefs: the last word of an incarnation's tombstone ([`decommissioned`], board 8519).
@@ -365,13 +365,13 @@ pub fn ephemeral_reference(parent: CellId, at: u64, incarnation: u64, child: Cel
     format!("{}{EPHEMERAL}.{}.{}", origin(parent, at), Padded(incarnation), child_name(child))
 }
 
-/// cladefs: the `/`-terminated prefix of v42 per-child ephemeral keepers under
+/// cladefs: the `/`-terminated prefix of per-child ephemeral keepers under
 /// `<parent>/refs/<at>/ephemeral/`.
 pub fn ephemeral_keepers(parent: CellId, at: u64) -> String {
     format!("{}{EPHEMERAL_KEEPERS}", origin(parent, at))
 }
 
-/// cladefs: the v42 set-valued per-child ephemeral keeper of `child` forked from `parent` at `at`:
+/// cladefs: the set-valued per-child ephemeral keeper of `child` forked from `parent` at `at`:
 /// `<parent>/refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>`.
 ///
 /// Its JSON body ([`EphemeralKeeper`]) holds the set of live host incarnations for `child` so
@@ -716,7 +716,7 @@ pub enum Kind {
         incarnation: u64,
         child: CellId,
     },
-    /// cladefs: a v42 set-valued per-child ephemeral keeper ([`ephemeral_keeper`]): one JSON object
+    /// cladefs: a set-valued per-child ephemeral keeper ([`ephemeral_keeper`]): one JSON object
     /// per `(origin, child)` holding live host incarnations; never a candidate, retired via CAS.
     EphemeralKeeper {
         parent: CellId,
@@ -808,7 +808,7 @@ pub enum Keeper {
     Fork { parent: CellId, at: u64, child: CellId },
     /// A host-ephemeral fork's legacy per-incarnation reference (`refs/<at>/ephemeral.<inc>.<child>`).
     Ephemeral { parent: CellId, at: u64, incarnation: u64, child: CellId },
-    /// A v42 set-valued per-child ephemeral keeper (`refs/<at>/ephemeral/<child>`).
+    /// A set-valued per-child ephemeral keeper (`refs/<at>/ephemeral/<child>`).
     EphemeralKeeper { parent: CellId, at: u64, child: CellId },
     /// An expiring read-only open pin (`refs/<at>/reader-pins/<run>`).
     ReaderPin { parent: CellId, at: u64 },
