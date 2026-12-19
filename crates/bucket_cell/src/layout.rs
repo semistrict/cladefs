@@ -1480,7 +1480,8 @@ impl EphemeralKeeper {
     }
 
     /// Decodes untrusted [`EphemeralKeeper`] JSON bytes, validating size, format version
-    /// (`42..=FORMAT.current`), swap bounds, incarnation bounds, and non-empty invariant.
+    /// (`EPHEMERAL_KEEPER_MIN_FORMAT..=FORMAT.current`), swap bounds, incarnation bounds, and
+    /// non-empty invariant.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Self, crate::Error> {
         if bytes.len() > MAX_EPHEMERAL_KEEPER_BYTES {
