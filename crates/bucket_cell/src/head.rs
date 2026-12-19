@@ -821,6 +821,21 @@ async fn write(
     found: &Read,
     next: Head,
 ) -> Result<Held, Unwritten> {
+    write_capped(bucket, cell, found, next, None).await
+}
+
+/// Like [`write`], optionally capping the storage version used to encode the taking record at
+/// `storage_cap` so callers that conditioned a prerequisite write (such as `ensure_ephemeral_keeper`
+/// in `promote_ephemeral` / `transfer_promotion`, board 19118) on an earlier `storage_for` read
+/// never encode a higher-format head if the shared `Ratchet` advances in between.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+async fn write_capped(
+    bucket: &impl Bucket,
+    cell: CellId,
+    found: &Read,
+    next: Head,
+    storage_cap: Option<u32>,
+) -> Result<Held, Unwritten> {
     // One more than the head found's: bytes of its own ([`Head::swaps`]).
     let swaps = match found.head.as_ref().ok().and_then(Option::as_ref) {
         None => 0,
@@ -848,6 +863,9 @@ async fn write(
         ))));
     }
     let mut effective_storage = storage;
+    if let Some(cap) = storage_cap {
+        effective_storage = effective_storage.min(cap);
+    }
     // A cross-bucket staged promotion head may reach format 42 (telling `collector::abandon` to
     // decide via `GET ephemeral/<child>` alone) only when `origin.parent`'s bucket has also
     // ratcheted to `STORAGE_EPHEMERAL_KEEPER`.
@@ -932,7 +950,20 @@ pub(crate) async fn birth(
     cell: CellId,
     head: Head,
 ) -> Result<Held, Unwritten> {
+    birth_capped(bucket, cell, head, None).await
+}
+
+/// Like [`birth`], optionally capping the encoded storage version at `storage_cap` (board 19118).
+async fn birth_capped(
+    bucket: &impl Bucket,
+    cell: CellId,
+    head: Head,
+    storage_cap: Option<u32>,
+) -> Result<Held, Unwritten> {
     let mut storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    if let Some(cap) = storage_cap {
+        storage = storage.min(cap);
+    }
     if head.promoting.is_some()
         && let Some(origin) = head.origin()
         && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)
@@ -1005,6 +1036,19 @@ pub(crate) async fn change_leaving<R>(
     bucket: &impl Bucket,
     cell: CellId,
     start: Start<Read>,
+    step: impl FnMut(Option<Head>) -> Result<Step<Head, R>, Error>,
+) -> Result<(R, Read), Error> {
+    change_leaving_capped(bucket, cell, start, None, step).await
+}
+
+/// Like [`change_leaving`], capping the encoded storage version of any created or updated head at
+/// `storage_cap` so a live ratchet cannot advance the head format past a prior prerequisite check
+/// (board 19118).
+pub(crate) async fn change_leaving_capped<R>(
+    bucket: &impl Bucket,
+    cell: CellId,
+    start: Start<Read>,
+    storage_cap: Option<u32>,
     mut step: impl FnMut(Option<Head>) -> Result<Step<Head, R>, Error>,
 ) -> Result<(R, Read), Error> {
     let record_only = matches!(start, Start::ReadRecord);
@@ -1021,8 +1065,8 @@ pub(crate) async fn change_leaving<R>(
             Step::Write(next, result) => (next, result),
         };
         let written = match &current {
-            None => birth(bucket, cell, next).await,
-            Some(_) => write(bucket, cell, &found, next).await,
+            None => birth_capped(bucket, cell, next, storage_cap).await,
+            Some(_) => write_capped(bucket, cell, &found, next, storage_cap).await,
         };
         match written {
             Ok(held) => return Ok((result, held.read())),

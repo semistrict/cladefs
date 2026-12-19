@@ -2884,4 +2884,119 @@ mod handoff {
             );
         });
     }
+
+    // Board 19118: if the shared bucket ratchet advances from storage 9 to 10 between the
+    // `ensure_ephemeral_keeper` check and the head write in `promote_ephemeral` or
+    // `transfer_promotion`, the staged head MUST NOT land at format 42 without an ensured v42
+    // keeper (otherwise `collector::abandon` would decide by `GET ephemeral/<child>` alone and
+    // abandon a live cell).
+    #[test]
+    fn promote_and_transfer_never_write_v42_head_without_keeper_on_live_ratchet() {
+        block_on(async {
+            // Sub-case A: `promote_ephemeral` sees storage 9, skips `ensure_ephemeral_keeper`,
+            // then ratchet advances to 10 before `head::birth`.
+            let ratchet_a = Arc::new(
+                formats::Ratchet::from_gates(formats::Gates {
+                    storage: layout::STORAGE_EPHEMERAL_KEEPER - 1,
+                    ..formats::Gates::current()
+                })
+                .unwrap(),
+            );
+            let sim_a = SimBucket::new().with_ratchet(ratchet_a.clone());
+            let inner_a = Arc::new(Direct(sim_a));
+            let parent = test_cell(1);
+            let child_a = test_cell(4);
+            let (_writer_a, origin_a) = image(&inner_a, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner_a, origin_a, 10, child_a).await.unwrap();
+            let keeper_a = layout::ephemeral_keeper(parent, origin_a.at, child_a);
+            assert!(!inner_a.0.keys().contains(&keeper_a), "pre-ratchet fork has legacy key only");
+            let keys = lifecycle::PromoteKeys {
+                owner: 99,
+                kek: None,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+            };
+            let ratchet_cb = ratchet_a.clone();
+            fail::cfg_callback("ephemeral::promote_before_head_write", move || {
+                ratchet_cb
+                    .advance(formats::Gates {
+                        storage: layout::STORAGE_EPHEMERAL_KEEPER,
+                        ..formats::Gates::current()
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+            let promoted_a = lifecycle::promote_ephemeral(
+                &*inner_a,
+                child_a,
+                bucket_cell::cell::Kind::Disk,
+                Some(origin_a),
+                10,
+                &keys,
+            )
+            .await
+            .unwrap();
+            fail::remove("ephemeral::promote_before_head_write");
+            let head_a = match promoted_a {
+                lifecycle::Promoted::Ready(head) => head,
+                other => panic!("expected Promoted::Ready, got {other:?}"),
+            };
+            assert!(
+                head_a.format < layout::format_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)
+                    || inner_a.0.keys().contains(&keeper_a),
+                "promote_ephemeral wrote format-{} staged head without ensuring v42 keeper",
+                head_a.format
+            );
+
+            // Sub-case B: `transfer_promotion` sees storage 9, skips `ensure_ephemeral_keeper`,
+            // then ratchet advances to 10 before `head::write`.
+            let ratchet_b = Arc::new(
+                formats::Ratchet::from_gates(formats::Gates {
+                    storage: layout::STORAGE_EPHEMERAL_KEEPER - 1,
+                    ..formats::Gates::current()
+                })
+                .unwrap(),
+            );
+            let sim_b = SimBucket::new().with_ratchet(ratchet_b.clone());
+            let inner_b = Arc::new(Direct(sim_b));
+            let child_b = test_cell(5);
+            let (_writer_b, origin_b) = image(&inner_b, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner_b, origin_b, 10, child_b).await.unwrap();
+            lifecycle::refer_ephemeral(&*inner_b, origin_b, 20, child_b).await.unwrap();
+            lifecycle::promote_ephemeral(
+                &*inner_b,
+                child_b,
+                bucket_cell::cell::Kind::Disk,
+                Some(origin_b),
+                10,
+                &keys,
+            )
+            .await
+            .unwrap();
+            let keeper_b = layout::ephemeral_keeper(parent, origin_b.at, child_b);
+            assert!(
+                !inner_b.0.keys().contains(&keeper_b),
+                "pre-ratchet staged head has no v42 keeper"
+            );
+            let ratchet_cb = ratchet_b.clone();
+            fail::cfg_callback("ephemeral::transfer_promotion_before_head_write", move || {
+                ratchet_cb
+                    .advance(formats::Gates {
+                        storage: layout::STORAGE_EPHEMERAL_KEEPER,
+                        ..formats::Gates::current()
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+            lifecycle::transfer_promotion(&*inner_b, child_b, 20).await.unwrap();
+            fail::remove("ephemeral::transfer_promotion_before_head_write");
+            let head_b = bucket_cell::head::get(&*inner_b, child_b).await.unwrap().unwrap();
+            assert!(
+                head_b.format < layout::format_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)
+                    || inner_b.0.keys().contains(&keeper_b),
+                "transfer_promotion wrote format-{} staged head without ensuring v42 keeper",
+                head_b.format
+            );
+        });
+    }
 }

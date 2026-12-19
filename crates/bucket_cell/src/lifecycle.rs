@@ -121,6 +121,18 @@ pub(crate) async fn change<R>(
     Ok(change_leaving(bucket, cell, start, step).await?.0)
 }
 
+/// Like [`change`], capping the encoded storage version at `storage_cap` (board 19118).
+#[cfg(feature = "full")]
+pub(crate) async fn change_capped<R>(
+    bucket: &impl Bucket,
+    cell: CellId,
+    start: Start<Read>,
+    storage_cap: Option<u32>,
+    step: impl FnMut(Option<Head>) -> Result<Step<Head, R>, Error>,
+) -> Result<R, Error> {
+    Ok(head::change_leaving_capped(bucket, cell, start, storage_cap, step).await?.0)
+}
+
 /// Changes `cell`'s head as [`change`] does, with the head it left.
 async fn change_leaving<R>(
     bucket: &impl Bucket,
@@ -710,14 +722,26 @@ mod full_ops {
         // Before writing a format-42 staged promotion head (telling `collector::abandon` to decide
         // by `GET ephemeral/<child>` alone), ensure `ephemeral/<child>` exists in `origin.parent`'s
         // bucket whenever both buckets have ratcheted to `STORAGE_EPHEMERAL_KEEPER` (upgrades a
-        // fork created before the ratchet).
-        if let Some(origin) = origin
-            && incarnation != 0
-            && storage >= layout::STORAGE_EPHEMERAL_KEEPER
-            && bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
-        {
-            ensure_ephemeral_keeper(bucket, origin, incarnation, child).await?;
-        }
+        // fork created before the ratchet). Cap the head write below at this exact decision storage
+        // so a concurrent ratchet advance between this check and `head::birth`/`head::write` can
+        // never write a format-42 staged head without an ensured keeper (board 19118).
+        let head_storage_cap = match (origin, incarnation) {
+            (Some(_), 0) => storage.min(layout::STORAGE_EPHEMERAL_KEEPER - 1),
+            (Some(origin), inc) => {
+                let parent_storage =
+                    if layout::ephemeral_bucket(origin.parent) == layout::ephemeral_bucket(child) {
+                        storage
+                    } else {
+                        bucket.storage_for(origin.parent).await?
+                    };
+                let decision_storage = storage.min(parent_storage);
+                if decision_storage >= layout::STORAGE_EPHEMERAL_KEEPER {
+                    ensure_ephemeral_keeper(bucket, origin, inc, child).await?;
+                }
+                decision_storage
+            }
+            (None, _) => storage,
+        };
         // cladefs: and the keys its parent's epochs have, which the child's record names (doc-33,
         // Keys).
         let mut origin_paths = None;
@@ -739,26 +763,33 @@ mod full_ops {
         head.keks.extend(keys.kek.clone());
         head.deks = keys.deks.clone();
         head.inherited = keys.inherited.clone();
-        let promoted = change(bucket, child, Start::Create, |found| match found {
-            None => Ok(Step::Write(head.clone(), Promoted::Ready(head.clone()))),
-            Some(found) if found.owner != keys.owner || found.origin() != origin => {
-                Err(Error::IdTaken(child))
-            }
-            Some(found) if found.deleted() => Err(Error::Deleted),
-            Some(found) if found.shredded => Err(crate::keys::shredded(child)),
-            Some(found) if found.end > 0 && found.promoting.is_none() => {
-                Ok(Step::Stop(Promoted::AlreadyUploaded(found)))
-            }
-            Some(found) if found.promoting == Some(incarnation) => {
-                Ok(Step::Stop(Promoted::Ready(found)))
-            }
-            Some(mut found) if found.promoting.is_some() => {
-                found.promoting = Some(incarnation);
-                found.token = 0;
-                Ok(Step::Write(found.clone(), Promoted::Ready(found)))
-            }
-            Some(_) => Err(Error::IdTaken(child)),
-        })
+        failpoint!("ephemeral::promote_before_head_write");
+        let promoted = change_capped(
+            bucket,
+            child,
+            Start::Create,
+            Some(head_storage_cap),
+            |found| match found {
+                None => Ok(Step::Write(head.clone(), Promoted::Ready(head.clone()))),
+                Some(found) if found.owner != keys.owner || found.origin() != origin => {
+                    Err(Error::IdTaken(child))
+                }
+                Some(found) if found.deleted() => Err(Error::Deleted),
+                Some(found) if found.shredded => Err(crate::keys::shredded(child)),
+                Some(found) if found.end > 0 && found.promoting.is_none() => {
+                    Ok(Step::Stop(Promoted::AlreadyUploaded(found)))
+                }
+                Some(found) if found.promoting == Some(incarnation) => {
+                    Ok(Step::Stop(Promoted::Ready(found)))
+                }
+                Some(mut found) if found.promoting.is_some() => {
+                    found.promoting = Some(incarnation);
+                    found.token = 0;
+                    Ok(Step::Write(found.clone(), Promoted::Ready(found)))
+                }
+                Some(_) => Err(Error::IdTaken(child)),
+            },
+        )
         .await?;
         failpoint!("ephemeral::promote_head");
         if let Some(origin) = origin {
@@ -2037,19 +2068,39 @@ mod full_ops {
         new_incarnation: u64,
     ) -> Result<(), Error> {
         let initial = head::read(bucket, child).await?;
+        // Cap the head write below at the exact storage value used to decide
+        // `ensure_ephemeral_keeper` so a live ratchet advancing the shared `Ratchet` in between
+        // cannot land a format-42 staged head without an ensured keeper (board 19118).
+        let mut head_storage_cap: Option<u32> = None;
         if let Some(found) = initial.head()?
             && !found.deleted()
             && found.end == 0
             && found.promoting.is_some()
             && found.promoting != Some(new_incarnation)
-            && let Some(origin) = found.origin()
-            && new_incarnation != 0
-            && bucket.storage_for(child).await? >= layout::STORAGE_EPHEMERAL_KEEPER
-            && bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
         {
-            ensure_ephemeral_keeper(bucket, origin, new_incarnation, child).await?;
+            let child_storage = bucket.storage_for(child).await?;
+            let cap = match (found.origin(), new_incarnation) {
+                (Some(_), 0) => child_storage.min(layout::STORAGE_EPHEMERAL_KEEPER - 1),
+                (Some(origin), inc) => {
+                    let parent_storage = if layout::ephemeral_bucket(origin.parent)
+                        == layout::ephemeral_bucket(child)
+                    {
+                        child_storage
+                    } else {
+                        bucket.storage_for(origin.parent).await?
+                    };
+                    let decision_storage = child_storage.min(parent_storage);
+                    if decision_storage >= layout::STORAGE_EPHEMERAL_KEEPER {
+                        ensure_ephemeral_keeper(bucket, origin, inc, child).await?;
+                    }
+                    decision_storage
+                }
+                (None, _) => child_storage,
+            };
+            head_storage_cap = Some(cap);
         }
-        change(bucket, child, Start::Found(initial), |found| match found {
+        failpoint!("ephemeral::transfer_promotion_before_head_write");
+        change_capped(bucket, child, Start::Found(initial), head_storage_cap, |found| match found {
             None => Ok(Step::Stop(())),
             Some(found) if found.deleted() || found.end != 0 || found.promoting.is_none() => {
                 Ok(Step::Stop(()))
