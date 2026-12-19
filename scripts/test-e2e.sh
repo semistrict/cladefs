@@ -243,6 +243,9 @@ if [[ -n $prebuilt ]]; then
     if [[ -n ${CLADEFS_FIRECRACKER_JAIL:-} ]]; then
         export CLADEFS_FIRECRACKER_JAILER="$prebuilt/jailer"
     fi
+    if [[ -z ${SQLITE_CLADEFS_EXT:-} && -f "$prebuilt/libsqlite_cladefs_ext.so" ]]; then
+        export SQLITE_CLADEFS_EXT="$prebuilt/libsqlite_cladefs_ext.so"
+    fi
 fi
 if [[ -z $prebuilt && -n ${CLADEFS_FAILPOINTS:-}${CLADEFS_FAULT_SEED:-}${CLADEFSD_FAILPOINTS:-} ]]; then
     cladefsd_features=(--features failpoints) cladefsd_profile=sim
