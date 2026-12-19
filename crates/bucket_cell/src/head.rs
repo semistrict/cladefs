@@ -847,10 +847,22 @@ async fn write(
             "{cell}: a record naming no paths of its epochs (doc-33, Keys)"
         ))));
     }
+    let mut effective_storage = storage;
+    // A cross-bucket staged promotion head may reach format 42 (telling `collector::abandon` to
+    // decide via `GET ephemeral/<child>` alone) only when `origin.parent`'s bucket has also
+    // ratcheted to `STORAGE_EPHEMERAL_KEEPER`.
+    if next.promoting.is_some()
+        && let Some(origin) = next.origin()
+        && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)
+    {
+        let parent_storage =
+            bucket.storage_for(origin.parent).await.map_err(Unwritten::FormatGated)?;
+        effective_storage = effective_storage.min(parent_storage);
+    }
     let record_storage = if found_head.is_some_and(|found| found.format >= 40) {
-        storage.max(layout::STORAGE_WAL)
+        effective_storage.max(layout::STORAGE_WAL)
     } else {
-        storage
+        effective_storage
     };
     let (format, bytes) =
         Record::of(&next).encode_for_storage(record_storage).map_err(Unwritten::FormatGated)?;
@@ -920,7 +932,15 @@ pub(crate) async fn birth(
     cell: CellId,
     head: Head,
 ) -> Result<Held, Unwritten> {
-    let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    let mut storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    if head.promoting.is_some()
+        && let Some(origin) = head.origin()
+        && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)
+    {
+        let parent_storage =
+            bucket.storage_for(origin.parent).await.map_err(Unwritten::FormatGated)?;
+        storage = storage.min(parent_storage);
+    }
     let (head, bytes) = born(head, storage).map_err(Unwritten::FormatGated)?;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held {

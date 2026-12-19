@@ -148,6 +148,24 @@ fn prepare_of(migration: u64, to: &Path) -> MigratePrepareRequest {
     }
 }
 
+/// Seeds a source host's ephemeral keeper in `req.bucket` (as a real source owns before sending
+/// `MigratePrepare`) and runs `prepare(daemon, req)`.
+async fn prepare_seeded(
+    daemon: &Arc<Daemon>,
+    req: MigratePrepareRequest,
+) -> Result<(u64, u64), tonic::Status> {
+    let origin = Origin {
+        parent: CellId { tenant: req.parent_tenant, id: req.parent_cell },
+        at: req.at,
+        epoch: req.parent_epoch,
+    };
+    let child = CellId { tenant: req.tenant, id: req.cell };
+    let bucket = cladefs_core::host_cell::bucket_on(&daemon.host, &req.bucket).unwrap();
+    bucket_cell::gates::ensure_formatted(&*bucket).await.unwrap();
+    bucket_cell::lifecycle::refer_ephemeral(&*bucket, origin, 999_001, child).await.unwrap();
+    prepare(daemon, req).await
+}
+
 #[test]
 fn idle_reaping_skips_a_busy_cell_and_retries_it_later() {
     let daemon = Daemon::new();
@@ -156,10 +174,10 @@ fn idle_reaping_skips_a_busy_cell_and_retries_it_later() {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let busy = root.join("busy");
-        prepare(&daemon, prepare_of(1, &busy)).await.unwrap();
+        prepare_seeded(&daemon, prepare_of(1, &busy)).await.unwrap();
         let mut other = prepare_of(2, &root.join("other"));
         other.cell = 8;
-        prepare(&daemon, other).await.unwrap();
+        prepare_seeded(&daemon, other).await.unwrap();
         let key = crate::cells::cell_dir_key(&busy);
         let held = daemon.table.try_hold(&key).unwrap();
         tokio::time::timeout(Duration::from_secs(3), reap_idle(&daemon, Duration::ZERO))
@@ -299,7 +317,7 @@ fn timed_out_retirement_fences_the_child_through_detached_cleanup() {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let cell = root.join("vm");
     let child = CellId { tenant: 1, id: 7 };
-    runtime.block_on(prepare(&daemon, prepare_of(1, &cell))).unwrap();
+    runtime.block_on(prepare_seeded(&daemon, prepare_of(1, &cell))).unwrap();
     let blocked = daemon.migrations.before_retire_reply.try_lock().unwrap();
     let error = runtime.block_on(async {
         // Only the caller's clock advances. The daemon runs the
@@ -317,7 +335,7 @@ fn timed_out_retirement_fences_the_child_through_detached_cleanup() {
     drop(blocked);
     until("retirement did not finish", || !daemon.migrations.is_retiring(child));
     assert!(!staging(&cell, 1).exists());
-    runtime.block_on(prepare(&daemon, prepare_of(2, &cell))).unwrap();
+    runtime.block_on(prepare_seeded(&daemon, prepare_of(2, &cell))).unwrap();
     runtime.block_on(abort(&daemon, MigrateAbortRequest { migration: 2 })).unwrap();
 }
 
@@ -351,7 +369,7 @@ fn hand_overs_of_cells_that_do_not_open_are_refused() {
     for (migration, bytes) in [(0x21, other), (0x23, long.into_bytes())] {
         let len = bytes.len() as u64;
         let cell = root.join("vm");
-        let prepared = runtime.block_on(prepare(&daemon, prepare_of(migration, &cell)));
+        let prepared = runtime.block_on(prepare_seeded(&daemon, prepare_of(migration, &cell)));
         let (incarnation, token) = prepared.unwrap();
         let staged = staging(&cell, migration);
         assert!(staged.is_dir());
@@ -398,7 +416,7 @@ fn hand_over_must_validate_after_pruning_unlisted_files() {
     let child = CellId { tenant: 1, id: 7 };
     let origin = Origin { parent: CellId { tenant: 1, id: 2 }, at: 3, epoch: 1 };
     let (incarnation, token) =
-        runtime.block_on(prepare(&daemon, prepare_of(migration, &cell))).unwrap();
+        runtime.block_on(prepare_seeded(&daemon, prepare_of(migration, &cell))).unwrap();
 
     let store_bytes = format!(
         "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket memory:///cells\n\
@@ -459,7 +477,7 @@ fn invalid_holes_are_refused_before_staged_files_change() {
     let (_host, root) = target_host(&daemon, dir.path());
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (migration, cell) = (0x29, root.join("vm"));
-    runtime.block_on(prepare(&daemon, prepare_of(migration, &cell))).unwrap();
+    runtime.block_on(prepare_seeded(&daemon, prepare_of(migration, &cell))).unwrap();
     let staged = staging(&cell, migration);
     let path = "segments/one";
     let len = 8192;
@@ -640,7 +658,7 @@ fn stage_handover(
     migration: u64,
     cell: &Path,
 ) -> MigrateHandOverRequest {
-    let prepared = runtime.block_on(prepare(daemon, prepare_of(migration, cell)));
+    let prepared = runtime.block_on(prepare_seeded(daemon, prepare_of(migration, cell)));
     let (incarnation, token) = prepared.unwrap();
     let child = CellId { tenant: 1, id: 7 };
     let origin = Origin { parent: CellId { tenant: 1, id: 2 }, at: 3, epoch: 1 };
@@ -702,7 +720,7 @@ fn accepted_recovery_retries_transfer_and_journal_sync() {
     runtime.block_on(async {
         let mut other = prepare_of(0x44, &root.join("other"));
         other.cell = 8;
-        prepare(&daemon, other).await.unwrap();
+        prepare_seeded(&daemon, other).await.unwrap();
         fail::cfg("ephemeral_host::transfer_promotion", "return").unwrap();
         let err = hand_over(&daemon, request).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unavailable);
@@ -899,7 +917,7 @@ fn stage_real_ephemeral(
         epoch,
         ..prepare_of(migration, to)
     };
-    let (incarnation, token) = runtime.block_on(prepare(daemon, req)).unwrap();
+    let (incarnation, token) = runtime.block_on(prepare_seeded(daemon, req)).unwrap();
     for subdir in runtime.block_on(dirs(src)).unwrap() {
         let piece = MigrateFileRequest {
             migration,
@@ -1171,7 +1189,7 @@ fn hand_over_must_refuse_missing_or_mismatched_local_checkpoint_origin() {
     let cell_missing = root.join("vm-missing-ckpt");
     let child_missing = CellId { tenant: 1, id: 7 };
     let (incarnation, token) =
-        runtime.block_on(prepare(&daemon, prepare_of(m_missing, &cell_missing))).unwrap();
+        runtime.block_on(prepare_seeded(&daemon, prepare_of(m_missing, &cell_missing))).unwrap();
     let desc = format!(
         "{}{}\nblock_size 4096\ncell {child_missing}\ncapacity 4096\nbucket memory:///cells\n\
          ephemeral yes\n",
@@ -1282,6 +1300,24 @@ fn prepare_refuses_zero_epoch() {
     let mut req = prepare_of(0x70, &root.join("vm-zero-epoch"));
     req.epoch = 0;
     let err = futures::executor::block_on(Prepare::decode(&daemon, req))
-        .expect_err("Prepare::decode must refuse epoch == 0");
+        .err()
+        .expect("Prepare::decode must refuse epoch == 0");
     assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+}
+
+/// On a storage v10 bucket, `MigratePrepare` must fail closed if the source's v42 `ephemeral/<child>`
+/// keeper is already missing (deleted/retired) rather than resurrecting a legacy key.
+#[test]
+fn prepare_refuses_missing_v42_keeper() {
+    let daemon = Daemon::new();
+    let dir = crate::tests::isolated_test_dir();
+    let (_host, root) = target_host(&daemon, dir.path());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let err = runtime
+        .block_on(prepare(&daemon, prepare_of(0x71, &root.join("vm-missing-keeper"))))
+        .unwrap_err();
+    assert!(
+        err.message().contains("deleted"),
+        "expected missing v42 keeper refusal, got {err:?}"
+    );
 }

@@ -847,6 +847,35 @@ pub(super) async fn migrate_on(
     if crate::drain::draining(daemon) {
         return Err(draining_status());
     }
+    // If this host does not already cache a v42 per-child keeper for `cell` (e.g. a fork created
+    // before the bucket ratcheted to `STORAGE_EPHEMERAL_KEEPER` or after a restart), ensure the
+    // v42 keeper exists before inviting a migration target to join it.
+    if !host.has_keeper(cell) {
+        let opened = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &entry.bucket)
+            .await
+            .map_err(|err| {
+                log::warn!("cladefsd: opening bucket for {cell}'s migration keeper: {err:#}");
+                control_errno(Errno::EIO)
+            })?;
+        match bucket_cell::lifecycle::ensure_ephemeral_keeper(
+            &*opened,
+            entry.origin,
+            host.incarnation(),
+            cell,
+        )
+        .await
+        {
+            Ok(Some(keeper)) => host.note_keeper(cell, keeper),
+            Ok(None) => {}
+            Err(bucket_cell::Error::Decommissioned(_)) => {
+                return Err(control_errno(Errno::ESTALE));
+            }
+            Err(err) => {
+                log::warn!("cladefsd: ensuring ephemeral keeper for {cell}: {err:#}");
+                return Err(control_errno(Errno::EIO));
+            }
+        }
+    }
     let prepare = MigratePrepareRequest {
         migration,
         tenant: cell.tenant,

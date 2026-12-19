@@ -752,9 +752,15 @@ async fn take(daemon: Arc<Daemon>, prepare: Prepare) -> Result<(u64, u64), Statu
     // (review 354 #2087).
     daemon.migrations.note_incoming_preparing(migration, child);
     let incarnation = host.incarnation();
-    let referring = bucket_cell::lifecycle::refer_ephemeral(&*opened, origin, incarnation, child);
+    let referring =
+        bucket_cell::lifecycle::join_ephemeral_reference(&*opened, origin, incarnation, child);
     let failed = match tokio::time::timeout(BUCKET_BOUND, referring).await {
-        Ok(Ok(())) => None,
+        Ok(Ok(keeper)) => {
+            if let Some(keeper) = keeper {
+                host.note_keeper(child, keeper);
+            }
+            None
+        }
         Ok(Err(err)) => Some(status("its reference", err)),
         // Timed out: the failure said, as the others are.
         Err(_) => Some(Status::unavailable(format!("referring to {origin:?} timed out"))),
@@ -1392,9 +1398,14 @@ async fn take_over(daemon: Arc<Daemon>, request: MigrateHandOverRequest) -> Resu
         .map_err(|err| status("its bucket", err))?;
     let (origin, child) = (entry.origin, entry.child);
     let referring =
-        bucket_cell::lifecycle::refer_ephemeral(&*bucket, origin, host.incarnation(), child);
+        bucket_cell::lifecycle::join_ephemeral_reference(&*bucket, origin, host.incarnation(), child);
     match tokio::time::timeout(BUCKET_BOUND, referring).await {
-        Ok(referred) => referred.map_err(|err| status("its reference", err))?,
+        Ok(Ok(keeper)) => {
+            if let Some(keeper) = keeper {
+                host.note_keeper(child, keeper);
+            }
+        }
+        Ok(Err(err)) => return Err(status("its reference", err)),
         Err(_) => {
             return Err(Status::unavailable(format!("referring to {origin:?} timed out")));
         }

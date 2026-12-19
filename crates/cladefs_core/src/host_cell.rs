@@ -2097,7 +2097,10 @@ pub(crate) async fn fork_ephemeral_from(
         Err(err) => Err(err),
         Ok(()) => match uploader.forked_ephemeral(child, inheriting, host.incarnation()).await {
             Err(err) => Err(fork_failure(cell, err)),
-            Ok((checkpoint, ring)) => {
+            Ok((checkpoint, ring, keeper)) => {
+                if let Some(keeper) = keeper {
+                    host.note_keeper(cell, keeper);
+                }
                 host_fs::blocking_async(|| -> anyhow::Result<()> {
                     let description = Description { block_size: BLOCK_SIZE, capacity, cell };
                     local_cell::create_host_ephemeral_on(

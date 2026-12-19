@@ -391,6 +391,9 @@ struct Reference {
     id: CellId,
     publications: Arc<Publications>,
     published: Published,
+    /// True when this reader published a v42 per-child `EphemeralKeeper` (`ephemeral/<id>`),
+    /// false for a legacy `ephemeral.<inc>.<id>` reference.
+    v42: bool,
 }
 
 /// How far a [`Reference`]'s publication got, which says what letting it go deletes.
@@ -457,20 +460,44 @@ impl Reference {
             id,
             publications: daemon.versions.publications.clone(),
             published: Published::Unreferred,
+            v42: false,
         };
         owner.publications.members.lock().unwrap().insert(layout::ephemeral_bucket(origin.parent));
         owner.publications.active.lock().unwrap().insert(id);
+        let storage = {
+            use bucket_cell::Bucket as _;
+            owner
+                .bucket
+                .storage_for(origin.parent)
+                .await
+                .map_err(|err| Unpublished::refused(err, "reading origin bucket storage gate"))?
+        };
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, id);
         let indexed = owner.bucket.create_reader_reference(&index).await;
         indexed.map_err(|err| Unpublished::of_put(&index, err))?;
-        let key = layout::ephemeral_reference(origin.parent, origin.at, incarnation, id);
+        let (key, body) = if storage >= layout::STORAGE_EPHEMERAL_KEEPER {
+            owner.v42 = true;
+            let keeper = layout::EphemeralKeeper::initial(
+                incarnation,
+                layout::format_for_storage(storage),
+            );
+            let (_, bytes) = keeper
+                .encode_for_storage(storage)
+                .map_err(|err| Unpublished::refused(err, "encoding reader ephemeral keeper"))?;
+            (layout::ephemeral_keeper(origin.parent, origin.at, id), Some(bytes))
+        } else {
+            (layout::ephemeral_reference(origin.parent, origin.at, incarnation, id), None)
+        };
         // BUGGIFY (board 17528): the reference landing long after the reader's first trusted read,
         // its version dropped and a pass over its cell between.
         if bucket_cell::buggify!(0.1) {
             bucket_cell::buggify::hold(Duration::from_secs(5)).await;
         }
         owner.published = Published::Sent;
-        let answered = owner.bucket.create_reader_reference(&key).await;
+        let answered = match body {
+            Some(bytes) => owner.bucket.create_reader_reference_bytes(&key, bytes).await,
+            None => owner.bucket.create_reader_reference(&key).await,
+        };
         // BUGGIFY (board 17528): on a first try, its answer lost though it landed, and the HEAD
         // that would find it failing too: withdrawn as it is let go of, landed, the next try's
         // reference a fresh one ([`Self::publish_retrying`]).
@@ -606,17 +633,44 @@ impl Publications {
                     {
                         continue;
                     }
-                    let key = layout::ephemeral_reference(parent, at, inc, child);
+                    let storage = bucket.storage_for(parent).await.map_err(failed)?;
+                    let (found_v42, found_legacy) = if storage >= layout::STORAGE_EPHEMERAL_KEEPER {
+                        let keeper_key = layout::ephemeral_keeper(parent, at, child);
+                        if bucket::head(bucket, &keeper_key).await.map_err(failed)?.is_some() {
+                            (true, false)
+                        } else {
+                            let legacy_key = layout::ephemeral_reference(parent, at, inc, child);
+                            let legacy =
+                                bucket::head(bucket, &legacy_key).await.map_err(failed)?.is_some();
+                            (false, legacy)
+                        }
+                    } else {
+                        let legacy_key = layout::ephemeral_reference(parent, at, inc, child);
+                        let legacy =
+                            bucket::head(bucket, &legacy_key).await.map_err(failed)?.is_some();
+                        (false, legacy)
+                    };
                     // A negative observation cannot exclude a late PUT.
-                    if bucket::head(bucket, &key).await.map_err(failed)?.is_none() {
+                    if !found_v42 && !found_legacy {
                         pending = pending.saturating_add(1);
                         continue;
                     }
                     // Both keys use (parent, at) alone. No epoch is encoded.
+                    // Reader publications mint a fresh unique ID and never migrate: sole-owner
+                    // plain DELETE skips GET and conditional PUT.
                     let origin = Origin { parent, at, epoch: 0 };
-                    lifecycle::unrefer_ephemeral(bucket, origin, inc, child)
-                        .await
-                        .map_err(failed)?;
+                    let ambiguous = std::sync::atomic::AtomicBool::new(false);
+                    lifecycle::unrefer_ephemeral_sole_tracked(
+                        bucket,
+                        origin,
+                        inc,
+                        child,
+                        found_v42,
+                        found_legacy,
+                        &ambiguous,
+                    )
+                    .await
+                    .map_err(failed)?;
                 }
                 if listing.next.is_none() {
                     break;
@@ -657,16 +711,32 @@ impl Drop for Reference {
             work.overflowed.notify_one();
             return;
         }
-        let (bucket, readers, origin, id) =
-            (self.bucket.clone(), self.readers.clone(), self.origin, self.id);
+        let (bucket, readers, origin, id, v42) =
+            (self.bucket.clone(), self.readers.clone(), self.origin, self.id, self.v42);
         let cleanup = daemon.cleanup_work.track();
         drop(daemon.spawn(async move {
             let _cleanup = cleanup;
             let incarnation = readers.incarnation;
             let released = if withdraw {
-                lifecycle::withdraw_ephemeral_reference(&*bucket, origin, incarnation, id).await
+                if v42 {
+                    lifecycle::withdraw_ephemeral_keeper(&*bucket, origin, id).await
+                } else {
+                    lifecycle::withdraw_ephemeral_reference(&*bucket, origin, incarnation, id).await
+                }
             } else {
-                lifecycle::unrefer_ephemeral(&*bucket, origin, incarnation, id).await
+                // Version readers mint a fresh unique ID and never migrate: sole-owner plain
+                // DELETE keeps exact 2-DELETE parity (0 GETs, 0 PUTs).
+                let ambiguous = std::sync::atomic::AtomicBool::new(false);
+                lifecycle::unrefer_ephemeral_sole_tracked(
+                    &*bucket,
+                    origin,
+                    incarnation,
+                    id,
+                    v42,
+                    !v42,
+                    &ambiguous,
+                )
+                .await
             };
             if let Err(err) = released {
                 log::warn!(
@@ -751,7 +821,7 @@ mod tests {
             let origin = Origin { parent, at: 42, epoch: 1 };
             let publishing = Reference::publish_retrying(daemon, &bucket, &held, origin);
             let reference = publishing.await.unwrap();
-            let kept = layout::ephemeral_reference(parent, 42, held.incarnation, reference.id);
+            let kept = layout::ephemeral_keeper(parent, 42, reference.id);
             // The first try's reference landed: withdrawn, the second's alone stands.
             let withdrawn = async {
                 loop {
@@ -786,7 +856,7 @@ mod tests {
             let origin = Origin { parent, at: 42, epoch: 1 };
             let publishing = Reference::publish(daemon, bucket.clone(), held.clone(), origin, 2);
             let reference = publishing.await.map_err(|unpublished| unpublished.error).unwrap();
-            let key = layout::ephemeral_reference(parent, 42, held.incarnation, reference.id);
+            let key = layout::ephemeral_keeper(parent, 42, reference.id);
             assert!(bucket::head(&*bucket, &key).await.unwrap().is_some());
             // The bound full whatever else releases meanwhile: added to, not set.
             let work = &daemon.versions.publications;

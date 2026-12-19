@@ -28,7 +28,6 @@ use crate::recovery;
 use crate::{Error, rules};
 use futures::StreamExt as _;
 use serde::Serialize;
-#[cfg(feature = "full")]
 use std::collections::BTreeSet;
 #[cfg(feature = "full")]
 use std::sync::Arc;
@@ -385,6 +384,84 @@ pub async fn decommissioned(
     Ok(bucket::head(bucket, &tombstone).await?.is_some())
 }
 
+/// Outcome of retiring dead host incarnation(s) from a v42 per-child
+/// [`layout::EphemeralKeeper`] (`<parent>/refs/<at>/ephemeral/<child>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeeperRetired {
+    /// Keeper object did not exist (already deleted or legacy-only fork).
+    NotFound,
+    /// Keeper exists and none of the requested dead incarnations were present.
+    Unchanged,
+    /// Removed the dead incarnation(s) via conditional CAS; at least one live incarnation remains.
+    Updated,
+    /// Transitioned the keeper to terminal `{}` via conditional CAS (or observed `{}` left by a
+    /// prior crash) and issued the unconditional `DELETE`.
+    Deleted,
+}
+
+/// Conditionally removes every incarnation in `dead` from `child`'s v42 per-child ephemeral keeper
+/// at `<parent>/refs/<at>/ephemeral/<child>`.
+///
+/// Always transitions to terminal `{}` (`swaps >= 1`) via conditional `PutMode::Update` before
+/// issuing unconditional `DELETE`, so a concurrent `join` either wins first (causing this CAS to
+/// retry and preserve the joiner) or sees `{}` and refuses to join (`Error::Deleted`).
+///
+/// When `hint` carries the caller's last observed `(EphemeralKeeper, Version)`, the first attempt
+/// tries `PutMode::Update` directly without an initial `GET`.
+pub async fn retire_ephemeral_keeper_incarnations(
+    bucket: &impl Bucket,
+    parent: CellId,
+    at: u64,
+    child: CellId,
+    dead: &BTreeSet<u64>,
+    mut hint: Option<(layout::EphemeralKeeper, bucket::Version)>,
+    ambiguous: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<KeeperRetired, Error> {
+    if dead.is_empty() {
+        return Ok(KeeperRetired::Unchanged);
+    }
+    let key = layout::ephemeral_keeper(parent, at, child);
+    let delete_keeper = async |ambiguous: Option<&std::sync::atomic::AtomicBool>| {
+        match ambiguous {
+            Some(flag) => bucket::delete_tracked(bucket, &key, flag).await,
+            None => bucket::delete(bucket, &key).await,
+        }
+        .map_err(Error::from)
+    };
+    loop {
+        let (keeper, version) = match hint.take() {
+            Some(cached) => cached,
+            None => {
+                let Some(object) = bucket::get(bucket, &key).await? else {
+                    return Ok(KeeperRetired::NotFound);
+                };
+                (layout::EphemeralKeeper::decode(&object.bytes)?, object.meta.version)
+            }
+        };
+        if keeper.is_retired() {
+            // Prior caller crashed between CAS-to-`{}` and unconditional DELETE: finish cleanup.
+            delete_keeper(ambiguous).await?;
+            return Ok(KeeperRetired::Deleted);
+        }
+        let Some(next) = keeper.without(dead)? else {
+            return Ok(KeeperRetired::Unchanged);
+        };
+        let storage = bucket.storage_for(parent).await?;
+        let (_, bytes) = next.encode_for_storage(storage)?;
+        match bucket::update(bucket, &key, bytes, &version).await? {
+            Updated::Updated(_) => {
+                if next.is_retired() {
+                    failpoint!("ephemeral::keeper_retired_before_delete");
+                    delete_keeper(ambiguous).await?;
+                    return Ok(KeeperRetired::Deleted);
+                }
+                return Ok(KeeperRetired::Updated);
+            }
+            Updated::Changed => {}
+        }
+    }
+}
+
 #[cfg(feature = "full")]
 mod full_ops {
     use super::*;
@@ -459,7 +536,25 @@ mod full_ops {
         (incarnation, keys): (u64, Parents<'_>),
         checkpoint: CheckpointHint<'_>,
     ) -> Result<(), Error> {
-        write_ephemeral_reference(bucket, origin, incarnation, child).await?;
+        fork_ephemeral_with_keeper(bucket, child, version, origin, (incarnation, keys), checkpoint)
+            .await
+            .map(drop)
+    }
+
+    /// Like [`fork_ephemeral_with`], also returning the created v42 [`layout::EphemeralKeeper`]
+    /// and its object [`bucket::Version`] when `origin.parent`'s bucket has ratcheted to
+    /// [`layout::STORAGE_EPHEMERAL_KEEPER`] (so the owning host can cache it and retire without
+    /// extra bucket requests).
+    pub async fn fork_ephemeral_with_keeper(
+        bucket: &impl Bucket,
+        child: CellId,
+        version: u64,
+        origin: Origin,
+        (incarnation, keys): (u64, Parents<'_>),
+        checkpoint: CheckpointHint<'_>,
+    ) -> Result<Option<(layout::EphemeralKeeper, bucket::Version)>, Error> {
+        let created_keeper =
+            write_ephemeral_reference(bucket, origin, incarnation, child).await?;
         failpoint!("ephemeral::referred");
         let cell = origin.parent;
         let crosses = layout::crosses(cell, child.tenant);
@@ -470,7 +565,13 @@ mod full_ops {
         // after the reference landed, which is all `forksReferFirst` asks: together, one round
         // trip, not two (board 16958).
         let (referred, trusted) = futures::join!(
-            refused_if_decommissioned(bucket, origin, incarnation, child),
+            refused_if_decommissioned(
+                bucket,
+                origin,
+                incarnation,
+                child,
+                created_keeper.is_some(),
+            ),
             crate::states::trusted_waiting(bucket, cell),
         );
         referred?;
@@ -518,10 +619,21 @@ mod full_ops {
             refused => refused,
         };
         match refused {
-            None => Ok(()),
+            None => Ok(created_keeper),
             Some(error) => {
-                // cladefs: the fork's failure what it fails with, whatever undoing it came to.
-                if let Err(refused) = unrefer_ephemeral(bucket, origin, incarnation, child).await {
+                // Sole owner of a brand-new child that never migrated: plain DELETE fast path.
+                let ambiguous = std::sync::atomic::AtomicBool::new(false);
+                if let Err(refused) = unrefer_ephemeral_sole_tracked(
+                    bucket,
+                    origin,
+                    incarnation,
+                    child,
+                    created_keeper.is_some(),
+                    false,
+                    &ambiguous,
+                )
+                .await
+                {
                     log::warn!("cladefs: undoing the ephemeral fork {child}: {refused}");
                 }
                 Err(error)
@@ -599,6 +711,17 @@ mod full_ops {
         };
         if check_decommissioned().await? {
             return Err(Error::Decommissioned(incarnation));
+        }
+        // Before writing a format-42 staged promotion head (telling `collector::abandon` to decide
+        // by `GET ephemeral/<child>` alone), ensure `ephemeral/<child>` exists in `origin.parent`'s
+        // bucket whenever both buckets have ratcheted to `STORAGE_EPHEMERAL_KEEPER` (upgrades a
+        // fork created before the ratchet).
+        if let Some(origin) = origin
+            && incarnation != 0
+            && storage >= layout::STORAGE_EPHEMERAL_KEEPER
+            && bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
+        {
+            ensure_ephemeral_keeper(bucket, origin, incarnation, child).await?;
         }
         // cladefs: and the keys its parent's epochs have, which the child's record names (doc-33,
         // Keys).
@@ -708,22 +831,165 @@ mod full_ops {
         incarnation: u64,
         child: CellId,
     ) -> Result<(), Error> {
-        write_ephemeral_reference(bucket, origin, incarnation, child).await?;
-        refused_if_decommissioned(bucket, origin, incarnation, child).await
+        let created = write_ephemeral_reference(bucket, origin, incarnation, child).await?;
+        refused_if_decommissioned(bucket, origin, incarnation, child, created.is_some()).await
     }
 
-    /// The writing half of [`refer_ephemeral`]: its index entry, then its reference.
+    /// CAS-joins `incarnation` into an existing v42 [`layout::EphemeralKeeper`] at `key`, starting
+    /// from `object`. Refuses terminal `{}` with [`Error::Deleted`].
+    async fn join_existing_keeper(
+        bucket: &impl Bucket,
+        key: &str,
+        child: CellId,
+        incarnation: u64,
+        storage: u32,
+        mut object: Object,
+    ) -> Result<(layout::EphemeralKeeper, bucket::Version), Error> {
+        loop {
+            let keeper = layout::EphemeralKeeper::decode(&object.bytes)?;
+            let Some(next) = keeper.joined(incarnation, child)? else {
+                return Ok((keeper, object.meta.version));
+            };
+            let (_, bytes) = next.encode_for_storage(storage)?;
+            match bucket::update(bucket, key, bytes, &object.meta.version).await? {
+                Updated::Updated(version) => return Ok((next, version)),
+                Updated::Changed => {
+                    object = bucket::get(bucket, key).await?.ok_or(Error::Deleted)?;
+                }
+            }
+        }
+    }
+
+    /// The writing half of [`refer_ephemeral`]: its index entry, then either a v42 per-child
+    /// [`layout::EphemeralKeeper`] (when `origin.parent`'s bucket is gated at
+    /// `STORAGE_EPHEMERAL_KEEPER` or above; joining via CAS if it already exists) or a legacy
+    /// per-incarnation `ephemeral.<inc>.<child>` reference.
     async fn write_ephemeral_reference(
         bucket: &impl Bucket,
         origin: Origin,
         incarnation: u64,
         child: CellId,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<(layout::EphemeralKeeper, bucket::Version)>, Error> {
+        let storage = bucket.storage_for(origin.parent).await?;
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
         bucket::create(bucket, &index, Vec::new()).await?;
+        if storage < layout::STORAGE_EPHEMERAL_KEEPER {
+            let reference =
+                layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
+            bucket::create(bucket, &reference, Vec::new()).await?;
+            return Ok(None);
+        }
+        let key = layout::ephemeral_keeper(origin.parent, origin.at, child);
+        let keeper = layout::EphemeralKeeper::initial(incarnation, layout::format_for_storage(storage));
+        let (_, bytes) = keeper.encode_for_storage(storage)?;
+        let held = match bucket::create(bucket, &key, bytes).await? {
+            Created::Created(version) => (keeper, version),
+            Created::Exists(object) => {
+                join_existing_keeper(bucket, &key, child, incarnation, storage, object).await?
+            }
+        };
+        Ok(Some(held))
+    }
+
+    /// Ensures `child` has a v42 per-child [`layout::EphemeralKeeper`] containing `incarnation`
+    /// when `origin.parent`'s bucket is gated at [`layout::STORAGE_EPHEMERAL_KEEPER`] or above:
+    /// upgrades a pre-ratchet legacy fork (creating `ephemeral/<child>` and removing its redundant
+    /// legacy `ephemeral.<inc>.<child>` key once the v42 keeper has landed), or CAS-joins
+    /// `incarnation` if the keeper already exists (refusing terminal `{}`).
+    pub async fn ensure_ephemeral_keeper(
+        bucket: &impl Bucket,
+        origin: Origin,
+        incarnation: u64,
+        child: CellId,
+    ) -> Result<Option<(layout::EphemeralKeeper, bucket::Version)>, Error> {
+        let storage = bucket.storage_for(origin.parent).await?;
+        if storage < layout::STORAGE_EPHEMERAL_KEEPER {
+            return Ok(None);
+        }
+        let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
+        bucket::create(bucket, &index, Vec::new()).await?;
+        let key = layout::ephemeral_keeper(origin.parent, origin.at, child);
+        let keeper = layout::EphemeralKeeper::initial(incarnation, layout::format_for_storage(storage));
+        let (_, bytes) = keeper.encode_for_storage(storage)?;
+        let (created_fresh, held) = match bucket::create(bucket, &key, bytes).await? {
+            Created::Created(version) => (true, (keeper, version)),
+            Created::Exists(object) => {
+                (false, join_existing_keeper(bucket, &key, child, incarnation, storage, object).await?)
+            }
+        };
+        if decommissioned(bucket, incarnation, origin.parent).await? {
+            unrefer_ephemeral_with_hint_tracked(
+                bucket,
+                origin,
+                incarnation,
+                child,
+                Some(held),
+                true,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await?;
+            return Err(Error::Decommissioned(incarnation));
+        }
+        if created_fresh {
+            // Once the v42 keeper has landed, remove any pre-ratchet legacy key for this
+            // incarnation so retiring via the v42 path cannot leave an orphaned legacy key behind.
+            let legacy = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
+            bucket::delete(bucket, &legacy).await?;
+        }
+        Ok(Some(held))
+    }
+
+    /// Migration target's referral (`MigratePrepare` and `MigrateHandOver`): writes this host's
+    /// index entry first, then joins `child`'s existing v42 [`layout::EphemeralKeeper`] via CAS
+    /// (refusing terminal `{}` with [`Error::Deleted`]). If `origin.parent`'s bucket is still
+    /// below `STORAGE_EPHEMERAL_KEEPER`, or if `ephemeral/<child>` does not exist (a migration
+    /// straddling a ratchet whose source wrote only a legacy key), writes the legacy
+    /// `ephemeral.<inc>.<child>` key instead.
+    pub async fn join_ephemeral_reference(
+        bucket: &impl Bucket,
+        origin: Origin,
+        incarnation: u64,
+        child: CellId,
+    ) -> Result<Option<(layout::EphemeralKeeper, bucket::Version)>, Error> {
+        let storage = bucket.storage_for(origin.parent).await?;
+        let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
+        bucket::create(bucket, &index, Vec::new()).await?;
+        if storage >= layout::STORAGE_EPHEMERAL_KEEPER {
+            let key = layout::ephemeral_keeper(origin.parent, origin.at, child);
+            let Some(object) = bucket::get(bucket, &key).await? else {
+                bucket::delete(bucket, &index).await?;
+                return Err(Error::Deleted);
+            };
+            let held = match join_existing_keeper(bucket, &key, child, incarnation, storage, object)
+                .await
+            {
+                Ok(held) => held,
+                Err(err) => {
+                    if matches!(err, Error::Deleted) {
+                        bucket::delete(bucket, &index).await?;
+                    }
+                    return Err(err);
+                }
+            };
+            if decommissioned(bucket, incarnation, origin.parent).await? {
+                unrefer_ephemeral_with_hint_tracked(
+                    bucket,
+                    origin,
+                    incarnation,
+                    child,
+                    Some(held),
+                    false,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+                .await?;
+                return Err(Error::Decommissioned(incarnation));
+            }
+            return Ok(Some(held));
+        }
         let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
         bucket::create(bucket, &reference, Vec::new()).await?;
-        Ok(())
+        refused_if_decommissioned(bucket, origin, incarnation, child, false).await?;
+        Ok(None)
     }
 
     /// The reading half of [`refer_ephemeral`], once its reference landed: refused, and deleted
@@ -733,9 +999,24 @@ mod full_ops {
         origin: Origin,
         incarnation: u64,
         child: CellId,
+        v42: bool,
     ) -> Result<(), Error> {
         if decommissioned(bucket, incarnation, origin.parent).await? {
-            unrefer_ephemeral(bucket, origin, incarnation, child).await?;
+            if v42 {
+                unrefer_ephemeral(bucket, origin, incarnation, child).await?;
+            } else {
+                let ambiguous = std::sync::atomic::AtomicBool::new(false);
+                unrefer_ephemeral_sole_tracked(
+                    bucket,
+                    origin,
+                    incarnation,
+                    child,
+                    false,
+                    true,
+                    &ambiguous,
+                )
+                .await?;
+            }
             return Err(Error::Decommissioned(incarnation));
         }
         Ok(())
@@ -750,22 +1031,97 @@ mod full_ops {
         origin: Origin,
         incarnation: u64,
         child: CellId,
-    ) -> Result<(), bucket::Refused> {
+    ) -> Result<(), Error> {
         let ambiguous = std::sync::atomic::AtomicBool::new(false);
         unrefer_ephemeral_tracked(bucket, origin, incarnation, child, &ambiguous).await
     }
 
-    /// cladefs: like [`unrefer_ephemeral`], recording in `ambiguous` whether either the reference
-    /// or index `DELETE` suffered any failed/retried attempt (review 477 #3011).
+    /// cladefs: like [`unrefer_ephemeral`], recording in `ambiguous` whether any remote `DELETE`
+    /// suffered any failed/retried attempt (review 477 #3011). Uses the conditional CAS path for
+    /// v42 keepers (safe for migrated cells and reapers).
     pub async fn unrefer_ephemeral_tracked(
         bucket: &impl Bucket,
         origin: Origin,
         incarnation: u64,
         child: CellId,
         ambiguous: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), Error> {
+        unrefer_ephemeral_with_hint_tracked(
+            bucket,
+            origin,
+            incarnation,
+            child,
+            None,
+            true,
+            ambiguous,
+        )
+        .await
+    }
+
+    /// Conditional CAS retirement path for migrated ephemeral cells (`Entry::epoch > 0` or
+    /// `Entry::migrating.is_some()`), skipping the initial `GET` when `hint` carries the host's
+    /// last written `(EphemeralKeeper, Version)`.
+    pub async fn unrefer_ephemeral_with_hint_tracked(
+        bucket: &impl Bucket,
+        origin: Origin,
+        incarnation: u64,
+        child: CellId,
+        hint: Option<(layout::EphemeralKeeper, bucket::Version)>,
+        delete_legacy: bool,
+        ambiguous: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), Error> {
+        let storage = bucket.storage_for(origin.parent).await?;
+        let mut need_legacy = delete_legacy;
+        if storage >= layout::STORAGE_EPHEMERAL_KEEPER || hint.is_some() {
+            let dead = BTreeSet::from([incarnation]);
+            let retired = retire_ephemeral_keeper_incarnations(
+                bucket,
+                origin.parent,
+                origin.at,
+                child,
+                &dead,
+                hint,
+                Some(ambiguous),
+            )
+            .await?;
+            if matches!(retired, KeeperRetired::NotFound) {
+                need_legacy = true;
+            }
+        } else {
+            need_legacy = true;
+        }
+        if need_legacy {
+            let reference =
+                layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
+            bucket::delete_tracked(bucket, &reference, ambiguous).await?;
+        }
+        let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
+        bucket::delete_tracked(bucket, &index, ambiguous).await?;
+        Ok(())
+    }
+
+    /// Sole-owner fast retirement path (0 GETs, 0 PUTs): valid ONLY for an owner that created
+    /// `child`'s keeper itself and never began a migration (`Entry::epoch == 0 &&
+    /// Entry::migrating.is_none()`, or a version reader in `cladefsd::versions`, or an immediate
+    /// `fork_ephemeral_with` rollback). Never call after a migration has begun.
+    pub async fn unrefer_ephemeral_sole_tracked(
+        bucket: &impl Bucket,
+        origin: Origin,
+        incarnation: u64,
+        child: CellId,
+        delete_v42: bool,
+        delete_legacy: bool,
+        ambiguous: &std::sync::atomic::AtomicBool,
     ) -> Result<(), bucket::Refused> {
-        let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
-        bucket::delete_tracked(bucket, &reference, ambiguous).await?;
+        if delete_v42 {
+            let keeper = layout::ephemeral_keeper(origin.parent, origin.at, child);
+            bucket::delete_tracked(bucket, &keeper, ambiguous).await?;
+        }
+        if delete_legacy {
+            let reference =
+                layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
+            bucket::delete_tracked(bucket, &reference, ambiguous).await?;
+        }
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
         bucket::delete_tracked(bucket, &index, ambiguous).await
     }
@@ -787,15 +1143,31 @@ mod full_ops {
         bucket::delete(bucket, &reference).await
     }
 
+    /// Like [`withdraw_ephemeral_reference`] for a v42 per-child keeper published by a sole-owner
+    /// version reader whose `Create` PUT went unanswered, leaving the index entry intact.
+    pub async fn withdraw_ephemeral_keeper(
+        bucket: &impl Bucket,
+        origin: Origin,
+        child: CellId,
+    ) -> Result<(), bucket::Refused> {
+        let keeper = layout::ephemeral_keeper(origin.parent, origin.at, child);
+        bucket::delete(bucket, &keeper).await
+    }
+
     /// cladefs: whether any host incarnation currently holds an ephemeral GC reference in `bucket`
-    /// for `child` forked from `origin`, streaming bounded pages on cloud backends and single-pass
-    /// streaming on file/memory backends while stopping at the first match (review 341 #2029,
-    /// review 342 #2050, review 344 #2058).
+    /// for `child` forked from `origin`: checks the v42 per-child keeper via one atomic `GET`
+    /// first (`!keeper.is_retired()`), falling back to streaming legacy keys on `NotFound`
+    /// (review 341 #2029, review 342 #2050, review 344 #2058).
     pub async fn has_ephemeral_reference(
         bucket: &impl Bucket,
         origin: Origin,
         child: CellId,
-    ) -> Result<bool, bucket::Refused> {
+    ) -> Result<bool, Error> {
+        let keeper_key = layout::ephemeral_keeper(origin.parent, origin.at, child);
+        if let Some(object) = bucket::get(bucket, &keeper_key).await? {
+            let keeper = layout::EphemeralKeeper::decode(&object.bytes)?;
+            return Ok(!keeper.is_retired());
+        }
         let prefix = layout::origin(origin.parent, origin.at);
         let matches = |key: &str| {
             matches!(
@@ -804,10 +1176,10 @@ mod full_ops {
                     if parent == origin.parent && at == origin.at && found == child
             )
         };
-        // flat-refs-list: checks stationary unretired ref for an already-tombstoned local cell
-        // directory (`store.deleted`); callers only clean up this host's own incarnation residual
-        // and local directory, never deleting another host's ref or parent data.
-        bucket::list_any(bucket, &prefix, &matches).await
+        // flat-refs-list: checks stationary unretired legacy ref for an already-tombstoned local
+        // cell directory (`store.deleted`); callers only clean up this host's own incarnation
+        // residual and local directory, never deleting another host's ref or parent data.
+        Ok(bucket::list_any(bucket, &prefix, &matches).await?)
     }
 
     /// cladefs: the numbers of the buckets an ephemeral cell's reference may be in, as `bucket`'s
@@ -951,6 +1323,30 @@ mod full_ops {
         // directly by the collector once the tombstone above is written (board 15005, review 236
         // findings 1217-1219), so `decommission` needs no per-cell head GETs and works for forks
         // (even if parent GC deletes the ephemeral index first) and standalone cells alike.
+        let dead = BTreeSet::from([incarnation]);
+        let mut retire_stream = futures::stream::iter(retiring.iter().copied())
+            .map(|(origin, child)| {
+                let dead = &dead;
+                async move {
+                    if bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER {
+                        retire_ephemeral_keeper_incarnations(
+                            bucket,
+                            origin.parent,
+                            origin.at,
+                            child,
+                            dead,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    }
+                    Ok::<_, Error>(())
+                }
+            })
+            .buffer_unordered(16);
+        while let Some(res) = retire_stream.next().await {
+            res?;
+        }
         let referred: Vec<String> = (retiring.iter())
             .map(|(origin, child)| {
                 layout::ephemeral_reference(origin.parent, origin.at, incarnation, *child)
@@ -1619,7 +2015,20 @@ mod full_ops {
         child: CellId,
         new_incarnation: u64,
     ) -> Result<(), Error> {
-        change(bucket, child, Start::Read, |found| match found {
+        let initial = head::read(bucket, child).await?;
+        if let Some(found) = initial.head()?
+            && !found.deleted()
+            && found.end == 0
+            && found.promoting.is_some()
+            && found.promoting != Some(new_incarnation)
+            && let Some(origin) = found.origin()
+            && new_incarnation != 0
+            && bucket.storage_for(child).await? >= layout::STORAGE_EPHEMERAL_KEEPER
+            && bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
+        {
+            ensure_ephemeral_keeper(bucket, origin, new_incarnation, child).await?;
+        }
+        change(bucket, child, Start::Found(initial), |found| match found {
             None => Ok(Step::Stop(())),
             Some(found) if found.deleted() || found.end != 0 || found.promoting.is_none() => {
                 Ok(Step::Stop(()))
@@ -1637,11 +2046,13 @@ mod full_ops {
 #[cfg(feature = "full")]
 pub use full_ops::{
     CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
-    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
-    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
-    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
-    refer_ephemeral, resume_claimed, transfer_promotion, unrefer_ephemeral,
-    unrefer_ephemeral_tracked, withdraw_ephemeral_reference,
+    delete_unpromoted, ensure_ephemeral_keeper, ephemeral_buckets, ephemeral_hosts,
+    ephemeral_references, fork_claimed, fork_claimed_with_token, fork_ephemeral,
+    fork_ephemeral_with, fork_ephemeral_with_keeper, fork_version, fork_version_keyed,
+    fork_version_keyed_with, has_ephemeral_reference, join_ephemeral_reference, place_token,
+    promote_ephemeral, raise_token, refer_ephemeral, resume_claimed, transfer_promotion,
+    unrefer_ephemeral, unrefer_ephemeral_sole_tracked, unrefer_ephemeral_tracked,
+    unrefer_ephemeral_with_hint_tracked, withdraw_ephemeral_keeper, withdraw_ephemeral_reference,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

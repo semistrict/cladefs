@@ -395,11 +395,21 @@ impl RoutedBucket<ObjectBucket> {
     /// Single dispatch for a unique reader reference. A replay could
     /// resurrect it after the owner observed and deleted the first PUT.
     pub async fn create_reader_reference(&self, key: &str) -> Result<(), Error> {
+        self.create_reader_reference_bytes(key, Vec::new()).await
+    }
+
+    /// Single dispatch for a unique reader reference carrying `bytes` (e.g. a v42
+    /// [`crate::layout::EphemeralKeeper`] JSON body).
+    pub async fn create_reader_reference_bytes(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), Error> {
         let member = self.member(key).await?;
         member
             .as_ref()
             .unwrap_or(&self.home)
-            .put_once(key, bytes::Bytes::new(), PutMode::Create)
+            .put_once(key, bytes::Bytes::from(bytes), PutMode::Create)
             .await
             .map(drop)
     }

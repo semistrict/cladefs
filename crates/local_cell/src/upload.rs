@@ -1850,7 +1850,14 @@ impl VersionSource {
         child: Child,
         mut inheriting: keys::Inheriting,
         incarnation: u64,
-    ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
+    ) -> Result<
+        (
+            crate::LocalCheckpoint,
+            Arc<Ring>,
+            Option<(bucket_cell::layout::EphemeralKeeper, bucket_cell::bucket::Version)>,
+        ),
+        Failure,
+    > {
         failing!("upload::forked_ephemeral");
         let at = &self.at;
         // What it gives, before anything of the fork is made: refused, it makes nothing (board
@@ -1862,7 +1869,7 @@ impl VersionSource {
         } else {
             lifecycle::CheckpointHint::State(&at.state)
         };
-        let forking = lifecycle::fork_ephemeral_with(
+        let forking = lifecycle::fork_ephemeral_with_keeper(
             &*self.bucket,
             child.cell,
             at.version,
@@ -1870,11 +1877,11 @@ impl VersionSource {
             (incarnation, keys::Parents::Held(&sealing)),
             hint,
         );
-        match forking.await {
+        let keeper = match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
-            Ok(()) => {}
-        }
+            Ok(keeper) => keeper,
+        };
         at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         let (deks, inherited) = given.deks.unwrap_or_default();
         let keys = EphemeralKeys { owner: child.owner, kek: given.kek, deks, inherited };
@@ -1898,7 +1905,7 @@ impl VersionSource {
             &at.state,
             crate::layout::versioned_as(&keys, dir_format),
         );
-        Ok((checkpoint, ring))
+        Ok((checkpoint, ring, keeper))
     }
 
     pub async fn inheriting(&self, child: Child) -> Result<keys::Inheriting, Failure> {
@@ -2421,7 +2428,14 @@ impl<D: Dir> Uploader<D> {
         child: Child,
         inheriting: keys::Inheriting,
         incarnation: u64,
-    ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
+    ) -> Result<
+        (
+            crate::LocalCheckpoint,
+            Arc<Ring>,
+            Option<(bucket_cell::layout::EphemeralKeeper, bucket_cell::bucket::Version)>,
+        ),
+        Failure,
+    > {
         self.version_source().forked_ephemeral(child, inheriting, incarnation).await
     }
 

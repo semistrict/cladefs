@@ -64,6 +64,16 @@ pub struct Host {
     /// without synchronous disk I/O and unlinked asynchronously by the next `write_durably`,
     /// review #950 #5468).
     abandoned: Mutex<Vec<PathBuf>>,
+    /// Per-host cache of the last written v42 `EphemeralKeeper` and its bucket object `Version`
+    /// per cell (stored on `Host`, never a process-wide static). Lets an unmigrated sole owner
+    /// retire with 2 plain `DELETE`s (0 `GET`s, 0 `PUT`s) and lets a migrated owner skip the
+    /// initial `GET` on conditional CAS retirement.
+    v42_keepers: Mutex<
+        std::collections::HashMap<
+            CellId,
+            (bucket_cell::layout::EphemeralKeeper, bucket_cell::bucket::Version),
+        >,
+    >,
     /// Number of full `verify_held` invocations on this host, for unit tests verifying retry
     /// deduplication (review 402 #2456).
     #[cfg(any(test, feature = "testing"))]
@@ -216,6 +226,7 @@ pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Er
         host_cells: host_ctx.host_cells().clone(),
         staging: Mutex::new(std::collections::HashSet::new()),
         abandoned: Mutex::new(Vec::new()),
+        v42_keepers: Mutex::new(std::collections::HashMap::new()),
         #[cfg(any(test, feature = "testing"))]
         verify_calls: std::sync::atomic::AtomicU64::new(0),
     });
@@ -358,6 +369,28 @@ impl Host {
         self.incarnation
     }
 
+    /// Caches the last written v42 `EphemeralKeeper` and object version for `child` on this host.
+    pub fn note_keeper(
+        &self,
+        child: CellId,
+        keeper: (bucket_cell::layout::EphemeralKeeper, bucket_cell::bucket::Version),
+    ) {
+        self.v42_keepers.lock().unwrap().insert(child, keeper);
+    }
+
+    /// Whether this host currently holds a cached v42 `EphemeralKeeper` for `child`.
+    pub fn has_keeper(&self, child: CellId) -> bool {
+        self.v42_keepers.lock().unwrap().contains_key(&child)
+    }
+
+    /// Removes and returns the cached v42 `EphemeralKeeper` and object version for `child`.
+    pub fn take_keeper(
+        &self,
+        child: CellId,
+    ) -> Option<(bucket_cell::layout::EphemeralKeeper, bucket_cell::bucket::Version)> {
+        self.v42_keepers.lock().unwrap().remove(&child)
+    }
+
     fn entry_path(&self, child: CellId) -> PathBuf {
         let (tenant, id) = (base32_id::Padded(child.tenant), base32_id::Padded(child.id));
         self.dir.join(CELLS).join(format!("{tenant}.{id}"))
@@ -402,6 +435,7 @@ impl Host {
     /// again: forgetting an entry gone already syncs its directory still, finishing a removal whose
     /// sync failed.
     pub async fn forget(&self, child: CellId) -> Result<(), Error> {
+        self.v42_keepers.lock().unwrap().remove(&child);
         let path = self.entry_path(child);
         match aio::remove_file(&path).await {
             Ok(()) => {}
@@ -814,16 +848,46 @@ impl Host {
         entry: &Entry,
         ambiguous: &std::sync::atomic::AtomicBool,
     ) -> Result<(), Error> {
+        use bucket_cell::Bucket as _;
         let bucket = crate::host_cell::bucket_in(&self.host_cells, &entry.bucket)?;
         let (origin, child) = (entry.origin, entry.child);
-        let unreferred = bucket_cell::lifecycle::unrefer_ephemeral_tracked(
-            &*bucket,
-            origin,
-            self.incarnation,
-            child,
-            ambiguous,
-        );
-        unreferred.await.map_err(bucket_cell::Error::from)?;
+        let cached = self.take_keeper(child);
+        if entry.epoch == 0 && entry.migrating.is_none() {
+            // Unmigrated sole owner: no migration ever started for `child` (`Entry::epoch == 0`
+            // and `Prepare::decode` rejects `epoch == 0`), so plain `DELETE` skips GET and
+            // conditional PUT (exact 2-DELETE parity on the hot path).
+            let storage = bucket.storage_for(origin.parent).await?;
+            let (delete_v42, delete_legacy) = if cached.is_some() {
+                (true, false)
+            } else if storage >= bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER {
+                (true, true)
+            } else {
+                (false, true)
+            };
+            bucket_cell::lifecycle::unrefer_ephemeral_sole_tracked(
+                &*bucket,
+                origin,
+                self.incarnation,
+                child,
+                delete_v42,
+                delete_legacy,
+                ambiguous,
+            )
+            .await
+            .map_err(bucket_cell::Error::from)?;
+        } else {
+            let delete_legacy = cached.is_none();
+            bucket_cell::lifecycle::unrefer_ephemeral_with_hint_tracked(
+                &*bucket,
+                origin,
+                self.incarnation,
+                child,
+                cached,
+                delete_legacy,
+                ambiguous,
+            )
+            .await?;
+        }
         Ok(())
     }
 
