@@ -398,10 +398,12 @@ async fn boot_daemon(
     let (shared, env_vars) = match home {
         Home::Shared(bucket) => {
             cfg.bucket.url = Some("memory:///cells".to_owned());
+            cfg.bucket.inline_cleanup = true;
             (Some(bucket), vec![("CLADEFS_MASTER_KEY", master_key())])
         }
         Home::At { url, kms_url, allow_local, peer_address, peers, part_cache } => {
             cfg.bucket.url = Some(url);
+            cfg.bucket.inline_cleanup = true;
             cfg.kms.url = kms_url;
             cfg.kms.allow_local = Some(allow_local);
             if let Some(address) = peer_address {
@@ -943,14 +945,26 @@ pub fn seeded_bucket(
     odds: bucket_cell::faults::Odds,
     every: Duration,
 ) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>) {
+    let (bucket, gate, _scheduler) = seeded_bucket_with_scheduler(objects, odds, every);
+    (bucket, gate)
+}
+
+/// Like [`seeded_bucket`], also returning the scheduler task's [`madsim::task::AbortHandle`] so
+/// repeated simulations in one process can abort and drain the runner-node scheduler before
+/// dropping the madsim runtime.
+pub fn seeded_bucket_with_scheduler(
+    objects: Arc<object_store::memory::InMemory>,
+    odds: bucket_cell::faults::Odds,
+    every: Duration,
+) -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Gate>, madsim::task::AbortHandle) {
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
     let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), odds);
     let seeded = Arc::new(seeded);
-    madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
+    let scheduler = madsim::task::spawn(seeded.gate().schedule(SCHEDULED_EVERY)).abort_handle();
     let backend = bucket_cell::faults::SeededBackend(seeded.clone());
     let bucket = ObjectBucket::new(Arc::new(backend), "").rewriting_every(every);
-    (Arc::new(bucket.unrouted()), seeded.gate())
+    (Arc::new(bucket.unrouted()), seeded.gate(), scheduler)
 }
 
 /// Board 18667: [`Cuts`] are counted: of two windows cutting one link, the first to end mends it

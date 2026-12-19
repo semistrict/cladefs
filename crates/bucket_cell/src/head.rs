@@ -41,6 +41,11 @@ pub struct Held {
     /// board 16378).
     #[cfg(feature = "full")]
     pub(crate) opens_later: bool,
+    /// Predecessor-epoch leftovers observed by `states::freeze` (and any uncleaned own-cell
+    /// candidates) carried across a same-epoch clean-close handoff (`CreateCell(take)` ->
+    /// `open_cell`, board 18874, step 4). In-memory only; never serialized.
+    #[cfg(feature = "full")]
+    pub(crate) take_leftovers: std::collections::BTreeSet<String>,
     /// cladefs (review 1068 #5759): when [`take`] replaced an `Fsync::Ordered` head matching one
     /// of [`Taking::ordered_recovery_epochs`] on [`Taking::wal`] (either directly by `head.epoch`
     /// or via an unbroken [`ordered_recovery_holder`] lineage), records that matched origin epoch
@@ -136,6 +141,8 @@ impl Read {
                 version,
                 #[cfg(feature = "full")]
                 opens_later: false,
+                #[cfg(feature = "full")]
+                take_leftovers: std::collections::BTreeSet::new(),
                 ordered_recovery_origin: None,
                 prior_level: None,
             }),
@@ -910,6 +917,8 @@ async fn write_record(
         version,
         #[cfg(feature = "full")]
         opens_later: false,
+        #[cfg(feature = "full")]
+        take_leftovers: std::collections::BTreeSet::new(),
         ordered_recovery_origin: None,
         prior_level: None,
     })
@@ -947,6 +956,8 @@ pub(crate) async fn birth(
             version,
             #[cfg(feature = "full")]
             opens_later: false,
+            #[cfg(feature = "full")]
+            take_leftovers: std::collections::BTreeSet::new(),
             ordered_recovery_origin: None,
             prior_level: None,
         }),
