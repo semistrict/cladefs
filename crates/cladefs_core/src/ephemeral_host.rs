@@ -42,9 +42,9 @@
 
 use crate::CellId;
 use anyhow::{Context as _, Error, bail};
+use bucket_cell::Bucket as _;
 use bucket_cell::layout::Origin;
 use host_fs::aio;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -90,11 +90,26 @@ impl State {
 }
 
 /// The family of the files of the host's ephemeral cells' directory (doc-28, board 10048), whose
-/// first line is [`HEADER`] and the version. A change to what they hold, [`Entry`] and
-/// [`Migrating`] among it, is a new version, whose reader still reads every one before.
-/// 1: board 8461, its names in hexadecimal. 2: its names in padded base 32
-/// ([`base32_id::Padded`]), as every other ID is written; frozen, nothing reads 1's.
-pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2, 2);
+/// first line is [`HEADER`] and the version.
+/// 1: board 8461, its names in hexadecimal.
+/// 2: its names in padded base 32 ([`base32_id::Padded`]), as every other ID is written; frozen,
+///    nothing reads 1's; refuses unknown JSON fields on `Entry` and `Migrating`.
+/// 3 (board 17519, ungated at `storage` v10): `Entry` and `Migrating` accept fields added by
+///    newer builds and preserve them across rewrites and copies.
+pub const FORMAT: formats::Format = formats::Format::new("ephemeral host", 2, 3);
+
+/// Ephemeral host format written while the bucket's storage ratchet is below
+/// [`bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS`].
+pub const FORMAT_STORAGE_V9: u32 = 2;
+
+/// Returns the ephemeral host format version to write for a bucket gated at `storage` (doc-28).
+pub const fn format_for_storage(storage: u32) -> u32 {
+    if storage >= bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS {
+        FORMAT.current
+    } else {
+        FORMAT_STORAGE_V9
+    }
+}
 
 /// What each file's first line says before its version.
 const HEADER: &str = "cladefs ephemeral host ";
@@ -108,9 +123,40 @@ pub struct Format {
     pub found: String,
 }
 
+/// Frozen format 2 types (doc-28, board 10048): `#[serde(deny_unknown_fields)]` preserved for
+/// decoding version 2 files and encoding on buckets gated below storage v10.
+mod v2 {
+    use super::{CellId, Origin, PathBuf};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Entry {
+        pub(super) child: CellId,
+        pub(super) origin: Origin,
+        pub(super) path: PathBuf,
+        pub(super) bucket: String,
+        pub(super) epoch: u64,
+        pub(super) migrating: Option<Migrating>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) enum Migrating {
+        Receiving { id: u64, token: u64 },
+        HandedOver { id: u64, peer: String },
+    }
+}
+
+/// Known JSON field names on [`Entry`].
+const ENTRY_KNOWN_FIELDS: [&str; 6] = ["child", "origin", "path", "bucket", "epoch", "migrating"];
+/// Known JSON field names on [`Migrating::Receiving`].
+const RECEIVING_KNOWN_FIELDS: [&str; 2] = ["id", "token"];
+/// Known JSON field names on [`Migrating::HandedOver`].
+const HANDED_OVER_KNOWN_FIELDS: [&str; 2] = ["id", "peer"];
+
 /// A journal entry: an ephemeral cell the host may hold.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub child: CellId,
     pub origin: Origin,
@@ -122,29 +168,152 @@ pub struct Entry {
     pub epoch: u64,
     /// The migration it is being taken by, or that took it from here, if any.
     pub migrating: Option<Migrating>,
+    /// Fields added by builds newer than this one, kept verbatim across rewrites and copies
+    /// (board 17519).
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A migration of a journal entry's cell.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Migrating {
     /// Being taken here by migration `id`, its files staged beside its path ([`staging`]), until
     /// this host accepts it; `token` made as this host took its prepare, new to that take, which
     /// its hand-over must name (specs/ephemeral, `boundToPrepare`).
-    Receiving { id: u64, token: u64 },
+    Receiving {
+        id: u64,
+        token: u64,
+        /// Fields added by newer builds, kept across rewrites (board 17519).
+        #[serde(flatten)]
+        unknown: serde_json::Map<String, serde_json::Value>,
+    },
     /// Handed over by migration `id` to the peer at `peer`, which accepted it: its cell directory
     /// goes, then its reference, then this entry, `peer` told it may forget it accepted `id`
     /// (board 5730, board 5734).
-    HandedOver { id: u64, peer: String },
+    HandedOver {
+        id: u64,
+        peer: String,
+        /// Fields added by newer builds, kept across rewrites (board 17519).
+        #[serde(flatten)]
+        unknown: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+impl From<v2::Migrating> for Migrating {
+    fn from(old: v2::Migrating) -> Self {
+        match old {
+            v2::Migrating::Receiving { id, token } => {
+                Self::Receiving { id, token, unknown: serde_json::Map::new() }
+            }
+            v2::Migrating::HandedOver { id, peer } => {
+                Self::HandedOver { id, peer, unknown: serde_json::Map::new() }
+            }
+        }
+    }
+}
+
+impl From<v2::Entry> for Entry {
+    fn from(old: v2::Entry) -> Self {
+        Self {
+            child: old.child,
+            origin: old.origin,
+            path: old.path,
+            bucket: old.bucket,
+            epoch: old.epoch,
+            migrating: old.migrating.map(Migrating::from),
+            unknown: serde_json::Map::new(),
+        }
+    }
+}
+
+impl Migrating {
+    /// True if this variant holds unknown fields from a newer build.
+    pub fn has_unknown(&self) -> bool {
+        match self {
+            Self::Receiving { unknown, .. } | Self::HandedOver { unknown, .. } => {
+                !unknown.is_empty()
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::Receiving { unknown, .. } => {
+                for key in unknown.keys() {
+                    if RECEIVING_KNOWN_FIELDS.contains(&key.as_str()) {
+                        bail!("ephemeral host Migrating::Receiving unknown collides with {key:?}");
+                    }
+                }
+            }
+            Self::HandedOver { unknown, .. } => {
+                for key in unknown.keys() {
+                    if HANDED_OVER_KNOWN_FIELDS.contains(&key.as_str()) {
+                        bail!("ephemeral host Migrating::HandedOver unknown collides with {key:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_to_v2(&self) -> Option<v2::Migrating> {
+        if self.has_unknown() {
+            return None;
+        }
+        match self {
+            Self::Receiving { id, token, .. } => {
+                Some(v2::Migrating::Receiving { id: *id, token: *token })
+            }
+            Self::HandedOver { id, peer, .. } => {
+                Some(v2::Migrating::HandedOver { id: *id, peer: peer.clone() })
+            }
+        }
+    }
 }
 
 impl Entry {
     /// The migration taking its cell here, if one is: its ID and token.
     pub fn receiving(&self) -> Option<(u64, u64)> {
         match self.migrating {
-            Some(Migrating::Receiving { id, token }) => Some((id, token)),
+            Some(Migrating::Receiving { id, token, .. }) => Some((id, token)),
             _ => None,
         }
+    }
+
+    /// True if this entry or its migration state carries unknown fields from a newer build.
+    pub fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty() || self.migrating.as_ref().is_some_and(Migrating::has_unknown)
+    }
+
+    /// Rejects unknown maps that collide with known field names.
+    pub fn validate(&self) -> Result<(), Error> {
+        for key in self.unknown.keys() {
+            if ENTRY_KNOWN_FIELDS.contains(&key.as_str()) {
+                bail!("ephemeral host Entry unknown collides with known field {key:?}");
+            }
+        }
+        if let Some(migrating) = &self.migrating {
+            migrating.validate()?;
+        }
+        Ok(())
+    }
+
+    fn try_to_v2(&self) -> Option<v2::Entry> {
+        if self.has_unknown() {
+            return None;
+        }
+        let migrating = match &self.migrating {
+            None => None,
+            Some(m) => Some(m.try_to_v2()?),
+        };
+        Some(v2::Entry {
+            child: self.child,
+            origin: self.origin,
+            path: self.path.clone(),
+            bucket: self.bucket.clone(),
+            epoch: self.epoch,
+            migrating,
+        })
     }
 }
 
@@ -187,11 +356,12 @@ pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Er
             .with_context(|| format!("making {}", made.display()))?;
     }
     let path = dir.join(INCARNATION);
+    let storage = host_ctx.bucket_host().ratchet().storage();
     let incarnation = match read_bounded(&path, MAX_FIXED_RECORD_BYTES).await? {
         Some(incarnation) => incarnation,
         None => {
             let incarnation = node_local::sim_random_u64().unwrap_or_else(rand::random) | 1;
-            write_durably(&path, &encode_bounded(&incarnation, MAX_FIXED_RECORD_BYTES)?).await?;
+            write_durably(&path, &encode_fixed_for_storage(&incarnation, storage)?).await?;
             incarnation
         }
     };
@@ -343,7 +513,8 @@ impl Readers {
             }
         };
         if let Some(path) = &self.path {
-            write_durably(path, &encode_bounded(&next, MAX_FIXED_RECORD_BYTES)?).await?;
+            let storage = bucket.ratchet().storage();
+            write_durably(path, &encode_fixed_for_storage(&next, storage)?).await?;
         }
         self.incarnation = next;
         Ok(())
@@ -367,11 +538,18 @@ impl Host {
         self.dir.join(ACCEPTED).join(base32_id::Padded(migration).to_string())
     }
 
+    /// Active storage ratchet governing this host's ephemeral journal writes.
+    fn storage(&self) -> u32 {
+        self.host
+            .upgrade()
+            .map_or(formats::gates::CURRENT_STORAGE, |h| h.bucket_host().ratchet().storage())
+    }
+
     /// Notes, durably, that it may hold `entry`'s ephemeral cell: before its reference is written.
     pub async fn note(&self, entry: &Entry) -> Result<(), Error> {
         self.write_durably(
             &self.entry_path(entry.child),
-            &encode_bounded(entry, MAX_ENTRY_RECORD_BYTES)?,
+            &encode_entry_for_storage(entry, self.storage())?,
         )
         .await
     }
@@ -418,7 +596,7 @@ impl Host {
     pub async fn accept(&self, migration: u64, child: CellId) -> Result<(), Error> {
         self.write_durably(
             &self.accepted_path(migration),
-            &encode_bounded(&child, MAX_FIXED_RECORD_BYTES)?,
+            &encode_fixed_for_storage(&child, self.storage())?,
         )
         .await
     }
@@ -1682,18 +1860,45 @@ async fn held_at(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, E
     .await
 }
 
-/// `value` as a file of the host's ephemeral cells' directory holds it: its version's line, then
-/// its JSON.
-pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
-    let mut bytes = format!("{HEADER}{}\n", FORMAT.current).into_bytes();
-    serde_json::to_writer(&mut bytes, value)?;
-    Ok(bytes)
+/// A record stored in the ephemeral host directory that decodes according to its header version.
+pub trait Record: Sized {
+    fn decode_version(version: u32, json: &[u8]) -> Result<Self, Error>;
 }
 
-/// Like [`encode`], rejecting encoded records exceeding `max_bytes` so the writer enforces the
-/// same size bound as [`read_bounded`] (review 397 #2429, review 402 #2450).
-fn encode_bounded(value: &impl Serialize, max_bytes: u64) -> Result<Vec<u8>, Error> {
-    let bytes = encode(value)?;
+impl Record for Entry {
+    fn decode_version(version: u32, json: &[u8]) -> Result<Self, Error> {
+        match version {
+            2 => Ok(Entry::from(serde_json::from_slice::<v2::Entry>(json)?)),
+            3 => {
+                let entry: Entry = serde_json::from_slice(json)?;
+                entry.validate()?;
+                Ok(entry)
+            }
+            _ => unreachable!("FORMAT.check enforces oldest..=current"),
+        }
+    }
+}
+
+impl Record for u64 {
+    fn decode_version(_version: u32, json: &[u8]) -> Result<Self, Error> {
+        Ok(serde_json::from_slice(json)?)
+    }
+}
+
+impl Record for CellId {
+    fn decode_version(_version: u32, json: &[u8]) -> Result<Self, Error> {
+        Ok(serde_json::from_slice(json)?)
+    }
+}
+
+/// Encodes `value` prefixed with `HEADER` and explicit format `version`, enforcing `max_bytes`.
+fn encode_as_bounded(
+    value: &impl Serialize,
+    version: u32,
+    max_bytes: u64,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = format!("{HEADER}{version}\n").into_bytes();
+    serde_json::to_writer(&mut bytes, value)?;
     if bytes.len() as u64 > max_bytes {
         bail!(
             "encoded ephemeral host record of {} bytes exceeds {max_bytes} byte limit",
@@ -1703,9 +1908,44 @@ fn encode_bounded(value: &impl Serialize, max_bytes: u64) -> Result<Vec<u8>, Err
     Ok(bytes)
 }
 
-/// What the file at `path` of the host's ephemeral cells' directory holds, as [`encode_bounded`]
-/// wrote it: none if it is not there, bounded by [`MAX_ENTRY_RECORD_BYTES`].
-async fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Error> {
+/// Encodes an [`Entry`] for a bucket gated at `storage` (doc-28, board 17519): writes format 3
+/// once `storage >= STORAGE_KEEP_UNKNOWN_FIELDS`, or frozen format 2 below it (refusing entries
+/// with unknown fields with `FormatGated`).
+pub fn encode_entry_for_storage(entry: &Entry, storage: u32) -> Result<Vec<u8>, Error> {
+    entry.validate()?;
+    let version = format_for_storage(storage);
+    if version >= 3 {
+        encode_as_bounded(entry, version, MAX_ENTRY_RECORD_BYTES)
+    } else {
+        let Some(old) = entry.try_to_v2() else {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                gated: storage,
+            }
+            .into());
+        };
+        encode_as_bounded(&old, version, MAX_ENTRY_RECORD_BYTES)
+    }
+}
+
+/// Encodes a fixed-size ephemeral host record (`incarnation`, `accepted`) for a bucket gated at
+/// `storage`, enforcing [`MAX_FIXED_RECORD_BYTES`].
+pub fn encode_fixed_for_storage<T: Serialize>(value: &T, storage: u32) -> Result<Vec<u8>, Error> {
+    encode_as_bounded(value, format_for_storage(storage), MAX_FIXED_RECORD_BYTES)
+}
+
+/// `value` as a file of the host's ephemeral cells' directory holds it at [`FORMAT.current`]
+/// (test/testing helper only; production callers must use [`encode_entry_for_storage`] or
+/// [`encode_fixed_for_storage`], doc-28).
+#[cfg(any(test, feature = "testing"))]
+pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
+    encode_as_bounded(value, FORMAT.current, MAX_ENTRY_RECORD_BYTES)
+}
+
+/// What the file at `path` of the host's ephemeral cells' directory holds: none if it is not
+/// there, bounded by [`MAX_ENTRY_RECORD_BYTES`].
+async fn read<T: Record>(path: &Path) -> Result<Option<T>, Error> {
     read_bounded(path, MAX_ENTRY_RECORD_BYTES).await
 }
 
@@ -1716,10 +1956,7 @@ const MAX_HEADER_LINE_BYTES: u64 = 128;
 /// or deserializing so damaged/oversized files cannot exhaust memory at startup (review 394 #2398,
 /// review 397 #2429, review 400 #2446, review 402 #2450). Validates the bounded header line first
 /// so bad-header files within `max_bytes` fail without buffering the rest of the file.
-async fn read_bounded<T: DeserializeOwned>(
-    path: &Path,
-    max_bytes: u64,
-) -> Result<Option<T>, Error> {
+async fn read_bounded<T: Record>(path: &Path, max_bytes: u64) -> Result<Option<T>, Error> {
     let meta = match aio::symlink_metadata(path).await {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1766,7 +2003,7 @@ async fn read_bounded<T: DeserializeOwned>(
     };
     let version =
         parse_header_version(line).with_context(|| format!("reading {}", path.display()))?;
-    FORMAT.check(version).with_context(|| format!("reading {}", path.display()))?;
+    let version = FORMAT.check(version).with_context(|| format!("reading {}", path.display()))?;
     let Some(pos) = newline_pos else {
         bail!("reading {}: truncated after header", path.display());
     };
@@ -1783,7 +2020,7 @@ async fn read_bounded<T: DeserializeOwned>(
         bail!("reading {}: grew past {max_bytes} byte limit", path.display());
     }
     Ok(Some(
-        serde_json::from_slice(&buf[header_end..])
+        T::decode_version(version, &buf[header_end..])
             .with_context(|| format!("reading {}", path.display()))?,
     ))
 }
@@ -1803,18 +2040,25 @@ fn parse_header_version(found: &[u8]) -> Result<u32, Error> {
 
 /// What a file of the host's ephemeral cells' directory holds, `bytes`: failing if its first line
 /// names no version of [`FORMAT`] ([`Format`]), one this build doesn't read
-/// ([`formats::Refused`]), or if it is not whole (board 8461). Its bytes are untrusted (AGENTS.md,
-/// Trust boundaries): split once, the version's digits alone parsed.
+/// ([`formats::Refused`]), exceeds [`MAX_ENTRY_RECORD_BYTES`], or is not whole (board 8461). Its
+/// bytes are untrusted (AGENTS.md, Trust boundaries): split once, the version's digits alone
+/// parsed.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+pub fn decode<T: Record>(bytes: &[u8]) -> Result<T, Error> {
+    if bytes.len() as u64 > MAX_ENTRY_RECORD_BYTES {
+        bail!(
+            "ephemeral host record of {} bytes exceeds {MAX_ENTRY_RECORD_BYTES} byte limit",
+            bytes.len()
+        );
+    }
     let mut lines = bytes.splitn(2, |&byte| byte == b'\n');
     let found = lines.next().unwrap_or_default();
     let version = parse_header_version(found)?;
-    let json = lines.next().unwrap_or_default();
-    FORMAT.check(version)?;
-    // Version 2's types are the current ones. A later version keeps them, as they are, decodes
-    // the files of 2 into them here, and converts them to its own.
-    Ok(serde_json::from_slice(json)?)
+    let version = FORMAT.check(version)?;
+    let Some(json) = lines.next() else {
+        bail!("ephemeral host record truncated after header");
+    };
+    T::decode_version(version, json)
 }
 
 /// Whether `path` is a staged temp file written by [`write_durably`] (legacy `*.new` or
@@ -1954,6 +2198,7 @@ mod tests {
             bucket: "memory:///e".into(),
             epoch: 0,
             migrating: None,
+            unknown: serde_json::Map::new(),
         }
     }
 
@@ -1962,8 +2207,8 @@ mod tests {
     /// them (its retiring of references, and its letting go of cells handed over, which list the
     /// entries as `entries` does, failing the boot): never deleted, never
     /// none, the cell directory it names untouched. The cases: each file without the format's line
-    /// (as every build before it wrote them), of another format, of a schema this build's does
-    /// not know (a field added) and torn after the format's line.
+    /// (as every build before it wrote them), of another format, of a v2 file naming an unknown
+    /// field (v2 freezes `deny_unknown_fields`), and torn after the format's line.
     #[tokio::test]
     async fn files_of_another_format_are_refused_never_dropped() {
         let dir = tempfile::tempdir().unwrap();
@@ -1984,7 +2229,7 @@ mod tests {
         };
         let unread = |version: u32| {
             format!(
-                "reading {}: ephemeral host version {version}: this build reads version 2 alone",
+                "reading {}: ephemeral host version {version}: this build reads versions 2 to 3",
                 note.display()
             )
         };
@@ -1998,7 +2243,7 @@ mod tests {
             ),
             (format!("cladefs ephemeral host 0\n{json}"), unread(0)),
             (format!("cladefs ephemeral host 1\n{json}"), unread(1)),
-            (format!("cladefs ephemeral host 3\n{json}"), unread(3)),
+            (format!("cladefs ephemeral host 4\n{json}"), unread(4)),
             (format!("cladefs ephemeral host {}\n{json}", u32::MAX), unread(u32::MAX)),
             (
                 format!("{HEADER}2\n{schema}"),
@@ -2073,6 +2318,7 @@ mod tests {
             bucket: "gs://cladefs-golden/cells".into(),
             epoch: 5,
             migrating,
+            unknown: serde_json::Map::new(),
         }
     }
 
@@ -2080,26 +2326,63 @@ mod tests {
         const FORMAT: formats::Format = FORMAT;
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
-            let receiving = Migrating::Receiving { id: 0x51, token: u64::MAX };
-            let handed = Migrating::HandedOver { id: 0x52, peer: "10.0.0.7:7777".into() };
-            fn encoded(value: &impl Serialize) -> Vec<u8> {
-                encode(value).expect("encoding a corpus's file")
-            }
+            let receiving =
+                Migrating::Receiving { id: 0x51, token: u64::MAX, unknown: serde_json::Map::new() };
+            let handed = Migrating::HandedOver {
+                id: 0x52,
+                peer: "10.0.0.7:7777".into(),
+                unknown: serde_json::Map::new(),
+            };
+            let storage = formats::gates::CURRENT_STORAGE;
             vec![
-                ("incarnation", encoded(&0xfedc_ba98_7654_3211_u64)),
-                ("cell", encoded(&golden_entry(None))),
-                ("cell-receiving", encoded(&golden_entry(Some(receiving)))),
-                ("cell-handed-over", encoded(&golden_entry(Some(handed)))),
-                ("accepted", encoded(&CellId { tenant: 0x2f, id: 9 })),
+                (
+                    "incarnation",
+                    encode_fixed_for_storage(&0xfedc_ba98_7654_3211_u64, storage)
+                        .expect("encoding incarnation"),
+                ),
+                (
+                    "cell",
+                    encode_entry_for_storage(&golden_entry(None), storage).expect("encoding cell"),
+                ),
+                (
+                    "cell-receiving",
+                    encode_entry_for_storage(&golden_entry(Some(receiving)), storage)
+                        .expect("encoding cell-receiving"),
+                ),
+                (
+                    "cell-handed-over",
+                    encode_entry_for_storage(&golden_entry(Some(handed)), storage)
+                        .expect("encoding cell-handed-over"),
+                ),
+                (
+                    "accepted",
+                    encode_fixed_for_storage(&CellId { tenant: 0x2f, id: 9 }, storage)
+                        .expect("encoding accepted"),
+                ),
             ]
         }
 
         fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-            // Version 2's decoder, of files saying 2: its types are the current ones.
-            if version != 2 || !bytes.starts_with(format!("{HEADER}{version}\n").as_bytes()) {
+            let prefix = format!("{HEADER}{version}\n");
+            let Some(json) = bytes.strip_prefix(prefix.as_bytes()) else {
                 return Err(format!("not a file of version {version}"));
+            };
+            match version {
+                2 => match case {
+                    "incarnation" => serde_json::from_slice::<u64>(json)
+                        .map(|v| format!("{v:#?}"))
+                        .map_err(|err| format!("{err:#}")),
+                    "accepted" => serde_json::from_slice::<CellId>(json)
+                        .map(|v| format!("{v:#?}"))
+                        .map_err(|err| format!("{err:#}")),
+                    _ if case.starts_with("cell") => serde_json::from_slice::<v2::Entry>(json)
+                        .map(|v| format!("{v:#?}"))
+                        .map_err(|err| format!("{err:#}")),
+                    _ => Err(format!("no file {case}")),
+                },
+                3 => Self::read_as(case, bytes),
+                _ => Err(format!("not a file of version {version}")),
             }
-            Self::read_as(case, bytes)
         }
 
         fn read(case: &str, bytes: &[u8]) -> Result<(), String> {
@@ -2239,6 +2522,7 @@ mod tests {
             bucket: format!("memory:///{}", "a".repeat((MAX_FIXED_RECORD_BYTES as usize) + 1024)),
             epoch: 1,
             migrating: None,
+            unknown: serde_json::Map::new(),
         };
         host.note(&large_entry).await.unwrap();
         assert_eq!(host.entry(large_entry.child).await.unwrap(), Some(large_entry.clone()));
@@ -2267,6 +2551,7 @@ mod tests {
             bucket: format!("memory:///{}", "b".repeat(MAX_ENTRY_RECORD_BYTES as usize)),
             epoch: 1,
             migrating: None,
+            unknown: serde_json::Map::new(),
         };
         let note_err =
             host.note(&huge_entry).await.expect_err("oversized entry note must be rejected");
@@ -2300,8 +2585,9 @@ mod tests {
             bucket: "memory:///test".to_owned(),
             epoch: 1,
             migrating: None,
+            unknown: serde_json::Map::new(),
         };
-        let bytes = encode_bounded(&entry_b, MAX_ENTRY_RECORD_BYTES).unwrap();
+        let bytes = encode_entry_for_storage(&entry_b, formats::gates::CURRENT_STORAGE).unwrap();
         let wrong_path = host.entry_path(child_a);
         aio::write(&wrong_path, &bytes).await.unwrap();
 
@@ -2368,5 +2654,245 @@ mod tests {
             aio::exists(&neighbor).await.unwrap(),
             "unrelated *.new.<hex> file in host root must not be deleted by open_on"
         );
+    }
+
+    /// Board 17519 class test: an entry written by a simulated newer build with extra JSON fields
+    /// on `Entry`, `Migrating::Receiving`, and `Migrating::HandedOver` keeps every extra field
+    /// intact after this build reads, mutates, rewrites, and reloads it.
+    #[tokio::test]
+    async fn unknown_fields_survive_rewrite_and_handover() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = open(dir.path()).await.unwrap();
+        let child = CellId { tenant: 3, id: 17 };
+        let cell_path = dir.path().join("cell-future");
+        let newer_receiving = format!(
+            "{HEADER}3\n{{\
+                \"child\":{{\"tenant\":3,\"id\":17}},\
+                \"origin\":{{\"parent\":{{\"tenant\":3,\"id\":1}},\"at\":4,\"epoch\":1}},\
+                \"path\":{path},\
+                \"bucket\":\"memory:///e\",\
+                \"epoch\":2,\
+                \"migrating\":{{\"Receiving\":{{\"id\":81,\"token\":99,\"future_mig\":\"alpha\",\"nested\":{{\"k\":[1,2]}}}}}},\
+                \"future_top\":\"keep-me\",\
+                \"future_count\":42\
+            }}",
+            path = serde_json::to_string(&cell_path).unwrap(),
+        );
+        let note_path = host.entry_path(child);
+        aio::write(&note_path, newer_receiving.as_bytes()).await.unwrap();
+
+        let loaded = host.entry(child).await.unwrap().expect("v3 entry loads");
+        assert_eq!(loaded.unknown.get("future_top"), Some(&serde_json::json!("keep-me")));
+        assert_eq!(loaded.unknown.get("future_count"), Some(&serde_json::json!(42)));
+        match &loaded.migrating {
+            Some(Migrating::Receiving { id: 81, token: 99, unknown }) => {
+                assert_eq!(unknown.get("future_mig"), Some(&serde_json::json!("alpha")));
+                assert_eq!(unknown.get("nested"), Some(&serde_json::json!({"k": [1, 2]})));
+            }
+            other => panic!("unexpected migrating: {other:?}"),
+        }
+
+        // Rewrite in place (e.g. prepare retry keeping the same Receiving state) and reload.
+        host.note(&loaded).await.unwrap();
+        let reloaded = host.entry(child).await.unwrap().expect("rewritten entry loads");
+        assert_eq!(reloaded, loaded);
+
+        // Transition to HandedOver with a future field on HandedOver too, preserving top-level unknown.
+        let mut handed_unknown = serde_json::Map::new();
+        handed_unknown.insert("handoff_tag".to_owned(), serde_json::json!("v-next"));
+        let handed = Entry {
+            migrating: Some(Migrating::HandedOver {
+                id: 81,
+                peer: "10.0.0.2:7777".to_owned(),
+                unknown: handed_unknown.clone(),
+            }),
+            ..reloaded
+        };
+        host.note(&handed).await.unwrap();
+        let after_handover = host.entry(child).await.unwrap().expect("handed-over entry loads");
+        assert_eq!(after_handover.unknown, loaded.unknown);
+        match &after_handover.migrating {
+            Some(Migrating::HandedOver { id: 81, peer, unknown }) => {
+                assert_eq!(peer, "10.0.0.2:7777");
+                assert_eq!(unknown, &handed_unknown);
+            }
+            other => panic!("unexpected migrating after handover: {other:?}"),
+        }
+
+        // Clear migrating (like `take_accepted`) and verify top-level unknown still survives.
+        let mut taken = after_handover;
+        taken.migrating = None;
+        host.note(&taken).await.unwrap();
+        let after_take = host.entry(child).await.unwrap().expect("taken entry loads");
+        assert_eq!(after_take.unknown, loaded.unknown);
+        assert_eq!(after_take.migrating, None);
+    }
+
+    /// Board 17519 ratchet & rollback test: storage <= 9 writes frozen v2 (readable by v2
+    /// decoders and refusing unknown fields with `FormatGated`), while storage >= 10 writes v3.
+    #[test]
+    fn v2_golden_converts_and_storage_gate_controls_v3_writes() {
+        for (name, bytes) in formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 2) {
+            if name.starts_with("cell") {
+                let decoded = decode::<Entry>(&bytes).unwrap();
+                assert!(!decoded.has_unknown(), "{name}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = entry(dir.path(), CellId { tenant: 1, id: 2 });
+        // Pre-ratchet (storage=1) and storage=9 both emit v2 readable by frozen `v2::Entry`.
+        for gated in [1u32, 9u32] {
+            let raw = encode_entry_for_storage(&plain, gated).unwrap();
+            let json = raw.strip_prefix(b"cladefs ephemeral host 2\n").expect("must write v2");
+            let v2_decoded: v2::Entry = serde_json::from_slice(json).unwrap();
+            assert_eq!(Entry::from(v2_decoded), plain);
+        }
+
+        // Non-empty unknown fields on Entry or Migrating are refused below storage 10.
+        let mut with_unknown = plain.clone();
+        with_unknown.unknown.insert("extra".to_owned(), serde_json::json!(true));
+        for gated in [1u32, 9u32] {
+            let err = encode_entry_for_storage(&with_unknown, gated).unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<bucket_cell::Error>(),
+                    Some(bucket_cell::Error::FormatGated {
+                        family: "storage",
+                        needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                        gated: g,
+                    }) if *g == gated
+                ),
+                "unexpected error for storage={gated}: {err:#}"
+            );
+        }
+
+        // Storage 10 writes v3 and roundtrips unknown fields cleanly.
+        let v3_bytes = encode_entry_for_storage(
+            &with_unknown,
+            bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+        )
+        .unwrap();
+        assert!(v3_bytes.starts_with(b"cladefs ephemeral host 3\n"));
+        assert_eq!(decode::<Entry>(&v3_bytes).unwrap(), with_unknown);
+    }
+
+    /// Board 17519 crash recovery mid-upgrade: a host booted at storage 9 writes v2 files,
+    /// crashes/restarts after the bucket ratchets to storage 10, reads its v2 files, rewrites
+    /// them as v3, and survives another restart cleanly.
+    #[tokio::test]
+    async fn crash_recovery_mid_upgrade_from_v2_to_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = CellId { tenant: 2, id: 5 };
+
+        // Boot at storage 9 (pre-upgrade).
+        let host_v9 = crate::Host::new();
+        host_v9
+            .bucket_host()
+            .ratchet()
+            .load(formats::Gates { storage: 9, removed_fxfs: 66 })
+            .unwrap();
+        let eph_v9 = open_on(&host_v9, dir.path()).await.unwrap();
+        let mut e = entry(dir.path(), child);
+        e.migrating =
+            Some(Migrating::Receiving { id: 7, token: 9, unknown: serde_json::Map::new() });
+        eph_v9.note(&e).await.unwrap();
+        eph_v9.accept(7, child).await.unwrap();
+        let raw_v2 = aio::read(eph_v9.entry_path(child)).await.unwrap();
+        assert!(raw_v2.starts_with(b"cladefs ephemeral host 2\n"));
+        drop(eph_v9);
+
+        // Crash & reboot at storage 10 (upgraded).
+        let host_v10 = crate::Host::new();
+        host_v10.bucket_host().ratchet().load(formats::Gates::current()).unwrap();
+        let eph_v10 = open_on(&host_v10, dir.path()).await.unwrap();
+        assert_eq!(eph_v10.entry(child).await.unwrap(), Some(e.clone()));
+        assert_eq!(eph_v10.accepted_cell(7).await.unwrap(), Some(child));
+
+        // Rewrite in v3 with a future field and restart again.
+        let mut upgraded = e;
+        upgraded.migrating = None;
+        upgraded.unknown.insert("post_upgrade".to_owned(), serde_json::json!(1));
+        eph_v10.note(&upgraded).await.unwrap();
+        let raw_v3 = aio::read(eph_v10.entry_path(child)).await.unwrap();
+        assert!(raw_v3.starts_with(b"cladefs ephemeral host 3\n"));
+        drop(eph_v10);
+
+        let eph_reboot = open_on(&host_v10, dir.path()).await.unwrap();
+        assert_eq!(eph_reboot.entry(child).await.unwrap(), Some(upgraded));
+    }
+
+    /// Board 17519 trust-boundary & edge tests: colliding unknown keys, 0/1/many unknown fields,
+    /// exact size limit boundaries (`MAX_ENTRY_RECORD_BYTES - 1`, `MAX_ENTRY_RECORD_BYTES`,
+    /// `MAX_ENTRY_RECORD_BYTES + 1`), and corrupt inputs.
+    #[test]
+    fn decode_and_encode_refuse_illegal_combinations_and_handle_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = entry(dir.path(), CellId { tenant: 4, id: 8 });
+
+        // Colliding keys in Entry::unknown are refused.
+        for key in ENTRY_KNOWN_FIELDS {
+            let mut bad = base.clone();
+            bad.unknown.insert(key.to_owned(), serde_json::json!(1));
+            assert!(
+                encode_entry_for_storage(&bad, formats::gates::CURRENT_STORAGE).is_err(),
+                "known key {key} in Entry::unknown must be refused"
+            );
+        }
+        // Colliding keys in Migrating::Receiving::unknown and HandedOver::unknown are refused.
+        for key in RECEIVING_KNOWN_FIELDS {
+            let mut unknown = serde_json::Map::new();
+            unknown.insert(key.to_owned(), serde_json::json!(1));
+            let mut bad = base.clone();
+            bad.migrating = Some(Migrating::Receiving { id: 1, token: 2, unknown });
+            assert!(encode_entry_for_storage(&bad, formats::gates::CURRENT_STORAGE).is_err());
+        }
+        for key in HANDED_OVER_KNOWN_FIELDS {
+            let mut unknown = serde_json::Map::new();
+            unknown.insert(key.to_owned(), serde_json::json!(1));
+            let mut bad = base.clone();
+            bad.migrating = Some(Migrating::HandedOver { id: 1, peer: "p".into(), unknown });
+            assert!(encode_entry_for_storage(&bad, formats::gates::CURRENT_STORAGE).is_err());
+        }
+
+        // 0, 1, and 64 unknown fields roundtrip cleanly.
+        for count in [0usize, 1, 64] {
+            let mut e = base.clone();
+            for i in 0..count {
+                e.unknown.insert(format!("k{i}"), serde_json::json!(i));
+            }
+            let raw = encode_entry_for_storage(&e, formats::gates::CURRENT_STORAGE).unwrap();
+            assert_eq!(decode::<Entry>(&raw).unwrap(), e);
+        }
+
+        // Exact size limit boundary: MAX - 1, MAX, MAX + 1.
+        let mut probe = base.clone();
+        probe.unknown.insert("pad".to_owned(), serde_json::json!(""));
+        let overhead =
+            encode_entry_for_storage(&probe, formats::gates::CURRENT_STORAGE).unwrap().len();
+        for target in [
+            (MAX_ENTRY_RECORD_BYTES as usize) - 1,
+            MAX_ENTRY_RECORD_BYTES as usize,
+            (MAX_ENTRY_RECORD_BYTES as usize) + 1,
+        ] {
+            let mut e = base.clone();
+            e.unknown.insert("pad".to_owned(), serde_json::json!("x".repeat(target - overhead)));
+            let encoded = encode_entry_for_storage(&e, formats::gates::CURRENT_STORAGE);
+            if target <= MAX_ENTRY_RECORD_BYTES as usize {
+                let raw = encoded.expect("within MAX_ENTRY_RECORD_BYTES");
+                assert_eq!(raw.len(), target);
+                assert_eq!(decode::<Entry>(&raw).unwrap(), e);
+            } else {
+                assert!(encoded.is_err(), "past MAX_ENTRY_RECORD_BYTES must fail encode");
+                // Also verify decode rejects MAX + 1 directly.
+                let mut raw = format!("{HEADER}3\n").into_bytes();
+                serde_json::to_writer(&mut raw, &e).unwrap();
+                assert_eq!(raw.len(), target);
+                assert!(
+                    decode::<Entry>(&raw).is_err(),
+                    "past MAX_ENTRY_RECORD_BYTES must fail decode"
+                );
+            }
+        }
     }
 }

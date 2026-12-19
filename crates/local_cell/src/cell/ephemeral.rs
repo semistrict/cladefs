@@ -32,11 +32,12 @@
 
 use super::*;
 use crate::framed::Framed;
-use crate::layout::{LOCAL_CHECKPOINT, OPEN_SEGMENTS};
+use crate::layout::{LOCAL_CHECKPOINT, OPEN_SEGMENTS, PROTO_VERSION};
 use crate::raw::{RawEncryption, RawFile};
 use extent_frame::Keys as _;
 use extent_frame::spent::Spent;
 use formats::TypeFingerprint;
+use formats::proto::{Reader, UnknownFields, Writer};
 use serde::{Deserialize, Serialize};
 
 /// cladefs: marker file written in an ephemeral cell's directory while its local files are being
@@ -94,10 +95,54 @@ mod v18 {
     }
 }
 
-/// The non-extent state stored in `TableFooter::rest` of a [`LocalCheckpoint`] (cell-directory v19):
-/// `parent` is `None` for a standalone host-local ephemeral cell (such as an ephemeral memory cell)
-/// with no parent version in a bucket.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+/// Frozen cell-directory v19..=v21 bincode layout of `TableFooter::rest` in a [`LocalCheckpoint`]
+/// (doc-28, board 17517), kept verbatim so versions 19..=21 stay readable and their frozen
+/// [`TypeFingerprint`]s / `.txt` golden snapshots never change.
+mod v21 {
+    use super::{ExtentId, Parent, Spent};
+    use formats::TypeFingerprint;
+    use formats::proto::UnknownFields;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(super) struct Rest {
+        pub(super) parent: Option<Parent>,
+        pub(super) freed: Vec<ExtentId>,
+        pub(super) root: Option<Vec<u8>>,
+        pub(super) next_sequence: u64,
+        pub(super) last_commit: Option<u64>,
+        pub(super) spent: Spent,
+        pub(super) capacity: Option<u64>,
+        pub(super) punch: Vec<(u64, u64, u64)>,
+        pub(super) through: Option<u64>,
+        pub(super) keys: Vec<u8>,
+    }
+
+    impl From<Rest> for super::Rest {
+        fn from(v: Rest) -> Self {
+            Self {
+                parent: v.parent,
+                freed: v.freed,
+                root: v.root,
+                next_sequence: v.next_sequence,
+                last_commit: v.last_commit,
+                spent: v.spent,
+                capacity: v.capacity,
+                punch: v.punch,
+                through: v.through,
+                keys: v.keys,
+                parent_unknown: UnknownFields::new(),
+                unknown: UnknownFields::new(),
+            }
+        }
+    }
+}
+
+/// The non-extent state stored in `TableFooter::rest` of a [`LocalCheckpoint`] (cell-directory
+/// v19..=v21 bincode, v22+ Protobuf preserving unknown fields, board 17517): `parent` is `None`
+/// for a standalone host-local ephemeral cell (such as an ephemeral memory cell) with no parent
+/// version in a bucket.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Rest {
     parent: Option<Parent>,
     freed: Vec<ExtentId>,
@@ -109,6 +154,11 @@ struct Rest {
     punch: Vec<(u64, u64, u64)>,
     through: Option<u64>,
     keys: Vec<u8>,
+    /// Unknown Protobuf fields inside `Parent` (tag 1), preserved verbatim across rewrites
+    /// (review 1474 #6320).
+    parent_unknown: UnknownFields,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim across rewrites (board 17517).
+    unknown: UnknownFields,
 }
 
 impl From<v18::Rest> for Rest {
@@ -124,17 +174,344 @@ impl From<v18::Rest> for Rest {
             punch: v18.punch,
             through: v18.through,
             keys: v18.keys,
+            parent_unknown: UnknownFields::new(),
+            unknown: UnknownFields::new(),
         }
     }
 }
 
-/// Decodes a versioned [`Rest`] from `bytes` (cell-directory v18..=v20).
+impl Rest {
+    const PROTO_KNOWN_TAGS: &'static [u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    const PARENT_KNOWN_TAGS: &'static [u32] = &[1, 2, 3, 4, 5];
+
+    fn encode_as(&self, dir_format: u32) -> Result<Vec<u8>, Error> {
+        if dir_format >= PROTO_VERSION {
+            const MAX_FREED: usize =
+                (crate::MAX_LOCAL_CHECKPOINT_BYTES as usize) / std::mem::size_of::<ExtentId>();
+            const MAX_SPENT_RUNS: usize =
+                (crate::MAX_LOCAL_CHECKPOINT_BYTES as usize) / std::mem::size_of::<(u64, u64)>();
+            const MAX_PUNCH_RUNS: usize = (crate::MAX_LOCAL_CHECKPOINT_BYTES as usize)
+                / std::mem::size_of::<(u64, u64, u64)>();
+            ensure!(
+                self.freed.len() <= MAX_FREED,
+                "local checkpoint rest freed exceeds {MAX_FREED}"
+            );
+            ensure!(
+                self.spent.runs().count() <= MAX_SPENT_RUNS,
+                "local checkpoint rest spent runs exceeds {MAX_SPENT_RUNS}"
+            );
+            ensure!(
+                self.punch.len() <= MAX_PUNCH_RUNS,
+                "local checkpoint rest punch runs exceeds {MAX_PUNCH_RUNS}"
+            );
+            self.unknown
+                .validate(Self::PROTO_KNOWN_TAGS)
+                .map_err(|err| anyhow::anyhow!("local checkpoint rest unknown fields: {err}"))?;
+            self.parent_unknown
+                .validate(Self::PARENT_KNOWN_TAGS)
+                .map_err(|err| anyhow::anyhow!("local checkpoint parent unknown fields: {err}"))?;
+            let mut w = Writer::new();
+            if let Some(parent) = self.parent {
+                w.write_message(1, |p| {
+                    p.write_uint64(1, parent.cell.tenant);
+                    p.write_uint64(2, parent.cell.id);
+                    p.write_uint64(3, parent.version);
+                    p.write_uint64(4, parent.at);
+                    p.write_uint64(5, parent.epoch);
+                    p.write_unknown(&self.parent_unknown);
+                });
+            }
+            for &ext in &self.freed {
+                w.write_message(2, |e| {
+                    e.write_uint64(1, ext.cell);
+                    e.write_uint64(2, ext.sequence);
+                });
+            }
+            w.write_opt_bytes(3, self.root.as_deref());
+            w.write_uint64(4, self.next_sequence);
+            w.write_opt_uint64(5, self.last_commit);
+            for (start, end) in self.spent.runs() {
+                w.write_message(6, |s| {
+                    s.write_uint64(1, start);
+                    s.write_uint64(2, end);
+                });
+            }
+            w.write_opt_uint64(7, self.capacity);
+            for &(seg, offset, len) in &self.punch {
+                w.write_message(8, |p| {
+                    p.write_uint64(1, seg);
+                    p.write_uint64(2, offset);
+                    p.write_uint64(3, len);
+                });
+            }
+            w.write_opt_uint64(9, self.through);
+            w.write_bytes(10, &self.keys);
+            w.write_unknown(&self.unknown);
+            let mut out = Vec::with_capacity(4 + w.len());
+            out.extend_from_slice(&dir_format.to_le_bytes());
+            out.extend_from_slice(w.as_bytes());
+            Ok(out)
+        } else {
+            if !self.unknown.is_empty() || !self.parent_unknown.is_empty() {
+                return Err(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: formats::gates::OLDEST_STORAGE,
+                }
+                .into());
+            }
+            let legacy = v21::Rest {
+                parent: self.parent,
+                freed: self.freed.clone(),
+                root: self.root.clone(),
+                next_sequence: self.next_sequence,
+                last_commit: self.last_commit,
+                spent: self.spent.clone(),
+                capacity: self.capacity,
+                punch: self.punch.clone(),
+                through: self.through,
+                keys: self.keys.clone(),
+            };
+            Ok(crate::layout::versioned_as(&legacy, dir_format))
+        }
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn decode_proto(bytes: &[u8]) -> Result<Self, Error> {
+        // Bound collection allocations so repeated 2-byte empty submessages cannot amplify a 64 MiB
+        // payload into hundreds of MiB of heap tuples (review 1474 #6321).
+        const MAX_FREED: usize =
+            (crate::MAX_LOCAL_CHECKPOINT_BYTES as usize) / std::mem::size_of::<ExtentId>();
+        const MAX_SPENT_RUNS: usize =
+            (crate::MAX_LOCAL_CHECKPOINT_BYTES as usize) / std::mem::size_of::<(u64, u64)>();
+        const MAX_PUNCH_RUNS: usize =
+            (crate::MAX_LOCAL_CHECKPOINT_BYTES as usize) / std::mem::size_of::<(u64, u64, u64)>();
+        ensure!(
+            bytes.len() as u64 <= crate::MAX_LOCAL_CHECKPOINT_BYTES,
+            "local checkpoint rest {} bytes exceeds limit {}",
+            bytes.len(),
+            crate::MAX_LOCAL_CHECKPOINT_BYTES
+        );
+        let mut r = Reader::new(bytes);
+        let mut parent = None;
+        let mut parent_unknown = UnknownFields::new();
+        let mut freed = Vec::new();
+        let mut root = None;
+        let mut next_sequence = 0u64;
+        let mut last_commit = None;
+        let mut spent = Spent::default();
+        let mut spent_runs: usize = 0;
+        let mut capacity = None;
+        let mut punch = Vec::new();
+        let mut through = None;
+        let mut keys = Vec::new();
+        let mut unknown = UnknownFields::new();
+        while let Some(f) =
+            r.next_field().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?
+        {
+            match f.tag {
+                1 => {
+                    parent_unknown = UnknownFields::new();
+                    let mut pr = Reader::new(
+                        f.bytes().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?,
+                    );
+                    let mut tenant = 0u64;
+                    let mut id = 0u64;
+                    let mut version = 0u64;
+                    let mut at = 0u64;
+                    let mut epoch = 0u64;
+                    while let Some(pf) = pr
+                        .next_field()
+                        .map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?
+                    {
+                        match pf.tag {
+                            1 => {
+                                tenant = pf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            2 => {
+                                id = pf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            3 => {
+                                version = pf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            4 => {
+                                at = pf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            5 => {
+                                epoch = pf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            _ => parent_unknown.push_raw_field(pf.raw),
+                        }
+                    }
+                    parent = Some(Parent { cell: CellId { tenant, id }, version, at, epoch });
+                }
+                2 => {
+                    ensure!(
+                        freed.len() < MAX_FREED,
+                        "local checkpoint rest exceeds freed extent limit {MAX_FREED}"
+                    );
+                    let mut er = Reader::new(
+                        f.bytes().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?,
+                    );
+                    let mut cell = 0u64;
+                    let mut sequence = 0u64;
+                    while let Some(ef) = er
+                        .next_field()
+                        .map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?
+                    {
+                        match ef.tag {
+                            1 => {
+                                cell = ef.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            2 => {
+                                sequence = ef.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    freed.push(ExtentId::new(cell, sequence));
+                }
+                3 => {
+                    root = Some(
+                        f.bytes()
+                            .map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?
+                            .to_vec(),
+                    );
+                }
+                4 => {
+                    next_sequence =
+                        f.u64().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?;
+                }
+                5 => {
+                    last_commit = Some(
+                        f.u64().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?,
+                    );
+                }
+                6 => {
+                    ensure!(
+                        spent_runs < MAX_SPENT_RUNS,
+                        "local checkpoint rest exceeds spent run limit {MAX_SPENT_RUNS}"
+                    );
+                    spent_runs = spent_runs.saturating_add(1);
+                    let mut sr = Reader::new(
+                        f.bytes().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?,
+                    );
+                    let mut start = 0u64;
+                    let mut end = 0u64;
+                    while let Some(sf) = sr
+                        .next_field()
+                        .map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?
+                    {
+                        match sf.tag {
+                            1 => {
+                                start = sf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            2 => {
+                                end = sf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    spent.insert_run(start, end);
+                }
+                7 => {
+                    capacity = Some(
+                        f.u64().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?,
+                    );
+                }
+                8 => {
+                    ensure!(
+                        punch.len() < MAX_PUNCH_RUNS,
+                        "local checkpoint rest exceeds punch run limit {MAX_PUNCH_RUNS}"
+                    );
+                    let mut pr = Reader::new(
+                        f.bytes().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?,
+                    );
+                    let mut seg = 0u64;
+                    let mut offset = 0u64;
+                    let mut len = 0u64;
+                    while let Some(pf) = pr
+                        .next_field()
+                        .map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?
+                    {
+                        match pf.tag {
+                            1 => {
+                                seg = pf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            2 => {
+                                offset = pf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            3 => {
+                                len = pf.u64().map_err(|err| {
+                                    anyhow::anyhow!("local checkpoint rest: {err}")
+                                })?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    punch.push((seg, offset, len));
+                }
+                9 => {
+                    through = Some(
+                        f.u64().map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?,
+                    );
+                }
+                10 => {
+                    keys = f
+                        .bytes()
+                        .map_err(|err| anyhow::anyhow!("local checkpoint rest: {err}"))?
+                        .to_vec();
+                }
+                _ => unknown.push_raw_field(f.raw),
+            }
+        }
+        Ok(Self {
+            parent,
+            freed,
+            root,
+            next_sequence,
+            last_commit,
+            spent,
+            capacity,
+            punch,
+            through,
+            keys,
+            parent_unknown,
+            unknown,
+        })
+    }
+}
+
+/// Decodes a versioned [`Rest`] from `bytes` (cell-directory v18..=v22).
 fn decode_rest(bytes: &[u8]) -> Result<Rest, Error> {
     use bincode::Options as _;
     let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
     crate::layout::read_versioned_with(bytes, |version, payload| match version {
         18 => Ok(Rest::from(options.deserialize::<v18::Rest>(payload)?)),
-        19.. => Ok(options.deserialize::<Rest>(payload)?),
+        19..=21 => Ok(Rest::from(options.deserialize::<v21::Rest>(payload)?)),
+        22.. => Rest::decode_proto(payload),
         _ => unreachable!("FORMAT.check admitted unknown cell directory version {version}"),
     })
 }
@@ -163,12 +540,14 @@ pub(crate) fn golden_rest() -> Vec<u8> {
         punch: vec![(1, 4096, 8192)],
         through: Some(5),
         keys: crate::upload::golden_keys(),
+        parent_unknown: UnknownFields::new(),
+        unknown: UnknownFields::new(),
     };
-    crate::layout::versioned(&rest)
+    rest.encode_as(crate::layout::FORMAT.current).expect("golden rest encodes")
 }
 
 /// cladefs: the corpus's local checkpoint's rest for a standalone (parentless) ephemeral cell
-/// (cell-directory v19).
+/// (cell-directory v19+).
 #[cfg(test)]
 pub(crate) fn golden_rest_root() -> Vec<u8> {
     let rest = Rest {
@@ -182,8 +561,10 @@ pub(crate) fn golden_rest_root() -> Vec<u8> {
         punch: Vec::new(),
         through: Some(1),
         keys: crate::upload::golden_keys(),
+        parent_unknown: UnknownFields::new(),
+        unknown: UnknownFields::new(),
     };
-    crate::layout::versioned(&rest)
+    rest.encode_as(crate::layout::FORMAT.current).expect("golden rest root encodes")
 }
 
 /// cladefs: a local checkpoint's rest, `bytes`, decoded as the version `version` wrote it, as its
@@ -196,7 +577,8 @@ pub(crate) fn rest_written(version: u32, bytes: &[u8]) -> Result<String, Error> 
         ensure!(found == version, "expected version {version}, found {found}");
         match version {
             18 => Ok(format!("{:#?}", options.deserialize::<v18::Rest>(payload)?)),
-            19 | 20 | 21 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
+            19 | 20 | 21 => Ok(format!("{:#?}", options.deserialize::<v21::Rest>(payload)?)),
+            22 => Ok(format!("{:#?}", Rest::decode_proto(payload)?)),
             _ => bail!("no local checkpoint rest decoder for version {version}"),
         }
     })
@@ -213,7 +595,8 @@ pub(crate) fn rest_read(bytes: &[u8]) -> Result<(), Error> {
 pub(crate) fn rest_fingerprint(version: u32) -> Option<String> {
     match version {
         18 => Some(<v18::Rest as TypeFingerprint>::fingerprint()),
-        19 | 20 | 21 => Some(<Rest as TypeFingerprint>::fingerprint()),
+        19 | 20 | 21 => Some(<v21::Rest as TypeFingerprint>::fingerprint()),
+        // v22+ uses self-describing Protobuf wire encoding, not bincode.
         _ => None,
     }
 }
@@ -238,9 +621,60 @@ pub struct LocalCheckpoint {
     through: Option<u64>,
     /// Its keys, as its caller keeps them, wrapped.
     keys: Vec<u8>,
+    /// Unknown Protobuf fields from a newer build's local checkpoint rest, kept verbatim across
+    /// every checkpoint rewrite (board 17517).
+    unknown: UnknownFields,
+    /// Unknown Protobuf fields inside `Parent` (review 1474 #6320).
+    parent_unknown: UnknownFields,
+    /// Unknown Protobuf fields from the enclosing `TableFooter` (review 1474 #6320).
+    footer_unknown: UnknownFields,
 }
 
 impl LocalCheckpoint {
+    /// Unknown Protobuf fields preserved from a newer build's local checkpoint rest.
+    pub fn unknown(&self) -> &UnknownFields {
+        &self.unknown
+    }
+
+    /// Unknown Protobuf fields preserved from a newer build's `Parent` submessage.
+    #[cfg(test)]
+    pub(crate) fn parent_unknown(&self) -> &UnknownFields {
+        &self.parent_unknown
+    }
+
+    /// Unknown Protobuf fields preserved from a newer build's enclosing `TableFooter`.
+    #[cfg(test)]
+    pub(crate) fn footer_unknown(&self) -> &UnknownFields {
+        &self.footer_unknown
+    }
+
+    /// Attaches unknown Protobuf fields to this local checkpoint (test helper for simulating a
+    /// newer build).
+    #[cfg(test)]
+    pub(crate) fn with_unknown(mut self, unknown: UnknownFields) -> Self {
+        self.unknown = unknown;
+        self
+    }
+
+    /// Attaches unknown `TableFooter` Protobuf fields (test helper for simulating a newer build).
+    #[cfg(test)]
+    pub(crate) fn with_footer_unknown(mut self, footer_unknown: UnknownFields) -> Self {
+        self.footer_unknown = footer_unknown;
+        self
+    }
+
+    /// Attaches unknown `Parent` Protobuf fields (test helper for simulating a newer build).
+    #[cfg(test)]
+    pub(crate) fn with_parent_unknown(mut self, parent_unknown: UnknownFields) -> Self {
+        self.parent_unknown = parent_unknown;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_bytes(&self) -> Option<&[u8]> {
+        self.root.as_deref()
+    }
+
     /// The local checkpoint of a new ephemeral cell, forked from `parent`, whose state at the
     /// version, as its child's, is `state`, its extents its parent's
     /// (`bucket_cell::State::inheriting` makes such); `keys` its keys, wrapped, as its caller keeps
@@ -259,6 +693,9 @@ impl LocalCheckpoint {
             punch: Vec::new(),
             through: None,
             keys,
+            unknown: UnknownFields::new(),
+            parent_unknown: UnknownFields::new(),
+            footer_unknown: UnknownFields::new(),
         }
     }
 
@@ -277,6 +714,9 @@ impl LocalCheckpoint {
             punch: Vec::new(),
             through: None,
             keys,
+            unknown: UnknownFields::new(),
+            parent_unknown: UnknownFields::new(),
+            footer_unknown: UnknownFields::new(),
         }
     }
 
@@ -309,22 +749,33 @@ impl LocalCheckpoint {
             punch: self.punch.clone(),
             through: self.through,
             keys: self.keys.clone(),
+            parent_unknown: self.parent_unknown.clone(),
+            unknown: self.unknown.clone(),
         };
-        let rest_bytes = crate::layout::versioned_as(&rest, dir_format);
+        let rest_bytes = rest.encode_as(dir_format)?;
         ensure!(
             rest_bytes.len() as u64 <= crate::MAX_LOCAL_CHECKPOINT_BYTES,
             "local checkpoint state size {} exceeds limit {}",
             rest_bytes.len(),
             crate::MAX_LOCAL_CHECKPOINT_BYTES
         );
+        if bucket_format < extent_frame::table::PROTO_VERSION && !self.footer_unknown.is_empty() {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                gated: formats::gates::OLDEST_STORAGE,
+            }
+            .into());
+        }
         let entries = own.iter().map(|(id, at)| (*id, &*at.key, at.offset, at.len));
         // Its rest says the cell directory's version (doc-28): the table around it is the bucket
         // layout's checkpoints', tagged with the bucket's storage-gated format (board 15048,
         // review 241 finding 1241), and its frame the extent frames'.
-        let encoded = extent_frame::table::try_encode(
+        let encoded = extent_frame::table::try_encode_with_unknown(
             entries,
             rest_bytes,
             &[],
+            &self.footer_unknown,
             encrypting.as_key(),
             bucket_format,
         )
@@ -354,6 +805,8 @@ impl LocalCheckpoint {
             punch,
             through,
             keys,
+            parent_unknown,
+            unknown,
         } = decode_rest(&footer.rest)
             .context("decoding an ephemeral cell's local checkpoint state")?;
         let own = entries
@@ -374,6 +827,9 @@ impl LocalCheckpoint {
             punch,
             through,
             keys,
+            unknown,
+            parent_unknown,
+            footer_unknown: footer.unknown,
         })
     }
 
@@ -613,6 +1069,12 @@ pub(crate) struct Ephemeral {
     /// Reaped segment numbers whose `dir.remove` failed transiently and must be retried on later
     /// checkpoints (review 460 #2926).
     pending_unlinks: std::collections::BTreeSet<u64>,
+    /// Unknown Protobuf fields preserved from the loaded local checkpoint rest (board 17517).
+    unknown: UnknownFields,
+    /// Unknown Protobuf fields preserved from the loaded `Parent` submessage (review 1474 #6320).
+    parent_unknown: UnknownFields,
+    /// Unknown Protobuf fields preserved from the enclosing `TableFooter` (review 1474 #6320).
+    footer_unknown: UnknownFields,
 }
 
 impl Ephemeral {
@@ -641,6 +1103,9 @@ impl Ephemeral {
             keys: checkpoint.keys.clone(),
             unpunched,
             pending_unlinks,
+            unknown: checkpoint.unknown.clone(),
+            parent_unknown: checkpoint.parent_unknown.clone(),
+            footer_unknown: checkpoint.footer_unknown.clone(),
         }
     }
 
@@ -659,6 +1124,9 @@ impl Ephemeral {
             punch,
             through: self.through,
             keys: self.keys.clone(),
+            unknown: self.unknown.clone(),
+            parent_unknown: self.parent_unknown.clone(),
+            footer_unknown: self.footer_unknown.clone(),
         }
     }
 }

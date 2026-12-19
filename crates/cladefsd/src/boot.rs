@@ -1141,7 +1141,7 @@ async fn load_home_bucket_metadata(daemon: &Arc<Daemon>) -> anyhow::Result<HomeM
             identity.id
         )
     })?;
-    bucket_cell::identity::verified(entry, Some(identity)).map_err(|err| {
+    bucket_cell::identity::verified(entry, Some(identity.clone())).map_err(|err| {
         anyhow::anyhow!(
             "home bucket {} identity does not match its registry entry: {err}",
             identity.number
@@ -1510,7 +1510,7 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
         let Some(entry) = registry.bucket(identity.number) else {
             return;
         };
-        if bucket_cell::identity::verified(entry, Some(identity)).is_err() {
+        if bucket_cell::identity::verified(entry, Some(identity.clone())).is_err() {
             return;
         }
         let Ok((home_bucket, effective_gates)) = cladefs_core::host_cell::install_home_bucket_on(

@@ -106,8 +106,8 @@ pub(crate) fn formats_for_host(host: &cladefs_core::Host) -> proto::Formats {
 fn formats_for_ratchet(ratchet: &formats::Ratchet) -> proto::Formats {
     let storage = ratchet.storage();
     let mut versions = proto::Formats {
-        cell_directory: local_cell::FORMAT.current,
-        cell_records: cladefs_core::cell_dir::FORMAT.current,
+        cell_directory: local_cell::format_for_storage(storage),
+        cell_records: cladefs_core::cell_dir::format_for_storage(storage),
         extent_frame: extent_frame::FORMAT.current,
         bucket_layout: bucket_cell::layout::format_for_storage(storage),
         cell_directory_oldest: local_cell::FORMAT.oldest,

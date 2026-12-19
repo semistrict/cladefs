@@ -400,7 +400,11 @@ impl<D: Dir> LocalCell<D> {
         let spanned = commits.iter().flat_map(|pending| &pending.records);
         for (segment, _, contents) in spanned {
             let record = match runs {
-                Runs::Synced => LogRecord { contents: contents.clone(), runs: Runs::Synced },
+                Runs::Synced => LogRecord {
+                    contents: contents.clone(),
+                    runs: Runs::Synced,
+                    unknown: formats::proto::UnknownFields::new(),
+                },
                 Runs::Checked(_) | Runs::Held(_) => {
                     let file = match &raw {
                         Some((at, file)) if at == segment => file.clone(),

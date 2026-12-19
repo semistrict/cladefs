@@ -2669,7 +2669,12 @@ async fn boot_recovers_abandoned_migration_staging() {
                 path: target,
                 bucket: "memory:///cells".into(),
                 epoch: 1,
-                migrating: Some(cladefs::ephemeral_host::Migrating::Receiving { id: 19, token: 1 }),
+                migrating: Some(cladefs::ephemeral_host::Migrating::Receiving {
+                    id: 19,
+                    token: 1,
+                    unknown: serde_json::Map::new(),
+                }),
+                unknown: serde_json::Map::new(),
             };
             journal.note(&entry).await.unwrap();
             journal.accept(19, entry.child).await.unwrap();
@@ -2713,7 +2718,8 @@ async fn refused_migration_retries_the_removal_barrier() {
         path: PathBuf::from("/cells/child"),
         bucket: "memory:///migration".into(),
         epoch: 1,
-        migrating: Some(Migrating::Receiving { id: 1, token: 1 }),
+        migrating: Some(Migrating::Receiving { id: 1, token: 1, unknown: serde_json::Map::new() }),
+        unknown: serde_json::Map::new(),
     };
     journal.note(&entry).await.unwrap();
     aio::create_dir_all_durably(&entry.path).await.unwrap();

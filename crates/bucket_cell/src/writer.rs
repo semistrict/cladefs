@@ -383,6 +383,8 @@ struct VersionSnapshot {
     capacity: Option<u64>,
     begun: Option<crate::recovery::Begun>,
     lengths: crate::recovery::Lengths,
+    unknown: formats::proto::UnknownFields,
+    footer_unknown: formats::proto::UnknownFields,
 }
 
 impl VersionSnapshot {
@@ -398,6 +400,8 @@ impl VersionSnapshot {
             capacity: self.capacity,
             begun: self.begun,
             lengths: self.lengths,
+            unknown: self.unknown,
+            footer_unknown: self.footer_unknown,
         })
     }
 }
@@ -423,6 +427,8 @@ fn capture_version_snapshot(inner: &mut Inner) -> Option<VersionSnapshot> {
         capacity: inner.state.capacity,
         begun: inner.state.begun.clone(),
         lengths: inner.state.lengths.clone(),
+        unknown: inner.state.unknown.clone(),
+        footer_unknown: inner.state.footer_unknown.clone(),
     })
 }
 
@@ -2121,7 +2127,7 @@ impl<B: Bucket> Writer<B> {
             }
             debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
             let (checkpoint_bytes, _kept) =
-                crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
+                crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format)?;
             (state, checkpoint_bytes)
         };
         let key = self.paths.checkpoint(self.cell, through, self.epoch);
@@ -2339,7 +2345,7 @@ impl<B: Bucket> Writer<B> {
         self.storage.store(storage, std::sync::atomic::Ordering::Release);
         let format = layout::format_for_storage(storage);
         let (checkpoint, kept) =
-            crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
+            crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format)?;
         self.put_object(&key, checkpoint).await?;
         {
             let mut inner = self.inner();

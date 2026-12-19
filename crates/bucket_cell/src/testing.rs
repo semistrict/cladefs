@@ -863,9 +863,7 @@ pub async fn forked_at(bucket: &impl Bucket, child: CellId, origin: layout::Orig
     let parents = crate::keys::Parents::Kms(&kms, None);
     crate::recovery::checkpoint_at(bucket, origin.parent, origin.at, parents).await.unwrap();
     let reference = layout::reference(origin.parent, origin.at, child);
-    crate::bucket::create(bucket, &reference, layout::encode(&layout::Reference::of(0)))
-        .await
-        .unwrap();
+    crate::bucket::create(bucket, &reference, layout::Reference::of(0).encode()).await.unwrap();
     let head = layout::Head::of(crate::record::Made::Clone(origin), 0);
     make_head(bucket, child, head).await;
 }

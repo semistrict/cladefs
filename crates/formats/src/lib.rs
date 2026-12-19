@@ -30,6 +30,7 @@ pub mod adversarial;
 pub mod fingerprint;
 pub mod gates;
 pub mod golden;
+pub mod proto;
 
 pub use fingerprint::TypeFingerprint;
 pub use formats_macros::TypeFingerprint;

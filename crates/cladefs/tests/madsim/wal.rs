@@ -3410,9 +3410,10 @@ async fn wal_v21_local_hole_punch_survives_sibling_read_and_crash_recovery() {
             })
             .await
             .unwrap();
+        let expected_header = format!("cladefs cell directory {}\n", local_cell::FORMAT.current);
         assert!(
-            desc.starts_with("cladefs cell directory 21\n"),
-            "storage=9 bucket must write v21 cell description, got: {desc}"
+            desc.starts_with(&expected_header),
+            "current-storage bucket must write {expected_header:?} cell description, got: {desc}"
         );
         assert!(
             has_local_punch,
@@ -3872,9 +3873,10 @@ async fn wal_startup_auto_upgrades_legacy_wal_sb_and_v20_store() {
         .await
         .unwrap();
     assert!(has_vol_sb, "volume.sb must be written on startup upgrade");
+    let expected_header = format!("cladefs cell directory {}\n", local_cell::FORMAT.current);
     assert!(
-        upgraded_desc.starts_with("cladefs cell directory 21\n"),
-        "startup auto-upgrade must upgrade v20 store to v21 when bucket storage >= 9, got: {upgraded_desc}"
+        upgraded_desc.starts_with(&expected_header),
+        "startup auto-upgrade must upgrade v20 store to {expected_header:?} when bucket storage >= 9, got: {upgraded_desc}"
     );
 }
 

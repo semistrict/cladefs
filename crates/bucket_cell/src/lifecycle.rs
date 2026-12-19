@@ -27,7 +27,6 @@ use crate::record::Made;
 use crate::recovery;
 use crate::{Error, rules};
 use futures::StreamExt as _;
-use serde::Serialize;
 #[cfg(feature = "full")]
 use std::collections::BTreeSet;
 #[cfg(feature = "full")]
@@ -63,25 +62,27 @@ pub enum Start<F = Option<Object>> {
 /// nothing or what it writes lands. A write of it that landed though its answer was lost is taken
 /// for its own ([`bucket::create`], [`bucket::update`]), so that what `step` writes must differ
 /// from every other writer's: a head names its owner and holder, a lease its holder.
-pub(crate) async fn transition<T: Serialize, R>(
+pub(crate) async fn transition<T, R>(
     bucket: &impl Bucket,
     key: &str,
     start: Start,
     decode: impl Fn(&[u8]) -> Result<T, Error>,
+    encode: impl Fn(&T) -> Result<Vec<u8>, Error>,
     step: impl FnMut(Option<T>) -> Result<Step<T, R>, Error>,
 ) -> Result<R, Error> {
-    Ok(transition_leaving(bucket, key, start, decode, step).await?.0)
+    Ok(transition_leaving(bucket, key, start, decode, encode, step).await?.0)
 }
 
 /// [`transition`], with the object it left at `key`: what it wrote, of the version its write
 /// made, or what it found and stopped at, none if nothing was there (TASK-449). A later
 /// transition of the object starts from it ([`Start::Found`]), a read less, its write conditional
 /// on that version as on one a read found.
-pub(crate) async fn transition_leaving<T: Serialize, R>(
+pub(crate) async fn transition_leaving<T, R>(
     bucket: &impl Bucket,
     key: &str,
     start: Start,
     decode: impl Fn(&[u8]) -> Result<T, Error>,
+    encode: impl Fn(&T) -> Result<Vec<u8>, Error>,
     mut step: impl FnMut(Option<T>) -> Result<Step<T, R>, Error>,
 ) -> Result<(R, Option<Object>), Error> {
     let mut found = match start {
@@ -95,7 +96,7 @@ pub(crate) async fn transition_leaving<T: Serialize, R>(
             Step::Stop(result) => return Ok((result, found)),
             Step::Write(next, result) => (next, result),
         };
-        let bytes = layout::encode(&next);
+        let bytes = encode(&next)?;
         let written = |version| Object::written(key, bytes.clone(), version, bucket.now());
         found = match found {
             None => match bucket::create(bucket, key, bytes.clone()).await? {
@@ -183,7 +184,7 @@ async fn refer(
         && here.marked(origin.parent, origin.at).await?
     {
         let format = layout::format_for_storage(bucket.ratchet().storage());
-        let bytes = layout::encode(&layout::Reference::of_format(owner, format));
+        let bytes = layout::Reference::of_format(owner, format).encode_for_format(format)?;
         here.create(&key, bytes).await?;
         return Ok(Referred { owner, here: true, again });
     }
@@ -192,7 +193,7 @@ async fn refer(
     // storage gate rather than home's (board 15151).
     failpoint!("version::unmarked");
     let format = layout::format_for_storage(bucket.storage_for(origin.parent).await?);
-    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
+    let bytes = layout::Reference::of_format(owner, format).encode_for_format(format)?;
     bucket::create(bucket, &key, bytes).await?;
     Ok(Referred { owner, here: false, again })
 }
@@ -216,7 +217,7 @@ async fn refer_in_parent(
     // (board 15163, review 246 finding 1325).
     let storage = bucket.storage_for(origin.parent).await?;
     let format = layout::format_for_storage(storage);
-    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
+    let bytes = layout::Reference::of_format(owner, format).encode_for_format(format)?;
     bucket::create(bucket, &key, bytes).await?;
     Ok(())
 }
@@ -266,7 +267,8 @@ async fn leave_parents(
                 return Ok(());
             }
             let format = layout::format_for_storage(bucket.ratchet().storage());
-            here.create(&key, layout::encode(&layout::Reference::of_format(owner, format))).await?;
+            let bytes = layout::Reference::of_format(owner, format).encode_for_format(format)?;
+            here.create(&key, bytes).await?;
             failpoint!("version::rechecked");
         }
         Referred { here: true, again: true, .. } => {
@@ -351,7 +353,10 @@ async fn mark_retired_as(
     key: &str,
     format: u32,
 ) -> Result<(), bucket::Refused> {
-    bucket::create(bucket, key, layout::encode(&layout::Retired::of_format(format))).await.map(drop)
+    let bytes = layout::Retired::of_format(format)
+        .encode_for_format(format)
+        .expect("fresh Retired has no unknown fields");
+    bucket::create(bucket, key, bytes).await.map(drop)
 }
 
 /// [`retire`]s the reference at `key` alone, a request a step, with no stream of batches, so that a

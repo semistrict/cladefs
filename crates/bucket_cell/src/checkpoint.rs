@@ -34,15 +34,18 @@ pub fn encode(state: &State, encrypting: impl layout::KeyArg) -> Vec<u8> {
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, Lengths) {
     encode_kept_as(state, encrypting, layout::FORMAT.current)
+        .expect("checkpoint encodes for current bucket layout format")
 }
 
-/// Encodes a checkpoint tagged with bucket layout version `format` (doc-28).
+/// Encodes a checkpoint tagged with bucket layout version `format` (doc-28). Propagates size and
+/// format-gating errors instead of panicking (review 1474 #6323) and preserves
+/// [`State::footer_unknown`] across rewrites (review 1474 #6320).
 #[cfg(feature = "full")]
 pub fn encode_kept_as(
     state: &State,
     encrypting: impl layout::KeyArg,
     format: u32,
-) -> (Vec<u8>, Lengths) {
+) -> Result<(Vec<u8>, Lengths), Error> {
     let encrypting = encrypting.as_key();
     let lengths = state.named_lengths();
     let numbered: Vec<(u64, u64, u64)> = (lengths.iter())
@@ -56,59 +59,98 @@ pub fn encode_kept_as(
             }
         })
         .collect();
-    let appendix = encode_appendix_as(&numbered, format);
+    let appendix = encode_appendix_as(&numbered, format)?;
     let rest = State { extents: Default::default(), ..state.clone() };
+    let rest_bytes = encode_state_as(&rest, format)?;
     let entries = (state.extents.iter())
         .map(|(extent, location)| (*extent, &*location.key, location.offset, location.len));
-    (
-        table::encode(
-            entries,
-            layout::encode_versioned_as(&rest, format),
-            &appendix,
-            encrypting,
-            format,
-        ),
-        lengths,
+    let table = table::try_encode_with_unknown(
+        entries,
+        rest_bytes,
+        &appendix,
+        &state.footer_unknown,
+        encrypting,
+        format,
     )
+    .map_err(|err| {
+        if format < layout::v42::PROTO_VERSION && !state.footer_unknown.is_empty() {
+            Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                gated: formats::gates::OLDEST_STORAGE,
+            }
+        } else {
+            Error::Corrupt(err.to_string())
+        }
+    })?;
+    Ok((table, lengths))
+}
+
+/// Encodes a checkpoint's [`State`] tagged with bucket layout version `format` (v42+ Protobuf or
+/// frozen v31..=v41 bincode, doc-28, board 17516).
+#[cfg(feature = "full")]
+pub(crate) fn encode_state_as(state: &State, format: u32) -> Result<Vec<u8>, Error> {
+    if format >= layout::v42::PROTO_VERSION {
+        return layout::v42::encode_checkpoint_state(state, format);
+    }
+    let legacy = layout::v41::State::try_from_current(state).ok_or(Error::FormatGated {
+        family: "storage",
+        needed: layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+        gated: formats::gates::OLDEST_STORAGE,
+    })?;
+    Ok(layout::encode_versioned_as(&legacy, format))
 }
 
 /// Encodes a checkpoint's appendix of segment lengths prefixed with the current bucket layout
 /// version (doc-28, board 10038).
 #[cfg(all(test, feature = "full"))]
 pub(crate) fn encode_appendix(numbered: &[(u64, u64, u64)]) -> Vec<u8> {
-    encode_appendix_as(numbered, layout::FORMAT.current)
+    encode_appendix_as(numbered, layout::FORMAT.current).expect("appendix encodes")
 }
 
 #[cfg(feature = "full")]
-pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> Vec<u8> {
+pub(crate) fn encode_appendix_as(
+    numbered: &[(u64, u64, u64)],
+    format: u32,
+) -> Result<Vec<u8>, Error> {
+    if format >= layout::v42::PROTO_VERSION {
+        return layout::v42::encode_checkpoint_appendix(numbered, format);
+    }
     let mut bytes = format.to_le_bytes().to_vec();
     varint().serialize_into(&mut bytes, numbered).expect("objects serialize");
-    bytes
+    Ok(bytes)
 }
 
 /// Decodes a checkpoint's versioned appendix, checking its version against
-/// [`layout::DATA_FOOTER_FORMAT`] and refusing trailing bytes (doc-28, board 10038).
+/// [`layout::DATA_FOOTER_FORMAT`] and refusing trailing bytes (doc-28, board 10038, board 17516).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Error> {
     let (version, rest) = layout::check_version(bytes)?;
     match version {
-        31.. => varint()
+        31..=41 => varint()
             .with_limit(rest.len() as u64)
             .deserialize(rest)
             .map_err(|err| Error::Corrupt(err.to_string())),
+        42.. => layout::v42::decode_checkpoint_appendix_body(rest),
         _ => unreachable!("DATA_FOOTER_FORMAT.check enforces oldest..=current"),
     }
 }
 
-/// Decodes a checkpoint footer's versioned [`State`] through `BTreeMap` rather than
-/// `imbl::OrdMap`: `imbl`'s `MapVisitor::visit_map` passes bincode's untrusted `size_hint()`
-/// straight into `Vec::with_capacity`, allowing a crafted checkpoint footer to trigger an
-/// immediate `capacity overflow` panic or OOM before MAC verification.
+/// Decodes a checkpoint footer's versioned [`State`]: v42+ uses Protobuf; v31..=v41 decodes
+/// through `BTreeMap` rather than `imbl::OrdMap` (`imbl`'s `MapVisitor::visit_map` passes
+/// bincode's untrusted `size_hint()` straight into `Vec::with_capacity`).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn decode_state(bytes: &[u8]) -> Result<State, Error> {
-    let decoded: State<std::collections::BTreeMap<ExtentId, Location>> =
-        layout::decode_versioned(bytes)?;
-    Ok(decoded.placed(|extents| extents.into_iter().collect()))
+    let (version, rest) = layout::check_version(bytes)?;
+    match version {
+        31..=41 => {
+            let decoded: layout::v41::State<std::collections::BTreeMap<ExtentId, Location>> =
+                layout::decode(rest)?;
+            Ok(decoded.into_current())
+        }
+        42.. => layout::v42::decode_checkpoint_state_body(rest),
+        _ => unreachable!("FORMAT.check enforces oldest..=current"),
+    }
 }
 
 /// How a checkpoint's lengths are encoded in its table's appendix: their numbers as varints,
@@ -152,6 +194,7 @@ pub(crate) fn decode_under_with_key(
     let (table::Decoded { footer, entries, appendix }, auth_key) =
         table::decode_with_key(bytes, keys, layout::DATA_FOOTER_FORMAT)?;
     let mut state: State = decode_state(&footer.rest)?;
+    state.footer_unknown = footer.unknown;
     if state.through == Some(u64::MAX) {
         return Err(Error::Corrupt(format!(
             "{}: checkpoint through segment exhausted",
@@ -454,7 +497,7 @@ mod tests {
         let format = layout::FORMAT.current;
         table::encode(
             entries,
-            layout::encode_versioned_as(&state(0), format),
+            encode_state_as(&state(0), format).unwrap(),
             &encode_appendix(&lengths),
             encrypting(),
             format,

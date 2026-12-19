@@ -19,8 +19,13 @@ use crate::{KeyId, Keyed, Secret};
 use bincode::Options as _;
 use extent_device::ExtentId;
 use formats::TypeFingerprint;
+use formats::proto::{Reader, UnknownFields, Writer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// First bucket layout version whose table footers encode in Protobuf with unknown-field
+/// preservation (board 17516). Versions below this stay frozen bincode (`v41`).
+pub const PROTO_VERSION: u32 = crate::segment::PROTO_VERSION;
 
 /// The most bytes of entries a block holds.
 pub const TABLE_BLOCK: usize = 64 * 1024;
@@ -48,7 +53,7 @@ pub struct Entry {
 }
 
 /// What follows a table's blocks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableFooter {
     /// The rest of the state, as its writer encoded it.
     pub rest: Vec<u8>,
@@ -57,11 +62,12 @@ pub struct TableFooter {
     /// kind's, and most their cell's (TASK-364). Decoded directly into interned `Arc<str>` values
     /// so both whole-table decodes and single-block point lookups share them in O(1) without
     /// per-block footer-sized allocations (board 2272 / TASK-472, review 494 #3106).
-    #[serde(with = "front_coded")]
     pub keys: Vec<Arc<str>>,
     pub blocks: Vec<Block>,
     /// cladefs: where its appendix is.
     pub appendix: Appendix,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim on re-encode (board 17516).
+    pub unknown: UnknownFields,
 }
 
 /// cladefs: where in a table's data its appendix is, after its blocks, and its CRC32C: what its
@@ -93,10 +99,53 @@ pub struct Block {
 }
 
 /// Encodes `footer` prefixed with its bucket layout `version` (doc-28, board 10038).
+///
+/// Versions `< 42` use frozen bincode (`v41`); versions `>= 42` use Protobuf preserving
+/// unknown fields (board 17516).
 pub fn encode_footer(footer: &TableFooter, version: u32) -> Vec<u8> {
+    try_encode_footer(footer, version).expect("footers serialize")
+}
+
+/// Fallible [`encode_footer`]: validates unknown fields, checks the same expanded front-coded key
+/// and block limits enforced by [`TableFooter::decode_proto`] (review 1479 #6360), and refuses
+/// encoding unknown fields into a pre-v42 bincode format.
+pub fn try_encode_footer(footer: &TableFooter, version: u32) -> Result<Vec<u8>, Corrupt> {
     let mut bytes = version.to_le_bytes().to_vec();
-    bincode::serialize_into(&mut bytes, footer).expect("footers serialize");
-    bytes
+    if version >= PROTO_VERSION {
+        const MAX_EXPANDED_KEY_BYTES: usize = crate::MAX_FOOTER_LEN as usize;
+        const MAX_BLOCKS: usize = (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<Block>();
+        footer
+            .unknown
+            .validate(TableFooter::PROTO_KNOWN_TAGS)
+            .map_err(|err| corrupt(&format!("footer: {err}")))?;
+        if footer.blocks.len() > MAX_BLOCKS {
+            return Err(corrupt("footer: too many blocks"));
+        }
+        let mut expanded_key_bytes: usize = 0;
+        for key in &footer.keys {
+            if key.len() > MAX_KEY {
+                return Err(corrupt(&format!("footer: a key past {MAX_KEY} bytes")));
+            }
+            let charge = key.len().saturating_add(std::mem::size_of::<Arc<str>>());
+            expanded_key_bytes = expanded_key_bytes
+                .checked_add(charge)
+                .filter(|&n| n <= MAX_EXPANDED_KEY_BYTES)
+                .ok_or_else(|| corrupt("footer: expanded keys exceed memory limit"))?;
+        }
+        let mut w = Writer::new();
+        footer.encode_proto(&mut w);
+        bytes.extend_from_slice(w.as_bytes());
+    } else {
+        if !footer.unknown.is_empty() {
+            return Err(corrupt(&format!(
+                "footer: unknown fields require bucket layout >= {PROTO_VERSION}, got {version}"
+            )));
+        }
+        let legacy = v41::TableFooter::from(footer);
+        bincode::serialize_into(&mut bytes, &legacy)
+            .map_err(|err| corrupt(&format!("footer: {err}")))?;
+    }
+    Ok(bytes)
 }
 
 /// The table of `entries`, which are in their IDs' order ([`ExtentId`]'s: by sequence number, then
@@ -112,6 +161,20 @@ pub fn try_encode<'a>(
     entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
     rest: Vec<u8>,
     appendix: &[u8],
+    key: (&Secret, KeyId),
+    version: u32,
+) -> Result<Vec<u8>, Corrupt> {
+    try_encode_with_unknown(entries, rest, appendix, &UnknownFields::new(), key, version)
+}
+
+/// Like [`try_encode`], carrying forward preserved [`TableFooter::unknown`] fields from a newer
+/// build across table rewrites (board 17516, review 1474 #6320).
+#[cfg(any(feature = "crypto", feature = "pure-crypto"))]
+pub fn try_encode_with_unknown<'a>(
+    entries: impl IntoIterator<Item = (ExtentId, &'a str, u64, u64)>,
+    rest: Vec<u8>,
+    appendix: &[u8],
+    footer_unknown: &UnknownFields,
     (dek, id): (&Secret, KeyId),
     version: u32,
 ) -> Result<Vec<u8>, Corrupt> {
@@ -147,8 +210,8 @@ pub fn try_encode<'a>(
     let at = data.len() as u64;
     data.extend_from_slice(appendix);
     let appendix = Appendix { offset: at, len: appendix.len() as u64, crc: crc(appendix) };
-    let footer = TableFooter { rest, keys, blocks, appendix };
-    let footer = encode_footer(&footer, version);
+    let footer = TableFooter { rest, keys, blocks, appendix, unknown: footer_unknown.clone() };
+    let footer = try_encode_footer(&footer, version)?;
     let footer_len = footer.len() as u64;
     let parts = (data.len() as u64).div_ceil(crate::PART);
     if footer_len > crate::MAX_FOOTER_LEN || parts > crate::MAX_PARTS {
@@ -226,7 +289,7 @@ mod front_coded {
     }
 
     /// The length of what `one` and `other` start with alike, on a character's boundary.
-    fn shared(one: &str, other: &str) -> usize {
+    pub(super) fn shared(one: &str, other: &str) -> usize {
         let alike = one.bytes().zip(other.bytes()).take_while(|(a, b)| a == b).count();
         (0..=alike).rev().find(|&at| other.is_char_boundary(at)).unwrap_or(0)
     }
@@ -245,12 +308,25 @@ impl TableFooter {
     /// have many blocks name one, each entry of it decoded, its key cloned, as many times.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8], format: formats::Format) -> Result<Self, Error> {
+        if bytes.len() as u64 > crate::MAX_FOOTER_LEN {
+            return Err(corrupt(&format!(
+                "footer: {} bytes exceeds limit {}",
+                bytes.len(),
+                crate::MAX_FOOTER_LEN
+            ))
+            .into());
+        }
         let (version, rest) =
             bytes.split_first_chunk::<4>().ok_or_else(|| corrupt("footer: no version"))?;
         let version = format.check(u32::from_le_bytes(*version))?;
-        let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-        let footer: Self = match version {
-            _ => options.deserialize(rest).map_err(|err| corrupt(&format!("footer: {err}")))?,
+        let footer: Self = if version >= PROTO_VERSION {
+            Self::decode_proto(rest)?
+        } else {
+            let options =
+                bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+            let legacy: v41::TableFooter =
+                options.deserialize(rest).map_err(|err| corrupt(&format!("footer: {err}")))?;
+            legacy.into()
         };
         let mut end = 0u64;
         let mut first = None;
@@ -336,8 +412,237 @@ impl TableFooter {
         };
         bytes.as_chunks::<ENTRY>().0.iter().map(entry).collect()
     }
+    /// Known Protobuf field tags on [`TableFooter`] (v42+).
+    pub const PROTO_KNOWN_TAGS: &'static [u32] = &[1, 2, 3, 4];
+
+    /// Encodes this table footer as Protobuf wire bytes (without the leading 4-byte version).
+    pub fn encode_proto(&self, w: &mut Writer) {
+        w.write_bytes(1, &self.rest);
+        let mut before = "";
+        for key in &self.keys {
+            let shared = front_coded::shared(before, key);
+            before = key;
+            w.write_message(2, |sub| {
+                sub.write_uint32(1, shared as u32);
+                sub.write_string(2, &key[shared..]);
+            });
+        }
+        for block in &self.blocks {
+            w.write_message(3, |sub| {
+                sub.write_uint64(1, block.first.cell);
+                sub.write_uint64(2, block.first.sequence);
+                sub.write_uint64(3, block.offset);
+                sub.write_uint32(4, block.len);
+                sub.write_fixed32(5, block.crc);
+            });
+        }
+        if self.appendix != Appendix::default() {
+            w.write_message(4, |sub| {
+                sub.write_uint64(1, self.appendix.offset);
+                sub.write_uint64(2, self.appendix.len);
+                sub.write_fixed32(3, self.appendix.crc);
+            });
+        }
+        w.write_unknown(&self.unknown);
+    }
+
+    /// Decodes a table footer from Protobuf wire bytes (without the leading 4-byte version).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode_proto(bytes: &[u8]) -> Result<Self, Corrupt> {
+        // Bound total materialized memory for expanded front-coded keys and block metadata so a
+        // small hostile footer cannot amplify allocations past `MAX_FOOTER_LEN` (review 1474
+        // #6321, #6322).
+        const MAX_EXPANDED_KEY_BYTES: usize = crate::MAX_FOOTER_LEN as usize;
+        const MAX_BLOCKS: usize = (crate::MAX_FOOTER_LEN as usize) / std::mem::size_of::<Block>();
+        let mut reader = Reader::new(bytes);
+        let mut rest = Vec::new();
+        let mut keys: Vec<Arc<str>> = Vec::new();
+        let mut expanded_key_bytes: usize = 0;
+        let mut key_buf = String::new();
+        let mut blocks = Vec::new();
+        let mut appendix = Appendix::default();
+        let mut unknown = UnknownFields::new();
+        while let Some(field) =
+            reader.next_field().map_err(|err| corrupt(&format!("footer: {err}")))?
+        {
+            match field.tag {
+                1 => {
+                    rest =
+                        field.bytes().map_err(|err| corrupt(&format!("footer: {err}")))?.to_vec();
+                }
+                2 => {
+                    let sub_bytes =
+                        field.bytes().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                    let mut sub = Reader::new(sub_bytes);
+                    let mut shared_len = 0u32;
+                    let mut suffix = "";
+                    while let Some(f) =
+                        sub.next_field().map_err(|err| corrupt(&format!("footer: {err}")))?
+                    {
+                        match f.tag {
+                            1 => {
+                                shared_len =
+                                    f.u32().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                            }
+                            2 => {
+                                suffix =
+                                    f.str().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let before = keys.last().map_or("", |k| &**k);
+                    // Past what this host addresses: more than the key before has, refused below.
+                    let shared = usize::try_from(shared_len).ok().and_then(|s| before.get(..s));
+                    let Some(shared) = shared else {
+                        return Err(corrupt("footer: a key sharing more than the one before it"));
+                    };
+                    let Some(key_len) = shared.len().checked_add(suffix.len()) else {
+                        return Err(corrupt(&format!("footer: a key past {MAX_KEY} bytes")));
+                    };
+                    if key_len > MAX_KEY {
+                        return Err(corrupt(&format!("footer: a key past {MAX_KEY} bytes")));
+                    }
+                    let charge = key_len.saturating_add(std::mem::size_of::<Arc<str>>());
+                    expanded_key_bytes = expanded_key_bytes
+                        .checked_add(charge)
+                        .filter(|&n| n <= MAX_EXPANDED_KEY_BYTES)
+                        .ok_or_else(|| corrupt("footer: expanded keys exceed memory limit"))?;
+                    key_buf.clear();
+                    key_buf.push_str(shared);
+                    key_buf.push_str(suffix);
+                    keys.push(Arc::from(key_buf.as_str()));
+                }
+                3 => {
+                    if blocks.len() >= MAX_BLOCKS {
+                        return Err(corrupt("footer: too many blocks"));
+                    }
+                    let sub_bytes =
+                        field.bytes().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                    let mut sub = Reader::new(sub_bytes);
+                    let mut cell = 0u64;
+                    let mut sequence = 0u64;
+                    let mut offset = 0u64;
+                    let mut len = 0u32;
+                    let mut crc = 0u32;
+                    while let Some(f) =
+                        sub.next_field().map_err(|err| corrupt(&format!("footer: {err}")))?
+                    {
+                        match f.tag {
+                            1 => {
+                                cell = f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                            }
+                            2 => {
+                                sequence =
+                                    f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                            }
+                            3 => {
+                                offset =
+                                    f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                            }
+                            4 => {
+                                len = f.u32().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                            }
+                            5 => match f.value {
+                                formats::proto::Value::Fixed32(v) => crc = v,
+                                formats::proto::Value::Varint(v) => {
+                                    crc = u32::try_from(v)
+                                        .map_err(|_| corrupt("footer: block crc overflow"))?;
+                                }
+                                other => {
+                                    return Err(corrupt(&format!(
+                                        "footer: block crc wire type {:?}",
+                                        other.wire_type()
+                                    )));
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                    blocks.push(Block { first: ExtentId::new(cell, sequence), offset, len, crc });
+                }
+                4 => {
+                    let sub_bytes =
+                        field.bytes().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                    let mut sub = Reader::new(sub_bytes);
+                    while let Some(f) =
+                        sub.next_field().map_err(|err| corrupt(&format!("footer: {err}")))?
+                    {
+                        match f.tag {
+                            1 => {
+                                appendix.offset =
+                                    f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                            }
+                            2 => {
+                                appendix.len =
+                                    f.u64().map_err(|err| corrupt(&format!("footer: {err}")))?;
+                            }
+                            3 => match f.value {
+                                formats::proto::Value::Fixed32(v) => appendix.crc = v,
+                                formats::proto::Value::Varint(v) => {
+                                    appendix.crc = u32::try_from(v)
+                                        .map_err(|_| corrupt("footer: appendix crc overflow"))?;
+                                }
+                                other => {
+                                    return Err(corrupt(&format!(
+                                        "footer: appendix crc wire type {:?}",
+                                        other.wire_type()
+                                    )));
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+                _ => unknown.push_raw_field(field.raw),
+            }
+        }
+        Ok(Self { rest, keys, blocks, appendix, unknown })
+    }
 }
 
+/// Frozen bincode wire type for bucket layout `31..=41` table footers, preserved verbatim so older
+/// versions stay readable and their [`formats::TypeFingerprint`]s never change (doc-28, board
+/// 17516).
+pub mod v41 {
+    use super::{Appendix, Block, front_coded};
+    use formats::TypeFingerprint;
+    use formats::proto::UnknownFields;
+    use serde::{Deserialize, Serialize};
+    use std::sync::Arc;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub struct TableFooter {
+        pub rest: Vec<u8>,
+        #[serde(with = "front_coded")]
+        pub keys: Vec<Arc<str>>,
+        pub blocks: Vec<Block>,
+        pub appendix: Appendix,
+    }
+
+    impl From<TableFooter> for super::TableFooter {
+        fn from(v: TableFooter) -> Self {
+            Self {
+                rest: v.rest,
+                keys: v.keys,
+                blocks: v.blocks,
+                appendix: v.appendix,
+                unknown: UnknownFields::new(),
+            }
+        }
+    }
+
+    impl From<&super::TableFooter> for TableFooter {
+        fn from(v: &super::TableFooter) -> Self {
+            Self {
+                rest: v.rest.clone(),
+                keys: v.keys.clone(),
+                blocks: v.blocks.clone(),
+                appendix: v.appendix.clone(),
+            }
+        }
+    }
+}
 /// The table whose bytes are `bytes` whole: its footer, its entries and its appendix, read by a
 /// reader holding `keys`, checking its footer version against `format` (doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
@@ -510,6 +815,7 @@ mod tests {
             keys: keys.iter().map(|k| Arc::from(k.as_str())).collect(),
             blocks: Vec::new(),
             appendix: Appendix::default(),
+            unknown: UnknownFields::new(),
         };
         let bytes = encode_footer(&footer, TEST_FORMAT.current);
         assert_eq!(TableFooter::decode(&bytes, TEST_FORMAT), Ok(footer));
@@ -881,5 +1187,43 @@ mod tests {
                 prop_assert_eq!(footer.block(below), None);
             }
         }
+    }
+
+    /// Regression test (review 1474 #6322): a crafted v42 `TableFooter` under `MAX_FOOTER_LEN`
+    /// using front-coded shared prefixes to expand keys far beyond `MAX_FOOTER_LEN` must be
+    /// rejected cleanly instead of amplifying memory by >100x.
+    #[test]
+    fn proto_footer_rejects_front_coded_key_amplification() {
+        let mut w = formats::proto::Writer::new();
+        // First key: 1024 bytes (tag 2 = keys, submessage tag 1 = shared, tag 2 = suffix).
+        let first_key = "a".repeat(1024);
+        w.write_message(2, |k| {
+            k.write_string(2, &first_key);
+        });
+        // 66,000 subsequent keys each sharing all 1024 bytes (~330 KiB on wire, >66 MiB expanded,
+        // exceeding MAX_FOOTER_LEN = 64 MiB).
+        for _ in 0..66_000 {
+            w.write_message(2, |k| {
+                k.write_uint32(1, 1024);
+            });
+        }
+        let mut raw = PROTO_VERSION.to_le_bytes().to_vec();
+        raw.extend_from_slice(w.as_bytes());
+        assert!(raw.len() < crate::MAX_FOOTER_LEN as usize);
+        let fmt = formats::Format { name: "test table", oldest: 31, current: PROTO_VERSION };
+        let err = TableFooter::decode(&raw, fmt).unwrap_err();
+        assert!(matches!(err, Error::Corrupt(_)), "expected Corrupt, got {err:?}");
+
+        // Review 1479 #6360: writer enforces the exact same expanded-key budget so it cannot emit
+        // a footer its own decoder rejects.
+        let key: Arc<str> = Arc::from(first_key);
+        let huge_footer = TableFooter {
+            rest: Vec::new(),
+            keys: vec![key; 66_000],
+            blocks: Vec::new(),
+            appendix: Appendix::default(),
+            unknown: UnknownFields::new(),
+        };
+        assert!(try_encode_footer(&huge_footer, PROTO_VERSION).is_err());
     }
 }

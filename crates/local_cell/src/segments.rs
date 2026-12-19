@@ -2529,6 +2529,7 @@ impl Window {
             capacity: self.capacity,
             continued: self.continued,
             versions: self.versions,
+            unknown: formats::proto::UnknownFields::new(),
         }
     }
 }

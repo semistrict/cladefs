@@ -55,18 +55,19 @@
 use crate::dir::{Dir, File, not_found, read_file};
 use crate::framed::{read_frame, read_whole};
 use crate::layout::{
-    FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir, decode_with, extent_path,
-    format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, read_versioned,
-    segment_path, versioned_as,
+    FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, PROTO_VERSION, SEGMENTS, SegmentId, cell_dir,
+    decode_with, extent_path, format_for_dir, frame_salted, list_numbers, log_path,
+    open_segment_path, read_versioned_with, segment_path, versioned_as,
 };
 use crate::raw::{RawEncryption, SECTOR};
 use crate::segments::{fold, footer_last, segment_footer};
 use crate::untrusted::Cursor;
-use anyhow::{Context as _, Error, ensure};
+use anyhow::{Context as _, Error, anyhow, ensure};
 use extent_frame::segment::{CellId, Chain, Contents, Footer, epoch_of, writer_of};
 use extent_frame::{KeyId, Salt};
 use extent_keys::{MAC_LEN, SALT_LEN};
 use formats::TypeFingerprint;
+use formats::proto::{Reader, UnknownFields, Writer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -77,12 +78,109 @@ pub(crate) const START: &str = "wal";
 /// The bytes of each of the start file's two slots: a record each, written whole or torn alone.
 const SLOT: u64 = 4096;
 
+/// Frozen v18..=v21 bincode wire types for WAL start slots and segment log records (doc-28, board
+/// 17517), preserved verbatim so older directories stay readable and frozen golden `.txt`/
+/// `fingerprint` files never change.
+mod v21 {
+    use super::Runs;
+    use extent_frame::segment::v41::Contents;
+    use formats::TypeFingerprint;
+    use formats::proto::UnknownFields;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(super) struct Slot {
+        pub(super) serial: u64,
+        pub(super) start: Option<u64>,
+    }
+
+    impl From<Slot> for super::Slot {
+        fn from(v: Slot) -> Self {
+            Self { serial: v.serial, start: v.start, unknown: UnknownFields::new() }
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(super) struct LogRecord {
+        pub(super) contents: Contents,
+        pub(super) runs: Runs,
+    }
+
+    impl From<LogRecord> for super::LogRecord {
+        fn from(v: LogRecord) -> Self {
+            Self { contents: v.contents.into(), runs: v.runs, unknown: UnknownFields::new() }
+        }
+    }
+}
+
 /// A slot of the start file: the start, and the serial number of its writing, which the later
 /// writing's exceeds.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Slot {
     serial: u64,
     start: Option<u64>,
+    /// Unknown Protobuf fields from a newer build, preserved verbatim across rewrites (board 17517).
+    unknown: UnknownFields,
+}
+
+impl Slot {
+    const PROTO_KNOWN_TAGS: &'static [u32] = &[1, 2];
+
+    fn encode_as(&self, format: u32) -> Result<Vec<u8>, Error> {
+        if format >= PROTO_VERSION {
+            self.unknown
+                .validate(Self::PROTO_KNOWN_TAGS)
+                .map_err(|err| anyhow!("WAL start slot unknown fields: {err}"))?;
+            let mut w = Writer::new();
+            w.write_uint64(1, self.serial);
+            w.write_opt_uint64(2, self.start);
+            w.write_unknown(&self.unknown);
+            let mut out = Vec::with_capacity(4 + w.len());
+            out.extend_from_slice(&format.to_le_bytes());
+            out.extend_from_slice(w.as_bytes());
+            Ok(out)
+        } else {
+            if !self.unknown.is_empty() {
+                return Err(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: formats::gates::OLDEST_STORAGE,
+                }
+                .into());
+            }
+            Ok(versioned_as(&v21::Slot { serial: self.serial, start: self.start }, format))
+        }
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn decode_payload(payload: &[u8]) -> Result<Self, Error> {
+        use bincode::Options as _;
+        read_versioned_with(payload, |version, body| {
+            if version >= PROTO_VERSION {
+                let mut r = Reader::new(body);
+                let mut serial = 0u64;
+                let mut start = None;
+                let mut unknown = UnknownFields::new();
+                while let Some(f) =
+                    r.next_field().map_err(|err| anyhow!("WAL start slot: {err}"))?
+                {
+                    match f.tag {
+                        1 => serial = f.u64().map_err(|err| anyhow!("WAL start slot: {err}"))?,
+                        2 => {
+                            start = Some(f.u64().map_err(|err| anyhow!("WAL start slot: {err}"))?);
+                        }
+                        _ => unknown.push_raw_field(f.raw),
+                    }
+                }
+                Ok(Self { serial, start, unknown })
+            } else {
+                let options =
+                    bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+                let legacy: v21::Slot = options.deserialize(body)?;
+                Ok(legacy.into())
+            }
+        })
+    }
 }
 
 /// The whole slots of `bytes`, the start file's. A slot whole, of a version this build doesn't
@@ -94,7 +192,7 @@ fn slots(bytes: &[u8]) -> Result<Vec<Slot>, Error> {
     for slot in bytes.chunks(SLOT as usize) {
         let (whole, _) = decode_with(slot, 0, |_, payload| Some(payload.to_vec()));
         if let Some(payload) = whole.first() {
-            let slot = read_versioned::<Slot>(payload)?;
+            let slot = Slot::decode_payload(payload)?;
             ensure!(slot.serial < u64::MAX, "WAL start slot serial exhausted");
             slots.push(slot);
         }
@@ -110,6 +208,8 @@ fn slots(bytes: &[u8]) -> Result<Vec<Slot>, Error> {
 pub(crate) struct StartFile {
     made: bool,
     serial: u64,
+    /// Unknown Protobuf fields preserved from the latest decoded v22+ slot (board 17517).
+    unknown: UnknownFields,
 }
 
 impl StartFile {
@@ -117,14 +217,18 @@ impl StartFile {
     pub fn read<D: Dir>(dir: &D) -> Result<(Self, Option<u64>), Error> {
         let file = match dir.open(START, false) {
             Ok(file) => file,
-            Err(err) if not_found(&err) => return Ok((Self { made: false, serial: 0 }, None)),
+            Err(err) if not_found(&err) => {
+                return Ok((Self { made: false, serial: 0, unknown: UnknownFields::new() }, None));
+            }
             Err(err) => return Err(Error::new(err).context("opening the WAL's start")),
         };
         let bytes = read_file(&file, crate::MAX_START_BYTES).context("reading the WAL's start")?;
         let slots = slots(&bytes).context("reading the WAL's start")?;
         let latest = slots.into_iter().max_by_key(|slot| slot.serial);
-        let (serial, start) = latest.map_or((0, None), |slot| (slot.serial, slot.start));
-        Ok((Self { made: true, serial }, start))
+        let (serial, start, unknown) = latest.map_or((0, None, UnknownFields::new()), |slot| {
+            (slot.serial, slot.start, slot.unknown)
+        });
+        Ok((Self { made: true, serial, unknown }, start))
     }
 
     /// Writes `start`, durably, in `dir`: the file made, and its entry made durable, first if it
@@ -148,8 +252,14 @@ impl StartFile {
                 .context("writing the WAL's start"))
         });
         let serial = self.serial.checked_add(1).context("WAL start serial overflow")?;
-        let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)), 0);
-        assert!(record.len() as u64 <= SLOT, "a start's record fits its slot");
+        let slot = Slot { serial, start, unknown: self.unknown.clone() };
+        let payload = slot.encode_as(format_for_dir(dir))?;
+        let record = frame_salted(&payload, 0);
+        ensure!(
+            record.len() as u64 <= SLOT,
+            "a start's record ({} bytes) exceeds slot size {SLOT}",
+            record.len()
+        );
         let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
         file.write_at(&record, offset).context("writing the WAL's start")?;
         crate::written::wrote(crate::written::Kind::Log, record.len());
@@ -183,14 +293,40 @@ pub(crate) mod golden {
             ..Contents::default()
         };
         let records = [
-            LogRecord { contents: contents(1, 1), runs: Runs::Checked(vec![0xc0ffee]) },
-            LogRecord { contents: contents(2, 2), runs: Runs::Held(Bytes(vec![0xab; 16])) },
+            LogRecord {
+                contents: contents(1, 1),
+                runs: Runs::Checked(vec![0xc0ffee]),
+                unknown: UnknownFields::new(),
+            },
+            LogRecord {
+                contents: contents(2, 2),
+                runs: Runs::Held(Bytes(vec![0xab; 16])),
+                unknown: UnknownFields::new(),
+            },
         ];
         for record in &records {
             let end = log.len() as u64;
             log.extend(framed(record, end, 0x5a1d, &encryption));
         }
         log
+    }
+
+    /// `bytes`, the corpus's log, decoded as `version` wrote it (`v21` bincode for `18..=21` so
+    /// frozen `.txt` snapshots match byte-for-byte, live decoder for `22+`).
+    pub(crate) fn log_written(version: u32, bytes: &[u8]) -> Result<String, Error> {
+        let salt = log_salt(bytes, SEGMENT).ok_or_else(|| anyhow::anyhow!("no header"))?;
+        let records = LogRecord::decode(bytes, SEGMENT, Some(&encryption()))?;
+        if version < PROTO_VERSION {
+            let legacy: Vec<v21::LogRecord> = records
+                .into_iter()
+                .map(|r| v21::LogRecord {
+                    contents: extent_frame::segment::v41::Contents::from(&r.contents),
+                    runs: r.runs,
+                })
+                .collect();
+            return Ok(format!("salt {salt:#x}\n{legacy:#?}"));
+        }
+        Ok(format!("salt {salt:#x}\n{records:#?}"))
     }
 
     /// `bytes`, the corpus's log, as this build reads it: its salt and records, as their `{:#?}`.
@@ -210,15 +346,59 @@ pub(crate) mod golden {
             .expect("reading it")
     }
 
+    /// `bytes`, a start file, decoded as `version` wrote it (`v21` bincode for `18..=21`).
+    pub(crate) fn start_written(version: u32, bytes: &[u8]) -> Result<String, Error> {
+        let decoded = slots(bytes)?;
+        if version < PROTO_VERSION {
+            let legacy: Vec<v21::Slot> = decoded
+                .into_iter()
+                .map(|s| v21::Slot { serial: s.serial, start: s.start })
+                .collect();
+            return Ok(format!("{legacy:#?}"));
+        }
+        Ok(format!("{decoded:#?}"))
+    }
+
     /// `bytes`, a start file, as this build reads its slots, as their `{:#?}`.
     pub(crate) fn start_said(bytes: &[u8]) -> Result<String, Error> {
         slots(bytes).map(|slots| format!("{slots:#?}"))
     }
 
-    /// The layout of a start file's slots' types and a log's records'.
+    /// The layout of a start file's slots' types and a log's records' (frozen v18..=v21).
     pub(crate) fn fingerprint() -> String {
-        [<Slot as TypeFingerprint>::fingerprint(), <LogRecord as TypeFingerprint>::fingerprint()]
-            .join("\n")
+        [
+            <v21::Slot as TypeFingerprint>::fingerprint(),
+            <v21::LogRecord as TypeFingerprint>::fingerprint(),
+        ]
+        .join("\n")
+    }
+
+    /// Decodes a single raw `Slot` payload (for unit/edge testing).
+    pub(crate) fn decode_slot_payload(
+        payload: &[u8],
+    ) -> Result<(u64, Option<u64>, UnknownFields), Error> {
+        let s = Slot::decode_payload(payload)?;
+        Ok((s.serial, s.start, s.unknown))
+    }
+
+    /// Encodes a single `Slot` with `unknown` fields into a `wal` start file (for class testing).
+    pub(crate) fn start_file_with_unknown(
+        serial: u64,
+        start: Option<u64>,
+        unknown: UnknownFields,
+    ) -> Vec<u8> {
+        let slot = Slot { serial, start, unknown };
+        let payload = slot.encode_as(FORMAT.current).expect("slot encodes");
+        let record = frame_salted(&payload, 0);
+        let mut buf = vec![0u8; (SLOT * 2) as usize];
+        let offset = ((serial & 1) * SLOT) as usize;
+        buf[offset..offset + record.len()].copy_from_slice(&record);
+        buf
+    }
+
+    /// Decodes a single `LogRecord` payload (for illegal-combination and edge testing).
+    pub(crate) fn decode_log_record_payload(payload: &[u8]) -> Result<LogRecord, Error> {
+        LogRecord::decode_payload(payload)
     }
 }
 
@@ -228,10 +408,12 @@ pub(crate) mod golden {
 /// CRC32C of each, which recovery checks against the segment's raw data, for one whose data it
 /// syncs beside its records. cladefs: a record authentic and whole that doesn't decode as one is
 /// refused, never read in another form (board 10062).
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct LogRecord {
     pub contents: Contents,
     pub runs: Runs,
+    /// Unknown Protobuf fields from a newer build, preserved on re-encode (board 17517).
+    pub unknown: UnknownFields,
 }
 
 /// What a [`LogRecord`] holds of the runs its commit sealed, in the order its contents name them
@@ -284,6 +466,124 @@ impl<'de> Deserialize<'de> for Bytes {
 }
 
 impl LogRecord {
+    const PROTO_KNOWN_TAGS: &'static [u32] = &[1, 2, 3, 4];
+
+    fn encode_payload(&self, format: u32) -> Result<Vec<u8>, Error> {
+        if format >= PROTO_VERSION {
+            self.unknown
+                .validate(Self::PROTO_KNOWN_TAGS)
+                .map_err(|err| anyhow!("WAL log record unknown fields: {err}"))?;
+            self.contents
+                .validate_unknown()
+                .map_err(|err| anyhow!("WAL log record contents unknown fields: {err}"))?;
+            let mut w = Writer::new();
+            w.write_message(1, |sub| self.contents.encode_proto(sub));
+            match &self.runs {
+                Runs::Synced => w.write_uint32_always(2, 0),
+                Runs::Checked(crcs) => {
+                    w.write_uint32_always(2, 1);
+                    w.write_packed_uint32(3, crcs);
+                }
+                Runs::Held(Bytes(bytes)) => {
+                    w.write_uint32_always(2, 2);
+                    w.write_bytes_always(4, bytes);
+                }
+            }
+            w.write_unknown(&self.unknown);
+            let mut out = Vec::with_capacity(4 + w.len());
+            out.extend_from_slice(&format.to_le_bytes());
+            out.extend_from_slice(w.as_bytes());
+            Ok(out)
+        } else {
+            if !self.unknown.is_empty() || self.contents.has_unknown() {
+                return Err(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_KEEP_UNKNOWN_FIELDS,
+                    gated: formats::gates::OLDEST_STORAGE,
+                }
+                .into());
+            }
+            let legacy = v21::LogRecord {
+                contents: extent_frame::segment::v41::Contents::from(&self.contents),
+                runs: match &self.runs {
+                    Runs::Synced => Runs::Synced,
+                    Runs::Checked(crcs) => Runs::Checked(crcs.clone()),
+                    Runs::Held(Bytes(b)) => Runs::Held(Bytes(b.clone())),
+                },
+            };
+            Ok(versioned_as(&legacy, format))
+        }
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn decode_payload(payload: &[u8]) -> Result<Self, Error> {
+        use bincode::Options as _;
+        read_versioned_with(payload, |version, body| {
+            if version >= PROTO_VERSION {
+                let mut r = Reader::new(body);
+                let mut contents = Contents::default();
+                let mut runs_kind: Option<u32> = None;
+                let mut checked_crcs: Option<Vec<u32>> = None;
+                let mut held_bytes: Option<Vec<u8>> = None;
+                let mut unknown = UnknownFields::new();
+                while let Some(f) =
+                    r.next_field().map_err(|err| anyhow!("WAL log record: {err}"))?
+                {
+                    match f.tag {
+                        1 => {
+                            let sub = f.bytes().map_err(|err| anyhow!("WAL log record: {err}"))?;
+                            contents = Contents::decode_proto(sub)?;
+                        }
+                        2 => {
+                            runs_kind =
+                                Some(f.u32().map_err(|err| anyhow!("WAL log record: {err}"))?);
+                        }
+                        3 => {
+                            let crcs = checked_crcs.get_or_insert_with(Vec::new);
+                            f.packed_u32s(crcs).map_err(|err| anyhow!("WAL log record: {err}"))?;
+                        }
+                        4 => {
+                            held_bytes = Some(
+                                f.bytes().map_err(|err| anyhow!("WAL log record: {err}"))?.to_vec(),
+                            );
+                        }
+                        _ => unknown.push_raw_field(f.raw),
+                    }
+                }
+                let runs = match runs_kind.unwrap_or(0) {
+                    0 => {
+                        ensure!(
+                            checked_crcs.is_none() && held_bytes.is_none(),
+                            "WAL log record Runs::Synced cannot carry checked CRCs or held bytes"
+                        );
+                        Runs::Synced
+                    }
+                    1 => {
+                        ensure!(
+                            held_bytes.is_none(),
+                            "WAL log record Runs::Checked cannot carry held bytes"
+                        );
+                        Runs::Checked(checked_crcs.unwrap_or_default())
+                    }
+                    2 => {
+                        ensure!(
+                            checked_crcs.is_none(),
+                            "WAL log record Runs::Held cannot carry checked CRCs"
+                        );
+                        Runs::Held(Bytes(held_bytes.unwrap_or_default()))
+                    }
+                    other => anyhow::bail!("WAL log record unknown runs kind {other}"),
+                };
+                Ok(Self { contents, runs, unknown })
+            } else {
+                let options =
+                    bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+                let legacy: v21::LogRecord = options.deserialize(body)?;
+                Ok(legacy.into())
+            }
+        })
+    }
+
     /// The record of `contents`, made in a segment whose raw data `raw` is: the runs it sealed
     /// read back, and held, if `hold`, or checksummed, reusing `scratch` across commits when
     /// `!hold` to avoid per-commit buffer allocation and zero-fill during CRC readback (board
@@ -302,7 +602,11 @@ impl LogRecord {
                 raw.read_at(&mut bytes[start..], offset)
                     .with_context(|| format!("reading {extent:?}'s run back"))?;
             }
-            return Ok(Self { contents, runs: Runs::Held(Bytes(bytes)) });
+            return Ok(Self {
+                contents,
+                runs: Runs::Held(Bytes(bytes)),
+                unknown: UnknownFields::new(),
+            });
         }
         let mut crcs = Vec::with_capacity(contents.extents.len());
         for &(extent, offset, len) in contents.runs() {
@@ -314,7 +618,7 @@ impl LogRecord {
                 .with_context(|| format!("reading {extent:?}'s run back"))?;
             crcs.push(extent_frame::crc(&scratch[..len]));
         }
-        Ok(Self { contents, runs: Runs::Checked(crcs) })
+        Ok(Self { contents, runs: Runs::Checked(crcs), unknown: UnknownFields::new() })
     }
 
     /// The bytes of the runs `contents` names.
@@ -440,7 +744,7 @@ impl LogRecord {
             // Hashed whole, and authentic where it is checked: a record of another form or of a
             // version this build doesn't read, never read as one, nor taken for the log's torn end
             // (board 10062, doc-28).
-            match read_versioned::<Self>(payload) {
+            match Self::decode_payload(payload) {
                 Ok(record) => match record.contents.validate_sequences_and_totals() {
                     Ok(()) => Some(record),
                     Err(err) => {
@@ -714,7 +1018,7 @@ pub(crate) fn framed_as(
     encryption: &RawEncryption,
     format: u32,
 ) -> Vec<u8> {
-    let mut payload = versioned_as(record, format);
+    let mut payload = record.encode_payload(format).expect("WAL log record encodes");
     let mac = encryption.mac(at, &payload);
     payload.extend_from_slice(&mac);
     frame_salted(&payload, salt)

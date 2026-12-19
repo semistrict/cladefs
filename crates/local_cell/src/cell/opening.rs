@@ -636,6 +636,7 @@ impl<D: Dir> LocalCell<D> {
                 kind,
                 version,
                 ephemeral,
+                unknown: std::collections::BTreeMap::new(),
             };
             let text = described.text_for_storage(crate::layout::storage_for_dir(dir))?;
             file.write_at(text.as_bytes(), 0)?;

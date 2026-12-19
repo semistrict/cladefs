@@ -813,6 +813,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             next_sequence: final_next_seq,
             versions,
             continued: None,
+            unknown: formats::proto::UnknownFields::new(),
         };
         let footer = chain.close(final_contents);
         let seg_key = paths.segment(cell_id, footer.segment, writer_epoch);

@@ -78,10 +78,15 @@ impl EpochState {
             versions: self.versions,
             dropped: self.dropped,
             fast_wal: self.fast_wal.map(FastWal::into_current),
+            unknown: formats::proto::UnknownFields::new(),
+            nested_unknown: None,
         }
     }
 
     pub(crate) fn try_from_current(state: &super::EpochState) -> Option<Self> {
+        if state.has_unknown() {
+            return None;
+        }
         let fast_wal = match &state.fast_wal {
             Some(fw) => Some(FastWal::try_from_current(fw)?),
             None => None,
@@ -125,7 +130,7 @@ pub(crate) struct Record {
 
 impl Record {
     pub(crate) fn try_from_current(record: &super::Record) -> Option<Self> {
-        if record.wal.is_some() {
+        if record.wal.is_some() || record.has_unknown() {
             return None;
         }
         let level = match record.level {

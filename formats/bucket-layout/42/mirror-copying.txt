@@ -1,0 +1,9 @@
+Mirror {
+    format: 42,
+    state: Copying {
+        owner: 66,
+    },
+    unknown: UnknownFields(
+        [],
+    ),
+}

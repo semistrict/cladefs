@@ -184,6 +184,7 @@ pub use making::Making;
 mod layout;
 #[cfg(any(test, feature = "testing"))]
 pub use layout::LocalPunchTail;
+pub use layout::format_for_storage;
 mod mem;
 mod metered;
 pub use metered::{Metered, MeteredFile};

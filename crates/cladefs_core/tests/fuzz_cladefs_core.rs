@@ -521,28 +521,43 @@ fn fuzz_ephemeral_host_and_cell_records() {
 
     let stats = fuzz_engine::run(cfg, |input| {
         if let Ok(entry) = ephemeral_host::decode::<Entry>(input) {
-            let reencoded = ephemeral_host::encode(&entry).expect("entry re-encodes");
+            let reencoded =
+                ephemeral_host::encode_entry_for_storage(&entry, formats::gates::CURRENT_STORAGE)
+                    .expect("entry re-encodes");
             let roundtrip: Entry =
                 ephemeral_host::decode(&reencoded).expect("re-encoded entry decodes");
             assert_eq!(roundtrip, entry);
             let _ = ephemeral_host::staging(&entry.path, entry.epoch);
         }
         if let Ok(incarnation) = ephemeral_host::decode::<u64>(input) {
-            let reencoded = ephemeral_host::encode(&incarnation).expect("incarnation re-encodes");
+            let reencoded = ephemeral_host::encode_fixed_for_storage(
+                &incarnation,
+                formats::gates::CURRENT_STORAGE,
+            )
+            .expect("incarnation re-encodes");
             assert_eq!(ephemeral_host::decode::<u64>(&reencoded).unwrap(), incarnation);
             let _ = ephemeral_host::said(incarnation);
         }
         if let Ok(child) = ephemeral_host::decode::<CellId>(input) {
-            let reencoded = ephemeral_host::encode(&child).expect("child re-encodes");
+            let reencoded =
+                ephemeral_host::encode_fixed_for_storage(&child, formats::gates::CURRENT_STORAGE)
+                    .expect("child re-encodes");
             assert_eq!(ephemeral_host::decode::<CellId>(&reencoded).unwrap(), child);
         }
         if let Ok(marker) = Marker::read(input) {
-            let reencoded = marker.bytes();
+            let reencoded = marker
+                .bytes_for_storage(formats::gates::CURRENT_STORAGE)
+                .expect("marker re-encodes");
             let roundtrip = Marker::read(&reencoded).expect("re-encoded marker decodes");
-            assert_eq!(roundtrip.migration, marker.migration);
-            assert_eq!(roundtrip.peer, marker.peer);
-            assert_eq!(roundtrip.incarnation, marker.incarnation);
-            assert_eq!(roundtrip.token, marker.token);
+            assert_eq!(roundtrip, marker);
+        }
+        if let Ok(ancestry) = cladefs_core::cell_dir::Ancestry::decode(input) {
+            let reencoded = ancestry
+                .encode_for_storage(formats::gates::CURRENT_STORAGE)
+                .expect("ancestry re-encodes");
+            let roundtrip = cladefs_core::cell_dir::Ancestry::decode(&reencoded)
+                .expect("re-encoded ancestry decodes");
+            assert_eq!(roundtrip, ancestry);
         }
         if let Ok(s) = std::str::from_utf8(input) {
             let _ = ephemeral_host::staging(Path::new(s), 0x1234);
