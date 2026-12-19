@@ -311,10 +311,19 @@ describe("cladefs-gc Worker + WASM", () => {
 		await env.BUCKET.put(tombstoneKey, new Uint8Array());
 
 		// POST /sweep runs retireDecommissionedEphemeral once and retires the dead keeper + index.
-		const sweepRes = await SELF.fetch("http://example.com/sweep", {
-			method: "POST",
-			headers: AUTH,
-		});
+		// Route through `worker.fetch` with a capturing queue binding rather than Miniflare's
+		// async `env.GC_QUEUE` so messages enqueued here cannot linger across later tests (where
+		// `metadata.json` is downgraded/deleted) and race vitest worker RPC teardown.
+		const enqueuedSweep: CellMessage[] = [];
+		const captureQueue = {
+			async sendBatch(messages: { body: CellMessage }[]) {
+				for (const m of messages) enqueuedSweep.push(m.body);
+			},
+		} as unknown as Queue<CellMessage>;
+		const sweepRes = await worker.fetch(
+			new Request("http://example.com/sweep", { method: "POST", headers: AUTH }),
+			{ ...env, GC_QUEUE: captureQueue },
+		);
 		expect(sweepRes.status).toBe(200);
 		const swept = (await sweepRes.json()) as {
 			retiredEphemeral: number;
@@ -324,6 +333,8 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(swept.retiredEphemeral).toBe(1);
 		expect(swept.hasDecommissioned).toBe(true);
 		expect(swept.decommissionedCount).toBe(1);
+		expect(enqueuedSweep.length).toBeGreaterThanOrEqual(1);
+		expect(enqueuedSweep.every((m) => m.hasDecommissioned === true)).toBe(true);
 		expect(await env.BUCKET.head(keeperKey)).toBeNull();
 		expect(await env.BUCKET.head(indexKey)).toBeNull();
 
