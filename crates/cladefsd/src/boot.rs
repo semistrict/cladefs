@@ -352,8 +352,6 @@ pub(super) async fn boot_embedded_with_vars(
         log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
     }
 
-    crate::versions::Versions::recover_on_boot(daemon);
-
     // Record configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while
     // writable, board 17272).
     let _ = daemon.wal_detach_idle.set(config.disk.detach_idle_secs.map(Duration::from_secs));

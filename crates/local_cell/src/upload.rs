@@ -778,7 +778,7 @@ pub struct VersionHold {
 
 #[derive(Clone)]
 enum VersionHoldGuard {
-    /// External non-expiring keeper (e.g. a daemon version reader's incarnation reference).
+    /// External keeper (used by tests measuring recovery without a `ReaderPin`).
     External(
         #[allow(dead_code, reason = "held for its Drop to release the external keeper")]
         Arc<dyn Send + Sync>,
@@ -788,8 +788,7 @@ enum VersionHoldGuard {
 }
 
 impl VersionHold {
-    /// Wraps an already-published, post-checked external keeper (such as `cladefsd`'s
-    /// version-reader incarnation reference).
+    /// Wraps an already-published, post-checked external keeper.
     pub fn external(keeper: Arc<dyn Send + Sync>) -> Self {
         Self { guard: VersionHoldGuard::External(keeper) }
     }
@@ -797,6 +796,15 @@ impl VersionHold {
     /// Wraps an already-acquired, post-checked expiring reader pin keeper.
     pub fn pin(keeper: Arc<bucket_cell::reader_pin::PinKeeper>) -> Self {
         Self { guard: VersionHoldGuard::Pin(keeper) }
+    }
+
+    /// Shared liveness state of this hold's expiring [`bucket_cell::reader_pin::PinKeeper`], if
+    /// backed by a `ReaderPin`.
+    pub fn pin_status(&self) -> Option<&Arc<bucket_cell::reader_pin::PinStatus>> {
+        match &self.guard {
+            VersionHoldGuard::External(_) => None,
+            VersionHoldGuard::Pin(keeper) => Some(keeper.status()),
+        }
     }
 
     /// Whether this hold is an expiring reader pin whose lease has expired or been reaped.
@@ -827,9 +835,9 @@ impl VersionHold {
 /// What keeps a provisional [`LocalFork`]'s parent origin alive until the child's own fork
 /// reference lands in the bucket (or the child finishes teardown on failure).
 enum LocalForkHold {
-    /// A bucket keeper under `<C>refs/<at>/` (a version reader's incarnation reference or an
-    /// at-version open's expiring `ReaderPin`). Cleared on successful publication; kept on
-    /// `Plan::parent_hold` through the last opening's teardown on failure.
+    /// An expiring `ReaderPin` keeper under `<C>refs/<at>/reader-pins/` held by a version reader
+    /// or an at-version open. Cleared on successful publication; kept on `Plan::parent_hold`
+    /// through the last opening's teardown on failure.
     Keeper(VersionHold),
     /// The parent cell's own active writer holding a scratch version named in its head
     /// (`pending_drops.held`) until the child's background fork protocol completes.
@@ -1888,6 +1896,9 @@ impl VersionSource {
     }
     pub fn bucket(&self) -> &Arc<RoutedBucket> {
         &self.bucket
+    }
+    pub fn pin_key(&self) -> Option<&str> {
+        self.hold.pin_key()
     }
 
     pub async fn forked(

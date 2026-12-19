@@ -2340,10 +2340,7 @@ impl Cladefsd for Control {
             // the daemon has no incarnation to be.
             let own = cladefs_core::ephemeral_host::host_on(&self.daemon.host)
                 .is_ok_and(|host| host.incarnation() == incarnation);
-            if incarnation % 2 == 0
-                || own
-                || self.daemon.versions.incarnation() == Some(incarnation)
-            {
+            if incarnation % 2 == 0 || own {
                 log::warn!(
                     "cladefsd: decommissioning host {said}: refused, no host's to decommission"
                 );

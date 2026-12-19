@@ -417,7 +417,6 @@ SYNC_HOST_FS_LEGACY_FILES = (
     "/cladefsd/src/run.rs",
     "/cladefsd/src/server.rs",
     "/cladefsd/src/telemetry.rs",
-    "/cladefsd/src/versions.rs",
     "/local_cell/src/deferral.rs",
     "/local_cell/src/dir.rs",
     "/local_cell/src/footprint.rs",

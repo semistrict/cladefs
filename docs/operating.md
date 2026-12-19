@@ -1254,15 +1254,15 @@ true`, `listen`, optional mTLS `tls_dir`, guest binary, `kernel`/`initrd`, `max_
 `threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
 `serve-nfs|stop-nfs|list-nfs|mount-nfs`.
 
-A named version is always read-only. Mounts, 9P and NFS exports share one
-[version reader](design/version-readers.md) per host. Dropping the name
-prevents new opens. Existing readers can still fetch untouched blocks,
-including after a bucket outage. Their references appear in
-`ListEphemeralHosts` under the reader incarnation logged by the daemon.
-The daemon retires old readers at restart. If its disk is permanently
-lost, verify that the old host has stopped before using
-`DecommissionHost` for that incarnation. A network timeout alone is
-insufficient.
+A named version is always read-only (requires bucket ratchet `storage >= 8`,
+else `ENOTSUP`). Mounts, 9P and NFS exports share one
+[version reader](design/version-readers.md) per host backed by an expiring
+`ReaderPin` refreshed in the background. Dropping the name prevents new
+opens; existing readers can still fetch untouched blocks while their pin
+lease remains live, and halt with `ESTALE` if the bucket is unreachable past
+the 9-minute local lease deadline. Closing the last reader deletes the pin,
+and `cladefs-gc` automatically reaps orphaned pins after 10 minutes on crash
+(no reader journal or `DecommissionHost` is required).
 
 ### 4. SQLite loadable extension (`libsqlite_cladefs_ext.so`)
 

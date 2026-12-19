@@ -53,10 +53,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A single bucket's objects under a prefix (for multi-bucket routing, wrap in [`RoutedBucket`]).
 pub struct ObjectBucket {
     backend: Arc<dyn ObjectStore>,
-    /// Sibling cloud store configured with `RetryConfig { max_retries: 0 }` for [`Self::put_once`]
-    /// so callers that must revalidate payloads before retrying never have `object_store` retry a
-    /// stale body behind their backs (review 556 #3582).
-    no_retry: Option<Arc<dyn ObjectStore>>,
     /// cladefs: the same backend, which lists a level of keys a page a request, if it does (S3,
     /// GCS, Azure): none for files and memory, which list it whole (TASK-395.5).
     pages: Option<Arc<dyn PaginatedListStore>>,
@@ -323,7 +319,6 @@ impl ObjectBucket {
         let rewrites = Default::default();
         Self {
             backend,
-            no_retry: None,
             pages,
             prefix,
             counts,
@@ -347,10 +342,9 @@ impl ObjectBucket {
     /// cladefs: the bucket `reached` reaches ([`reach`]), spacing its writes of a key as its
     /// backend needs.
     pub(crate) fn reached(reached: Reached) -> Self {
-        let Reached { objects, no_retry, pages, prefix, rewrite_every, clock, file_create } =
-            reached;
+        let Reached { objects, pages, prefix, rewrite_every, clock, file_create } = reached;
         let bucket = Self::paged(objects, pages, &prefix).rewriting_every(rewrite_every);
-        Self { no_retry, clock, file_create, ..bucket }
+        Self { clock, file_create, ..bucket }
     }
 
     /// cladefs: the same bucket, each write of a key at least `every` after the last of it was
@@ -915,37 +909,13 @@ impl ObjectBucket {
         }
     }
 
-    /// Like [`Bucket::put`], but executes at most a single HTTP request with zero `object_store`
-    /// SDK retries so callers that must not silently replay a create after observing its outcome
-    /// (such as `RoutedBucket::create_reader_reference`) retain retry ownership.
-    pub async fn put_once(
-        &self,
-        key: &str,
-        bytes: bytes::Bytes,
-        mode: PutMode,
-    ) -> Result<Version, Error> {
-        let backend = self.no_retry.as_ref().unwrap_or(&self.backend).clone();
-        self.object_put_on(backend, key, bytes, mode, false).await
-    }
-
     fn object_put(
         &self,
         key: &str,
         bytes: bytes::Bytes,
         mode: PutMode,
     ) -> impl Future<Output = Result<Version, Error>> + Send {
-        self.object_put_on(self.backend.clone(), key, bytes, mode, true)
-    }
-
-    fn object_put_on(
-        &self,
-        backend: Arc<dyn ObjectStore>,
-        key: &str,
-        bytes: bytes::Bytes,
-        mode: PutMode,
-        allow_multipart: bool,
-    ) -> impl Future<Output = Result<Version, Error>> + Send {
-        let path = self.path(key);
+        let (backend, path) = (self.backend.clone(), self.path(key));
         let (request, mode) = match mode {
             PutMode::Overwrite => (Request::Overwrite, object_store::PutMode::Overwrite),
             PutMode::Create => (Request::Create, object_store::PutMode::Create),
@@ -992,8 +962,7 @@ impl ObjectBucket {
                     skip_signature,
                     multipart,
                     faults,
-                } if allow_multipart
-                    && matches!(options.mode, object_store::PutMode::Create)
+                } if matches!(options.mode, object_store::PutMode::Create)
                     && bytes.len() >= S3_MULTIPART_THRESHOLD
                     && !multipart.ssec_configured =>
                 {
