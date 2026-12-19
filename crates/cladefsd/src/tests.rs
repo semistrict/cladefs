@@ -1972,27 +1972,36 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
     vm.next += 1;
     vm.sender.send(commit_hdr, &[], &[]).unwrap();
 
-    // Wait until all 8 workers are parked inside `cladefsd::read`, then kill the VM connection.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while entered.load(Ordering::Acquire) < INITIAL_BLOCKED {
-        assert!(std::time::Instant::now() < deadline, "workers never entered cladefsd::read");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // Give the receiver a brief moment to enqueue the remaining pipelined messages.
-    std::thread::sleep(Duration::from_millis(50));
-    drop(vm);
-
-    // Wait until `run_connection` marks the connection `closing` (EOF observed), then release the
-    // 8 in-flight reads and immediately call `SyncCell` + `StatCell`.
+    // Wait until all 8 workers are parked inside `cladefsd::read` and all remaining pipelined
+    // requests (24 reads + WRITE + COMMIT) are queued in `requests.waiting`, then kill the VM.
     let daemon = crate::Daemon::process();
     let key = crate::cells::cell_dir_key(&path);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while daemon.table.writer(&key).is_some_and(|w| !w.going()) {
-        assert!(std::time::Instant::now() < deadline, "connection never entered closing");
+    while entered.load(Ordering::Acquire) < INITIAL_BLOCKED
+        || daemon
+            .table
+            .writer(&key)
+            .and_then(|w| w.connection())
+            .is_none_or(|c| c.waiting_len() < EXTRA_QUEUED_READS + 2)
+    {
+        assert!(std::time::Instant::now() < deadline, "workers/backlog never reached target state");
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Let `peer.gone()` and backlog pruning run before unblocking the 8 active workers.
-    std::thread::sleep(Duration::from_millis(50));
+    drop(vm);
+
+    // Wait deterministically until `run_connection` observes `peer.gone()` and prunes the dead
+    // VM's queued read backlog (leaving only mutating requests), then unblock the 8 in-flight
+    // reads and immediately call `SyncCell` + `StatCell`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while daemon
+        .table
+        .writer(&key)
+        .and_then(|w| w.connection())
+        .is_some_and(|c| !c.is_dead_vm_pruned())
+    {
+        assert!(std::time::Instant::now() < deadline, "connection never pruned dead-VM backlog");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     {
         let (lock, cv) = &*gate;
         *lock.lock().unwrap() = true;
@@ -2009,6 +2018,15 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
         "dead VM connection served {} queued reads after peer exited (total {total_reads})",
         total_reads.saturating_sub(INITIAL_BLOCKED)
     );
+
+    // Confirm `FORK_DROP` is classified as mutating (not leaked on peer exit) while
+    // `FORK_QUIESCENT` is not (review 1511 #6408).
+    assert!(crate::codec::Request::header_might_mutate(
+        &Header::new(FORK, 1).with_flags(FORK_DROP)
+    ));
+    assert!(!crate::codec::Request::header_might_mutate(
+        &Header::new(FORK, 1).with_flags(FORK_QUIESCENT),
+    ));
 
     // Confirm the pipelined WRITE + COMMIT still survived teardown and a fresh VM can reopen it.
     let reopened =

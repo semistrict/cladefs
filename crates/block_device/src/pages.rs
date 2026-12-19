@@ -470,7 +470,12 @@ impl Tree {
     /// `rebuilt` during a large cold discard's `scan_liveness`, board 18707) never evicts all
     /// non-`keep` internal and leaf nodes to zero on every lookup batch.
     fn trim_keeping(&mut self, keep: &BTreeSet<Place>) {
-        if self.nodes.len() <= self.max_nodes.saturating_add(keep.len()) {
+        let kept_in_cache = if keep.is_empty() {
+            0
+        } else {
+            keep.iter().filter(|place| self.nodes.contains_key(place)).count()
+        };
+        if self.nodes.len() <= self.max_nodes.saturating_add(kept_in_cache) {
             return;
         }
         let top = (self.max_nodes > 0 && self.height() > 0).then_some((self.height(), 0));
@@ -732,15 +737,6 @@ impl Tree {
         let found = places.iter().map(|place| self.at(*place)).collect();
         self.trim_keeping(keep);
         Ok(found)
-    }
-
-    /// The refs at `places`, read as needed.
-    async fn lookup(
-        &mut self,
-        device: &dyn Device,
-        places: &[Place],
-    ) -> Result<Vec<Option<Ref>>, Error> {
-        self.lookup_keeping(device, places, &BTreeSet::new(), None).await
     }
 }
 
@@ -1228,7 +1224,9 @@ async fn read_rewrites(
     block_size: usize,
     reads: Vec<(ExtentId, u32, u64)>,
     rewritten: &mut BTreeMap<u64, RewrittenEntry>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), Error> {
+    check_cancel(cancel)?;
     let max_run = (TRANSFER_PIECE / block_size).max(1);
     let mut runs: Vec<(ExtentId, u32, Vec<u64>)> = Vec::new();
     for (extent, block, index) in reads {
@@ -1256,6 +1254,7 @@ async fn read_rewrites(
         })
         .buffered(READS_IN_FLIGHT);
     while let Some(fetched) = fetches.next().await {
+        check_cancel(cancel)?;
         let (indices, bytes) = fetched?;
         for (i, index) in indices.into_iter().enumerate() {
             let chunk = bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
@@ -1666,13 +1665,17 @@ impl Pages {
     /// Verifies that no extent in `self.unverified_journal` is referenced anywhere in the
     /// committed radix tree (`self.tree`), using bounded batched reads on a temporary `Tree` so
     /// `self.tree.nodes` is neither evicted nor polluted (review 458 #2918).
-    async fn verify_unverified_journal_disjoint(&self, device: &dyn Device) -> Result<(), Error> {
+    async fn verify_unverified_journal_disjoint(
+        &self,
+        device: &dyn Device,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), Error> {
         if self.unverified_journal.is_empty() || self.tree.top.is_none() {
             return Ok(());
         }
         let mut tree = self.tree.detached(HashMap::new(), self.tree.max_nodes);
         let mut aliased = None;
-        tree.visit(device, 0..u64::MAX, |_, at| {
+        tree.visit_cancellable(device, 0..u64::MAX, cancel, |_, at| {
             if aliased.is_none() && self.unverified_journal.contains(&at.extent) {
                 aliased = Some(at.extent);
             }
@@ -1715,7 +1718,16 @@ impl Pages {
 
     /// Reads the nodes naming `chunks`, those of the last commit's the contents still have.
     async fn load_chunks(&mut self, device: &dyn Device, chunks: Range<u64>) -> Result<(), Error> {
-        self.load_chunks_with(device, chunks, false).await
+        self.load_chunks_with(device, chunks, false, None).await
+    }
+
+    async fn load_chunks_cancellable(
+        &mut self,
+        device: &dyn Device,
+        chunks: Range<u64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), Error> {
+        self.load_chunks_with(device, chunks, false, cancel).await
     }
 
     async fn load_chunks_with(
@@ -1723,6 +1735,7 @@ impl Pages {
         device: &dyn Device,
         chunks: Range<u64>,
         no_fill: bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), Error> {
         let chunks = chunks.start..chunks.end.min(self.cut);
         if chunks.is_empty() || journal_covers(&self.journal.overlay, &chunks) {
@@ -1732,7 +1745,7 @@ impl Pages {
         if no_fill {
             self.tree.load_no_fill(device, nodes.map(|index| (1, index))).await
         } else {
-            self.tree.load(device, nodes.map(|index| (1, index))).await
+            self.tree.load_cancellable(device, nodes.map(|index| (1, index)), cancel).await
         }
     }
 
@@ -2168,7 +2181,7 @@ impl Pages {
     ) -> Result<usize, Error> {
         let end = offset.saturating_add(buf.len() as u64).min(self.size).max(offset);
         let block_size = self.block_size() as u64;
-        self.load_chunks_with(device, offset / block_size..end.div_ceil(block_size), no_fill)
+        self.load_chunks_with(device, offset / block_size..end.div_ceil(block_size), no_fill, None)
             .await?;
         let mut pieces: Vec<ExtentPiece> = Vec::new();
         let mut at = offset;
@@ -2305,7 +2318,7 @@ impl Pages {
         if held.end.saturating_sub(held.start) <= 64 {
             // Fast path for small discards (e.g. zero pages during flush): look up just the leaf
             // nodes for `held` instead of walking every slot of every level in `tree.visit`.
-            self.load_chunks(device, held.clone()).await?;
+            self.load_chunks_cancellable(device, held.clone(), cancel).await?;
             for index in held {
                 if self.committed_chunk(index).is_some() {
                     match discarded.last_mut() {
@@ -2735,11 +2748,12 @@ impl Pages {
         assert!(self.cut <= old_n.min(n), "cut at {} of {old_n} and {n}", self.cut);
         let shape = PlanShape { counts, old_counts, height, old_height };
         let JournalFold { promoted_extents, promoted_owners, promoted_chunks, mut rewritten } =
-            self.fold_journal(device).await?;
+            self.fold_journal(device, cancel).await?;
         check_cancel(cancel)?;
         let journal_rewritten_chunks = rewritten.len() as u64;
         let sparse_t0 = crate::Timer::start();
-        let forced = self.compact_sparse(device, &shape, &promoted_chunks, &mut rewritten).await?;
+        let forced =
+            self.compact_sparse(device, &shape, &promoted_chunks, &mut rewritten, cancel).await?;
         check_cancel(cancel)?;
         let sparse_chunks = (rewritten.len() as u64).saturating_sub(journal_rewritten_chunks);
         let plan_sparse_ns = sparse_t0.elapsed_ns();
@@ -2751,7 +2765,7 @@ impl Pages {
                 .await?;
             self.scan_liveness(device, &shape, &mut scratch, cancel).await?;
             let Classified { dead, sparse, overflow_sparse, live_updates } =
-                self.classify(device, &scratch, &promoted_extents).await?;
+                self.classify(device, &scratch, &promoted_extents, cancel).await?;
             let mut layout = self.layout(
                 &mut scratch,
                 &mut mint,
@@ -2787,7 +2801,11 @@ impl Pages {
         res
     }
 
-    async fn fold_journal(&self, device: &dyn Device) -> Result<JournalFold, Error> {
+    async fn fold_journal(
+        &self,
+        device: &dyn Device,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<JournalFold, Error> {
         let block_size = self.block_size();
         // Promote self-owned delta-journal extents (`journal_owned`, carrying valid owners
         // trailers and still >= 1/sparse_denom live) directly into the radix tree without
@@ -2882,7 +2900,7 @@ impl Pages {
             }
             if !journal_reads.is_empty() {
                 journal_reads.sort_unstable_by_key(|&(extent, block, _)| (extent, block));
-                read_rewrites(device, block_size, journal_reads, &mut rewritten).await?;
+                read_rewrites(device, block_size, journal_reads, &mut rewritten, cancel).await?;
             }
         }
         Ok(JournalFold { promoted_extents, promoted_owners, promoted_chunks, rewritten })
@@ -2894,6 +2912,7 @@ impl Pages {
         shape: &PlanShape,
         promoted_chunks: &[(u64, Ref)],
         rewritten: &mut BTreeMap<u64, RewrittenEntry>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<BTreeSet<Place>, Error> {
         let block_size = self.block_size();
         // The chunks to write: those written, those folded from the delta journal, and the live
@@ -2902,6 +2921,7 @@ impl Pages {
         // into the plan (TASK-583).
         let mut forced = BTreeSet::new();
         if !self.committed.sparse.is_empty() || !self.pending_sparse.is_empty() {
+            check_cancel(cancel)?;
             let mut sparse_extents: Vec<(ExtentId, u32)> =
                 Vec::with_capacity(self.committed.sparse.len() + self.pending_sparse.len());
             sparse_extents.extend_from_slice(&self.committed.sparse);
@@ -2911,6 +2931,7 @@ impl Pages {
                 }
             }
             self.owners.load(device, block_size, sparse_extents.iter().copied()).await?;
+            check_cancel(cancel)?;
             let sparse_owned: Vec<(ExtentId, u32, Place)> = sparse_extents
                 .iter()
                 .flat_map(|(extent, _)| {
@@ -2921,7 +2942,7 @@ impl Pages {
                 })
                 .collect();
             let places: Vec<Place> = sparse_owned.iter().map(|(_, _, place)| *place).collect();
-            let found = self.tree.lookup(device, &places).await?;
+            let found = self.tree.lookup_keeping(device, &places, &BTreeSet::new(), cancel).await?;
             let mut sparse_reads: Vec<(ExtentId, u32, u64)> = Vec::new();
             for ((extent, block, (level, index)), at) in sparse_owned.into_iter().zip(found) {
                 let live = at.is_some_and(|at| at.extent == extent && at.block == block);
@@ -2956,7 +2977,7 @@ impl Pages {
                 }
             }
             if !sparse_reads.is_empty() {
-                read_rewrites(device, block_size, sparse_reads, rewritten).await?;
+                read_rewrites(device, block_size, sparse_reads, rewritten, cancel).await?;
             }
         }
         Ok(forced)
@@ -3355,6 +3376,7 @@ impl Pages {
         device: &dyn Device,
         scratch: &PlanScratch,
         promoted_extents: &HashMap<ExtentId, u32>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Classified, Error> {
         let mut dead = Vec::new();
         let mut sparse = Vec::new();
@@ -3377,7 +3399,7 @@ impl Pages {
         // verify decoded journal extents are strictly disjoint from the entire committed radix
         // tree before marking them dead (review 453 #2897, review 458 #2918).
         if !self.journal.entries.is_empty() {
-            self.verify_unverified_journal_disjoint(device).await?;
+            self.verify_unverified_journal_disjoint(device, cancel).await?;
             for entry in &self.journal.entries {
                 if let Some(&live) = promoted_extents.get(&entry.extent) {
                     live_updates.push((entry.extent, live));

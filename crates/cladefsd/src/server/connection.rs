@@ -700,11 +700,14 @@ pub(super) enum Work {
 }
 
 impl Work {
-    /// Whether this request mutates cell state and must still be served after `peer.gone()`
-    /// confirms the VM process exited (board 18707).
-    fn is_mutating(&self, connection: &Connection) -> bool {
+    /// Whether this request mutates cell or bucket state and must still be served after
+    /// `peer.gone()` confirms the VM process exited (board 18707, review 1511 #6408).
+    fn is_mutating(
+        &self,
+        #[cfg_attr(madsim, allow(unused_variables))] connection: &Connection,
+    ) -> bool {
         match self {
-            Work::Message(message, _) => matches!(message.header.kind, WRITE | FREE | COMMIT),
+            Work::Message(message, _) => Request::header_might_mutate(&message.header),
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             Work::Stream(received) => received.is_mutating(connection.is_disk()),
         }
@@ -1293,6 +1296,17 @@ impl Connection {
         dropped
     }
 
+    #[cfg(test)]
+    pub(crate) fn waiting_len(&self) -> usize {
+        self.requests.with(Mutex::lock).waiting.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dead_vm_pruned(&self) -> bool {
+        self.peer_gone.load(Ordering::Acquire)
+            && self.requests.with(Mutex::lock).waiting.iter().all(|w| w.is_mutating(self))
+    }
+
     /// `message`, a request, with what the daemon holds for it counted, to serve now, unless
     /// [`WORKERS`] of the connection's run, when it waits for one of them to be done, which serves
     /// it then ([`Connection::serve_in_turn`]).
@@ -1368,8 +1382,7 @@ impl Connection {
             let reply = answer.reply_header();
             answer.send(Err(errno), reply, Vec::new(), Vec::new())
         };
-        if self.peer_gone.load(Ordering::Acquire)
-            && !matches!(message.header.kind, WRITE | FREE | COMMIT)
+        if self.peer_gone.load(Ordering::Acquire) && !Request::header_might_mutate(&message.header)
         {
             return refuse(answer, Errno::EIO);
         }
@@ -1384,6 +1397,9 @@ impl Connection {
             return refuse(answer, errno);
         }
         let request = Request::decode(&message).and_then(|request| {
+            if self.peer_gone.load(Ordering::Acquire) && !request.is_mutating() {
+                return Err(Errno::EIO);
+            }
             match &request {
                 // Disk versions have their own grant set, checked before pinning in open().
                 Request::Open { opening: codec::Opening::DiskVersion(_), .. } => {}

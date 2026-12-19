@@ -2574,25 +2574,75 @@ mod tests {
 
     #[test]
     fn cancelled_discard_and_flush_abort_cleanly() {
+        use extent_device::fake_device::Op;
+
         const BS: usize = 4096;
-        let options = Options { max_extent_blocks: 64 };
-        let holder = DeviceHolder::new(FakeDevice::new(1 << 16, BS as u32));
+        // 512 blocks > fanout (170) so the radix tree has height >= 2 and cold walks issue
+        // multiple reads across levels.
+        const BLOCKS: usize = 512;
+        let options = Options { max_extent_blocks: 32 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let arm_on_read = Arc::new(AtomicBool::new(false));
+        let reads_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut fake = FakeDevice::new(1 << 20, BS as u32);
+        {
+            let cancel = cancel.clone();
+            let arm_on_read = arm_on_read.clone();
+            let reads_seen = reads_seen.clone();
+            fake.set_op_callback(move |op| {
+                if matches!(op, Op::Read) && arm_on_read.load(Ordering::Acquire) {
+                    reads_seen.fetch_add(1, Ordering::AcqRel);
+                    cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            });
+        }
+        let holder = DeviceHolder::new(fake);
+        let next = holder.take_when_dropped();
         let bd = BlockDevice::open(holder, options).unwrap();
-        let data = vec![0x5au8; 8 * BS];
+        let data = vec![0x5au8; BLOCKS * BS];
         bd.write(0, &data).unwrap();
         bd.flush().unwrap();
+        drop(bd);
 
-        let cancel = AtomicBool::new(true);
+        // Reopen cold so discard and flush must read radix-tree nodes and owner trailers from storage.
+        let holder = block_on(next);
+        let bd = BlockDevice::open(holder, options).unwrap();
+
+        // 1. Mid-operation cancellation during small discard (<= 64 chunks -> load_chunks_cancellable).
+        cancel.store(false, Ordering::Release);
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
         let err = bd.discard_cancellable(0, (8 * BS) as u64, &cancel).unwrap_err();
-        assert!(err.is::<Cancelled>(), "expected Cancelled, got {err:#}");
+        assert!(err.is::<Cancelled>(), "expected Cancelled on small discard, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-read, not at entry");
 
-        // Stage a write, then cancel flush before committing; abort_staged restores committed data.
+        // 2. Mid-operation cancellation during large discard (> 64 chunks -> visit_cancellable).
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+        let holder = block_on(next);
+        let bd = BlockDevice::open(holder, options).unwrap();
+        cancel.store(false, Ordering::Release);
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
+        let err = bd.discard_cancellable(0, (BLOCKS * BS) as u64, &cancel).unwrap_err();
+        assert!(err.is::<Cancelled>(), "expected Cancelled on large discard, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-visit, not at entry");
+
+        // 3. Stage a write + discard, then cancel mid-flush during cold owner/tree reads.
+        arm_on_read.store(false, Ordering::Release);
+        cancel.store(false, Ordering::Release);
         bd.write(0, &vec![0xa5u8; 8 * BS]).unwrap();
+        bd.discard((16 * BS) as u64, (16 * BS) as u64).unwrap();
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
         let err = bd.flush_cancellable(&cancel).unwrap_err();
-        assert!(err.is::<Cancelled>(), "expected Cancelled, got {err:#}");
+        assert!(err.is::<Cancelled>(), "expected Cancelled on mid-flush, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-plan, not at entry");
+        arm_on_read.store(false, Ordering::Release);
         bd.abort_staged().unwrap();
 
-        let mut got = vec![0u8; 8 * BS];
+        let mut got = vec![0u8; BLOCKS * BS];
         assert_eq!(bd.read(0, &mut got).unwrap(), got.len());
         assert_eq!(got, data, "cancelled flush must leave last committed root intact");
     }
