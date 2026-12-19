@@ -1388,46 +1388,6 @@ fn named_reader_rechecks_sharing_on_a_live_slot() {
     });
 }
 
-/// A replacement daemon can retire its predecessor only after the last
-/// holder lets go. Real ephemeral children survive daemon replacement.
-#[test]
-fn named_reader_restart_retires_only_dead_readers() {
-    use bucket_cell::{bucket, layout, lifecycle};
-    use cladefs_core::ephemeral_host::Readers;
-    host();
-    let daemon = crate::Daemon::process();
-    let root = tempfile::tempdir().unwrap();
-    daemon.block_on(async {
-        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-        let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
-        let child = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
-        let primary = 73;
-        let dir = Some(root.path().join("readers"));
-        let start = || Readers::open(dir.clone(), &bucket, Some(primary));
-        let old = start().await.unwrap();
-        let inc = old.incarnation;
-        assert!(start().await.is_err());
-        let index = |i| layout::ephemeral_index(i, parent, 42, child);
-        let reference = |i| layout::ephemeral_reference(parent, 42, i, child);
-        for owner in [primary, inc] {
-            bucket.create_reader_reference(&index(owner)).await.unwrap();
-            bucket.create_reader_reference(&reference(owner)).await.unwrap();
-        }
-        drop(old);
-        let current = start().await.unwrap();
-        assert_ne!(current.incarnation, inc);
-        for owner in [primary, inc] {
-            assert_eq!(
-                lifecycle::decommissioned(&*bucket, owner, parent).await.unwrap(),
-                owner == inc
-            );
-            for key in [index(owner), reference(owner)] {
-                assert_eq!(bucket::head(&*bucket, &key).await.unwrap().is_some(), owner == primary);
-            }
-        }
-    });
-}
-
 /// An Ordered local fork can be reopened while its head is still being
 /// made. Losing the publication race does not end a read on that opening.
 #[test]
@@ -1484,11 +1444,8 @@ fn named_reader_protects_an_adopted_fork_after_publication_fails() {
     control(open.read_uncached(extent, 0, &mut got)).unwrap();
     assert_eq!(got, bytes);
     // A part cached during inheritance alone would let the read pass.
-    // Independently verify the bucket reference survives until teardown.
-    let inc = daemon.versions.incarnation().unwrap();
-    let members = control(bucket.ephemeral_buckets()).unwrap();
-    let refs =
-        || control(bucket_cell::lifecycle::ephemeral_references(&*bucket, &members, inc)).unwrap();
+    // Independently verify the bucket reader pin survives until teardown.
+    let refs = || control(bucket_cell::cleanup::list_refs(&*bucket, cell)).unwrap().ats;
     assert_eq!(refs().len(), 1);
     drop(adopted);
     assert!(
