@@ -224,6 +224,7 @@ pub(super) async fn run_connection(
         dax_disk: tokio::sync::Mutex::new(None),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
+        peer_gone: AtomicBool::new(false),
         ended: AtomicBool::new(false),
         asking_mappings: Arc::new(tokio::sync::Semaphore::new(1)),
         ending: event_listener::Event::new(),
@@ -377,6 +378,7 @@ pub(super) async fn run_connection(
     // TASK-79.100).
     connection.closing.store(true, Ordering::Release);
     peer.gone(connection.reaches_pages()).await;
+    connection.peer_gone.store(true, Ordering::Release);
     peer.acks.close();
     // A resize waiting for its guest's answer, which none will give, stops waiting, and holds the
     // connection no more (TASK-79.34).
@@ -384,7 +386,13 @@ pub(super) async fn run_connection(
     connection.privates.close();
     connection.resized_acks.close();
     connection.disk_dirty_acks.close();
-    // Its requests received are served still, as they were before it went.
+    // Unblock any deferred `FAULT`/`READ`/prefault tasks waiting on `page_ins` and drop queued
+    // non-mutating requests whose replies would go to a dead VM, while preserving already-received
+    // mutating requests (`WRITE`, `FREE`, `COMMIT`; board 18707). Drop outside `requests` lock
+    // because `Charge::drop` re-acquires `requests`.
+    connection.page_ins.close();
+    drop(connection.drop_dead_vm_queued_work());
+    // Its remaining mutating requests received are served still, as they were before it went.
     loop {
         let drained = connection.drained.listen();
         if connection.requests.with(Mutex::lock).is_done() {
@@ -689,6 +697,18 @@ pub(super) enum Work {
     Message(Message, Charge),
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     Stream(stream::Received),
+}
+
+impl Work {
+    /// Whether this request mutates cell state and must still be served after `peer.gone()`
+    /// confirms the VM process exited (board 18707).
+    fn is_mutating(&self, connection: &Connection) -> bool {
+        match self {
+            Work::Message(message, _) => matches!(message.header.kind, WRITE | FREE | COMMIT),
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            Work::Stream(received) => received.is_mutating(connection.is_disk()),
+        }
+    }
 }
 
 /// cladefs: what the daemon holds for a request, as its connection's room and its tenant's bytes in
@@ -1255,6 +1275,24 @@ impl Connection {
         rx.await.unwrap_or(Err(DiskDirtyError::Fatal(Errno::EIO)))
     }
 
+    /// Removes non-mutating requests queued in `self.requests.waiting` after `peer.gone()`,
+    /// returning them so the caller drops their `Charge`/`Owed` guards outside the `requests`
+    /// mutex (board 18707).
+    fn drop_dead_vm_queued_work(&self) -> Vec<Work> {
+        let mut requests = self.requests.with(Mutex::lock);
+        let mut kept = std::collections::VecDeque::with_capacity(requests.waiting.len());
+        let mut dropped = Vec::new();
+        while let Some(work) = requests.waiting.pop_front() {
+            if work.is_mutating(self) {
+                kept.push_back(work);
+            } else {
+                dropped.push(work);
+            }
+        }
+        requests.waiting = kept;
+        dropped
+    }
+
     /// `message`, a request, with what the daemon holds for it counted, to serve now, unless
     /// [`WORKERS`] of the connection's run, when it waits for one of them to be done, which serves
     /// it then ([`Connection::serve_in_turn`]).
@@ -1330,6 +1368,11 @@ impl Connection {
             let reply = answer.reply_header();
             answer.send(Err(errno), reply, Vec::new(), Vec::new())
         };
+        if self.peer_gone.load(Ordering::Acquire)
+            && !matches!(message.header.kind, WRITE | FREE | COMMIT)
+        {
+            return refuse(answer, Errno::EIO);
+        }
         // cladefs: a cell a panic went through serves nothing more, of whatever the panic left half
         // done (`crate::halt`, TASK-153.16): `EIO`; nor one whose tenant's or cell's keys the
         // daemon forgot, `EACCES` (TASK-411.7).

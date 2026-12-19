@@ -2135,7 +2135,22 @@ impl Vm {
             self.wait_timeout(wait_ms)?;
         }
         #[cfg(target_os = "linux")]
-        self.finish_disk_commits()?;
+        {
+            // Release memory-cell handles and stop speculative/VQ work immediately once the VM is
+            // gone so neither the memory cell nor cold faults stay open while already-acknowledged
+            // async disk commits finish draining (board 18707).
+            for queue in &mut self.commit_queues {
+                queue.signal_stop();
+            }
+            self.abort_remaining_cold_faults();
+            for region in &mut self.regions {
+                if let Some(disk) = region.disk_mut() {
+                    disk.cancel_and_reset_lookahead();
+                }
+            }
+            drop(self.memory.take());
+            self.finish_disk_commits()?;
+        }
         Ok(())
     }
 

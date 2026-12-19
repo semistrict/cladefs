@@ -1899,5 +1899,125 @@ fn a_cell_served_to_a_process_gone_is_waited_for() {
     assert!(!host_fs::exists(&path).unwrap());
 }
 
+/// Board 18707: once a VM process disconnects and is gone, queued read-only requests (`READ`,
+/// `FAULT`, `MAP`, ...) sitting in the connection's backlog must be dropped instead of being
+/// served into a closed socket while `SyncCell` and `StatCell` wait for teardown, whereas
+/// already-received mutating requests (`WRITE` + `COMMIT`) are still preserved.
+#[test]
+fn dead_vm_drops_queued_reads_before_sync_and_stat() {
+    use crate::wire::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    host();
+    let dir = isolated_test_dir();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let socket = serve_tenant_at(&root, 1);
+    let path = root.join("1").join("store");
+    let mut vm = HandVm::open(&socket, &path);
+    let extent = vm.write_an_extent(BLOCK as u64);
+
+    // Block all `WORKERS` (8) worker slots inside `cladefsd::read` so the remaining 24 pipelined
+    // `READ` requests queue in `Connection::requests.waiting`, plus one trailing `WRITE` + `COMMIT`
+    // to verify mutating requests are still preserved on teardown.
+    const INITIAL_BLOCKED: usize = 8;
+    const EXTRA_QUEUED_READS: usize = 24;
+    let entered = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_cb = entered.clone();
+    let gate_cb = gate.clone();
+    fail::cfg_callback("cladefsd::read", move || {
+        let prev = entered_cb.fetch_add(1, Ordering::AcqRel);
+        if prev < INITIAL_BLOCKED {
+            let (lock, cv) = &*gate_cb;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    })
+    .unwrap();
+    struct ResetFailpoint;
+    impl Drop for ResetFailpoint {
+        fn drop(&mut self) {
+            fail::remove("cladefsd::read");
+        }
+    }
+    let _reset = ResetFailpoint;
+
+    for _ in 0..(INITIAL_BLOCKED + EXTRA_QUEUED_READS) {
+        let header = Header::new(READ, vm.next).with_body(&ReadBody {
+            cell: extent.cell,
+            sequence: extent.sequence,
+            offset: 0,
+            len: BLOCK as u64,
+            transfer_at: 0,
+        });
+        vm.next += 1;
+        vm.sender.send(header, &[], &[]).unwrap();
+    }
+    // Pipelined mutating write + commit behind the read backlog: must still land.
+    let write_seq = extent.sequence + 1;
+    let write_data = pattern(42, BLOCK);
+    let write_hdr = Header::new(WRITE, vm.next).with_body(&WriteBody {
+        cell: extent.cell,
+        sequence: write_seq,
+        data_len: BLOCK as u64,
+        ..Default::default()
+    });
+    vm.next += 1;
+    vm.sender.send(write_hdr, &write_data, &[]).unwrap();
+    let commit_hdr = Header::new(COMMIT, vm.next);
+    vm.next += 1;
+    vm.sender.send(commit_hdr, &[], &[]).unwrap();
+
+    // Wait until all 8 workers are parked inside `cladefsd::read`, then kill the VM connection.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while entered.load(Ordering::Acquire) < INITIAL_BLOCKED {
+        assert!(std::time::Instant::now() < deadline, "workers never entered cladefsd::read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Give the receiver a brief moment to enqueue the remaining pipelined messages.
+    std::thread::sleep(Duration::from_millis(50));
+    drop(vm);
+
+    // Wait until `run_connection` marks the connection `closing` (EOF observed), then release the
+    // 8 in-flight reads and immediately call `SyncCell` + `StatCell`.
+    let daemon = crate::Daemon::process();
+    let key = crate::cells::cell_dir_key(&path);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while daemon.table.writer(&key).is_some_and(|w| !w.going()) {
+        assert!(std::time::Instant::now() < deadline, "connection never entered closing");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Let `peer.gone()` and backlog pruning run before unblocking the 8 active workers.
+    std::thread::sleep(Duration::from_millis(50));
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    control(crate::cells::sync(daemon, path.clone())).unwrap();
+    let _ = control(crate::cells::stat(daemon, path.clone())).unwrap();
+
+    let total_reads = entered.load(Ordering::Acquire);
+    assert_eq!(
+        total_reads,
+        INITIAL_BLOCKED,
+        "dead VM connection served {} queued reads after peer exited (total {total_reads})",
+        total_reads.saturating_sub(INITIAL_BLOCKED)
+    );
+
+    // Confirm the pipelined WRITE + COMMIT still survived teardown and a fresh VM can reopen it.
+    let reopened =
+        CellClient::over(UnixStream::connect(&socket).unwrap(), &path, Opening::Existing).unwrap();
+    let got =
+        read(&reopened, ExtentId { cell: extent.cell, sequence: write_seq }, 0, BLOCK).unwrap();
+    assert_eq!(got, write_data);
+    drop(reopened);
+}
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 mod guest_exports;

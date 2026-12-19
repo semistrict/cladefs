@@ -1106,6 +1106,7 @@ impl Vm {
             runs,
             discards: pending_discards,
             wp_ns,
+            cancel: self.gone.clone(),
         })?;
         let (committed, returned_runs) = match done {
             Some((CopyOutcome::Sync(res), runs)) => (res, runs),
@@ -1219,8 +1220,13 @@ impl Vm {
             return Ok(None);
         }
         loop {
-            while let Some(fault) = self.pending_faults.pop_front() {
-                self.fault_sync(fault)?;
+            let gone = self.gone.load(Ordering::Acquire);
+            if gone {
+                self.pending_faults.clear();
+            } else {
+                while let Some(fault) = self.pending_faults.pop_front() {
+                    self.fault_sync(fault)?;
+                }
             }
             let recv = match self.committer.as_ref() {
                 Some(worker) => worker.try_recv_copy(),
@@ -1234,11 +1240,15 @@ impl Vm {
                 }
                 Err(TryRecvError::Empty) => {}
             }
-            match self.uffd().next(100, Some(bell.fd())) {
-                Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
-                Ok(Next::Also) => bell.answer(),
-                Ok(Next::Nothing) => {}
-                Err(err) => return Err(format!("its faults: {err}")),
+            if gone {
+                bell.wait(100).map_err(|err| format!("waiting for copy worker: {err}"))?;
+            } else {
+                match self.uffd().next(100, Some(bell.fd())) {
+                    Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
+                    Ok(Next::Also) => bell.answer(),
+                    Ok(Next::Nothing) => {}
+                    Err(err) => return Err(format!("its faults: {err}")),
+                }
             }
         }
     }
@@ -1246,7 +1256,8 @@ impl Vm {
     /// Waits for `pred` on the async flush worker's shared state while continuing to serve
     /// `userfaultfd` faults synchronously (respecting any active `self.reclaim_wp` write freeze via
     /// [`Vm::fault_sync`]; review 380 findings 2292 & 2294, review 387 finding 2325, review 842
-    /// #4936).
+    /// #4936). Once `self.gone` is observed, stops servicing UFFD faults for the dead peer and
+    /// waits only on `bell` (board 18707).
     #[cfg(target_os = "linux")]
     pub(super) fn wait_for_flush_condition<F>(&mut self, pred: F) -> Result<(), String>
     where
@@ -1256,6 +1267,11 @@ impl Vm {
             return Ok(());
         };
         wait_for_flush_with(&shared, pred, |bell| {
+            if self.gone.load(Ordering::Acquire) {
+                self.pending_faults.clear();
+                bell.wait(100).map_err(|err| format!("waiting for disk drain: {err}"))?;
+                return Ok(());
+            }
             while let Some(fault) = self.pending_faults.pop_front() {
                 self.fault_sync(fault)?;
             }
