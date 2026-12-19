@@ -1170,6 +1170,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_guest"
+version = "0.1.0"
+dependencies = [
+ "cladefs_9p_guest",
+ "cladefs_lisafs_guest",
+ "cladefs_nfs_guest",
+ "libc",
+]
+
+[[package]]
 name = "cladefs_lisafs_guest"
 version = "0.1.0"
 dependencies = [

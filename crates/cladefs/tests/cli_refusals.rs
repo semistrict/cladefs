@@ -14,19 +14,21 @@ fn refuses(bin: &str, args: &[&str], code: i32, reason: &str) {
 
 #[test]
 fn malformed_arguments_are_rejected_before_startup() {
-    for server in [
-        env!("CARGO_BIN_EXE_cladefs-9pd"),
-        env!("CARGO_BIN_EXE_cladefs-lisafsd"),
-        env!("CARGO_BIN_EXE_cladefs-nfsd"),
-        env!("CARGO_BIN_EXE_cladefs-gofer"),
-    ] {
-        refuses(server, &["--invalid"], 2, "unknown argument: --invalid");
+    // The fused guest program (board 18848): each server by its subcommand, and none without one.
+    let guest = env!("CARGO_BIN_EXE_cladefs-guest");
+    for server in ["lisafsd", "9pd", "nfsd"] {
+        refuses(guest, &[server, "--invalid"], 2, "unknown argument: --invalid");
     }
+    refuses(guest, &["--invalid"], 2, "usage: cladefs-guest");
+    refuses(env!("CARGO_BIN_EXE_cladefs-gofer"), &["--invalid"], 2, "unknown argument: --invalid");
     // The gofer runs confined but for an explicit opt-out (board 17799): serving a host directory,
     // which it can't confine itself to, needs it; its removed code cache is refused by name.
     let gofer = env!("CARGO_BIN_EXE_cladefs-gofer");
     refuses(gofer, &["--root", "/", "--io-fd", "3"], 2, "--root serves a host directory");
     refuses(gofer, &["--wasm-cache", "/tmp/cache"], 2, "--wasm-cache was removed");
+    // Its guest is fused into its helper: the binary and initrd it was handed are refused by name.
+    refuses(gofer, &["--lisafsd-bin", "/tmp/lisafsd"], 2, "--lisafsd-bin was removed");
+    refuses(gofer, &["--initrd", "/tmp/initrd"], 2, "--initrd was removed");
     refuses(env!("CARGO_BIN_EXE_machined"), &["--invalid"], 2, "unexpected argument");
     refuses(env!("CARGO_BIN_EXE_libmachine-agent"), &["--port", "4294967296"], 2, "usage:");
     refuses(env!("CARGO_BIN_EXE_cladefs-setup"), &["format"], 1, "expected probe|format DIR");
