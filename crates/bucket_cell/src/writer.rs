@@ -1357,7 +1357,7 @@ impl<B: Bucket> Writer<B> {
     /// `GET head` so a single confirmation `GET head` counts BOTH the uploaded segment prefix
     /// `..=through` AND the state naming it (3 sequential bucket requests `PUT seg -> PUT state ->
     /// GET head` instead of 4). The remaining 3 steps are each strictly required by
-    /// `specs/bucket/Bucket.tla` (`WriteState`, `prefix_before_get`, `states_trusted`): segments
+    /// `crates/spec_models/src/bucket.rs` (`WriteState`, `prefix_before_get`, `states_trusted`): segments
     /// must land before a state names their `end`, and the confirmation `GET head` must follow
     /// `PUT state` to prove the writer was not taken over before either landed.
     async fn acknowledge_by_get(&self) -> Result<Option<u64>, Error> {

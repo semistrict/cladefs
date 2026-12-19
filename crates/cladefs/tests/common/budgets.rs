@@ -8,10 +8,7 @@
 //! (`tests/madsim.rs`).
 //!
 //! Every control RPC a VM's boot makes is to answer within [`BUDGET`], at the Ordered and the Fast
-//! WAL levels alike: a boot's cell work under 100 ms (doc-33, "Cells made off the bucket path"):
-//! doc-33 takes a cell with one record CAS and writes of new keys, and makes cells on the host,
-//! their heads created in the background, so no control RPC's path trips a bucket's per-key
-//! rewrite rate limit (specs/bucket's BucketLocalMake and BucketLocalFork).
+//! WAL levels alike: a boot's cell work under 100 ms.
 //! An RPC that misses fails its test, unless `tests/budget-known` lists it, under the open
 //! task that brings it within: then it is said, as a known failure, and fails the test the day it
 //! meets it, so that the list can't keep an entry its fix made stale (as xfstests'
