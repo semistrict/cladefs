@@ -995,13 +995,30 @@ impl Connection {
                     return Err(Errno::EROFS);
                 }
                 let image = self.block_image().ok_or(Errno::EINVAL)?;
-                let data = match *data {
-                    Data::Inline(bytes) => VolatileSlice::from(bytes),
-                    Data::Transfer { at, len } => {
-                        self.transfer.get().ok_or(Errno::EINVAL)?.slice(at, len)?
+                let run_bytes = (runs.len() * cladefs_wire::wire::BLOCK_RUN_BYTES) as u64;
+                let (data, already_charged, own_charge) = match *data {
+                    Data::Inline(bytes) => {
+                        (VolatileSlice::from(bytes), true, run_bytes + bytes.len() as u64)
                     }
+                    Data::Transfer { at, len } => (
+                        self.transfer.get().ok_or(Errno::EINVAL)?.slice(at, len)?,
+                        false,
+                        run_bytes,
+                    ),
                 };
-                image.commit(open_cell, runs, data, *size, *sync, *uploaded, *more).await
+                image
+                    .commit(
+                        open_cell,
+                        runs,
+                        data,
+                        *size,
+                        *sync,
+                        *uploaded,
+                        *more,
+                        already_charged,
+                        own_charge,
+                    )
+                    .await
             }
             Request::BlockDiscard { offset, len } => {
                 if self.is_read_only() {

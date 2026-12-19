@@ -118,7 +118,9 @@ fn urge_upload(open_cell: &OpenCell) {
 }
 
 /// A `Vec<u8>` whose allocated capacity is charged against the tenant's governed
-/// [`crate::in_flight::InFlight`] budget until dropped.
+/// [`crate::in_flight::InFlight`] budget until dropped (unless `charged == 0`, in which case it
+/// is an unpoolable buffer for a synchronous inline commit already covered by the receive path's
+/// `in_flight` charge for the full duration of the call).
 struct BudgetedBuf {
     buf: Vec<u8>,
     charged: u64,
@@ -128,6 +130,16 @@ struct BudgetedBuf {
 impl BudgetedBuf {
     fn empty(in_flight: Arc<crate::in_flight::InFlight>) -> Self {
         Self { buf: Vec::new(), charged: 0, in_flight }
+    }
+
+    /// Allocates an unpoolable buffer for a synchronous inline `BLOCK_COMMIT` whose bytes are
+    /// already charged to `in_flight` by the connection's receive path until `commit()` returns.
+    /// Dropped by `run_flusher` before signaling `sync_reply`, so it never outlives the caller's
+    /// charge and never waits on budget it holds itself.
+    fn covered_by_caller(min_cap: usize, in_flight: Arc<crate::in_flight::InFlight>) -> Self {
+        let mut buf = Vec::new();
+        buf.reserve_exact(min_cap);
+        Self { buf, charged: 0, in_flight }
     }
 
     fn try_alloc(in_flight: &Arc<crate::in_flight::InFlight>, min_cap: usize) -> Option<Self> {
@@ -144,16 +156,25 @@ impl BudgetedBuf {
         Some(Self { buf, charged: actual, in_flight: Arc::clone(in_flight) })
     }
 
-    async fn alloc_waiting(in_flight: &Arc<crate::in_flight::InFlight>, min_cap: usize) -> Self {
+    /// Waits for governed `in_flight` budget without deadlocking on `own_charge` already held by
+    /// the current request on the connection's receive path.
+    async fn alloc_waiting(
+        in_flight: &Arc<crate::in_flight::InFlight>,
+        min_cap: usize,
+        own_charge: u64,
+    ) -> Self {
         let want = min_cap as u64;
-        if want > 0 {
-            in_flight.take(want).await;
+        let wait_bytes = want.min(in_flight.budget().saturating_sub(own_charge));
+        if wait_bytes > 0 {
+            in_flight.take(wait_bytes).await;
         }
         let mut buf = Vec::new();
         buf.reserve_exact(min_cap);
         let actual = buf.capacity() as u64;
-        if actual > want {
-            in_flight.add(actual - want);
+        if actual > wait_bytes {
+            in_flight.add(actual - wait_bytes);
+        } else if wait_bytes > actual {
+            in_flight.sub(wait_bytes - actual);
         }
         Self { buf, charged: actual, in_flight: Arc::clone(in_flight) }
     }
@@ -276,19 +297,21 @@ impl QueueState {
             if bbuf.try_grow_to(min_cap) {
                 return Some(bbuf);
             }
-            // Budget exhausted before growing: return the pooled buffer unchanged and let the
-            // caller wait for governed budget room.
-            self.buf_pool_cap = self.buf_pool_cap.saturating_add(old_cap);
-            self.buf_pool.push(bbuf);
-            None
-        } else {
-            BudgetedBuf::try_alloc(in_flight, min_cap)
+            // Budget exhausted before growing: drop this buffer and the rest of the idle pool
+            // immediately so their governed budget is freed without waiting for `IDLE_SHRINK_DELAY`,
+            // then retry once.
+            drop(bbuf);
+            self.buf_pool.clear();
+            self.buf_pool_cap = 0;
+            return BudgetedBuf::try_alloc(in_flight, min_cap);
         }
+        BudgetedBuf::try_alloc(in_flight, min_cap)
     }
 
     fn recycle_buf(&mut self, mut bbuf: BudgetedBuf) {
         let cap = bbuf.buf.capacity();
         if cap == 0
+            || bbuf.charged == 0
             || cap > MAX_POOLED_BUF_BYTES
             || self.buf_pool.len() >= MAX_POOLED_BUFS
             || self.buf_pool_cap.saturating_add(cap) > MAX_POOLED_BUF_TOTAL
@@ -532,6 +555,8 @@ impl BlockImage {
         sync: bool,
         uploaded: bool,
         more: bool,
+        already_charged: bool,
+        own_charge: u64,
     ) -> Result<(), Errno> {
         if self.read_only {
             return Err(Errno::EROFS);
@@ -652,16 +677,27 @@ impl BlockImage {
                 }
                 queue.wake.notify_one();
                 if need_budget {
-                    held_buf =
-                        Some(BudgetedBuf::alloc_waiting(&queue.in_flight, bytes.len()).await);
+                    if already_charged {
+                        // Inline payload bytes are already charged on the receive path until this
+                        // call returns: waiting on `in_flight.take(bytes.len())` could deadlock on
+                        // our own charge when `2 * bytes.len() > budget`, so fall through to the
+                        // synchronous path where the receive charge covers the buffer directly.
+                        break;
+                    }
+                    held_buf = Some(
+                        BudgetedBuf::alloc_waiting(&queue.in_flight, bytes.len(), own_charge).await,
+                    );
                 } else {
                     listener.await;
                 }
             }
         }
 
-        // Synchronous path: reserve governed memory outside the queue lock if no pooled buffer is
-        // immediately available, then enqueue with `sync_reply` and await completion.
+        // Synchronous path: inline payloads are already charged on the receive path until `rx`
+        // resolves (and `run_flusher` drops unpoolable `charged == 0` buffers before signaling
+        // `sync_reply`), so use `covered_by_caller` rather than double-charging or waiting on our
+        // own charge; transfer payloads reserve governed memory outside the queue lock if no
+        // pooled buffer is immediately available.
         let mut prealloc: Option<BudgetedBuf> = None;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut tx = Some(tx);
@@ -674,8 +710,11 @@ impl BlockImage {
                 if s.closing {
                     return Err(Errno::EIO);
                 }
-                let bbuf =
-                    prealloc.take().or_else(|| s.try_take_buf(&queue.in_flight, bytes.len()));
+                let bbuf = if already_charged {
+                    Some(BudgetedBuf::covered_by_caller(bytes.len(), Arc::clone(&queue.in_flight)))
+                } else {
+                    prealloc.take().or_else(|| s.try_take_buf(&queue.in_flight, bytes.len()))
+                };
                 if let Some(mut bbuf) = bbuf {
                     let seq = s.next_seq;
                     s.next_seq = seq.wrapping_add(1).max(1);
@@ -703,7 +742,8 @@ impl BlockImage {
                 break;
             }
             queue.wake.notify_one();
-            prealloc = Some(BudgetedBuf::alloc_waiting(&queue.in_flight, bytes.len()).await);
+            prealloc =
+                Some(BudgetedBuf::alloc_waiting(&queue.in_flight, bytes.len(), own_charge).await);
         }
         queue.wake.notify_one();
         rx.await.map_err(|_| Errno::EIO)??;
@@ -895,7 +935,10 @@ impl BlockImage {
                         && let BlockTarget::Live(open_cell, peer) = target
                     {
                         // Retry failed while holding a prior pin for potentially stale mappings:
-                        // revoke our range and wait for client ack before dropping `prev_pin`.
+                        // best-effort revoke of our range before dropping `prev_pin`. Ignoring an
+                        // `unmap` error is safe because `unmap` only fails if the window/cell is
+                        // already torn down, and `reclaim_dying_safely` still checks
+                        // `mapped_ranges_of_extents` and remaps any live mappings before freeing.
                         let _ = open_cell.unmap(offset, len);
                         peer.acks.made_taking().await;
                     }
@@ -905,8 +948,10 @@ impl BlockImage {
             }
         }
         if let BlockTarget::Live(open_cell, peer) = target {
-            // Exhausted retries under continuous concurrent flushes: revoke our mapped range and
-            // wait for client ack before releasing `prev_pin` so no stale extent stays mapped.
+            // Exhausted retries under continuous concurrent flushes: best-effort revoke of our
+            // range before releasing `prev_pin`. Ignoring an `unmap` error is safe because `unmap`
+            // only fails if the window/cell is already torn down, and `reclaim_dying_safely` still
+            // remaps any surviving mapped dying extents before freeing them.
             let _ = open_cell.unmap(offset, len);
             peer.acks.made_taking().await;
         }
