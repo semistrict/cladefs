@@ -13,9 +13,9 @@ use crate::evidence::{self, Unit};
 use crate::identity::{self, Details, Entry, Identity, Registry};
 use crate::keys::{Dek, InheritedDek, Kek};
 use crate::layout::{
-    self, ActiveWal, CellId, Contents, Continued, EpochState, FORMAT, FastWal, Footer, Fsync, Head,
-    Keys as _, Kind, Location, Mirror, NewVersion, Origin, Paths, Record, Reference, Retired,
-    Version,
+    self, ActiveWal, CellId, Contents, Continued, EphemeralKeeper, EpochState, FORMAT, FastWal,
+    Footer, Fsync, Head, Keys as _, Kind, Location, Mirror, NewVersion, Origin, Paths, Record,
+    Reference, Retired, Version,
 };
 use crate::objectid::BlockTaker;
 use crate::passed::{CollectorLease, Passed, Sum, Usage};
@@ -47,7 +47,11 @@ fn every_frozen_version_is_read() {
 #[test]
 fn every_object_kind_refuses_other_versions_and_trailing_bytes() {
     for (name, bytes) in BucketLayout::write() {
-        if name == "keys" || name == "evidence-units" {
+        if name == "keys"
+            || name == "evidence-units"
+            || name == "ephemeral-keeper"
+            || name == "ephemeral-keeper-retired"
+        {
             continue;
         }
         // Trailing byte refused.
@@ -372,6 +376,178 @@ fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
     });
 }
 
+/// Checks format 41 records and states remain readable at format 42, storage v9 still writes
+/// format 41 and refuses v42 `EphemeralKeeper` encoding (`FormatGated`), storage v10 writes
+/// format 42, and `EphemeralKeeper` preserves unknown fields across rewrites (board 17515).
+#[test]
+fn v41_records_convert_and_ephemeral_keeper_is_gated_until_storage_v10() {
+    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 41);
+    for (name, bytes) in cases {
+        if name.starts_with("head-") {
+            let decoded = Record::decode(CELL, &bytes).unwrap();
+            assert_eq!(decoded.format, 41, "{name}");
+        } else if name.starts_with("state-") {
+            let raw: EpochState = layout::decode(&bytes).unwrap();
+            let decoded = EpochState::decode(CELL, raw.epoch, raw.n, &bytes).unwrap();
+            assert_eq!(decoded.format, 41, "{name}");
+        }
+    }
+
+    let wal_rec = Record::of(&Head { paths: Paths::NEW, ..head_wal() });
+    let (fmt9, bytes9) = wal_rec.encode_for_storage(layout::STORAGE_LOCAL_PUNCH_TAIL).unwrap();
+    assert_eq!(fmt9, layout::FORMAT_STORAGE_V8);
+    assert_eq!(Record::decode(CELL, &bytes9).unwrap().format, 41);
+    let (fmt10, bytes10) = wal_rec.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER).unwrap();
+    assert_eq!(fmt10, 42);
+    assert_eq!(Record::decode(CELL, &bytes10).unwrap().format, 42);
+
+    let mut keeper = EphemeralKeeper::initial(0x2a, FORMAT.current);
+    assert!(matches!(
+        keeper.encode_for_storage(layout::STORAGE_LOCAL_PUNCH_TAIL),
+        Err(crate::Error::FormatGated {
+            family: "storage",
+            needed: layout::STORAGE_EPHEMERAL_KEEPER,
+            gated: layout::STORAGE_LOCAL_PUNCH_TAIL,
+        })
+    ));
+    keeper.unknown.insert("future_flag".into(), serde_json::json!({"nested": [1, true]}));
+    let (kfmt, kbytes) = keeper.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER).unwrap();
+    assert_eq!(kfmt, 42);
+    let decoded = EphemeralKeeper::decode(&kbytes).unwrap();
+    assert_eq!(decoded, keeper);
+    // Joining and removing incarnations preserve unknown fields verbatim across rewrites.
+    let joined = decoded.joined(0x99, CHILD).unwrap().unwrap();
+    assert_eq!(joined.unknown, keeper.unknown);
+    let retired = joined
+        .without(&std::collections::BTreeSet::from([0x2a, 0x99]))
+        .unwrap()
+        .unwrap();
+    assert!(retired.is_retired());
+    assert_eq!(retired.unknown, keeper.unknown);
+    let (_, retired_bytes) = retired.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER).unwrap();
+    assert_eq!(EphemeralKeeper::decode(&retired_bytes).unwrap(), retired);
+}
+
+/// Checks `EphemeralKeeper::decode` rejects illegal combinations, version bounds, trailing bytes,
+/// and hostile edge inputs.
+#[test]
+fn ephemeral_keeper_decode_refuses_illegal_inputs_and_hostile_edges() {
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+
+    let valid = EphemeralKeeper::initial(1, FORMAT.current).encode();
+    let mut trailing = valid.clone();
+    trailing.push(b'x');
+    assert!(EphemeralKeeper::decode(&trailing).is_err(), "trailing bytes must be refused");
+    assert!(EphemeralKeeper::decode(&[0xff, 0xfe]).is_err(), "non-UTF-8 must be refused");
+    assert!(
+        EphemeralKeeper::decode(&vec![b' '; layout::MAX_EPHEMERAL_KEEPER_BYTES + 1]).is_err(),
+        "oversized keeper must be refused"
+    );
+
+    // Format bounds: < 42 and > current must be refused as BucketFormat.
+    for wrong in [0, 38, 39, 40, 41, FORMAT.current + 1, u32::MAX] {
+        let json = format!(r#"{{"format":{wrong},"swaps":0,"incarnations":[1]}}"#);
+        let err = EphemeralKeeper::decode(json.as_bytes())
+            .expect_err(&format!("format {wrong} must be refused"));
+        assert!(matches!(err, crate::Error::BucketFormat(v) if v == wrong), "{wrong}: {err:?}");
+    }
+
+    // Illegal field combinations:
+    // 1. Empty incarnations with swaps == 0
+    assert!(matches!(
+        EphemeralKeeper::decode(br#"{"format":42,"swaps":0,"incarnations":[]}"#),
+        Err(crate::Error::Corrupt(_))
+    ));
+    // 2. Incarnation 0
+    assert!(matches!(
+        EphemeralKeeper::decode(br#"{"format":42,"swaps":0,"incarnations":[0]}"#),
+        Err(crate::Error::Corrupt(_))
+    ));
+    assert!(matches!(
+        EphemeralKeeper::decode(br#"{"format":42,"swaps":1,"incarnations":[0,7]}"#),
+        Err(crate::Error::Corrupt(_))
+    ));
+    // 3. swaps == u64::MAX
+    let max_swaps = format!(r#"{{"format":42,"swaps":{},"incarnations":[1]}}"#, u64::MAX);
+    assert!(matches!(
+        EphemeralKeeper::decode(max_swaps.as_bytes()),
+        Err(crate::Error::Corrupt(_))
+    ));
+    // 4. More than MAX_EPHEMERAL_INCARNATIONS (64 ok, 65 refused)
+    let ok_64 = EphemeralKeeper {
+        format: 42,
+        swaps: 1,
+        incarnations: (1..=layout::MAX_EPHEMERAL_INCARNATIONS as u64).collect(),
+        unknown: serde_json::Map::new(),
+    };
+    assert_eq!(EphemeralKeeper::decode(&ok_64.encode()).unwrap(), ok_64);
+    let bad_65 = serde_json::to_vec(&EphemeralKeeper {
+        format: 42,
+        swaps: 1,
+        incarnations: (1..=(layout::MAX_EPHEMERAL_INCARNATIONS as u64 + 1)).collect(),
+        unknown: serde_json::Map::new(),
+    })
+    .unwrap();
+    assert!(matches!(EphemeralKeeper::decode(&bad_65), Err(crate::Error::Corrupt(_))));
+
+    // Edge-heavy proptest over format, swaps, incarnation counts and values.
+    let edge_u64 = prop_oneof![
+        Just(0u64),
+        Just(1u64),
+        Just(2u64),
+        Just(u64::MAX - 1),
+        Just(u64::MAX),
+        any::<u64>(),
+    ];
+    let edge_fmt = prop_oneof![
+        Just(0u32),
+        Just(39u32),
+        Just(41u32),
+        Just(42u32),
+        Just(FORMAT.current + 1),
+        any::<u32>(),
+    ];
+    let edge_len = prop_oneof![
+        Just(0usize),
+        Just(1usize),
+        Just(2usize),
+        Just(layout::MAX_EPHEMERAL_INCARNATIONS),
+        Just(layout::MAX_EPHEMERAL_INCARNATIONS + 1),
+        0usize..=70,
+    ];
+    let mut runner = proptest::test_runner::TestRunner::new(
+        proptest::test_runner::Config::with_cases(256),
+    );
+    let strat = (
+        edge_fmt,
+        edge_u64.clone(),
+        edge_len.prop_flat_map(move |n| prop::collection::vec(edge_u64.clone(), n)),
+    );
+    runner
+        .run(&strat, |(format, swaps, incs)| {
+            let set: BTreeSet<u64> = incs.into_iter().collect();
+            let raw = serde_json::to_vec(&EphemeralKeeper {
+                format,
+                swaps,
+                incarnations: set.clone(),
+                unknown: serde_json::Map::new(),
+            })
+            .unwrap();
+            let expected_ok = (layout::EPHEMERAL_KEEPER_MIN_FORMAT..=FORMAT.current)
+                .contains(&format)
+                && swaps < u64::MAX
+                && !set.contains(&0)
+                && !(set.is_empty() && swaps == 0)
+                && set.len() <= layout::MAX_EPHEMERAL_INCARNATIONS
+                && raw.len() <= layout::MAX_EPHEMERAL_KEEPER_BYTES;
+            let decoded = EphemeralKeeper::decode(&raw);
+            prop_assert_eq!(decoded.is_ok(), expected_ok, "raw={}", String::from_utf8_lossy(&raw));
+            Ok(())
+        })
+        .unwrap();
+}
+
 /// The record of `head`, a cell made of 39: every epoch's objects under its own path.
 fn record(head: Head) -> Vec<u8> {
     Record::of(&Head { paths: Paths::NEW, origin_paths: Some(Paths::NEW), ..head }).encode()
@@ -538,6 +714,7 @@ fn grammar_keys() -> Vec<String> {
         layout::hold(PARENT, 7, 0x1234, 0x2a),
         layout::mirror(PARENT, 7),
         layout::ephemeral_reference(PARENT, 7, 0x2a, CHILD),
+        layout::ephemeral_keeper(PARENT, 7, CHILD),
         layout::ephemeral_index(0x2a, CELL, 7, CHILD),
         layout::decommissioned(0x1234, 0x2a),
         evidence_key(),
@@ -583,6 +760,26 @@ impl formats::golden::Family for BucketLayout {
             ("retired", layout::encode(&Retired::NOW)),
             ("mirror", layout::encode(&Mirror::NOW)),
             ("mirror-copying", layout::encode(&Mirror::copying(0x42))),
+            (
+                "ephemeral-keeper",
+                EphemeralKeeper {
+                    format: FORMAT.current,
+                    swaps: 1,
+                    incarnations: std::collections::BTreeSet::from([0x2a, 0x3b]),
+                    unknown: serde_json::Map::new(),
+                }
+                .encode(),
+            ),
+            (
+                "ephemeral-keeper-retired",
+                EphemeralKeeper {
+                    format: FORMAT.current,
+                    swaps: 2,
+                    incarnations: std::collections::BTreeSet::new(),
+                    unknown: serde_json::Map::new(),
+                }
+                .encode(),
+            ),
             ("objectid", layout::encode(&BlockTaker::of(0x88))),
             ("segment-footer", layout::encode_segment_footer(&segment_footer())),
             ("own-extent-footer", layout::own_extent_footer(ExtentId::new(CELL.id, 42))),
@@ -620,7 +817,7 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(39)),
             },
-            40 | 41 => Self::read_as(case, bytes, Some(version)),
+            40..=42 => Self::read_as(case, bytes, Some(version)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -632,11 +829,11 @@ impl formats::golden::Family for BucketLayout {
     fn fingerprint(version: u32) -> Option<String> {
         let head = match version {
             39 => layout::v39::Record::fingerprint(),
-            40 | 41 => Record::fingerprint(),
+            40..=42 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
-            39..=41 => Mirror::fingerprint(),
+            39..=42 => Mirror::fingerprint(),
             _ => return None,
         };
         let states = match version {
@@ -705,6 +902,9 @@ impl BucketLayout {
             "reference" => fmt(Reference::decode(bytes).map(|r| format!("{r:#?}"))),
             "retired" => fmt(Retired::decode(bytes).map(|r| format!("{r:#?}"))),
             "mirror" | "mirror-copying" => fmt(Mirror::decode(bytes).map(|m| format!("{m:#?}"))),
+            "ephemeral-keeper" | "ephemeral-keeper-retired" => {
+                fmt(EphemeralKeeper::decode(bytes).map(|k| format!("{k:#?}")))
+            }
             "objectid" => fmt(BlockTaker::decode(bytes).map(|b| format!("{b:#?}"))),
             "segment-footer" => {
                 fmt(layout::decode_segment_footer(bytes).map(|f| format!("{f:#?}")))
@@ -782,6 +982,12 @@ impl BucketLayout {
                     let reader_pin = Kind::ReaderPin { parent: CELL, at: 0 }.name();
                     if !seen.contains(&reader_pin) {
                         return Err(format!("missing key kind {reader_pin:?}"));
+                    }
+                }
+                if version.is_some_and(|v| v >= 42) {
+                    let keeper = Kind::EphemeralKeeper { parent: CELL, at: 0, child: CHILD }.name();
+                    if !seen.contains(&keeper) {
+                        return Err(format!("missing key kind {keeper:?}"));
                     }
                 }
                 Ok(lines.join("\n") + "\n")

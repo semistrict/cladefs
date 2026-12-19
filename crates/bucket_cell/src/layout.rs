@@ -111,11 +111,15 @@ pub struct Child {
 /// - 41 (board 16957), ungated at `storage` v8 ([`STORAGE_READER_PINS`]): [`Kind::ReaderPin`]
 ///   (`<C>refs/<at>/reader-pins/<run>`), expiring per-reader GC pins that keep a read-only open's
 ///   snapshot alive in the bucket without modifying the cell's head.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 41);
+/// - 42, ungated at `storage` v10 ([`STORAGE_EPHEMERAL_KEEPER`]): [`Kind::EphemeralKeeper`]
+///   (`<C>refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>`), a single set-valued JSON keeper per
+///   `(origin, child)` holding active host incarnations and updated by conditional CAS, so
+///   abandonment decides via one atomic GET instead of a single-page origin listing.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 42);
 
 /// Format version range accepted on read for unchanged immutable framed-object footers and
 /// checkpoint appendices (`segment-footer`, `checkpoint-footer`, `checkpoint-appendix`,
-/// `own-extent-footer`), whose wire layout did not change between bucket layouts 31 and 41.
+/// `own-extent-footer`), whose wire layout did not change between bucket layouts 31 and 42.
 /// Keeps pre-39 framed data objects readable in place without copying data after a metadata-only
 /// migration to layout 39+ (hotbed question 738).
 pub const DATA_FOOTER_FORMAT: formats::Format =
@@ -138,6 +142,10 @@ pub const STORAGE_READER_PINS: u32 = 8;
 /// bucket-backed cells' un-uploaded tails (board 17310).
 pub const STORAGE_LOCAL_PUNCH_TAIL: u32 = 9;
 
+/// Bucket `storage` ratchet version that ungates `bucket layout` v42 ([`Kind::EphemeralKeeper`]
+/// set-valued per-child ephemeral keepers at `refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>`).
+pub const STORAGE_EPHEMERAL_KEEPER: u32 = 10;
+
 /// Bucket layout format written when a bucket's `storage` ratchet is at version 6 (doc-28): taking
 /// records of [`v39::Record`] and per-epoch [`v39::EpochState`]s without [`Record::wal`].
 pub const FORMAT_STORAGE_V6: u32 = 39;
@@ -146,10 +154,16 @@ pub const FORMAT_STORAGE_V6: u32 = 39;
 /// `Fsync::Wal` / `Record::wal`, without `Kind::ReaderPin`.
 pub const FORMAT_STORAGE_V7: u32 = 40;
 
+/// Bucket layout format written when a bucket's `storage` ratchet is at versions 8–9 (doc-28):
+/// `Kind::ReaderPin`, without `Kind::EphemeralKeeper`.
+pub const FORMAT_STORAGE_V8: u32 = 41;
+
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_READER_PINS {
+    if storage >= STORAGE_EPHEMERAL_KEEPER {
         FORMAT.current
+    } else if storage >= STORAGE_READER_PINS {
+        FORMAT_STORAGE_V8
     } else if storage >= STORAGE_WAL {
         FORMAT_STORAGE_V7
     } else {
@@ -638,7 +652,7 @@ impl Record {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let record = match format {
             39 => Self::decode_v39_fields(bytes)?,
-            40 | 41 => decode::<Self>(bytes)?,
+            40..=42 => decode::<Self>(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
@@ -833,7 +847,7 @@ impl EpochState {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let state: Self = match format {
             39 => decode::<v39::EpochState>(bytes)?.into_current(),
-            40 | 41 => decode(bytes)?,
+            40..=42 => decode(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         if (state.epoch, state.n) != (epoch, n) {
@@ -1251,6 +1265,179 @@ impl Retired {
             39.. => decode(bytes),
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         }
+    }
+}
+
+/// First bucket layout version carrying set-valued per-child [`EphemeralKeeper`] objects.
+pub const EPHEMERAL_KEEPER_MIN_FORMAT: u32 = 42;
+
+/// Maximum encoded size accepted from untrusted [`EphemeralKeeper`] bytes (4 KiB).
+pub const MAX_EPHEMERAL_KEEPER_BYTES: usize = 4 << 10;
+
+/// Maximum number of concurrent host incarnations permitted in a single [`EphemeralKeeper`].
+pub const MAX_EPHEMERAL_INCARNATIONS: usize = 64;
+
+/// cladefs: set-valued per-child ephemeral keeper body at [`ephemeral_keeper`]
+/// (`<parent>/refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>`, bucket layout v42+,
+/// [`STORAGE_EPHEMERAL_KEEPER`]).
+///
+/// JSON carrying its format version, monotonic `swaps` counter (so distinct states produce distinct
+/// bytes/ETags even across `A -> B -> A` return migrations), the set of live host incarnations
+/// holding the fork, and any unknown fields from newer builds preserved across rewrites
+/// (board 17515).
+///
+/// An empty `incarnations` set (`swaps >= 1`) is the terminal `Retired` state: no migration may
+/// join it, and the retiring caller follows the conditional write to `{}` with an unconditional
+/// `DELETE`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EphemeralKeeper {
+    pub format: u32,
+    pub swaps: u64,
+    pub incarnations: BTreeSet<u64>,
+    /// Fields of builds newer than this one, kept as found across rewrites.
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+impl EphemeralKeeper {
+    /// Initial keeper body for a newly created ephemeral fork held solely by `incarnation`
+    /// (`swaps == 0`).
+    pub fn initial(incarnation: u64, format: u32) -> Self {
+        let mut incarnations = BTreeSet::new();
+        incarnations.insert(incarnation);
+        Self { format, swaps: 0, incarnations, unknown: serde_json::Map::new() }
+    }
+
+    /// Whether this keeper has reached the terminal `Retired` state (`incarnations.is_empty()`).
+    pub fn is_retired(&self) -> bool {
+        self.incarnations.is_empty()
+    }
+
+    /// Returns a new keeper with `incarnation` added and `swaps` incremented, preserving `unknown`
+    /// fields. Returns `Ok(None)` if `incarnation` is already present. Fails with `Error::Deleted`
+    /// if the keeper is already terminally retired, or `Error::Corrupt` if `incarnation == 0`,
+    /// `swaps` would overflow, or the incarnation cap would be exceeded.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn joined(&self, incarnation: u64, child: CellId) -> Result<Option<Self>, crate::Error> {
+        if incarnation == 0 {
+            return Err(crate::Error::Corrupt(
+                "ephemeral keeper cannot hold incarnation 0".into(),
+            ));
+        }
+        if self.is_retired() {
+            return Err(crate::Error::Deleted);
+        }
+        if self.incarnations.contains(&incarnation) {
+            return Ok(None);
+        }
+        if self.incarnations.len() >= MAX_EPHEMERAL_INCARNATIONS {
+            return Err(crate::Error::Corrupt(format!(
+                "ephemeral keeper for {child} already holds {MAX_EPHEMERAL_INCARNATIONS} incarnations"
+            )));
+        }
+        let swaps = self
+            .swaps
+            .checked_add(1)
+            .filter(|&s| s < u64::MAX)
+            .ok_or_else(|| crate::Error::Corrupt("ephemeral keeper swaps exhausted".into()))?;
+        let mut next = self.clone();
+        next.swaps = swaps;
+        next.incarnations.insert(incarnation);
+        Ok(Some(next))
+    }
+
+    /// Returns a new keeper with every incarnation in `dead` removed and `swaps` incremented,
+    /// preserving `unknown` fields. Returns `Ok(None)` if none of `dead` are present.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn without(&self, dead: &BTreeSet<u64>) -> Result<Option<Self>, crate::Error> {
+        if !self.incarnations.iter().any(|inc| dead.contains(inc)) {
+            return Ok(None);
+        }
+        let swaps = self
+            .swaps
+            .checked_add(1)
+            .filter(|&s| s < u64::MAX)
+            .ok_or_else(|| crate::Error::Corrupt("ephemeral keeper swaps exhausted".into()))?;
+        let mut next = self.clone();
+        next.swaps = swaps;
+        next.incarnations.retain(|inc| !dead.contains(inc));
+        Ok(Some(next))
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn validate(&self) -> Result<(), crate::Error> {
+        let corrupt = |why: String| Err(crate::Error::Corrupt(format!("ephemeral keeper: {why}")));
+        if self.swaps == u64::MAX {
+            return corrupt("swaps counter exhausted".into());
+        }
+        if self.incarnations.contains(&0) {
+            return corrupt("incarnation 0 is invalid".into());
+        }
+        if self.incarnations.is_empty() && self.swaps == 0 {
+            return corrupt("empty incarnation set requires swaps >= 1".into());
+        }
+        if self.incarnations.len() > MAX_EPHEMERAL_INCARNATIONS {
+            return corrupt(format!(
+                "{} incarnations exceeds limit of {MAX_EPHEMERAL_INCARNATIONS}",
+                self.incarnations.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encodes `self` as JSON for a bucket gated at `storage`, refusing buckets below
+    /// [`STORAGE_EPHEMERAL_KEEPER`] with [`crate::Error::FormatGated`].
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        if storage < STORAGE_EPHEMERAL_KEEPER {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_EPHEMERAL_KEEPER,
+                gated: storage,
+            });
+        }
+        self.validate()?;
+        let format = format_for_storage(storage);
+        let value = Self { format, ..self.clone() };
+        let bytes = serde_json::to_vec(&value)
+            .map_err(|err| crate::Error::Corrupt(format!("ephemeral keeper encode: {err}")))?;
+        if bytes.len() > MAX_EPHEMERAL_KEEPER_BYTES {
+            return Err(crate::Error::Corrupt(format!(
+                "ephemeral keeper: encoded {} bytes exceeds limit of {MAX_EPHEMERAL_KEEPER_BYTES}",
+                bytes.len()
+            )));
+        }
+        Ok((format, bytes))
+    }
+
+    /// Encodes `self` at the current storage version (tests only; production callers must pass
+    /// the bucket's storage gate via [`Self::encode_for_storage`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_for_storage(formats::gates::CURRENT_STORAGE)
+            .expect("valid ephemeral keeper encodes")
+            .1
+    }
+
+    /// Decodes untrusted [`EphemeralKeeper`] JSON bytes, validating size, format version
+    /// (`42..=FORMAT.current`), swap bounds, incarnation bounds, and non-empty invariant.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode(bytes: &[u8]) -> Result<Self, crate::Error> {
+        if bytes.len() > MAX_EPHEMERAL_KEEPER_BYTES {
+            return Err(crate::Error::Corrupt(format!(
+                "ephemeral keeper: {} bytes exceeds limit of {MAX_EPHEMERAL_KEEPER_BYTES}",
+                bytes.len()
+            )));
+        }
+        let keeper: Self = serde_json::from_slice(bytes)
+            .map_err(|err| crate::Error::Corrupt(format!("ephemeral keeper: {err}")))?;
+        let format =
+            FORMAT.check(keeper.format).map_err(|_| crate::Error::BucketFormat(keeper.format))?;
+        if format < EPHEMERAL_KEEPER_MIN_FORMAT {
+            return Err(crate::Error::BucketFormat(format));
+        }
+        keeper.validate()?;
+        Ok(keeper)
     }
 }
 

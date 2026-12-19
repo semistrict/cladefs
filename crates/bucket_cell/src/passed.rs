@@ -240,7 +240,9 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
                 | layout::Keeper::MirrorHold { .. },
             ) => references.push(meta.key),
             layout::Role::Keeper(
-                layout::Keeper::Ephemeral { .. } | layout::Keeper::ReaderPin { .. },
+                layout::Keeper::Ephemeral { .. }
+                | layout::Keeper::EphemeralKeeper { .. }
+                | layout::Keeper::ReaderPin { .. },
             )
             | layout::Role::CellData(_)
             | layout::Role::Head { .. }
@@ -313,6 +315,7 @@ fn digest_of(digest: &mut Sha256, meta: &Meta) {
         layout::Role::Keeper(
             layout::Keeper::Fork { .. }
             | layout::Keeper::Ephemeral { .. }
+            | layout::Keeper::EphemeralKeeper { .. }
             | layout::Keeper::MirrorHold { .. }
             | layout::Keeper::MirrorPin { .. },
         )

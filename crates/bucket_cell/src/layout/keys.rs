@@ -35,6 +35,9 @@ pub(super) const MIRROR_HOLDS: &str = "mirror-holds/";
 /// references by bucket and incarnation ([`ephemeral_index`]) and of incarnations' tombstones
 /// ([`decommissioned`]).
 pub(super) const EPHEMERAL: &str = "ephemeral";
+/// cladefs: v42 `/`-terminated prefix of set-valued per-child ephemeral keepers under
+/// `refs/<at>/` ([`ephemeral_keepers`], [`ephemeral_keeper`]).
+pub(super) const EPHEMERAL_KEEPERS: &str = "ephemeral/";
 /// cladefs: the last word of an incarnation's tombstone ([`decommissioned`], board 8519).
 pub(super) const DECOMMISSIONED: &str = "decommissioned";
 /// cladefs: under a cell's prefix, the read evidence of its versions ([`evidence`], TASK-702.2).
@@ -362,6 +365,22 @@ pub fn ephemeral_reference(parent: CellId, at: u64, incarnation: u64, child: Cel
     format!("{}{EPHEMERAL}.{}.{}", origin(parent, at), Padded(incarnation), child_name(child))
 }
 
+/// cladefs: the `/`-terminated prefix of v42 per-child ephemeral keepers under
+/// `<parent>/refs/<at>/ephemeral/`.
+pub fn ephemeral_keepers(parent: CellId, at: u64) -> String {
+    format!("{}{EPHEMERAL_KEEPERS}", origin(parent, at))
+}
+
+/// cladefs: the v42 set-valued per-child ephemeral keeper of `child` forked from `parent` at `at`:
+/// `<parent>/refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>`.
+///
+/// Its JSON body ([`EphemeralKeeper`]) holds the set of live host incarnations for `child` so
+/// abandonment decides via a single atomic `GET` of this key, independent of sibling count and
+/// without listing `<parent>/refs/<at>/`.
+pub fn ephemeral_keeper(parent: CellId, at: u64, child: CellId) -> String {
+    format!("{}{}", ephemeral_keepers(parent, at), child_name(child))
+}
+
 /// cladefs: the number of the bucket an ephemeral cell forked from `parent` has its reference and
 /// its index entry in: `parent`'s, the bucket the parent's ID carries.
 pub fn ephemeral_bucket(parent: CellId) -> u16 {
@@ -588,13 +607,16 @@ pub fn referenced_at_key(refs_prefix: &str, key: &str) -> Option<u64> {
 }
 
 /// Returns whether `prefix` is a recognized sub-prefix directly under `<parent>/refs/<at>/`
-/// (`mirror-pins/`, `mirror-holds/`, `reader-pins/`). Legacy single-page origin listings fail
-/// closed on any unrecognized sub-prefix so future keeper families are never skipped.
+/// (`mirror-pins/`, `mirror-holds/`, `reader-pins/`, `ephemeral/`). Legacy single-page origin
+/// listings fail closed on any unrecognized sub-prefix so future keeper families are never skipped.
+///
+/// `ephemeral/` is safe here only because `collector::abandon` checks `GET ephemeral/<child>`
+/// before falling back to `list_origin_single_page` for a legacy staged head.
 pub fn is_known_origin_subprefix(parent: CellId, at: u64, prefix: &str) -> bool {
     let Some(sub) = prefix.strip_prefix(&origin(parent, at)) else {
         return false;
     };
-    matches!(sub, MIRROR_PINS | MIRROR_HOLDS | READER_PINS)
+    matches!(sub, MIRROR_PINS | MIRROR_HOLDS | READER_PINS | EPHEMERAL_KEEPERS)
 }
 
 /// What kind of object a key names, and what its key says. cladefs: an extent's says the segment
@@ -694,6 +716,13 @@ pub enum Kind {
         incarnation: u64,
         child: CellId,
     },
+    /// cladefs: a v42 set-valued per-child ephemeral keeper ([`ephemeral_keeper`]): one JSON object
+    /// per `(origin, child)` holding live host incarnations; never a candidate, retired via CAS.
+    EphemeralKeeper {
+        parent: CellId,
+        at: u64,
+        child: CellId,
+    },
     /// cladefs: the index entry of an ephemeral cell's reference ([`ephemeral_index`]): no cell's,
     /// never a candidate, its host's or its decommissioning's to delete.
     EphemeralIndex {
@@ -777,8 +806,10 @@ pub enum Role {
 pub enum Keeper {
     /// A durable fork's reference (`refs/<at>/<child>`).
     Fork { parent: CellId, at: u64, child: CellId },
-    /// A host-ephemeral fork's reference (`refs/<at>/ephemeral/<incarnation>/<child>`).
+    /// A host-ephemeral fork's legacy per-incarnation reference (`refs/<at>/ephemeral.<inc>.<child>`).
     Ephemeral { parent: CellId, at: u64, incarnation: u64, child: CellId },
+    /// A v42 set-valued per-child ephemeral keeper (`refs/<at>/ephemeral/<child>`).
+    EphemeralKeeper { parent: CellId, at: u64, child: CellId },
     /// An expiring read-only open pin (`refs/<at>/reader-pins/<run>`).
     ReaderPin { parent: CellId, at: u64 },
     /// A cross-bucket mirror hold in the parent's home bucket (`refs/<at>/mirror-holds/<B>/<run>`).
@@ -794,6 +825,7 @@ impl Keeper {
         match self {
             Self::Fork { parent, at, .. }
             | Self::Ephemeral { parent, at, .. }
+            | Self::EphemeralKeeper { parent, at, .. }
             | Self::ReaderPin { parent, at }
             | Self::MirrorHold { parent, at, .. }
             | Self::MirrorPin { parent, at } => (parent, at),
@@ -837,6 +869,9 @@ impl Kind {
             Self::Ephemeral { parent, at, incarnation, child } => {
                 Role::Keeper(Keeper::Ephemeral { parent, at, incarnation, child })
             }
+            Self::EphemeralKeeper { parent, at, child } => {
+                Role::Keeper(Keeper::EphemeralKeeper { parent, at, child })
+            }
             Self::ReaderPin { parent, at } => Role::Keeper(Keeper::ReaderPin { parent, at }),
             Self::Hold { parent, at, bucket } => {
                 Role::Keeper(Keeper::MirrorHold { parent, at, bucket })
@@ -875,6 +910,7 @@ impl Kind {
             Self::Hold { .. } => "hold",
             Self::Mirror { .. } => "mirror",
             Self::Ephemeral { .. } => "ephemeral",
+            Self::EphemeralKeeper { .. } => "ephemeral-keeper",
             Self::EphemeralIndex { .. } => "ephemeral-index",
             Self::Decommissioned { .. } => "decommissioned",
             Self::Evidence { .. } => "evidence",
@@ -905,6 +941,7 @@ pub fn owner(key: &str) -> Option<CellId> {
         | Kind::ReaderPin { parent: cell, .. }
         | Kind::Hold { parent: cell, .. }
         | Kind::Ephemeral { parent: cell, .. }
+        | Kind::EphemeralKeeper { parent: cell, .. }
         | Kind::Evidence { parent: cell, .. }
         | Kind::Mirror { cell, .. } => Some(cell),
         Kind::CollectorLease { cell } => Some(cell),
@@ -1002,6 +1039,11 @@ pub fn kind(key: &str) -> Kind {
                     // Legacy v31/v32 single-key hold (`refs/<at>/mirror.<B>`).
                     let bucket = u16::try_from(number(bucket)?).ok()?;
                     return Some(Kind::Hold { parent: cell, at: number(at)?, bucket });
+                }
+                if let Some(child) = name.strip_prefix(EPHEMERAL_KEEPERS) {
+                    let (tenant, id) = child.split_once('.')?;
+                    let child = CellId { tenant: number(tenant)?, id: number(id)? };
+                    return Some(Kind::EphemeralKeeper { parent: cell, at: number(at)?, child });
                 }
                 if let Some(rest) = name.strip_prefix(EPHEMERAL).and_then(|r| r.strip_prefix('.')) {
                     let (incarnation, child) = rest.split_once('.')?;
