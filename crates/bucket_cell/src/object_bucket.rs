@@ -835,9 +835,10 @@ impl ObjectBucket {
             let mut objects: Vec<Meta> =
                 listed.objects.into_iter().map(|meta| self.meta(meta)).collect();
             objects.sort_by(|a, b| a.key.cmp(&b.key));
+            let incoherent = listed.extensions.get::<crate::local::IncoherentListing>().is_some();
             let listing = match &pages {
-                Some(_) => Listing { prefixes, objects, next },
-                None => Listing { prefixes, objects, next: None }
+                Some(_) => Listing { prefixes, objects, next, incoherent },
+                None => Listing { prefixes, objects, next: None, incoherent }
                     .page(Page { after: after.as_deref(), max }),
             };
             timed.span.set_count(crate::trace::OBJECTS, listing.objects.len() as u64);
@@ -1157,10 +1158,13 @@ impl Bucket for ObjectBucket {
             }
             let mut whole = Listing::default();
             let mut after: Option<String> = None;
+            let mut pages = 0usize;
             loop {
                 let page = Page { after: after.as_deref(), max: crate::bucket::LIST_PAGE };
-                let Listing { prefixes, objects, next } =
+                let Listing { prefixes, objects, next, incoherent } =
                     self.object_list_delimited(prefix, page).await?;
+                pages += 1;
+                whole.incoherent |= incoherent || pages > 1;
                 whole.prefixes.extend(prefixes);
                 whole.objects.extend(objects);
                 match next {

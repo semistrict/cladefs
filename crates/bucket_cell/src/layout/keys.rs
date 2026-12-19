@@ -587,6 +587,16 @@ pub fn referenced_at_key(refs_prefix: &str, key: &str) -> Option<u64> {
     number(at)
 }
 
+/// Returns whether `prefix` is a recognized sub-prefix directly under `<parent>/refs/<at>/`
+/// (`mirror-pins/`, `mirror-holds/`, `reader-pins/`). Legacy single-page origin listings fail
+/// closed on any unrecognized sub-prefix so future keeper families are never skipped.
+pub fn is_known_origin_subprefix(parent: CellId, at: u64, prefix: &str) -> bool {
+    let Some(sub) = prefix.strip_prefix(&origin(parent, at)) else {
+        return false;
+    };
+    matches!(sub, MIRROR_PINS | MIRROR_HOLDS | READER_PINS)
+}
+
 /// What kind of object a key names, and what its key says. cladefs: an extent's says the segment
 /// that names it, `segment`, of the writer of `epoch`, which uploaded it before: what it may yet be
 /// named by, as its writer declares it (TASK-79.3, TASK-153.7).

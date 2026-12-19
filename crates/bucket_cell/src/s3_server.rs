@@ -157,6 +157,9 @@ struct MultipartUpload {
 #[derive(Default)]
 struct Objects {
     objects: BTreeMap<String, Stored>,
+    /// Optional per-response page cap on `ListObjectsV2` (simulating short cloud pages, e.g. S3
+    /// Express / directory bucket page folding).
+    list_page_cap: Option<usize>,
     /// Active in-progress S3 multipart uploads keyed by `UploadId` (board 17253).
     uploads: BTreeMap<String, MultipartUpload>,
     /// Monotonic counter for allocating multipart `UploadId`s.
@@ -316,6 +319,12 @@ impl S3Server {
     /// [`Self::gather_puts`], or ever (board 17546).
     pub fn most_puts_in_flight(&self) -> usize {
         self.puts.counts.lock().unwrap().most
+    }
+
+    /// Caps each `ListObjectsV2` response to at most `cap` entries (simulating short cloud pages).
+    pub fn set_list_page_limit(&self, cap: usize) {
+        let objects = self.objects.as_ref().expect("a server of its own");
+        objects.lock().unwrap().list_page_cap = Some(cap.max(1));
     }
 
     /// Has it answer every request with HTTP status `answer` from now on, or, `None`, serve them
@@ -524,7 +533,10 @@ async fn serve(
             };
             objects.count(if delimited { "list-delimited" } else { "list" });
             let prefix = query.get("prefix").map_or("", |prefix| prefix);
-            let max: usize = query.get("max-keys").map_or(1000, |max| max.parse().unwrap());
+            let mut max: usize = query.get("max-keys").map_or(1000, |max| max.parse().unwrap());
+            if let Some(cap) = objects.list_page_cap {
+                max = max.min(cap);
+            }
             let after = query.get("continuation-token").map(|token| token.to_string());
             // The objects and the prefixes of the keys holding the delimiter past the prefix, each
             // once, as their keys are in order, after the token: so many of them, then whether

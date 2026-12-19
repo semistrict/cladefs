@@ -294,6 +294,7 @@ mod tests {
             prefixes: vec![layout::origin(CELL, 0)],
             objects: vec![meta(format!("{refs}unknown-direct-key"))],
             next: None,
+            incoherent: false,
         };
         let parsed = parse_refs_listing(CELL, &listing);
         assert_eq!(parsed.ats, BTreeSet::from([0]));
@@ -309,7 +310,12 @@ mod tests {
             format!("{refs}0/"),
             layout::origin(OTHER, 0),
         ] {
-            let listing = Listing { prefixes: vec![bad.clone()], objects: Vec::new(), next: None };
+            let listing = Listing {
+                prefixes: vec![bad.clone()],
+                objects: Vec::new(),
+                next: None,
+                incoherent: false,
+            };
             let parsed = parse_refs_listing(CELL, &listing);
             assert!(parsed.ats.is_empty(), "bad prefix {bad} must not parse as a valid origin");
             assert_eq!(parsed.unrecognized.as_deref(), Some(bad.as_str()));
@@ -323,6 +329,7 @@ mod tests {
             prefixes: edges.iter().map(|&at| layout::origin(CELL, at)).collect(),
             objects: Vec::new(),
             next: None,
+            incoherent: false,
         };
         let parsed = parse_refs_listing(CELL, &listing);
         assert_eq!(parsed.unrecognized, None);
@@ -789,7 +796,7 @@ mod tests {
             let objects: Vec<Meta> = (0..direct_count)
                 .map(|i| meta(format!("{refs}{}-{i}", draw_hostile_token(&mut rng))))
                 .collect();
-            let listing = Listing { prefixes, objects, next: None };
+            let listing = Listing { prefixes, objects, next: None, incoherent: false };
             let parsed = parse_refs_listing(CELL, &listing);
             assert_eq!(
                 parsed.unrecognized.is_some(),

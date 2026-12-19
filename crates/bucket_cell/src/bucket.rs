@@ -85,6 +85,11 @@ pub struct Listing {
     /// Where the next page starts ([`Page::after`]), if this is not the last: what the bucket
     /// says, which means nothing to its caller.
     pub next: Option<String>,
+    /// Whether the backend detected that this listing was not a single coherent page (e.g. a file
+    /// vanished between `readdir` and `stat` on the local backend, or a directory-bucket adapter
+    /// folded multiple backend pages into one result). Callers relying on single-page coherence
+    /// (such as legacy `refs::list_origin_single_page`) must fail closed when `true`.
+    pub incoherent: bool,
 }
 
 impl Listing {
@@ -97,9 +102,10 @@ impl Listing {
     pub(crate) fn page(self, page: Page<'_>) -> Self {
         assert!((1..=LIST_PAGE).contains(&page.max), "a page of 1 to {LIST_PAGE}: {}", page.max);
         let after = |key: &str| page.after.is_none_or(|after| key > after);
+        let incoherent = self.incoherent;
         let mut prefixes = self.prefixes.into_iter().filter(|key| after(key)).peekable();
         let mut objects = self.objects.into_iter().filter(|meta| after(&meta.key)).peekable();
-        let mut listing = Listing::default();
+        let mut listing = Listing { incoherent, ..Listing::default() };
         let mut last = None;
         for _ in 0..page.max {
             let prefix_first = match (prefixes.peek(), objects.peek()) {
@@ -728,9 +734,13 @@ pub(crate) fn prefixes<B: Bucket>(
 pub(crate) async fn list_delimited(bucket: &impl Bucket, prefix: &str) -> Result<Listing, Refused> {
     let mut whole = Listing::default();
     let mut after = None;
+    let mut pages = 0usize;
     loop {
         let page = Page { after: after.as_deref(), max: LIST_PAGE };
-        let Listing { prefixes, objects, next } = list_delimited_page(bucket, prefix, page).await?;
+        let Listing { prefixes, objects, next, incoherent } =
+            list_delimited_page(bucket, prefix, page).await?;
+        pages += 1;
+        whole.incoherent |= incoherent || pages > 1;
         whole.prefixes.extend(prefixes);
         whole.objects.extend(objects);
         match next {

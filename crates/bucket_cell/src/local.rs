@@ -52,6 +52,11 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Extension marker attached to [`ListResult::extensions`] when [`Local::scan_page`] observed
+/// an entry vanish (`NotFound`) between `readdir` and `stat` (board 18999).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IncoherentListing;
+
 /// The start of the names of the files in a bucket's directory whose `flock`s are its locks, each
 /// followed by its number, two hexadecimal digits ([`lock_of`]). None is an object: listings leave
 /// them out.
@@ -197,10 +202,14 @@ impl Local {
         let cap = max.saturating_add(1);
         let mut top: std::collections::BTreeMap<String, (Path, bool, std::path::PathBuf)> =
             std::collections::BTreeMap::new();
+        let mut incoherent = false;
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    incoherent = true;
+                    continue;
+                }
                 Err(err) => {
                     return Err(generic(format!(
                         "iterating directory {}: {err}",
@@ -216,7 +225,10 @@ impl Local {
             }
             let file_type = match entry.file_type() {
                 Ok(ft) => ft,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    incoherent = true;
+                    continue;
+                }
                 Err(err) => {
                     return Err(generic(format!("stat {}: {err}", entry.path().display())));
                 }
@@ -240,6 +252,7 @@ impl Local {
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                         ) =>
                     {
+                        incoherent = true;
                         continue;
                     }
                     Err(err) => {
@@ -302,9 +315,13 @@ impl Local {
             } else {
                 // `stat()` only — never open the path so a concurrent swap to a FIFO cannot block
                 // the listing worker (review 595 #3771).
+                fail::fail_point!("local::scan_before_stat");
                 let meta = match std::fs::metadata(&fs_path) {
                     Ok(meta) => meta,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        incoherent = true;
+                        continue;
+                    }
                     Err(err) => {
                         return Err(generic(format!("stat {}: {err}", fs_path.display())));
                     }
@@ -322,8 +339,12 @@ impl Local {
                 });
             }
         }
+        let mut extensions = object_store::Extensions::default();
+        if incoherent {
+            extensions.insert(IncoherentListing);
+        }
         Ok(PaginatedListResult {
-            result: ListResult { common_prefixes, objects, extensions: Default::default() },
+            result: ListResult { common_prefixes, objects, extensions },
             page_token,
         })
     }

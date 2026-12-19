@@ -353,7 +353,7 @@ mod wasm_api {
                 objects.push(parse_meta(&item)?);
             }
             let next = prop_opt_str(&val, "next")?;
-            Ok(Listing { prefixes, objects, next })
+            Ok(Listing { prefixes, objects, next, incoherent: false })
         }
 
         async fn put(
