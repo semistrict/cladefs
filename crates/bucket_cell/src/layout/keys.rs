@@ -467,9 +467,10 @@ pub fn reader_pins(parent: CellId, at: u64) -> String {
     format!("{}{READER_PINS}", origin(parent, at))
 }
 
-/// cladefs: a legacy v41 expiring GC pin key for `parent` at the end of its segment `at`
-/// (board 16957): retired in favor of immutable versions, kept for frozen key decoding so legacy
-/// objects in existing buckets parse and are ignored by GC (`Role::Ignored`).
+/// cladefs: the expiring GC pin of read-only open `run` for `parent` at the end of its segment
+/// `at` (board 16957): keeps `parent`'s state at `at` from being collected while refreshed within
+/// [`crate::reader_pin::PIN_STALE`], without modifying `parent`'s head. Disjoint per open so
+/// unconditional `DELETE` on close never removes another reader's pin.
 pub fn reader_pin(parent: CellId, at: u64, run: u64) -> String {
     format!("{}{}", reader_pins(parent, at), Padded(run))
 }
@@ -654,8 +655,9 @@ pub enum Kind {
         parent: CellId,
         at: u64,
     },
-    /// cladefs: legacy v41 expiring GC pin key of `parent` at `at` ([`reader_pin`], board 16957),
-    /// retired and ignored by GC (`Role::Ignored`); retained for frozen key parsing.
+    /// cladefs: an expiring GC pin of a read-only open of `parent` at `at` ([`reader_pin`],
+    /// board 16957): keeps `parent`'s state at `at` while refreshed within
+    /// [`crate::reader_pin::PIN_STALE`], and is reaped by the collector once stale.
     ReaderPin {
         parent: CellId,
         at: u64,
@@ -756,8 +758,6 @@ pub enum Role {
     Former { cell: CellId, format: u32 },
     /// Global, host-owned, or zonal metadata never deleted by a cell's cold-bucket GC pass.
     External,
-    /// Legacy `refs/<at>/reader-pins/<run>` objects in old buckets: ignored by GC.
-    Ignored,
     /// Unrecognized key: fail-safe (never deleted; treated as a live keeper when under `refs/`).
     Unknown,
 }
@@ -769,6 +769,8 @@ pub enum Keeper {
     Fork { parent: CellId, at: u64, child: CellId },
     /// A host-ephemeral fork's reference (`refs/<at>/ephemeral/<incarnation>/<child>`).
     Ephemeral { parent: CellId, at: u64, incarnation: u64, child: CellId },
+    /// An expiring read-only open pin (`refs/<at>/reader-pins/<run>`).
+    ReaderPin { parent: CellId, at: u64 },
     /// A cross-bucket mirror hold in the parent's home bucket (`refs/<at>/mirror-holds/<B>/<run>`).
     MirrorHold { parent: CellId, at: u64, bucket: u16 },
     /// A cross-bucket mirror pin in the mirror's bucket (`refs/<at>/mirror-pins/<run>`).
@@ -782,6 +784,7 @@ impl Keeper {
         match self {
             Self::Fork { parent, at, .. }
             | Self::Ephemeral { parent, at, .. }
+            | Self::ReaderPin { parent, at }
             | Self::MirrorHold { parent, at, .. }
             | Self::MirrorPin { parent, at } => (parent, at),
         }
@@ -824,7 +827,7 @@ impl Kind {
             Self::Ephemeral { parent, at, incarnation, child } => {
                 Role::Keeper(Keeper::Ephemeral { parent, at, incarnation, child })
             }
-            Self::ReaderPin { .. } => Role::Ignored,
+            Self::ReaderPin { parent, at } => Role::Keeper(Keeper::ReaderPin { parent, at }),
             Self::Hold { parent, at, bucket } => {
                 Role::Keeper(Keeper::MirrorHold { parent, at, bucket })
             }

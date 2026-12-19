@@ -224,15 +224,12 @@ fn serves_whatever_a_guest_asks() {
                         Request::Free(e) => cell.free(extent(e)),
                         Request::Fork => {
                             let (path, fork) = forks.next().unwrap();
-                            let err = cell
-                                .fork_to(
-                                    path,
-                                    crate::CellId { id: cell.cell().id + fork, ..cell.cell() },
-                                )
-                                .await
-                                .expect_err("forking a live mutable cell must be refused");
-                            prop_assert_eq!(err.errno(), Some(Errno::EINVAL));
-                            Err(Errno::EINVAL)
+                            cell.fork_to(
+                                path,
+                                crate::CellId { id: cell.cell().id + fork, ..cell.cell() },
+                            )
+                            .await
+                            .map_err(|_| Errno::EIO)
                         }
                     };
                 }
@@ -394,108 +391,6 @@ async fn create_at_version_holds_keeper_against_drop_and_gc() {
     base.close().await;
 }
 
-/// Board 18895: `OpenCell::fork_local` must hand its version keeper into the unborn child's
-/// `parent_hold` so closing the parent version reader while `making_fork` is still in flight
-/// still protects the parent's origin against version drop + GC; once the child closes, the
-/// keeper is released and GC reclaims the dropped origin.
-#[tokio::test(flavor = "multi_thread")]
-async fn fork_local_holds_keeper_against_drop_and_gc() {
-    use bucket_cell::Bucket as _;
-    use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
-    let dir = tempfile::tempdir().unwrap();
-    let mem = Arc::new(object_store::memory::InMemory::new());
-    let bucket = Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, ""))));
-    let url = format!("memory:///board-18895-fork-local-{:p}", Arc::as_ptr(&bucket));
-    crate::host_cell::use_bucket(&url, bucket.clone());
-
-    let base_path = dir.path().join("base");
-    let base = Opening::here(ArenaChoice::BypassCache)
-        .unwrap()
-        .for_host()
-        .create_kept(&base_path, 64 << 20, CellOf::New(0), &url)
-        .await
-        .unwrap();
-    let extent = id(&base, 1);
-    let bytes = pattern(7, BLOCK);
-    write(&base, extent, 0, &bytes).await.unwrap();
-    base.commit(None).await.unwrap();
-
-    let ver_path = dir.path().join("version");
-    let vid = base.uploaded_version_at(&ver_path).await.unwrap();
-    let version =
-        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&ver_path).await.unwrap();
-    let pin_key = version.version_pin_key().expect("at-version open must hold a reader pin");
-    assert!(bucket.head(&pin_key).await.is_ok(), "reader pin must exist in bucket");
-
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
-    let release_rx = std::sync::Mutex::new(release_rx);
-    struct ReleaseGuard(Option<std::sync::mpsc::Sender<()>>);
-    impl Drop for ReleaseGuard {
-        fn drop(&mut self) {
-            if let Some(tx) = self.0.take() {
-                // Best-effort wake on test exit or panic.
-                let _ = tx.send(());
-            }
-            fail::remove("upload::making_fork");
-        }
-    }
-    let release_guard = ReleaseGuard(Some(release_tx));
-    fail::cfg_callback("upload::making_fork", move || {
-        if let Some(tx) = entered_tx.lock().unwrap().take() {
-            // Receiver may already be gone on failure.
-            let _ = tx.send(());
-        }
-        // Test releases the failpoint when ready.
-        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
-    })
-    .unwrap();
-
-    let child_path = dir.path().join("child");
-    let child_id = host_cell::new_cell(&bucket, base.cell().tenant).await.unwrap();
-    let child_opening = Opening::here(ArenaChoice::BypassCache).unwrap().for_host();
-    let child = version.fork_local(&child_path, (child_id, None), child_opening).await.unwrap();
-    entered_rx
-        .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("background fork making never reached upload::making_fork");
-
-    // Closing the parent version reader while the unborn child's fork making is still paused
-    // must keep the reader pin alive via the child's `parent_hold`.
-    version.close().await;
-    assert!(
-        bucket.head(&pin_key).await.is_ok(),
-        "reader pin must stay alive while provisional fork_local child holds it"
-    );
-
-    base.drop_versions(&std::collections::BTreeSet::from([vid])).await.unwrap();
-    base.free(extent).unwrap();
-    base.commit(None).await.unwrap();
-    crate::test_checkpoints::checkpointed(&base, &bucket).await;
-    base.make_uploaded().await.unwrap();
-    bucket_cell::collector::collect_cell(bucket.as_ref(), base.cell(), 1).await.unwrap();
-
-    assert_eq!(
-        read(&child, extent, 0, BLOCK).await.unwrap(),
-        bytes,
-        "board 18895: live OpenCell::fork_local child lost its parent extent to GC after version drop"
-    );
-
-    drop(release_guard);
-    child.close().await;
-    // Wait briefly for the background PinKeeper task to finish releasing the pin after the last
-    // `parent_hold` drops.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while bucket.head(&pin_key).await.is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "reader pin {pin_key} was not released after fork_local child closed"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    base.close().await;
-}
-
 /// Board 18895: closing an at-version `OpenCell` cleanly deletes its reader pin before `close`
 /// returns so a subsequent collector pass reclaims the dropped version's segments.
 #[tokio::test(flavor = "multi_thread")]
@@ -527,7 +422,7 @@ async fn create_at_version_clean_close_removes_keeper_and_allows_reclaim() {
         Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&ver_path).await.unwrap();
     let pin_key = version.version_pin_key().expect("at-version open must hold a reader pin");
     assert!(
-        matches!(layout::kind(&pin_key), Kind::Ephemeral { parent, .. } if parent == base.cell()),
+        matches!(layout::kind(&pin_key), Kind::ReaderPin { parent, .. } if parent == base.cell()),
         "unexpected keeper key: {pin_key}"
     );
     assert!(bucket.head(&pin_key).await.is_ok(), "reader pin must exist while open");
@@ -743,7 +638,7 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
         "expected open to fail at reader-pin PUT under refs/, refused paths: {refused:?}"
     );
 
-    // (b) Ephemeral version references work even on buckets gated below STORAGE_READER_PINS.
+    // (b) Bucket gated below STORAGE_READER_PINS must fail with ENOTSUP (FormatGated).
     let old_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(
         ObjectBucket::new(mem, "")
             .with_ratchet(bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_WAL)),
@@ -753,12 +648,18 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
     let old_ver = dir.path().join("ver-old");
     host_fs::may_block(|| OpenCell::create_at_version(&old_ver, (&old_url, kind), desc, vid))
         .unwrap();
-    let old_open =
-        Opening::here(ArenaChoice::BypassCache).unwrap().for_host().open(&old_ver).await.expect(
-            "opening a version with ephemeral reference succeeds below STORAGE_READER_PINS",
-        );
-    assert!(old_open.version_pin_key().is_some());
-    old_open.close().await;
+    let old_err = Opening::here(ArenaChoice::BypassCache)
+        .unwrap()
+        .for_host()
+        .open(&old_ver)
+        .await
+        .err()
+        .expect("opening a version below STORAGE_READER_PINS must fail hard");
+    assert_eq!(
+        old_err.errno(),
+        Some(Errno::ENOTSUP),
+        "expected ENOTSUP below STORAGE_READER_PINS, got {old_err:?}"
+    );
 
     base.close().await;
 }
@@ -843,12 +744,9 @@ async fn create_at_version_race_with_drop_holds_or_fails_never_reads_garbage() {
         .await
         .unwrap()
         .into_iter()
-        .filter(|m| matches!(layout::kind(&m.key), Kind::Ephemeral { .. }))
+        .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
         .collect();
-    assert!(
-        leftover_pins.is_empty(),
-        "failed version open leaked ephemeral refs: {leftover_pins:?}"
-    );
+    assert!(leftover_pins.is_empty(), "failed version open leaked reader pins: {leftover_pins:?}");
     base.close().await;
 }
 
@@ -890,7 +788,7 @@ async fn create_at_version_cancel_after_pin_releases_keeper() {
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
             let res = self.inner.put_opts(location, payload, opts).await?;
-            if matches!(layout::kind(location.as_ref()), Kind::Ephemeral { .. }) {
+            if matches!(layout::kind(location.as_ref()), Kind::ReaderPin { .. }) {
                 self.pause_get.store(true, Ordering::Release);
             }
             Ok(res)
@@ -1011,9 +909,9 @@ async fn create_at_version_cancel_after_pin_releases_keeper() {
         .await
         .unwrap()
         .into_iter()
-        .filter(|m| matches!(layout::kind(&m.key), Kind::Ephemeral { .. }))
+        .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
         .collect();
-    assert_eq!(pins_before_cancel.len(), 1, "expected acquired ref before cancel");
+    assert_eq!(pins_before_cancel.len(), 1, "expected acquired pin before cancel");
 
     // Drop the detached handle to trigger `caller::cancelled()` while `trusted_waiting` is pending.
     drop(detached);
@@ -1026,7 +924,7 @@ async fn create_at_version_cancel_after_pin_releases_keeper() {
         .await
         .unwrap()
         .into_iter()
-        .filter(|m| matches!(layout::kind(&m.key), Kind::Ephemeral { .. }))
+        .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
         .collect();
     assert!(
         leftover_pins.is_empty(),

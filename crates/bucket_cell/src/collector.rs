@@ -460,7 +460,7 @@ impl Collector {
         let listed = bucket::list(own, &cell.prefix()).await?;
         let refs_prefix = layout::references(cell);
         let (mut pinned, mut referring, mut ephemeral) = (false, Vec::new(), Vec::new());
-        let mut stale_reader_pins: Vec<&Meta> = Vec::new();
+        let mut stale_reader_pins: BTreeMap<String, Meta> = BTreeMap::new();
         // Stale pins grouped by version `at`, each carrying its key (v33 per-run or legacy
         // v31/v32) so the pass resumes the mirror once per version and then reaps the stale pins.
         let mut stale: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
@@ -499,6 +499,13 @@ impl Collector {
                         Keeper::Ephemeral { incarnation, child, .. } => {
                             ephemeral.push((at, incarnation, child, meta));
                         }
+                        Keeper::ReaderPin { .. } => {
+                            if !crate::reader_pin::stale(own, meta) {
+                                standing = true;
+                            } else {
+                                stale_reader_pins.insert(meta.key.clone(), meta.clone());
+                            }
+                        }
                         Keeper::MirrorHold { .. } => standing = true,
                     }
                 }
@@ -514,7 +521,6 @@ impl Collector {
                 // and the cell's head, which mirrors before board 16402's copied with a version
                 // recovered from no checkpoint, and nothing reads here.
                 Role::Evidence { .. } | Role::Head { .. } => copied.push(meta),
-                Role::Ignored => stale_reader_pins.push(meta),
                 Role::CollectorLease { .. } | Role::External => {}
                 Role::Unknown => {
                     // Fail-safe: an unknown key under `<cell>/refs/<at>/` may be a newer keeper
@@ -554,8 +560,13 @@ impl Collector {
                 }
             }
         }
-        let reapable_pin_metas: Vec<&Meta> = stale_reader_pins;
-        let reapable_pins: Vec<&str> = reapable_pin_metas.iter().map(|m| m.key.as_str()).collect();
+        let reapable_pins = if stale_reader_pins.is_empty() {
+            BTreeSet::new()
+        } else {
+            confirm_stale_reader_pins(own, cell, &stale_reader_pins).await?
+        };
+        let reapable_pin_metas: Vec<&Meta> =
+            listed.iter().filter(|meta| reapable_pins.contains(&meta.key)).collect();
         let reapable_pin_bytes: u64 = reapable_pin_metas.iter().map(|meta| meta.size).sum();
         let mut gone = Vec::new();
         for (at, child, key) in referring {
@@ -666,7 +677,8 @@ impl Collector {
             report.retired += dead_ephemeral.len();
         }
         if !reapable_pins.is_empty() {
-            bucket::delete_all(own, &reapable_pins).await?;
+            let pin_keys: Vec<&str> = reapable_pins.iter().map(String::as_str).collect();
+            bucket::delete_all(own, &pin_keys).await?;
             report.deleted += reapable_pins.len();
             report.deleted_bytes += reapable_pin_bytes;
         }
@@ -832,6 +844,9 @@ impl Collector {
         {
             return Ok(Looked::Changed(listed, epoch, EphemeralCheck::Retired(decommissioned)));
         }
+        if has_stale_reader_pins(bucket, &listed.objects) {
+            return Ok(Looked::Changed(listed, epoch, EphemeralCheck::Unchecked));
+        }
         let skipped = Report { skipped: 1, ..Report::default() };
         Ok(Looked::Unchanged(
             self.trim_evidence(bucket, cell, Some(lease.format), &listed, skipped).await?,
@@ -940,6 +955,7 @@ impl Collector {
             EphemeralCheck::Unchecked => {
                 if let Some(listed) = &listed
                     && recorded.as_ref().is_some_and(|passed| passed.holds_for(listed))
+                    && !has_stale_reader_pins(bucket, &listed.objects)
                 {
                     match self.check_retired_ephemeral(bucket, cell, &listed.objects).await? {
                         None => {
@@ -1000,12 +1016,18 @@ impl Collector {
         if pass.is_mirrored_copy() {
             return Ok((Report { skipped: 1, ..Report::default() }, None));
         }
-        // A newer build's direct key under `<C>refs/` stops deletes for this pass without
-        // falsely reporting data loss (`Error::Lost`) or caching a `Passed` digest.
-        if let Some(entry) = pass.unrecognized_ref() {
-            log::warn!(
-                "cladefs: collector skipping {cell}: unrecognized reference entry under refs/ ({entry})"
-            );
+        // A newer build's direct key under `<C>refs/`, or a lost origin only children holding
+        // nothing refer to, stops deletes for this pass without falsely reporting data loss
+        // (`Error::Lost`) or caching a `Passed` digest.
+        if let Some(deferred) = pass.deferred() {
+            match deferred {
+                Deferred::Unrecognized(_) => {
+                    log::warn!("cladefs: collector skipping {cell}: {deferred}");
+                }
+                Deferred::AwaitingChildren { .. } => {
+                    log::info!("cladefs: collector skipping {cell}: {deferred}");
+                }
+            }
             return Ok((Report { skipped: 1, ..Report::default() }, None));
         }
         // cladefs: a take of the cell mid-way (doc-33): nothing deleted, its listing recorded, which
@@ -1142,9 +1164,7 @@ impl Collector {
             listed.objects.into_iter().filter(|(key, _)| key.starts_with(&origin_prefix)).collect();
         // Under `clones_record_first`, every live fork or promotion writes the child's head before
         // `<parent>/refs/<at>/<child>`. An unmarked fork reference whose child has no head at all
-        // (or names a different origin) has no child pass to retire it, so retiring it here keeps
-        // a lost origin from wedging the parent's pass in `Error::Lost` forever without deleting
-        // any data object (a deleted child with a head is still retired by the child's own pass).
+        // (or names a different origin) has no child pass to retire it (review 1468).
         if rules().clones_record_first {
             for key in listed.unmarked_forks {
                 if !key.starts_with(&origin_prefix) {
@@ -1179,11 +1199,9 @@ impl Collector {
             .into_iter()
             .map(|(ref_key, idx_key)| (ref_key.to_owned(), idx_key))
             .collect();
-        let reapable_pins: Vec<Meta> = objects_at
-            .values()
-            .filter(|meta| matches!(layout::kind(&meta.key).role(), Role::Ignored))
-            .cloned()
-            .collect();
+        let reapable_keys = confirm_stale_reader_pins(bucket, cell, &objects_at).await?;
+        let reapable_pins: Vec<Meta> =
+            reapable_keys.into_iter().filter_map(|key| objects_at.get(&key).cloned()).collect();
         Ok(DeadKeepersAt { stale, retired_ephemeral, reapable_pins })
     }
 
@@ -1354,8 +1372,8 @@ impl Collector {
                 }
                 Err(error) => return Err(error),
             };
-        // cladefs: nor of a cell whose take is mid-way or that holds an unrecognized direct ref.
-        if pass.is_mirrored_copy() || pass.taking() || pass.unrecognized_ref().is_some() {
+        // cladefs: nor of a cell whose take is mid-way or that a pass leaves whole ([`Deferred`]).
+        if pass.is_mirrored_copy() || pass.taking() || pass.deferred().is_some() {
             return Ok(DryRun::default());
         }
         // cladefs: a shredded tenant's cell the survey read as deleted, as a pass deletes it
@@ -1550,7 +1568,10 @@ async fn survey(
     // cell's checkpoints, that the pass makes (TASK-395.16).
     let objects = listed.as_ref().map(|listed| &listed.objects);
     let checkpoints = Checkpoints::new(bucket, 0).listed(objects);
-    let mut record = read_pass_record(bucket, cell, objects).await?;
+    let (mut record, record_version) = match read_pass_record(bucket, cell, objects).await? {
+        Some((head, version)) => (Some(head), Some(version)),
+        None => (None, None),
+    };
     if shredded_cell
         && let Some(head) = &mut record
         && !head.deleted()
@@ -1561,34 +1582,50 @@ async fn survey(
         head.wal = None;
     }
     let mut live = Live::default();
-    let mut unrecognized_ref = None;
-    let read = read_pass(bucket, &checkpoints, cell, &mut record, &mut live, writes);
+    let mut reapable_reader_pins = BTreeSet::new();
+    let mut saw_new_ref = false;
+    let mut deferred = None;
+    let read = read_pass(
+        bucket,
+        &checkpoints,
+        cell,
+        &mut record,
+        record_version.as_ref(),
+        &mut live,
+        writes,
+    );
     let read = match read.await {
         // cladefs: a take mid-way: no origin read, the cell left whole ([`Pass::taking`]).
         Ok(()) if live.mid_take && rules().states_trusted => Ok(BTreeSet::new()),
         Ok(()) => {
-            let (referenced, unrecognized) = match listed_first {
+            let (raw_referenced, unrecognized) = match listed_first {
                 Some(listed) => listed,
                 None => referenced(bucket, cell).await?,
             };
             if unrecognized.is_some() {
                 // Fail closed without falsely reporting data loss (`Error::Lost`): skip
                 // deletes for this pass and re-check on every sweep (board 18894).
-                unrecognized_ref = unrecognized;
+                deferred = unrecognized.map(Deferred::Unrecognized);
                 Ok(BTreeSet::new())
-            } else if keep_flat_history(record.as_ref(), &referenced) {
-                Ok(referenced)
             } else {
-                keep_origins(
-                    bucket,
-                    (&checkpoints, record.as_ref()),
-                    &mut live,
-                    &referenced,
-                    KeptBy::Referred,
-                    lost_referred_at.as_deref_mut().map(|slot| (cell, slot)),
-                )
-                .await
-                .map(|()| referenced)
+                let (referenced, reapable, new_ref) =
+                    active_referenced(bucket, cell, objects, raw_referenced).await?;
+                reapable_reader_pins = reapable;
+                saw_new_ref = new_ref;
+                if keep_flat_history(record.as_ref(), &referenced) {
+                    Ok(referenced)
+                } else {
+                    keep_origins(
+                        bucket,
+                        (&checkpoints, record.as_ref()),
+                        &mut live,
+                        &referenced,
+                        KeptBy::Referred,
+                        lost_referred_at.as_deref_mut().map(|slot| (cell, slot)),
+                    )
+                    .await
+                    .map(|()| referenced)
+                }
             }
         }
         Err(error) => Err(error),
@@ -1604,26 +1641,27 @@ async fn survey(
         Err(error) => return Err(error),
     };
     drop(checkpoints);
-    let unrecognized_ref = unrecognized_ref.or_else(|| live.unrecognized_ref.take());
+    let deferred = deferred.or_else(|| live.deferred.take());
     // What a pass listing the cell as it did decides as it did, unless it went by more than the
     // cell: a version of another cell's record, a version's cell's head read for a clone being
     // made, or a host decommissioned tombstone for an unpromoted ephemeral-promotion head
     // (board 15005, review 236 findings 1218-1219).
     let forking_elsewhere = record.as_ref().is_some_and(|record| {
         !record.deleted()
-            && (forked_from(record).is_some_and(|from| from != cell) || record.promoting.is_some())
+            && (forked_from(record).is_some_and(|from| from != cell)
+                || record.promoting.is_some()
+                || record.ephemeral_owner.is_some())
     });
     // If `referenced()` relisted an origin absent from `first_listing`, `listed.digest`
     // reflects the pre-reference state; recording it would let a later unmarked removal of
     // that reference match `Looked::Unchanged` and leak the kept objects (board 16736).
-    let new_reference = listed.as_ref().is_some_and(|listed| {
-        referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
-    });
-    let settled = early
-        && !live.unsettled
-        && !forking_elsewhere
-        && !new_reference
-        && unrecognized_ref.is_none();
+    let new_reference = saw_new_ref
+        || !reapable_reader_pins.is_empty()
+        || listed.as_ref().is_some_and(|listed| {
+            referenced.iter().any(|origin| !listed.referenced_origins.contains(origin))
+        });
+    let settled =
+        early && !live.unsettled && !forking_elsewhere && !new_reference && deferred.is_none();
     let listed = match listed {
         Some(listed) => listed,
         None => passed::list(bucket, cell).await?,
@@ -1638,7 +1676,7 @@ async fn survey(
         referenced_origins: _,
     } = listed;
     let recording = Recording { digest: settled.then_some(digest), usage, stale, references };
-    let found = (objects, record, live, referenced, recording, unrecognized_ref);
+    let found = (objects, record, live, referenced, recording, reapable_reader_pins, deferred);
     Ok(Some(Pass::new(cell, found)))
 }
 
@@ -1649,6 +1687,7 @@ async fn read_pass(
     checkpoints: &Checkpoints<'_, impl Bucket>,
     cell: CellId,
     record: &mut Option<Head>,
+    record_version: Option<&bucket::Version>,
     live: &mut Live,
     writes: Writes,
 ) -> Result<(), Error> {
@@ -1662,7 +1701,7 @@ async fn read_pass(
         FORKING_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if rules().collector_abandons {
-        abandon(bucket, cell, record, writes).await?;
+        abandon(bucket, cell, record, record_version, writes).await?;
     }
     // cladefs: a take mid-way (doc-33, rule `states_trusted`): nothing of the cell read further
     // nor deleted ([`Pass::taking`]), its states trusted by none. Record transitions run
@@ -1687,7 +1726,7 @@ async fn read_pass_record(
     bucket: &impl Bucket,
     cell: CellId,
     listed: Option<&BTreeMap<String, Meta>>,
-) -> Result<Option<Head>, Error> {
+) -> Result<Option<(Head, bucket::Version)>, Error> {
     let key = layout::head(cell);
     if let Some(objects) = listed
         && !objects.contains_key(&key)
@@ -1696,7 +1735,10 @@ async fn read_pass_record(
     }
     match bucket::get(bucket, &key).await? {
         None => Ok(None),
-        Some(object) => Ok(Some(trusted_record(bucket, cell, object).await?)),
+        Some(object) => {
+            let version = object.meta.version.clone();
+            Ok(Some((trusted_record(bucket, cell, object).await?, version)))
+        }
     }
 }
 
@@ -1714,7 +1756,7 @@ async fn passable(bucket: &impl Bucket, cell: CellId) -> Result<bool, Error> {
 }
 
 /// cladefs: every object of `cell`, listed before a pass reads anything else of it, its candidates
-/// (rule `candidates_first`). Without the rule, as specs/bucket's NoCandidatesFirst shows it
+/// (rule `candidates_first`). Without the rule, as spec_models::bucket's NoCandidatesFirst shows it
 /// needed, none: the pass lists the cell after the states, and no pass skips by a listing ([`Collector::collect_cell`]).
 async fn first_listing(bucket: &impl Bucket, cell: CellId) -> Result<Option<Listed>, Error> {
     Ok(match rules().candidates_first {
@@ -1917,7 +1959,12 @@ async fn fenced(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<bool, 
 /// - an unpromoted ephemeral-promotion head (`head.promoting == Some(incarnation)`) whose host
 ///   incarnation has a decommissioned tombstone (board 15005, review 236 findings 1217-1219): ended
 ///   via [`lifecycle::abandon_promotion`] (which leaves the head untouched if cutover already
-///   cleared `promoting` or another host took over after migration); or
+/// Abandons:
+/// - an ephemeral or unpromoted-promotion cell (`head.ephemeral_owner` or `head.promoting` with
+///   `end == 0`) once `<child>head` alone shows every owning incarnation is decommissioned (for a
+///   pending `transfer`, BOTH `owner_inc` and `target_inc` must be decommissioned; for `Abort`,
+///   `owner_inc`; for `Accept`, `target_inc`), using a conditional CAS against the pre-check head
+///   version so no concurrent migration or promotion can be clobbered; or
 /// - a fork being made of a version that is gone, which it says is deleted then, or made, if that
 ///   came first ([`lifecycle::abandon`]); without `writes`, takes it as deleted, writing nothing
 ///   (TASK-476).
@@ -1925,68 +1972,51 @@ async fn abandon(
     bucket: &impl Bucket,
     cell: CellId,
     record: &mut Option<Head>,
+    record_version: Option<&bucket::Version>,
     writes: Writes,
 ) -> Result<(), Error> {
     let Some(head) = record.as_ref().filter(|head| !head.deleted()) else { return Ok(()) };
-    if let Some(incarnation) = head.promoting {
-        // Defense-in-depth alongside `Record::decode`: never abandon a non-empty head (board 15048,
-        // review 241 finding 1258), and skip decommission lookup for standalone `incarnation == 0`
-        // (review 241 finding 1247).
-        if head.end != 0 || incarnation == 0 {
-            return Ok(());
-        }
-        let mut gone = lifecycle::decommissioned(bucket, incarnation, cell).await?;
-        if !gone
-            && let Some(origin) = head.origin()
-            && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)
-        {
-            gone = lifecycle::decommissioned(bucket, incarnation, origin.parent).await?;
-        }
-        if !gone {
-            return Ok(());
-        }
-        // For a forked ephemeral cell, never flat-list `<parent>/refs/<at>/` across multiple pages
-        // to check whether another live incarnation holds `cell` (board 18894): a live migration
-        // across listing pages can hide both the new and old ephemeral references and wrongly
-        // abandon a live cell's staged head. Read `<parent>/refs/<at>/` via a single non-truncated
-        // delimiter page (`refs::list_origin_single_page`): if it fits in one atomic page, inspect
-        // direct objects to distinguish `cell`'s own staged clone reference from another live
-        // ephemeral incarnation; if truncated, fail closed and leave the staged head alone.
-        if let Some(origin) = head.origin() {
-            let Some(objects) =
-                crate::refs::list_origin_single_page(bucket, origin.parent, origin.at).await?
-            else {
-                return Ok(());
-            };
-            for meta in objects {
-                // Preserve `cell`'s staged head whenever ANY other incarnation still holds an
-                // ephemeral reference for `cell` — never consult `decommissioned(live_inc)` after
-                // the listing, because `live_inc` could have migrated `cell` to a newer live
-                // target and been decommissioned after the snapshot (review 1468 finding 6300).
-                // Truly dead ephemeral references are retired first by `decommission` or parent GC.
-                if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
-                    layout::kind(&meta.key)
-                    && (parent, at, child) == (origin.parent, origin.at, cell)
-                    && live_inc != incarnation
-                {
-                    return Ok(());
+    if let Some(owner_inc) = head.ephemeral_owner.or(head.promoting) {
+        if head.end == 0 && owner_inc != 0 {
+            let is_dead = async |inc: u64| -> Result<bool, Error> {
+                if lifecycle::decommissioned(bucket, inc, cell).await? {
+                    return Ok(true);
                 }
+                if let Some(origin) = head.origin()
+                    && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)
+                    && lifecycle::decommissioned(bucket, inc, origin.parent).await?
+                {
+                    return Ok(true);
+                }
+                Ok(false)
+            };
+            let dead = match head.transfer.as_ref() {
+                None => is_dead(owner_inc).await?,
+                Some(transfer) => match transfer.decision() {
+                    None => {
+                        is_dead(owner_inc).await? && is_dead(transfer.target_incarnation()).await?
+                    }
+                    Some(layout::Decision::Abort) => is_dead(owner_inc).await?,
+                    Some(layout::Decision::Accept) => {
+                        is_dead(transfer.target_incarnation()).await?
+                    }
+                },
+            };
+            if dead {
+                let abandoned = match writes {
+                    Writes::Some => {
+                        let version = record_version.ok_or(Error::Left(Left::Reread))?;
+                        match lifecycle::abandon_ephemeral_at(bucket, cell, head, version).await? {
+                            Some(abandoned) => abandoned,
+                            None => return Err(Error::Left(Left::Reread)),
+                        }
+                    }
+                    Writes::None => lifecycle::ended_ephemeral_preview(head),
+                };
+                *record = Some(abandoned);
+                return Ok(());
             }
         }
-        let abandoned = match writes {
-            Writes::Some => lifecycle::abandon_promotion(bucket, cell, incarnation).await?.0,
-            Writes::None => {
-                let made = match head.made {
-                    crate::record::Made::Clone(origin) => {
-                        crate::record::Made::Forking { origin, version: 0 }
-                    }
-                    other => other,
-                };
-                Head { epoch: Head::FINAL, promoting: None, made, wal: None, ..head.clone() }
-            }
-        };
-        *record = Some(abandoned);
-        return Ok(());
     }
     let (Some(origin), Some(id)) = (head.origin(), head.forking()) else { return Ok(()) };
     if !version_gone(bucket, origin, id).await? {
@@ -2067,6 +2097,229 @@ async fn referenced(
     let listed = crate::refs::list(bucket, cell).await?;
     let origins = listed.ats.into_iter().map(|at| (cell, at)).collect();
     Ok((origins, listed.unrecognized))
+}
+
+/// Maximum simulated hold injected under BUGGIFY to widen collector/reader-pin race windows
+/// between `first_listing`, `active_referenced`, and `fates()` (board 16957).
+#[cfg(feature = "full")]
+const READER_PIN_HOLD: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Returns whether `objects` holds any expired [`Kind::ReaderPin`] (board 16957).
+#[deny(clippy::wildcard_enum_match_arm)]
+fn has_stale_reader_pins(bucket: &impl Bucket, objects: &BTreeMap<String, Meta>) -> bool {
+    objects.iter().any(|(key, meta)| match layout::kind(key).role() {
+        Role::Keeper(Keeper::ReaderPin { .. }) => crate::reader_pin::stale(bucket, meta),
+        Role::Keeper(
+            Keeper::Fork { .. }
+            | Keeper::Ephemeral { .. }
+            | Keeper::MirrorHold { .. }
+            | Keeper::MirrorPin { .. },
+        )
+        | Role::CellData(_)
+        | Role::Head { .. }
+        | Role::Evidence { .. }
+        | Role::Retired { .. }
+        | Role::Mirror { .. }
+        | Role::CollectorLease { .. }
+        | Role::Former { .. }
+        | Role::External
+        | Role::Unknown => false,
+    })
+}
+
+/// Collects expired [`Kind::ReaderPin`] keys in `objects` belonging to `cell`, grouped by origin.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn stale_reader_pins_by_at<'a>(
+    bucket: &impl Bucket,
+    cell: CellId,
+    objects: &'a BTreeMap<String, Meta>,
+) -> BTreeMap<u64, Vec<&'a str>> {
+    let mut stale_by_at: BTreeMap<u64, Vec<&'a str>> = BTreeMap::new();
+    for (key, meta) in objects {
+        match layout::kind(key).role() {
+            Role::Keeper(Keeper::ReaderPin { parent, at })
+                if parent == cell && crate::reader_pin::stale(bucket, meta) =>
+            {
+                stale_by_at.entry(at).or_default().push(key.as_str());
+            }
+            Role::Keeper(
+                Keeper::ReaderPin { .. }
+                | Keeper::Fork { .. }
+                | Keeper::Ephemeral { .. }
+                | Keeper::MirrorHold { .. }
+                | Keeper::MirrorPin { .. },
+            )
+            | Role::CellData(_)
+            | Role::Head { .. }
+            | Role::Evidence { .. }
+            | Role::Retired { .. }
+            | Role::Mirror { .. }
+            | Role::CollectorLease { .. }
+            | Role::Former { .. }
+            | Role::External
+            | Role::Unknown => {}
+        }
+    }
+    stale_by_at
+}
+
+/// Re-lists only `<C>refs/<at>/reader-pins/` for every origin where `objects` saw an expired
+/// [`Kind::ReaderPin`] and returns those keys that are still expired (never flat-listing
+/// `<C>refs/<at>/`).
+#[deny(clippy::wildcard_enum_match_arm)]
+async fn confirm_stale_reader_pins(
+    bucket: &impl Bucket,
+    cell: CellId,
+    objects: &BTreeMap<String, Meta>,
+) -> Result<BTreeSet<String>, Error> {
+    let stale_by_at = stale_reader_pins_by_at(bucket, cell, objects);
+    let mut reapable = BTreeSet::new();
+    for (at, listed_stale) in stale_by_at {
+        let fresh = bucket::list(bucket, &layout::reader_pins(cell, at)).await?;
+        let mut fresh_keys = BTreeSet::new();
+        for meta in fresh {
+            match layout::kind(&meta.key).role() {
+                Role::Former { cell, format } => return Err(Error::Format { cell, format }),
+                Role::Keeper(Keeper::ReaderPin { .. })
+                    if crate::reader_pin::stale(bucket, &meta) =>
+                {
+                    if objects.contains_key(&meta.key) {
+                        reapable.insert(meta.key.clone());
+                    }
+                }
+                Role::Keeper(
+                    Keeper::ReaderPin { .. }
+                    | Keeper::Fork { .. }
+                    | Keeper::Ephemeral { .. }
+                    | Keeper::MirrorHold { .. }
+                    | Keeper::MirrorPin { .. },
+                )
+                | Role::Unknown
+                | Role::CellData(_)
+                | Role::Head { .. }
+                | Role::Evidence { .. }
+                | Role::Retired { .. }
+                | Role::Mirror { .. }
+                | Role::CollectorLease { .. }
+                | Role::External => {}
+            }
+            fresh_keys.insert(meta.key);
+        }
+        for key in listed_stale {
+            if !fresh_keys.contains(key) {
+                reapable.insert(key.to_owned());
+            }
+        }
+    }
+    Ok(reapable)
+}
+
+/// Identifies expired [`Kind::ReaderPin`]s eligible for reaping while keeping `raw_referenced`
+/// intact across the reap pass (board 16957, board 18881, TLA+ `passPrefixes`):
+///
+/// Only for origins where `objects` (from `first_listing`) saw an expired `ReaderPin`, freshly
+/// lists `<C>refs/<at>/reader-pins/` after `self.read()` so a pin that was refreshed is never
+/// reaped. Never flat-lists `<C>refs/<at>/`: while a stale pin still sits under `<C>refs/<at>/`,
+/// no flat listing can prove no migrating ephemeral cell or promoting fork shares `<at>/`. Instead,
+/// this pass reaps the confirmed-stale pin(s) while retaining `(cell, at)` in `active`, and the
+/// next pass's delimiter listing of `<C>refs/` reclaims the origin once `<at>/` is empty (matching
+/// decommissioned ephemeral reference retirement). Returns:
+/// - the origins kept active for this pass (`raw_referenced` unchanged);
+/// - the stale `ReaderPin` keys from `objects` that remained stale and may be reaped in `fates()`;
+/// - whether any fresh `reader-pins/` listing observed a key absent from `objects` (invalidating
+///   `settled`).
+#[deny(clippy::wildcard_enum_match_arm)]
+async fn active_referenced(
+    bucket: &impl Bucket,
+    cell: CellId,
+    objects: Option<&BTreeMap<String, Meta>>,
+    raw_referenced: BTreeSet<(CellId, u64)>,
+) -> Result<(BTreeSet<(CellId, u64)>, BTreeSet<String>, bool), Error> {
+    let Some(objects) = objects else {
+        return Ok((raw_referenced, BTreeSet::new(), false));
+    };
+    let mut stale_by_at = stale_reader_pins_by_at(bucket, cell, objects);
+    if stale_by_at.is_empty() {
+        return Ok((raw_referenced, BTreeSet::new(), false));
+    }
+    let mut active = BTreeSet::new();
+    let mut reapable = BTreeSet::new();
+    let mut saw_new = false;
+    for (parent, at) in raw_referenced {
+        if parent == cell
+            && let Some(listed_stale) = stale_by_at.remove(&at)
+        {
+            // Widen the window between `first_listing` and the fresh `reader-pins/` relist so
+            // mid-pass pin refreshes and new pins exercise `relistStalePins` under simulation.
+            #[cfg(feature = "full")]
+            {
+                crate::buggify::maybe_yield("collector::before_relist_reader_pins").await;
+                if crate::buggify!(0.3) {
+                    crate::buggify::hold(READER_PIN_HOLD).await;
+                }
+            }
+            // Only list the narrow `reader-pins/` subprefix (never `<C>refs/<at>/`) so we confirm
+            // pin expiry without relying on a flat listing across migrating/promoting keepers.
+            let fresh = bucket::list(bucket, &layout::reader_pins(cell, at)).await?;
+            let mut fresh_keys = BTreeSet::new();
+            for meta in fresh {
+                if !objects.contains_key(&meta.key) {
+                    saw_new = true;
+                }
+                match layout::kind(&meta.key).role() {
+                    Role::Former { cell, format } => return Err(Error::Format { cell, format }),
+                    Role::Keeper(Keeper::ReaderPin { .. })
+                        if crate::reader_pin::stale(bucket, &meta) =>
+                    {
+                        if objects.contains_key(&meta.key) {
+                            reapable.insert(meta.key.clone());
+                        }
+                    }
+                    Role::Keeper(
+                        Keeper::ReaderPin { .. }
+                        | Keeper::Fork { .. }
+                        | Keeper::Ephemeral { .. }
+                        | Keeper::MirrorHold { .. }
+                        | Keeper::MirrorPin { .. },
+                    )
+                    | Role::Unknown
+                    | Role::CellData(_)
+                    | Role::Head { .. }
+                    | Role::Evidence { .. }
+                    | Role::Retired { .. }
+                    | Role::Mirror { .. }
+                    | Role::CollectorLease { .. }
+                    | Role::External => {}
+                }
+                fresh_keys.insert(meta.key);
+            }
+            for key in listed_stale {
+                if !fresh_keys.contains(key) {
+                    reapable.insert(key.to_owned());
+                }
+            }
+            active.insert((parent, at));
+        } else {
+            active.insert((parent, at));
+        }
+    }
+    #[cfg(feature = "full")]
+    if !reapable.is_empty() {
+        crate::buggify::probe("collector_reaping_reader_pins");
+        // Widen the `GcRelistRefs -> GcApply` window so simulations test that readers obey their
+        // local `PIN_LIVE` lease deadline instead of resurrecting a pin scheduled for deletion.
+        crate::buggify::maybe_yield("collector::before_reap_reader_pins").await;
+        if crate::buggify!(0.3) {
+            crate::buggify::hold(READER_PIN_HOLD).await;
+        }
+    }
+    // Any stale pin whose origin prefix disappeared since `first_listing` is already gone.
+    for (_, keys) in stale_by_at {
+        for key in keys {
+            reapable.insert(key.to_owned());
+        }
+    }
+    Ok((active, reapable, saw_new))
 }
 
 /// The one-off migration of already deleted flat heads retained their keys
@@ -2185,7 +2438,7 @@ async fn keep_referred(
                     // direct entry: leave the cell untouched for this pass without falsely
                     // reporting `Error::Lost`.
                     live.unsettled = true;
-                    live.unrecognized_ref = Some(entry);
+                    live.deferred = Some(Deferred::Unrecognized(entry));
                     return Ok(());
                 }
                 Some(Needer::Prefix(desc)) => desc,
@@ -2202,6 +2455,14 @@ async fn keep_referred(
                     live.satisfied_origins.insert((parent, at));
                 }
                 Err(Error::Lost(lost)) => {
+                    // Lost to no one, if all the prefix holds is references of children that
+                    // hold nothing: theirs to retire, and the pass leaves the cell whole until
+                    // they have, reporting no loss (board 19163).
+                    if let Some(children) = awaiting_children(bucket, (parent, at)).await? {
+                        live.unsettled = true;
+                        live.deferred = Some(Deferred::AwaitingChildren { at, children });
+                        return Ok(());
+                    }
                     if let Some(slot) = lost_referred_at {
                         *slot = Some(at);
                     }
@@ -2235,6 +2496,104 @@ async fn needing(
         return Ok(Some(Needer::Unrecognized(unrecognized)));
     }
     Ok(None)
+}
+
+/// cladefs: why a pass leaves its cell whole, deleting nothing and recording nothing, and reports
+/// no loss: what it found, another pass or a newer build decides, and the next pass over the cell
+/// decides anew.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Deferred {
+    /// A direct entry under `<C>refs/` this build does not know (a newer build's layout).
+    Unrecognized(String),
+    /// The state of the origin at `at` is lost, and all that `<C>refs/<at>/` holds is the
+    /// references of `children`, which hold nothing ([`awaiting_children`]): each retired by its
+    /// own cell's pass, after which the cell's pass goes on.
+    AwaitingChildren { at: u64, children: Vec<CellId> },
+}
+
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unrecognized(entry) => {
+                write!(f, "unrecognized reference entry under refs/ ({entry})")
+            }
+            Self::AwaitingChildren { at, children } => {
+                write!(f, "the lost origin at {at:x} is referred to by children holding nothing")?;
+                children.iter().try_for_each(|child| write!(f, " {child}"))?;
+                write!(f, ", whose own passes retire their references")
+            }
+        }
+    }
+}
+
+/// cladefs: the children whose references are all that `<parent>/refs/<at>/` holds, if each holds
+/// nothing, asked of an origin whose state is lost and whose prefix [`needing`] found standing
+/// (board 19163). `None` if anything there may live on the origin, which is then lost to it.
+///
+/// A child holds nothing whose head names the origin and is either
+/// - a fork still being made ([`Made::Forking`]): "until then it holds nothing, and nothing relies
+///   on it"; its version dropped under it, the origin's state went before its reference was
+///   written, and its own pass gives it up ([`lifecycle::abandon`]); or
+/// - deleted, with no reference of its own standing (`references_held`): nothing reads through
+///   it, and its own pass retires its reference ([`Pass::retired`]).
+///
+/// Anything else is left to [`Collector::retire_dead_keepers_on_lost`] or stays lost: a child
+/// with no head or of another origin (no pass of its own retires its reference), a reference its
+/// child's pass retired already, written again since by a slow host ([`Listed::stale`]: the
+/// child's listing changes no more, so no pass of its own comes back for it), a child of another
+/// bucket a single-bucket collector cannot read, a live clone, a deleted one others read through,
+/// and every keeper that is not a fork's reference.
+///
+/// The prefix is read in one request ([`crate::refs::list_origin_whole`]), so that no keeper moving
+/// under it falls between pages. Reading it decides only whether the pass reports the loss or
+/// leaves the cell whole: no object goes either way, so a keeper written after the page was read
+/// costs a pass, not data.
+async fn awaiting_children(
+    bucket: &impl Bucket,
+    (parent, at): (CellId, u64),
+) -> Result<Option<Vec<CellId>>, Error> {
+    use crate::record::Made;
+    let Some(listed) = crate::refs::list_origin_whole(bucket, parent, at).await? else {
+        return Ok(None);
+    };
+    let mut children = Vec::with_capacity(listed.len());
+    for meta in listed {
+        let Kind::Reference { parent: of, at: named, child } = layout::kind(&meta.key) else {
+            return Ok(None);
+        };
+        if (of, named) != (parent, at) {
+            return Ok(None);
+        }
+        // Retired once by its child's pass, its mark standing (TASK-395.13): this cell's pass
+        // deletes it, stale, and awaits no other (review 1519 finding 6428).
+        let mark = layout::retired(parent, at, child);
+        if bucket::head(bucket, &mark).await?.is_some() {
+            return Ok(None);
+        }
+        // A child homed in another bucket, which a handle of one bucket alone cannot read
+        // (review 1470 finding 6306): not proven to hold nothing.
+        if bucket.mirrors().is_none()
+            && (layout::routed_to(&child.prefix()) != layout::routed_to(&parent.prefix())
+                || Collector::is_foreign_in_single_bucket(bucket, child).await?)
+        {
+            return Ok(None);
+        }
+        let Some(head) = crate::head::get(bucket, child).await? else { return Ok(None) };
+        let holds_nothing = match head.made {
+            Made::Forking { origin, .. } => (origin.parent, origin.at) == (parent, at),
+            Made::Clone(origin) => {
+                (origin.parent, origin.at) == (parent, at)
+                    && head.deleted()
+                    && !(rules().references_held && crate::refs::has_any(bucket, child).await?)
+            }
+            Made::Root | Made::Own => false,
+        };
+        if !holds_nothing {
+            return Ok(None);
+        }
+        children.push(child);
+    }
+    Ok(Some(children))
 }
 
 /// Recovers `cell`, its head `record`, live, keys-only ([`recovery::recover_keys`]), folding it
@@ -2349,9 +2708,9 @@ struct Live {
     /// cladefs: whether the cell's take is mid-way, which a pass goes over only without rule
     /// `states_trusted`: its extents of their own then stay, by rule `trusted_cleanup`.
     mid_take: bool,
-    /// Unrecognized direct entry observed under `<C>refs/` during survey (e.g. from a newer
-    /// build); stops deletes for this pass without falsely reporting `Error::Lost`.
-    unrecognized_ref: Option<String>,
+    /// Why the pass leaves its cell whole, found during survey ([`Deferred`]): stops deletes for
+    /// this pass without falsely reporting `Error::Lost`.
+    deferred: Option<Deferred>,
 }
 
 /// What deciding what goes needs of a live cell's state, its extents but: its head, as its
@@ -2407,7 +2766,6 @@ impl Ended {
             | Role::CollectorLease { .. }
             | Role::Former { .. }
             | Role::External
-            | Role::Ignored
             | Role::Unknown => false,
         }
     }
@@ -2507,7 +2865,6 @@ impl CellDataKeep<'_> {
                 | Role::CollectorLease { .. }
                 | Role::Former { .. }
                 | Role::External
-                | Role::Ignored
                 | Role::Unknown => false,
             })
             .collect()
@@ -2584,9 +2941,12 @@ struct Pass {
     recording: Recording,
     /// cladefs: whether its cell's take is mid-way ([`Live::mid_take`]).
     mid_take: bool,
-    /// Unrecognized direct entry under `<C>refs/` observed during survey: leaves the cell
-    /// untouched for this pass without caching a `Passed` digest.
-    unrecognized_ref: Option<String>,
+    /// cladefs: expired [`Kind::ReaderPin`] keys from `objects` confirmed stale after `self.read()`
+    /// and eligible for deletion in [`Pass::fates`] (board 16957).
+    reapable_reader_pins: BTreeSet<String>,
+    /// Why it leaves its cell whole, if it does, as its survey found ([`Deferred`]): untouched
+    /// for this pass, with no `Passed` digest cached.
+    deferred: Option<Deferred>,
 }
 
 /// cladefs: what a pass records of its listing of its cell, as it ends ([`Passed`]).
@@ -2613,10 +2973,11 @@ impl Pass {
             Live,
             BTreeSet<(CellId, u64)>,
             Recording,
-            Option<String>,
+            BTreeSet<String>,
+            Option<Deferred>,
         ),
     ) -> Self {
-        let (objects, record, live, referenced, recording, unrecognized_ref) = found;
+        let (objects, record, live, referenced, recording, reapable_reader_pins, deferred) = found;
         let Live { cells, touched, named, satisfied_origins, mid_take, .. } = live;
         Self {
             cell,
@@ -2629,13 +2990,14 @@ impl Pass {
             satisfied_origins,
             recording,
             mid_take,
-            unrecognized_ref,
+            reapable_reader_pins,
+            deferred,
         }
     }
 
-    /// Unrecognized direct entry under `<C>refs/`, if any.
-    fn unrecognized_ref(&self) -> Option<&str> {
-        self.unrecognized_ref.as_deref()
+    /// Why it leaves its cell whole, if it does ([`Deferred`]).
+    fn deferred(&self) -> Option<&Deferred> {
+        self.deferred.as_ref()
     }
 
     /// cladefs: whether it leaves its cell whole, a take of it mid-way (doc-33, rule
@@ -2665,7 +3027,6 @@ impl Pass {
             | Role::CollectorLease { .. }
             | Role::Former { .. }
             | Role::External
-            | Role::Ignored
             | Role::Unknown => return false,
         };
         self.cells.get(&cell).into_iter().flatten().any(|ended| ended.ahead(kind))
@@ -2711,7 +3072,10 @@ impl Pass {
             && self.objects.keys().any(|key| match layout::kind(key).role() {
                 Role::Mirror { .. } | Role::Keeper(Keeper::MirrorPin { .. }) => true,
                 Role::Keeper(
-                    Keeper::Fork { .. } | Keeper::Ephemeral { .. } | Keeper::MirrorHold { .. },
+                    Keeper::Fork { .. }
+                    | Keeper::Ephemeral { .. }
+                    | Keeper::ReaderPin { .. }
+                    | Keeper::MirrorHold { .. },
                 )
                 | Role::CellData(_)
                 | Role::Head { .. }
@@ -2720,7 +3084,6 @@ impl Pass {
                 | Role::CollectorLease { .. }
                 | Role::Former { .. }
                 | Role::External
-                | Role::Ignored
                 | Role::Unknown => false,
             })
     }
@@ -2730,14 +3093,16 @@ impl Pass {
     /// goes. A cell holding moves, of formats before 28, is refused ([`Error::Format`]).
     #[deny(clippy::wildcard_enum_match_arm)]
     fn fates(&self, now: u64, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
-        if self.is_mirrored_copy() || self.unrecognized_ref.is_some() {
+        if self.is_mirrored_copy() || self.deferred.is_some() {
             return Ok(Vec::new());
         }
         if keep_flat_history(self.record.as_ref(), &self.referenced) {
+            // Only independently verified expired pins may go. In particular,
+            // leave every candidate epoch intact, even with ambiguous keys.
             return Ok(self
-                .objects
-                .values()
-                .filter(|meta| matches!(layout::kind(&meta.key).role(), Role::Ignored))
+                .reapable_reader_pins
+                .iter()
+                .filter_map(|key| self.objects.get(key))
                 .collect());
         }
         // Require positive evidence that every active referenced origin was either recovered into
@@ -2783,6 +3148,12 @@ impl Pass {
                 Role::CellData(_) => goes(doomed_data.contains(key.as_str())),
                 // cladefs: the head slots of formats before 29, which nothing of this one reads.
                 Role::Former { cell, format } => return Err(Error::Format { cell, format }),
+                // Standing keepers: only a `ReaderPin` positively confirmed stale after
+                // `self.read()` (`relistStalePins`) may be reaped here; every other keeper is
+                // retired only by its dedicated retirement path.
+                Role::Keeper(Keeper::ReaderPin { .. }) => {
+                    goes(self.reapable_reader_pins.contains(key))
+                }
                 Role::Keeper(
                     Keeper::Fork { .. }
                     | Keeper::Ephemeral { .. }
@@ -2799,9 +3170,6 @@ impl Pass {
                 | Role::Mirror { .. }
                 | Role::External
                 | Role::Unknown => Fate::Stays,
-                // Legacy retired keys (v41 `Kind::ReaderPin`) are cleaned up so they never keep
-                // origins or prevent removal of deleted cells.
-                Role::Ignored => Fate::Goes,
                 Role::Evidence { .. } => goes(evidence.contains(key)),
             };
             if fate == Fate::Goes {
@@ -2838,7 +3206,7 @@ impl Pass {
         self.record.as_ref().is_none_or(|record| record.deleted())
             && self.cells.is_empty()
             && self.referenced.is_empty()
-            && self.unrecognized_ref.is_none()
+            && self.deferred.is_none()
     }
 
     /// cladefs: whether every reference it listed is one it deletes, stale ([`Listed::stale`]).
@@ -2877,7 +3245,6 @@ impl Pass {
                 | Role::Mirror { .. }
                 | Role::Former { .. }
                 | Role::External
-                | Role::Ignored
                 | Role::Unknown => return None,
             }
         }
@@ -2907,7 +3274,6 @@ impl Pass {
             | Role::Mirror { .. }
             | Role::Former { .. }
             | Role::External
-            | Role::Ignored
             | Role::Unknown => false,
         });
         Some(if kept { passed::digest(self.cell, left) } else { digest })

@@ -317,8 +317,8 @@ fn v39_records_convert_and_wal_is_gated_until_storage_v7() {
     assert_eq!(decoded7.wal, Some(GOLDEN_WAL_UUID));
 }
 
-/// Checks format 40 records and states remain readable at format 41, and storage v7 still writes
-/// format 40.
+/// Checks format 40 records and states remain readable at format 41, storage v7 still writes
+/// format 40, and expiring GC `ReaderPin` creation is gated until storage v8 (board 16957).
 #[test]
 fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
     let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 40);
@@ -341,12 +341,35 @@ fn v40_records_convert_and_reader_pins_are_gated_until_storage_v8() {
     assert_eq!(fmt8, 41);
     assert_eq!(Record::decode(CELL, &bytes8).unwrap().format, 41);
 
-    let legacy_pin = layout::reader_pin(CELL, 0, 1);
-    assert!(matches!(
-        layout::kind(&legacy_pin),
-        Kind::ReaderPin { parent, at: 0 } if parent == CELL
-    ));
-    assert_eq!(layout::kind(&legacy_pin).role(), layout::Role::Ignored);
+    futures::executor::block_on(async {
+        let base = crate::testing::SimBucket::new();
+        let v7 = crate::testing::Direct(
+            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_WAL)),
+        );
+        let err = crate::reader_pin::ReaderPin::acquire(&v7, CELL, 0)
+            .await
+            .expect_err("storage v7 must refuse ReaderPin::acquire");
+        assert!(
+            matches!(
+                err,
+                crate::Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_READER_PINS,
+                    gated: layout::STORAGE_WAL,
+                }
+            ),
+            "unexpected error for storage v7 ReaderPin::acquire: {err:?}"
+        );
+        let v8 = crate::testing::Direct(
+            base.with_ratchet(crate::testing::ratchet_at(layout::STORAGE_READER_PINS)),
+        );
+        let pin = crate::reader_pin::ReaderPin::acquire(&v8, CELL, 0).await.unwrap();
+        assert!(matches!(
+            layout::kind(pin.key()),
+            Kind::ReaderPin { parent, at: 0 } if parent == CELL
+        ));
+        pin.release(&v8).await.unwrap();
+    });
 }
 
 /// The record of `head`, a cell made of 39: every epoch's objects under its own path.
@@ -554,6 +577,8 @@ impl formats::golden::Family for BucketLayout {
                     head
                 }),
             ),
+            ("head-ephemeral", record(head_ephemeral())),
+            ("head-ephemeral-transfer", record(head_ephemeral_transfer())),
             ("state-root", EpochState::of(&head_root(), 4, 2).encode()),
             ("state-first", EpochState::of(&head_root(), 5, 0).encode()),
             ("state-fast-wal", EpochState::of(&head_fast_wal(), 3, 0).encode()),
@@ -611,7 +636,12 @@ impl formats::golden::Family for BucketLayout {
                     layout::decode(bytes).map_err(|e| e.to_string())?;
                 Ok(format!("{record:#?}"))
             }
-            40..=42 => Self::read_as(case, bytes, Some(version)),
+            42 if case.starts_with("head-") => {
+                let record: layout::v42::Record =
+                    layout::decode(bytes).map_err(|e| e.to_string())?;
+                Ok(format!("{record:#?}"))
+            }
+            40..=43 => Self::read_as(case, bytes, Some(version)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -624,11 +654,12 @@ impl formats::golden::Family for BucketLayout {
         let head = match version {
             39 => layout::v39::Record::fingerprint(),
             40 | 41 => layout::v41::Record::fingerprint(),
-            42 => Record::fingerprint(),
+            42 => layout::v42::Record::fingerprint(),
+            43 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
-            39..=42 => Mirror::fingerprint(),
+            39..=43 => Mirror::fingerprint(),
             _ => return None,
         };
         let states = match version {
@@ -679,6 +710,8 @@ impl BucketLayout {
             | "head-wal-attached"
             | "head-transfer-accepted"
             | "head-transfer"
+            | "head-ephemeral"
+            | "head-ephemeral-transfer"
             | "head-wal-clear" => {
                 fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}")))
             }
@@ -803,6 +836,108 @@ fn head_transfer() -> Head {
     }
 }
 
+fn head_ephemeral() -> Head {
+    let origin = Origin { parent: PARENT, at: 11, epoch: 2 };
+    Head {
+        format: FORMAT.current,
+        owner: 0xbeef_0043,
+        made: Made::Clone(origin),
+        kind: Some(CellKind::Disk),
+        ephemeral_owner: Some(0xfeed_face_0001),
+        ..Head::default()
+    }
+}
+
+fn head_ephemeral_transfer() -> Head {
+    Head {
+        swaps: 2,
+        transfer: Some(layout::Transfer::new(
+            [9; 16],
+            vec![(CELL.id, 1)],
+            0xfeed_face_0002,
+            0,
+            None,
+        )),
+        ..head_ephemeral()
+    }
+}
+
+#[test]
+fn ephemeral_owner_rejects_illegal_combinations_and_gates_until_storage_v11() {
+    let base = Record::of(&Head { paths: Paths::NEW, ..head_ephemeral() });
+    for storage in 1..layout::STORAGE_EPHEMERAL_HEAD {
+        assert!(matches!(
+            base.encode_for_storage(storage),
+            Err(crate::Error::FormatGated { needed: layout::STORAGE_EPHEMERAL_HEAD, .. })
+        ));
+    }
+    let (fmt, bytes) = base.encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD).unwrap();
+    assert_eq!(fmt, 43);
+    assert_eq!(Record::decode(CELL, &bytes).unwrap(), base);
+
+    let xfer = Record::of(&Head { paths: Paths::NEW, ..head_ephemeral_transfer() });
+    assert!(matches!(
+        xfer.encode_for_storage(layout::STORAGE_TRANSFER),
+        Err(crate::Error::FormatGated { needed: layout::STORAGE_EPHEMERAL_HEAD, .. })
+    ));
+    let (fmt, bytes) = xfer.encode_for_storage(layout::STORAGE_EPHEMERAL_HEAD).unwrap();
+    assert_eq!(fmt, 43);
+    assert_eq!(Record::decode(CELL, &bytes).unwrap(), xfer);
+
+    // Illegal combinations must be rejected at decode.
+    let bad_records = [
+        Record { ephemeral_owner: Some(0), ..base.clone() },
+        Record { epoch: 1, ..base.clone() },
+        Record { epoch: Head::FINAL, ..base.clone() },
+        Record { promoting: Some(0xfeed_face_0001), ..base.clone() },
+        Record { shredded: true, ..base.clone() },
+        Record { wal: Some(GOLDEN_WAL_UUID), ..base.clone() },
+        Record { holder: 1, ..base.clone() },
+        Record { token: 1, ..base.clone() },
+        Record { made: Made::Own, ..base.clone() },
+        // Ephemeral transfer targeting the same incarnation or with non-zero token / WAL.
+        Record {
+            transfer: Some(layout::Transfer::new(
+                [9; 16],
+                vec![(CELL.id, 1)],
+                0xfeed_face_0001,
+                0,
+                None,
+            )),
+            swaps: 2,
+            ..base.clone()
+        },
+        Record {
+            transfer: Some(layout::Transfer::new(
+                [9; 16],
+                vec![(CELL.id, 1)],
+                0xfeed_face_0002,
+                1,
+                None,
+            )),
+            swaps: 2,
+            ..base.clone()
+        },
+        Record {
+            transfer: Some(layout::Transfer::new(
+                [9; 16],
+                vec![(CELL.id, 1)],
+                0xfeed_face_0002,
+                0,
+                Some(GOLDEN_WAL_UUID),
+            )),
+            swaps: 2,
+            ..base.clone()
+        },
+    ];
+    for bad in bad_records {
+        assert!(Record::decode(CELL, &layout::encode(&bad)).is_err(), "accepted {bad:?}");
+    }
+    // Non-zero end with ephemeral_owner must be rejected in Head::joined.
+    let state = EpochState { epoch: 0, end: 1, ..EpochState::default() };
+    assert!(Head::joined(CELL, base, Some(state)).is_err());
+}
+
 #[test]
 fn transfer_rejects_illegal_owners_and_downlevel_encoders() {
     let head = Head { paths: Paths::NEW, ..head_transfer() };
@@ -813,8 +948,12 @@ fn transfer_rejects_illegal_owners_and_downlevel_encoders() {
             Err(crate::Error::FormatGated { needed: 10, .. })
         ));
     }
-    let (_, bytes) = record.encode_for_storage(10).unwrap();
-    assert_eq!(Record::decode(CELL, &bytes).unwrap(), record);
+    let (fmt10, bytes10) = record.encode_for_storage(10).unwrap();
+    assert_eq!(fmt10, 42);
+    assert_eq!(Record::decode(CELL, &bytes10).unwrap(), Record { format: 42, ..record.clone() });
+    let (fmt11, bytes11) = record.encode_for_storage(11).unwrap();
+    assert_eq!(fmt11, 43);
+    assert_eq!(Record::decode(CELL, &bytes11).unwrap(), record);
     for invalid in [
         layout::Transfer::new([0; 16], vec![(CELL.id, 1)], 22, 4, Some(layout::new_wal_uuid_v7())),
         layout::Transfer::new(
@@ -865,7 +1004,12 @@ fn transfer_reserves_room_for_either_decision_with_unknown_fields() {
             assert!(Record::decode(CELL, &layout::encode(&pending)).is_err());
         } else {
             let (_, bytes) = pending.encode_for_storage(10).unwrap();
-            assert_eq!(Record::decode(CELL, &bytes).unwrap(), pending);
+            assert_eq!(
+                Record::decode(CELL, &bytes).unwrap(),
+                Record { format: 42, ..pending.clone() }
+            );
+            let (_, bytes11) = pending.encode_for_storage(11).unwrap();
+            assert_eq!(Record::decode(CELL, &bytes11).unwrap(), pending);
         }
         for (decision, extra) in [(layout::Decision::Accept, 4), (layout::Decision::Abort, 3)] {
             let decided = Record { transfer: Some(transfer.decided(decision)), ..record.clone() };
@@ -873,7 +1017,10 @@ fn transfer_reserves_room_for_either_decision_with_unknown_fields() {
                 assert!(decided.encode_for_storage(10).is_err());
             } else {
                 let (_, bytes) = decided.encode_for_storage(10).unwrap();
-                assert_eq!(Record::decode(CELL, &bytes).unwrap(), decided);
+                assert_eq!(
+                    Record::decode(CELL, &bytes).unwrap(),
+                    Record { format: 42, ..decided.clone() }
+                );
             }
         }
     }

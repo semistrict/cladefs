@@ -1291,34 +1291,13 @@ impl Control {
         reply(done)
     }
 
-    /// Resolves `(tenant, cell)` for migration hand-over / abort, falling back to the ephemeral
-    /// host journal's recorded path when a prior crash already deleted the local cell directory.
+    /// Resolves `(tenant, cell)` for migration hand-over / abort.
     async fn resolve_migrating_cell(
         &self,
         tenant: u64,
         cell: u64,
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
-        let id = cell_id(tenant, cell)?;
-        let pool = self.disk_pool()?;
-        let host = Arc::clone(&self.daemon.host);
-        let found = cells::find_managed_cell(pool, id).await.map_err(status)?;
-        let path = if let Some(found) = found {
-            found
-        } else {
-            match cladefs_core::ephemeral_host::host_on(&host) {
-                Ok(ephemeral) => match ephemeral.entry(id).await {
-                    Ok(Some(entry)) => entry.path,
-                    Ok(None) => return Err(status(Errno::ENOENT)),
-                    Err(err) => {
-                        log::warn!("cladefsd: reading ephemeral journal for {id}: {err:#}");
-                        return Err(status(Errno::EIO));
-                    }
-                },
-                Err(Errno::ENOTSUP) => return Err(status(Errno::ENOENT)),
-                Err(err) => return Err(status(err)),
-            }
-        };
-        Ok((id, path))
+        self.resolve_cell(tenant, cell).await
     }
 }
 
@@ -2051,14 +2030,11 @@ impl Cladefsd for Control {
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
-        // cladefs: made on the host, in its canonical directory, opened on the version's state
-        // as the host holds it, sized and placed as asked, its fork's protocol in the background
-        // (board 16305). The first reader publishes protection before the child can use it.
         let disk = pick_for_fsync(&self.daemon, fsync)?;
         let of_version = (of, version, explicit_tenant);
         let into = (&disk, dest_tenant);
         let asked = (token, capacity);
-        let forking = cells::fork_local_with_fsync(&self.daemon, of_version, into, asked, fsync);
+        let forking = cells::fork_version_with_fsync(&self.daemon, of_version, into, asked, fsync);
         // Boxed (board 16216): it holds a cell's opening.
         let forked = Box::pin(forking).await;
         let (forked, path) = match forked {
@@ -2321,10 +2297,7 @@ impl Cladefsd for Control {
             // the daemon has no incarnation to be.
             let own = cladefs_core::ephemeral_host::host_on(&self.daemon.host)
                 .is_ok_and(|host| host.incarnation() == incarnation);
-            if incarnation % 2 == 0
-                || own
-                || self.daemon.versions.incarnation() == Some(incarnation)
-            {
+            if incarnation % 2 == 0 || own {
                 log::warn!(
                     "cladefsd: decommissioning host {said}: refused, no host's to decommission"
                 );
