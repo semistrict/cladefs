@@ -4023,7 +4023,10 @@ async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     // names the origin has its reference retired by its own pass alone (board 18894), so the
     // parent's pass stays failed, its data whole, until the intermediate's has run.
     let result = collector::collect_cell(&own, parent, 4).await;
-    assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "before its child's pass: {result:?}");
+    assert!(
+        matches!(result, Err(bucket_cell::Error::Lost(_))),
+        "before its child's pass: {result:?}"
+    );
     assert!(bucket::head(&own, &segment).await.unwrap().is_some());
     assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
     collector::collect_cell(&own, intermediate, 5).await.unwrap();
