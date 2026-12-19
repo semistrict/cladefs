@@ -272,9 +272,9 @@ async fn stalled_cache_disk_does_not_stall_healthy_host_or_shard() {
 
 /// Board 19027: a shadow daemon booting on a disk holding an unborn cell's making record resumes
 /// that making and uploads its local segments through the small 24 KiB part cache, evicting parts
-/// and whole objects of unrelated cells before `served()` returns. The reopen part-cache oracle
-/// must compare against the part cache captured as it opened (`Held::part_cache_opened`), before
-/// background boot tasks mutate it.
+/// and whole objects of unrelated cells during boot (often before `served()` returns). The reopen
+/// part-cache oracle must compare against the part cache captured as it opened
+/// (`Held::part_cache_opened`), before background boot tasks mutate it.
 #[madsim::test]
 async fn part_cache_reopen_check_survives_resumed_making_evictions() {
     let (bucket, faults, objects) = crate::world_of_objects();
@@ -333,7 +333,10 @@ async fn part_cache_reopen_check_survives_resumed_making_evictions() {
     // Wait for cell B's connection to finish closing on the live daemon so `shadowed` does not try
     // to reopen B concurrently with its resumed making.
     let deadline = madsim::time::Instant::now() + Duration::from_secs(5);
-    while live.held().cells.contains_key(&cell_b) {
+    while {
+        let held = live.held();
+        held.cells.contains_key(&cell_b) || held.failed.contains_key(&cell_b)
+    } {
         assert!(madsim::time::Instant::now() < deadline, "cell B did not close within 5s");
         madsim::time::sleep(Duration::from_millis(10)).await;
     }
