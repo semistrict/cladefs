@@ -13,10 +13,7 @@
 
 use stateright::{Model, Property, Representative};
 
-use crate::check::{
-    check_intact, check_intact_sym, check_mutation, check_mutation_sym, check_reaches,
-    check_reaches_sym,
-};
+use crate::check::{check_intact, check_intact_sym, check_mutation, check_reaches};
 use crate::liveness::{Fairness, StateGraph};
 
 pub const MAX_CHILDREN: usize = 3;
@@ -2200,7 +2197,7 @@ pub fn run_all(threads: usize) {
     check_live_config("buckets/BucketsLiveVersions", BucketsModel::LIVE_VERSIONS, threads);
 
     // All 19 rule-removal mutations (`No*`).
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoCopiesKeptWhileAlive",
         BucketsModel {
             rules: Rules { copies_kept_while_alive: false, ..Rules::ALL },
@@ -2221,7 +2218,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.no_dead_ref_kept(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoCopyRelists",
         BucketsModel {
             rules: Rules { copy_relists: false, ..Rules::ALL },
@@ -2231,7 +2228,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.nothing_needed_gone(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoForksLeaveA",
         BucketsModel {
             rules: Rules { forks_leave_a: false, ..Rules::ALL },
@@ -2241,7 +2238,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.mirrored_children_on_b(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoForksRecheck",
         BucketsModel {
             rules: Rules { forks_recheck: false, ..Rules::ALL },
@@ -2251,7 +2248,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.mirrored_children_on_b(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoForksReferFirst",
         BucketsModel {
             rules: Rules { forks_refer_first: false, ..Rules::ALL },
@@ -2261,7 +2258,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.nothing_needed_gone(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoForksRereadBeforeLeaving",
         BucketsModel {
             rules: Rules { forks_reread_before_leaving: false, ..Rules::ALL },
@@ -2271,7 +2268,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.nothing_needed_gone(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMarkerAfterCopy",
         BucketsModel {
             rules: Rules { marker_after_copy: false, ..Rules::ALL },
@@ -2281,7 +2278,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.markers_whole(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMarkerGoesFirst",
         BucketsModel {
             rules: Rules { marker_goes_first: false, ..Rules::ALL },
@@ -2291,14 +2288,14 @@ pub fn run_all(threads: usize) {
         |m, s| s.markers_whole(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMarksOwn",
         BucketsModel { rules: Rules { marks_own: false, ..Rules::ALL }, ..BucketsModel::LATE },
         "MarkersWhole",
         |m, s| s.markers_whole(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMirrorChecks",
         BucketsModel {
             rules: Rules { mirror_checks: false, ..Rules::ALL },
@@ -2308,7 +2305,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.markers_whole(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMirrorHolds",
         BucketsModel {
             num_children: 2,
@@ -2326,7 +2323,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.marked_held(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMirrorHoldsUnmarked",
         BucketsModel {
             rules: Rules { mirror_holds_unmarked: false, ..Rules::ALL },
@@ -2336,7 +2333,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.holds_marked(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMirrorListsAfterMark",
         BucketsModel {
             rules: Rules { mirror_lists_after_mark: false, ..Rules::ALL },
@@ -2346,7 +2343,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.mirrored_children_on_b(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMirrorPins",
         BucketsModel {
             rules: Rules { mirror_pins: false, ..Rules::ALL },
@@ -2356,7 +2353,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.markers_whole(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMirrorRereadsBeforeRetiring",
         BucketsModel {
             rules: Rules { mirror_rereads_before_retiring: false, ..Rules::ALL },
@@ -2366,7 +2363,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.nothing_needed_gone(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoMirrorResumesMarked",
         BucketsModel {
             rules: Rules { mirror_resumes_marked: false, ..Rules::ALL },
@@ -2386,7 +2383,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.no_copy_marks_left(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "buckets/NoReleasesOwn",
         BucketsModel {
             num_children: 2,
@@ -2413,14 +2410,14 @@ pub fn run_all(threads: usize) {
     );
 
     // All 5 reachability witnesses (`specs/buckets/mutations/Reaches*.cfg`).
-    check_reaches_sym(
+    check_reaches(
         "buckets/ReachesChildMade",
         BucketsModel::MUTATION_BASE,
         "ReachesChildMade",
         |m, s| s.reaches_child_made(m),
         threads,
     );
-    check_reaches_sym(
+    check_reaches(
         "buckets/ReachesCopyCollected",
         BucketsModel::MUTATION_BASE,
         "ReachesCopyCollected",
@@ -2434,14 +2431,14 @@ pub fn run_all(threads: usize) {
         |m, s| s.reaches_live_copy_pruned(m),
         threads,
     );
-    check_reaches_sym(
+    check_reaches(
         "buckets/ReachesMirrorDone",
         BucketsModel::MUTATION_BASE,
         "ReachesMirrorDone",
         |m, s| s.reaches_mirror_done_with_child(m),
         threads,
     );
-    check_reaches_sym(
+    check_reaches(
         "buckets/ReachesSharedMirrors",
         BucketsModel::MUTATION_VERSIONS,
         "ReachesSharedMirrors",

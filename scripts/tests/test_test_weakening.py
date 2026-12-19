@@ -361,7 +361,16 @@ class TestWeakeningTest(GitRepoCase):
             '    vec![Property::always("NoAckedLost", |_, _| true)];\n'
             "}\n"
             "fn run_all(t: usize) {\n"
+            "    for m in [\n"
+            "        BucketModel::BUCKET,\n"
+            "        BucketModel::BUCKET_WAL,\n"
+            "    ] {\n"
+            "        check_intact_sym(m, t);\n"
+            "    }\n"
+            "    check_intact(HandoffModel::BUCKET_HANDOFF, t);\n"
             '    check_mutation("bucket/NoFences", DEFAULT, "NoAckedLost", |_, _| true, t);\n'
+            '    let table = &[(Rule::AbortIsolation, "DurableRetained")];\n'
+            '    let witnesses = &[("ReachesWpUnpopulated", |_, _| true)];\n'
             "}\n"
         )
         self.write("crates/spec_models/src/bucket.rs", model)
@@ -381,11 +390,40 @@ class TestWeakeningTest(GitRepoCase):
 
         self.write("crates/spec_models/src/bucket.rs", model)
         self.base = self.commit("restore")
+        self.edit("crates/spec_models/src/bucket.rs", "        BucketModel::BUCKET_WAL,\n", "")
+        self.commit("drop intact config from table")
+        self.assert_flags("invariant-removed", "BucketModel::BUCKET_WAL")
+
+        self.write("crates/spec_models/src/bucket.rs", model)
+        self.base = self.commit("restore")
+        self.edit("crates/spec_models/src/bucket.rs",
+                  "    check_intact(HandoffModel::BUCKET_HANDOFF, t);\n", "")
+        self.commit("drop check_intact call")
+        self.assert_flags("invariant-removed", "check_intact(HandoffModel::BUCKET_HANDOFF")
+
+        self.write("crates/spec_models/src/bucket.rs", model)
+        self.base = self.commit("restore")
         self.edit("crates/spec_models/src/bucket.rs",
                   '    check_mutation("bucket/NoFences", DEFAULT, "NoAckedLost", |_, _| true, t);\n',
-                  "")
-        self.commit("drop mutation")
+                  '    check_mutation("bucket/NoOther", DEFAULT, "NoAckedLost", |_, _| true, t);\n')
+        self.commit("swap mutation for unrelated one")
         self.assert_flags("mutant-removed", 'check_mutation("bucket/NoFences"')
+
+        self.write("crates/spec_models/src/bucket.rs", model)
+        self.base = self.commit("restore")
+        self.edit("crates/spec_models/src/bucket.rs",
+                  '    let table = &[(Rule::AbortIsolation, "DurableRetained")];\n',
+                  "    let table = &[];\n")
+        self.commit("drop Rule table row")
+        self.assert_flags("mutant-removed", "Rule::AbortIsolation")
+
+        self.write("crates/spec_models/src/bucket.rs", model)
+        self.base = self.commit("restore")
+        self.edit("crates/spec_models/src/bucket.rs",
+                  '    let witnesses = &[("ReachesWpUnpopulated", |_, _| true)];\n',
+                  "    let witnesses = &[];\n")
+        self.commit("drop bare Reaches witness")
+        self.assert_flags("mutant-removed", "ReachesWpUnpopulated")
 
 
 if __name__ == "__main__":

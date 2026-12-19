@@ -17,10 +17,7 @@
 use smallvec::SmallVec;
 use stateright::{Model, Property, Representative};
 
-use crate::check::{
-    check_intact, check_intact_sym, check_mutation, check_mutation_sym, check_reaches,
-    check_reaches_sym,
-};
+use crate::check::{check_intact, check_intact_sym, check_mutation, check_reaches};
 
 pub const MAX_HOSTS: usize = 3;
 pub const MAX_CELLS: usize = 3;
@@ -5371,7 +5368,8 @@ pub fn run_all(threads: usize) {
     ] {
         check_intact_sym(model, threads);
     }
-    check_intact(HandoffModel::BUCKET_HANDOFF, threads);
+    let (u_handoff, _) = check_intact(HandoffModel::BUCKET_HANDOFF, threads);
+    assert_eq!(u_handoff, 512);
 
     // All 42 `Spec` rule-removal mutations (`specs/bucket/mutations/No*.cfg`),
     // matching each `.cfg`'s exact constants, `Can`, `Rules`, and expected invariant.
@@ -6648,7 +6646,7 @@ pub fn run_all(threads: usize) {
     ];
 
     for &(label, model, expected_invariant, invariant) in mutations {
-        check_mutation_sym(label, model, expected_invariant, invariant, threads);
+        check_mutation(label, model, expected_invariant, invariant, threads);
     }
 
     // The 2 `HandoffSpec` rule-removal mutations (`NoPassPrefixes`, `NoWriterPrefixes`).
@@ -7235,7 +7233,7 @@ pub fn run_all(threads: usize) {
     ];
 
     for &(label, model, witness_name, witness) in reaches {
-        check_reaches_sym(label, model, witness_name, witness, threads);
+        check_reaches(label, model, witness_name, witness, threads);
     }
 
     // The `HandoffSpec` reachability witness (`ReachesPagedTransfer`).

@@ -12,7 +12,7 @@
 
 use stateright::{Model, Property, Representative};
 
-use crate::check::{check_intact_sym, check_mutation_sym, check_reaches_sym};
+use crate::check::{check_intact_sym, check_mutation, check_reaches};
 
 pub const MAX_HOSTS: usize = 3;
 pub const MAX_MIGRATIONS: usize = 3;
@@ -979,7 +979,7 @@ pub fn run_all(threads: usize) {
     assert_eq!(u_three, 116_091_514);
 
     // All 11 rule-removal mutations (`No*`).
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoAbortAsksTarget",
         EphemeralModel {
             aborts_handing: true,
@@ -990,7 +990,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.one_writer(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoBoundToPrepare",
         EphemeralModel {
             rules: Rules { bound_to_prepare: false, ..Rules::ALL },
@@ -1000,7 +1000,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.one_writer(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoForksReferFirst",
         EphemeralModel {
             rules: Rules { forks_refer_first: false, ..Rules::ALL },
@@ -1010,7 +1010,7 @@ pub fn run_all(threads: usize) {
         |_, s| s.nothing_needed_gone(),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoOpenAtNamed",
         EphemeralModel {
             rules: Rules { open_at_named: false, ..Rules::ALL },
@@ -1020,7 +1020,7 @@ pub fn run_all(threads: usize) {
         |_, s| s.hand_over_loses_nothing(),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoRefuseFinal",
         EphemeralModel {
             rules: Rules { refuse_final: false, ..Rules::ALL },
@@ -1030,7 +1030,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.one_writer(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoRemembersAccepted",
         EphemeralModel {
             rules: Rules { remembers_accepted: false, ..Rules::ALL },
@@ -1040,7 +1040,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.one_writer(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoRetireOnlyUnheld",
         EphemeralModel {
             rules: Rules { retire_only_unheld: false, ..Rules::ALL },
@@ -1050,7 +1050,7 @@ pub fn run_all(threads: usize) {
         |_, s| s.nothing_needed_gone(),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoSourceGivesUpFirst",
         EphemeralModel {
             rules: Rules { source_gives_up_first: false, ..Rules::ALL },
@@ -1060,7 +1060,7 @@ pub fn run_all(threads: usize) {
         |_, s| s.hand_over_loses_nothing(),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoSourceRetiresLast",
         EphemeralModel {
             rules: Rules { source_retires_last: false, ..Rules::ALL },
@@ -1070,7 +1070,7 @@ pub fn run_all(threads: usize) {
         |_, s| s.nothing_needed_gone(),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoSupersedes",
         EphemeralModel {
             rules: Rules { supersedes: false, ..Rules::ALL },
@@ -1080,7 +1080,7 @@ pub fn run_all(threads: usize) {
         |m, s| s.migrates_again(m),
         threads,
     );
-    check_mutation_sym(
+    check_mutation(
         "ephemeral/NoTargetRefersFirst",
         EphemeralModel {
             rules: Rules { target_refers_first: false, ..Rules::ALL },
@@ -1092,35 +1092,35 @@ pub fn run_all(threads: usize) {
     );
 
     // All 5 reachability witnesses (`specs/ephemeral/mutations/Reaches*.cfg`).
-    check_reaches_sym(
+    check_reaches(
         "ephemeral/ReachesCollected",
         EphemeralModel::MUTATION_TWO,
         "ReachesCollected",
         |_, s| !s.data,
         threads,
     );
-    check_reaches_sym(
+    check_reaches(
         "ephemeral/ReachesHandOver",
         EphemeralModel::MUTATION_TWO,
         "ReachesHandOver",
         |_, s| s.handovers > 0,
         threads,
     );
-    check_reaches_sym(
+    check_reaches(
         "ephemeral/ReachesHandOverBack",
         EphemeralModel::MUTATION_TWO,
         "ReachesHandOverBack",
         |_, s| s.handovers >= 2,
         threads,
     );
-    check_reaches_sym(
+    check_reaches(
         "ephemeral/ReachesHandOverThree",
         EphemeralModel::MUTATION_THREE,
         "ReachesHandOverThree",
         |_, s| s.handovers >= 2,
         threads,
     );
-    check_reaches_sym(
+    check_reaches(
         "ephemeral/ReachesRetired",
         EphemeralModel::MUTATION_TWO,
         "ReachesRetired",

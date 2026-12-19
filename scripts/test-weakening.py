@@ -101,9 +101,16 @@ COUNT = re.compile(r"cases|seeds?\b|rounds|iterations|operations|\bops\b|PROPTES
 SPEC_BOUND = re.compile(
     r"\b(max_\w+|num_\w+|MAX_\w+|NUM_\w+|passes|crashes|losses|commits|hosts|readers|children"
     r"|versions|depth|steps|runs|takes|epochs|spans|segs|time)\b")
-SPEC_INVARIANT = re.compile(r"\bProperty::(always|eventually)\s*\(")
-SPEC_MUTANT = re.compile(
-    r"\bcheck_(mutation|reaches)(_sym)?\s*\(|\"[^\"]*(?:^|/)(?:No|Reaches)[A-Z]\w*\"")
+SPEC_INVARIANT_KEY = re.compile(
+    r'\bProperty::(?:always|eventually)\s*\(\s*"([^"]+)"'
+    r'|\bcheck_intact(?:_sym)?\s*\(\s*([A-Za-z0-9_:]+)'
+    r'|\bcheck_live_config\s*\(\s*"([^"]+)"'
+    r'|\b([A-Z]\w*Model::[A-Z][A-Z0-9_]+)\b')
+SPEC_MUTANT_KEY = re.compile(
+    r'\bcheck_(?:mutation|reaches)\s*\(\s*"([^"]+)"'
+    r'|"((?:[^"/]+/)?(?:No|Reaches)[A-Z]\w*)"'
+    r'|\(\s*(Rule::[A-Z]\w*)\s*,'
+    r'|\bomit:\s*Some\((Rule::[A-Z]\w*)\)')
 CONFIG_SECTION = re.compile(r"^([A-Z_]+)\b")
 CHECKED = {"INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"}
 NUMBER = re.compile(r"\d+")
@@ -372,8 +379,12 @@ def flags(diff, old_file=lambda path: None, new_file=lambda path: None):
     tests = Counter()
     first_removed = {}
     assertions_gone = []
-    spec_invariants_gone = []
-    spec_mutants_gone = []
+    spec_inv_removed = {}
+    spec_mut_removed = {}
+
+    def spec_keys(pattern, text):
+        return [next(g for g in m.groups() if g is not None) for m in pattern.finditer(text)]
+
     for line in removed:
         if line in changed or is_move(line):
             continue
@@ -388,24 +399,22 @@ def flags(diff, old_file=lambda path: None, new_file=lambda path: None):
             if old_text is not None and section(old_text, line.number) in CHECKED:
                 found.append(Flag("invariant-removed", line))
         if SPEC_MODEL.search(line.path) and (src := code(line)) is not None:
-            if SPEC_INVARIANT.search(src[1]):
-                spec_invariants_gone.append(line)
-            if SPEC_MUTANT.search(src[1]):
-                spec_mutants_gone.append(line)
+            for key in spec_keys(SPEC_INVARIANT_KEY, src[1]):
+                spec_inv_removed.setdefault(key, line)
+            for key in spec_keys(SPEC_MUTANT_KEY, src[1]):
+                spec_mut_removed.setdefault(key, line)
     removed_texts = Counter(" ".join(line.text.split()) for line in removed)
     assertions_added = 0
-    spec_invariants_added = 0
-    spec_mutants_added = 0
+    spec_inv_added = set()
+    spec_mut_added = set()
     added_tests = ignoring_added_tests(added, removed, old_file)
     for line in added:
         moved_here = removed_texts[" ".join(line.text.split())] > 0
         if matches(line, "assertion") and not moved_here:
             assertions_added += 1
-        if SPEC_MODEL.search(line.path) and not moved_here and (src := code(line)) is not None:
-            if SPEC_INVARIANT.search(src[1]):
-                spec_invariants_added += 1
-            if SPEC_MUTANT.search(src[1]):
-                spec_mutants_added += 1
+        if SPEC_MODEL.search(line.path) and (src := code(line)) is not None:
+            spec_inv_added.update(spec_keys(SPEC_INVARIANT_KEY, src[1]))
+            spec_mut_added.update(spec_keys(SPEC_MUTANT_KEY, src[1]))
         if matches(line, "ignored") and not moved_here and line not in added_tests:
             found.append(Flag("test-ignored", line))
         if matches(line, "narrowing"):
@@ -419,10 +428,12 @@ def flags(diff, old_file=lambda path: None, new_file=lambda path: None):
     if len(assertions_gone) > assertions_added:
         found.extend(Flag(f"assertion-removed ({len(assertions_gone)} removed, "
                           f"{assertions_added} added)", line) for line in assertions_gone)
-    if len(spec_invariants_gone) > spec_invariants_added:
-        found.extend(Flag("invariant-removed", line) for line in spec_invariants_gone)
-    if len(spec_mutants_gone) > spec_mutants_added:
-        found.extend(Flag("mutant-removed", line) for line in spec_mutants_gone)
+    for key, line in spec_inv_removed.items():
+        if key not in spec_inv_added:
+            found.append(Flag("invariant-removed", line))
+    for key, line in spec_mut_removed.items():
+        if key not in spec_mut_added:
+            found.append(Flag("mutant-removed", line))
     for key, count in tests.items():
         if count > 0 and key in first_removed:
             found.append(Flag(f"test-removed ({count} {key} more removed than added)"

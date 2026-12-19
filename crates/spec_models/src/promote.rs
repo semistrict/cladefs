@@ -499,7 +499,8 @@ pub fn run_all(threads: usize) {
 
     // Paged-listing handoff projection (`PromoteHandoff`, `NoAbandonPrefixes`,
     // `ReachesAbandonHandoff`, `ReachesDeadStagedAbandon`).
-    check_intact(AbandonHandoffModel::DEFAULT, threads);
+    let (u_handoff, _) = check_intact(AbandonHandoffModel::DEFAULT, threads);
+    assert_eq!(u_handoff, 24);
     check_mutation(
         "promote/NoAbandonPrefixes",
         AbandonHandoffModel {

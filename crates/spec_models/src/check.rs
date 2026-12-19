@@ -146,7 +146,8 @@ where
     counts
 }
 
-/// Verifies that a mutated model violates `expected_invariant`, stopping on first discovery.
+/// Verifies that a mutated model violates `expected_invariant`, stopping on first discovery
+/// via multi-threaded `spawn_bfs()`.
 pub fn check_mutation<M, F>(
     label: &str,
     model: M,
@@ -159,37 +160,6 @@ pub fn check_mutation<M, F>(
     M::Action: Clone + Debug + PartialEq + Send + Sync + 'static,
     F: Fn(&M, &M::State) -> bool + Send + Sync + 'static,
 {
-    let wrapped = DynSingleProp {
-        inner: model,
-        name: expected_invariant,
-        is_sometimes: false,
-        pred: invariant,
-    };
-    let checker = wrapped.checker().threads(threads).spawn_bfs().join();
-    assert!(
-        checker.discovery(expected_invariant).is_some(),
-        "mutation {label} must violate {expected_invariant}"
-    );
-}
-
-/// Verifies that a mutated symmetric model violates `expected_invariant`, stopping on first
-/// discovery.
-///
-/// Uses multi-threaded `spawn_bfs()` rather than `spawn_dfs()` so shallow counterexamples are
-/// found at minimal depth without wandering down deep branches; symmetry does not affect whether
-/// a violating state is reachable.
-pub fn check_mutation_sym<M, F>(
-    label: &str,
-    model: M,
-    expected_invariant: &'static str,
-    invariant: F,
-    threads: usize,
-) where
-    M: Model + Send + Sync + 'static,
-    M::State: Clone + Debug + Eq + Hash + Representative + Send + Sync + 'static,
-    M::Action: Clone + Debug + PartialEq + Send + Sync + 'static,
-    F: Fn(&M, &M::State) -> bool + Send + Sync + 'static,
-{
     let t0 = Instant::now();
     let wrapped = DynSingleProp {
         inner: model,
@@ -203,11 +173,12 @@ pub fn check_mutation_sym<M, F>(
         "mutation {label} must violate {expected_invariant}"
     );
     if trace_enabled() {
-        eprintln!("mutation_sym {label}: {:.3}s", t0.elapsed().as_secs_f64());
+        eprintln!("mutation {label}: {:.3}s", t0.elapsed().as_secs_f64());
     }
 }
 
-/// Verifies that an intact model reaches a witness predicate, stopping on first discovery.
+/// Verifies that an intact model reaches a witness predicate, stopping on first discovery
+/// via multi-threaded `spawn_bfs()`.
 pub fn check_reaches<M, F>(
     label: &str,
     model: M,
@@ -220,29 +191,6 @@ pub fn check_reaches<M, F>(
     M::Action: Clone + Debug + PartialEq + Send + Sync + 'static,
     F: Fn(&M, &M::State) -> bool + Send + Sync + 'static,
 {
-    let wrapped =
-        DynSingleProp { inner: model, name: witness_name, is_sometimes: true, pred: witness };
-    let checker = wrapped.checker().threads(threads).spawn_bfs().join();
-    assert!(
-        checker.discovery(witness_name).is_some(),
-        "reachability witness {label} ({witness_name}) was never reached"
-    );
-}
-
-/// Verifies that an intact symmetric model reaches a witness predicate, stopping on first
-/// discovery via multi-threaded `spawn_bfs()`.
-pub fn check_reaches_sym<M, F>(
-    label: &str,
-    model: M,
-    witness_name: &'static str,
-    witness: F,
-    threads: usize,
-) where
-    M: Model + Send + Sync + 'static,
-    M::State: Clone + Debug + Eq + Hash + Representative + Send + Sync + 'static,
-    M::Action: Clone + Debug + PartialEq + Send + Sync + 'static,
-    F: Fn(&M, &M::State) -> bool + Send + Sync + 'static,
-{
     let t0 = Instant::now();
     let wrapped =
         DynSingleProp { inner: model, name: witness_name, is_sometimes: true, pred: witness };
@@ -252,7 +200,7 @@ pub fn check_reaches_sym<M, F>(
         "reachability witness {label} ({witness_name}) was never reached"
     );
     if trace_enabled() {
-        eprintln!("reaches_sym {label}: {:.3}s", t0.elapsed().as_secs_f64());
+        eprintln!("reaches {label}: {:.3}s", t0.elapsed().as_secs_f64());
     }
 }
 
