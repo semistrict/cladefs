@@ -2923,7 +2923,7 @@ mod handoff {
             assert_eq!(capped.retired, 0);
             assert!(capped.truncated, "hitting the failed-entry bound must report truncated");
             assert_eq!(
-                counting.keeper_gets.load(std::sync::atomic::Ordering::Relaxed),
+                counting.keeper_gets.load(std::sync::atomic::Ordering::SeqCst),
                 64,
                 "failed-entry bound must cap total keeper GETs per bounded invocation"
             );
