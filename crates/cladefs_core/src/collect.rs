@@ -245,7 +245,24 @@ fn pass(collector: &mut Collector, bucket: &Arc<RoutedBucket>) -> Report {
     fail::fail_point!("collect::pass", |_| Report::default());
     // cladefs: copies of other buckets' cells' versions here, by its own cell (TASK-633.8).
     let own = bucket.own();
-    let collected = collector.collect_with_own(&**bucket, Some(&*own), bucket.random_u64());
+    // Reload the bucket's storage format ratchet before every periodic pass so an image bucket
+    // ratcheted forward after this process opened it is never collected by an older build
+    // (board 19102).
+    let collected = async {
+        if bucket_cell::gates::load_for_host(&*own, own.ratchet())
+            .await
+            .map_err(|err| err.to_string())?
+            .is_none()
+        {
+            own.ratchet()
+                .load(bucket_cell::gates::Gates::oldest())
+                .map_err(|err| err.to_string())?;
+        }
+        collector
+            .collect_with_own(&**bucket, Some(&*own), bucket.random_u64())
+            .await
+            .map_err(|err| err.to_string())
+    };
     let failed = match local_cell::upload::block_on(collected) {
         Ok(Ok(report)) => {
             let Report { deleted, retired, deleted_bytes, skipped, removed, taking } = report;
@@ -257,7 +274,7 @@ fn pass(collector: &mut Collector, bucket: &Arc<RoutedBucket>) -> Report {
             );
             return report;
         }
-        Ok(Err(err)) => err.to_string(),
+        Ok(Err(err)) => err,
         Err(err) => err.to_string(),
     };
     log::warn!("cladefs: collecting an image's bucket: {failed}");
