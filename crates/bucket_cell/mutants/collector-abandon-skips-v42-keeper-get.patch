@@ -4,7 +4,7 @@
 # Killer: handoff::dead_staged_siblings_reclaim_on_small_pages
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -2558,46 +2558,7 @@
+@@ -2567,45 +2567,7 @@
          // a single hardened non-truncated delimiter page (`refs::list_origin_single_page`), failing
          // closed on truncation, incoherence, or unrecognized keys/sub-prefixes.
          if let Some(origin) = head.origin() {
@@ -34,8 +34,7 @@
 -                    }
 -                    if writes == Writes::Some {
 -                        if let Some(retired) = keeper.without(&keeper.incarnations)? {
--                            let (_, bytes) =
--                                retired.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)?;
+-                            let bytes = retired.encode_preserving_format()?;
 -                            match bucket::update(bucket, &keeper_key, bytes, &object.meta.version)
 -                                .await?
 -                            {

@@ -1385,6 +1385,30 @@ impl EphemeralKeeper {
         Ok(())
     }
 
+    /// Re-encodes an already-decoded keeper in place while preserving its observed `format` and
+    /// `unknown` fields (avoiding both redundant cross-bucket `storage_for` reads and accidental
+    /// format downgrades on future storage versions, review 1506 finding 6399).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn encode_preserving_format(&self) -> Result<Vec<u8>, crate::Error> {
+        let format =
+            FORMAT.check(self.format).map_err(|_| crate::Error::BucketFormat(self.format))?;
+        if format < EPHEMERAL_KEEPER_MIN_FORMAT {
+            return Err(crate::Error::Corrupt(format!(
+                "ephemeral keeper format {format} below minimum {EPHEMERAL_KEEPER_MIN_FORMAT}"
+            )));
+        }
+        self.validate()?;
+        let bytes = serde_json::to_vec(self)
+            .map_err(|err| crate::Error::Corrupt(format!("ephemeral keeper encode: {err}")))?;
+        if bytes.len() > MAX_EPHEMERAL_KEEPER_BYTES {
+            return Err(crate::Error::Corrupt(format!(
+                "ephemeral keeper: encoded {} bytes exceeds limit of {MAX_EPHEMERAL_KEEPER_BYTES}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// Encodes `self` as JSON for a bucket gated at `storage`, refusing buckets below
     /// [`STORAGE_EPHEMERAL_KEEPER`] with [`crate::Error::FormatGated`].
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]

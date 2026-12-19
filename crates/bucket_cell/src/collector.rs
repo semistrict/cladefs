@@ -330,7 +330,7 @@ impl<'a> DecommissionedLookup<'a> {
     async fn is_dead(
         &mut self,
         bucket: &impl Bucket,
-        parent: CellId,
+        bucket_number: u16,
         incarnation: u64,
     ) -> Result<bool, bucket::Refused> {
         match self.scope {
@@ -339,7 +339,9 @@ impl<'a> DecommissionedLookup<'a> {
                 if let Some(&cached) = self.cache.get(&incarnation) {
                     return Ok(cached);
                 }
-                let dead = lifecycle::decommissioned(bucket, incarnation, parent).await?;
+                let dead = bucket::head(bucket, &layout::decommissioned(bucket_number, incarnation))
+                    .await?
+                    .is_some();
                 self.cache.insert(incarnation, dead);
                 Ok(dead)
             }
@@ -809,7 +811,7 @@ impl Collector {
                     });
                 } else if !alive && lookup.has_any() {
                     if let Some(dead) =
-                        inspect_v42_keeper(own, cell, &meta.key, at, child, &mut lookup).await?
+                        inspect_v42_keeper(own, number, &meta.key, at, child, &mut lookup).await?
                     {
                         let stays_live = match &dead.action {
                             DeadV42Action::Retire { keeper, dead: dead_incs, .. } => {
@@ -1292,8 +1294,15 @@ impl Collector {
             if !lookup.has_any() || named_ats.is_some_and(|named| named.contains(&at)) {
                 continue;
             }
-            if let Some(found) =
-                inspect_v42_keeper(bucket, cell, key, at, child, &mut lookup).await?
+            if let Some(found) = inspect_v42_keeper(
+                bucket,
+                layout::ephemeral_bucket(cell),
+                key,
+                at,
+                child,
+                &mut lookup,
+            )
+            .await?
             {
                 dead.push(found);
             }
@@ -1945,7 +1954,7 @@ async fn bucket_decommissioned_tombstones(
 /// any decommissioned incarnation.
 async fn inspect_v42_keeper(
     bucket: &impl Bucket,
-    parent: CellId,
+    bucket_number: u16,
     key: &str,
     at: u64,
     child: CellId,
@@ -1957,7 +1966,7 @@ async fn inspect_v42_keeper(
     let keeper = layout::EphemeralKeeper::decode(&object.bytes)?;
     let mut dead = BTreeSet::new();
     for &inc in &keeper.incarnations {
-        if lookup.is_dead(bucket, parent, inc).await? {
+        if lookup.is_dead(bucket, bucket_number, inc).await? {
             dead.insert(inc);
         }
     }
@@ -2584,8 +2593,7 @@ async fn abandon(
                     }
                     if writes == Writes::Some {
                         if let Some(retired) = keeper.without(&keeper.incarnations)? {
-                            let (_, bytes) =
-                                retired.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)?;
+                            let bytes = retired.encode_preserving_format()?;
                             match bucket::update(bucket, &keeper_key, bytes, &object.meta.version)
                                 .await?
                             {

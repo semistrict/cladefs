@@ -446,9 +446,10 @@ pub async fn retire_ephemeral_keeper_incarnations(
         let Some(next) = keeper.without(dead)? else {
             return Ok(KeeperRetired::Unchanged);
         };
-        // `keeper` is already a decoded v42+ object (`next.format >= 42`), so re-encoding it does
-        // not need a cross-bucket `storage_for(parent)` metadata GET (review 1505 finding 6395).
-        let (_, bytes) = next.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)?;
+        // `keeper` is already a decoded v42+ object: preserve its observed `format` and `unknown`
+        // fields without a cross-bucket `storage_for(parent)` metadata GET (review 1505 finding
+        // 6395, review 1506 finding 6399).
+        let bytes = next.encode_preserving_format()?;
         match bucket::update(bucket, &key, bytes, &version).await? {
             Updated::Updated(_) => {
                 if next.is_retired() {
