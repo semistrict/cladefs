@@ -271,6 +271,27 @@ fn decommissioned_host_retirement_reclaims_on_next_pass() {
 }
 
 #[test]
+fn deleted_cell_with_legacy_reader_pin_is_reaped_completely() {
+    block_on(async {
+        let sim = SimBucket::new();
+        let bucket = Arc::new(Direct(sim.clone()));
+        let cell = test_cell(7);
+        let (writer, origin) = image(&bucket, cell, &[VERSION]).await;
+        let pin = layout::reader_pin(cell, origin.at, 1);
+        bucket::create(&*bucket, &pin, Vec::new()).await.unwrap();
+        drop(writer);
+        lifecycle::delete(&*bucket, cell, 90, 2).await.unwrap();
+        testing::collect_until_quiet(&*bucket).await.unwrap();
+        let leftover: Vec<String> =
+            sim.keys().into_iter().filter(|k| k.starts_with(&cell.prefix())).collect();
+        assert!(
+            leftover.is_empty(),
+            "deleted cell with legacy ReaderPin must be completely reaped: {leftover:?}"
+        );
+    });
+}
+
+#[test]
 fn mirror_hold_keeps_original_without_counting_or_mutating_copy() {
     block_on(async {
         let sim = SimBucket::new().at(1);

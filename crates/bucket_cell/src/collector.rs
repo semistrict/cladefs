@@ -513,8 +513,8 @@ impl Collector {
                 // cladefs: a fork's read evidence written here, routed nowhere else (TASK-702.2),
                 // and the cell's head, which mirrors before board 16402's copied with a version
                 // recovered from no checkpoint, and nothing reads here.
-                Role::Evidence { .. } | Role::Head { .. } => copied.push(meta),
-                Role::CollectorLease { .. } | Role::External | Role::Ignored => {}
+                Role::Evidence { .. } | Role::Head { .. } | Role::Ignored => copied.push(meta),
+                Role::CollectorLease { .. } | Role::External => {}
                 Role::Unknown => {
                     // Fail-safe: an unknown key under `<cell>/refs/<at>/` may be a newer keeper
                     // kind; retain both the copy and its retired marks.
@@ -2486,7 +2486,11 @@ impl Pass {
             return Ok(Vec::new());
         }
         if keep_flat_history(self.record.as_ref(), &self.referenced) {
-            return Ok(Vec::new());
+            return Ok(self
+                .objects
+                .values()
+                .filter(|meta| matches!(layout::kind(&meta.key).role(), Role::Ignored))
+                .collect());
         }
         // Require positive evidence that every active referenced origin was either recovered into
         // `touched`/`named` or positively proven to have zero live keepers before marking any
@@ -2540,15 +2544,16 @@ impl Pass {
                 // A head stays, a deleted cell's too, final, fencing its writers, which no swap of
                 // theirs passes (TASK-174); but with a dead cell that goes whole
                 // ([`Pass::removal`], TASK-455). The collector's own: its lease; retired marks,
-                // mirror markers, external/global metadata, ignored legacy pins, and unknown keys
-                // stay.
+                // mirror markers, external/global metadata, and unknown keys stay.
                 Role::Head { .. }
                 | Role::CollectorLease { .. }
                 | Role::Retired { .. }
                 | Role::Mirror { .. }
                 | Role::External
-                | Role::Ignored
                 | Role::Unknown => Fate::Stays,
+                // Legacy retired keys (v41 `Kind::ReaderPin`) are cleaned up so they never keep
+                // origins or prevent removal of deleted cells.
+                Role::Ignored => Fate::Goes,
                 Role::Evidence { .. } => goes(evidence.contains(key)),
             };
             if fate == Fate::Goes {
