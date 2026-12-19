@@ -104,6 +104,7 @@ impl Host {
             interval,
             checkpoint_every: CHECKPOINT_EVERY,
             relocate: false,
+            inline_cleanup: false,
             ..upload::Options::default()
         };
         upload::open(recovering, OPTIONS, self.bucket(), (holder, options), &runtime).await

@@ -167,7 +167,9 @@ pub async fn resolve_single(
         }
         return Err(Error::Stale);
     };
-    if transfer.group() != group || transfer.members().len() != 1 || transfer.members()[0].0 != cell.id
+    if transfer.group() != group
+        || transfer.members().len() != 1
+        || transfer.members()[0].0 != cell.id
     {
         return Err(Error::Stale);
     }
@@ -381,9 +383,16 @@ mod tests {
                         deks: Vec::new(),
                         inherited: Vec::new(),
                     };
-                    crate::lifecycle::promote_ephemeral(&bucket, cell, Kind::Disk, None, 101, &keys)
-                        .await
-                        .unwrap();
+                    crate::lifecycle::promote_ephemeral(
+                        &bucket,
+                        cell,
+                        Kind::Disk,
+                        None,
+                        101,
+                        &keys,
+                    )
+                    .await
+                    .unwrap();
                 }
                 let source = held(&bucket, cell).await.unwrap();
                 let group = [0xab; 16];
@@ -399,9 +408,8 @@ mod tests {
                     crate::lifecycle::delete_ephemeral(&bucket, cell, 101, 7).await,
                     Err(Error::Stale)
                 ));
-                let outcome = resolve_single(&bucket, cell, group, decision, 101, 202)
-                    .await
-                    .unwrap();
+                let outcome =
+                    resolve_single(&bucket, cell, group, decision, 101, 202).await.unwrap();
                 assert_eq!(outcome, decision);
                 let now = held(&bucket, cell).await.unwrap().head;
                 assert!(now.transfer.is_none());

@@ -1687,10 +1687,7 @@ pub(crate) mod tests {
 
             // Without backend rate-limiting, rapid overwrites never allocate a cooldown entry.
             for i in 0..5u8 {
-                bucket
-                    .put("hot", bytes::Bytes::from(vec![i]), PutMode::Overwrite)
-                    .await
-                    .unwrap();
+                bucket.put("hot", bytes::Bytes::from(vec![i]), PutMode::Overwrite).await.unwrap();
             }
             assert_eq!(bucket.rewrites.active.load(Ordering::Acquire), 0);
 

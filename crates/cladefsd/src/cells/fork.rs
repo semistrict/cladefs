@@ -289,9 +289,7 @@ pub(crate) async fn fork_version_with_fsync(
             blocking(move || {
                 Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
                     .map_err(cladefs_core::Error::new)
-                    .map_err(|err| {
-                        error_of(format_args!("placing {}", place_path.display()), err)
-                    }))
+                    .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
             })
             .await??;
         }
@@ -650,9 +648,10 @@ pub(super) async fn fork_live_held(
             new_managed_cell_in(held.open_cell.bucket(), disk, child_tenant).await?;
         let child_held = hold_to_fork(daemon, &path).await?;
         let fresh = !exists(&path).await?;
-        let res = held.open_cell.fork_into_quiescent(&path, child, live).await.map_err(|err| {
-            error_of(format_args!("forking {} to {child}", from.display()), err)
-        });
+        let res =
+            held.open_cell.fork_into_quiescent(&path, child, live).await.map_err(|err| {
+                error_of(format_args!("forking {} to {child}", from.display()), err)
+            });
         drop(child_held);
         if let Err(err) = res {
             if fresh {

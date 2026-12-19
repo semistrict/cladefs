@@ -962,6 +962,18 @@ pub fn place_host_local_on(
     token: u64,
     force: bool,
 ) -> Result<LiveCellMeta, Error> {
+    place_host_local_with_hint_on(host, path, token, force).map(|(meta, _)| meta)
+}
+
+/// Like [`place_host_local_on`], also removing and returning any cached bucket taking on `host`
+/// (and whether it is reopenable without a new epoch) so `PlaceCell` can raise the bucket head's
+/// token in place without bumping the epoch.
+pub fn place_host_local_with_hint_on(
+    host: &Arc<Host>,
+    path: &Path,
+    token: u64,
+    force: bool,
+) -> Result<(LiveCellMeta, Option<(bucket_cell::head::Held, bool)>), Error> {
     let dir = HostDir::new_on(host, path).with_context(|| format!("placing {}", path.display()))?;
     dir.take().with_context(|| format!("placing {}", path.display()))?;
     struct Guard<'a, D: Dir> {
@@ -981,8 +993,8 @@ pub fn place_host_local_on(
     guard.claimed = true;
     let meta =
         place_meta(&dir, token, force).with_context(|| format!("placing {}", path.display()))?;
-    host.takings.invalidate_below(meta.cell, meta.bucket.as_deref(), token);
-    Ok(meta)
+    let hint = host.takings.take_for_place(meta.cell, meta.bucket.as_deref());
+    Ok((meta, hint))
 }
 
 /// cladefs: writes the `PROMOTE_PREPARED_MARKER` durably in `path` on `host` so deleting an

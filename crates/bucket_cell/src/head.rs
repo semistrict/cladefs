@@ -849,7 +849,6 @@ pub(crate) async fn abandon_record(
     found: &Read,
     next: Head,
 ) -> Result<Option<Held>, Error> {
-    bucket.rewritable(&layout::head(cell)).await;
     match write_record(bucket, cell, found, next, true).await {
         Ok(held) => Ok(Some(held)),
         Err(Unwritten::Changed) => Ok(None),

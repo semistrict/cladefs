@@ -851,7 +851,13 @@ fn head_ephemeral() -> Head {
 fn head_ephemeral_transfer() -> Head {
     Head {
         swaps: 2,
-        transfer: Some(layout::Transfer::new([9; 16], vec![(CELL.id, 1)], 0xfeed_face_0002, 0, None)),
+        transfer: Some(layout::Transfer::new(
+            [9; 16],
+            vec![(CELL.id, 1)],
+            0xfeed_face_0002,
+            0,
+            None,
+        )),
         ..head_ephemeral()
     }
 }
@@ -998,7 +1004,10 @@ fn transfer_reserves_room_for_either_decision_with_unknown_fields() {
             assert!(Record::decode(CELL, &layout::encode(&pending)).is_err());
         } else {
             let (_, bytes) = pending.encode_for_storage(10).unwrap();
-            assert_eq!(Record::decode(CELL, &bytes).unwrap(), Record { format: 42, ..pending.clone() });
+            assert_eq!(
+                Record::decode(CELL, &bytes).unwrap(),
+                Record { format: 42, ..pending.clone() }
+            );
             let (_, bytes11) = pending.encode_for_storage(11).unwrap();
             assert_eq!(Record::decode(CELL, &bytes11).unwrap(), pending);
         }

@@ -45,8 +45,9 @@ impl Versions {
             .get()
             .and_then(|bucket| bucket_cell::Bucket::decoded(&**bucket))
             .map_or(0, bucket_cell::recovery::Decoded::reader_bytes);
-        layers
-            .saturating_add(slots.saturating_mul(std::mem::size_of::<(Key, VersionReader)>() as u64))
+        layers.saturating_add(
+            slots.saturating_mul(std::mem::size_of::<(Key, VersionReader)>() as u64),
+        )
     }
 
     pub(super) fn stats(&self) -> String {
@@ -164,10 +165,7 @@ impl Versions {
             Ok(reader) => reader,
             Err(err) => {
                 PinKeeper::release_arc(keeper).await;
-                return Err(error_of(
-                    format_args!("reading version {version:x} of {cell}"),
-                    err,
-                ));
+                return Err(error_of(format_args!("reading version {version:x} of {cell}"), err));
             }
         };
         drop(keeper);

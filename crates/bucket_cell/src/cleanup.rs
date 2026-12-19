@@ -658,16 +658,9 @@ mod tests {
             crate::keys::taking(&*bucket, &kms, CELL, read, taking).await.unwrap();
         let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await.unwrap();
         held.take_leftovers = overflow.clone();
-        let disabled = Writer::holding_with_cleanup(
-            bucket.clone(),
-            CELL,
-            held,
-            None,
-            ring,
-            false,
-        )
-        .await
-        .unwrap();
+        let disabled = Writer::holding_with_cleanup(bucket.clone(), CELL, held, None, ring, false)
+            .await
+            .unwrap();
         assert_eq!(disabled.tracked_cleanup_keys(), 0);
         assert!(!disabled.has_take_leftovers());
         drop(disabled);
@@ -679,31 +672,18 @@ mod tests {
             crate::keys::taking(&*bucket, &kms, CELL, read, taking).await.unwrap();
         let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await.unwrap();
         held.take_leftovers = overflow;
-        let enabled = Writer::holding_with_cleanup(
-            bucket.clone(),
-            CELL,
-            held,
-            None,
-            ring.clone(),
-            true,
-        )
-        .await
-        .unwrap();
+        let enabled =
+            Writer::holding_with_cleanup(bucket.clone(), CELL, held, None, ring.clone(), true)
+                .await
+                .unwrap();
         assert_eq!(enabled.tracked_cleanup_keys(), cap);
         assert!(enabled.has_take_leftovers());
 
         let handed = enabled.held_for_handoff().await.unwrap();
         assert!(handed.take_leftovers.len() <= cap);
-        let reopened = Writer::holding_with_cleanup(
-            bucket.clone(),
-            CELL,
-            handed,
-            None,
-            ring,
-            true,
-        )
-        .await
-        .unwrap();
+        let reopened = Writer::holding_with_cleanup(bucket.clone(), CELL, handed, None, ring, true)
+            .await
+            .unwrap();
         assert!(reopened.tracked_cleanup_keys() <= cap);
     }
 
@@ -748,16 +728,9 @@ mod tests {
         let ring = crate::keys::ring(&*bucket, &keys, CELL, &held.head, true).await.unwrap();
         held.take_leftovers = keys_all.into_iter().collect();
 
-        let writer = Writer::holding_with_cleanup(
-            bucket.clone(),
-            CELL,
-            held,
-            None,
-            ring,
-            true,
-        )
-        .await
-        .unwrap();
+        let writer = Writer::holding_with_cleanup(bucket.clone(), CELL, held, None, ring, true)
+            .await
+            .unwrap();
         assert_eq!(writer.tracked_cleanup_keys(), cap);
 
         // Writes and checkpoints must proceed without stalling even while the candidate set is full.

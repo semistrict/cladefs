@@ -177,7 +177,7 @@ mod hex {
 mod tests {
     use super::*;
     use bucket_cell::cell::Kind;
-    use bucket_cell::layout::{STORAGE_LOCAL_PUNCH_TAIL, STORAGE_TRANSFER};
+    use bucket_cell::layout::{STORAGE_EPHEMERAL_HEAD, STORAGE_LOCAL_PUNCH_TAIL, STORAGE_TRANSFER};
     use bucket_cell::record::Made;
     use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE};
 
@@ -226,11 +226,14 @@ mod tests {
             assert_eq!(version, 1);
             let record = MakingRecord::decode(bytes).map_err(|err| format!("{err:#}"))?;
             let head = record.head().map_err(|err| format!("{err:#}"))?;
-            let text = format!("{record:#?}\n{head:#?}");
-            // A pre-42 head had no transfer field in its frozen debug output.
-            // Only the absent value may be omitted from that rendering.
+            let mut text = format!("{record:#?}\n{head:#?}");
+            // Pre-42/pre-43 heads had no transfer / ephemeral_owner field in their frozen debug
+            // output. Only the absent value may be omitted from that rendering.
             if record.storage < STORAGE_TRANSFER {
-                return Ok(text.replace("\n    transfer: None,", ""));
+                text = text.replace("\n    transfer: None,", "");
+            }
+            if record.storage < STORAGE_EPHEMERAL_HEAD {
+                text = text.replace("\n    ephemeral_owner: None,", "");
             }
             Ok(text)
         }

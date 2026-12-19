@@ -635,20 +635,19 @@ mod full_ops {
         if !making {
             return left.head()?.ok_or(Error::NoCell);
         }
-        let (_, left) =
-            change_leaving(bucket, child, Start::Found(left), |found| match found {
-                None => Err(Error::NoCell),
-                Some(found) if found.deleted() => Err(Error::Deleted),
-                Some(found @ Head { made: Made::Forking { origin, .. }, .. })
-                    if found.ephemeral_owner == Some(incarnation) =>
-                {
-                    let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
-                    Ok(Step::Write(clone, ()))
-                }
-                Some(found) if found.ephemeral_owner == Some(incarnation) => Ok(Step::Stop(())),
-                Some(_) => Err(Error::Stale),
-            })
-            .await?;
+        let (_, left) = change_leaving(bucket, child, Start::Found(left), |found| match found {
+            None => Err(Error::NoCell),
+            Some(found) if found.deleted() => Err(Error::Deleted),
+            Some(found @ Head { made: Made::Forking { origin, .. }, .. })
+                if found.ephemeral_owner == Some(incarnation) =>
+            {
+                let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
+                Ok(Step::Write(clone, ()))
+            }
+            Some(found) if found.ephemeral_owner == Some(incarnation) => Ok(Step::Stop(())),
+            Some(_) => Err(Error::Stale),
+        })
+        .await?;
         left.head()?.ok_or(Error::NoCell)
     }
 
@@ -1364,13 +1363,15 @@ mod full_ops {
         // checkpoint (doc-33, Keys; hotbed question 694). Read none (rules off), none known: its
         // recovery tries either layout's key.
         let origin_paths = parent_head.as_ref().map(|head| head.paths);
+        let parent_kind = parent_head.as_ref().and_then(|head| head.kind);
         // Conditional, against its being deleted, or given up on ([`abandon`]). A head's bytes
         // repeat only for the same change, which is then made.
         let (made, left) = change_leaving(bucket, child, start, |found| match found {
             None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found @ Head { made: Made::Forking { origin, .. }, .. }) => {
-                let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
+                let kind = found.kind.or(parent_kind);
+                let clone = Head { made: Made::Clone(origin), origin_paths, kind, ..found };
                 Ok(Step::Write(clone, true))
             }
             Some(_) => Ok(Step::Stop(false)),

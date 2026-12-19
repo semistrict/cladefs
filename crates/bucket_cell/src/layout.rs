@@ -832,9 +832,7 @@ impl Record {
     /// STORAGE_TRANSFER`, frozen format 40/41 when `storage >= STORAGE_WAL`, or frozen format 39
     /// ([`v39::Record`]) when `storage == STORAGE_EPOCH_STATES`.
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if self.ephemeral_owner.is_some()
-            || (self.promoting.is_some() && self.transfer.is_some())
-        {
+        if self.ephemeral_owner.is_some() || (self.promoting.is_some() && self.transfer.is_some()) {
             if storage < STORAGE_EPHEMERAL_HEAD {
                 return Err(crate::Error::FormatGated {
                     family: "storage",

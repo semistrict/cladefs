@@ -466,26 +466,24 @@ pub(crate) fn reach<V: AsRef<str>>(
     client: &Client,
 ) -> Result<Reached, String> {
     let url = url::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
-    let (backend, pages, path, clock, file_create): (
-        Arc<dyn ObjectStore>,
-        _,
-        Path,
-        _,
-        FileCreate,
-    ) = match url.scheme() {
-        // cladefs: `object_store`'s own refuses conditional updates (TASK-165.1).
-        "file" => {
-            let dir = url.to_file_path().map_err(|()| format!("{url}: no directory"))?;
-            let local =
-                crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
-            let (backend, pages) = {
-                let local = Arc::new(local);
-                (local.clone() as Arc<dyn ObjectStore>, Some(local as Arc<dyn PaginatedListStore>))
-            };
-            (backend, pages, Path::default(), Clock::Host, FileCreate::Standard)
-        }
-        _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
-    };
+    let (backend, pages, path, clock, file_create): (Arc<dyn ObjectStore>, _, Path, _, FileCreate) =
+        match url.scheme() {
+            // cladefs: `object_store`'s own refuses conditional updates (TASK-165.1).
+            "file" => {
+                let dir = url.to_file_path().map_err(|()| format!("{url}: no directory"))?;
+                let local =
+                    crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
+                let (backend, pages) = {
+                    let local = Arc::new(local);
+                    (
+                        local.clone() as Arc<dyn ObjectStore>,
+                        Some(local as Arc<dyn PaginatedListStore>),
+                    )
+                };
+                (backend, pages, Path::default(), Clock::Host, FileCreate::Standard)
+            }
+            _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
+        };
     let mut rewrite_every = std::time::Duration::ZERO;
     // cladefs: degraded as the environment says, its pages too (board 5740).
     let (objects, pages, file_create): (Arc<dyn ObjectStore>, _, FileCreate) =

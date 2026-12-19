@@ -468,9 +468,15 @@ async fn put_legacy_ephemeral_ref(
     child: CellId,
 ) {
     let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
-    let _ = bucket.put(&index, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+    let _ = bucket
+        .put(&index, bytes::Bytes::new(), bucket_cell::bucket::PutMode::Create)
+        .await
+        .unwrap();
     let reference = layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
-    let _ = bucket.put(&reference, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+    let _ = bucket
+        .put(&reference, bytes::Bytes::new(), bucket_cell::bucket::PutMode::Create)
+        .await
+        .unwrap();
 }
 
 mod handoff {
@@ -740,7 +746,7 @@ mod handoff {
                 origin,
                 99,
                 bucket_cell::cell::Kind::Disk,
-                (10, bucket_cell::keys::Parents::none()),
+                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
             )
             .await
             .unwrap();
@@ -761,7 +767,12 @@ mod handoff {
             .await
             .unwrap();
             // Prepare a pending handover from 10 -> 42 in `<child>head`.
-            let held = bucket_cell::head::read(&*inner, child).await.unwrap().into_held().unwrap().unwrap();
+            let held = bucket_cell::head::read(&*inner, child)
+                .await
+                .unwrap()
+                .into_held()
+                .unwrap()
+                .unwrap();
             bucket_cell::head::handover::prepare(
                 &*inner,
                 [0x55; 16],
@@ -1180,7 +1191,7 @@ mod handoff {
                     origin,
                     99,
                     bucket_cell::cell::Kind::Disk,
-                    (10, bucket_cell::keys::Parents::none()),
+                    (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
                 )
                 .await
                 .unwrap();
@@ -1356,7 +1367,7 @@ mod handoff {
                 origin,
                 99,
                 bucket_cell::cell::Kind::Disk,
-                (10, bucket_cell::keys::Parents::none()),
+                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
             )
             .await
             .unwrap();
@@ -1651,7 +1662,7 @@ mod handoff {
                 origin,
                 99,
                 bucket_cell::cell::Kind::Disk,
-                (10, bucket_cell::keys::Parents::none()),
+                (10, bucket_cell::keys::Parents::Held(&bucket_cell::keys::Ring::keyless())),
             )
             .await
             .unwrap();

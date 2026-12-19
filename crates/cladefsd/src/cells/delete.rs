@@ -442,12 +442,6 @@ pub(crate) async fn bucket_of(
     }
 }
 
-/// cladefs: deletes this host's kept cell at `path` on `daemon`, leaving its branch in the bucket.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) async fn drop_here(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    drop_here_result(daemon, path).await.outcome.map(|_| ()).map_err(|err| err.errno)
-}
-
 /// Deletes only the local cell, leaving its branch in the bucket. Callers clear disk-pool indices
 /// whenever the local directory was actually removed, including when a trailing parent sync
 /// failed after `rmdir` (hotbed review 406 #2483).
@@ -570,9 +564,11 @@ pub(super) async fn delete_alone(
     // #1893). An ephemeral cell still carrying `PROMOTING_MARKER` after a failed promotion proceeds
     // into `OpenCell::delete_on`, which ends any unpromoted `Head` (`end == 0`) or refuses with
     // `EBUSY` if the bucket `Head` was already promoted (`end > 0`) (board 15065).
-    if let Err(errno) = is_ephemeral_dir(&path).await {
-        return DeleteResult { outcome: Err(errno.into()), local_removed: false };
-    }
+    let ephemeral_on_disk = match is_ephemeral_dir(&path).await {
+        Ok(ephemeral) => ephemeral,
+        Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
+    };
+    let is_ephemeral = ephemeral_on_disk || taking.is_some();
     let our_wal = daemon.wal_for_path(&path).map(|w| w.id());
     let wal_attached_check = match async {
         let promoting_blocks = if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
@@ -668,7 +664,9 @@ pub(super) async fn delete_alone(
     }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let _guards = (taking, held, deleting, deleting_promote);
-    let bucket = if delete_bucket {
+    // Ephemeral cells have no durable copy outside this host, so `DropCell` destroys them and must
+    // end `<child>head` in the bucket just like `DeleteCell` (storage v11).
+    let bucket = if delete_bucket || is_ephemeral {
         match bucket_of(daemon, &path).await {
             Ok(bucket) => Some(bucket),
             Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },

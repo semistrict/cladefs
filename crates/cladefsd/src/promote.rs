@@ -77,11 +77,6 @@ impl State {
     pub(super) fn new() -> Self {
         Self { entries: Mutex::new(HashMap::new()) }
     }
-
-    /// Whether `path` currently has a promotion preparing, pre-copying, cutting over, or deleting.
-    pub(super) fn is_busy(&self, path: &Path) -> bool {
-        self.entries.lock().unwrap().contains_key(path)
-    }
 }
 
 enum Entry {

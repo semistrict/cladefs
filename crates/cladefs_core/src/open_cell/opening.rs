@@ -933,21 +933,25 @@ impl OpenCell {
         bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
     ) -> Result<(), Error> {
         let path = path.as_ref();
-        let meta = host_fs::blocking_async(|| {
-            local_cell::place_host_local_on(host.local(), path, token, false)
+        let (meta, hint) = host_fs::blocking_async(|| {
+            local_cell::place_host_local_with_hint_on(host.local(), path, token, false)
         })
         .await
         .map_err(Error::new)?;
         if meta.version.is_none() {
-            bucket_cell::lifecycle::place_token(&**bucket, meta.cell, None, token)
-                .await
-                .map_err(|err| {
-                    let failure = local_cell::upload::Failure::Bucket(err);
-                    match crate::bucket::errno(&failure) {
-                        Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
-                        None => Error::from(failure),
-                    }
-                })?;
+            local_cell::upload::place_cell_on(
+                host.local(),
+                &**bucket,
+                meta.cell,
+                meta.bucket.as_deref(),
+                hint,
+                token,
+            )
+            .await
+            .map_err(|failure| match crate::bucket::errno(&failure) {
+                Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
+                None => Error::from(failure),
+            })?;
         }
         Ok(())
     }

@@ -1933,9 +1933,7 @@ pub(crate) async fn fork_ephemeral_from(
                         Ok(())
                     },
                 )
-                .with_context(|| {
-                    format!("forking to ephemeral cell {cell}: its cell directory")
-                })?;
+                .with_context(|| format!("forking to ephemeral cell {cell}: its cell directory"))?;
                 local_cell::made_host_on(host_ctx.local(), path)?;
                 Ok(())
             })
@@ -1946,9 +1944,13 @@ pub(crate) async fn fork_ephemeral_from(
     log::warn!("cladefs: forking ephemeral cell {cell} at {}: {err:#}", path.display());
     host_fs::blocking_async(|| discard_on(host_ctx, path)).await;
     if let Ok(bucket) = bucket_loaded_on(host_ctx, &url).await
-        && let Err(why) =
-            bucket_cell::lifecycle::delete_ephemeral(&*bucket, cell, host.incarnation(), child.owner)
-                .await
+        && let Err(why) = bucket_cell::lifecycle::delete_ephemeral(
+            &*bucket,
+            cell,
+            host.incarnation(),
+            child.owner,
+        )
+        .await
     {
         log::warn!("cladefs: ending failed ephemeral fork {cell}: {why:#}");
     }
@@ -2259,16 +2261,15 @@ pub async fn delete_on_target(
             if matches!(target, DeleteTarget::LocalOnly) {
                 return Ok(());
             }
-            let opened_bucket = match host_fs::blocking_async(|| local_cell::host_bucket(dir))
-                .await?
-            {
-                Some(url) => Some(
-                    bucket_loaded_on(host_ctx, &url)
-                        .await
-                        .with_context(|| format!("opening bucket {url}"))?,
-                ),
-                None => None,
-            };
+            let opened_bucket =
+                match host_fs::blocking_async(|| local_cell::host_bucket(dir)).await? {
+                    Some(url) => Some(
+                        bucket_loaded_on(host_ctx, &url)
+                            .await
+                            .with_context(|| format!("opening bucket {url}"))?,
+                    ),
+                    None => None,
+                };
             let Some(target_bucket) = opened_bucket.as_deref().or(bucket) else {
                 return Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EBUSY).context(
                     format!("deleting ephemeral cell {cell} at {}: no bucket", dir.display()),

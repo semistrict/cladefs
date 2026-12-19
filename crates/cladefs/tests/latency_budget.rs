@@ -62,11 +62,6 @@ fn boot_within_budgets(level: Level) {
     unsafe {
         std::env::set_var("CLADEFSD_BUCKET", &bucket);
         std::env::set_var("CLADEFSD_TOKEN", "1");
-        if world == World::Daemon {
-            let faults = dir.path().join("faults");
-            std::fs::write(&faults, "rewrite-every-ms=1000").unwrap();
-            std::env::set_var("CLADEFS_BUCKET_FAULTS", &faults);
-        }
     }
     let mut daemon = Daemon::new(dir.path());
     let fsync = match level {

@@ -1154,13 +1154,15 @@ impl Collector {
         let origin_prefix = layout::origin(cell, lost_at);
         let mut stale: Vec<String> =
             listed.stale.into_iter().filter(|key| key.starts_with(&origin_prefix)).collect();
+        let mut abandoned_forks: Vec<String> = Vec::new();
         let objects_at: BTreeMap<String, Meta> =
             listed.objects.into_iter().filter(|(key, _)| key.starts_with(&origin_prefix)).collect();
         // Under `clones_record_first`, every live fork or promotion writes the child's head before
         // `<parent>/refs/<at>/<child>`. An unmarked fork reference whose child has no head at all
-        // (or names a different origin) has no child pass to retire it, so retiring it here keeps
-        // a lost origin from wedging the parent's pass in `Error::Lost` forever without deleting
-        // any data object (a deleted child with a head is still retired by the child's own pass).
+        // (or names a different origin) has no child pass to retire it; an abandoned fork
+        // (`deleted() && forking().is_some()`) never became a clone and cannot have grandchildren,
+        // so marking and retiring its reference here avoids wedging the parent's pass in
+        // `Error::Lost` while waiting for a cross-bucket or later child pass (review 1468).
         if rules().clones_record_first {
             for key in listed.unmarked_forks {
                 if !key.starts_with(&origin_prefix) {
@@ -1185,6 +1187,11 @@ impl Collector {
                     });
                     if !names_origin {
                         stale.push(key);
+                    } else if head
+                        .as_ref()
+                        .is_some_and(|head| head.deleted() && head.forking().is_some())
+                    {
+                        abandoned_forks.push(key);
                     }
                 }
             }
@@ -1198,7 +1205,7 @@ impl Collector {
         let reapable_keys = confirm_stale_reader_pins(bucket, cell, &objects_at).await?;
         let reapable_pins: Vec<Meta> =
             reapable_keys.into_iter().filter_map(|key| objects_at.get(&key).cloned()).collect();
-        Ok(DeadKeepersAt { stale, retired_ephemeral, reapable_pins })
+        Ok(DeadKeepersAt { stale, abandoned_forks, retired_ephemeral, reapable_pins })
     }
 
     /// When a pass fails survey with [`Error::Lost`] specifically on a referred origin `(cell,
@@ -1218,7 +1225,10 @@ impl Collector {
         prechecked: Option<&BTreeSet<u64>>,
     ) -> Result<Option<Report>, Error> {
         let dead = self.select_dead_keepers_at(bucket, cell, lost_at, prechecked).await?;
-        let objects = dead.stale.len() + dead.retired_ephemeral.len() + dead.reapable_pins.len();
+        let objects = dead.stale.len()
+            + dead.abandoned_forks.len()
+            + dead.retired_ephemeral.len()
+            + dead.reapable_pins.len();
         if objects == 0 {
             return Ok(None);
         }
@@ -1235,6 +1245,11 @@ impl Collector {
             bucket::delete_all(bucket, &keys).await?;
             report.deleted += dead.reapable_pins.len();
             report.deleted_bytes += pin_bytes;
+        }
+        if !dead.abandoned_forks.is_empty() {
+            let keys: Vec<&str> = dead.abandoned_forks.iter().map(String::as_str).collect();
+            lifecycle::retire(bucket, &keys).await?;
+            report.retired += dead.abandoned_forks.len();
         }
         if !dead.stale.is_empty() {
             let keys: Vec<&str> = dead.stale.iter().map(String::as_str).collect();
@@ -1354,6 +1369,7 @@ impl Collector {
                         let dead = self.select_dead_keepers_at(bucket, cell, lost_at, None).await?;
                         if !dead.is_empty() {
                             let mut retired = dead.stale;
+                            retired.extend(dead.abandoned_forks);
                             retired.extend(
                                 dead.retired_ephemeral.into_iter().map(|(ref_key, _)| ref_key),
                             );
@@ -1456,13 +1472,17 @@ impl Collector {
 
 struct DeadKeepersAt {
     stale: Vec<String>,
+    abandoned_forks: Vec<String>,
     retired_ephemeral: Vec<(String, String)>,
     reapable_pins: Vec<Meta>,
 }
 
 impl DeadKeepersAt {
     fn is_empty(&self) -> bool {
-        self.stale.is_empty() && self.retired_ephemeral.is_empty() && self.reapable_pins.is_empty()
+        self.stale.is_empty()
+            && self.abandoned_forks.is_empty()
+            && self.retired_ephemeral.is_empty()
+            && self.reapable_pins.is_empty()
     }
 }
 
@@ -1994,8 +2014,7 @@ async fn abandon(
                 None => is_dead(owner_inc).await?,
                 Some(transfer) => match transfer.decision() {
                     None => {
-                        is_dead(owner_inc).await?
-                            && is_dead(transfer.target_incarnation()).await?
+                        is_dead(owner_inc).await? && is_dead(transfer.target_incarnation()).await?
                     }
                     Some(layout::Decision::Abort) => is_dead(owner_inc).await?,
                     Some(layout::Decision::Accept) => {

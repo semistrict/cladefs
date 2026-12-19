@@ -11,16 +11,21 @@ use bucket_cell::layout::CellId;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// A taking an opening's writer left its host's next opening of the cell to go on from
+/// A taking an opening's writer left its host's next opening or `PlaceCell` to go on from
 /// ([`Takings::keep`]).
 pub(crate) struct Kept {
     /// The head as the writer last wrote it, held.
     pub(crate) held: head::Held,
+    /// Whether the next opening on this host may reuse the same `(epoch, holder)` without a new
+    /// take (`true` only when the closed writer uploaded no segments or periodic checkpoints).
+    /// Even when `false`, `PlaceCell` may still raise `token` in-place on this cleanly-stopped
+    /// `(epoch, holder)` without bumping the epoch into `mid_take`.
+    pub(crate) reopenable: bool,
 }
 
 impl Kept {
-    pub(crate) fn of(held: head::Held) -> Self {
-        Self { held }
+    pub(crate) fn of(held: head::Held, reopenable: bool) -> Self {
+        Self { held, reopenable }
     }
 }
 
@@ -56,9 +61,9 @@ impl Takings {
         }
     }
 
-    /// The taking of `cell`, of the bucket `bucket` names, kept, if one is, taken with `token`, and
-    /// `read` found the head as it left it: once, whatever it finds, its next opening's to keep
-    /// again.
+    /// The taking of `cell`, of the bucket `bucket` names, kept, if one is reopenable, taken with
+    /// `token`, and `read` found the head as it left it: once, whatever it finds, its next
+    /// opening's to keep again.
     pub(crate) fn take(
         &self,
         (cell, bucket): (CellId, Option<&str>),
@@ -68,7 +73,7 @@ impl Takings {
         let key = key(cell, bucket);
         let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (kept_token, kept) = left.remove(&key)?;
-        (kept_token == token && read.left_by(&kept.held)).then_some(kept)
+        (kept.reopenable && kept_token == token && read.left_by(&kept.held)).then_some(kept)
     }
 
     /// Drops any kept taking for `(cell, bucket)` whose token is strictly below `token` so a
@@ -79,5 +84,18 @@ impl Takings {
         if left.get(&key).is_some_and(|(kept_token, _)| *kept_token < token) {
             left.remove(&key);
         }
+    }
+
+    /// Removes and returns any kept taking for `(cell, bucket)` so `PlaceCell` can raise its
+    /// token in place without bumping the epoch, and never leaves a stale taking cached if the
+    /// bucket write fails or races.
+    pub(crate) fn take_for_place(
+        &self,
+        cell: CellId,
+        bucket: Option<&str>,
+    ) -> Option<(head::Held, bool)> {
+        let key = key(cell, bucket);
+        let mut left = self.left.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        left.remove(&key).map(|(_, kept)| (kept.held, kept.reopenable))
     }
 }

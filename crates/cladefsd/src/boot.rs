@@ -380,6 +380,9 @@ pub(super) async fn boot_embedded_with_vars(
             );
         }
     }
+    crate::migration::handover::recover_all_boot_staging(daemon, &pool)
+        .await
+        .context("recovering ephemeral handover staging directories on boot")?;
 
     // Record configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while
     // writable, board 17272).

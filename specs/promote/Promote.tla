@@ -156,6 +156,7 @@ PromoteStage ==
 \* Step 2: durably mark `PROMOTING_MARKER` on disk before swapping `<child>head` to `uploaded`.
 PromoteMark ==
     /\ phase = "serving" /\ lst = "ephemeral" /\ head = "promoting" /\ head_inc = inc
+    /\ On("refusePromoteDuringTransfer") => (xfer = "none")
     /\ lst' = "committing"
     /\ UNCHANGED <<named, data, cref, decomm, inc, phase, llog, told,
                    head, head_inc, xfer, xfer_inc, hlog, gphase, gnamed, grefs,
@@ -165,6 +166,7 @@ PromoteMark ==
 PromoteUpload ==
     /\ phase = "serving"
     /\ head = "promoting" /\ head_inc = inc
+    /\ On("refusePromoteDuringTransfer") => (xfer = "none")
     /\ IF On("markerBeforeUpload")
        THEN lst = "committing"
        ELSE lst \in {"ephemeral", "committing"}

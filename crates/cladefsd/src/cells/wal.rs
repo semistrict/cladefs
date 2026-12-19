@@ -348,7 +348,7 @@ pub(super) async fn drain_recovered_wal_cells(
                         // Displaced: its volume keeps what is not uploaded, for its holder or
                         // the next boot.
                         Upload::Done | Upload::Displaced => {}
-                        Upload::Again | Upload::Failed => retry.push(item),
+                        Upload::Failed => retry.push(item),
                         Upload::Stopped => return,
                     }
                 }
@@ -473,8 +473,6 @@ pub(super) enum Upload {
     /// of durable volumes leaves it, the volume keeping what is not uploaded; a made cell's
     /// commits left here, the volume keeping none, are seen to again (board 19026).
     Displaced,
-    /// Not uploaded, for a reason that may pass: to try again.
-    Again,
     /// Its upload, or its head's detaching from its durable volume, failed, the cell closed:
     /// to try again.
     Failed,

@@ -1332,16 +1332,9 @@ pub async fn promote_take_writer(
     let ring = keys::ring(&*bucket, &cell_keys, cell, &held.head, true).await?;
     let ring_hold = runtime.keys.ring.hold(ring.clone());
     // Promotion writers never run checkpoint cleanup rounds; skip tracking keys up front.
-    let writer = Writer::holding_with_cleanup(
-        bucket,
-        cell,
-        held,
-        None,
-        ring,
-        false,
-    )
-    .await?
-    .uploading_within(runtime.uploads.clone());
+    let writer = Writer::holding_with_cleanup(bucket, cell, held, None, ring, false)
+        .await?
+        .uploading_within(runtime.uploads.clone());
     Ok((writer, ring_hold))
 }
 
@@ -3838,15 +3831,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // or sequences, so keeping the taking avoids a redundant take + epoch bump and
         // preserves `take_leftovers` across `CreateCell(take)` -> `open_cell` after an
         // uncheckpointed free or version (board 18874).
-        if segments == 0
-            && checkpointed == 0
-            && checkpoint_handoff_safe
-            && let Some(host) = &self.host
+        let reopenable = segments == 0 && checkpointed == 0 && checkpoint_handoff_safe;
+        if let Some(host) = &self.host
             && let Some(&token) = self.token.get()
             && let Some(held) = writer.held_for_handoff().await
         {
             let of = (writer.cell(), self.cell().bucket());
-            host.takings.keep(of, token, Kept::of(held));
+            host.takings.keep(of, token, Kept::of(held, reopenable));
         }
         self.fail(writer, Failure::msg("the uploader stopped"));
     }
@@ -4154,7 +4145,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal)
             });
         let (held, cell_keys) = match kept {
-            Some(Kept { held }) => {
+            Some(Kept { held, .. }) => {
                 self.holders.lock().unwrap().0 = held.head.holder;
                 let cell_keys = CellKeys::of(cell, &held.head, kms.clone());
                 (held, cell_keys)
@@ -4260,13 +4251,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         kms.refill(cell);
         let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
         let (state, _) = bucket_cell::writer::newborn(cell, held.head.epoch);
-        let before = Recovered {
-            state,
-            head: None,
-            touched: BTreeSet::new(),
-            layer: None,
-            freed: None,
-        };
+        let before =
+            Recovered { state, head: None, touched: BTreeSet::new(), layer: None, freed: None };
         let writer = Writer::holding_with_cleanup(
             bucket.clone(),
             cell,
@@ -4276,8 +4262,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             self.options.inline_cleanup,
         )
         .await?;
-        let opened =
-            Box::pin(self.opened(writer, bucket, recovering, options, placement, false)).await?;
+        let opened = Box::pin(self.opened(writer, bucket, recovering, options, placement)).await?;
         Ok(Some(opened))
     }
 
@@ -4950,6 +4935,33 @@ fn is_eio(err: &anyhow::Error) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
         .any(|io| io.raw_os_error() == Some(libc::EIO))
+}
+
+/// Raises `cell`'s bucket head placement token to at least `token` using any locally cached taking
+/// `hint` so an already-held epoch raises its token in place without entering `mid_take`, and
+/// refreshes `host.takings` when this host still holds `(epoch, holder)`.
+pub async fn place_cell_on<B: bucket_cell::Bucket>(
+    host: &crate::Host,
+    bucket: &B,
+    cell: CellId,
+    bucket_url: Option<&str>,
+    hint: Option<(bucket_cell::head::Held, bool)>,
+    token: u64,
+) -> Result<(), Failure> {
+    let (hint_held, reopenable) = match hint {
+        Some((held, reopenable)) => (Some(held), reopenable),
+        None => (None, false),
+    };
+    let (held, same_holder) =
+        bucket_cell::lifecycle::place_token(bucket, cell, hint_held, token).await?;
+    if same_holder {
+        host.takings.keep(
+            (cell, bucket_url),
+            held.head.token,
+            crate::takings::Kept::of(held, reopenable),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

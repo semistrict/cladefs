@@ -11,7 +11,6 @@
 //!   `formats/ephemeral-host`) and `cell_dir::Marker::read` (seeded from `formats/cell-records`)
 
 use std::future::Future;
-use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Duration;

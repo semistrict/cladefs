@@ -46,11 +46,11 @@ pub(crate) async fn place(
     }
     let host = daemon.host.clone();
     let place_path = path.clone();
-    let meta = blocking(move || {
+    let (meta, hint) = blocking(move || {
         if bucket_cell::buggify_fault!("cells::place_io", 0.10) {
             return Err(Errno::EIO);
         }
-        Ok(local_cell::place_host_local_on(host.local(), &place_path, token, false)
+        Ok(local_cell::place_host_local_with_hint_on(host.local(), &place_path, token, false)
             .map_err(cladefs_core::Error::new)
             .map_err(|err| error_of(format_args!("placing {}", place_path.display()), err)))
     })
@@ -70,18 +70,24 @@ pub(crate) async fn place(
             // finding 5063).
             None => daemon_bucket_on(daemon).map_err(CellError::from)?,
         };
-        bucket_cell::lifecycle::place_token(&*bucket, meta.cell, None, token)
-            .await
-            .map_err(|err| {
-                let failure = local_cell::upload::Failure::Bucket(err);
-                let err = match cladefs_core::bucket::errno(&failure) {
-                    Some(errno) => {
-                        cladefs_core::Error::new(anyhow::Error::from(failure).context(errno))
-                    }
-                    None => cladefs_core::Error::from(failure),
-                };
-                error_of(format_args!("placing {}", path.display()), err)
-            })?;
+        local_cell::upload::place_cell_on(
+            daemon.host.local(),
+            &*bucket,
+            meta.cell,
+            meta.bucket.as_deref(),
+            hint,
+            token,
+        )
+        .await
+        .map_err(|failure| {
+            let err = match cladefs_core::bucket::errno(&failure) {
+                Some(errno) => {
+                    cladefs_core::Error::new(anyhow::Error::from(failure).context(errno))
+                }
+                None => cladefs_core::Error::from(failure),
+            };
+            error_of(format_args!("placing {}", path.display()), err)
+        })?;
     }
     Ok(())
 }

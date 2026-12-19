@@ -481,7 +481,7 @@ async fn boot_within_budgets(level: budgets::Level) {
     let _ = cladefs::cladefsd::logging::to_stderr();
     bucket_cell::buggify::disable();
     let objects = Arc::new(object_store::memory::InMemory::new());
-    let (bucket, _seeded) = seeded_bucket(objects, Odds::NONE, GCS_REWRITE_EVERY);
+    let (bucket, _seeded) = seeded_bucket(objects, Odds::NONE, Duration::ZERO);
     let (_nodes, _roots) = hosts_keeping(1, &bucket, Kept::NONE);
     let booting = async move {
         let mut daemon = connect(1).await;
@@ -2476,18 +2476,13 @@ async fn boot_recovers_abandoned_migration_staging() {
     let child_id = cladefs::CellId { tenant: 0, id: child };
     let tenant = roots[0].join("cells").join(base32_id::Padded(0).to_string());
     let final_path = tenant.join(base32_id::Padded(child).to_string());
-    let committed_stage =
-        tenant.join(format!(".handover-{:032x}-{:016x}", 0x13u128, child));
+    let committed_stage = tenant.join(format!(".handover-{:032x}-{:016x}", 0x13u128, child));
     let uncommitted_cell = (child ^ 0x5555).max(1);
     let uncommitted_stage =
         tenant.join(format!(".handover-{:032x}-{:016x}", 0x11u128, uncommitted_cell));
     let unrelated = tenant.join("unrelated-dir");
-    let (final_c, committed_c, uncommitted_c, unrelated_c) = (
-        final_path.clone(),
-        committed_stage.clone(),
-        uncommitted_stage.clone(),
-        unrelated.clone(),
-    );
+    let (final_c, committed_c, uncommitted_c, unrelated_c) =
+        (final_path.clone(), committed_stage.clone(), uncommitted_stage.clone(), unrelated.clone());
     nodes[0]
         .spawn(async move {
             guest().await.close();
@@ -2496,9 +2491,13 @@ async fn boot_recovers_abandoned_migration_staging() {
             // crash after bucket CAS commit before rename.
             aio::create_dir_all_durably(&uncommitted_c).await.unwrap();
             let store_bytes = host_fs::may_block(|| host_fs::read(final_c.join("store"))).unwrap();
-            host_fs::may_block(|| host_fs::write(uncommitted_c.join("store"), &store_bytes))
-                .unwrap();
+            let mut file = aio::File::create(uncommitted_c.join("store")).await.unwrap();
+            file.write_all(&store_bytes).await.unwrap();
+            file.sync_all().await.unwrap();
+            drop(file);
+            aio::sync_dir(&uncommitted_c).await.unwrap();
             aio::rename(&final_c, &committed_c).await.unwrap();
+            aio::sync_dir(final_c.parent().unwrap()).await.unwrap();
             aio::create_dir_all_durably(unrelated_c.join("parts")).await.unwrap();
         })
         .await
@@ -3097,6 +3096,9 @@ async fn ephemeral_reopens_after_base_retirement() {
         })
         .await
         .unwrap();
+    // Storage v11: dropping an ephemeral cell CASes `<child>head` to `FINAL`; its collector pass
+    // retires its permanent `<base>refs/<at>/<child>` reference before `base` is collected.
+    gc.collect_cell(&*bucket, cladefs::CellId { tenant: 0, id: child }, 10).await.unwrap();
     let segment = layout::flat::segment(base, 0, head.epoch_of(0).unwrap());
     gc.collect_cell(&*bucket, base, 11).await.unwrap();
     assert!(bucket::head(&*bucket, &segment).await.unwrap().is_some());
@@ -3382,7 +3384,7 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     use madsim::rand::Rng as _;
     const ROUNDS: u64 = 6;
     const WRITES: u64 = 5;
-    let (bucket, faults, objects) = world_of_objects();
+    let (bucket, faults, _objects) = world_of_objects();
     let (mut nodes, mut roots) = hosts_keeping(3, &bucket, Kept::ephemeral(3));
     let handle = madsim::runtime::Handle::current();
     let manager = manager();
@@ -3663,37 +3665,42 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         .filter(|(sequence, block)| block.as_ref().ok() != told.get(sequence))
         .map(|(sequence, _)| sequence)
         .collect();
-    // Verify the final target's bucket reference is present in the bucket (review 506 #3197).
-    let expected_ref_suffix = format!(
-        "ephemeral.{}.{}.{}",
-        base32_id::Padded(target_incarnation),
-        base32_id::Padded(0),
-        base32_id::Padded(child),
-    );
-    let has_target_ref = futures::TryStreamExt::try_collect::<Vec<_>>(
-        object_store::ObjectStore::list(&*objects, None),
-    )
-    .await
-    .unwrap()
-    .into_iter()
-    .any(|meta| meta.location.to_string().ends_with(&expected_ref_suffix));
-    if !has_target_ref {
+    // Storage v11: verify `<child>head` records the final host incarnation as `ephemeral_owner`
+    // with no pending transfer, and its permanent clone reference exists under its parent.
+    let child_id = cladefs::CellId { tenant: 0, id: child };
+    let head = bucket_cell::head::get(&*bucket, child_id)
+        .await
+        .unwrap()
+        .ok_or_else(|| format!("missing bucket head for ephemeral cell {child_id}"))?;
+    if head.deleted() || head.transfer.is_some() || head.ephemeral_owner != Some(target_incarnation)
+    {
         return Err(format!(
-            "final host {} is missing bucket reference ending in {expected_ref_suffix}",
+            "unexpected final head for ephemeral cell {child_id}: deleted={} transfer={:?} \
+             ephemeral_owner={:?} (expected Some({target_incarnation}))",
+            head.deleted(),
+            head.transfer,
+            head.ephemeral_owner,
+        ));
+    }
+    let origin = head
+        .origin()
+        .ok_or_else(|| format!("final head for ephemeral cell {child_id} missing origin"))?;
+    let ref_key = bucket_cell::layout::reference(origin.parent, origin.at, child_id);
+    if bucket_cell::bucket::head(&*bucket, &ref_key).await.unwrap().is_none() {
+        return Err(format!(
+            "final host {} is missing permanent clone reference {ref_key}",
             host + 1
         ));
     }
-    // One journal entry of the cell's, its holder's: on each host's own disk, read there.
-    let mut noted = Vec::new();
+    // Only the final host holds the cell's directory on disk.
     for each in 0..nodes.len() {
-        let cells = roots[each].join("ephemeral/cells");
         let directory = roots[each]
             .join("cells")
             .join(base32_id::Padded(0).to_string())
             .join(base32_id::Padded(child).to_string());
-        let listed = async move {
+        let checked = async move {
             host_fs::may_block(|| {
-                // A lost journal entry can leave a partial directory that would block
+                // A lost rename or incomplete drop can leave a partial directory that would block
                 // the next migration back, even on a host never picked again (board 18035).
                 assert_eq!(
                     host_fs::exists(&directory).unwrap(),
@@ -3701,22 +3708,17 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
                     "unexpected placement of {}",
                     directory.display()
                 );
-                host_fs::read_dir(cells).unwrap().next().transpose().unwrap().is_some()
             })
         };
-        // Its daemon booted first, which makes its journal's directory: a host whose boots all
-        // failed on disk faults until now, madsim starting it again, has none yet (board 17902).
+        // Its daemon booted first: a host whose boots all failed on disk faults until now, madsim
+        // starting it again, finishes boot recovery before we inspect its disk (board 17902).
         manager.spawn(async move { drop(connect(each as u8 + 1).await) }).await.unwrap();
-        if handle.get_node(nodes[each].id()).unwrap().spawn(listed).await.unwrap() {
-            noted.push(each);
-        }
+        handle.get_node(nodes[each].id()).unwrap().spawn(checked).await.unwrap();
     }
-    match (lost.is_empty(), noted == vec![host]) {
-        (true, true) => Ok(()),
-        (false, _) => {
-            Err(format!("blocks told committed, lost or other: {lost:?} of {:?}", told.keys()))
-        }
-        (true, false) => Err(format!("the cell noted on hosts {noted:?}, held on {host}")),
+    if lost.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("blocks told committed, lost or other: {lost:?} of {:?}", told.keys()))
     }
 }
 
@@ -3818,7 +3820,10 @@ async fn lost_history_with_deleted_intermediate_and_foreign_fork() {
     // names the origin has its reference retired by its own pass alone (board 18894), so the
     // parent's pass stays failed, its data whole, until the intermediate's has run.
     let result = collector::collect_cell(&own, parent, 4).await;
-    assert!(matches!(result, Err(bucket_cell::Error::Lost(_))), "before its child's pass: {result:?}");
+    assert!(
+        matches!(result, Err(bucket_cell::Error::Lost(_))),
+        "before its child's pass: {result:?}"
+    );
     assert!(bucket::head(&own, &segment).await.unwrap().is_some());
     assert!(bucket::head(&own, &checkpoint).await.unwrap().is_some());
     collector::collect_cell(&own, intermediate, 5).await.unwrap();

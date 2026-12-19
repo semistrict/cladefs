@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex};
 
 /// The host's ephemeral identity directory holding its persisted `incarnation` number.
 pub struct Host {
-    dir: PathBuf,
     incarnation: u64,
 }
 
@@ -79,9 +78,7 @@ pub enum Migrating {
 /// Opens the host's ephemeral identity directory at `dir` on `host_ctx`, persisting a new odd
 /// non-zero incarnation if not yet present.
 pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Error> {
-    aio::create_dir_all_durably(dir)
-        .await
-        .with_context(|| format!("making {}", dir.display()))?;
+    aio::create_dir_all_durably(dir).await.with_context(|| format!("making {}", dir.display()))?;
     let path = dir.join(INCARNATION);
     let incarnation = match read_bounded(&path, MAX_FIXED_RECORD_BYTES).await? {
         Some(incarnation) => incarnation,
@@ -101,7 +98,7 @@ pub async fn open_on(host_ctx: &crate::Host, dir: &Path) -> Result<Arc<Host>, Er
             return Err(err.into());
         }
     }
-    let host = Arc::new(Host { dir: dir.to_owned(), incarnation });
+    let host = Arc::new(Host { incarnation });
     *host_ctx.ephemeral.host.lock().unwrap() = Some(host.clone());
     log::info!("{}", opened(dir, incarnation));
     Ok(host)
@@ -148,6 +145,13 @@ pub fn incarnation_on(host_ctx: &crate::Host) -> u64 {
     ) {
         Ok(_) => fresh,
         Err(other) => other,
+    }
+}
+
+impl Host {
+    /// Its incarnation, which its ephemeral cells' heads name.
+    pub fn incarnation(&self) -> u64 {
+        self.incarnation
     }
 }
 

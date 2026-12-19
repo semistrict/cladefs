@@ -261,9 +261,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     let vm_a2 = host_a.open(cell);
     let payload_v2 = pattern(42);
     let extent2 = cladefs::ExtentId { cell: cell.id, sequence: 2 };
-    vm_a2
-        .write(extent2, 0, &[cladefs::VolatileSlice::from(&payload_v2[..])])
-        .unwrap();
+    vm_a2.write(extent2, 0, &[cladefs::VolatileSlice::from(&payload_v2[..])]).unwrap();
     vm_a2.commit(Some(b"v2")).unwrap();
     drop(vm_a2);
     host_a.wait_closed(cell);
@@ -346,9 +344,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
 
     // Host A's active writer was not fenced and can still commit and sync.
     let extent3 = cladefs::ExtentId { cell: cell.id, sequence: 3 };
-    vm_a_live
-        .write(extent3, 0, &[cladefs::VolatileSlice::from(&pattern(43)[..])])
-        .unwrap();
+    vm_a_live.write(extent3, 0, &[cladefs::VolatileSlice::from(&pattern(43)[..])]).unwrap();
     vm_a_live.commit(Some(b"after-list")).unwrap();
     drop(vm_a_live);
     host_a.wait_closed(cell);
@@ -472,10 +468,12 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     host_a.sync(shredded_cell).unwrap();
     host_a
         .runtime
-        .block_on(host_a.client.shred_cell(ShredCellRequest {
-            tenant: shredded_cell.tenant,
-            cell: shredded_cell.id,
-        }))
+        .block_on(
+            host_a.client.shred_cell(ShredCellRequest {
+                tenant: shredded_cell.tenant,
+                cell: shredded_cell.id,
+            }),
+        )
         .unwrap();
     assert_eq!(
         failure(host_b.list_versions(shredded_cell)),
@@ -545,7 +543,10 @@ fn upload_dispatch_and_framing_metrics_exported_per_host() {
     assert_eq!(parse_sample(&after, "cladefsd_upload_puts_in_flight"), 0.0);
     let put_count = parse_sample(&after, "cladefsd_upload_put_duration_seconds_count");
     assert!(put_count >= 1.0, "expected >= 1 completed upload PUT, got {put_count}");
-    assert_eq!(parse_sample(&after, "cladefsd_upload_put_duration_seconds_bucket{le=\"+Inf\"}"), put_count);
+    assert_eq!(
+        parse_sample(&after, "cladefsd_upload_put_duration_seconds_bucket{le=\"+Inf\"}"),
+        put_count
+    );
     assert_eq!(parse_sample(&after, "cladefsd_upload_put_bytes_count"), put_count);
     assert_eq!(parse_sample(&after, "cladefsd_upload_put_bytes_bucket{le=\"+Inf\"}"), put_count);
     assert!(parse_sample(&after, "cladefsd_upload_put_bytes_sum") > 0.0);

@@ -1119,6 +1119,8 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
         list_pins(&gc_bucket, cell).await.is_empty(),
         "stale reader pin from crashed process must be reaped after PIN_STALE"
     );
+    // The pass that reaps a stale pin retains that origin's segments until the next pass.
+    let _ = gc.collect(&gc_bucket, 4).await.unwrap();
     let segs_after_reap = list_segments(&gc_bucket, cell).await;
     let remaining_from_vid2: Vec<_> = segs_at_vid2.intersection(&segs_after_reap).collect();
     assert!(

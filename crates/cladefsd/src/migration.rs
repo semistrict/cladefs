@@ -118,7 +118,6 @@ enum Underway {
 }
 
 struct Outgoing {
-    migration: u64,
     cell: CellId,
     peer: String,
     plan: CellHandover,
@@ -200,8 +199,10 @@ fn count(counter: &AtomicU64, n: u64) {
 pub(super) fn under_way_on(daemon: &Daemon) -> (usize, usize, usize) {
     let outgoing = daemon.migrations.outgoing.lock().unwrap();
     let preparing = outgoing.values().filter(|u| matches!(u, Underway::Preparing)).count();
-    let moving =
-        outgoing.values().filter(|u| matches!(u, Underway::Moving(_) | Underway::Handing(_))).count();
+    let moving = outgoing
+        .values()
+        .filter(|u| matches!(u, Underway::Moving(_) | Underway::Handing(_)))
+        .count();
     (preparing, moving, target::being_taken(daemon))
 }
 
@@ -444,7 +445,6 @@ pub(super) async fn migrate_on(
     });
 
     let outgoing = Arc::new(Outgoing {
-        migration,
         cell,
         peer,
         plan,
@@ -550,9 +550,7 @@ pub(super) async fn hand_over_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<
                     count(&COUNTS.refused, 1);
                     Err(control_errno(Errno::EAGAIN))
                 }
-                Err(abort_err)
-                    if crate::control::errno(&abort_err) == Some(Errno::EEXIST) =>
-                {
+                Err(abort_err) if crate::control::errno(&abort_err) == Some(Errno::EEXIST) => {
                     daemon.migrations.outgoing.lock().unwrap().remove(&key);
                     count(&COUNTS.accepted, 1);
                     Ok(())
@@ -595,9 +593,8 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
         .map_err(control_errno)?;
         let bucket = crate::storage::daemon_bucket_on(daemon).map_err(control_errno)?;
         let my_inc = ephemeral_host::incarnation_on(&daemon.host);
-        let Some(head) = bucket_cell::head::get(&*bucket, cell)
-            .await
-            .map_err(|e| status("reading head", e))?
+        let Some(head) =
+            bucket_cell::head::get(&*bucket, cell).await.map_err(|e| status("reading head", e))?
         else {
             return Err(control_errno(Errno::ENOENT));
         };
@@ -645,11 +642,7 @@ pub(super) async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), 
     match res {
         Ok(()) => {
             count(&COUNTS.aborted, 1);
-            if was_handed {
-                Err(control_errno(Errno::EAGAIN))
-            } else {
-                Ok(())
-            }
+            if was_handed { Err(control_errno(Errno::EAGAIN)) } else { Ok(()) }
         }
         Err(err) => Err(err),
     }

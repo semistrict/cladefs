@@ -75,6 +75,7 @@ VARIABLES
     inc,                \* each host's current incarnation number
     phase,              \* each host's daemon phase: "serving" | "down"
     st,                 \* per-host, per-cell local state
+    stagedVer,          \* `headVer[c]` bound to `.handover-<group>-<c>` when staged (0 otherwise)
     log,                \* per-host, per-cell local committed log length
     told,               \* highest commit acknowledged Local to guest per cell
     forked,             \* whether fork has started for each cell
@@ -91,7 +92,7 @@ VARIABLES
     handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned
 
 vars == <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-          inc, phase, st, log, told, forked,
+          inc, phase, st, stagedVer, log, told, forked,
           gphase, gnamed, grefs,
           aphase, acell, aver, aowner, atarget, axfer,
           passes, crashes, losses, migrations,
@@ -125,6 +126,7 @@ Init ==
     /\ inc = [h \in Hosts |-> 0]
     /\ phase = [h \in Hosts |-> "serving"]
     /\ st = [h \in Hosts |-> [c \in Cells |-> "none"]]
+    /\ stagedVer = [h \in Hosts |-> [c \in Cells |-> 0]]
     /\ log = [h \in Hosts |-> [c \in Cells |-> 0]]
     /\ told = [c \in Cells |-> 0]
     /\ forked = [c \in Cells |-> FALSE]
@@ -141,7 +143,7 @@ Drop ==
     /\ named
     /\ named' = FALSE
     /\ UNCHANGED <<data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -150,7 +152,7 @@ GcRead ==
     /\ gphase = "idle" /\ passes < MaxPasses /\ data
     /\ gphase' = "read" /\ gnamed' = named /\ passes' = passes + 1
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    grefs, aphase, acell, aver, aowner, atarget, axfer,
                    crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -160,7 +162,7 @@ GcList ==
     /\ gphase' = "listed"
     /\ grefs' = (\E c \in Cells : cref[c])
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    gnamed, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -170,7 +172,7 @@ GcDelete ==
     /\ data' = (data /\ (gnamed \/ grefs))
     /\ gphase' = "idle"
     /\ UNCHANGED <<named, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -190,7 +192,7 @@ ForkBegin(h, c) ==
             /\ head' = head /\ owner' = owner /\ headVer' = headVer /\ cref' = cref
             /\ st' = [st EXCEPT ![h][c] = "early"]
     /\ UNCHANGED <<named, data, xfer, xferTarget, xferLog, decomm,
-                   inc, phase, log, told,
+                   inc, phase, stagedVer, log, told,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -207,7 +209,7 @@ ForkRead(h, c) ==
             /\ headVer' = [headVer EXCEPT ![c] = @ + 1]
             /\ st' = [st EXCEPT ![h][c] = "failing"]
     /\ UNCHANGED <<named, data, cref, xfer, xferTarget, xferLog, decomm,
-                   inc, phase, log, told, forked,
+                   inc, phase, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -220,7 +222,7 @@ ForkLate(h, c) ==
     /\ headVer' = [headVer EXCEPT ![c] = @ + 1]
     /\ st' = [st EXCEPT ![h][c] = "writer"]
     /\ UNCHANGED <<named, data, xfer, xferTarget, xferLog, decomm,
-                   inc, phase, log, told, forked,
+                   inc, phase, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -230,7 +232,7 @@ ForkFail(h, c) ==
     /\ cref' = [cref EXCEPT ![c] = FALSE]
     /\ st' = [st EXCEPT ![h][c] = "none"]
     /\ UNCHANGED <<named, data, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, log, told, forked,
+                   inc, phase, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -242,7 +244,7 @@ Commit(h, c) ==
     /\ log' = [log EXCEPT ![h][c] = @ + 1]
     /\ told' = [told EXCEPT ![c] = Max(@, log[h][c] + 1)]
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, st, forked,
+                   inc, phase, st, stagedVer, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -261,19 +263,20 @@ TransferPrepare(s, t, c) ==
     /\ headVer' = [headVer EXCEPT ![c] = @ + 1]
     /\ st' = [st EXCEPT ![s][c] = "handing"]
     /\ UNCHANGED <<named, data, cref, head, owner, decomm,
-                   inc, phase, log, told, forked,
+                   inc, phase, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
 
-\* Target stages files from source into `.handover-*` (full copy, or stale partial pre-copy when
-\* `~On("openAtNamed")` allows skipping final digest verification).
+\* Target stages files from source into `.handover-<group>-<c>` (full copy, or stale partial
+\* pre-copy when `~On("openAtNamed")` allows skipping final digest verification).
 TargetStage(t, c) ==
     /\ phase[t] = "serving" /\ st[t][c] = "none"
     /\ head[c] = "live" /\ xfer[c] = "pending" /\ xferTarget[c] = I(t)
     /\ \E l \in (IF On("openAtNamed") THEN {xferLog[c]} ELSE 0..xferLog[c]) :
         /\ log' = [log EXCEPT ![t][c] = l]
         /\ st' = [st EXCEPT ![t][c] = "staged"]
+        /\ stagedVer' = [stagedVer EXCEPT ![t][c] = headVer[c]]
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
                    inc, phase, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
@@ -287,6 +290,7 @@ TargetAccept(t, c) ==
     /\ phase[t] = "serving" /\ st[t][c] = "staged"
     /\ IF On("casCommit")
        THEN /\ head[c] = "live" /\ xfer[c] = "pending" /\ xferTarget[c] = I(t)
+            /\ stagedVer[t][c] = headVer[c]
             /\ owner' = [owner EXCEPT ![c] = I(t)]
             /\ xfer' = [xfer EXCEPT ![c] = "none"]
             /\ xferTarget' = [xferTarget EXCEPT ![c] = NoInc]
@@ -294,6 +298,7 @@ TargetAccept(t, c) ==
             /\ headVer' = [headVer EXCEPT ![c] = @ + 1]
        ELSE UNCHANGED <<owner, xfer, xferTarget, xferLog, headVer>>
     /\ st' = [st EXCEPT ![t][c] = "committed"]
+    /\ stagedVer' = [stagedVer EXCEPT ![t][c] = 0]
     /\ handovers' = handovers + 1
     /\ UNCHANGED <<named, data, cref, head, decomm,
                    inc, phase, log, told, forked,
@@ -306,16 +311,17 @@ TargetInstall(t, c) ==
     /\ phase[t] = "serving" /\ st[t][c] = "committed"
     /\ st' = [st EXCEPT ![t][c] = "writer"]
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, log, told, forked,
+                   inc, phase, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
 
-\* Target drops an uncommitted `.handover-*` staging directory when transfer is no longer pending.
+\* Target drops an uncommitted `.handover-*` staging directory when its transfer is no longer pending.
 TargetDropStaged(t, c) ==
     /\ phase[t] = "serving" /\ st[t][c] = "staged"
-    /\ ~(head[c] = "live" /\ xfer[c] = "pending" /\ xferTarget[c] = I(t))
+    /\ ~(head[c] = "live" /\ xfer[c] = "pending" /\ xferTarget[c] = I(t) /\ stagedVer[t][c] = headVer[c])
     /\ st' = [st EXCEPT ![t][c] = "none"]
+    /\ stagedVer' = [stagedVer EXCEPT ![t][c] = 0]
     /\ log' = [log EXCEPT ![t][c] = 0]
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
                    inc, phase, told, forked,
@@ -331,7 +337,7 @@ SourceClean(s, c) ==
     /\ st' = [st EXCEPT ![s][c] = "none"]
     /\ log' = [log EXCEPT ![s][c] = 0]
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, told, forked,
+                   inc, phase, stagedVer, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -348,7 +354,7 @@ SourceAbort(s, c) ==
     /\ st' = [st EXCEPT ![s][c] = "writer"]
     /\ aborts' = aborts + 1
     /\ UNCHANGED <<named, data, cref, head, owner, decomm,
-                   inc, phase, log, told, forked,
+                   inc, phase, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -360,7 +366,7 @@ Crash(h) ==
     /\ crashes' = crashes + 1
     /\ phase' = [phase EXCEPT ![h] = "down"]
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, st, log, told, forked,
+                   inc, st, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -375,6 +381,9 @@ Start(h) ==
                 IF st[h][c] = "committed" /\ head[c] = "live" /\ owner[c] = I(h) THEN "writer"
                 ELSE IF st[h][c] = "staged" /\ ~(head[c] = "live" /\ owner[c] = I(h)) THEN "none"
                 ELSE st[h][c]]]
+    /\ stagedVer' = [stagedVer EXCEPT ![h] = [c \in Cells |->
+                IF st[h][c] = "staged" /\ ~(head[c] = "live" /\ owner[c] = I(h)) THEN 0
+                ELSE stagedVer[h][c]]]
     /\ log' = [log EXCEPT ![h] = [c \in Cells |->
                 IF st[h][c] = "staged" /\ ~(head[c] = "live" /\ owner[c] = I(h)) THEN 0
                 ELSE log[h][c]]]
@@ -393,6 +402,7 @@ Lose(h) ==
     /\ inc' = [inc EXCEPT ![h] = @ + 1]
     /\ phase' = [phase EXCEPT ![h] = "down"]
     /\ st' = [st EXCEPT ![h] = [c \in Cells |-> "none"]]
+    /\ stagedVer' = [stagedVer EXCEPT ![h] = [c \in Cells |-> 0]]
     /\ log' = [log EXCEPT ![h] = [c \in Cells |-> 0]]
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
                    told, forked,
@@ -406,7 +416,7 @@ Decommission(h, k) ==
     /\ <<h, k>> \notin decomm
     /\ decomm' = decomm \cup {<<h, k>>}
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -423,7 +433,7 @@ AbandonRead(c) ==
     /\ axfer' = xfer[c]
     /\ passes' = passes + 1
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
 
@@ -444,7 +454,7 @@ AbandonCommit ==
     \* Leave `xferTarget` untouched on delete so `LiveCellNotAbandoned` catches abandoning a live
     \* pending target when `~On("abandonChecksBothPending")`.
     /\ UNCHANGED <<named, data, cref, xferTarget, decomm,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered>>
@@ -453,7 +463,7 @@ AbandonDismiss ==
     /\ aphase = "read"
     /\ aphase' = "idle"
     /\ UNCHANGED <<named, data, cref, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -463,7 +473,7 @@ GcRetireRef(c) ==
     /\ head[c] = "deleted" /\ cref[c]
     /\ cref' = [cref EXCEPT ![c] = FALSE]
     /\ UNCHANGED <<named, data, head, owner, xfer, xferTarget, xferLog, headVer, decomm,
-                   inc, phase, st, log, told, forked,
+                   inc, phase, st, stagedVer, log, told, forked,
                    gphase, gnamed, grefs, aphase, acell, aver, aowner, atarget, axfer,
                    passes, crashes, losses, migrations,
                    handovers, aborts, bootRecovered, abandoned, bothDeadAbandoned>>
@@ -490,7 +500,9 @@ HostPerms == Permutations(Hosts)
 \* Every live non-decommissioned host serving or holding a committed cell sees parent data whole.
 NothingNeededGone ==
     \A h \in Hosts, c \in Cells :
-        (I(h) \notin decomm /\ st[h][c] \in {"writer", "handing", "committed"}) => data
+        (I(h) \notin decomm
+         /\ (st[h][c] \in {"writer", "committed"}
+             \/ (st[h][c] = "handing" /\ owner[c] = I(h)))) => data
 
 \* At most one host serves a cell's guest.
 OneWriter ==
@@ -505,7 +517,8 @@ HandOverLosesNothing ==
 LiveCellNotAbandoned ==
     \A h \in Hosts, c \in Cells :
         (/\ I(h) \notin decomm
-         /\ (st[h][c] \in {"writer", "handing", "committed"}
+         /\ (st[h][c] \in {"writer", "committed"}
+             \/ (st[h][c] = "handing" /\ owner[c] = I(h))
              \/ (st[h][c] = "staged" /\ log[h][c] >= told[c] /\ xferTarget[c] = I(h))))
         => head[c] # "deleted"
 

@@ -43,6 +43,7 @@ e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs one_d
   head/handover.rs
 e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs every_frozen_version_is_read
   layout/v41.rs
+  layout/v42.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs transfer_reserves_room_for_either_decision_with_unknown_fields
   layout/transfer.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_means_nothing_is_refused

@@ -88,15 +88,6 @@ const CONNECTIONS_MOST: usize = 1024;
 #[cfg(not(madsim))]
 const PEER_NAME: &str = "cladefs-peer";
 
-/// cladefs: the format family versions (current write version and oldest readable version) this
-/// daemon advertises when talking to peers (doc-28, board 10054): its cell directories'
-/// (`local_cell::FORMAT`), its cell records' (`crate::cell_dir::FORMAT`), its extent frames'
-/// (`extent_frame::FORMAT`), and its bucket's layout's (`bucket_cell::layout::FORMAT`).
-#[cfg(test)]
-pub(crate) fn current_formats() -> proto::Formats {
-    formats_for_ratchet(formats::Ratchet::default_current())
-}
-
 /// cladefs: the format versions advertised for `host`, honoring its loaded bucket storage ratchet
 /// (board 15048, review 241 finding 1242).
 pub(crate) fn formats_for_host(host: &cladefs_core::Host) -> proto::Formats {
