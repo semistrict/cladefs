@@ -1056,9 +1056,8 @@ pub async fn create_unmade_with_kind_staged_on(
             bucket.map_or_else(|| bucket_for_on(host, path), |bucket| Ok(bucket.to_owned()))?;
         let bucket = bucket_loaded_on(host, &url).await?;
         created_bucket = Some(Arc::clone(&bucket));
-        // cladefs: a new cell's head is made by its first opening, in its final form, taken
-        // (`upload::First::Root`, board 16305): no request of the bucket's before the cell opens
-        // but its ID's, which the host's allocator block gives.
+        // cladefs: a new cell's head is created synchronously by its first opening, in its final
+        // form, already taken (`upload::First::Root`).
         let mut root = None;
         let (cell, kind, initial_head, owned_bucket_child) = match of {
             CellOf::New(tenant) => {
@@ -1306,11 +1305,6 @@ pub async fn open_on(
 /// Wraps both `closed_on` and `bucket_loaded_on` in [`crate::caller::until_gone`] so a cancelled
 /// caller immediately releases the directory claim instead of waiting on an uncached bucket gate
 /// load (`#4461`).
-///
-/// For a cell made on `host` whose background head making is still in flight (board 16305),
-/// inspects the unborn state and local WAL directly under the read-only claim; if the making has
-/// already settled, continues into read-only bucket inspection under the same claim without ever
-/// opening the cell as a writer or fencing a live writer (board 16475).
 pub async fn inspect_on(
     host: &crate::Host,
     path: &Path,
@@ -1520,23 +1514,6 @@ async fn opened_with_head_and_holder_on(
     })
 }
 
-/// cladefs: resumes the making of the cell at `path` on `host`, made here, if its directory keeps
-/// one ([`local_cell::making_record`], board 18522), its host's daemon having stopped before it
-/// ended: what a daemon's boot does of each cell directory holding a making record. Whether it kept
-/// one.
-pub async fn resume_making_on(host: &crate::Host, path: &Path) -> Result<bool, Failure> {
-    let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
-        Ok(LocalCell::recover(host_dir_on(host, path)?)?)
-    })
-    .await?;
-    let url = recovering.bucket().map(str::to_owned);
-    let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
-    let bucket =
-        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
-    let runtime = crate::bucket::runtime_on(host)?;
-    upload::resume_making_on(recovering, bucket, &runtime).await
-}
-
 /// The path of the directory `recovering` is of, for what fails of it.
 fn recovering_path(recovering: &Recovering<HostDir>) -> String {
     format!("cell {}'s cell directory", recovering.cell())
@@ -1662,148 +1639,6 @@ pub async fn fork_on(
         |child, inheriting| uploader.forked(child, inheriting),
     )
     .await
-}
-
-/// cladefs: forks the version the cell `local` is at, whose uploader is `uploader`, to `child`, made
-/// on this host (board 16305, doc-33 "Cells made off the bucket path", the spec's `"localFork"`):
-/// its directory made at `path` as [`fork_on`] makes it, `prepare` giving it what it inherits, placed
-/// at `token` if given, and opened at once on the version's state as this host holds it, kept as
-/// `keeping` says ([`upload::First::Fork`]): its fork's protocol in the background, nothing of it
-/// uploaded before its head is made. Returns its opening. Refused before anything is made as
-/// `fork_on` refuses; its directory removed if its opening fails, nothing of it in the bucket then.
-pub async fn fork_local_on(
-    host: &crate::Host,
-    local: &LocalCell<HostDir>,
-    uploader: &Uploader<HostDir>,
-    (path, child, token): (&Path, Child, Option<u64>),
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
-    keeping: upload::Options,
-) -> Result<Opened, Error> {
-    may_fork_into(local.description().cell, uploader, child.cell.tenant)?;
-    let fork = uploader.local_fork(child).await?;
-    fork_local_with_on(host, ChildBase::local(local)?, (path, child, token), prepare, keeping, fork)
-        .await
-}
-
-/// cladefs: forks an uploaded scratch version `version` of the writable cell `local`, whose
-/// uploader is `uploader`, to `child` made on this host (board 16541): when the writer retains
-/// `version`'s in-memory state, opens the child at `path` immediately on that state and runs the
-/// fork's bucket protocol in the background ([`upload::First::Fork`]), holding `scratch` pinned
-/// until the protocol completes and then releasing `version` into the parent's background drop
-/// queue. Falls back to synchronous `fork_with_on` (returning `Ok(None)`) while keeping `scratch`
-/// continuously pinned if the writer did not retain an in-memory snapshot for `version` (review
-/// 897 #5259).
-pub async fn fork_local_version_on(
-    host: &crate::Host,
-    local: &LocalCell<HostDir>,
-    uploader: &Uploader<HostDir>,
-    (version, path, child, token): (u64, &Path, Child, Option<u64>),
-    scratch: upload::ScratchVersionHold,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
-    keeping: upload::Options,
-) -> Result<Option<Opened>, Error> {
-    if let Err(err) = may_fork_into(local.description().cell, uploader, child.cell.tenant) {
-        if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
-            log::error!(
-                "cladefs: live fork of {:?} to {:?} refused and its version {version:x} was not \
-                 dropped: {failure}",
-                local.description().cell,
-                child.cell,
-            );
-        }
-        return Err(err);
-    }
-    let fork = match uploader.local_fork_version(version, child, scratch).await {
-        Ok(upload::LocalForkAttempt::Local(fork)) => fork,
-        Ok(upload::LocalForkAttempt::Fallback(scratch)) => {
-            let forked = fork_with_on(
-                host,
-                ChildBase::local(local)?,
-                ForkSource::Local(local, uploader),
-                path,
-                child,
-                prepare,
-                |child, inheriting| uploader.fork_version(version, child, inheriting),
-            )
-            .await;
-            if forked.is_ok() {
-                // Dropping `scratch` atomically moves `version` from `pending_drops.held` into
-                // `pending_drops.queued` with no unguarded window (review 897 #5259).
-                drop(scratch);
-                return Ok(None);
-            }
-            if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
-                log::error!(
-                    "cladefs: fallback live fork of {:?} to {:?} failed and its version \
-                     {version:x} was not dropped: {failure}",
-                    local.description().cell,
-                    child.cell,
-                );
-            }
-            return Err(forked.unwrap_err());
-        }
-        Err((err, scratch)) => {
-            if let Err(failure) = uploader.drop_held_scratch_version(scratch).await {
-                log::error!(
-                    "cladefs: live fork of {:?} to {:?} failed before starting local fork and its \
-                     version {version:x} was not dropped: {failure}",
-                    local.description().cell,
-                    child.cell,
-                );
-            }
-            return Err(err.into());
-        }
-    };
-    fork_local_with_on(host, ChildBase::local(local)?, (path, child, token), prepare, keeping, fork)
-        .await
-        .map(Some)
-}
-
-/// Shared local child directory creation and unborn opening used by [`fork_local_on`] and
-/// [`fork_local_version_on`] (boards 16305, 16541).
-pub(crate) async fn fork_local_with_on(
-    host: &crate::Host,
-    base: ChildBase,
-    (path, child, token): (&Path, Child, Option<u64>),
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
-    keeping: upload::Options,
-    fork: upload::LocalFork,
-) -> Result<Opened, Error> {
-    let created_inode = host_fs::blocking_async(|| local_cell::create_cell_dir_inode(path))
-        .await
-        .map_err(|err| match err.kind() {
-        std::io::ErrorKind::AlreadyExists => {
-            Error::new(anyhow::Error::new(err).context(Errno::EEXIST))
-        }
-        _ => Error::new(anyhow::Error::new(err).context(format!("creating {}", path.display()))),
-    })?;
-    let cell = child.cell;
-    let opened = async {
-        host_fs::blocking_async(|| -> anyhow::Result<()> {
-            make_child_on(host, base, path, cell, prepare)
-                .with_context(|| format!("forking to cell {cell}: making its cell directory"))?;
-            if let Some(token) = token {
-                local_cell::place_host_on(host.local(), path, token, false)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(Error::new)?;
-        let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
-            Ok(LocalCell::recover(host_dir_on(host, path)?)?)
-        })
-        .await?;
-        let keeping = upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
-        let first = upload::First::Fork(Box::new(fork));
-        let opening = opened_with_head_and_holder_on(host, recovering, keeping, first, None);
-        // Boxed (board 16216): an opening's future is large.
-        Ok::<_, Error>(Box::pin(opening).await?)
-    }
-    .await;
-    if opened.is_err() {
-        host_fs::blocking_async(|| discard_created_on(host, path, created_inode, None, None)).await;
-    }
-    opened
 }
 
 /// Only real children need a directory. A named parent supplies these
@@ -1994,20 +1829,15 @@ pub async fn fork_through_on(
         |child, inheriting| uploader.fork_version(version, child, inheriting),
     )
     .await;
-    // On success, drop the fork's scratch version asynchronously on the uploader loop so `ForkCell`
-    // does not wait on the drop's bucket state write and confirmation GET (board 16542). On
-    // failure, drop it synchronously before returning the error (TASK-609).
-    if forked.is_ok() {
-        uploader.drop_versions_background(std::collections::BTreeSet::from([version]));
-        return Ok(());
-    }
+    // Drop the temporary scratch version synchronously right after the fork completes or fails.
     let dropped = uploader.drop_versions(&std::collections::BTreeSet::from([version])).await;
     if let Err(failure) = dropped {
         log::error!(
-            "cladefs: fork of {:?} to {:?} failed and its version {version:x} was not dropped: \
-             {failure}",
+            "cladefs: live fork of {:?} to {:?} {} and its scratch version {version:x} was not \
+             dropped: {failure}",
             local.description().cell,
             child.cell,
+            if forked.is_ok() { "succeeded" } else { "failed" },
         );
     }
     forked
@@ -2866,35 +2696,10 @@ async fn delete_tombstoned_on(
             Err(Errno::EBUSY.into())
         }
         local_cell::DeletedKind::Bucket { cell, token: placed, version, bucket: bucket_url } => {
-            // Read and validate any `delete.bucket` intent directly through the locked
-            // `TombstonedDir` descriptor so local-only removal cannot erase an uncompleted bucket
-            // deletion intent and bucket deletion honors its persisted target bucket & token
-            // (review 866 findings 5093, 5094).
-            let intent = host_fs::blocking_async(|| tombstoned.delete_bucket_intent())
-                .await
-                .map_err(map_tombstone_err)?;
-            if let Some(ref intent) = intent {
-                let valid = version.is_none()
-                    && intent.cell == cell
-                    && placed.is_none_or(|t| intent.token == t)
-                    && bucket_url.as_deref().is_none_or(|b| intent.bucket.as_deref() == Some(b));
-                if !valid {
-                    return Err(Error::new(anyhow::Error::new(Errno::EIO).context(format!(
-                        "mismatched delete.bucket intent in {} for tombstoned cell {cell}",
-                        path.display()
-                    ))));
-                }
-                if matches!(target, DeleteTarget::LocalOnly) {
-                    return Err(Errno::EBUSY.into());
-                }
-            }
             if let DeleteTarget::Bucket(fallback_bucket) = target
                 && version.is_none()
             {
-                let effective_url = bucket_url
-                    .as_deref()
-                    .or_else(|| intent.as_ref().and_then(|i| i.bucket.as_deref()));
-                let opened_bucket = match effective_url {
+                let opened_bucket = match bucket_url.as_deref() {
                     Some(url) => Some(
                         bucket_loaded_on(host_ctx, url)
                             .await
@@ -2909,10 +2714,7 @@ async fn delete_tombstoned_on(
                         path.display()
                     ))));
                 };
-                let token = placed
-                    .or_else(|| intent.as_ref().map(|i| i.token))
-                    .map_or_else(token, Ok)
-                    .map_err(Error::from)?;
+                let token = placed.map_or_else(token, Ok).map_err(Error::from)?;
                 local_cell::upload::delete_cell(target_bucket, cell, token).await.map_err(
                     |failure| match crate::bucket::errno(&failure) {
                         Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
@@ -2957,14 +2759,6 @@ async fn delete_tombstoned_on(
             })
         }
     }
-}
-
-/// Clears path-local version bookkeeping and owned cache entries after removing a tombstoned cell
-/// directory directly through `local_cell::TombstonedDir` (board 16430, review 859 finding 5025).
-pub fn forget_removed_cell_on(host: &crate::Host, path: &Path, cell: CellId) {
-    host.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
-    // Best-effort cache eviction after directory removal; cache cleanup errors are non-fatal.
-    let _ = host.cache().evict_owned_cell(cell, None);
 }
 
 fn map_delete_host_err(err: anyhow::Error) -> Error {

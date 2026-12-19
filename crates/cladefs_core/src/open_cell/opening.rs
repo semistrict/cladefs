@@ -225,8 +225,6 @@ impl Opening {
                 versions: open_cell.versions(),
                 public: open_cell.is_public(),
                 committed: open_cell.committed()?,
-                // An unborn cell's commits in its log, uploaded once its head is made: what its
-                // uploader has left (review 737 #4486).
                 durable: open_cell.upload_status()?.map(|upload| {
                     local_cell::upload::InspectedDurability {
                         published: upload.taking.is_some(),
@@ -941,18 +939,15 @@ impl OpenCell {
         .await
         .map_err(Error::new)?;
         if meta.version.is_none() {
-            local_cell::upload::place_cell_on(
-                host.local(),
-                bucket,
-                meta.cell,
-                meta.bucket.as_deref(),
-                token,
-            )
-            .await
-            .map_err(|failure| match crate::bucket::errno(&failure) {
-                Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
-                None => Error::from(failure),
-            })?;
+            bucket_cell::lifecycle::place_token(&**bucket, meta.cell, None, token)
+                .await
+                .map_err(|err| {
+                    let failure = local_cell::upload::Failure::Bucket(err);
+                    match crate::bucket::errno(&failure) {
+                        Some(errno) => Error::new(anyhow::Error::from(failure).context(errno)),
+                        None => Error::from(failure),
+                    }
+                })?;
         }
         Ok(())
     }

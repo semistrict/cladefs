@@ -325,27 +325,6 @@ impl VersionReader {
         }
     }
 
-    pub async fn fork_local(
-        &self,
-        path: &std::path::Path,
-        (cell, token): (CellId, Option<u64>),
-        opening: crate::Opening,
-    ) -> Result<crate::OpenCell, Error> {
-        let child = Self::child(cell);
-        let base = self.base(path)?;
-        let fork = self.source.local_fork(child).await?;
-        let opened = Box::pin(crate::host_cell::fork_local_with_on(
-            &self.host,
-            base,
-            (path, child, token),
-            |m| crate::cell_dir::inherit_version(&self.public, m),
-            opening.keeping.clone(),
-            fork,
-        ))
-        .await?;
-        Box::pin(crate::OpenCell::new(path, opened, opening)).await
-    }
-
     pub async fn fork_into(&self, path: &std::path::Path, cell: CellId) -> Result<(), Error> {
         crate::host_cell::fork_with_on(
             &self.host,

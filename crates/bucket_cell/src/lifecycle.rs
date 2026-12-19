@@ -224,8 +224,7 @@ async fn refer_in_parent(
 /// cladefs: where a fork's reference went ([`refer`]): `here`, in the child's bucket, its version's
 /// mirror marked there; else in the parent's. `again`: its making found the child's head there
 /// already being made, its own, so that a making before it may have referred in the parent's
-/// bucket and stopped (a crash, a drain timed out, or a try that raced its parent's take): its
-/// child's opening resuming it ([`resume_claimed`]), or a try after the first. A making can't tell
+/// bucket and stopped (a crash or a try that raced its parent's take). A making can't tell
 /// that head from its own create whose answer was lost, so `again` says only that one may have.
 #[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug)]
@@ -1025,221 +1024,7 @@ mod full_ops {
         // of a fork referring here, beside the checkpoint its finishing reads there unless its
         // caller says it confirmed it ([`CheckpointHint::Confirmed`]; [`fork_version`] never does).
         let start = (Start::Create, true);
-        fork_version_from(bucket, forking, inheriting, keys, checkpoint, start, None)
-            .await
-            .map(drop)
-    }
-
-    /// cladefs: a local fork's protocol (board 16305, doc-33 "Cells made off the bucket path", the
-    /// spec's `"localFork"`), run in the background of the child's writer, which opened at once on
-    /// the version's state as its host holds it: as [`fork_version_keyed_with`], the child's head
-    /// `head` created being made ([`Made::Forking`]) and already claimed by that writer (its epoch,
-    /// holder, token and kind, and the keys [`crate::keys::Inheriting`] gave), then its reference
-    /// to its origin, then the version read again after the reference, then the fork made, a clone,
-    /// the claim kept through the make. Returns the head as that last write left it, held, which
-    /// the child's writer goes on from with no taking; nothing of the child is uploaded before
-    /// (the spec's `recordBeforeUpload`).
-    ///
-    /// cladefs: a head found there of another claim ([`Error::Fenced`]), whose fork this one made
-    /// if it was being made still: the maker can't tell it from a create of its own whose answer
-    /// was lost, and is fenced either way.
-    pub async fn fork_claimed(
-        bucket: &impl Bucket,
-        (child, version, origin): (CellId, u64, Origin),
-        head: Head,
-        keys: Parents<'_>,
-        checkpoint: CheckpointHint<'_>,
-    ) -> Result<head::Held, Error> {
-        let forking = (child, version, origin);
-        fork_claimed_with_token(bucket, forking, head, keys, checkpoint, None, None).await
-    }
-
-    /// Like [`fork_claimed`], but right before publishing the live `Made::Clone` head, marks
-    /// `published = true` and reads the latest requested placement token with `SeqCst` ordering so
-    /// a `PlaceCell` arriving while the fork is still unpublished returns immediately and is folded
-    /// into the single publish write (review 862 finding 5060).
-    ///
-    /// cladefs: `deleted`, if given, says once its child's deletion is waiting for it (board
-    /// 17464): a protocol waiting out its parent's take mid-way stops then, [`Error::Deleted`].
-    /// Once its bucket's host stops ([`Bucket::stopping`], board 18482), it stops waiting it out,
-    /// [`Error::Raced`]: the only `Raced` it returns, which leaves the fork as far as it went, for
-    /// its maker to resume (board 18522).
-    pub async fn fork_claimed_with_token(
-        bucket: &impl Bucket,
-        (child, version, origin): (CellId, u64, Origin),
-        head: Head,
-        keys: Parents<'_>,
-        checkpoint: CheckpointHint<'_>,
-        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
-        deleted: Option<tokio::sync::watch::Receiver<bool>>,
-    ) -> Result<head::Held, Error> {
-        // Being made, unless the rule `forks_pending` is off, as [`fork_version_keyed_with`] has it.
-        let made_as_asked = !rules().forks_pending || head.forking() == Some(version);
-        if !made_as_asked || head.epoch == 0 {
-            return Err(Error::Corrupt(format!(
-                "cell {child}: a local fork's head is created being made, claimed"
-            )));
-        }
-        let forking = (child, version, origin);
-        let waiting = (deleted, None);
-        claimed(bucket, forking, (head, None), keys, checkpoint, live_token, waiting).await
-    }
-
-    /// cladefs: how many times an opening resuming a fork ([`resume_claimed`]) tries its protocol
-    /// while its parent's take is mid-way before it says so ([`Error::Raced`]), each try's trusted
-    /// read of the parent waiting a while of its own: an opening is its caller's to try again,
-    /// never held up for as long as a parent whose taker died before its first state stays so,
-    /// which only its next take ends (hotbed review 1302).
-    const RESUMING_RACED: u32 = 3;
-
-    /// cladefs: a local fork's protocol ([`fork_claimed`]) resumed by an opening of its child,
-    /// which found its head being made ([`Made::Forking`]) as `read` holds it, claimed by a maker
-    /// whose memory is gone with its process (board 17659): a crash, or a drain that timed out on
-    /// its making. Everything the protocol goes on from is the head's (its origin, version, owner,
-    /// claim and keys) and the version's, which the parent's head names, its keys `keys`' (the
-    /// host's KMS: the maker's ring went with it), so that its child's opening finishes it as its
-    /// maker would have, from what the last try made, and takes the cell after, its local log on
-    /// top: the claim it keeps through the make is the dead maker's, which the opening's take then
-    /// takes over. Refused as the protocol refuses: its version dropped, its cell deleted or
-    /// shredded, or another tenant's not shared, which the caller gives the child up for
-    /// ([`give_up_fork`]); and [`Error::Raced`] after [`RESUMING_RACED`] tries, its parent's take
-    /// mid-way, which is the opening's to try again.
-    pub async fn resume_claimed(
-        bucket: &impl Bucket,
-        child: CellId,
-        read: Read,
-        keys: Parents<'_>,
-    ) -> Result<head::Held, Error> {
-        let head = read.head()?.ok_or(Error::NoCell)?;
-        let Made::Forking { origin, version } = head.made else {
-            return Err(Error::Corrupt(format!("cell {child}: resumed, its head not being made")));
-        };
-        if head.deleted() || head.epoch == 0 {
-            return Err(Error::Corrupt(format!(
-                "cell {child}: resumed, its head not a local fork's, claimed and live"
-            )));
-        }
-        let (forking, checkpoint) = ((child, version, origin), CheckpointHint::Ensure);
-        let waiting = (None, Some(RESUMING_RACED));
-        claimed(bucket, forking, (head, Some(read)), keys, checkpoint, None, waiting).await
-    }
-
-    /// cladefs: [`fork_claimed_with_token`]'s protocol of `head`, the child's head as its maker
-    /// planned it, claimed, from `found`, a read of it, if one was made ([`resume_claimed`]), the
-    /// child's head created otherwise: tried again while its parent's take is mid-way, up to
-    /// `patience` tries if given, unless `deleted` says its child's deletion waits for it, and the
-    /// head it leaves checked to be of that claim still.
-    async fn claimed(
-        bucket: &impl Bucket,
-        (child, version, origin): (CellId, u64, Origin),
-        (head, mut found): (Head, Option<Read>),
-        keys: Parents<'_>,
-        checkpoint: CheckpointHint<'_>,
-        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
-        (mut deleted, patience): (Option<tokio::sync::watch::Receiver<bool>>, Option<u32>),
-    ) -> Result<head::Held, Error> {
-        let claim = (head.epoch, head.holder);
-        // Told made, its child is given up only for its version refused (dropped, its cell deleted
-        // or shredded, another tenant's not shared): never for a check its parent's take, mid-way,
-        // leaves undecided ([`Error::Raced`]), which ends once a take completes it (board 17464).
-        // Waited out as long as it lasts, as a bucket request is tried again until it answers, each
-        // try resuming the fork from what the last one made (the child's head, found its own and
-        // being made, is made from there; its reference created once). Unless its child is deleted
-        // meanwhile, by whoever it was made for: its deleter waits for the protocol before it ends
-        // the child's head, and nothing is lost that its caller wants kept.
-        let mut raced = 0u32;
-        let left = loop {
-            let forking = (child, version, origin, head.clone());
-            // The read found, first; then, as each try after, a create, which finds the head there,
-            // its own, as the last try left it.
-            let start = found.take().map_or(Start::Create, Start::Found);
-            // Begun again: resumed, or a try after one that raced, whose create of the same head
-            // finds its bytes there and takes them for its own write's (`bucket::create`), so
-            // that only this says that a try before it may have referred (hotbed review 1460).
-            let again = raced > 0 || matches!(start, Start::Found(_));
-            let start = (start, again);
-            let trying =
-                fork_version_from(bucket, forking, None, keys, checkpoint, start, live_token);
-            match trying.await {
-                Err(Error::Raced) => {
-                    raced = raced.saturating_add(1);
-                    if patience.is_some_and(|most| raced >= most) {
-                        return Err(Error::Raced);
-                    }
-                    if raced.is_power_of_two() {
-                        log::warn!(
-                            "cladefs: forking version {version:x} to cell {child}: its parent \
-                             {}'s take is mid-way, waited out ({raced} tries)",
-                            origin.parent
-                        );
-                    }
-                    // cladefs: its host stopping, it gives up the wait with `Raced`, the answer a
-                    // wait on another's take gives then (board 18482): its maker leaves the fork
-                    // to the next boot of its host, which resumes it (board 18522).
-                    let waited = crate::states::wait_out_take(bucket, raced);
-                    if deleting(&mut deleted, waited).await? {
-                        return Err(Error::Deleted);
-                    }
-                }
-                left => break left?,
-            }
-        };
-        let held = left.into_held()?.ok_or(Error::NoCell)?;
-        match (held.head.epoch, held.head.holder) == claim {
-            true => Ok(held),
-            false => Err(Error::Fenced),
-        }
-    }
-
-    /// cladefs: whether `deleted` says its child's deletion is waiting, as it is or once it says so
-    /// before `pause` ends ([`fork_claimed_with_token`]); never with none, nor once its sender is
-    /// gone, which says nothing. `pause`'s error, if it ends first with one.
-    async fn deleting(
-        deleted: &mut Option<tokio::sync::watch::Receiver<bool>>,
-        pause: impl std::future::Future<Output = Result<(), Error>>,
-    ) -> Result<bool, Error> {
-        let Some(deleted) = deleted else {
-            pause.await?;
-            return Ok(false);
-        };
-        let said = async {
-            if deleted.wait_for(|deleting| *deleting).await.is_err() {
-                // Its sender gone: no deletion will say so; the pause alone ends the wait.
-                std::future::pending::<()>().await;
-            }
-        };
-        let (said, pause) = (std::pin::pin!(said), std::pin::pin!(pause));
-        match futures::future::select(said, pause).await {
-            futures::future::Either::Left(_) => Ok(true),
-            futures::future::Either::Right((paused, _)) => paused.map(|()| false),
-        }
-    }
-
-    /// cladefs: the placement token of `held`, `cell`'s head as its writer's last write of it left
-    /// it, raised to `token`, its claim kept (board 16305, doc-33: PlaceCell sets the token the
-    /// cell's head is created or next claimed with): for a cell made here, placed again before its
-    /// head's making was done, so that the head carries the later placement's token before anything
-    /// of the cell is uploaded, and no taker of a lower token claims it. One conditional write,
-    /// none if the head carries the token already; [`Error::Fenced`] if another's taking came
-    /// since, [`Error::Deleted`] once deleted. Returns the head as held after.
-    pub async fn raise_token(
-        bucket: &impl Bucket,
-        cell: CellId,
-        held: head::Held,
-        token: u64,
-    ) -> Result<head::Held, Error> {
-        let (epoch, holder) = (held.head.epoch, held.head.holder);
-        let start = Start::Found(held.read());
-        let (_, left) = change_leaving(bucket, cell, start, |found| match found {
-            Some(found) if found.deleted() => Err(Error::Deleted),
-            Some(found) if found.epoch == epoch && found.holder == holder => match found.token {
-                claimed if claimed >= token => Ok(Step::Stop(())),
-                _ => Ok(Step::Write(Head { token, ..found }, ())),
-            },
-            _ => Err(Error::Fenced),
-        })
-        .await?;
-        left.into_held()?.ok_or(Error::NoCell)
+        fork_version_from(bucket, forking, inheriting, keys, checkpoint, start).await.map(drop)
     }
 
     /// cladefs: raises `cell`'s bucket head placement token to at least `token` (doc-33, boards
@@ -1341,7 +1126,6 @@ mod full_ops {
         keys: Parents<'_>,
         checkpoint: CheckpointHint<'_>,
         (start, begun_again): (Start<Read>, bool),
-        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let owner = head.owner;
         failpoint!("version::record");
@@ -1448,10 +1232,8 @@ mod full_ops {
                 failpoint!("version::referred");
             }
             let start = Start::Found(left);
-            left = finish_fork(
-                bucket, child, version, origin, keys, start, referred, checkpoint, live_token,
-            )
-            .await?;
+            left = finish_fork(bucket, child, version, origin, keys, start, referred, checkpoint)
+                .await?;
         }
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
@@ -1478,7 +1260,6 @@ mod full_ops {
         start: Start<Read>,
         referred: Option<Referred>,
         checkpoint: CheckpointHint<'_>,
-        live_token: Option<(&std::sync::atomic::AtomicBool, &std::sync::atomic::AtomicU64)>,
     ) -> Result<Read, Error> {
         let cell = origin.parent;
         // Into another tenant's cell, a version of the default tenant's, or one shared.
@@ -1561,14 +1342,7 @@ mod full_ops {
             None => Err(Error::NoCell),
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found @ Head { made: Made::Forking { origin, .. }, .. }) => {
-                let token = match live_token {
-                    Some((published, tok)) => {
-                        published.store(true, std::sync::atomic::Ordering::SeqCst);
-                        found.token.max(tok.load(std::sync::atomic::Ordering::SeqCst))
-                    }
-                    None => found.token,
-                };
-                let clone = Head { made: Made::Clone(origin), origin_paths, token, ..found };
+                let clone = Head { made: Made::Clone(origin), origin_paths, ..found };
                 Ok(Step::Write(clone, true))
             }
             Some(_) => Ok(Step::Stop(false)),
@@ -1613,11 +1387,10 @@ mod full_ops {
 #[cfg(feature = "full")]
 pub use full_ops::{
     CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
-    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_claimed,
-    fork_claimed_with_token, fork_ephemeral, fork_ephemeral_with, fork_version, fork_version_keyed,
-    fork_version_keyed_with, has_ephemeral_reference, place_token, promote_ephemeral, raise_token,
-    refer_ephemeral, resume_claimed, transfer_promotion, unrefer_ephemeral,
-    unrefer_ephemeral_tracked,
+    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_ephemeral,
+    fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
+    has_ephemeral_reference, place_token, promote_ephemeral, refer_ephemeral, transfer_promotion,
+    unrefer_ephemeral, unrefer_ephemeral_tracked,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1857,24 +1630,6 @@ pub async fn delete_fork(
     (holder, token): (u64, u64),
 ) -> Result<bool, Error> {
     let ours = |found: &Head| found.is_child_of(owner);
-    let none = ended(Head::of(Made::Own, owner), holder);
-    delete_if(bucket, child, (holder, token), none, ours).await
-}
-
-/// cladefs: gives up `child`, the child of a fork of `version` whose fork failed (board 16393;
-/// specs/fast-wal's `giveUpUnmadeOnly`), as [`delete_fork`] deletes it, but only while its record
-/// is still being made of that version, or there is none: a fork made since, by another (a taker
-/// going by its zonal made record, which may serve it), is left as it is, though the check that
-/// failed read the record being made before. Returns whether the child is gone.
-#[cfg(feature = "full")]
-pub async fn give_up_fork(
-    bucket: &impl Bucket,
-    child: CellId,
-    owner: u64,
-    version: u64,
-    (holder, token): (u64, u64),
-) -> Result<bool, Error> {
-    let ours = |found: &Head| found.is_child_of(owner) && found.forking() == Some(version);
     let none = ended(Head::of(Made::Own, owner), holder);
     delete_if(bucket, child, (holder, token), none, ours).await
 }
