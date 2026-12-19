@@ -283,8 +283,13 @@ fn pin_expiry_and_decommissioned_host_retirement_have_different_pass_boundaries(
         let first =
             bucket_cell::collector::collect_cell(&*bucket, writer.cell(), 81).await.unwrap();
         assert!(first.retired > 0);
+        // Under Option 2A, single-cell `collect_cell` runs the decommissioned ephemeral index walk
+        // before surveying `refs/`, so the dead v42 keeper is retired before the parent's `refs/`
+        // scan and the dropped origin reclaims on pass 1 (whereas an expired reader pin still
+        // retires after the scan and reclaims on pass 2).
+        assert!(first.deleted_bytes > 0);
         let next = bucket_cell::collector::collect_cell(&*bucket, writer.cell(), 82).await.unwrap();
-        assert!(next.deleted_bytes > 0);
+        assert_eq!(next.deleted_bytes, 0);
     });
 }
 
@@ -727,43 +732,48 @@ mod handoff {
     #[test]
     fn abandon_promotion_preserves_migrating_ephemeral_child() {
         block_on(async {
-            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
-            let inner = Arc::new(Direct(sim));
-            let parent = test_cell(1);
-            let child = test_cell(4);
-            let (_, origin) = image(&inner, parent, &[VERSION]).await;
-            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
-            let keys = lifecycle::PromoteKeys {
-                owner: 99,
-                kek: None,
-                deks: Vec::new(),
-                inherited: Vec::new(),
-            };
-            lifecycle::promote_ephemeral(
-                &*inner,
-                child,
-                bucket_cell::cell::Kind::Disk,
-                Some(origin),
-                10,
-                &keys,
-            )
-            .await
-            .unwrap();
-            // Migrated to live incarnation 42 before old incarnation 10 was decommissioned.
-            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
-            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
-            let pages = Pages {
-                inner: Arc::clone(&inner),
-                origin,
-                split: layout::origin(parent, origin.at),
-                transfer: Transfer::Migrate,
-            };
-            bucket_cell::collector::collect_cell(&pages, child, 81).await.unwrap();
-            let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
-            assert!(
-                !head.deleted(),
-                "live migrated child {child}'s staged promotion head was abandoned"
-            );
+            for storage in [
+                layout::STORAGE_LOCAL_PUNCH_TAIL,
+                layout::STORAGE_EPHEMERAL_KEEPER,
+            ] {
+                let sim = SimBucket::new().with_ratchet(testing::ratchet_at(storage));
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                let (_, origin) = image(&inner, parent, &[VERSION]).await;
+                lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+                let keys = lifecycle::PromoteKeys {
+                    owner: 99,
+                    kek: None,
+                    deks: Vec::new(),
+                    inherited: Vec::new(),
+                };
+                lifecycle::promote_ephemeral(
+                    &*inner,
+                    child,
+                    bucket_cell::cell::Kind::Disk,
+                    Some(origin),
+                    10,
+                    &keys,
+                )
+                .await
+                .unwrap();
+                // Migrated to live incarnation 42 before old incarnation 10 was decommissioned.
+                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+                let pages = Pages {
+                    inner: Arc::clone(&inner),
+                    origin,
+                    split: layout::origin(parent, origin.at),
+                    transfer: Transfer::Migrate,
+                };
+                bucket_cell::collector::collect_cell(&pages, child, 81).await.unwrap();
+                let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+                assert!(
+                    !head.deleted(),
+                    "storage {storage}: live migrated child {child}'s staged promotion head was abandoned"
+                );
+            }
         });
     }
 
@@ -1887,25 +1897,27 @@ mod handoff {
     // Board 19099: collector::abandon must condition its head write on the exact head version read
     // before inspecting ephemeral keepers. If a promotion completes (or `<C>head` mutates under the
     // same or new incarnation) between `read_pass_record` and the keeper check so the keeper is
-    // gone, abandon must fail closed (`Left::Reread`) and leave the live head untouched.
+    // gone, abandon must fail closed (`Left::Reread`) and leave the live head untouched — on both
+    // legacy storage 9 and v42 storage 10.
     #[test]
     fn abandon_promotion_fails_closed_when_head_changes_before_keeper_check() {
         struct MutateHeadBeforeKeeperCheck {
             inner: Arc<Direct>,
             trigger_prefix: String,
+            trigger_keeper_key: String,
+            head_key: String,
             origin: Origin,
             child: CellId,
+            head_read: std::sync::atomic::AtomicBool,
             fired: std::sync::atomic::AtomicBool,
         }
 
-        impl Bucket for MutateHeadBeforeKeeperCheck {
-            async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
-                self.inner.list(prefix).await
-            }
-            async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
-                if prefix == self.trigger_prefix
-                    && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
+        impl MutateHeadBeforeKeeperCheck {
+            async fn mutate_once(&self) {
+                if !self.head_read.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     // Simulate `<C>head` changing (swaps/promoting) and keeper retiring between
                     // `read_pass_record` and `abandon`'s keeper check: even if `<C>head` is
                     // re-staged under incarnation 10 with a newer version, abandon MUST fail
@@ -1925,9 +1937,437 @@ mod handoff {
                         .await
                         .unwrap();
                 }
+            }
+        }
+
+        impl Bucket for MutateHeadBeforeKeeperCheck {
+            async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+                self.inner.list(prefix).await
+            }
+            async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+                if prefix == self.trigger_prefix {
+                    self.mutate_once().await;
+                }
                 self.inner.list_delimited(prefix, page).await
             }
             async fn get(&self, key: &str) -> Result<Object, Error> {
+                if key == self.head_key {
+                    self.head_read.store(true, std::sync::atomic::Ordering::SeqCst);
+                } else if key == self.trigger_keeper_key {
+                    self.mutate_once().await;
+                }
+                self.inner.get(key).await
+            }
+            async fn head(&self, key: &str) -> Result<Meta, Error> {
+                self.inner.head(key).await
+            }
+            async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+                self.inner.get_range(key, range).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                bytes: bytes::Bytes,
+                mode: PutMode,
+            ) -> Result<Version, Error> {
+                self.inner.put(key, bytes, mode).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), Error> {
+                self.inner.delete(key).await
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            async fn stopping(&self) {
+                self.inner.stopping().await
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
+            }
+        }
+
+        block_on(async {
+            for storage in [
+                layout::STORAGE_EPHEMERAL_KEEPER - 1,
+                layout::STORAGE_EPHEMERAL_KEEPER,
+            ] {
+                let ratchet = Arc::new(
+                    formats::Ratchet::from_gates(formats::Gates {
+                        storage,
+                        ..formats::Gates::current()
+                    })
+                    .unwrap(),
+                );
+                let sim = SimBucket::new().with_ratchet(ratchet);
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                let (_, origin) = image(&inner, parent, &[VERSION]).await;
+                lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+                let keys = lifecycle::PromoteKeys {
+                    owner: 99,
+                    kek: None,
+                    deks: Vec::new(),
+                    inherited: Vec::new(),
+                };
+                lifecycle::promote_ephemeral(
+                    &*inner,
+                    child,
+                    bucket_cell::cell::Kind::Disk,
+                    Some(origin),
+                    10,
+                    &keys,
+                )
+                .await
+                .unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 0).await.unwrap();
+
+                let wrapper = MutateHeadBeforeKeeperCheck {
+                    inner: Arc::clone(&inner),
+                    trigger_prefix: layout::origin(parent, origin.at),
+                    trigger_keeper_key: layout::ephemeral_keeper(parent, origin.at, child),
+                    head_key: layout::head(child),
+                    origin,
+                    child,
+                    head_read: std::sync::atomic::AtomicBool::new(false),
+                    fired: std::sync::atomic::AtomicBool::new(false),
+                };
+                // Pass `decommissioned` explicitly so the single-cell index walk does not retire
+                // incarnation 10 before `abandon` runs its keeper check.
+                let gc = Collector::new().decommissioned(Some(Arc::new(BTreeSet::from([10u64]))));
+                let result = gc.collect_cell(&wrapper, child, 81).await;
+                assert!(
+                    wrapper.fired.load(std::sync::atomic::Ordering::SeqCst),
+                    "storage {storage}: mutation hook never fired"
+                );
+                assert!(
+                    matches!(result, Err(bucket_cell::Error::Left(bucket_cell::Left::Reread))),
+                    "storage {storage}: abandon must abort with Left::Reread when head changed before keeper check, got {result:?}"
+                );
+                let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+                assert!(
+                    !head.deleted(),
+                    "storage {storage}: abandon must leave head untouched when its version changed before keeper check"
+                );
+            }
+        });
+    }
+
+    // Bug 1 (board 18999): a folding directory adapter that folds multiple 2-entry backend pages
+    // into one short non-atomic listing must never cause `collector::abandon` to end a live
+    // staged head. At storage 9 the incoherent flag makes the legacy listing fail closed; at
+    // storage 10 `abandon` uses a single atomic GET on `ephemeral/<child>` with no listing at all,
+    // so live children stay live AND dead children still abandon cleanly even through a folding
+    // adapter.
+    #[test]
+    fn abandon_promotion_preserves_head_on_folded_short_directory_listing() {
+        struct FoldingDirBucket {
+            inner: Arc<Direct>,
+            page_size: usize,
+            handoff: std::sync::Mutex<Option<PagedHandoff>>,
+        }
+
+        impl Bucket for FoldingDirBucket {
+            async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+                self.inner.list(prefix).await
+            }
+            async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+                // Fold backend pages of `page_size` into a single short listing (like
+                // `ObjectBucket::as_directory()`), triggering a migration between pages.
+                let mut objects = Vec::new();
+                let mut prefixes = Vec::new();
+                let mut after = page.after.map(str::to_owned);
+                let mut pages = 0usize;
+                loop {
+                    let sub = self
+                        .inner
+                        .list_delimited(
+                            prefix,
+                            Page { after: after.as_deref(), max: self.page_size },
+                        )
+                        .await?;
+                    pages += 1;
+                    objects.extend(sub.objects);
+                    prefixes.extend(sub.prefixes);
+                    match sub.next {
+                        Some(cursor) => {
+                            let fire = self.handoff.lock().unwrap().take();
+                            if let Some(h) = fire {
+                                h.run(&self.inner).await;
+                            }
+                            after = Some(cursor);
+                        }
+                        None => break,
+                    }
+                }
+                Ok(Listing { objects, prefixes, next: None, incoherent: pages > 1 })
+            }
+            async fn get(&self, key: &str) -> Result<Object, Error> {
+                self.inner.get(key).await
+            }
+            async fn head(&self, key: &str) -> Result<Meta, Error> {
+                self.inner.head(key).await
+            }
+            async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+                self.inner.get_range(key, range).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                bytes: bytes::Bytes,
+                mode: PutMode,
+            ) -> Result<Version, Error> {
+                self.inner.put(key, bytes, mode).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), Error> {
+                self.inner.delete(key).await
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            async fn stopping(&self) {
+                self.inner.stopping().await
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
+            }
+        }
+
+        block_on(async {
+            for storage in [
+                layout::STORAGE_EPHEMERAL_KEEPER - 1,
+                layout::STORAGE_EPHEMERAL_KEEPER,
+            ] {
+                let ratchet = Arc::new(
+                    formats::Ratchet::from_gates(formats::Gates {
+                        storage,
+                        ..formats::Gates::current()
+                    })
+                    .unwrap(),
+                );
+                let sim = SimBucket::new().with_ratchet(ratchet);
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                let (_, origin) = image(&inner, parent, &[VERSION]).await;
+                lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+                let keys = lifecycle::PromoteKeys {
+                    owner: 99,
+                    kek: None,
+                    deks: Vec::new(),
+                    inherited: Vec::new(),
+                };
+                lifecycle::promote_ephemeral(
+                    &*inner,
+                    child,
+                    bucket_cell::cell::Kind::Disk,
+                    Some(origin),
+                    10,
+                    &keys,
+                )
+                .await
+                .unwrap();
+                // Add siblings so the origin listing folds >1 backend page of size 2.
+                lifecycle::refer_ephemeral(&*inner, origin, 41, test_cell(9)).await.unwrap();
+                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 41, 0).await.unwrap();
+
+                let folded = FoldingDirBucket {
+                    inner: Arc::clone(&inner),
+                    page_size: 2,
+                    handoff: std::sync::Mutex::new(Some(PagedHandoff::Migrate {
+                        origin,
+                        child,
+                        from_inc: 42,
+                        to_inc: 40,
+                    })),
+                };
+                bucket_cell::collector::collect_cell(&folded, child, 81).await.unwrap();
+                let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
+                assert!(
+                    !head.deleted(),
+                    "storage {storage}: folded short directory listing abandoned live staged head"
+                );
+            }
+        });
+    }
+
+    // Bug 1 (board 18999) on the real `Local` backend: a migration racing `readdir` -> `stat`
+    // (removing 42 and creating 40 between readdir and stat) must never abandon a live staged
+    // head — at storage 9 `Local` flags `incoherent` and fails closed; at storage 10 `abandon`
+    // reads `ephemeral/<child>` via atomic GET without listing the directory.
+    #[test]
+    fn abandon_promotion_preserves_head_on_local_readdir_stat_race() {
+        let _guard = fail::FailScenario::setup();
+        block_on(async {
+            for storage in [
+                layout::STORAGE_EPHEMERAL_KEEPER - 1,
+                layout::STORAGE_EPHEMERAL_KEEPER,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let url = format!("file://{}", dir.path().display());
+                let ratchet = Arc::new(
+                    formats::Ratchet::from_gates(formats::Gates {
+                        storage,
+                        ..formats::Gates::current()
+                    })
+                    .unwrap(),
+                );
+                let bucket = Arc::new(
+                    bucket_cell::object_bucket::ObjectBucket::from_url(&url)
+                        .unwrap()
+                        .with_ratchet(ratchet),
+                );
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                lifecycle::create(&*bucket, parent, 0).await.unwrap();
+                let writer = Writer::open(Arc::clone(&bucket), parent, 10, 1).await.unwrap();
+                let first = writer.chain().next_sequence();
+                let cuts = vec![NewVersion { id: VERSION, keep_last: None }];
+                let closed = SegmentBuilder::from(Commit {
+                    tag: 1,
+                    capacity: Some(1 << 40),
+                    extents: vec![(ExtentId::new(parent.id, first), vec![1; 4096])],
+                    ..Commit::default()
+                })
+                .close_with_versions(&mut writer.chain(), cuts);
+                let at = writer
+                    .add_segment(closed.frame_as(writer.keys().encrypting(), writer.framing()))
+                    .unwrap();
+                writer.upload(at).await.unwrap();
+                writer.acknowledge().await.unwrap();
+                writer.checkpoint().await.unwrap();
+                writer.state_now().await.unwrap();
+                let origin = Origin { parent, at, epoch: writer.epoch() };
+                lifecycle::refer_ephemeral(&*bucket, origin, 10, child).await.unwrap();
+                let keys = lifecycle::PromoteKeys {
+                    owner: 99,
+                    kek: None,
+                    deks: Vec::new(),
+                    inherited: Vec::new(),
+                };
+                lifecycle::promote_ephemeral(
+                    &*bucket,
+                    child,
+                    bucket_cell::cell::Kind::Disk,
+                    Some(origin),
+                    10,
+                    &keys,
+                )
+                .await
+                .unwrap();
+                lifecycle::refer_ephemeral(&*bucket, origin, 42, child).await.unwrap();
+                lifecycle::decommission(&*bucket, &BTreeSet::from([0]), 10, 100).await.unwrap();
+
+                let path_42 = dir.path().join(layout::ephemeral_reference(parent, origin.at, 42, child));
+                let path_40 = dir.path().join(layout::ephemeral_reference(parent, origin.at, 40, child));
+                let fired = std::sync::atomic::AtomicBool::new(false);
+                fail::cfg_callback("local::scan_before_stat", move || {
+                    if path_42.exists() && !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        std::fs::write(&path_40, b"").unwrap();
+                        std::fs::remove_file(&path_42).unwrap();
+                    }
+                })
+                .unwrap();
+                bucket_cell::collector::collect_cell(&*bucket, child, 81).await.unwrap();
+                fail::remove("local::scan_before_stat");
+
+                let head = bucket_cell::head::get(&*bucket, child).await.unwrap().unwrap();
+                assert!(
+                    !head.deleted(),
+                    "storage {storage}: Local readdir-then-stat race abandoned live staged head"
+                );
+            }
+        });
+    }
+
+    // Bug 2 (board 19000): 3 staged forks at one origin on a paged bucket with page size 2, host
+    // decommissioned, parent version dropped. Under storage 10 (`EphemeralKeeper`), `abandon`
+    // checks each child with a single GET on `ephemeral/<child>`, never listing sibling keys, so
+    // all 3 dead staged siblings abandon and the parent reclaims its dropped checkpoint.
+    #[test]
+    fn dead_staged_siblings_reclaim_on_small_pages() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let children = [test_cell(4), test_cell(5), test_cell(6)];
+            let (writer, origin) = image(&inner, parent, &[VERSION]).await;
+            let keys = lifecycle::PromoteKeys {
+                owner: 99,
+                kek: None,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+            };
+            for child in children {
+                lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+                lifecycle::promote_ephemeral(
+                    &*inner,
+                    child,
+                    bucket_cell::cell::Kind::Disk,
+                    Some(origin),
+                    10,
+                    &keys,
+                )
+                .await
+                .unwrap();
+            }
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+            writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+            let checkpoint = inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                        if segment == origin.at)
+                })
+                .unwrap();
+
+            let paged = PagedBucket::new(Arc::clone(&inner), 2, []);
+            for (i, child) in children.into_iter().enumerate() {
+                bucket_cell::collector::collect_cell(&paged, child, 81 + i as u64).await.unwrap();
+                let head = bucket_cell::head::get(&*inner, child).await.unwrap();
+                assert!(
+                    head.as_ref().is_none_or(|h| h.deleted()),
+                    "dead staged sibling {child:?} was not abandoned on page_size=2"
+                );
+                assert!(
+                    !inner.0.keys().contains(&layout::reference(parent, origin.at, child)),
+                    "dead staged sibling {child:?} left its clone reference"
+                );
+            }
+            bucket_cell::collector::collect_cell(&paged, parent, 90).await.unwrap();
+            assert!(
+                !inner.0.keys().contains(&checkpoint),
+                "parent checkpoint {checkpoint} stayed pinned after all 3 dead staged siblings abandoned"
+            );
+        });
+    }
+
+    // Option 2A GET bound: a parent's collector pass must perform:
+    // - 0 keeper GETs on an idle parent,
+    // - 0 keeper GETs on a named version with N live forks (even when tombstones exist),
+    // - at most N - 1 keeper GETs on a dropped version with N live forks after one closes.
+    #[test]
+    fn v42_collector_keeper_get_bounds_on_idle_named_and_dropped_origins() {
+        struct CountingKeeperGets {
+            inner: Arc<Direct>,
+            keeper_gets: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Bucket for CountingKeeperGets {
+            async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+                self.inner.list(prefix).await
+            }
+            async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+                self.inner.list_delimited(prefix, page).await
+            }
+            async fn get(&self, key: &str) -> Result<Object, Error> {
+                if matches!(layout::kind(key), layout::Kind::EphemeralKeeper { .. }) {
+                    self.keeper_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 self.inner.get(key).await
             }
             async fn head(&self, key: &str) -> Result<Meta, Error> {
@@ -1962,44 +2402,378 @@ mod handoff {
             let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
             let inner = Arc::new(Direct(sim));
             let parent = test_cell(1);
-            let child = test_cell(4);
-            let (_, origin) = image(&inner, parent, &[VERSION]).await;
-            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
-            let keys = lifecycle::PromoteKeys {
-                owner: 99,
-                kek: None,
-                deks: Vec::new(),
-                inherited: Vec::new(),
+            let (writer, origin) = image(&inner, parent, &[VERSION]).await;
+            // Create a decommissioned tombstone on an unrelated host so `has_decommissioned` is true.
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 999, 100).await.unwrap();
+
+            let counted = CountingKeeperGets {
+                inner: Arc::clone(&inner),
+                keeper_gets: std::sync::atomic::AtomicUsize::new(0),
             };
-            lifecycle::promote_ephemeral(
+            let decommissioned = Arc::new(BTreeSet::from([999u64]));
+            let gc = Collector::new().decommissioned(Some(Arc::clone(&decommissioned)));
+
+            // 1. Idle parent (no forks): 0 keeper GETs.
+            gc.collect_cell(&counted, parent, 81).await.unwrap();
+            assert_eq!(
+                counted.keeper_gets.swap(0, std::sync::atomic::Ordering::SeqCst),
+                0,
+                "idle parent must do 0 keeper GETs"
+            );
+
+            // 2. Named version with N = 4 live forks: 0 keeper GETs even when tombstones exist.
+            let children = [test_cell(10), test_cell(11), test_cell(12), test_cell(13)];
+            for child in children {
+                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            }
+            gc.collect_cell(&counted, parent, 82).await.unwrap();
+            assert_eq!(
+                counted.keeper_gets.swap(0, std::sync::atomic::Ordering::SeqCst),
+                0,
+                "parent with named version and N live forks must do 0 keeper GETs"
+            );
+
+            // 3. Drop the named version and close one fork (leaving N - 1 = 3): keeper GETs <= 3.
+            writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+            let ambiguous = std::sync::atomic::AtomicBool::new(false);
+            lifecycle::unrefer_ephemeral_sole_tracked(
                 &*inner,
-                child,
-                bucket_cell::cell::Kind::Disk,
-                Some(origin),
-                10,
-                &keys,
+                origin,
+                42,
+                children[0],
+                true,
+                false,
+                &ambiguous,
             )
             .await
             .unwrap();
-            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 0).await.unwrap();
+            gc.collect_cell(&counted, parent, 83).await.unwrap();
+            let dropped_gets = counted.keeper_gets.swap(0, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                dropped_gets <= children.len() - 1,
+                "dropped origin with N-1 live forks did {dropped_gets} keeper GETs, bound is {}",
+                children.len() - 1
+            );
+            assert_eq!(
+                dropped_gets,
+                children.len() - 1,
+                "expected exactly N-1 keeper GETs under dropped origin with tombstone present"
+            );
 
-            let wrapper = MutateHeadBeforeKeeperCheck {
-                inner: Arc::clone(&inner),
-                trigger_prefix: layout::origin(parent, origin.at),
-                origin,
-                child,
-                fired: std::sync::atomic::AtomicBool::new(false),
-            };
-            let result = bucket_cell::collector::collect_cell(&wrapper, child, 81).await;
-            assert!(
-                matches!(result, Err(bucket_cell::Error::Left(bucket_cell::Left::Reread))),
-                "abandon must abort with Left::Reread when head changed before keeper check, got {result:?}"
+            // 4. Without any decommissioned tombstone in the bucket, even a dropped origin does 0 GETs.
+            let gc_clean = Collector::new().decommissioned(Some(Arc::new(BTreeSet::new())));
+            gc_clean.collect_cell(&counted, parent, 84).await.unwrap();
+            assert_eq!(
+                counted.keeper_gets.swap(0, std::sync::atomic::Ordering::SeqCst),
+                0,
+                "dropped origin without any decommissioned tombstone must do 0 keeper GETs"
             );
-            let head = bucket_cell::head::get(&*inner, child).await.unwrap().unwrap();
-            assert!(
-                !head.deleted(),
-                "abandon must leave head untouched when its version changed before keeper check"
+        });
+    }
+
+    // Board 9968 late keeper PUT: an incarnation writes its index entry, gets decommissioned
+    // (deleting the index entry and writing the tombstone), and its delayed keeper PUT lands
+    // AFTER decommission finished. Because the index entry is already gone, only the Option 2A
+    // dropped-origin body-read backstop discovers and retires the dead keeper so the parent
+    // reclaims its dropped checkpoint.
+    #[test]
+    fn late_v42_keeper_put_after_decommission_reclaimed_on_dropped_origin() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (writer, origin) = image(&inner, parent, &[VERSION]).await;
+            let checkpoint = inner
+                .0
+                .keys()
+                .into_iter()
+                .find(|key| {
+                    matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. }
+                        if segment == origin.at)
+                })
+                .unwrap();
+
+            // 1. Decommission incarnation 42 before the late keeper PUT arrives (index entry
+            // already absent, tombstone written).
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42, 100).await.unwrap();
+
+            // 2. Late keeper PUT for dead incarnation 42 lands directly without an index entry.
+            let keeper_key = layout::ephemeral_keeper(parent, origin.at, child);
+            let keeper = layout::EphemeralKeeper::initial(
+                42,
+                layout::format_for_storage(inner.ratchet().storage()),
             );
+            let (_, bytes) = keeper.encode_for_storage(inner.ratchet().storage()).unwrap();
+            inner.put(&keeper_key, bytes::Bytes::from(bytes), PutMode::Create).await.unwrap();
+
+            // 3. Drop the parent version. Pass 1 discovers the dead incarnation via the dropped-
+            // origin body-read backstop and retires the keeper; Pass 2 reclaims the checkpoint.
+            writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+            bucket_cell::collector::collect_cell(&*inner, parent, 81).await.unwrap();
+            assert!(
+                !inner.0.keys().contains(&keeper_key),
+                "late v42 keeper {keeper_key} was not retired by dropped-origin backstop"
+            );
+            bucket_cell::collector::collect_cell(&*inner, parent, 82).await.unwrap();
+            assert!(
+                !inner.0.keys().contains(&checkpoint),
+                "parent checkpoint {checkpoint} stayed pinned after late v42 keeper retirement"
+            );
+        });
+    }
+
+    // Crash between CAS to `{}` (terminal Retired) and unconditional DELETE, plus a tombstone
+    // written after an index walk: a subsequent pass must clean up both without getting stuck.
+    #[test]
+    fn crash_between_cas_retired_and_delete_and_late_tombstone_cleaned_up() {
+        let _guard = fail::FailScenario::setup();
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (writer, origin) = image(&inner, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            let keeper_key = layout::ephemeral_keeper(parent, origin.at, child);
+            let idx_key = layout::ephemeral_index(42, parent, origin.at, child);
+
+            // Simulate crash right after CAS to `{}` and before DELETE of the keeper/index.
+            fail::cfg("ephemeral::keeper_retired_before_delete", "return").unwrap();
+            let err = lifecycle::unrefer_ephemeral(&*inner, origin, 42, child).await;
+            fail::remove("ephemeral::keeper_retired_before_delete");
+            assert!(err.is_err(), "failpoint should abort between CAS-to-{{}} and DELETE");
+
+            // Keeper now holds `{}` (retired) and index entry is still present.
+            let body = inner.get(&keeper_key).await.unwrap().bytes;
+            let parsed = layout::EphemeralKeeper::decode(&body).unwrap();
+            assert!(parsed.is_retired(), "keeper should be in terminal {{}} state after crash");
+            assert!(inner.0.keys().contains(&idx_key));
+
+            // A late tombstone for 42 arrives AFTER the crash; next collector pass walks the index,
+            // sees `{}` already retired, deletes the keeper and index, and next pass reclaims parent.
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42, 0).await.unwrap();
+            writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+            bucket_cell::collector::collect_cell(&*inner, parent, 81).await.unwrap();
+            assert!(
+                !inner.0.keys().contains(&keeper_key),
+                "terminal {{}} keeper {keeper_key} was not deleted on recovery pass"
+            );
+            assert!(
+                !inner.0.keys().contains(&idx_key),
+                "index entry {idx_key} was not deleted on recovery pass"
+            );
+            bucket_cell::collector::collect_cell(&*inner, parent, 82).await.unwrap();
+            let checkpoints: Vec<_> = inner
+                .0
+                .keys()
+                .into_iter()
+                .filter(|k| matches!(layout::kind(k), layout::Kind::Checkpoint { segment, .. } if segment == origin.at))
+                .collect();
+            assert!(checkpoints.is_empty(), "parent checkpoints left behind: {checkpoints:?}");
+        });
+    }
+
+    // Single-cell `Collector::collect_cell` must reach the decommissioned ephemeral index walk
+    // directly through its own entry point (without relying on a sweep caller).
+    #[test]
+    fn single_cell_collect_reaches_index_walk_directly() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (_, origin) = image(&inner, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            // `most = 0` writes the tombstone without retiring the index entry or keeper.
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42, 0).await.unwrap();
+            let keeper_key = layout::ephemeral_keeper(parent, origin.at, child);
+            let idx_key = layout::ephemeral_index(42, parent, origin.at, child);
+            assert!(inner.0.keys().contains(&keeper_key));
+            assert!(inner.0.keys().contains(&idx_key));
+
+            // Calling `Collector::collect_cell` directly (no Sweep) must retire both.
+            Collector::new().collect_cell(&*inner, parent, 81).await.unwrap();
+            assert!(!inner.0.keys().contains(&keeper_key), "collect_cell did not retire v42 keeper");
+            assert!(!inner.0.keys().contains(&idx_key), "collect_cell did not retire index entry");
+        });
+    }
+
+    // In-flight migration across a storage 9 -> 10 ratchet with a target crash in between:
+    // source starts at storage 9 (legacy `ephemeral.<inc>.<child>`), bucket ratchets to 10,
+    // `ensure_ephemeral_keeper` upgrades to v42 `ephemeral/<child>` and deletes legacy key,
+    // target joins, target crashes and is decommissioned -> source stays live -> source closes ->
+    // parent reclaims completely.
+    #[test]
+    fn in_flight_migration_across_ratchet_with_crash_recovers_cleanly() {
+        block_on(async {
+            let ratchet = Arc::new(
+                formats::Ratchet::from_gates(formats::Gates {
+                    storage: layout::STORAGE_EPHEMERAL_KEEPER - 1,
+                    ..formats::Gates::current()
+                })
+                .unwrap(),
+            );
+            let sim = SimBucket::new().with_ratchet(Arc::clone(&ratchet));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (writer, origin) = image(&inner, parent, &[VERSION]).await;
+
+            // 1. Fork begins at storage 9 (writes legacy key).
+            lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            let legacy_key = layout::ephemeral_reference(parent, origin.at, 42, child);
+            let v42_key = layout::ephemeral_keeper(parent, origin.at, child);
+            assert!(inner.0.keys().contains(&legacy_key));
+            assert!(!inner.0.keys().contains(&v42_key));
+
+            // 2. Bucket ratchets to storage 10 mid-life before migration begins.
+            ratchet.advance(formats::Gates::current()).unwrap();
+
+            // 3. Source ensures v42 keeper (removing redundant legacy key) and target 50 joins.
+            let created = lifecycle::ensure_ephemeral_keeper(&*inner, origin, 42, child)
+                .await
+                .unwrap();
+            assert!(created.is_some());
+            assert!(inner.0.keys().contains(&v42_key));
+            assert!(!inner.0.keys().contains(&legacy_key));
+            let joined = lifecycle::join_ephemeral_reference(&*inner, origin, 50, child)
+                .await
+                .unwrap();
+            assert!(joined.is_some());
+
+            // 4. Target 50 crashes and is decommissioned while source 42 stays live.
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 50, 100).await.unwrap();
+            assert!(
+                lifecycle::has_ephemeral_reference(&*inner, origin, child).await.unwrap(),
+                "source 42 must still hold keeper after target 50 crashed"
+            );
+            let body = inner.get(&v42_key).await.unwrap().bytes;
+            let keeper = layout::EphemeralKeeper::decode(&body).unwrap();
+            assert_eq!(keeper.incarnations, BTreeSet::from([42]));
+
+            // 5. Source 42 closes cleanly via CAS; parent drops version and reclaims.
+            lifecycle::unrefer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+            assert!(!inner.0.keys().contains(&v42_key));
+            writer.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+            bucket_cell::collector::collect_cell(&*inner, parent, 81).await.unwrap();
+            let checkpoints: Vec<_> = inner
+                .0
+                .keys()
+                .into_iter()
+                .filter(|k| matches!(layout::kind(k), layout::Kind::Checkpoint { segment, .. } if segment == origin.at))
+                .collect();
+            assert!(checkpoints.is_empty(), "parent checkpoints left behind: {checkpoints:?}");
+        });
+    }
+
+    // Both CAS orderings for concurrent `join_ephemeral_reference` vs `decommission`:
+    // (a) join wins first -> decommission retries CAS and removes only the dead source, keeping
+    //     the target live;
+    // (b) decommission wins first (transitioning to `{}` and deleting) -> join sees Retired /
+    //     NotFound and fails closed with `Error::Deleted` rather than resurrecting the keeper.
+    #[test]
+    fn concurrent_join_and_decommission_both_cas_orderings() {
+        block_on(async {
+            // (a) Join wins before decommission retires source.
+            {
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                let (_, origin) = image(&inner, parent, &[VERSION]).await;
+                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+                lifecycle::join_ephemeral_reference(&*inner, origin, 50, child).await.unwrap();
+                lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42, 100).await.unwrap();
+                let key = layout::ephemeral_keeper(parent, origin.at, child);
+                let body = inner.get(&key).await.unwrap().bytes;
+                let keeper = layout::EphemeralKeeper::decode(&body).unwrap();
+                assert_eq!(keeper.incarnations, BTreeSet::from([50]));
+            }
+
+            // (b) Decommission wins first (leaving `{}` or deleting) -> join returns Error::Deleted.
+            {
+                let _guard = fail::FailScenario::setup();
+                let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+                let inner = Arc::new(Direct(sim));
+                let parent = test_cell(1);
+                let child = test_cell(4);
+                let (_, origin) = image(&inner, parent, &[VERSION]).await;
+                lifecycle::refer_ephemeral(&*inner, origin, 42, child).await.unwrap();
+
+                // First check join against terminal `{}` still on disk.
+                fail::cfg("ephemeral::keeper_retired_before_delete", "return").unwrap();
+                let dead = BTreeSet::from([42u64]);
+                let _ = lifecycle::retire_ephemeral_keeper_incarnations(
+                    &*inner,
+                    parent,
+                    origin.at,
+                    child,
+                    &dead,
+                    None,
+                    None,
+                )
+                .await;
+                fail::remove("ephemeral::keeper_retired_before_delete");
+                let err = lifecycle::join_ephemeral_reference(&*inner, origin, 50, child).await;
+                assert!(
+                    matches!(err, Err(bucket_cell::Error::Deleted)),
+                    "join against terminal {{}} keeper must return Error::Deleted, got {err:?}"
+                );
+
+                // Now delete the terminal keeper and check join against NotFound.
+                inner.delete(&layout::ephemeral_keeper(parent, origin.at, child)).await.unwrap();
+                let err = lifecycle::join_ephemeral_reference(&*inner, origin, 50, child).await;
+                assert!(
+                    matches!(err, Err(bucket_cell::Error::Deleted)),
+                    "join against deleted keeper must return Error::Deleted, got {err:?}"
+                );
+            }
+        });
+    }
+
+    // Returning migration A -> B -> A must strictly advance `swaps` and produce distinct object
+    // versions so ABA cannot fool a stale conditional write.
+    #[test]
+    fn returning_migration_a_to_b_to_a_distinct_swaps() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            let (_, origin) = image(&inner, parent, &[VERSION]).await;
+            let key = layout::ephemeral_keeper(parent, origin.at, child);
+
+            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            let v0 = inner.get(&key).await.unwrap();
+            let k0 = layout::EphemeralKeeper::decode(&v0.bytes).unwrap();
+            assert_eq!(k0.swaps, 0);
+            assert_eq!(k0.incarnations, BTreeSet::from([10]));
+
+            lifecycle::join_ephemeral_reference(&*inner, origin, 20, child).await.unwrap();
+            let k1 = layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
+            assert_eq!(k1.swaps, 1);
+            assert_eq!(k1.incarnations, BTreeSet::from([10, 20]));
+
+            lifecycle::unrefer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            let k2 = layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
+            assert_eq!(k2.swaps, 2);
+            assert_eq!(k2.incarnations, BTreeSet::from([20]));
+
+            lifecycle::join_ephemeral_reference(&*inner, origin, 10, child).await.unwrap();
+            let k3 = layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
+            assert_eq!(k3.swaps, 3);
+            assert_eq!(k3.incarnations, BTreeSet::from([10, 20]));
+
+            lifecycle::unrefer_ephemeral(&*inner, origin, 20, child).await.unwrap();
+            let v4 = inner.get(&key).await.unwrap();
+            let k4 = layout::EphemeralKeeper::decode(&v4.bytes).unwrap();
+            assert_eq!(k4.swaps, 4);
+            assert_eq!(k4.incarnations, BTreeSet::from([10]));
+            assert_ne!(v4.meta.version, v0.meta.version, "A -> B -> A must have a new version");
+
+            lifecycle::unrefer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            assert!(!inner.0.keys().contains(&key));
         });
     }
 }

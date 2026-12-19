@@ -868,6 +868,86 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
     );
 }
 
+/// Verifies that an unmigrated ephemeral fork's whole lifecycle (fork, open, local write/commit,
+/// close, delete) asks the exact same number of bucket requests and round trips under storage v10
+/// (per-child v42 `EphemeralKeeper` with sole-owner plain `DELETE`) as under storage v9 (legacy
+/// `ephemeral.<inc>.<child>`), with 0 GETs and 0 PUTs on delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_at_v9_and_v10() {
+    use std::collections::BTreeMap;
+
+    let measure = async |storage: u32| {
+        let (objects, mut run) = recorded(memory(), 64, Duration::from_millis(5));
+        let made = Made::gated(64, &objects, &mut run, Some(storage)).await;
+        let bucket = gated(&objects, Some(storage));
+        host(&bucket).await;
+        crate::ephemeral_host::open(&made.dir.path().join("ephemeral")).await.unwrap();
+        let at = |name: &str| made.at(name);
+        run.late(true);
+        let taken = made.copied(&bucket, "copy").await;
+
+        let count_verbs = |events: &[Event]| -> BTreeMap<&'static str, usize> {
+            let mut counts = BTreeMap::new();
+            for ev in events {
+                *counts.entry(ev.kind).or_default() += 1;
+            }
+            counts
+        };
+
+        let (_, fork_asked, fork_events) =
+            run.asked(async || taken.fork_ephemeral(at("eph"), DEFAULT_TENANT).await.unwrap()).await;
+        taken.close().await;
+        let (_, open_asked, open_events) = run
+            .asked(async || {
+                let eph = open(&at("eph")).await;
+                if let Some(predicted) = eph.predicted() {
+                    predicted.await.unwrap();
+                }
+                write_and_commit(&eph).await;
+                eph.close().await;
+            })
+            .await;
+        let (_, del_asked, del_events) = run
+            .asked(async || host_cell::delete(&at("eph"), Some(&bucket), || Ok(1)).await.unwrap())
+            .await;
+
+        let fork_verbs = count_verbs(&fork_events);
+        let open_verbs = count_verbs(&open_events);
+        let del_verbs = count_verbs(&del_events);
+        println!(
+            "EPHEMERAL_COSTS storage={storage} fork={:?} ({fork_verbs:?}) open={:?} ({open_verbs:?}) delete={:?} ({del_verbs:?})",
+            fork_asked.cost(),
+            open_asked.cost(),
+            del_asked.cost(),
+        );
+        (
+            fork_asked.cost(),
+            fork_verbs,
+            open_asked.cost(),
+            open_verbs,
+            del_asked.cost(),
+            del_verbs,
+        )
+    };
+
+    let v9 = measure(bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL).await;
+    let v10 = measure(bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER).await;
+
+    assert_eq!(v10.0, v9.0, "fork cost must match between storage v9 and v10");
+    assert_eq!(v10.1, v9.1, "fork request verbs must match between storage v9 and v10");
+    assert_eq!(v10.2, v9.2, "open/write/close cost must match between storage v9 and v10");
+    assert_eq!(v10.3, v9.3, "open/write/close request verbs must match between storage v9 and v10");
+    assert_eq!(v10.4, v9.4, "delete cost must match between storage v9 and v10");
+    assert_eq!(v10.5, v9.5, "delete request verbs must match between storage v9 and v10");
+    assert_eq!(v10.5.get("get").copied().unwrap_or(0), 0, "sole-owner delete must issue 0 GETs");
+    assert_eq!(v10.5.get("put").copied().unwrap_or(0), 0, "sole-owner delete must issue 0 PUTs");
+    assert_eq!(
+        v10.5.get("delete").copied().unwrap_or(0),
+        2,
+        "sole-owner delete must issue exactly 2 DELETEs (keeper + index)"
+    );
+}
+
 /// TASK-449's review: a host's fork remembers the clone's cell as it held it, which the clone's
 /// first open here starts its holding from, a read less. Another host placed later, its token
 /// higher, holding the cell meanwhile (for another of its cells, the clone's head not taken),

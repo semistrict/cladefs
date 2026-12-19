@@ -1,0 +1,18 @@
+# Mutant (TLA+ casRetiredBeforeDelete): in `retire_ephemeral_keeper_incarnations`, when removing
+# `dead` empties the incarnation set, issue unconditional `DELETE` directly without conditionally
+# transitioning to terminal `{}` via `PutMode::Update` first, allowing a concurrent `join` between
+# the `GET` and the `DELETE` to be silently erased.
+# Killer: handoff::concurrent_join_and_decommission_both_cas_orderings
+--- a/crates/bucket_cell/src/lifecycle.rs
++++ b/crates/bucket_cell/src/lifecycle.rs
+@@ -446,6 +446,10 @@
+         let Some(next) = keeper.without(dead)? else {
+             return Ok(KeeperRetired::Unchanged);
+         };
++        if next.is_retired() {
++            delete_keeper(ambiguous).await?;
++            return Ok(KeeperRetired::Deleted);
++        }
+         let storage = bucket.storage_for(parent).await?;
+         let (_, bytes) = next.encode_for_storage(storage)?;
+         match bucket::update(bucket, &key, bytes, &version).await? {

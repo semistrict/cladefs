@@ -3840,22 +3840,43 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
         .map(|(sequence, _)| sequence)
         .collect();
     // Verify the final target's bucket reference is present in the bucket (review 506 #3197).
-    let expected_ref_suffix = format!(
+    let expected_legacy_suffix = format!(
         "ephemeral.{}.{}.{}",
         base32_id::Padded(target_incarnation),
         base32_id::Padded(0),
         base32_id::Padded(child),
     );
-    let has_target_ref = futures::TryStreamExt::try_collect::<Vec<_>>(
+    let expected_v42_suffix =
+        format!("ephemeral/{}.{}", base32_id::Padded(0), base32_id::Padded(child));
+    let listed = futures::TryStreamExt::try_collect::<Vec<_>>(
         object_store::ObjectStore::list(&*objects, None),
     )
     .await
-    .unwrap()
-    .into_iter()
-    .any(|meta| meta.location.to_string().ends_with(&expected_ref_suffix));
+    .unwrap();
+    let mut has_target_ref = listed
+        .iter()
+        .any(|meta| meta.location.to_string().ends_with(&expected_legacy_suffix));
+    if !has_target_ref {
+        for meta in &listed {
+            if meta.location.to_string().ends_with(&expected_v42_suffix) {
+                let bytes = object_store::ObjectStoreExt::get(&*objects, &meta.location)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                let keeper = bucket_cell::layout::EphemeralKeeper::decode(&bytes).unwrap();
+                if keeper.incarnations.contains(&target_incarnation) {
+                    has_target_ref = true;
+                    break;
+                }
+            }
+        }
+    }
     if !has_target_ref {
         return Err(format!(
-            "final host {} is missing bucket reference ending in {expected_ref_suffix}",
+            "final host {} (incarnation {target_incarnation}) is missing bucket reference ending in \
+             {expected_v42_suffix} or {expected_legacy_suffix}",
             host + 1
         ));
     }
@@ -3913,6 +3934,7 @@ async fn lost_history_with_standing_references() {
     for key in [
         layout::reader_pin(parent, 1, 11),
         layout::ephemeral_reference(parent, 1, 12, child),
+        layout::ephemeral_keeper(parent, 1, child),
         layout::hold(parent, 1, 2, 13),
         layout::legacy_hold(parent, 1, 2),
         format!("{}future", layout::origin(parent, 1)),
@@ -3925,6 +3947,229 @@ async fn lost_history_with_standing_references() {
     }
     collector::collect_cell(&own, parent, 3).await.unwrap();
     assert!(bucket::head(&own, &segment).await.unwrap().is_none());
+}
+
+/// Exercises the v42 set-valued per-child ephemeral keeper end to end in madsim:
+/// 1. Fork an ephemeral cell on a `storage = 9` bucket (legacy `ephemeral.<inc>.<child>` key).
+/// 2. Live-ratchet the bucket `9 -> 10` (`STORAGE_EPHEMERAL_KEEPER`) while the cell is live.
+/// 3. Begin a migration to host 2 (`ensure_ephemeral_keeper` upgrades to v42 `ephemeral/<child>`
+///    and removes the legacy key; host 2 joins via conditional write), kill host 2 mid-migration,
+///    and decommission host 2's incarnation — host 1 stays in the keeper set and keeps serving.
+/// 4. Abort the stalled migration on host 1, migrate cleanly to host 3 while racing a
+///    decommission of host 1 against host 3's hand-over, verify all written and inherited blocks
+///    on host 3, then delete the ephemeral cell and verify full parent reclamation.
+#[madsim::test]
+async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::{collector, layout, lifecycle};
+    use cladefs::cladefsd::control::proto::{
+        AbortEphemeralMigrationRequest, DeleteCellRequest, HandOverEphemeralCellRequest,
+    };
+
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    format_at_storage(&bucket, layout::STORAGE_EPHEMERAL_KEEPER - 1).await;
+
+    let (nodes, _roots) = hosts_keeping(3, &bucket, Kept::ephemeral(3));
+    let _ended = Ended(nodes.iter().map(|n| n.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let mgr = manager();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+
+    // 1. Fork ephemeral cell at storage = 9 (legacy key) and write a local block.
+    let (parent, child) = fork_ephemeral(&node(0), &mgr).await.unwrap();
+    let parent_id = cladefs::CellId { tenant: 0, id: parent };
+    let child_id = cladefs::CellId { tenant: 0, id: child };
+    let inc1 = cladefs::ephemeral_host::host_on(daemon_on(nodes[0].id()).unwrap().host())
+        .unwrap()
+        .incarnation();
+    let inc2 = cladefs::ephemeral_host::host_on(daemon_on(nodes[1].id()).unwrap().host())
+        .unwrap()
+        .incarnation();
+    let inc3 = cladefs::ephemeral_host::host_on(daemon_on(nodes[2].id()).unwrap().host())
+        .unwrap()
+        .incarnation();
+
+    let keys_v9: Vec<String> = bucket
+        .list(&layout::references(parent_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.key)
+        .collect();
+    let origin_at = keys_v9
+        .iter()
+        .find_map(|k| match layout::kind(k) {
+            layout::Kind::Ephemeral { parent: p, at, child: c, .. }
+                if p == parent_id && c == child_id =>
+            {
+                Some(at)
+            }
+            _ => None,
+        })
+        .expect("storage 9 fork must write legacy ephemeral.<inc>.<child> key");
+    let legacy_key = layout::ephemeral_reference(parent_id, origin_at, inc1, child_id);
+    let v42_key = layout::ephemeral_keeper(parent_id, origin_at, child_id);
+    assert!(keys_v9.contains(&legacy_key));
+    assert!(!keys_v9.contains(&v42_key));
+
+    let block1 = block_of(7, 1);
+    node(0)
+        .spawn({
+            let block1 = block1.clone();
+            async move {
+                let guest = guest().await;
+                guest.open_cell(child_id).await.unwrap();
+                guest.write(cladefs::ExtentId { cell: child, sequence: 1 }, 0, &block1).await.unwrap();
+                guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+                guest.close();
+            }
+        })
+        .await
+        .unwrap();
+
+    // 2. Ratchet the bucket 9 -> 10 mid-life.
+    ratchet_live(&bucket, layout::STORAGE_EPHEMERAL_KEEPER).await;
+
+    // 3. Migrate host 1 -> host 2; verify upgrade to v42 keeper containing {inc1, inc2} and
+    // removal of legacy key; then crash host 2 and decommission inc2.
+    mgr.spawn(migrating(1, 2, child)).await.unwrap().unwrap();
+    let obj = bucket.get(&v42_key).await.expect("migration after ratchet must write v42 keeper");
+    let keeper = layout::EphemeralKeeper::decode(&obj.bytes).unwrap();
+    assert_eq!(keeper.incarnations, [inc1, inc2].into_iter().collect());
+    assert!(
+        bucket.head(&legacy_key).await.is_err(),
+        "upgrade to v42 keeper must remove redundant legacy key {legacy_key}"
+    );
+
+    kill_down(nodes[1].id()).await;
+    let eph_buckets = [layout::ephemeral_bucket(parent_id)].into_iter().collect();
+    lifecycle::decommission(&*bucket, &eph_buckets, inc2, 100).await.unwrap();
+    let after_kill = layout::EphemeralKeeper::decode(&bucket.get(&v42_key).await.unwrap().bytes)
+        .unwrap();
+    assert_eq!(
+        after_kill.incarnations,
+        [inc1].into_iter().collect(),
+        "decommissioning crashed target must keep live source incarnation {inc1}"
+    );
+
+    // Abort the stalled migration on host 1 and verify host 1 still serves and accepts writes.
+    mgr.spawn(async move {
+        calling(1, || async move {
+            connect(1)
+                .await
+                .abort_ephemeral_migration(AbortEphemeralMigrationRequest {
+                    tenant: 0,
+                    cell: child,
+                })
+                .await
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    let block2 = block_of(8, 2);
+    node(0)
+        .spawn({
+            let block1 = block1.clone();
+            let block2 = block2.clone();
+            async move {
+                let guest = guest().await;
+                guest.open_cell(child_id).await.unwrap();
+                let buf = guest
+                    .read(cladefs::ExtentId { cell: child, sequence: 1 }, 0, block1.len() as u64)
+                    .await
+                    .unwrap();
+                assert_eq!(buf, block1);
+                guest.write(cladefs::ExtentId { cell: child, sequence: 2 }, 0, &block2).await.unwrap();
+                guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+                guest.close();
+            }
+        })
+        .await
+        .unwrap();
+
+    // 4. Migrate host 1 -> host 3, hand over while racing decommission of inc1, verify host 3.
+    mgr.spawn(migrating(1, 3, child)).await.unwrap().unwrap();
+    let (handover, decomm) = futures::future::join(
+        mgr.spawn(async move {
+            calling(1, || async move {
+                connect(1)
+                    .await
+                    .hand_over_ephemeral_cell(HandOverEphemeralCellRequest {
+                        tenant: 0,
+                        cell: child,
+                    })
+                    .await
+            })
+            .await
+        }),
+        lifecycle::decommission(&*bucket, &eph_buckets, inc1, 100),
+    )
+    .await;
+    handover.unwrap().unwrap();
+    decomm.unwrap();
+
+    let after_move = layout::EphemeralKeeper::decode(&bucket.get(&v42_key).await.unwrap().bytes)
+        .unwrap();
+    assert_eq!(
+        after_move.incarnations,
+        [inc3].into_iter().collect(),
+        "hand-over racing source decommission must leave only target {inc3}"
+    );
+    node(2)
+        .spawn({
+            let block1 = block1.clone();
+            let block2 = block2.clone();
+            async move {
+                let guest = guest().await;
+                guest.open_cell(child_id).await.unwrap();
+                let b1 = guest
+                    .read(cladefs::ExtentId { cell: child, sequence: 1 }, 0, block1.len() as u64)
+                    .await
+                    .unwrap();
+                assert_eq!(b1, block1);
+                let b2 = guest
+                    .read(cladefs::ExtentId { cell: child, sequence: 2 }, 0, block2.len() as u64)
+                    .await
+                    .unwrap();
+                assert_eq!(b2, block2);
+                let inherited = guest
+                    .read(cladefs::ExtentId { cell: parent, sequence: 1 }, 0, block1.len() as u64)
+                    .await
+                    .unwrap();
+                assert_eq!(inherited, block_of(99, 1));
+                guest.close();
+            }
+        })
+        .await
+        .unwrap();
+
+    // 5. Delete ephemeral cell on host 3, delete parent, collect, and verify clean retirement.
+    mgr.spawn(async move {
+        calling(3, || async move {
+            connect(3).await.delete_cell(DeleteCellRequest { tenant: 0, cell: child }).await
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(
+        bucket.head(&v42_key).await.is_err(),
+        "deleting migrated ephemeral cell must retire v42 keeper {v42_key}"
+    );
+    lifecycle::delete(&*bucket, parent_id, 99, 10).await.unwrap();
+    collector::collect_cell(&*bucket, parent_id, 500).await.unwrap();
+    let remaining: Vec<_> = bucket
+        .list(&layout::references(parent_id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.key)
+        .collect();
+    assert!(remaining.is_empty(), "expected clean parent references, left: {remaining:?}");
 }
 
 /// Board 17174: torn mid-syscall local disk crashes injected directly inside `host_fs::aio`
