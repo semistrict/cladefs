@@ -442,6 +442,10 @@ impl Vm {
         read_only: bool,
     ) -> Result<Result<u64, Errno>, String> {
         bucket_cell::buggify::probe("fdisk_attach");
+        #[cfg(target_os = "linux")]
+        if matches!(self.filling, Filling::Closed) {
+            return Ok(Err(Errno::EIO));
+        }
         if matches!(self.filling, Filling::Eager) {
             return Ok(Err(Errno::ENOTSUP));
         }
@@ -1235,10 +1239,8 @@ impl Vm {
             if gone {
                 // Close `userfaultfd` before waiting on the copy worker so any `process_vm_readv`
                 // blocked inside `handle_userfault` on the dead peer's `mm` unblocks immediately
-                // with EFAULT instead of deadlocking (review 1511 #6407, cf.
-                // `discard_active_reclaim_on_dead_peer`).
-                drop(std::mem::replace(&mut self.filling, Filling::Eager));
-                self.pending_faults.clear();
+                // with EFAULT instead of deadlocking (review 1511 #6407, review 1513 #6419).
+                self.close_uffd_on_dead_peer();
             } else {
                 while let Some(fault) = self.pending_faults.pop_front() {
                     self.fault_sync(fault)?;
@@ -1285,8 +1287,7 @@ impl Vm {
         };
         wait_for_flush_with(&shared, pred, |bell| {
             if self.gone.load(Ordering::Acquire) {
-                drop(std::mem::replace(&mut self.filling, Filling::Eager));
-                self.pending_faults.clear();
+                self.close_uffd_on_dead_peer();
                 bell.wait(100).map_err(|err| format!("waiting for disk drain: {err}"))?;
                 return Ok(());
             }

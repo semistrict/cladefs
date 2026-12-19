@@ -1917,6 +1917,19 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
     let path = root.join("1").join("store");
     let mut vm = HandVm::open(&socket, &path);
     let extent = vm.write_an_extent(BLOCK as u64);
+    let daemon = crate::Daemon::process();
+    // Create a snapshot version so we can pipeline a `FORK_DROP` behind the blocked reads and
+    // verify end-to-end that it still runs after `peer_gone` instead of leaking the version
+    // (review 1511 #6408, review 1513 #6420).
+    let (fork_msg, _) = vm.call_flagged(FORK, FORK_QUIESCENT, &(), &[], false);
+    let version = crate::codec::Forked::decode(&fork_msg.header).unwrap().version;
+    assert!(
+        control(crate::cells::versions(daemon, path.clone()))
+            .unwrap()
+            .iter()
+            .any(|v| v.id == version),
+        "created version {version} should be listed before FORK_DROP"
+    );
 
     // Block all `WORKERS` (8) worker slots inside `cladefsd::read` so the remaining 24 pipelined
     // `READ` requests queue in `Connection::requests.waiting`, plus one trailing `WRITE` + `COMMIT`
@@ -1971,10 +1984,14 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
     let commit_hdr = Header::new(COMMIT, vm.next);
     vm.next += 1;
     vm.sender.send(commit_hdr, &[], &[]).unwrap();
+    let drop_hdr =
+        Header::new(FORK, vm.next).with_flags(FORK_DROP).with_body(&DropVersionBody { version });
+    vm.next += 1;
+    vm.sender.send(drop_hdr, &[], &[]).unwrap();
 
     // Wait until all 8 workers are parked inside `cladefsd::read` and all remaining pipelined
-    // requests (24 reads + WRITE + COMMIT) are queued in `requests.waiting`, then kill the VM.
-    let daemon = crate::Daemon::process();
+    // requests (24 reads + WRITE + COMMIT + FORK_DROP) are queued in `requests.waiting`, then
+    // kill the VM.
     let key = crate::cells::cell_dir_key(&path);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while entered.load(Ordering::Acquire) < INITIAL_BLOCKED
@@ -1982,7 +1999,7 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
             .table
             .writer(&key)
             .and_then(|w| w.connection())
-            .is_none_or(|c| c.waiting_len() < EXTRA_QUEUED_READS + 2)
+            .is_none_or(|c| c.waiting_len() < EXTRA_QUEUED_READS + 3)
     {
         assert!(std::time::Instant::now() < deadline, "workers/backlog never reached target state");
         std::thread::sleep(Duration::from_millis(5));
@@ -2019,14 +2036,14 @@ fn dead_vm_drops_queued_reads_before_sync_and_stat() {
         total_reads.saturating_sub(INITIAL_BLOCKED)
     );
 
-    // Confirm `FORK_DROP` is classified as mutating (not leaked on peer exit) while
-    // `FORK_QUIESCENT` is not (review 1511 #6408).
-    assert!(crate::codec::Request::header_might_mutate(
-        &Header::new(FORK, 1).with_flags(FORK_DROP)
-    ));
-    assert!(!crate::codec::Request::header_might_mutate(
-        &Header::new(FORK, 1).with_flags(FORK_QUIESCENT),
-    ));
+    // Confirm the pipelined FORK_DROP ran after `peer_gone` and dropped the version.
+    assert!(
+        control(crate::cells::versions(daemon, path.clone()))
+            .unwrap()
+            .iter()
+            .all(|v| v.id != version),
+        "pipelined FORK_DROP leaked version {version} after VM exit"
+    );
 
     // Confirm the pipelined WRITE + COMMIT still survived teardown and a fresh VM can reopen it.
     let reopened =

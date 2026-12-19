@@ -1011,6 +1011,13 @@ enum Filling {
     /// private pages read here at a persist.
     #[cfg(target_os = "linux")]
     Faults(Box<dyn Userfaultfd>),
+    /// A `Faults` VM whose userfaultfd was closed early after `self.gone` was observed so any
+    /// worker thread blocked in `process_vm_readv` -> `handle_userfault` unblocks immediately
+    /// instead of deadlocking (review 1511 #6407, review 1513 #6419). Kept distinct from
+    /// [`Filling::Eager`] so subsequent `uffd()` calls fail cleanly with `EPIPE` rather than
+    /// panicking in `unreachable!`, and eager-only paths never misclassify a dead lazy VM.
+    #[cfg(target_os = "linux")]
+    Closed,
     /// A VM process with no userfaultfd (libmachine-firecracker's, on macOS): every region listed
     /// resolved before it may start, so that nothing faults; its private pages read by it, and
     /// sent with its persist.
@@ -2929,6 +2936,11 @@ impl Vm {
                         Next::Also => self.bell.answer(),
                         Next::Nothing => {}
                     }
+                }
+                #[cfg(target_os = "linux")]
+                Filling::Closed => {
+                    let wait_ms = (left.as_millis().min(50) as i32).max(1);
+                    self.bell.wait(wait_ms).map_err(|err| format!("its bell: {err}"))?;
                 }
                 Filling::Eager => {
                     let wait_ms = (left.as_millis().min(50) as i32).max(1);
