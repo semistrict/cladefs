@@ -1012,7 +1012,7 @@ mod full_ops {
                     incarnation,
                     child,
                     Some(held),
-                    false,
+                    true,
                     &std::sync::atomic::AtomicBool::new(false),
                 )
                 .await?;

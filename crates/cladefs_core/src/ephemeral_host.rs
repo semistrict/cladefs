@@ -882,14 +882,19 @@ impl Host {
             .await
             .map_err(bucket_cell::Error::from)?;
         } else {
-            let delete_legacy = cached.is_none();
+            // Board 19119: always delete any legacy `ephemeral.<inc>.<child>` key on the migrated
+            // path, even when `cached.is_some()`: a target that Prepared at storage 9 (writing a
+            // legacy key) and joined the v42 keeper at HandOver after a live ratchet holds both,
+            // and leaving the legacy key behind after deleting the index entry would pin the
+            // parent's version until decommission. Costs one DELETE on the rare migrated path and
+            // zero requests on the unmigrated sole-owner hot path.
             bucket_cell::lifecycle::unrefer_ephemeral_with_hint_tracked(
                 &*bucket,
                 origin,
                 self.incarnation,
                 child,
                 cached,
-                delete_legacy,
+                true,
                 ambiguous,
             )
             .await?;

@@ -4152,6 +4152,11 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
         .unwrap();
 
     // 5. Delete ephemeral cell on host 3, delete parent, collect, and verify clean retirement.
+    // Board 19119: seed a pre-ratchet legacy key for `inc3` (modeling a target that Prepared at
+    // storage 9 before the live ratchet and joined the v42 keeper at HandOver after it) to verify
+    // migrated retirement deletes BOTH the cached v42 keeper and any legacy key for `inc3`.
+    let legacy_inc3_key = layout::ephemeral_reference(parent_id, at, inc3, child_id);
+    bucket_cell::bucket::create(&*bucket, &legacy_inc3_key, Vec::new()).await.unwrap();
     mgr.spawn(async move {
         calling(3, || async move {
             connect(3).await.delete_cell(DeleteCellRequest { tenant: 0, cell: child }).await
@@ -4164,6 +4169,10 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
     assert!(
         bucket.head(&v42_key).await.is_err(),
         "deleting migrated ephemeral cell must retire v42 keeper {v42_key}"
+    );
+    assert!(
+        bucket.head(&legacy_inc3_key).await.is_err(),
+        "deleting migrated ephemeral cell with cached v42 keeper must also delete legacy key {legacy_inc3_key}"
     );
     lifecycle::delete(&*bucket, parent_id, 99, 10).await.unwrap();
     collector::collect_cell(&*bucket, parent_id, 500).await.unwrap();
