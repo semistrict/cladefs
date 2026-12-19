@@ -507,6 +507,8 @@ mod tests {
         let bucket = Arc::new(Direct(SimBucket::new()));
         crate::lifecycle::create(&*bucket, CELL, 1).await.unwrap();
         let w1 = Writer::open(bucket.clone(), CELL, 1, 1).await.unwrap();
+        // Before any state of epoch 1 has been written and counted, cleanup cannot run.
+        assert!(w1.cleanup_snapshot().is_none(), "no cleanup before first state counts");
         let e1 = extent_device::ExtentId::new(CELL.id, 1);
         let e2 = extent_device::ExtentId::new(CELL.id, 2);
         let b1 = vec![0x11; 4096];
@@ -523,17 +525,15 @@ mod tests {
         assert!(!old_states.is_empty());
         drop(w1);
 
-        // Taker opens lazily in epoch 2 and freezes epoch 1.
-        let w2 = Writer::open_lazily(bucket.clone(), CELL, 2, 2).await.unwrap();
+        // Taker opens eagerly in epoch 2, freezes epoch 1, and counts its first state.
+        let w2 = Writer::open(bucket.clone(), CELL, 2, 2).await.unwrap();
         assert!(w2.has_take_leftovers(), "take must retain predecessor leftovers");
-        // Before epoch 2's first state counts, cleanup cannot run.
-        assert!(!w2.counted(), "new epoch's first state is lazy until acknowledged");
-        assert!(w2.cleanup_snapshot().is_none(), "no cleanup before first state counts");
+        assert!(w2.cleanup_snapshot().is_some(), "eager take's first state is already counted");
 
         // Free e1 in epoch 2 and checkpoint so epoch 2's state counts and supersedes epoch 1.
         write_commit(&w2, vec![], vec![e1]).await;
         w2.checkpoint().await.unwrap();
-        assert!(w2.counted());
+        assert!(w2.cleanup_snapshot().is_some());
 
         let result = run_cleanup(&*bucket, &w2).await.unwrap();
         assert!(result.deleted > 0);
@@ -664,7 +664,6 @@ mod tests {
             held,
             None,
             ring,
-            crate::writer::Open::Eager,
             false,
         )
         .await
@@ -686,7 +685,6 @@ mod tests {
             held,
             None,
             ring.clone(),
-            crate::writer::Open::Eager,
             true,
         )
         .await
@@ -702,7 +700,6 @@ mod tests {
             handed,
             None,
             ring,
-            crate::writer::Open::Eager,
             true,
         )
         .await
@@ -757,7 +754,6 @@ mod tests {
             held,
             None,
             ring,
-            crate::writer::Open::Eager,
             true,
         )
         .await
@@ -767,7 +763,7 @@ mod tests {
         // Writes and checkpoints must proceed without stalling even while the candidate set is full.
         write_commit(&writer, vec![(e2, b2.clone())], vec![e1]).await;
         writer.checkpoint().await.unwrap();
-        assert!(writer.counted());
+        assert!(writer.cleanup_snapshot().is_some());
 
         // Inline cleanup deletes the tracked `cap` candidates in batches and frees tracking slots.
         let result = run_cleanup(&*bucket, &writer).await.unwrap();

@@ -771,11 +771,9 @@ pub(crate) async fn versions(
     }
     // PlaceCell fenced a foreign holder without opening its epoch. Only a writer can
     // recover that epoch and determine which version cuts survived.
-    with_cell_detailed(daemon, &path, async |cell| {
-        cell.recovered_versions().await.map_err(CellError::from)
-    })
-    .await
-    .map_err(|err| err.errno)
+    with_cell_detailed(daemon, &path, async |cell| Ok(cell.versions()))
+        .await
+        .map_err(|err| err.errno)
 }
 
 /// cladefs: the uploaded versions of `cell` read directly from its head in `daemon`'s bucket when

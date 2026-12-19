@@ -1047,7 +1047,7 @@ mod tests {
     use bucket_cell::collector::Collector;
     use bucket_cell::layout::{self, CellId, Kind as LayoutKind, NewVersion};
     use bucket_cell::object_bucket::ObjectBucket;
-    use bucket_cell::writer::{Open, Writer};
+    use bucket_cell::writer::Writer;
     use std::collections::BTreeSet;
 
     async fn setup_bucket_and_host()
@@ -1076,7 +1076,7 @@ mod tests {
         let (held, keys) =
             bucket_cell::keys::taking(&**bucket, kms, cell, read, taking).await.unwrap();
         let ring = bucket_cell::keys::ring(&**bucket, &keys, cell, &held.head, true).await.unwrap();
-        Writer::holding(Arc::clone(bucket), cell, held, None, ring, Open::Eager).await.unwrap()
+        Writer::holding(Arc::clone(bucket), cell, held, None, ring).await.unwrap()
     }
 
     async fn write_commit(
@@ -1249,7 +1249,7 @@ mod tests {
                 .await
                 .unwrap();
         let child_writer =
-            Writer::holding(Arc::clone(&bucket), child, child_held, None, child_ring, Open::Eager)
+            Writer::holding(Arc::clone(&bucket), child, child_held, None, child_ring)
                 .await
                 .unwrap();
         assert_eq!(child_writer.state().through, None, "child must have end == 0");

@@ -335,13 +335,13 @@ AllRules == {"writerCounts", "writerListsAfter", "writerKeepsRecovery", "writerP
              "originsKept", "forksRecordFirst", "retirementsMarked",
              "versionsKept", "versionsCarried", "versionsAcked",
              "prefixBeforeGet", "statesTrusted", "collectorReread", "contiguousPrefix",
-             "droppedNamed", "collectorToStateEnd", "recordBeforeUpload", "stateBeforeAck",
-             "walAcksAfterState", "rereadAfterListing", "makingsKept"}
+             "droppedNamed", "collectorToStateEnd", "recordBeforeUpload",
+             "rereadAfterListing", "makingsKept"}
 
 AllCan == {"transfer", "writerClean", "writerSeen", "commit", "mint", "seg", "own", "free", "relocate", "restore", "delete", "place",
            "checkpoint", "collect", "crash", "disk", "overlap", "span", "spanOn", "cut",
            "deleteRoot", "version", "dropVersion", "state", "ackSplit", "lateStates",
-           "slowClaim", "makeLocal", "localFork", "openLazy", "listSplit", "unrecorded"}
+           "slowClaim", "makeLocal", "localFork", "listSplit", "unrecorded"}
 
 ASSUME Rules \subseteq AllRules
 ASSUME Can \subseteq AllCan
@@ -756,7 +756,7 @@ ClaimAs(h, b, rec) ==
                  runs |-> <<>>, chain |-> <<>>, hckpt |-> <<>>, seq |-> 0, next |-> <<0, 0>>,
                  up |-> {}, done |-> {}, open |-> {}, ckptThrough |-> -1, ckptPut |-> None,
                  durable |-> None, vers |-> {}, dropped |-> {}, pdrops |-> {}, get |-> None,
-                 sn |-> 0, sput |-> None, dirty |-> FALSE, rec |-> rec, unmade |-> FALSE, lazy |-> FALSE]
+                 sn |-> 0, sput |-> None, dirty |-> FALSE, rec |-> rec, unmade |-> FALSE]
        IN /\ head' = [head EXCEPT ![b] = [rec EXCEPT !.epoch = e, !.token = tok[h][b],
                                                    !.holder = gen + 1,
                                                    !.opened = IF fresh THEN e ELSE @]]
@@ -787,7 +787,7 @@ ClaimRead(h, b) ==
     /\ "slowClaim" \in Can /\ takes < MaxTakes /\ Claimable(h, b, head[b])
     /\ ses' = [ses EXCEPT ![h][b] = [pc |-> "claiming", rec |-> head[b], gen |-> 0,
                                      ckptPut |-> None, sput |-> None, get |-> None,
-                                     unmade |-> FALSE, lazy |-> FALSE]]
+                                     unmade |-> FALSE]]
     /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, truthVars, countVars>>
 
 \* Its write, conditional on the record it read (swapsInPlace): the record changed since, it stops.
@@ -810,7 +810,7 @@ LocalSession(h, b, origin, st, g, rec, unmade) ==
      next |-> IF R("epochSequences") THEN Max2(st.next, <<1, 0>>) ELSE st.next,
      up |-> {}, done |-> {}, open |-> {}, ckptThrough |-> -1, ckptPut |-> None, durable |-> {},
      vers |-> {}, dropped |-> {}, pdrops |-> {}, get |-> None, sn |-> 0, sput |-> None,
-     dirty |-> FALSE, rec |-> rec, unmade |-> unmade, lazy |-> FALSE]
+     dirty |-> FALSE, rec |-> rec, unmade |-> unmade]
 
 \* h makes the cell c on its own, at the Ordered level (doc-33): c's ID its allocator's, no cell's
 \* nor a removed one's; its writer open at once, holding the taking its record will say, the call
@@ -935,9 +935,7 @@ Opened(h, b, s) ==
         Rs == SubSeq(ws, k + 1, Len(ws))
         keep == Rs # <<>> /\ (follows \/ ~R("walFollows"))
         new == IF keep THEN Restamp(Rs, s.seq, s.epoch, next) ELSE <<>>
-    \* A lazy open (openLazy) reads nothing: the record is read again by its first
-    \* acknowledgement's GET, or by its first state's.
-    IN IF (R("epochSequences") /\ ~s.lazy /\ ~Taking(s, b)) \/ s.seq + Len(new) > Segs
+    IN IF (R("epochSequences") /\ ~Taking(s, b)) \/ s.seq + Len(new) > Segs
        THEN /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.pc = "stopped"]]
             /\ UNCHANGED <<wal, makings, acked, errors>>
        ELSE IF ApplyAll(s.st, b, new).begun # None
@@ -960,14 +958,7 @@ Opened(h, b, s) ==
 
 \* Recovery's segments, those the take froze after its checkpoint, each at its key; something
 \* named gone, the writer stops (taken since, or the bucket lost it: NothingNeededGone). Then a
-\* cell opened in its claim is open; any other writes its first state, or, with "openLazy", is open
-\* at once, its first state written after (LazyState), counted before it acknowledges anything; but
-\* only on a host whose WAL holds nothing of the cell (walAcksAfterState). A host holding some (it
-\* wrote the cell before) opens eagerly: its WAL's prefix the cell holds is acknowledged and trimmed
-\* by the open, which a lazy one may not do before its state counts. TLC found the loss if it did
-\* (BucketLazyOpen: a late state of the epoch before is the newest, a taker going on from it lacks
-\* those commits); review 708 the loss of keeping them unacknowledged but trimmed (a crash, the
-\* disk intact, leaves no copy). A taker on another host, the case the lazy open is for, has none.
+\* cell opened in its claim is open; any other writes its first state and counts it before serving.
 RecoverRead(h, b) ==
     LET s == ses[h][b]
         r == FollowChain(b, s.st, s.at, s.end, s.chain, {})
@@ -975,8 +966,6 @@ RecoverRead(h, b) ==
     IN /\ s # None /\ s.pc = "read"
        /\ IF ~r.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, makings, acked, errors>>
           ELSE IF s.from = 0 THEN Opened(h, b, s1)
-          ELSE IF "openLazy" \in Can /\ (wal[h][b] = <<>> \/ ~R("walAcksAfterState"))
-          THEN Opened(h, b, [s1 EXCEPT !.lazy = TRUE])
           ELSE /\ ses' = [ses EXCEPT ![h][b] = [s1 EXCEPT !.pc = "state"]]
                /\ UNCHANGED <<wal, makings, acked, errors>>
        /\ UNCHANGED <<bucketVars, tok, proc, gc, clean, countVars>>
@@ -1012,44 +1001,12 @@ OpenGet(h, b) ==
     /\ s # None /\ s.pc = "opening" /\ s.sput.landed
     /\ IF ~Taking(s, b) THEN /\ Stopped(h, b) /\ UNCHANGED <<wal, makings, acked, errors>>
                              /\ seen' = seen \cup {"openRefused"}
-       \* A host back with a WAL of the cell opening eagerly (walAcksAfterState), its open about
-       \* to acknowledge and trim a WAL commit the cell holds: ReachesEagerReturn.
-       ELSE /\ seen' = IF /\ "openLazy" \in Can
-                          /\ \E i \in DOMAIN wal[h][b] : SegCommit(wal[h][b][i].o) \in Anc(s.st.tip)
-                       THEN seen \cup {"eagerReturn"} ELSE seen
+       ELSE /\ UNCHANGED seen
             /\ Opened(h, b, [s EXCEPT !.sput = None])
     /\ UNCHANGED <<bucketVars, tok, proc, gc, clean, countVars>>
     /\ UNCHANGED <<commits, nextTag, minted, twice, makers, relocated, doomed, taken, placed>>
 
 Ready(h, b) == ses[h][b] # None /\ ses[h][b].pc = "ready"
-
-\* A lazy open's first state (openLazy): written by a writer already open, its PUT in flight while
-\* its segments upload, naming the end its take froze (it acknowledged nothing yet: stateBeforeAck),
-\* its runs, the checkpoint and versions carried, and drops made since the open. It counts by the
-\* GET of its first acknowledgement (AckApplyWith) or one of its own (StateCount).
-LazyState(h, b) ==
-    LET s == ses[h][b]
-        o == StateOf(s, s.hckpt)
-        late == "lateStates" \in Can
-    IN /\ Ready(h, b) /\ s.lazy /\ s.sput = None /\ s.sn = 0
-       /\ IF late THEN /\ sinflight' = sinflight \cup {[h |-> h, b |-> b, g |-> s.gen, o |-> o]}
-                       /\ UNCHANGED <<states, written>>
-          ELSE /\ states' = [states EXCEPT ![b] = @ \cup {o}]
-               /\ written' = written \cup {<<StateKeyOf(o, b), o>>}
-               /\ UNCHANGED sinflight
-       /\ ses' = [ses EXCEPT ![h][b] = [s EXCEPT !.sn = 1, !.pdrops = {}, !.dirty = FALSE,
-                                                !.sput = [n |-> 0, landed |-> ~late, drops |-> s.pdrops]]]
-       /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone,
-                      wal, makings, tok, proc, gc, clean, truthVars, countVars>>
-
-\* Whether the writer whose session is s may send an acknowledgement's GET: a lazy open's first
-\* state landed first (stateBeforeAck), so that the GET counts it with the prefix. Without the rule,
-\* a lazy writer acknowledges with no state of its epoch: a taker after it goes on from the epoch
-\* before, past the end this one froze and built on.
-MayAck(s) == R("stateBeforeAck") => (~s.lazy \/ (s.sput # None /\ s.sput.landed))
-
-\* Whether a GET sent now counts the writer's lazy first state too.
-CountsFirst(s) == s.lazy /\ s.sput # None /\ s.sput.landed
 
 \* The guest mints an extent ID, from the chain's next sequence number.
 Mint(h, b) ==
@@ -1163,11 +1120,8 @@ Upload(h, b) ==
                  ELSE own \cup {[b |-> b, e |-> w.o.epoch, s |-> w.s, x |-> w.o.own]}
        /\ inflight' = inflight \cup {[h |-> h, b |-> b, g |-> s.gen, s |-> w.s, o |-> w.o]}
        /\ ses' = [ses EXCEPT ![h][b].up = @ \cup {w.s}]
-       /\ seen' = IF s.lazy /\ s.sput = None THEN seen \cup {"uploadBeforeState"} ELSE seen
        /\ UNCHANGED <<seg, ckpt, head, stateVars, refs, marked, retired, written, gone, wal, makings, tok,
-                      proc, gc, clean, countVars>>
-       /\ UNCHANGED <<commits, nextTag, acked, minted, twice, makers, doomed, relocated, taken,
-                      placed, errors>>
+                      proc, gc, clean, truthVars, countVars>>
 
 \* A PUT lands, whenever, though its writer has gone: at its key, its writer's alone, over what
 \* is there (nothing, or its own); its writer, if it still is, told. A writer's PUTs land in any
@@ -1200,9 +1154,8 @@ AckPrefix(h, b) ==
 AckGet(h, b) ==
     LET s == ses[h][b] IN
     /\ "ackSplit" \in Can
-    /\ Ready(h, b) /\ s.get = None /\ AckPrefix(h, b) > 0 /\ MayAck(s)
-    /\ ses' = [ses EXCEPT ![h][b].get = [n |-> AckPrefix(h, b), ok |-> Counts(s, b),
-                                         first |-> CountsFirst(s)]]
+    /\ Ready(h, b) /\ s.get = None /\ AckPrefix(h, b) > 0
+    /\ ses' = [ses EXCEPT ![h][b].get = [n |-> AckPrefix(h, b), ok |-> Counts(s, b)]]
     /\ UNCHANGED <<bucketVars, wal, makings, tok, proc, gc, clean, truthVars, countVars>>
 
 \* Its answer: the record the writer's taking, the prefix acknowledged, its commits told uploaded,
@@ -1214,8 +1167,6 @@ AckGet(h, b) ==
 AckApplyWith(h, b, g) ==
     LET s == ses[h][b]
         ws == wal[h][b]
-        \* The lazy first state counted by this GET, unless a GET of its own counted it since.
-        first == g.first /\ s.lazy /\ s.sput # None
         n == IF R("prefixBeforeGet") THEN g.n ELSE AckPrefix(h, b)
         P == SubSeq(ws, 1, n)
         V == IF R("versionsAcked")
@@ -1227,9 +1178,7 @@ AckApplyWith(h, b, g) ==
                         !.chain = @ \o [i \in 1..n |-> P[i].o.epoch],
                         !.vers = @ \cup V,
                         !.dirty = @ \/ V # {},
-                        !.get = None,
-                        !.lazy = @ /\ ~first,
-                        !.sput = IF first THEN None ELSE @]
+                        !.get = None]
     IN /\ Ready(h, b)
        /\ IF ~g.ok THEN Stopped(h, b) /\ UNCHANGED <<wal, makings, acked>>
           ELSE /\ \E recorded \in IF "unrecorded" \in Can THEN BOOLEAN ELSE {TRUE} :
@@ -1240,19 +1189,11 @@ AckApplyWith(h, b, g) ==
                     ELSE /\ ses' = [ses EXCEPT ![h][b] = [s2 EXCEPT !.pc = "stopped"]]
                          /\ UNCHANGED <<wal, makings>>
                /\ acked' = [acked EXCEPT ![b] = @ \cup CommitsOf(P)]
-               \* A lazy first state counted with it: the drops it names told done.
-               /\ commits' = IF first
-                             THEN [t \in DOMAIN commits |->
-                                     IF t \in s.sput.drops THEN [commits[t] EXCEPT !.dropped = TRUE]
-                                     ELSE commits[t]]
-                             ELSE commits
        /\ seen' = seen \cup (IF ~g.ok THEN {"ackRefused"} ELSE {})
                        \cup (IF AckPrefix(h, b) > g.n THEN {"landedAfterGet"} ELSE {})
-                       \cup (IF g.ok /\ first THEN {"ackOpened"} ELSE {})
                        \cup (IF g.ok /\ ses'[h][b].pc = "stopped" THEN {"ackUnrecorded"} ELSE {})
-       /\ ~g.ok => UNCHANGED commits
        /\ UNCHANGED <<bucketVars, tok, proc, gc, clean, countVars>>
-       /\ UNCHANGED <<nextTag, minted, twice, makers, relocated, doomed, taken, placed, errors>>
+       /\ UNCHANGED <<commits, nextTag, minted, twice, makers, relocated, doomed, taken, placed, errors>>
 
 AckApply(h, b) == ses[h][b] # None /\ ses[h][b].get # None /\ AckApplyWith(h, b, ses[h][b].get)
 
@@ -1261,8 +1202,8 @@ AckApply(h, b) == ses[h][b] # None /\ ses[h][b].get # None /\ AckApplyWith(h, b,
 AckNow(h, b) ==
     LET s == ses[h][b] IN
     /\ "ackSplit" \notin Can
-    /\ Ready(h, b) /\ s.get = None /\ AckPrefix(h, b) > 0 /\ MayAck(s)
-    /\ AckApplyWith(h, b, [n |-> AckPrefix(h, b), ok |-> Counts(s, b), first |-> CountsFirst(s)])
+    /\ Ready(h, b) /\ s.get = None /\ AckPrefix(h, b) > 0
+    /\ AckApplyWith(h, b, [n |-> AckPrefix(h, b), ok |-> Counts(s, b)])
 
 \* The writer drops a version (Writer::drop_versions), acknowledged or cut by a segment of its WAL
 \* yet to be: named no more by its next state, which says it dropped it (droppedNamed), nor by the
@@ -1314,7 +1255,7 @@ WriteState(h, b) ==
         s2 == [s EXCEPT !.sn = @ + 1, !.hckpt = ck, !.dirty = FALSE, !.pdrops = {},
                         !.ckptPut = IF named THEN None ELSE @]
         o == StateOf(s, ck)
-    IN /\ Ready(h, b) /\ s.sput = None /\ s.sn <= Segs /\ ~s.lazy
+    IN /\ Ready(h, b) /\ s.sput = None /\ s.sn <= Segs
        /\ s.dirty \/ named \/ "state" \in Can
        /\ IF "lateStates" \in Can THEN
              /\ sinflight' = sinflight \cup {[h |-> h, b |-> b, g |-> s.gen, o |-> o]}
@@ -1348,8 +1289,7 @@ StateLand(m) ==
        /\ written' = written \cup {<<StateKeyOf(m.o, m.b), m.o>>}
        /\ ses' = IF mine THEN [ses EXCEPT ![m.h][m.b].sput.landed = TRUE] ELSE ses
        /\ seen' = IF head[m.b] # None /\ m.o.e < head[m.b].epoch
-                  THEN seen \cup {"lateState"} \cup (IF m.o.n = 0 /\ "openLazy" \in Can
-                                                    THEN {"lazyLateState"} ELSE {})
+                  THEN seen \cup {"lateState"}
                   ELSE seen
        /\ UNCHANGED <<seg, own, ckpt, head, inflight, refs, marked, retired, gone, wal, makings, tok, proc,
                       gc, clean, countVars>>
@@ -1362,7 +1302,7 @@ StateCount(h, b) ==
     LET s == ses[h][b] IN
     /\ Ready(h, b) /\ s.sput # None /\ s.sput.landed
     /\ IF ~Counts(s, b) THEN Stopped(h, b) /\ UNCHANGED commits
-       ELSE /\ ses' = [ses EXCEPT ![h][b].sput = None, ![h][b].lazy = FALSE]
+       ELSE /\ ses' = [ses EXCEPT ![h][b].sput = None]
             /\ commits' = [t \in DOMAIN commits |->
                              IF t \in s.sput.drops THEN [commits[t] EXCEPT !.dropped = TRUE]
                              ELSE commits[t]]
@@ -1375,7 +1315,6 @@ WriterNext ==
     \/ \E h \in Hosts, b \in Cells :
           \/ Claim(h, b) \/ ClaimRead(h, b) \/ ClaimWrite(h, b) \/ Freeze(h, b)
           \/ MakeLocal(h, b) \/ CreateRecord(h, b) \/ ResumeMaking(h, b) \/ RecoverRead(h, b) \/ OpenState(h, b) \/ OpenGet(h, b)
-          \/ LazyState(h, b)
           \/ Mint(h, b) \/ Commit(h, b) \/ Upload(h, b) \/ AckGet(h, b) \/ AckApply(h, b) \/ AckNow(h, b)
           \/ Checkpoint(h, b) \/ CheckpointLand(h, b) \/ WriteState(h, b) \/ StateCount(h, b)
           \/ DropVersion(h, b)
@@ -1918,8 +1857,7 @@ WriterCleanPlan(h, b) ==
                  THEN [e |-> s.epoch, n |-> s.sput.n, end |-> s.end, runs |-> s.runs,
                        ckpt |-> s.hckpt, vers |-> s.vers, dropped |-> s.dropped]
                  ELSE NewestState(b, s.epoch)
-       IN /\ ~s.lazy
-          /\ (uncounted \/ (counted /\ st # None))
+       IN /\ (uncounted \/ (counted /\ st # None))
           /\ LET v == [opened |-> s.epoch, st |-> st, base |-> st.end, end |-> st.end,
                        chain |-> st.runs \o [i \in 1..(st.end - Len(st.runs)) |-> s.epoch],
                        ckpt |-> st.ckpt, vers |-> st.vers, dropped |-> st.dropped,
@@ -2184,10 +2122,6 @@ NoLateState == "lateState" \notin seen
 NoMidTakeSkipped == "midTakeSkipped" \notin seen
 NoRereadChanged == "rereadChanged" \notin seen
 NoTakenAfterListing == "takenAfterListing" \notin seen
-NoUploadBeforeState == "uploadBeforeState" \notin seen
-NoAckOpened == "ackOpened" \notin seen
-NoLazyLateState == "lazyLateState" \notin seen
-NoEagerReturn == "eagerReturn" \notin seen
 NoAckUnrecorded == "ackUnrecorded" \notin seen
 NoPastEndWalked == "pastEndWalked" \notin seen
 NoDroppedPastEnd == "droppedPastEnd" \notin seen

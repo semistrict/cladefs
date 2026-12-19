@@ -1520,7 +1520,6 @@ pub async fn promote_take_writer(
         held,
         None,
         ring,
-        bucket_cell::writer::Open::Eager,
         false,
     )
     .await?
@@ -1644,10 +1643,6 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     /// Scratch version IDs queued by completed live forks for asynchronous removal by the uploader
     /// loop so `ForkCell` does not block on the bucket drop state write (board 16542).
     pending_drops: Mutex<PendingDrops>,
-    /// cladefs: what aborts the task counting a lazy open's first state, as the uploader winds up,
-    /// and what signals that task has dropped its `Writer` / `First.put` handle (review 741).
-    settling:
-        Mutex<Option<(futures::future::AbortHandle, futures::channel::oneshot::Receiver<()>)>>,
     /// Shared teardown token held by the main uploader task and any independent child tasks
     /// (relocation worker) so `host.uploaders` and `Stopped` only fire once every task holding
     /// the cell has dropped (board 14867, hotbed review 266 #1456).
@@ -2093,8 +2088,7 @@ struct Progress {
     skip_close_checkpoint: bool,
     /// The writer's taking of the cell's head, once it took it.
     taking: Option<Taking>,
-    /// The epoch of the cell's last commit the bucket held as its writer took it: uploaded, though
-    /// `head_acknowledged` comes to say so only once a lazy open's first state is counted.
+    /// The epoch of the cell's last commit the bucket held as its writer took it.
     in_bucket: u64,
     /// The cell's latest commits not uploaded, as the uploader saw them, and when it did: the
     /// first is when the oldest commit waiting was seen first (TASK-50.5).
@@ -2624,15 +2618,6 @@ impl<D: Dir> Uploader<D> {
         self.shared.writer().map(|writer| writer.storage())
     }
 
-    /// A take recovering an unfinished epoch cannot name its predecessor's versions
-    /// until the first state counts. Ordinary local listings never wait for this.
-    pub async fn recovered_versions(&self) -> Result<Versions, Failure> {
-        if let Some(writer) = self.shared.writer() {
-            writer.settle().await?;
-        }
-        Ok(self.versions())
-    }
-
     /// cladefs: the cell's versions (doc-18, TASK-476): those its cell's head names, uploaded,
     /// as its writer last swapped it, oldest first; then those its commits cut that the head names
     /// not yet, local, each by its commit's number, which [`Remote::uploaded`] waits for. None of a
@@ -2658,21 +2643,20 @@ impl<D: Dir> Uploader<D> {
 
     /// cladefs: [`Uploader::versions`], unless its writer's head is changing this instant or its
     /// acknowledgements moved on while read: what a test reads without awaiting, its daemon's
-    /// state taken at one instant (board 15001). Returns `(versions, settled)` where `settled` is
-    /// `false` while lazy open is still settling (review 1031 #5659).
+    /// state taken at one instant (board 15001).
     #[cfg(madsim)]
-    pub fn try_versions(&self) -> Option<(Versions, bool)> {
+    pub fn try_versions(&self) -> Option<Versions> {
         let before = self.shared.head_acknowledged();
-        let (uploaded, settled) = match self.shared.writer() {
+        let uploaded = match self.shared.writer() {
             Some(writer) => writer.try_versions()?,
-            None => (Vec::new(), true),
+            None => Vec::new(),
         };
         let local = self.cell().local_versions(before);
         let after = self.shared.head_acknowledged();
         if before != after {
             return None;
         }
-        Some((Versions::combine(uploaded, local), settled))
+        Some(Versions::combine(uploaded, local))
     }
 
     /// cladefs: drops the versions `ids` names, uploaded or local: an epoch state is written and
@@ -3273,7 +3257,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             held: Mutex::default(),
             relocation: Mutex::default(),
             pending_drops: Mutex::default(),
-            settling: Mutex::default(),
             stop_token: std::sync::OnceLock::new(),
             volume_head: std::sync::OnceLock::new(),
             wal_active: std::sync::atomic::AtomicBool::new(false),
@@ -3734,21 +3717,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// its keeper (TASK-701). Its locks taken as a panic holding one left them, poisoned or not:
     /// what it takes of them is all it changes.
     async fn wind_up(&self) {
-        // Counted already on a clean stop ([`Shared::settled_unless_cut`]); cut short or failed,
-        // abort the settle task, drop `Writer`'s retained `First.put` handle, and wait for the
-        // settle task to drop its clone so no partially-polled `states::create` future can keep an
-        // `ObjectBucket` `Turns` permit pinned while the open cell stays alive.
-        let settling =
-            self.settling.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(writer) = writer {
-            writer.abandon_first();
             writer.drain_blocking_reads().await;
-        }
-        if let Some((abort, gone)) = settling {
-            abort.abort();
-            // Sent or dropped as the settling task ends: either is what is waited for.
-            let _ = gone.await;
         }
         let relocation = self.relocation.lock();
         let round = relocation.unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -3843,15 +3814,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// task is destroyed abnormally (runtime shutdown or abort) before reaching normal exit (board
     /// 14867, hotbed review 264 #1450, review 266 #1456).
     fn aborted(&self) {
-        if let Some((abort, _)) =
-            self.settling.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-        {
-            abort.abort();
-        }
-        let writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if let Some(writer) = writer {
-            writer.abandon_first();
-        }
         if let Some((abort, _)) =
             &*self.relocation.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         {
@@ -4253,8 +4215,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // cladefs: a relocation and/or inline cleanup round after a checkpoint (or once a take's
             // first state counts with predecessor leftovers), once any earlier round is done and
             // the uploader isn't stopping (doc-27, board 10918, board 18874).
-            let take_leftovers =
-                self.options.inline_cleanup && take_leftovers_wanted && writer.counted();
+            let take_leftovers = self.options.inline_cleanup && take_leftovers_wanted;
             let do_relocate = relocate_wanted && self.options.relocate;
             let do_cleanup = self.options.inline_cleanup && (cleanup_wanted || take_leftovers);
             if (do_relocate || do_cleanup) && relocating.is_none() && !stop {
@@ -4585,13 +4546,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         checkpointed: u64,
         freed: Option<u64>,
     ) {
-        // A lazy open's first state counted before it stops, so that a cell opened
-        // only to be read is not left mid-take (doc-33 Take step 5, review 738);
-        // given up if cut short meanwhile, a writer opening it again here waiting
-        // for it (review 740).
-        if self.settled_unless_cut(writer).await.is_err() {
-            return self.fail(writer, Failure::msg("the uploader stopped, cut short"));
-        }
         // A checkpoint on clean shutdown (doc-7, Checkpoints), skipped below
         // `checkpoint_min_on_close` once the cell already has a checkpoint and the
         // head's checkpoint covers every segment that freed extents and every named
@@ -5041,27 +4995,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // of its cells into new cells take, filled off this path (TASK-411.4).
         kms.refill(cell);
         let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
-        // cladefs: open lazily (doc-33 Take steps 3-5, board 16161), its first state counted in the
-        // background, only if this host's local cell dir holds nothing un-uploaded and `head.wal`
-        // is unset.
-        let lazy = !(held.head.wal.is_some()
-            || (recovering.has_wal() && bucket_cell::rules().wal_acks_after_state));
-        let open = match lazy {
-            true => bucket_cell::writer::Open::Lazy,
-            false => bucket_cell::writer::Open::Eager,
-        };
         let writer = Writer::holding_with_cleanup(
             bucket.clone(),
             cell,
             held,
             before,
             keys,
-            open,
             self.options.inline_cleanup,
         )
         .await?;
-        let opened =
-            Box::pin(self.opened(writer, bucket, recovering, options, placement, lazy)).await?;
+        let opened = Box::pin(self.opened(writer, bucket, recovering, options, placement)).await?;
         Ok(Started::Writer(Some(opened)))
     }
 
@@ -5508,7 +5451,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             held,
             Some(before),
             keys,
-            bucket_cell::writer::Open::Eager,
             self.options.inline_cleanup,
         )
         .await?;
@@ -5549,45 +5491,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// cladefs: the cell `recovering` recovered, opened with `writer`, which holds its head, taken
-    /// with the fencing token `placement`, then the cell opened as the writer found it; `lazy`, its
-    /// writer opened lazily ([`bucket_cell::writer::Open::Lazy`]), its first state counted in the
-    /// background (doc-33 Take steps 3-5). Returns the writer.
-    #[allow(clippy::too_many_arguments)]
+    /// with the fencing token `placement`, then the cell opened as the writer found it. Returns the
+    /// writer.
     async fn opened(
-        self: &Arc<Self>,
+        &self,
         writer: Writer<B>,
         _bucket: &Arc<B>,
         mut recovering: Recovering<D>,
         options: crate::Options,
         placement: u64,
-        lazy: bool,
     ) -> Result<Arc<Writer<B>>, Failure> {
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
-        if lazy {
-            // Its first state counted now, with nothing to commit, so that a cell opened only to
-            // be read is not left mid-take; a commit's acknowledgement counts it sooner. What it
-            // recovered is told uploaded only then ([`Shared::took`]); a writer taken over before
-            // fails its uploader, which admits nothing after (review 738).
-            let (settling, shared) = (writer.clone(), Arc::downgrade(self));
-            // What it recovered: what counting its first state tells uploaded, never a commit
-            // acknowledged since, which waits for its WAL's record (review 739).
-            let recovered = writer.state().last_commit;
-            let (abort, registration) = futures::future::AbortHandle::new_pair();
-            let (gone_tx, gone_rx) = futures::channel::oneshot::channel();
-            *self.settling.lock().unwrap() = Some((abort, gone_rx));
-            let counting = async move {
-                let _gone = gone_tx;
-                let settled = settling.settle().await;
-                let Some(shared) = shared.upgrade() else { return };
-                match settled {
-                    Ok(()) => shared.counted(&settling, recovered),
-                    Err(err) => shared.fail(&settling, err.into()),
-                }
-            };
-            let counting = futures::future::Abortable::new(counting, registration);
-            (self.spawn)(counting.map(|_| ()).boxed());
-        }
         let keys = writer.keys().clone();
         // Propagate the target cell's owning bucket storage gate into `LocalCell` framing and WAL
         // recovery so routed member cells respect their member bucket's ratchet (board 15225).
@@ -5752,32 +5667,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let mut progress = self.progress();
         (progress.next_sequence, progress.taking) = (writer.chain().next_sequence(), Some(taking));
         progress.in_bucket = recovered.map_or(0, epoch_of);
-        drop(progress);
-        self.counted(writer, recovered);
-    }
-
-    /// cladefs: `writer`'s lazy open's first state counted ([`Writer::settle`]), unless the
-    /// uploader is cut short first ([`Uploader::cut_short`]): `Err` then. A failure to count it
-    /// is logged; its writer stopped.
-    async fn settled_unless_cut(&self, writer: &Writer<B>) -> Result<(), ()> {
-        let mut settling = std::pin::pin!(writer.settle());
-        fail::fail_point!("upload::settling");
-        loop {
-            let mut woken = std::pin::pin!(self.wake.notified());
-            woken.as_mut().enable();
-            if self.progress().cut {
-                return Err(());
-            }
-            match futures::future::select(settling.as_mut(), woken).await {
-                futures::future::Either::Left((settled, _)) => {
-                    if let Err(err) = settled {
-                        log::warn!("cladefs: counting the first state of {}: {err}", writer.cell());
-                    }
-                    return Ok(());
-                }
-                futures::future::Either::Right(((), _)) => continue,
-            }
+        if let Some(last) = recovered {
+            progress.recorded_through(epoch_of(last));
         }
+        drop(progress);
+        if self.options.inline_cleanup && writer.has_take_leftovers() {
+            self.wake.notify_one();
+        }
+        self.changed.notify(usize::MAX);
     }
 
     /// Writes `writer`'s clean-shutdown checkpoint, unless the uploader is cut short
@@ -5829,24 +5726,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 futures::future::Either::Right(_) => continue,
             }
         }
-    }
-
-    /// cladefs: what `writer` recovered, `recovered`, its last commit, told uploaded, once its
-    /// taking counts: at once, but for a
-    /// lazy open whose first state no GET counted yet (doc-33 Take step 5, review 738): the
-    /// segments its take walked past the newest state's end may yet be lost to a take going on
-    /// from a late state, until then.
-    fn counted(&self, writer: &Writer<B>, recovered: Option<u64>) {
-        if !writer.counted() {
-            return;
-        }
-        if let Some(last) = recovered {
-            self.progress().recorded_through(epoch_of(last));
-        }
-        if self.options.inline_cleanup && writer.has_take_leftovers() {
-            self.wake.notify_one();
-        }
-        self.changed.notify(usize::MAX);
     }
 
     /// cladefs: opens `cell`, whose head is `head`, as a copy of its version `id`,
