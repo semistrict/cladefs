@@ -296,7 +296,7 @@ impl TransferShape {
     pub(super) fn of(opening: &Opening) -> Self {
         match opening {
             Opening::ExistingSqlite
-            | Opening::ReadOnlySqlite
+            | Opening::SqliteVersion(_)
             | Opening::Create(_, Kind::Sqlite) => Self::SQLITE,
             _ => Self::VM,
         }

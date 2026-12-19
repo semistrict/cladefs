@@ -704,8 +704,7 @@ impl CladefsCellBacking {
         let conn = DaemonConnection::connect(socket)
             .with_context(|| format!("connecting to cladefsd socket {}", socket.display()))?;
         let client = Arc::new(
-            if read_only { conn.open_disk_read_only(cell) } else { conn.open_cell(cell) }
-                .with_context(|| format!("opening cell {cell} on cladefsd"))?,
+            conn.open_cell(cell).with_context(|| format!("opening cell {cell} on cladefsd"))?,
         );
         let device =
             DaemonDevice::new(Arc::clone(&client)).context("creating DaemonDevice over socket")?;
