@@ -2538,9 +2538,11 @@ impl std::fmt::Display for Deferred {
 ///   it, and its own pass retires its reference ([`Pass::retired`]).
 ///
 /// Anything else is left to [`Collector::retire_dead_keepers_on_lost`] or stays lost: a child
-/// with no head or of another origin (no pass of its own retires its reference), a child of
-/// another bucket a single-bucket collector cannot read, a live clone, a deleted one others read
-/// through, and every keeper that is not a fork's reference.
+/// with no head or of another origin (no pass of its own retires its reference), a reference its
+/// child's pass retired already, written again since by a slow host ([`Listed::stale`]: the
+/// child's listing changes no more, so no pass of its own comes back for it), a child of another
+/// bucket a single-bucket collector cannot read, a live clone, a deleted one others read through,
+/// and every keeper that is not a fork's reference.
 ///
 /// The prefix is read in one request ([`crate::refs::list_origin_whole`]), so that no keeper moving
 /// under it falls between pages. Reading it decides only whether the pass reports the loss or
@@ -2560,6 +2562,12 @@ async fn awaiting_children(
             return Ok(None);
         };
         if (of, named) != (parent, at) {
+            return Ok(None);
+        }
+        // Retired once by its child's pass, its mark standing (TASK-395.13): this cell's pass
+        // deletes it, stale, and awaits no other (review 1519 finding 6428).
+        let mark = layout::retired(parent, at, child);
+        if bucket::head(bucket, &mark).await?.is_some() {
             return Ok(None);
         }
         // A child homed in another bucket, which a handle of one bucket alone cannot read

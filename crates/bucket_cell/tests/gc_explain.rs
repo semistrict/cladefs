@@ -858,7 +858,9 @@ mod handoff {
     // (a fork never made, live or given up on; a deleted clone nothing reads through), is lost to
     // no one. Its cell's pass reports no loss and leaves the cell whole, the references theirs to
     // retire; any child that may live on the origin, or any other keeper beside them, and it is
-    // lost as before.
+    // lost as before. A reference its child's pass retired already, written again since, no pass
+    // of the child's comes back for: the cell's own pass deletes it, stale, awaiting nothing
+    // (review 1519 finding 6428).
     #[test]
     fn lost_origin_only_children_holding_nothing_refer_to_is_left_whole() {
         use bucket_cell::record::Made;
@@ -880,17 +882,28 @@ mod handoff {
             let forking = Made::Forking { origin, version: 7 };
             let grandchild = layout::reference(test_cell(4), 2, test_cell(5));
             let pin = layout::reader_pin(parent, origin.at, 11);
-            // Each case: the child's head, whether deleted; a key written beside; whether the
-            // origin is lost to someone.
-            let cases: [(&str, Made, bool, Option<&str>, bool); 6] = [
-                ("a fork given up on", forking, true, None, false),
-                ("a fork being made", forking, false, None, false),
-                ("a deleted clone", Made::Clone(origin), true, None, false),
-                ("a deleted clone read through", Made::Clone(origin), true, Some(&grandchild), true),
-                ("a live clone", Made::Clone(origin), false, None, true),
-                ("a fork given up on beside a reader", forking, true, Some(&pin), true),
+            let mark = layout::retired(parent, origin.at, test_cell(4));
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Pass {
+                /// It leaves its cell whole, reporting no loss.
+                Whole,
+                /// It reports the origin lost, its cell whole.
+                Lost,
+                /// It deletes the reference, stale, and nothing else.
+                Retires,
+            }
+            // Each case: the child's head, whether deleted; a key written beside; what the pass
+            // does.
+            let cases: [(&str, Made, bool, Option<&str>, Pass); 7] = [
+                ("a fork given up on", forking, true, None, Pass::Whole),
+                ("a fork being made", forking, false, None, Pass::Whole),
+                ("a deleted clone", Made::Clone(origin), true, None, Pass::Whole),
+                ("a deleted clone read through", Made::Clone(origin), true, Some(&grandchild), Pass::Lost),
+                ("a live clone", Made::Clone(origin), false, None, Pass::Lost),
+                ("a fork given up on beside a reader", forking, true, Some(&pin), Pass::Lost),
+                ("a fork given up on, retired, written again", forking, true, Some(&mark), Pass::Retires),
             ];
-            for (case, made, deleted, beside, lost) in cases {
+            for (case, made, deleted, beside, pass) in cases {
                 let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
                 let bucket = Direct(sim.clone());
                 let child = test_cell(4);
@@ -903,16 +916,24 @@ mod handoff {
                 if let Some(beside) = beside {
                     bucket.put(beside, bytes::Bytes::new(), PutMode::Create).await.unwrap();
                 }
-                let before = bucket.0.keys();
+                let mut before: BTreeSet<String> = bucket.0.keys().into_iter().collect();
                 let result = bucket_cell::collector::collect_cell(&bucket, parent, 81).await;
-                match (lost, result) {
-                    (true, Err(bucket_cell::Error::Lost(_))) => {}
-                    (false, Ok(report)) => assert_eq!(
+                match (pass, result) {
+                    (Pass::Lost, Err(bucket_cell::Error::Lost(_))) => {}
+                    (Pass::Whole, Ok(report)) => assert_eq!(
                         (report.skipped, report.deleted, report.retired),
                         (1, 0, 0),
                         "{case}: {report:?}"
                     ),
-                    (_, result) => panic!("{case}: lost {lost}, the pass {result:?}"),
+                    (Pass::Retires, Ok(report)) => {
+                        assert_eq!(
+                            (report.skipped, report.deleted, report.retired),
+                            (0, 0, 1),
+                            "{case}: {report:?}"
+                        );
+                        assert!(before.remove(&reference), "{case}: {reference} was there");
+                    }
+                    (_, result) => panic!("{case}: {pass:?}, the pass {result:?}"),
                 }
                 let after: BTreeSet<String> = bucket
                     .0
@@ -920,13 +941,13 @@ mod handoff {
                     .into_iter()
                     .filter(|key| *key != layout::collector_lease(parent))
                     .collect();
-                let before: BTreeSet<String> = before.into_iter().collect();
-                assert_eq!(after, before, "{case}: the pass left its cell whole");
-                if lost {
-                    continue;
+                assert_eq!(after, before, "{case}: the pass deleted nothing else");
+                match pass {
+                    Pass::Lost => continue,
+                    // The child's pass having retired its reference, the parent's goes on.
+                    Pass::Whole => bucket.delete(&reference).await.unwrap(),
+                    Pass::Retires => {}
                 }
-                // The child's pass having retired its reference, the parent's goes on.
-                bucket.delete(&reference).await.unwrap();
                 bucket_cell::collector::collect_cell(&bucket, parent, 82).await.unwrap();
                 assert!(!bucket.0.keys().contains(&segment), "{case}: {segment} collected");
             }
