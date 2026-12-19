@@ -234,6 +234,7 @@ pub fn remove<D: Dir>(dir: &D) -> Result<(), Error> {
 mod tests {
     use super::*;
     use bucket_cell::cell::Kind;
+    use bucket_cell::layout::{STORAGE_LOCAL_PUNCH_TAIL, STORAGE_TRANSFER};
     use bucket_cell::record::Made;
     use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE};
 
@@ -268,13 +269,13 @@ mod tests {
         const FORMAT: formats::Format = FORMAT;
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
-            // Frozen at storage v9 when unborn-making v1 was added; keep pinned so raising
-            // CURRENT_STORAGE does not alter existing v1 golden cases.
-            const FROZEN_STORAGE: u32 = 9;
             vec![
-                ("root", root(FROZEN_STORAGE).encode()),
+                // The original cases contain layout 41 heads, frozen at storage 9.
+                ("root", root(STORAGE_LOCAL_PUNCH_TAIL).encode()),
                 ("root-oldest-storage", root(OLDEST_STORAGE).encode()),
-                ("fork", fork(FROZEN_STORAGE).encode()),
+                ("fork", fork(STORAGE_LOCAL_PUNCH_TAIL).encode()),
+                ("root-storage-10", root(STORAGE_TRANSFER).encode()),
+                ("fork-storage-10", fork(STORAGE_TRANSFER).encode()),
             ]
         }
 
@@ -282,7 +283,13 @@ mod tests {
             assert_eq!(version, 1);
             let record = MakingRecord::decode(bytes).map_err(|err| format!("{err:#}"))?;
             let head = record.head().map_err(|err| format!("{err:#}"))?;
-            Ok(format!("{record:#?}\n{head:#?}"))
+            let text = format!("{record:#?}\n{head:#?}");
+            // A pre-42 head had no transfer field in its frozen debug output.
+            // Only the absent value may be omitted from that rendering.
+            if record.storage < STORAGE_TRANSFER {
+                return Ok(text.replace("\n    transfer: None,", ""));
+            }
+            Ok(text)
         }
 
         fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {

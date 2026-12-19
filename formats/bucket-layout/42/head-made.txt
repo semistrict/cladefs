@@ -66,4 +66,5 @@ Record {
         FastWal,
     ),
     wal: None,
+    transfer: None,
 }

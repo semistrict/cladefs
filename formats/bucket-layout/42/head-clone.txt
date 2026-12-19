@@ -31,4 +31,5 @@ Record {
     ),
     level: None,
     wal: None,
+    transfer: None,
 }

@@ -66,4 +66,5 @@ Record {
         Wal,
     ),
     wal: None,
+    transfer: None,
 }

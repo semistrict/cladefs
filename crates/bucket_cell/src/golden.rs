@@ -397,22 +397,25 @@ fn v41_records_convert_and_ephemeral_keeper_is_gated_until_storage_v10() {
     let (fmt9, bytes9) = wal_rec.encode_for_storage(layout::STORAGE_LOCAL_PUNCH_TAIL).unwrap();
     assert_eq!(fmt9, layout::FORMAT_STORAGE_V8);
     assert_eq!(Record::decode(CELL, &bytes9).unwrap().format, 41);
-    let (fmt10, bytes10) = wal_rec.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER).unwrap();
-    assert_eq!(fmt10, 42);
+    let (fmt10, bytes10) = wal_rec.encode_for_storage(layout::STORAGE_TRANSFER).unwrap();
+    assert_eq!(fmt10, layout::FORMAT_STORAGE_V10);
     assert_eq!(Record::decode(CELL, &bytes10).unwrap().format, 42);
+    let (fmt11, bytes11) = wal_rec.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER).unwrap();
+    assert_eq!(fmt11, 43);
+    assert_eq!(Record::decode(CELL, &bytes11).unwrap().format, 43);
 
     let mut keeper = EphemeralKeeper::initial(0x2a, FORMAT.current);
     assert!(matches!(
-        keeper.encode_for_storage(layout::STORAGE_LOCAL_PUNCH_TAIL),
+        keeper.encode_for_storage(layout::STORAGE_TRANSFER),
         Err(crate::Error::FormatGated {
             family: "storage",
             needed: layout::STORAGE_EPHEMERAL_KEEPER,
-            gated: layout::STORAGE_LOCAL_PUNCH_TAIL,
+            gated: layout::STORAGE_TRANSFER,
         })
     ));
     keeper.unknown.insert("future_flag".into(), serde_json::json!({"nested": [1, true]}));
     let (kfmt, kbytes) = keeper.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER).unwrap();
-    assert_eq!(kfmt, 42);
+    assert_eq!(kfmt, 43);
     let decoded = EphemeralKeeper::decode(&kbytes).unwrap();
     assert_eq!(decoded, keeper);
     // Joining and removing incarnations preserve unknown fields verbatim across rewrites.
@@ -442,8 +445,8 @@ fn ephemeral_keeper_decode_refuses_illegal_inputs_and_hostile_edges() {
         "oversized keeper must be refused"
     );
 
-    // Format bounds: < 42 and > current must be refused as BucketFormat.
-    for wrong in [0, 38, 39, 40, 41, FORMAT.current + 1, u32::MAX] {
+    // Format bounds: < EPHEMERAL_KEEPER_MIN_FORMAT (43) and > current must be refused as BucketFormat.
+    for wrong in [0, 38, 39, 40, 41, 42, FORMAT.current + 1, u32::MAX] {
         let json = format!(r#"{{"format":{wrong},"swaps":0,"incarnations":[1]}}"#);
         let err = EphemeralKeeper::decode(json.as_bytes())
             .expect_err(&format!("format {wrong} must be refused"));
@@ -453,31 +456,31 @@ fn ephemeral_keeper_decode_refuses_illegal_inputs_and_hostile_edges() {
     // Illegal field combinations:
     // 1. Empty incarnations with swaps == 0
     assert!(matches!(
-        EphemeralKeeper::decode(br#"{"format":42,"swaps":0,"incarnations":[]}"#),
+        EphemeralKeeper::decode(br#"{"format":43,"swaps":0,"incarnations":[]}"#),
         Err(crate::Error::Corrupt(_))
     ));
     // 2. Incarnation 0
     assert!(matches!(
-        EphemeralKeeper::decode(br#"{"format":42,"swaps":0,"incarnations":[0]}"#),
+        EphemeralKeeper::decode(br#"{"format":43,"swaps":0,"incarnations":[0]}"#),
         Err(crate::Error::Corrupt(_))
     ));
     assert!(matches!(
-        EphemeralKeeper::decode(br#"{"format":42,"swaps":1,"incarnations":[0,7]}"#),
+        EphemeralKeeper::decode(br#"{"format":43,"swaps":1,"incarnations":[0,7]}"#),
         Err(crate::Error::Corrupt(_))
     ));
     // 3. swaps == u64::MAX
-    let max_swaps = format!(r#"{{"format":42,"swaps":{},"incarnations":[1]}}"#, u64::MAX);
+    let max_swaps = format!(r#"{{"format":43,"swaps":{},"incarnations":[1]}}"#, u64::MAX);
     assert!(matches!(EphemeralKeeper::decode(max_swaps.as_bytes()), Err(crate::Error::Corrupt(_))));
     // 4. More than MAX_EPHEMERAL_INCARNATIONS (64 ok, 65 refused)
     let ok_64 = EphemeralKeeper {
-        format: 42,
+        format: layout::EPHEMERAL_KEEPER_MIN_FORMAT,
         swaps: 1,
         incarnations: (1..=layout::MAX_EPHEMERAL_INCARNATIONS as u64).collect(),
         unknown: serde_json::Map::new(),
     };
     assert_eq!(EphemeralKeeper::decode(&ok_64.encode()).unwrap(), ok_64);
     let bad_65 = serde_json::to_vec(&EphemeralKeeper {
-        format: 42,
+        format: layout::EPHEMERAL_KEEPER_MIN_FORMAT,
         swaps: 1,
         incarnations: (1..=(layout::MAX_EPHEMERAL_INCARNATIONS as u64 + 1)).collect(),
         unknown: serde_json::Map::new(),
@@ -499,6 +502,7 @@ fn ephemeral_keeper_decode_refuses_illegal_inputs_and_hostile_edges() {
         Just(39u32),
         Just(41u32),
         Just(42u32),
+        Just(43u32),
         Just(FORMAT.current + 1),
         any::<u32>(),
     ];
@@ -738,6 +742,15 @@ impl formats::golden::Family for BucketLayout {
             ("head-wal", record(head_wal())),
             ("head-wal-attached", record(head_wal_attached())),
             ("head-wal-clear", record(head_wal_clear())),
+            ("head-transfer", record(head_transfer())),
+            (
+                "head-transfer-accepted",
+                record({
+                    let mut head = head_transfer();
+                    head.transfer = Some(head.transfer.unwrap().decided(layout::Decision::Accept));
+                    head
+                }),
+            ),
             ("state-root", EpochState::of(&head_root(), 4, 2).encode()),
             ("state-first", EpochState::of(&head_root(), 5, 0).encode()),
             ("state-fast-wal", EpochState::of(&head_fast_wal(), 3, 0).encode()),
@@ -810,7 +823,12 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(39)),
             },
-            40..=42 => Self::read_as(case, bytes, Some(version)),
+            40 | 41 if case.starts_with("head-") => {
+                let record: layout::v41::Record =
+                    layout::decode(bytes).map_err(|e| e.to_string())?;
+                Ok(format!("{record:#?}"))
+            }
+            40..=43 => Self::read_as(case, bytes, Some(version)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -822,11 +840,12 @@ impl formats::golden::Family for BucketLayout {
     fn fingerprint(version: u32) -> Option<String> {
         let head = match version {
             39 => layout::v39::Record::fingerprint(),
-            40..=42 => Record::fingerprint(),
+            40 | 41 => layout::v41::Record::fingerprint(),
+            42 | 43 => Record::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
-            39..=42 => Mirror::fingerprint(),
+            39..=43 => Mirror::fingerprint(),
             _ => return None,
         };
         let states = match version {
@@ -875,6 +894,8 @@ impl BucketLayout {
             | "head-made"
             | "head-wal"
             | "head-wal-attached"
+            | "head-transfer-accepted"
+            | "head-transfer"
             | "head-wal-clear" => {
                 fmt(Record::decode(CELL, bytes).map(|record| format!("{record:#?}")))
             }
@@ -977,7 +998,7 @@ impl BucketLayout {
                         return Err(format!("missing key kind {reader_pin:?}"));
                     }
                 }
-                if version.is_some_and(|v| v >= 42) {
+                if version.is_some_and(|v| v >= layout::EPHEMERAL_KEEPER_MIN_FORMAT) {
                     let keeper = Kind::EphemeralKeeper { parent: CELL, at: 0, child: CHILD }.name();
                     if !seen.contains(&keeper) {
                         return Err(format!("missing key kind {keeper:?}"));
@@ -986,6 +1007,110 @@ impl BucketLayout {
                 Ok(lines.join("\n") + "\n")
             }
             _ => Err(format!("no case {case}")),
+        }
+    }
+}
+
+fn head_transfer() -> Head {
+    let mut target_wal = GOLDEN_WAL_UUID;
+    target_wal[15] ^= 1;
+    Head {
+        kind: Some(CellKind::Disk),
+        transfer: Some(layout::Transfer::new(
+            [7; 16],
+            vec![(CELL.id, 1)],
+            0x22,
+            4,
+            Some(target_wal),
+        )),
+        token: 3,
+        swaps: 3,
+        ..head_wal_attached()
+    }
+}
+
+#[test]
+fn transfer_rejects_illegal_owners_and_downlevel_encoders() {
+    let head = Head { paths: Paths::NEW, ..head_transfer() };
+    let record = Record::of(&head);
+    for storage in 1..10 {
+        assert!(matches!(
+            record.encode_for_storage(storage),
+            Err(crate::Error::FormatGated { needed: 10, .. })
+        ));
+    }
+    let (fmt10, bytes10) = record.encode_for_storage(10).unwrap();
+    assert_eq!(fmt10, 42);
+    assert_eq!(Record::decode(CELL, &bytes10).unwrap(), Record { format: fmt10, ..record.clone() });
+    let (fmt11, bytes11) = record.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER).unwrap();
+    assert_eq!(fmt11, FORMAT.current);
+    assert_eq!(Record::decode(CELL, &bytes11).unwrap(), record);
+    for invalid in [
+        layout::Transfer::new([0; 16], vec![(CELL.id, 1)], 22, 4, Some(layout::new_wal_uuid_v7())),
+        layout::Transfer::new(
+            [1; 16],
+            vec![(CELL.id, 1)],
+            record.holder,
+            4,
+            Some(layout::new_wal_uuid_v7()),
+        ),
+        layout::Transfer::new(
+            [1; 16],
+            vec![(CELL.id, 1)],
+            22,
+            record.token,
+            Some(layout::new_wal_uuid_v7()),
+        ),
+        layout::Transfer::new([1; 16], vec![(CELL.id, 1)], 22, 4, Some(GOLDEN_WAL_UUID)),
+        layout::Transfer::new([1; 16], vec![(CELL.id, 1)], 22, 4, Some([0; 16])),
+        layout::Transfer::new([1; 16], vec![(CELL.id, 1)], 22, 4, None),
+    ] {
+        let bad = Record { transfer: Some(invalid), ..record.clone() };
+        assert!(bad.encode_for_storage(10).is_err());
+        assert!(Record::decode(CELL, &layout::encode(&bad)).is_err());
+    }
+}
+
+#[test]
+fn transfer_reserves_room_for_either_decision_with_unknown_fields() {
+    let record = Record::of(&Head { paths: Paths::NEW, ..head_transfer() });
+    let plan = record.transfer.as_ref().unwrap();
+    let encoded = serde_json::to_value(plan).unwrap();
+    let mut fields: serde_json::Value = serde_json::from_str(encoded.as_str().unwrap()).unwrap();
+    fields["extension"] = "".into();
+    let base = serde_json::to_string(&fields).unwrap().len();
+    // "Accept" takes four bytes more than null. Include both edges of
+    // the input limit and every size in between the two decision limits.
+    for len in 4091..=4097 {
+        fields["extension"] = "x".repeat(len - base).into();
+        let wire = layout::encode(&fields.to_string());
+        let transfer: layout::Transfer = match layout::decode(&wire) {
+            Ok(t) => t,
+            Err(_) if len > 4096 => continue,
+            Err(err) => panic!("{err}"),
+        };
+        let pending = Record { transfer: Some(transfer.clone()), ..record.clone() };
+        if len > 4092 {
+            assert!(pending.encode_for_storage(10).is_err(), "accepted {len} bytes");
+            assert!(Record::decode(CELL, &layout::encode(&pending)).is_err());
+        } else {
+            let (fmt, bytes) = pending.encode_for_storage(10).unwrap();
+            assert_eq!(
+                Record::decode(CELL, &bytes).unwrap(),
+                Record { format: fmt, ..pending.clone() }
+            );
+        }
+        for (decision, extra) in [(layout::Decision::Accept, 4), (layout::Decision::Abort, 3)] {
+            let decided = Record { transfer: Some(transfer.decided(decision)), ..record.clone() };
+            if len + extra > 4096 {
+                assert!(decided.encode_for_storage(10).is_err());
+            } else {
+                let (fmt, bytes) = decided.encode_for_storage(10).unwrap();
+                assert_eq!(
+                    Record::decode(CELL, &bytes).unwrap(),
+                    Record { format: fmt, ..decided.clone() }
+                );
+            }
         }
     }
 }

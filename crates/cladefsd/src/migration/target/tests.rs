@@ -889,6 +889,57 @@ fn target_write_refuses_oversized_migration_files() {
     }
 }
 
+/// Stage a closed cell, including empty directories, before hand-over.
+fn stage_ephemeral_files_with(
+    daemon: &Arc<Daemon>,
+    runtime: &tokio::runtime::Runtime,
+    src: &Path,
+    req: MigratePrepareRequest,
+    seeded: bool,
+) -> MigrateHandOverRequest {
+    let migration = req.migration;
+    let (incarnation, token) = if seeded {
+        runtime.block_on(prepare_seeded(daemon, req)).unwrap()
+    } else {
+        runtime.block_on(prepare(daemon, req)).unwrap()
+    };
+    let (directories, _) = runtime.block_on(list_cell(src, false)).unwrap();
+    for subdir in directories {
+        let piece = MigrateFileRequest {
+            migration,
+            path: format!("{subdir}/"),
+            offset: 0,
+            bytes: Vec::new(),
+            len: 0,
+            holes: Vec::new(),
+        };
+        runtime.block_on(file(daemon, piece)).unwrap();
+    }
+    let digests = runtime.block_on(named(src)).unwrap();
+    for digest in &digests {
+        let bytes = std::fs::read(src.join(&digest.path)).unwrap();
+        let piece = MigrateFileRequest {
+            migration,
+            path: digest.path.clone(),
+            offset: 0,
+            bytes,
+            len: digest.len,
+            holes: Vec::new(),
+        };
+        runtime.block_on(file(daemon, piece)).unwrap();
+    }
+    MigrateHandOverRequest {
+        migration,
+        incarnation,
+        files: digests,
+        token,
+        #[allow(deprecated)]
+        placement_token: None,
+        #[allow(deprecated)]
+        bucket_backed: false,
+    }
+}
+
 /// Creates a real standalone ephemeral cell at `src`, prepares `migration` of it to `to`
 /// with `epoch`, stages all of its files via `file()`, and returns its `CellId` and the
 /// corresponding `MigrateHandOverRequest`.
@@ -917,42 +968,17 @@ fn stage_real_ephemeral(
         epoch,
         ..prepare_of(migration, to)
     };
-    let (incarnation, token) = runtime.block_on(prepare_seeded(daemon, req)).unwrap();
-    for subdir in runtime.block_on(dirs(src)).unwrap() {
-        let piece = MigrateFileRequest {
-            migration,
-            path: format!("{subdir}/"),
-            offset: 0,
-            bytes: Vec::new(),
-            len: 0,
-            holes: Vec::new(),
-        };
-        runtime.block_on(file(daemon, piece)).unwrap();
-    }
-    let digests = runtime.block_on(named(src)).unwrap();
-    for digest in &digests {
-        let bytes = std::fs::read(src.join(&digest.path)).unwrap();
-        let piece = MigrateFileRequest {
-            migration,
-            path: digest.path.clone(),
-            offset: 0,
-            bytes,
-            len: digest.len,
-            holes: Vec::new(),
-        };
-        runtime.block_on(file(daemon, piece)).unwrap();
-    }
-    let hand_over_req = MigrateHandOverRequest {
-        migration,
-        incarnation,
-        files: digests,
-        token,
-        #[allow(deprecated)]
-        placement_token: None,
-        #[allow(deprecated)]
-        bucket_backed: false,
-    };
+    let hand_over_req = stage_ephemeral_files_with(daemon, runtime, src, req, true);
     (child, hand_over_req)
+}
+
+fn stage_ephemeral_files(
+    daemon: &Arc<Daemon>,
+    runtime: &tokio::runtime::Runtime,
+    src: &Path,
+    req: MigratePrepareRequest,
+) -> MigrateHandOverRequest {
+    stage_ephemeral_files_with(daemon, runtime, src, req, false)
 }
 
 /// Creates a real forked ephemeral cell at `src` (with a valid parent origin in its
@@ -1010,41 +1036,7 @@ fn stage_forked_ephemeral(
         epoch,
         ..prepare_of(migration, to)
     };
-    let (incarnation, token) = runtime.block_on(prepare(daemon, req)).unwrap();
-    for subdir in runtime.block_on(dirs(src)).unwrap() {
-        let piece = MigrateFileRequest {
-            migration,
-            path: format!("{subdir}/"),
-            offset: 0,
-            bytes: Vec::new(),
-            len: 0,
-            holes: Vec::new(),
-        };
-        runtime.block_on(file(daemon, piece)).unwrap();
-    }
-    let digests = runtime.block_on(named(src)).unwrap();
-    for digest in &digests {
-        let bytes = std::fs::read(src.join(&digest.path)).unwrap();
-        let piece = MigrateFileRequest {
-            migration,
-            path: digest.path.clone(),
-            offset: 0,
-            bytes,
-            len: digest.len,
-            holes: Vec::new(),
-        };
-        runtime.block_on(file(daemon, piece)).unwrap();
-    }
-    let hand_over_req = MigrateHandOverRequest {
-        migration,
-        incarnation,
-        files: digests,
-        token,
-        #[allow(deprecated)]
-        placement_token: None,
-        #[allow(deprecated)]
-        bucket_backed: false,
-    };
+    let hand_over_req = stage_ephemeral_files(daemon, runtime, src, req);
     (child, origin, hand_over_req)
 }
 
@@ -1494,7 +1486,8 @@ fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
     };
     let (target_inc, token) = runtime.block_on(prepare(&target_daemon, req)).unwrap();
     assert_eq!(target_inc, target_eph.incarnation());
-    for subdir in runtime.block_on(dirs(&src_cell_dir)).unwrap() {
+    let (directories, _) = runtime.block_on(list_cell(&src_cell_dir, false)).unwrap();
+    for subdir in directories {
         runtime
             .block_on(file(
                 &target_daemon,

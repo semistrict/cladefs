@@ -288,11 +288,11 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(usage.objects).toBe(2); // note + gc/lease
 	});
 
-	it("retires decommissioned v42 ephemeral keepers during sweep and single-cell passes", async () => {
+	it("retires decommissioned v43 ephemeral keepers during sweep and single-cell passes", async () => {
 		await env.BUCKET.put(
 			"metadata.json",
 			new TextEncoder().encode(
-				JSON.stringify({ format: 1, storage: 10, fxfs: 66, storage_versions: [10] }) + "\n",
+				JSON.stringify({ format: 1, storage: 11, fxfs: 66, storage_versions: [11] }) + "\n",
 			),
 		);
 		const inc = "000000000000a"; // 10 in base32
@@ -305,7 +305,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		const tombstoneKey = `ephemeral/0000000000000/${inc}.decommissioned`;
 		await env.BUCKET.put(
 			keeperKey,
-			new TextEncoder().encode(JSON.stringify({ format: 42, swaps: 0, incarnations: [10] })),
+			new TextEncoder().encode(JSON.stringify({ format: 43, swaps: 0, incarnations: [10] })),
 		);
 		await env.BUCKET.put(indexKey, new Uint8Array());
 		await env.BUCKET.put(tombstoneKey, new Uint8Array());
@@ -327,11 +327,11 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(await env.BUCKET.head(keeperKey)).toBeNull();
 		expect(await env.BUCKET.head(indexKey)).toBeNull();
 
-		// Queue pass with `hasDecommissioned: true` retires a late v42 keeper (no index entry)
+		// Queue pass with `hasDecommissioned: true` retires a late v43 keeper (no index entry)
 		// without re-walking `ephemeral/<B>/` or carrying the full tombstone list in the message.
 		await env.BUCKET.put(
 			keeperKey,
-			new TextEncoder().encode(JSON.stringify({ format: 42, swaps: 0, incarnations: [10] })),
+			new TextEncoder().encode(JSON.stringify({ format: 43, swaps: 0, incarnations: [10] })),
 		);
 		let ackedLate = false;
 		await worker.queue(
@@ -366,7 +366,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		// Single-cell POST /cell/0/3 also reaches the index walk directly through collectCell.
 		await env.BUCKET.put(
 			keeperKey,
-			new TextEncoder().encode(JSON.stringify({ format: 42, swaps: 0, incarnations: [10] })),
+			new TextEncoder().encode(JSON.stringify({ format: 43, swaps: 0, incarnations: [10] })),
 		);
 		await env.BUCKET.put(indexKey, new Uint8Array());
 		const cellRes = await SELF.fetch("http://example.com/cell/0/3", {
@@ -383,7 +383,7 @@ describe("cladefs-gc Worker + WASM", () => {
 		await env.BUCKET.put(
 			"metadata.json",
 			new TextEncoder().encode(
-				JSON.stringify({ format: 1, storage: 10, fxfs: 66, storage_versions: [10] }) + "\n",
+				JSON.stringify({ format: 1, storage: 11, fxfs: 66, storage_versions: [11] }) + "\n",
 			),
 		);
 		const inc = "000000000000b"; // 11 in base32
@@ -401,7 +401,7 @@ describe("cladefs-gc Worker + WASM", () => {
 			const indexKey = `ephemeral/0000000000000/${inc}/${parentTenant}.${parentCell}.${at}.${parentTenant}.${childCell}`;
 			await env.BUCKET.put(
 				keeperKey,
-				new TextEncoder().encode(JSON.stringify({ format: 42, swaps: 0, incarnations: [11] })),
+				new TextEncoder().encode(JSON.stringify({ format: 43, swaps: 0, incarnations: [11] })),
 			);
 			await env.BUCKET.put(indexKey, new Uint8Array());
 		}

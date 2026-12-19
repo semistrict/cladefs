@@ -1,5 +1,5 @@
 EphemeralKeeper {
-    format: 42,
+    format: 43,
     swaps: 2,
     incarnations: {},
     unknown: {},

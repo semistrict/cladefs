@@ -337,14 +337,20 @@ A host-local cell kept on one host's disk alone, never uploaded until promoted, 
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
 
 **Ephemeral keeper**:
-The per-child bucket object `<parent>/refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>` (bucket layout 42, storage 10) holding the JSON set of live host incarnations for an ephemeral fork (`{format, swaps, incarnations}`), joined and retired by conditional write (`PutMode::Update`) with an empty incarnation set (`swaps >= 1`) as the terminal retired state before deletion; an unmigrated sole owner retires it with a plain `DELETE`. Replaces the per-incarnation `<parent>/refs/<at>/ephemeral.<INC>.<child>` key so `collector::abandon` decides abandonment with one atomic `GET` independent of sibling count or listing atomicity.
+The per-child bucket object `<parent>/refs/<at>/ephemeral/<CHILD_TENANT>.<CHILD_ID>` (bucket layout 43, storage 11) holding the JSON set of live host incarnations for an ephemeral fork (`{format, swaps, incarnations}`), joined and retired by conditional write (`PutMode::Update`) with an empty incarnation set (`swaps >= 1`) as the terminal retired state before deletion; an unmigrated sole owner retires it with a plain `DELETE`. Replaces the per-incarnation `<parent>/refs/<at>/ephemeral.<INC>.<child>` key so `collector::abandon` decides abandonment with one atomic `GET` independent of sibling count or listing atomicity.
 
 **Promote** (an ephemeral cell):
 Migrating an ephemeral disk cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`, board 14975): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and retiring its ephemeral reference.
 
 **Hand over**:
-Moving an ephemeral cell's writing from one host to another in a live migration: the source gives the cell up, then names its last commit, from which alone the target opens it.
+Moving a cell's writing between hosts during live migration. An ephemeral cell's source gives the cell up and names the last commit from which the target opens it. A bucket-backed cell's **pending hand-over** reserves its taking for a peer at a higher token. The first cell in the group records one decision for all members (bucket layout 42, storage 10).
 _Avoid_: take (a bucket cell's, by its head), failover
+
+**Post-copy** (guest memory):
+Resuming a VM on a peer before all its RAM arrives. The receiving memory backend reads faulting pages from the paused source and actively copies the remaining pages, including any that the guest never touches. The VM manager waits for completion before retiring the source.
+
+**Host migration**:
+Moving the running VMs off a source host. The manager fences scheduling and groups each source memory cell with that VM’s writable disk and SQLite cells. It limits concurrent moves. `FinishVmMigration` confirms one VM’s RAM and persistent cells on the destination so the manager can stop that source VM. Once all have exited, `FinishHostMigration` checks the completed tickets and closes the source daemon to new memory backends. Decommissioning the host is a separate step.
 
 **Decommission** (a host):
 The VM manager's saying a host is gone for good, which retires every reference naming its incarnation, in every bucket, and leaves its tombstone there, which refuses that incarnation's references from then on.

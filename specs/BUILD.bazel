@@ -18,6 +18,7 @@ _SPECS = [
     "ephemeral",
     "ephemeral-keeper",
     "fdisk-reclaim",
+    "host-migration",
     "part-slabs",
     "placed-parts",
     "promote",

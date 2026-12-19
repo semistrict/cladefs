@@ -346,9 +346,14 @@ pub(super) async fn prepare_on(
     let linked_site = site.clone();
     let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
         .map_err(|err| failed(&err.to_string()))?;
-    let linking_daemon = Arc::clone(daemon);
+    // Hold a weak reference to `daemon`: `ask_peers_on` stores `asking` on `daemon.host`, so a
+    // strong `Arc<Daemon>` here would form a permanent `Daemon -> host -> Peers -> Daemon` cycle.
+    let linking_daemon = Arc::downgrade(daemon);
     let asking = Peers::new(address, move |peer| {
-        link(&linking_daemon, peer, (&linked, region, &linked_site))
+        let Some(daemon) = linking_daemon.upgrade() else {
+            return Arc::new(StoppedLink);
+        };
+        link(&daemon, peer, (&linked, region, &linked_site))
     });
     asking.set(peers);
     cladefs_core::bucket::ask_peers_on(&daemon.host, bucket.clone(), asking)?;
@@ -1600,6 +1605,45 @@ struct Server {
 
 #[tonic::async_trait]
 impl proto::peer_server::Peer for Server {
+    type ReadCellTailStream = crate::migration::handover::Tail;
+    async fn read_cell_tail(
+        &self,
+        request: Request<proto::ReadCellTailRequest>,
+    ) -> Result<Response<Self::ReadCellTailStream>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        crate::migration::handover::read(&self.daemon, req).await.map(Response::new)
+    }
+    async fn check_cell_handover(
+        &self,
+        request: Request<proto::CheckCellHandoverRequest>,
+    ) -> Result<Response<proto::CheckCellHandoverResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        crate::migration::handover::check(&self.daemon, req).await?;
+        Ok(Response::new(proto::CheckCellHandoverResponse {}))
+    }
+
+    async fn read_guest_ram(
+        &self,
+        request: Request<proto::ReadGuestRamRequest>,
+    ) -> Result<Response<proto::ReadGuestRamResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        #[cfg(any(target_os = "linux", madsim))]
+        {
+            self.daemon.ram_exports().read_ram(req).await.map(Response::new)
+        }
+        #[cfg(not(any(target_os = "linux", madsim)))]
+        Err(Status::unimplemented("requires Linux userfaultfd"))
+    }
+
     async fn migrate_prepare(
         &self,
         request: Request<proto::MigratePrepareRequest>,
@@ -1875,6 +1919,15 @@ struct Grpc {
     bucket: String,
     region: Option<Region>,
     site: String,
+}
+
+/// Peer [`Link`] returned if a `Peers` callback fires after its owning [`Daemon`] has been dropped.
+struct StoppedLink;
+
+impl Link for StoppedLink {
+    fn get(&self, _asked: Asked) -> BoxFuture<'static, Result<Option<Vec<u8>>, Refusal>> {
+        Box::pin(async { Err(Refusal::Failed("daemon stopped".to_owned())) })
+    }
 }
 
 impl Link for Grpc {

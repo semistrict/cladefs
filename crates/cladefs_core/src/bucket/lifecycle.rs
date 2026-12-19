@@ -869,11 +869,11 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
 }
 
 /// Verifies that an unmigrated ephemeral fork's whole lifecycle (fork, open, local write/commit,
-/// close, delete) asks the exact same number of bucket requests and round trips under storage v10
-/// (per-child v42 `EphemeralKeeper` with sole-owner plain `DELETE`) as under storage v9 (legacy
+/// close, delete) asks the exact same number of bucket requests and round trips under storage v11
+/// (per-child v43 `EphemeralKeeper` with sole-owner plain `DELETE`) as under storage v10 (legacy
 /// `ephemeral.<inc>.<child>`), with 0 GETs and 0 PUTs on delete.
 #[tokio::test(flavor = "multi_thread")]
-async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_at_v9_and_v10() {
+async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_at_v10_and_v11() {
     use std::collections::BTreeMap;
 
     let measure = async |storage: u32| {
@@ -924,19 +924,22 @@ async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_at_v9_and_v10() 
         (fork_asked.cost(), fork_verbs, open_asked.cost(), open_verbs, del_asked.cost(), del_verbs)
     };
 
-    let v9 = measure(bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL).await;
-    let v10 = measure(bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER).await;
+    let legacy = measure(bucket_cell::layout::STORAGE_TRANSFER).await;
+    let keeper = measure(bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER).await;
 
-    assert_eq!(v10.0, v9.0, "fork cost must match between storage v9 and v10");
-    assert_eq!(v10.1, v9.1, "fork request verbs must match between storage v9 and v10");
-    assert_eq!(v10.2, v9.2, "open/write/close cost must match between storage v9 and v10");
-    assert_eq!(v10.3, v9.3, "open/write/close request verbs must match between storage v9 and v10");
-    assert_eq!(v10.4, v9.4, "delete cost must match between storage v9 and v10");
-    assert_eq!(v10.5, v9.5, "delete request verbs must match between storage v9 and v10");
-    assert_eq!(v10.5.get("get").copied().unwrap_or(0), 0, "sole-owner delete must issue 0 GETs");
-    assert_eq!(v10.5.get("put").copied().unwrap_or(0), 0, "sole-owner delete must issue 0 PUTs");
+    assert_eq!(keeper.0, legacy.0, "fork cost must match between storage v10 and v11");
+    assert_eq!(keeper.1, legacy.1, "fork request verbs must match between storage v10 and v11");
+    assert_eq!(keeper.2, legacy.2, "open/write/close cost must match between storage v10 and v11");
     assert_eq!(
-        v10.5.get("delete").copied().unwrap_or(0),
+        keeper.3, legacy.3,
+        "open/write/close request verbs must match between storage v10 and v11"
+    );
+    assert_eq!(keeper.4, legacy.4, "delete cost must match between storage v10 and v11");
+    assert_eq!(keeper.5, legacy.5, "delete request verbs must match between storage v10 and v11");
+    assert_eq!(keeper.5.get("get").copied().unwrap_or(0), 0, "sole-owner delete must issue 0 GETs");
+    assert_eq!(keeper.5.get("put").copied().unwrap_or(0), 0, "sole-owner delete must issue 0 PUTs");
+    assert_eq!(
+        keeper.5.get("delete").copied().unwrap_or(0),
         2,
         "sole-owner delete must issue exactly 2 DELETEs (keeper + index)"
     );
