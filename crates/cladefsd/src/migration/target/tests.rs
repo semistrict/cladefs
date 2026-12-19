@@ -1318,3 +1318,242 @@ fn prepare_refuses_missing_v42_keeper() {
         .unwrap_err();
     assert!(err.message().contains("deleted"), "expected missing v42 keeper refusal, got {err:?}");
 }
+
+/// Board 19117: when a bucket ratchets live from storage 9 to 10, a migration target whose cached
+/// `Ratchet` is still 9 MUST reload the home bucket's gates before joining `ephemeral/<child>` at
+/// Prepare and HandOver. Otherwise the target writes only a legacy `ephemeral.<inc>.<child>` key;
+/// decommissioning the source before `transfer_promotion` deletes the v42 keeper and lets
+/// `collector::abandon` abandon the live cell's format-42 staged head.
+#[test]
+fn stale_target_ratchet_joins_v42_keeper_and_preserves_staged_head() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::layout::{self, STORAGE_EPHEMERAL_KEEPER};
+
+    let dir = crate::tests::isolated_test_dir();
+    let bucket_dir = dir.path().join("bucket");
+    std::fs::create_dir_all(&bucket_dir).unwrap();
+    let bucket_url = format!("file://{}", bucket_dir.display());
+    // SAFETY: nextest runs each test in a process of its own.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+    // 1. Format the bucket at storage 9 (`STORAGE_EPHEMERAL_KEEPER - 1`).
+    runtime.block_on(async {
+        let local = bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(bucket_cell::local::Local::new(&bucket_dir).unwrap()),
+            "",
+        );
+        bucket_cell::gates::spread(
+            formats::Gates { storage: STORAGE_EPHEMERAL_KEEPER - 1, ..formats::Gates::current() },
+            &local,
+        )
+        .await
+        .unwrap();
+    });
+
+    // 2. Boot the target daemon and open the bucket while it is still at storage 9 (target's
+    //    cached `Ratchet` is stuck at 9).
+    let target_daemon = Daemon::new();
+    let target_disk = dir.path().join("target-disk");
+    std::fs::create_dir_all(&target_disk).unwrap();
+    let target_root = host_fs::canonicalize(&target_disk).unwrap();
+    target_daemon.configure_disks(std::slice::from_ref(&target_root)).unwrap();
+    let _ = cladefs_core::bucket::set_kms_on(
+        &target_daemon.host,
+        Arc::new(extent_keys::testing::KnownKms),
+    );
+    let target_cells_root =
+        target_daemon.disk_pool().unwrap().cell_roots().into_iter().next().unwrap();
+    let target_eph = runtime
+        .block_on(ephemeral_host::open_on(
+            &target_daemon.host,
+            &target_cells_root.join("ephemeral"),
+        ))
+        .unwrap();
+    let target_bucket = runtime
+        .block_on(cladefs_core::host_cell::bucket_loaded_on(&target_daemon.host, &bucket_url))
+        .unwrap();
+    assert_eq!(
+        target_bucket.ratchet().storage(),
+        STORAGE_EPHEMERAL_KEEPER - 1,
+        "target daemon must start with stale view 9"
+    );
+
+    // 3. Ratchet the bucket live to storage 10 (`STORAGE_EPHEMERAL_KEEPER`).
+    runtime.block_on(async {
+        let local = bucket_cell::object_bucket::ObjectBucket::new(
+            Arc::new(bucket_cell::local::Local::new(&bucket_dir).unwrap()),
+            "",
+        );
+        bucket_cell::gates::ratchet(&local, Some(STORAGE_EPHEMERAL_KEEPER), None).await.unwrap();
+    });
+
+    // 4. Boot the source daemon AFTER the ratchet (source view = 10), create a parent + version,
+    //    fork an ephemeral cell (writing v42 keeper `{source_inc}`), and stage a format-42
+    //    promotion head (`promoting = Some(source_inc)`).
+    let source_daemon = Daemon::new();
+    let source_disk = dir.path().join("source-disk");
+    std::fs::create_dir_all(&source_disk).unwrap();
+    let source_root = host_fs::canonicalize(&source_disk).unwrap();
+    source_daemon.configure_disks(std::slice::from_ref(&source_root)).unwrap();
+    let _ = cladefs_core::bucket::set_kms_on(
+        &source_daemon.host,
+        Arc::new(extent_keys::testing::KnownKms),
+    );
+    let source_cells_root =
+        source_daemon.disk_pool().unwrap().cell_roots().into_iter().next().unwrap();
+    let source_eph = runtime
+        .block_on(ephemeral_host::open_on(
+            &source_daemon.host,
+            &source_cells_root.join("ephemeral"),
+        ))
+        .unwrap();
+    let source_inc = source_eph.incarnation();
+    let source_bucket = runtime
+        .block_on(cladefs_core::host_cell::bucket_loaded_on(&source_daemon.host, &bucket_url))
+        .unwrap();
+    assert_eq!(
+        source_bucket.ratchet().storage(),
+        STORAGE_EPHEMERAL_KEEPER,
+        "source daemon must see storage 10"
+    );
+
+    let src_cell_dir = source_cells_root.join("src-vm");
+    let parent_dir = source_cells_root.join("src-parent");
+    let (child, origin) = runtime.block_on(async {
+        let parent = cladefs_core::Opening::here_on(
+            source_daemon.host.clone(),
+            cladefs_core::ArenaChoice::BypassCache,
+        )
+        .unwrap()
+        .create(&parent_dir, 1 << 20, cladefs_core::host_cell::CellOf::New(1))
+        .await
+        .unwrap();
+        let parent_id = parent.cell();
+        parent.commit(None).await.unwrap();
+        let version = parent.make_version(None).await.unwrap();
+        parent.wait_uploaded().await.unwrap();
+        parent.close().await;
+        let child = crate::cells::fork_ephemeral_of_version(
+            &source_daemon,
+            parent_id,
+            version,
+            src_cell_dir.clone(),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let entry = source_eph.entry(child).await.unwrap().expect("source ephemeral entry");
+        let keys = bucket_cell::lifecycle::PromoteKeys {
+            owner: 99,
+            kek: None,
+            deks: Vec::new(),
+            inherited: Vec::new(),
+        };
+        let promoted = bucket_cell::lifecycle::promote_ephemeral(
+            &*source_bucket,
+            child,
+            bucket_cell::cell::Kind::Disk,
+            Some(entry.origin),
+            source_inc,
+            &keys,
+        )
+        .await
+        .unwrap();
+        match promoted {
+            bucket_cell::lifecycle::Promoted::Ready(head) => {
+                assert_eq!(
+                    head.format,
+                    layout::format_for_storage(STORAGE_EPHEMERAL_KEEPER),
+                    "source at view 10 must write format-42 staged head"
+                );
+            }
+            other => panic!("expected Promoted::Ready, got {other:?}"),
+        }
+        (child, entry.origin)
+    });
+
+    // 5. Migrate from source to target (target's cached Ratchet is still 9). Pause right before
+    //    `transfer_promotion` so the staged head still names `source_inc` while target holds the
+    //    cell live after HandOver.
+    let migration = 0x99;
+    let dst_cell_dir = target_cells_root.join("dst-vm");
+    let req = MigratePrepareRequest {
+        tenant: child.tenant,
+        cell: child.id,
+        parent_tenant: origin.parent.tenant,
+        parent_cell: origin.parent.id,
+        at: origin.at,
+        parent_epoch: origin.epoch,
+        bucket: bucket_url.clone(),
+        epoch: 1,
+        ..prepare_of(migration, &dst_cell_dir)
+    };
+    let (target_inc, token) = runtime.block_on(prepare(&target_daemon, req)).unwrap();
+    assert_eq!(target_inc, target_eph.incarnation());
+    for subdir in runtime.block_on(dirs(&src_cell_dir)).unwrap() {
+        runtime
+            .block_on(file(
+                &target_daemon,
+                MigrateFileRequest {
+                    migration,
+                    path: format!("{subdir}/"),
+                    offset: 0,
+                    bytes: Vec::new(),
+                    len: 0,
+                    holes: Vec::new(),
+                },
+            ))
+            .unwrap();
+    }
+    let digests = runtime.block_on(named(&src_cell_dir)).unwrap();
+    for digest in &digests {
+        let bytes = std::fs::read(src_cell_dir.join(&digest.path)).unwrap();
+        runtime
+            .block_on(file(
+                &target_daemon,
+                MigrateFileRequest {
+                    migration,
+                    path: digest.path.clone(),
+                    offset: 0,
+                    bytes,
+                    len: digest.len,
+                    holes: Vec::new(),
+                },
+            ))
+            .unwrap();
+    }
+    fail::cfg("ephemeral_host::transfer_promotion", "1*return").unwrap();
+    let _ = runtime.block_on(hand_over(
+        &target_daemon,
+        MigrateHandOverRequest {
+            migration,
+            incarnation: target_inc,
+            files: digests,
+            token,
+            #[allow(deprecated)]
+            placement_token: None,
+            #[allow(deprecated)]
+            bucket_backed: false,
+        },
+    ));
+    fail::remove("ephemeral_host::transfer_promotion");
+
+    // 6. Decommission the source host after handover and run a collector pass: the staged head
+    //    MUST survive because target_inc is alive and joined the v42 keeper.
+    runtime.block_on(async {
+        let eph_buckets = bucket_cell::lifecycle::ephemeral_buckets(&*source_bucket).await.unwrap();
+        bucket_cell::lifecycle::decommission(&*source_bucket, &eph_buckets, source_inc, 100)
+            .await
+            .unwrap();
+        bucket_cell::collector::Collector::new().collect(&*source_bucket, 77).await.unwrap();
+        let head = bucket_cell::head::get(&*source_bucket, child).await.unwrap();
+        assert!(
+            head.as_ref().is_some_and(|h| !h.deleted() && h.promoting == Some(source_inc)),
+            "stale target ratchet must not let collector::abandon end a live migrated staged head: {head:?}"
+        );
+    });
+}

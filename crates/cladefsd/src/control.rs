@@ -2310,6 +2310,19 @@ impl Cladefsd for Control {
             }
             let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
             let what = format!("decommissioning host {said}");
+            // Board 19117: if this daemon opened its home bucket before a live ratchet to
+            // `STORAGE_EPHEMERAL_KEEPER`, reload gates before decommissioning another host so
+            // `lifecycle::decommission` CAS-retires v42 keepers instead of skipping them and
+            // deleting their index entries.
+            {
+                use bucket_cell::Bucket as _;
+                if bucket.ratchet().storage() < bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER {
+                    let own = bucket.own();
+                    bucket_cell::gates::load_for_host(&*own, own.ratchet())
+                        .await
+                        .map_err(|err| bucket_status(&what, err))?;
+                }
+            }
             let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
                 .await
                 .ok_or_else(|| status(Errno::ECONNABORTED))?

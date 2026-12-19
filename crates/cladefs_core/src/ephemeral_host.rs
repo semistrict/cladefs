@@ -858,6 +858,9 @@ impl Host {
             // conditional PUT (exact 2-DELETE parity on the hot path). When `cached.is_some()` we
             // already know this host created a v42 keeper, avoiding a cross-bucket
             // `storage_for(origin.parent)` metadata GET (review 1505 finding 6395).
+            // Stale-ratchet safety (board 19117): if `cached.is_none()` and the host's view is
+            // still `< STORAGE_EPHEMERAL_KEEPER`, ratchets are monotonic and restarts reload
+            // `metadata.json`, so this unmigrated sole owner could only have written a legacy key.
             let (delete_v42, delete_legacy) = if cached.is_some() {
                 (true, false)
             } else if bucket.storage_for(origin.parent).await?

@@ -474,6 +474,10 @@ impl Reference {
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, id);
         let indexed = owner.bucket.create_reader_reference(&index).await;
         indexed.map_err(|err| Unpublished::of_put(&index, err))?;
+        // Stale-ratchet safety (board 19117): version readers mint a fresh unique ID, never stage
+        // a promotion head, and never migrate. A stale view `< STORAGE_EPHEMERAL_KEEPER` writes
+        // and retires only its own legacy `ephemeral.<inc>.<id>` key, which parent GC keeps at all
+        // storage versions.
         let (key, body) = if storage >= layout::STORAGE_EPHEMERAL_KEEPER {
             owner.v42 = true;
             let keeper =
@@ -630,6 +634,10 @@ impl Publications {
                     {
                         continue;
                     }
+                    // Stale-ratchet safety (board 19117): `Readers` holds an exclusive `Flock` and
+                    // unique incarnation per boot, so a stale view `< STORAGE_EPHEMERAL_KEEPER` on
+                    // this daemon means this incarnation could only have published legacy keys
+                    // (ratchets are monotonic and never regress).
                     let storage = bucket.storage_for(parent).await.map_err(failed)?;
                     let (found_v42, found_legacy) = if storage >= layout::STORAGE_EPHEMERAL_KEEPER {
                         let keeper_key = layout::ephemeral_keeper(parent, at, child);

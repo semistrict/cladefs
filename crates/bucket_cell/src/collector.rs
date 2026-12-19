@@ -390,6 +390,10 @@ pub async fn retire_decommissioned_ephemeral_indexes(
     // The index lives in `parent`'s own home bucket (`ephemeral/<B>/`), so this bucket's own
     // ratchet determines whether v42 keepers may exist here without a per-entry `storage_for` GET
     // (review 1505 finding 6395).
+    // Stale-ratchet safety (board 19117): every collector entry point (`cladefs-gc`, `gc_wasm`,
+    // `cladefs_core::collect::pass`) reloads `gates::load_for_host` before sweeping; even if a
+    // bucket ratchets mid-sweep while `v42 == false`, the host's tombstone stays in the bucket so
+    // the dropped-origin body-read backstop and `abandon` still retire any v42 keeper.
     let v42 = bucket.ratchet().storage() >= layout::STORAGE_EPHEMERAL_KEEPER;
     let mut retired = 0usize;
     for &inc in tombstones.intersection(&indexed_incs) {

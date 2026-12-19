@@ -868,6 +868,10 @@ mod full_ops {
         let storage = bucket.storage_for(origin.parent).await?;
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
         bucket::create(bucket, &index, Vec::new()).await?;
+        // Stale-ratchet safety (board 19117): a new fork has no staged promotion head yet. If this
+        // host's cached view is still `< STORAGE_EPHEMERAL_KEEPER`, writing the legacy key is safe:
+        // parent GC preserves legacy keys at every storage version, and any later migration or
+        // promotion either reloads gates + ensures the v42 keeper or caps the staged head `< 42`.
         if storage < layout::STORAGE_EPHEMERAL_KEEPER {
             let reference =
                 layout::ephemeral_reference(origin.parent, origin.at, incarnation, child);
@@ -1070,6 +1074,10 @@ mod full_ops {
         ambiguous: &std::sync::atomic::AtomicBool,
     ) -> Result<(), Error> {
         let mut need_legacy = delete_legacy;
+        // Stale-ratchet safety (board 19117): this path retires `incarnation`'s own membership. A
+        // host can only have joined a v42 keeper if its ratchet was already `>= 10` (and ratchets
+        // are monotonic; restarts reload `metadata.json`), so a stale view `< 10` with `hint.is_none()`
+        // implies this host only ever wrote a legacy key for `child`.
         let use_v42 = if hint.is_some() {
             true
         } else {
@@ -1166,6 +1174,8 @@ mod full_ops {
         origin: Origin,
         child: CellId,
     ) -> Result<bool, Error> {
+        // Stale-ratchet safety (board 19117): probes `ephemeral/<child>` unconditionally without
+        // consulting `storage_for` / `ratchet()`, falling back to legacy keys on `NotFound`.
         let keeper_key = layout::ephemeral_keeper(origin.parent, origin.at, child);
         if let Some(object) = bucket::get(bucket, &keeper_key).await? {
             let keeper = layout::EphemeralKeeper::decode(&object.bytes)?;
@@ -1331,6 +1341,13 @@ mod full_ops {
             .map(|(origin, child)| {
                 let dead = &dead;
                 async move {
+                    // Stale-ratchet safety (board 19117): `cladefsctl decommission-host` opens the
+                    // bucket fresh, `cladefsd::control::decommission_host` reloads home gates when
+                    // `< STORAGE_EPHEMERAL_KEEPER`, `Readers::retire` only retires its own previous
+                    // reader incarnation (monotonic ratchet), and foreign member buckets are read
+                    // fresh by `RoutedBucket::storage_for`. Even if a bucket ratchets mid-call, the
+                    // tombstone written above ensures dropped-origin GC and `abandon` still retire
+                    // any v42 keeper.
                     if bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
                     {
                         retire_ephemeral_keeper_incarnations(
