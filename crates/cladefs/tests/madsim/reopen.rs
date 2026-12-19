@@ -1324,24 +1324,7 @@ async fn compared_on(
         })
         .await
         .map_err(|err| format!("the shadow's openings: {err}"))?;
-    let mut reopened = daemon.held();
-    // Wait on the shadow daemon if any live reopened cell's lazy open is still settling so
-    // `compare_cells` has a settled shadow snapshot instead of a `(false, false)` unsettled pair
-    // (review 1036 #5673). Use `SHADOW_WITHIN` rather than 1 s because `ObjectBucket::put_opts`
-    // can hold `states::create` up to `ZOMBIE_HOLD` (8 s) under BUGGIFY, and stop early if a
-    // cell's uploader permanently failed so errors are never masked (board 17030).
-    let shadow_settling = |held: &Held| {
-        held.cells
-            .values()
-            .any(|cell| cell.upload_failed.is_none() && matches!(cell.versions, Some((_, false))))
-    };
-    if shadow_settling(&reopened) {
-        let settle_deadline = madsim::time::Instant::now() + SHADOW_WITHIN;
-        while shadow_settling(&reopened) && madsim::time::Instant::now() < settle_deadline {
-            madsim::time::sleep(Duration::from_millis(5)).await;
-            reopened = daemon.held();
-        }
-    }
+    let reopened = daemon.held();
     // A cell the shadow opened that failed there, refusing all: as a cell it can't open.
     for (cell, why) in &reopened.failed {
         found.push(format!("cell {cell}, opened on a fresh daemon, failed there: {why}"));
@@ -1453,25 +1436,8 @@ fn compare_cells(live: &Held, shadow: &Held, decided: &BTreeMap<CellId, Decided>
         differ("own bytes", held.own.to_string(), again.own.to_string());
         differ("inherited bytes", held.inherited.to_string(), again.inherited.to_string());
         differ("extents", extents(held), extents(again));
-        if let (Some((live, live_settled)), Some((fresh, fresh_settled))) =
-            (&held.versions, &again.versions)
-        {
-            match (*live_settled, *fresh_settled) {
-                (true, true) => differ("versions", format!("{live:?}"), format!("{fresh:?}")),
-                (false, true) if !live.is_subset(fresh) => {
-                    differ("versions", format!("{live:?} (unsettled)"), format!("{fresh:?}"));
-                }
-                (true, false) if !fresh.is_subset(live) => {
-                    differ("versions", format!("{live:?}"), format!("{fresh:?} (unsettled)"));
-                }
-                (false, false) => {
-                    found.push(format!(
-                        "cell {cell}'s versions: {live:?} (unsettled) here, \
-                         {fresh:?} (unsettled) on a fresh daemon"
-                    ));
-                }
-                _ => {}
-            }
+        if let (Some(live), Some(fresh)) = (&held.versions, &again.versions) {
+            differ("versions", format!("{live:?}"), format!("{fresh:?}"));
         }
     }
     found
