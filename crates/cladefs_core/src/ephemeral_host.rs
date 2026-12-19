@@ -855,11 +855,14 @@ impl Host {
         if entry.epoch == 0 && entry.migrating.is_none() {
             // Unmigrated sole owner: no migration ever started for `child` (`Entry::epoch == 0`
             // and `Prepare::decode` rejects `epoch == 0`), so plain `DELETE` skips GET and
-            // conditional PUT (exact 2-DELETE parity on the hot path).
-            let storage = bucket.storage_for(origin.parent).await?;
+            // conditional PUT (exact 2-DELETE parity on the hot path). When `cached.is_some()` we
+            // already know this host created a v42 keeper, avoiding a cross-bucket
+            // `storage_for(origin.parent)` metadata GET (review 1505 finding 6395).
             let (delete_v42, delete_legacy) = if cached.is_some() {
                 (true, false)
-            } else if storage >= bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER {
+            } else if bucket.storage_for(origin.parent).await?
+                >= bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER
+            {
                 (true, true)
             } else {
                 (false, true)

@@ -111,30 +111,15 @@ pub struct LiveCellResult {
 }
 
 /// Outcome of [`retireDecommissionedEphemeral`]: dead ephemeral references retired from
-/// `ephemeral/<B>/<INC>/` and the bucket's decommissioned host incarnation set.
+/// `ephemeral/<B>/<INC>/` and whether the bucket holds at least one decommissioned tombstone
+/// (kept O(1) so Cloudflare Queue messages never grow with tombstone history, review 1505
+/// finding 6392).
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RetireEphemeralResult {
     pub retired: usize,
-    pub decommissioned: Vec<String>,
-}
-
-/// Parses a JSON array of base32 incarnation IDs into a decommissioned-incarnation set.
-pub fn parse_decommissioned(json: &str) -> Result<BTreeSet<u64>, String> {
-    if json.trim().is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let names: Vec<String> = serde_json::from_str(json)
-        .map_err(|err| format!("invalid decommissioned JSON: {err}"))?;
-    let mut set = BTreeSet::new();
-    for name in names {
-        let inc = base32_id::parse(&name)
-            .ok_or_else(|| format!("invalid base32 incarnation id {name:?}"))?;
-        if inc != 0 {
-            set.insert(inc);
-        }
-    }
-    Ok(set)
+    pub has_decommissioned: bool,
+    pub decommissioned_count: usize,
 }
 
 /// Parses a `TENANT/CELL` base32 cell ID.
@@ -504,9 +489,9 @@ mod wasm_api {
     }
 
     /// Walks `ephemeral/<B>/` once per sweep, retiring any remaining index entries for
-    /// decommissioned incarnations and returning JSON [`RetireEphemeralResult`] so the Worker can
-    /// pass the decommissioned incarnation set down to queued `collectCell` passes without
-    /// per-cell index listings.
+    /// decommissioned incarnations and returning JSON [`RetireEphemeralResult`] (`hasDecommissioned`
+    /// boolean + count) so the Worker passes an O(1) flag down to queued `collectCell` passes
+    /// without per-cell index listings or growing queue message sizes (review 1505 finding 6392).
     #[wasm_bindgen(js_name = "retireDecommissionedEphemeral")]
     pub async fn retire_decommissioned_ephemeral(bridge: R2Bridge) -> Result<String, JsValue> {
         let bucket = JsBucket::new(bridge);
@@ -516,9 +501,12 @@ mod wasm_api {
             bucket_cell::collector::retire_decommissioned_ephemeral_indexes(&bucket, own, None)
                 .await
                 .map_err(err_to_js)?;
-        let decommissioned =
-            walk.decommissioned.into_iter().map(|inc| Short(inc).to_string()).collect();
-        to_json(&RetireEphemeralResult { retired: walk.retired, decommissioned })
+        let decommissioned_count = walk.decommissioned.len();
+        to_json(&RetireEphemeralResult {
+            retired: walk.retired,
+            has_decommissioned: decommissioned_count > 0,
+            decommissioned_count,
+        })
     }
 
     /// Runs one GC pass over a single cell, returning JSON [`CollectResult`].
@@ -530,12 +518,15 @@ mod wasm_api {
         sweep_since_ms: Option<f64>,
         shredded_json: &str,
         holder_str: &str,
-        decommissioned_json: Option<String>,
+        has_decommissioned: Option<bool>,
     ) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let shredded = Arc::new(parse_shredded(shredded_json).map_err(err_to_js)?);
-        let decommissioned = match decommissioned_json {
-            Some(json) => Some(Arc::new(parse_decommissioned(&json).map_err(err_to_js)?)),
+        let decommissioned = match has_decommissioned {
+            Some(true) => Some(bucket_cell::collector::DecommissionedScope::Present),
+            Some(false) => {
+                Some(bucket_cell::collector::DecommissionedScope::Known(Arc::new(BTreeSet::new())))
+            }
             None => None,
         };
         let holder = parse_holder(holder_str).map_err(err_to_js)?;
@@ -562,7 +553,7 @@ mod wasm_api {
         let collector = Collector::new()
             .holding(holding)
             .shredded(shredded)
-            .decommissioned(decommissioned)
+            .decommissioned_scope(decommissioned)
             .observer(Some(shared.clone()));
         let result = match collector.collect_cell(&bucket, cell, holder).await {
             Ok(report) => CollectResult {

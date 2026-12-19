@@ -851,12 +851,23 @@ pub(super) async fn migrate_on(
     // before the bucket ratcheted to `STORAGE_EPHEMERAL_KEEPER` or after a restart), ensure the
     // v42 keeper exists before inviting a migration target to join it.
     if !host.has_keeper(cell) {
+        use bucket_cell::Bucket as _;
         let opened = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &entry.bucket)
             .await
             .map_err(|err| {
                 log::warn!("cladefsd: opening bucket for {cell}'s migration keeper: {err:#}");
                 control_errno(Errno::EIO)
             })?;
+        // If this daemon booted before a live ratchet to `STORAGE_EPHEMERAL_KEEPER`, reload the
+        // home bucket's gates before `ensure_ephemeral_keeper` so a legacy fork upgrades to v42
+        // instead of failing `MigratePrepare` on a post-ratchet target (review 1505 finding 6396).
+        if opened.ratchet().storage() < bucket_cell::layout::STORAGE_EPHEMERAL_KEEPER {
+            let own = opened.own();
+            bucket_cell::gates::load_for_host(&*own, own.ratchet()).await.map_err(|err| {
+                log::warn!("cladefsd: reloading bucket format gates for {cell}'s migration: {err}");
+                control_errno(Errno::EIO)
+            })?;
+        }
         match bucket_cell::lifecycle::ensure_ephemeral_keeper(
             &*opened,
             entry.origin,

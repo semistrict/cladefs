@@ -446,8 +446,9 @@ pub async fn retire_ephemeral_keeper_incarnations(
         let Some(next) = keeper.without(dead)? else {
             return Ok(KeeperRetired::Unchanged);
         };
-        let storage = bucket.storage_for(parent).await?;
-        let (_, bytes) = next.encode_for_storage(storage)?;
+        // `keeper` is already a decoded v42+ object (`next.format >= 42`), so re-encoding it does
+        // not need a cross-bucket `storage_for(parent)` metadata GET (review 1505 finding 6395).
+        let (_, bytes) = next.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)?;
         match bucket::update(bucket, &key, bytes, &version).await? {
             Updated::Updated(_) => {
                 if next.is_retired() {
@@ -940,10 +941,11 @@ mod full_ops {
     }
 
     /// Migration target's referral (`MigratePrepare` and `MigrateHandOver`): writes this host's
-    /// index entry first, then joins `child`'s existing v42 [`layout::EphemeralKeeper`] via CAS
-    /// (refusing terminal `{}` with [`Error::Deleted`]). If `origin.parent`'s bucket is still
-    /// below `STORAGE_EPHEMERAL_KEEPER`, or if `ephemeral/<child>` does not exist (a migration
-    /// straddling a ratchet whose source wrote only a legacy key), writes the legacy
+    /// index entry first, then joins `child`'s existing v42 [`layout::EphemeralKeeper`] via CAS.
+    /// When `origin.parent`'s bucket is gated at `storage >= STORAGE_EPHEMERAL_KEEPER` and
+    /// `ephemeral/<child>` is missing or terminally retired `{}`, deletes the just-written index
+    /// entry and returns [`Error::Deleted`] so a stale migration cannot resurrect a deleted keeper
+    /// (review 1505 finding 6396). When gated below `STORAGE_EPHEMERAL_KEEPER`, writes the legacy
     /// `ephemeral.<inc>.<child>` key instead.
     pub async fn join_ephemeral_reference(
         bucket: &impl Bucket,
@@ -1070,9 +1072,13 @@ mod full_ops {
         delete_legacy: bool,
         ambiguous: &std::sync::atomic::AtomicBool,
     ) -> Result<(), Error> {
-        let storage = bucket.storage_for(origin.parent).await?;
         let mut need_legacy = delete_legacy;
-        if storage >= layout::STORAGE_EPHEMERAL_KEEPER || hint.is_some() {
+        let use_v42 = if hint.is_some() {
+            true
+        } else {
+            bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
+        };
+        if use_v42 {
             let dead = BTreeSet::from([incarnation]);
             let retired = retire_ephemeral_keeper_incarnations(
                 bucket,

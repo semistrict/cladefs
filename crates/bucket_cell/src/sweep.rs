@@ -445,7 +445,10 @@ impl Sweep {
         )
         .await
         {
-            Ok(walk) => (Some(Arc::new(walk.decommissioned)), walk.retired),
+            Ok(walk) => (
+                Some(crate::collector::DecommissionedScope::Known(Arc::new(walk.decommissioned))),
+                walk.retired,
+            ),
             Err(Error::Refused(refused)) => {
                 return Swept {
                     stopped: Some(Stopped::Unlisted(refused)),
@@ -454,8 +457,10 @@ impl Sweep {
                 };
             }
             Err(error) => {
+                // Pass `Present` instead of `None` so per-cell passes do not each re-run the
+                // failing index walk (review 1505 finding 6393).
                 log::warn!("cladefs-gc: ephemeral index walk failed: {error}");
-                (None, 0)
+                (Some(crate::collector::DecommissionedScope::Present), 0)
             }
         };
         let cells = crate::cell::listed(&listing);
@@ -497,7 +502,7 @@ impl Sweep {
         bucket: &Arc<B>,
         copies: Option<(Arc<O>, u16)>,
         shredded: Arc<BTreeSet<u64>>,
-        decommissioned: Option<Arc<BTreeSet<u64>>>,
+        decommissioned: Option<crate::collector::DecommissionedScope>,
         cells: impl futures::Stream<Item = Result<CellId, Refused>>,
         bounds: &Bounds<'_>,
         mut observe: impl FnMut(&Ran),
@@ -595,7 +600,7 @@ impl Sweep {
         bucket: &Arc<B>,
         copies: Option<(Arc<O>, u16)>,
         shredded: Arc<BTreeSet<u64>>,
-        decommissioned: Option<Arc<BTreeSet<u64>>>,
+        decommissioned: Option<crate::collector::DecommissionedScope>,
         cell: CellId,
         since: u64,
         (budget, pacer, observer): (
@@ -613,7 +618,7 @@ impl Sweep {
             let collector = Collector::new()
                 .budget(budget)
                 .shredded(shredded)
-                .decommissioned(decommissioned)
+                .decommissioned_scope(decommissioned)
                 .observer(observer);
             // Its requests of its own bucket, counted and paced as those of this one.
             let own = Counted::new(own, pacer);
@@ -632,7 +637,7 @@ impl Sweep {
             .holding(holding)
             .budget(budget)
             .shredded(shredded)
-            .decommissioned(decommissioned)
+            .decommissioned_scope(decommissioned)
             .observer(observer);
         let holder = bucket.random_u64();
         let started = Instant::now();

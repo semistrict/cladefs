@@ -34,7 +34,7 @@ export interface CellMessage {
 	sweepStartedMs: number;
 	leaseMs: number;
 	shredded: string[];
-	decommissioned?: string[];
+	hasDecommissioned?: boolean;
 }
 
 export interface CellEntry {
@@ -118,12 +118,14 @@ export interface SweepResult {
 	sweepStartedMs: number;
 	shreddedTenants: string[];
 	retiredEphemeral: number;
-	decommissioned: string[];
+	hasDecommissioned: boolean;
+	decommissionedCount: number;
 }
 
 interface RetireEphemeralResult {
 	retired: number;
-	decommissioned: string[];
+	hasDecommissioned: boolean;
+	decommissionedCount: number;
 }
 
 /** Enqueues one message per cell of the bucket, each collected by [`collectBatch`]. */
@@ -142,7 +144,9 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 	const shredded = JSON.parse(shreddedJson) as string[];
 	const ephemeral = JSON.parse(ephemeralJson) as RetireEphemeralResult;
 
-	// Cloudflare Queues sendBatch accepts up to 100 messages per call.
+	// Cloudflare Queues sendBatch accepts up to 100 messages per call. Pass only the O(1)
+	// `hasDecommissioned` boolean so queue batches stay well under the 256 KB limit regardless
+	// of permanent tombstone count.
 	for (let i = 0; i < cells.length; i += 100) {
 		const chunk = cells.slice(i, i + 100);
 		await env.GC_QUEUE.sendBatch(
@@ -152,7 +156,7 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 					sweepStartedMs,
 					leaseMs,
 					shredded,
-					decommissioned: ephemeral.decommissioned,
+					hasDecommissioned: ephemeral.hasDecommissioned,
 				},
 			})),
 		);
@@ -164,7 +168,8 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 			cells: cells.length,
 			shreddedTenants: shredded.length,
 			retiredEphemeral: ephemeral.retired,
-			decommissioned: ephemeral.decommissioned.length,
+			hasDecommissioned: ephemeral.hasDecommissioned,
+			decommissionedCount: ephemeral.decommissionedCount,
 			sweepStartedMs,
 		}),
 	);
@@ -174,7 +179,8 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 		sweepStartedMs,
 		shreddedTenants: shredded,
 		retiredEphemeral: ephemeral.retired,
-		decommissioned: ephemeral.decommissioned,
+		hasDecommissioned: ephemeral.hasDecommissioned,
+		decommissionedCount: ephemeral.decommissionedCount,
 	};
 }
 
@@ -205,7 +211,7 @@ export async function collectBatch(
 	const bridge = await probedBridge(env.BUCKET);
 	for (const msg of batch.messages) {
 		const started = Date.now();
-		const { cell, sweepStartedMs, leaseMs, shredded, decommissioned } = msg.body;
+		const { cell, sweepStartedMs, leaseMs, shredded, hasDecommissioned } = msg.body;
 		try {
 			const raw = await collectCell(
 				bridge,
@@ -214,7 +220,7 @@ export async function collectBatch(
 				sweepStartedMs,
 				JSON.stringify(shredded),
 				randomHolder(),
-				decommissioned !== undefined ? JSON.stringify(decommissioned) : undefined,
+				hasDecommissioned,
 			);
 			const result = JSON.parse(raw) as CollectResult;
 			console.log(
