@@ -1320,9 +1320,7 @@ impl EphemeralKeeper {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn joined(&self, incarnation: u64, child: CellId) -> Result<Option<Self>, crate::Error> {
         if incarnation == 0 {
-            return Err(crate::Error::Corrupt(
-                "ephemeral keeper cannot hold incarnation 0".into(),
-            ));
+            return Err(crate::Error::Corrupt("ephemeral keeper cannot hold incarnation 0".into()));
         }
         if self.is_retired() {
             return Err(crate::Error::Deleted);

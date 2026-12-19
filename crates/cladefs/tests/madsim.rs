@@ -3848,14 +3848,13 @@ async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
     );
     let expected_v42_suffix =
         format!("ephemeral/{}.{}", base32_id::Padded(0), base32_id::Padded(child));
-    let listed = futures::TryStreamExt::try_collect::<Vec<_>>(
-        object_store::ObjectStore::list(&*objects, None),
-    )
+    let listed = futures::TryStreamExt::try_collect::<Vec<_>>(object_store::ObjectStore::list(
+        &*objects, None,
+    ))
     .await
     .unwrap();
-    let mut has_target_ref = listed
-        .iter()
-        .any(|meta| meta.location.to_string().ends_with(&expected_legacy_suffix));
+    let mut has_target_ref =
+        listed.iter().any(|meta| meta.location.to_string().ends_with(&expected_legacy_suffix));
     if !has_target_ref {
         for meta in &listed {
             if meta.location.to_string().ends_with(&expected_v42_suffix) {
@@ -4020,7 +4019,10 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
             async move {
                 let guest = guest().await;
                 guest.open_cell(child_id).await.unwrap();
-                guest.write(cladefs::ExtentId { cell: child, sequence: 1 }, 0, &block1).await.unwrap();
+                guest
+                    .write(cladefs::ExtentId { cell: child, sequence: 1 }, 0, &block1)
+                    .await
+                    .unwrap();
                 guest.commit(cladefs::Commit::Uploaded).await.unwrap();
                 guest.close();
             }
@@ -4045,8 +4047,8 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
     kill_down(nodes[1].id()).await;
     let eph_buckets = [layout::ephemeral_bucket(parent_id)].into_iter().collect();
     lifecycle::decommission(&*bucket, &eph_buckets, inc2, 100).await.unwrap();
-    let after_kill = layout::EphemeralKeeper::decode(&bucket.get(&v42_key).await.unwrap().bytes)
-        .unwrap();
+    let after_kill =
+        layout::EphemeralKeeper::decode(&bucket.get(&v42_key).await.unwrap().bytes).unwrap();
     assert_eq!(
         after_kill.incarnations,
         [inc1].into_iter().collect(),
@@ -4082,7 +4084,10 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
                     .await
                     .unwrap();
                 assert_eq!(buf, block1);
-                guest.write(cladefs::ExtentId { cell: child, sequence: 2 }, 0, &block2).await.unwrap();
+                guest
+                    .write(cladefs::ExtentId { cell: child, sequence: 2 }, 0, &block2)
+                    .await
+                    .unwrap();
                 guest.commit(cladefs::Commit::Uploaded).await.unwrap();
                 guest.close();
             }
@@ -4111,8 +4116,8 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
     handover.unwrap().unwrap();
     decomm.unwrap();
 
-    let after_move = layout::EphemeralKeeper::decode(&bucket.get(&v42_key).await.unwrap().bytes)
-        .unwrap();
+    let after_move =
+        layout::EphemeralKeeper::decode(&bucket.get(&v42_key).await.unwrap().bytes).unwrap();
     assert_eq!(
         after_move.incarnations,
         [inc3].into_iter().collect(),

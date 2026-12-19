@@ -555,8 +555,7 @@ mod full_ops {
         (incarnation, keys): (u64, Parents<'_>),
         checkpoint: CheckpointHint<'_>,
     ) -> Result<Option<(layout::EphemeralKeeper, bucket::Version)>, Error> {
-        let created_keeper =
-            write_ephemeral_reference(bucket, origin, incarnation, child).await?;
+        let created_keeper = write_ephemeral_reference(bucket, origin, incarnation, child).await?;
         failpoint!("ephemeral::referred");
         let cell = origin.parent;
         let crosses = layout::crosses(cell, child.tenant);
@@ -567,13 +566,7 @@ mod full_ops {
         // after the reference landed, which is all `forksReferFirst` asks: together, one round
         // trip, not two (board 16958).
         let (referred, trusted) = futures::join!(
-            refused_if_decommissioned(
-                bucket,
-                origin,
-                incarnation,
-                child,
-                created_keeper.is_some(),
-            ),
+            refused_if_decommissioned(bucket, origin, incarnation, child, created_keeper.is_some(),),
             crate::states::trusted_waiting(bucket, cell),
         );
         referred?;
@@ -882,7 +875,8 @@ mod full_ops {
             return Ok(None);
         }
         let key = layout::ephemeral_keeper(origin.parent, origin.at, child);
-        let keeper = layout::EphemeralKeeper::initial(incarnation, layout::format_for_storage(storage));
+        let keeper =
+            layout::EphemeralKeeper::initial(incarnation, layout::format_for_storage(storage));
         let (_, bytes) = keeper.encode_for_storage(storage)?;
         let held = match bucket::create(bucket, &key, bytes).await? {
             Created::Created(version) => (keeper, version),
@@ -911,13 +905,15 @@ mod full_ops {
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, child);
         bucket::create(bucket, &index, Vec::new()).await?;
         let key = layout::ephemeral_keeper(origin.parent, origin.at, child);
-        let keeper = layout::EphemeralKeeper::initial(incarnation, layout::format_for_storage(storage));
+        let keeper =
+            layout::EphemeralKeeper::initial(incarnation, layout::format_for_storage(storage));
         let (_, bytes) = keeper.encode_for_storage(storage)?;
         let (created_fresh, held) = match bucket::create(bucket, &key, bytes).await? {
             Created::Created(version) => (true, (keeper, version)),
-            Created::Exists(object) => {
-                (false, join_existing_keeper(bucket, &key, child, incarnation, storage, object).await?)
-            }
+            Created::Exists(object) => (
+                false,
+                join_existing_keeper(bucket, &key, child, incarnation, storage, object).await?,
+            ),
         };
         if decommissioned(bucket, incarnation, origin.parent).await? {
             unrefer_ephemeral_with_hint_tracked(
@@ -1335,7 +1331,8 @@ mod full_ops {
             .map(|(origin, child)| {
                 let dead = &dead;
                 async move {
-                    if bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER {
+                    if bucket.storage_for(origin.parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER
+                    {
                         retire_ephemeral_keeper_incarnations(
                             bucket,
                             origin.parent,

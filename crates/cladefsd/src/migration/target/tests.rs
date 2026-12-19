@@ -1316,8 +1316,5 @@ fn prepare_refuses_missing_v42_keeper() {
     let err = runtime
         .block_on(prepare(&daemon, prepare_of(0x71, &root.join("vm-missing-keeper"))))
         .unwrap_err();
-    assert!(
-        err.message().contains("deleted"),
-        "expected missing v42 keeper refusal, got {err:?}"
-    );
+    assert!(err.message().contains("deleted"), "expected missing v42 keeper refusal, got {err:?}");
 }

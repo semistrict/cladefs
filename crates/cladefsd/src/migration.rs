@@ -855,9 +855,9 @@ pub(super) async fn migrate_on(
         let opened = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &entry.bucket)
             .await
             .map_err(|err| {
-                log::warn!("cladefsd: opening bucket for {cell}'s migration keeper: {err:#}");
-                control_errno(Errno::EIO)
-            })?;
+            log::warn!("cladefsd: opening bucket for {cell}'s migration keeper: {err:#}");
+            control_errno(Errno::EIO)
+        })?;
         // If this daemon booted before a live ratchet to `STORAGE_EPHEMERAL_KEEPER`, reload the
         // home bucket's gates before `ensure_ephemeral_keeper` so a legacy fork upgrades to v42
         // instead of failing `MigratePrepare` on a post-ratchet target (review 1505 finding 6396).

@@ -339,9 +339,10 @@ impl<'a> DecommissionedLookup<'a> {
                 if let Some(&cached) = self.cache.get(&incarnation) {
                     return Ok(cached);
                 }
-                let dead = bucket::head(bucket, &layout::decommissioned(bucket_number, incarnation))
-                    .await?
-                    .is_some();
+                let dead =
+                    bucket::head(bucket, &layout::decommissioned(bucket_number, incarnation))
+                        .await?
+                        .is_some();
                 self.cache.insert(incarnation, dead);
                 Ok(dead)
             }
@@ -593,7 +594,8 @@ impl Collector {
             {
                 Ok(walk) => {
                     report.retired += walk.retired;
-                    self.decommissioned = Some(DecommissionedScope::Known(Arc::new(walk.decommissioned)));
+                    self.decommissioned =
+                        Some(DecommissionedScope::Known(Arc::new(walk.decommissioned)));
                 }
                 Err(error @ Error::Refused(_)) => {
                     self.decommissioned = prev_decommissioned;
@@ -1814,9 +1816,9 @@ impl Collector {
                 .into_iter()
                 .map(|(ref_key, _)| ref_key.to_owned()),
         );
-        let has_v42 = pass.objects.keys().any(|k| {
-            matches!(layout::kind(k), Kind::EphemeralKeeper { parent, .. } if parent == cell)
-        });
+        let has_v42 = pass.objects.keys().any(
+            |k| matches!(layout::kind(k), Kind::EphemeralKeeper { parent, .. } if parent == cell),
+        );
         if has_v42 {
             let named_ats: BTreeSet<u64> = pass
                 .record

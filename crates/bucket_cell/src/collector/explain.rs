@@ -516,9 +516,12 @@ impl Collector {
                             let all_decomm = if keeper.is_retired() {
                                 true
                             } else {
-                                let decomm =
-                                    super::decommissioned_incarnations(bucket, parent, &keeper.incarnations)
-                                        .await?;
+                                let decomm = super::decommissioned_incarnations(
+                                    bucket,
+                                    parent,
+                                    &keeper.incarnations,
+                                )
+                                .await?;
                                 keeper.incarnations.iter().all(|inc| decomm.contains(inc))
                             };
                             if shredded || all_decomm {

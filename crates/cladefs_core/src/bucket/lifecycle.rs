@@ -894,8 +894,9 @@ async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_at_v9_and_v10() 
             counts
         };
 
-        let (_, fork_asked, fork_events) =
-            run.asked(async || taken.fork_ephemeral(at("eph"), DEFAULT_TENANT).await.unwrap()).await;
+        let (_, fork_asked, fork_events) = run
+            .asked(async || taken.fork_ephemeral(at("eph"), DEFAULT_TENANT).await.unwrap())
+            .await;
         taken.close().await;
         let (_, open_asked, open_events) = run
             .asked(async || {
@@ -920,14 +921,7 @@ async fn ephemeral_fork_lifecycle_asks_the_same_bucket_requests_at_v9_and_v10() 
             open_asked.cost(),
             del_asked.cost(),
         );
-        (
-            fork_asked.cost(),
-            fork_verbs,
-            open_asked.cost(),
-            open_verbs,
-            del_asked.cost(),
-            del_verbs,
-        )
+        (fork_asked.cost(), fork_verbs, open_asked.cost(), open_verbs, del_asked.cost(), del_verbs)
     };
 
     let v9 = measure(bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL).await;

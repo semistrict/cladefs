@@ -205,10 +205,7 @@ mod tests {
                 .put(&layout::reader_pin(parent, at, 1), Bytes::new(), PutMode::Create)
                 .await
                 .unwrap();
-            bucket
-                .put(&layout::pin(parent, at, 2), Bytes::new(), PutMode::Create)
-                .await
-                .unwrap();
+            bucket.put(&layout::pin(parent, at, 2), Bytes::new(), PutMode::Create).await.unwrap();
             bucket
                 .put(&layout::hold(parent, at, 1, 3), Bytes::new(), PutMode::Create)
                 .await
@@ -308,12 +305,9 @@ mod tests {
             let server = crate::s3_server::S3Server::start(None);
             server.set_list_page_limit(2);
             let url = "s3://cladefs/dir-fold";
-            let reached = crate::object_bucket::reach(
-                url,
-                server.options(),
-                &crate::client::Client::DEFAULT,
-            )
-            .unwrap();
+            let reached =
+                crate::object_bucket::reach(url, server.options(), &crate::client::Client::DEFAULT)
+                    .unwrap();
             let bucket = crate::object_bucket::ObjectBucket::reached(reached).as_directory();
             let parent = layout::test_cell(1);
             let at = 3;

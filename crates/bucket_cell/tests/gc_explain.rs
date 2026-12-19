@@ -732,10 +732,7 @@ mod handoff {
     #[test]
     fn abandon_promotion_preserves_migrating_ephemeral_child() {
         block_on(async {
-            for storage in [
-                layout::STORAGE_LOCAL_PUNCH_TAIL,
-                layout::STORAGE_EPHEMERAL_KEEPER,
-            ] {
+            for storage in [layout::STORAGE_LOCAL_PUNCH_TAIL, layout::STORAGE_EPHEMERAL_KEEPER] {
                 let sim = SimBucket::new().with_ratchet(testing::ratchet_at(storage));
                 let inner = Arc::new(Direct(sim));
                 let parent = test_cell(1);
@@ -1926,11 +1923,14 @@ mod handoff {
                     let obj = self.inner.get(&head_key).await.unwrap();
                     let mut rec = layout::Record::decode(self.child, &obj.bytes).unwrap();
                     rec.swaps += 1;
-                    let (_, bytes) = rec
-                        .encode_for_storage(self.inner.ratchet().storage())
-                        .unwrap();
+                    let (_, bytes) =
+                        rec.encode_for_storage(self.inner.ratchet().storage()).unwrap();
                     self.inner
-                        .put(&head_key, bytes::Bytes::from(bytes), PutMode::Update(obj.meta.version))
+                        .put(
+                            &head_key,
+                            bytes::Bytes::from(bytes),
+                            PutMode::Update(obj.meta.version),
+                        )
                         .await
                         .unwrap();
                     lifecycle::unrefer_ephemeral(&*self.inner, self.origin, 10, self.child)
@@ -1987,10 +1987,8 @@ mod handoff {
         }
 
         block_on(async {
-            for storage in [
-                layout::STORAGE_EPHEMERAL_KEEPER - 1,
-                layout::STORAGE_EPHEMERAL_KEEPER,
-            ] {
+            for storage in [layout::STORAGE_EPHEMERAL_KEEPER - 1, layout::STORAGE_EPHEMERAL_KEEPER]
+            {
                 let ratchet = Arc::new(
                     formats::Ratchet::from_gates(formats::Gates {
                         storage,
@@ -2134,10 +2132,8 @@ mod handoff {
         }
 
         block_on(async {
-            for storage in [
-                layout::STORAGE_EPHEMERAL_KEEPER - 1,
-                layout::STORAGE_EPHEMERAL_KEEPER,
-            ] {
+            for storage in [layout::STORAGE_EPHEMERAL_KEEPER - 1, layout::STORAGE_EPHEMERAL_KEEPER]
+            {
                 let ratchet = Arc::new(
                     formats::Ratchet::from_gates(formats::Gates {
                         storage,
@@ -2201,10 +2197,8 @@ mod handoff {
     fn abandon_promotion_preserves_head_on_local_readdir_stat_race() {
         let _guard = fail::FailScenario::setup();
         block_on(async {
-            for storage in [
-                layout::STORAGE_EPHEMERAL_KEEPER - 1,
-                layout::STORAGE_EPHEMERAL_KEEPER,
-            ] {
+            for storage in [layout::STORAGE_EPHEMERAL_KEEPER - 1, layout::STORAGE_EPHEMERAL_KEEPER]
+            {
                 let dir = tempfile::tempdir().unwrap();
                 let url = format!("file://{}", dir.path().display());
                 let ratchet = Arc::new(
@@ -2260,8 +2254,10 @@ mod handoff {
                 lifecycle::refer_ephemeral(&*bucket, origin, 42, child).await.unwrap();
                 lifecycle::decommission(&*bucket, &BTreeSet::from([0]), 10, 100).await.unwrap();
 
-                let path_42 = dir.path().join(layout::ephemeral_reference(parent, origin.at, 42, child));
-                let path_40 = dir.path().join(layout::ephemeral_reference(parent, origin.at, 40, child));
+                let path_42 =
+                    dir.path().join(layout::ephemeral_reference(parent, origin.at, 42, child));
+                let path_40 =
+                    dir.path().join(layout::ephemeral_reference(parent, origin.at, 40, child));
                 let fired = std::sync::atomic::AtomicBool::new(false);
                 fail::cfg_callback("local::scan_before_stat", move || {
                     if path_42.exists() && !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -2594,7 +2590,10 @@ mod handoff {
 
             // Calling `Collector::collect_cell` directly (no Sweep) must retire both.
             Collector::new().collect_cell(&*inner, parent, 81).await.unwrap();
-            assert!(!inner.0.keys().contains(&keeper_key), "collect_cell did not retire v42 keeper");
+            assert!(
+                !inner.0.keys().contains(&keeper_key),
+                "collect_cell did not retire v42 keeper"
+            );
             assert!(!inner.0.keys().contains(&idx_key), "collect_cell did not retire index entry");
         });
     }
@@ -2631,15 +2630,13 @@ mod handoff {
             ratchet.advance(formats::Gates::current()).unwrap();
 
             // 3. Source ensures v42 keeper (removing redundant legacy key) and target 50 joins.
-            let created = lifecycle::ensure_ephemeral_keeper(&*inner, origin, 42, child)
-                .await
-                .unwrap();
+            let created =
+                lifecycle::ensure_ephemeral_keeper(&*inner, origin, 42, child).await.unwrap();
             assert!(created.is_some());
             assert!(inner.0.keys().contains(&v42_key));
             assert!(!inner.0.keys().contains(&legacy_key));
-            let joined = lifecycle::join_ephemeral_reference(&*inner, origin, 50, child)
-                .await
-                .unwrap();
+            let joined =
+                lifecycle::join_ephemeral_reference(&*inner, origin, 50, child).await.unwrap();
             assert!(joined.is_some());
 
             // 4. Target 50 crashes and is decommissioned while source 42 stays live.
@@ -2705,13 +2702,7 @@ mod handoff {
                 fail::cfg("ephemeral::keeper_retired_before_delete", "return").unwrap();
                 let dead = BTreeSet::from([42u64]);
                 let _ = lifecycle::retire_ephemeral_keeper_incarnations(
-                    &*inner,
-                    parent,
-                    origin.at,
-                    child,
-                    &dead,
-                    None,
-                    None,
+                    &*inner, parent, origin.at, child, &dead, None, None,
                 )
                 .await;
                 fail::remove("ephemeral::keeper_retired_before_delete");
@@ -2751,17 +2742,20 @@ mod handoff {
             assert_eq!(k0.incarnations, BTreeSet::from([10]));
 
             lifecycle::join_ephemeral_reference(&*inner, origin, 20, child).await.unwrap();
-            let k1 = layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
+            let k1 =
+                layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
             assert_eq!(k1.swaps, 1);
             assert_eq!(k1.incarnations, BTreeSet::from([10, 20]));
 
             lifecycle::unrefer_ephemeral(&*inner, origin, 10, child).await.unwrap();
-            let k2 = layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
+            let k2 =
+                layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
             assert_eq!(k2.swaps, 2);
             assert_eq!(k2.incarnations, BTreeSet::from([20]));
 
             lifecycle::join_ephemeral_reference(&*inner, origin, 10, child).await.unwrap();
-            let k3 = layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
+            let k3 =
+                layout::EphemeralKeeper::decode(&inner.get(&key).await.unwrap().bytes).unwrap();
             assert_eq!(k3.swaps, 3);
             assert_eq!(k3.incarnations, BTreeSet::from([10, 20]));
 

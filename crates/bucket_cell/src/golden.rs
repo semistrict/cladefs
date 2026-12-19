@@ -418,10 +418,7 @@ fn v41_records_convert_and_ephemeral_keeper_is_gated_until_storage_v10() {
     // Joining and removing incarnations preserve unknown fields verbatim across rewrites.
     let joined = decoded.joined(0x99, CHILD).unwrap().unwrap();
     assert_eq!(joined.unknown, keeper.unknown);
-    let retired = joined
-        .without(&std::collections::BTreeSet::from([0x2a, 0x99]))
-        .unwrap()
-        .unwrap();
+    let retired = joined.without(&std::collections::BTreeSet::from([0x2a, 0x99])).unwrap().unwrap();
     assert!(retired.is_retired());
     assert_eq!(retired.unknown, keeper.unknown);
     let (_, retired_bytes) = retired.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER).unwrap();
@@ -470,10 +467,7 @@ fn ephemeral_keeper_decode_refuses_illegal_inputs_and_hostile_edges() {
     ));
     // 3. swaps == u64::MAX
     let max_swaps = format!(r#"{{"format":42,"swaps":{},"incarnations":[1]}}"#, u64::MAX);
-    assert!(matches!(
-        EphemeralKeeper::decode(max_swaps.as_bytes()),
-        Err(crate::Error::Corrupt(_))
-    ));
+    assert!(matches!(EphemeralKeeper::decode(max_swaps.as_bytes()), Err(crate::Error::Corrupt(_))));
     // 4. More than MAX_EPHEMERAL_INCARNATIONS (64 ok, 65 refused)
     let ok_64 = EphemeralKeeper {
         format: 42,
@@ -516,9 +510,8 @@ fn ephemeral_keeper_decode_refuses_illegal_inputs_and_hostile_edges() {
         Just(layout::MAX_EPHEMERAL_INCARNATIONS + 1),
         0usize..=70,
     ];
-    let mut runner = proptest::test_runner::TestRunner::new(
-        proptest::test_runner::Config::with_cases(256),
-    );
+    let mut runner =
+        proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(256));
     let strat = (
         edge_fmt,
         edge_u64.clone(),

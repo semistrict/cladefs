@@ -438,31 +438,34 @@ impl Sweep {
                 }
             },
         };
-        let (decommissioned, index_retired) = match crate::collector::retire_decommissioned_ephemeral_indexes(
-            &listing,
-            own_number,
-            bounds.budget.as_deref(),
-        )
-        .await
-        {
-            Ok(walk) => (
-                Some(crate::collector::DecommissionedScope::Known(Arc::new(walk.decommissioned))),
-                walk.retired,
-            ),
-            Err(Error::Refused(refused)) => {
-                return Swept {
-                    stopped: Some(Stopped::Unlisted(refused)),
-                    requests: listing.requests(),
-                    ..Swept::default()
-                };
-            }
-            Err(error) => {
-                // Pass `Present` instead of `None` so per-cell passes do not each re-run the
-                // failing index walk (review 1505 finding 6393).
-                log::warn!("cladefs-gc: ephemeral index walk failed: {error}");
-                (Some(crate::collector::DecommissionedScope::Present), 0)
-            }
-        };
+        let (decommissioned, index_retired) =
+            match crate::collector::retire_decommissioned_ephemeral_indexes(
+                &listing,
+                own_number,
+                bounds.budget.as_deref(),
+            )
+            .await
+            {
+                Ok(walk) => (
+                    Some(crate::collector::DecommissionedScope::Known(Arc::new(
+                        walk.decommissioned,
+                    ))),
+                    walk.retired,
+                ),
+                Err(Error::Refused(refused)) => {
+                    return Swept {
+                        stopped: Some(Stopped::Unlisted(refused)),
+                        requests: listing.requests(),
+                        ..Swept::default()
+                    };
+                }
+                Err(error) => {
+                    // Pass `Present` instead of `None` so per-cell passes do not each re-run the
+                    // failing index walk (review 1505 finding 6393).
+                    log::warn!("cladefs-gc: ephemeral index walk failed: {error}");
+                    (Some(crate::collector::DecommissionedScope::Present), 0)
+                }
+            };
         let cells = crate::cell::listed(&listing);
         let mut swept =
             self.over(bucket, copies, shredded, decommissioned, cells, &bounds, observe).await;

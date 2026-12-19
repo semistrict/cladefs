@@ -1397,8 +1397,12 @@ async fn take_over(daemon: Arc<Daemon>, request: MigrateHandOverRequest) -> Resu
         .await
         .map_err(|err| status("its bucket", err))?;
     let (origin, child) = (entry.origin, entry.child);
-    let referring =
-        bucket_cell::lifecycle::join_ephemeral_reference(&*bucket, origin, host.incarnation(), child);
+    let referring = bucket_cell::lifecycle::join_ephemeral_reference(
+        &*bucket,
+        origin,
+        host.incarnation(),
+        child,
+    );
     match tokio::time::timeout(BUCKET_BOUND, referring).await {
         Ok(Ok(keeper)) => {
             if let Some(keeper) = keeper {

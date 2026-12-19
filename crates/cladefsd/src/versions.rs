@@ -464,23 +464,20 @@ impl Reference {
         };
         owner.publications.members.lock().unwrap().insert(layout::ephemeral_bucket(origin.parent));
         owner.publications.active.lock().unwrap().insert(id);
-        let storage = {
-            use bucket_cell::Bucket as _;
-            owner
-                .bucket
-                .storage_for(origin.parent)
-                .await
-                .map_err(|err| Unpublished::refused(err, "reading origin bucket storage gate"))?
-        };
+        let storage =
+            {
+                use bucket_cell::Bucket as _;
+                owner.bucket.storage_for(origin.parent).await.map_err(|err| {
+                    Unpublished::refused(err, "reading origin bucket storage gate")
+                })?
+            };
         let index = layout::ephemeral_index(incarnation, origin.parent, origin.at, id);
         let indexed = owner.bucket.create_reader_reference(&index).await;
         indexed.map_err(|err| Unpublished::of_put(&index, err))?;
         let (key, body) = if storage >= layout::STORAGE_EPHEMERAL_KEEPER {
             owner.v42 = true;
-            let keeper = layout::EphemeralKeeper::initial(
-                incarnation,
-                layout::format_for_storage(storage),
-            );
+            let keeper =
+                layout::EphemeralKeeper::initial(incarnation, layout::format_for_storage(storage));
             let (_, bytes) = keeper
                 .encode_for_storage(storage)
                 .map_err(|err| Unpublished::refused(err, "encoding reader ephemeral keeper"))?;
