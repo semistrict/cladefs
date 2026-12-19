@@ -1270,3 +1270,18 @@ fn start_rounds_exits_promptly_on_drain() {
             .expect("start_rounds task panicked");
     });
 }
+
+/// Trust boundary: a hostile peer sending `MigratePrepareRequest { epoch: 0, .. }` must be
+/// rejected with `InvalidArgument` before touching the ephemeral journal or bucket so a migrated
+/// cell can never record `Entry::epoch == 0` (reserved for unmigrated sole-owner forks).
+#[test]
+fn prepare_refuses_zero_epoch() {
+    let daemon = Daemon::new();
+    let dir = crate::tests::isolated_test_dir();
+    let (_host, root) = target_host(&daemon, dir.path());
+    let mut req = prepare_of(0x70, &root.join("vm-zero-epoch"));
+    req.epoch = 0;
+    let err = futures::executor::block_on(Prepare::decode(&daemon, req))
+        .expect_err("Prepare::decode must refuse epoch == 0");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
+}

@@ -479,6 +479,14 @@ impl Prepare {
                 "migration {migration:x}: ephemeral prepare names no parent cell"
             )));
         }
+        // Sources increment `Entry::epoch` (>= 1) before sending `MigratePrepare`. Refusing
+        // `epoch == 0` at the peer trust boundary guarantees a migrated cell can never masquerade
+        // as an unmigrated sole-owner fork (`Entry::epoch == 0`).
+        if epoch == 0 {
+            return Err(Status::invalid_argument(format!(
+                "migration {migration:x}: ephemeral prepare names zero epoch"
+            )));
+        }
         let child = CellId { tenant, id: cell };
         let path = if to.is_empty() {
             // Reuse the already-chosen destination path on idempotent retries of `Prepare`
