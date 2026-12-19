@@ -91,6 +91,7 @@ export interface CollectorEnv {
 	BUCKET: R2Bucket;
 	GC_QUEUE: Queue<CellMessage>;
 	LEASE_MS?: string;
+	MAX_EPHEMERAL_RETIREMENTS?: string;
 }
 
 function randomHolder(): string {
@@ -104,6 +105,16 @@ function randomHolder(): string {
 function parseLeaseMs(env: CollectorEnv): number {
 	const parsed = Number(env.LEASE_MS ?? "600000");
 	return Number.isFinite(parsed) && parsed >= 0 ? parsed : 600_000;
+}
+
+const DEFAULT_MAX_EPHEMERAL_RETIREMENTS = 64;
+
+function parseMaxEphemeralRetirements(env: CollectorEnv): number {
+	if (env.MAX_EPHEMERAL_RETIREMENTS === undefined) return DEFAULT_MAX_EPHEMERAL_RETIREMENTS;
+	const parsed = Number(env.MAX_EPHEMERAL_RETIREMENTS);
+	return Number.isFinite(parsed) && parsed >= 0
+		? Math.floor(parsed)
+		: DEFAULT_MAX_EPHEMERAL_RETIREMENTS;
 }
 
 export function jsonResponse(body: unknown, status = 200): Response {
@@ -120,12 +131,15 @@ export interface SweepResult {
 	retiredEphemeral: number;
 	hasDecommissioned: boolean;
 	decommissionedCount: number;
+	ephemeralTruncated: boolean;
+	ephemeralWalkFailed?: boolean;
 }
 
 interface RetireEphemeralResult {
 	retired: number;
 	hasDecommissioned: boolean;
 	decommissionedCount: number;
+	truncated: boolean;
 }
 
 /** Enqueues one message per cell of the bucket, each collected by [`collectBatch`]. */
@@ -135,14 +149,32 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 	// The bucket's clock, as the passes' leases record when they ended (`Holding::since`).
 	const sweepStartedMs = bridge.now();
 	const leaseMs = parseLeaseMs(env);
-	const [cellsJson, shreddedJson, ephemeralJson] = await Promise.all([
+	const maxEphemeral = parseMaxEphemeralRetirements(env);
+	// Bound the ephemeral index walk per invocation so a decommissioned host with hundreds of
+	// leftover entries cannot exceed Worker subrequest limits, and isolate walk errors so a failed
+	// or truncated walk still enqueues every cell with the fail-safe `hasDecommissioned: true`
+	// scope (board 19120).
+	const ephemeralWalk = retireDecommissionedEphemeral(bridge, maxEphemeral)
+		.then((json) => ({ ok: true as const, value: JSON.parse(json) as RetireEphemeralResult }))
+		.catch((err: unknown) => {
+			const error = err instanceof Error ? err.message : String(err);
+			console.warn(JSON.stringify({ event: "ephemeral_walk_failed", error }));
+			return { ok: false as const, error };
+		});
+	const [cellsJson, shreddedJson, ephemeralOutcome] = await Promise.all([
 		listCells(bridge),
 		readShreddedTenants(bridge),
-		retireDecommissionedEphemeral(bridge),
+		ephemeralWalk,
 	]);
 	const cells = JSON.parse(cellsJson) as CellEntry[];
 	const shredded = JSON.parse(shreddedJson) as string[];
-	const ephemeral = JSON.parse(ephemeralJson) as RetireEphemeralResult;
+	const ephemeralWalkFailed = !ephemeralOutcome.ok;
+	const retiredEphemeral = ephemeralOutcome.ok ? ephemeralOutcome.value.retired : 0;
+	const decommissionedCount = ephemeralOutcome.ok ? ephemeralOutcome.value.decommissionedCount : 0;
+	const ephemeralTruncated = ephemeralOutcome.ok ? ephemeralOutcome.value.truncated : true;
+	const hasDecommissioned = ephemeralOutcome.ok
+		? ephemeralOutcome.value.hasDecommissioned || ephemeralOutcome.value.truncated
+		: true;
 
 	// Cloudflare Queues sendBatch accepts up to 100 messages per call. Pass only the O(1)
 	// `hasDecommissioned` boolean so queue batches stay well under the 256 KB limit regardless
@@ -156,7 +188,7 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 					sweepStartedMs,
 					leaseMs,
 					shredded,
-					hasDecommissioned: ephemeral.hasDecommissioned,
+					hasDecommissioned,
 				},
 			})),
 		);
@@ -167,9 +199,11 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 			event: "sweep_enqueued",
 			cells: cells.length,
 			shreddedTenants: shredded.length,
-			retiredEphemeral: ephemeral.retired,
-			hasDecommissioned: ephemeral.hasDecommissioned,
-			decommissionedCount: ephemeral.decommissionedCount,
+			retiredEphemeral,
+			hasDecommissioned,
+			decommissionedCount,
+			ephemeralTruncated,
+			...(ephemeralWalkFailed ? { ephemeralWalkFailed: true } : {}),
 			sweepStartedMs,
 		}),
 	);
@@ -178,9 +212,11 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 		enqueued: cells.length,
 		sweepStartedMs,
 		shreddedTenants: shredded,
-		retiredEphemeral: ephemeral.retired,
-		hasDecommissioned: ephemeral.hasDecommissioned,
-		decommissionedCount: ephemeral.decommissionedCount,
+		retiredEphemeral,
+		hasDecommissioned,
+		decommissionedCount,
+		ephemeralTruncated,
+		...(ephemeralWalkFailed ? { ephemeralWalkFailed: true } : {}),
 	};
 }
 

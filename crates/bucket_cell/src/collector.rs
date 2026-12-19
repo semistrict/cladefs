@@ -212,6 +212,16 @@ impl Budget {
     pub fn refused(&self) -> usize {
         self.left.lock().unwrap().refused
     }
+
+    /// Remaining object budget, or `None` when object count is unbounded (`Some(0)` once any prior
+    /// take was refused).
+    fn remaining_objects(&self) -> Option<u64> {
+        let left = self.left.lock().unwrap();
+        if left.refused > 0 {
+            return Some(0);
+        }
+        left.objects
+    }
 }
 
 /// cladefs: what a dry run over a cell found ([`Collector::dry_run_cell`]).
@@ -292,6 +302,9 @@ pub struct EphemeralIndexWalk {
     /// All host incarnations holding a `ephemeral/<B>/<INC>.decommissioned` tombstone in this
     /// bucket.
     pub decommissioned: BTreeSet<u64>,
+    /// True when `budget` stopped the walk before all dead index entries were retired; the next
+    /// sweep resumes from the remaining index entries (board 19120).
+    pub truncated: bool,
 }
 
 /// How a [`Collector`] knows whether this bucket has decommissioned ephemeral hosts.
@@ -398,43 +411,74 @@ pub async fn retire_decommissioned_ephemeral_indexes(
     let mut retired = 0usize;
     for &inc in tombstones.intersection(&indexed_incs) {
         let dead = BTreeSet::from([inc]);
-        let entries = bucket::list(bucket, &layout::ephemeral_indexes(bucket_number, inc)).await?;
-        for meta in entries {
-            let Some((of, parent, at, child)) = layout::ephemeral_indexed(&meta.key) else {
-                continue;
+        let inc_prefix = layout::ephemeral_indexes(bucket_number, inc);
+        let mut after: Option<String> = None;
+        loop {
+            let page_max = match budget.and_then(Budget::remaining_objects) {
+                Some(0) => {
+                    return Ok(EphemeralIndexWalk {
+                        retired,
+                        decommissioned: tombstones,
+                        truncated: true,
+                    });
+                }
+                Some(left) => usize::try_from(left)
+                    .unwrap_or(bucket::LIST_PAGE)
+                    .saturating_add(1)
+                    .min(bucket::LIST_PAGE),
+                None => bucket::LIST_PAGE,
             };
-            if of != inc {
-                continue;
-            }
-            if budget.is_some_and(|b| !b.take(1, 0)) {
-                return Ok(EphemeralIndexWalk { retired, decommissioned: tombstones });
-            }
-            let step: Result<(), Error> = async {
-                if v42 {
-                    lifecycle::retire_ephemeral_keeper_incarnations(
-                        bucket, parent, at, child, &dead, None, None,
-                    )
-                    .await?;
+            let page = bucket::list_delimited_page(
+                bucket,
+                &inc_prefix,
+                bucket::Page { after: after.as_deref(), max: page_max },
+            )
+            .await?;
+            for meta in page.objects {
+                let Some((of, parent, at, child)) = layout::ephemeral_indexed(&meta.key) else {
+                    continue;
+                };
+                if of != inc {
+                    continue;
                 }
-                let legacy = layout::ephemeral_reference(parent, at, inc, child);
-                bucket::delete(bucket, &legacy).await?;
-                bucket::delete(bucket, &meta.key).await?;
-                Ok(())
-            }
-            .await;
-            match step {
-                Ok(()) => retired += 1,
-                Err(err @ Error::Refused(_)) => return Err(err),
-                Err(err) => {
-                    log::warn!(
-                        "cladefs-gc: skipping dead ephemeral index {} (left for retry): {err}",
-                        meta.key
-                    );
+                if budget.is_some_and(|b| !b.take(1, 0)) {
+                    return Ok(EphemeralIndexWalk {
+                        retired,
+                        decommissioned: tombstones,
+                        truncated: true,
+                    });
                 }
+                let step: Result<(), Error> = async {
+                    if v42 {
+                        lifecycle::retire_ephemeral_keeper_incarnations(
+                            bucket, parent, at, child, &dead, None, None,
+                        )
+                        .await?;
+                    }
+                    let legacy = layout::ephemeral_reference(parent, at, inc, child);
+                    bucket::delete(bucket, &legacy).await?;
+                    bucket::delete(bucket, &meta.key).await?;
+                    Ok(())
+                }
+                .await;
+                match step {
+                    Ok(()) => retired += 1,
+                    Err(err @ Error::Refused(_)) => return Err(err),
+                    Err(err) => {
+                        log::warn!(
+                            "cladefs-gc: skipping dead ephemeral index {} (left for retry): {err}",
+                            meta.key
+                        );
+                    }
+                }
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
             }
         }
     }
-    Ok(EphemeralIndexWalk { retired, decommissioned: tombstones })
+    Ok(EphemeralIndexWalk { retired, decommissioned: tombstones, truncated: false })
 }
 
 pub struct Collector {

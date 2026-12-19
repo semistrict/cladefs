@@ -378,6 +378,111 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(await env.BUCKET.head(indexKey)).toBeNull();
 	});
 
+	it("bounds ephemeral index walk per sweep and enqueues with fail-safe scope on truncation or error", async () => {
+		const { sweep } = await import("../src/collector.ts");
+		await env.BUCKET.put(
+			"metadata.json",
+			new TextEncoder().encode(
+				JSON.stringify({ format: 1, storage: 10, fxfs: 66, storage_versions: [10] }) + "\n",
+			),
+		);
+		const inc = "000000000000b"; // 11 in base32
+		const parentTenant = "0000000000000";
+		const parentCell = "0000000000005";
+		const at = "0000000000001";
+		const tombstoneKey = `ephemeral/0000000000000/${inc}.decommissioned`;
+		await env.BUCKET.put(tombstoneKey, new Uint8Array());
+		// Keep cell 0/5 discoverable across all three sweeps even after its keepers are retired.
+		await env.BUCKET.put(
+			`tenants/${parentTenant}/cells/${parentCell}/note`,
+			new Uint8Array([1]),
+		);
+		// Seed 4 dead ephemeral index entries + keepers under cell 0/5.
+		const children = ["0000000000011", "0000000000012", "0000000000013", "0000000000014"];
+		for (const childCell of children) {
+			const keeperKey = `tenants/${parentTenant}/cells/${parentCell}/refs/${at}/ephemeral/${parentTenant}.${childCell}`;
+			const indexKey = `ephemeral/0000000000000/${inc}/${parentTenant}.${parentCell}.${at}.${parentTenant}.${childCell}`;
+			await env.BUCKET.put(
+				keeperKey,
+				new TextEncoder().encode(JSON.stringify({ format: 42, swaps: 0, incarnations: [11] })),
+			);
+			await env.BUCKET.put(indexKey, new Uint8Array());
+		}
+
+		// 1. Bounded sweep (`MAX_EPHEMERAL_RETIREMENTS = "2"`): retires 2, reports truncated,
+		//    and still enqueues all cells with `hasDecommissioned: true`.
+		const enqueued1: CellMessage[] = [];
+		const fakeQueue1 = {
+			async sendBatch(messages: { body: CellMessage }[]) {
+				for (const m of messages) enqueued1.push(m.body);
+			},
+		} as unknown as Queue<CellMessage>;
+		const res1 = await sweep({
+			BUCKET: env.BUCKET,
+			GC_QUEUE: fakeQueue1,
+			MAX_EPHEMERAL_RETIREMENTS: "2",
+		});
+		expect(res1.retiredEphemeral).toBe(2);
+		expect(res1.ephemeralTruncated).toBe(true);
+		expect(res1.ephemeralWalkFailed).toBeUndefined();
+		expect(res1.hasDecommissioned).toBe(true);
+		expect(res1.enqueued).toBeGreaterThanOrEqual(1);
+		expect(enqueued1.every((m) => m.hasDecommissioned === true)).toBe(true);
+
+		// Second sweep resumes and retires the remaining 2 entries cleanly.
+		const enqueued2: CellMessage[] = [];
+		const fakeQueue2 = {
+			async sendBatch(messages: { body: CellMessage }[]) {
+				for (const m of messages) enqueued2.push(m.body);
+			},
+		} as unknown as Queue<CellMessage>;
+		const res2 = await sweep({
+			BUCKET: env.BUCKET,
+			GC_QUEUE: fakeQueue2,
+			MAX_EPHEMERAL_RETIREMENTS: "2",
+		});
+		expect(res2.retiredEphemeral).toBe(2);
+		expect(res2.ephemeralTruncated).toBe(false);
+		expect(res2.hasDecommissioned).toBe(true);
+		const leftover = await env.BUCKET.list({ prefix: `ephemeral/0000000000000/${inc}/` });
+		expect(leftover.objects.length).toBe(0);
+
+		// 2. Failed ephemeral walk (e.g. R2 refusal/subrequest error on `ephemeral/`): must NOT
+		//    prevent sweep from enqueueing cells, and must enqueue with `hasDecommissioned: true`.
+		const failingBucket = new Proxy(env.BUCKET, {
+			get(target, prop, receiver) {
+				if (prop === "list") {
+					return (options?: R2ListOptions) => {
+						if (options?.prefix?.startsWith("ephemeral/")) {
+							const err = new Error("injected ephemeral walk failure") as Error & { code: string };
+							err.code = "Denied";
+							return Promise.reject(err);
+						}
+						return target.list(options);
+					};
+				}
+				const val = Reflect.get(target, prop, receiver);
+				return typeof val === "function" ? val.bind(target) : val;
+			},
+		});
+		const enqueued3: CellMessage[] = [];
+		const fakeQueue3 = {
+			async sendBatch(messages: { body: CellMessage }[]) {
+				for (const m of messages) enqueued3.push(m.body);
+			},
+		} as unknown as Queue<CellMessage>;
+		const res3 = await sweep({
+			BUCKET: failingBucket,
+			GC_QUEUE: fakeQueue3,
+		});
+		expect(res3.ephemeralWalkFailed).toBe(true);
+		expect(res3.ephemeralTruncated).toBe(true);
+		expect(res3.hasDecommissioned).toBe(true);
+		expect(res3.retiredEphemeral).toBe(0);
+		expect(res3.enqueued).toBeGreaterThanOrEqual(1);
+		expect(enqueued3.every((m) => m.hasDecommissioned === true)).toBe(true);
+	});
+
 	it("refuses buckets gated below storage 6 and pre-ratchet buckets", async () => {
 		// Storage-5 bucket (`metadata.json` with storage: 5).
 		await env.BUCKET.put(

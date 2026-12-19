@@ -110,16 +110,32 @@ pub struct LiveCellResult {
     pub origin_at: Option<String>,
 }
 
+/// Default per-invocation retirement cap for [`retireDecommissionedEphemeral`] so one Cloudflare
+/// Worker sweep stays well inside the Worker subrequest limit even when a decommissioned host left
+/// hundreds or thousands of dead index entries; remaining entries resume on the next sweep
+/// (board 19120).
+pub const DEFAULT_MAX_EPHEMERAL_RETIREMENTS: u64 = 64;
+
 /// Outcome of [`retireDecommissionedEphemeral`]: dead ephemeral references retired from
-/// `ephemeral/<B>/<INC>/` and whether the bucket holds at least one decommissioned tombstone
-/// (kept O(1) so Cloudflare Queue messages never grow with tombstone history, review 1505
-/// finding 6392).
+/// `ephemeral/<B>/<INC>/`, whether the bucket holds at least one decommissioned tombstone (kept
+/// O(1) so Cloudflare Queue messages never grow with tombstone history, review 1505 finding 6392),
+/// and whether the per-invocation budget stopped the walk early (`truncated`, board 19120).
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RetireEphemeralResult {
     pub retired: usize,
     pub has_decommissioned: bool,
     pub decommissioned_count: usize,
+    pub truncated: bool,
+}
+
+/// Parses an optional per-invocation ephemeral retirement cap passed from JS.
+pub fn parse_max_ephemeral_retirements(max_entries: Option<f64>) -> Result<u64, String> {
+    match max_entries {
+        None => Ok(DEFAULT_MAX_EPHEMERAL_RETIREMENTS),
+        Some(n) if n.is_finite() && n >= 0.0 && n <= u64::MAX as f64 => Ok(n as u64),
+        Some(n) => Err(format!("maxEntries must be a finite non-negative integer, got {n}")),
+    }
 }
 
 /// Parses a `TENANT/CELL` base32 cell ID.
@@ -488,24 +504,35 @@ mod wasm_api {
         to_json(&shredded)
     }
 
-    /// Walks `ephemeral/<B>/` once per sweep, retiring any remaining index entries for
-    /// decommissioned incarnations and returning JSON [`RetireEphemeralResult`] (`hasDecommissioned`
-    /// boolean + count) so the Worker passes an O(1) flag down to queued `collectCell` passes
-    /// without per-cell index listings or growing queue message sizes (review 1505 finding 6392).
+    /// Walks `ephemeral/<B>/` once per sweep up to `max_entries` (default
+    /// [`DEFAULT_MAX_EPHEMERAL_RETIREMENTS`]), retiring remaining index entries for decommissioned
+    /// incarnations and returning JSON [`RetireEphemeralResult`] (`hasDecommissioned` boolean,
+    /// tombstone count, and `truncated` flag) so the Worker stays within subrequest limits and
+    /// passes an O(1) flag down to queued `collectCell` passes (review 1505 finding 6392,
+    /// board 19120).
     #[wasm_bindgen(js_name = "retireDecommissionedEphemeral")]
-    pub async fn retire_decommissioned_ephemeral(bridge: R2Bridge) -> Result<String, JsValue> {
+    pub async fn retire_decommissioned_ephemeral(
+        bridge: R2Bridge,
+        max_entries: Option<f64>,
+    ) -> Result<String, JsValue> {
+        let limit = parse_max_ephemeral_retirements(max_entries).map_err(err_to_js)?;
         let bucket = JsBucket::new(bridge);
         load_gc_gates(&bucket).await?;
         let own = own_number(&bucket).await?.unwrap_or(identity::NAMED);
-        let walk =
-            bucket_cell::collector::retire_decommissioned_ephemeral_indexes(&bucket, own, None)
-                .await
-                .map_err(err_to_js)?;
+        let budget = bucket_cell::collector::Budget::new(Some(limit), None);
+        let walk = bucket_cell::collector::retire_decommissioned_ephemeral_indexes(
+            &bucket,
+            own,
+            Some(&budget),
+        )
+        .await
+        .map_err(err_to_js)?;
         let decommissioned_count = walk.decommissioned.len();
         to_json(&RetireEphemeralResult {
             retired: walk.retired,
-            has_decommissioned: decommissioned_count > 0,
+            has_decommissioned: decommissioned_count > 0 || walk.truncated,
             decommissioned_count,
+            truncated: walk.truncated,
         })
     }
 
@@ -675,5 +702,11 @@ fn malformed_collection_arguments_cannot_select_a_partial_tenant_set() {
     assert_eq!(parse_holder(&u64::MAX.to_string()).unwrap(), u64::MAX);
     for invalid in ["0", "-1", "18446744073709551616"] {
         assert!(parse_holder(invalid).is_err());
+    }
+    assert_eq!(parse_max_ephemeral_retirements(None).unwrap(), DEFAULT_MAX_EPHEMERAL_RETIREMENTS);
+    assert_eq!(parse_max_ephemeral_retirements(Some(0.0)).unwrap(), 0);
+    assert_eq!(parse_max_ephemeral_retirements(Some(12.0)).unwrap(), 12);
+    for invalid in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(parse_max_ephemeral_retirements(Some(invalid)).is_err());
     }
 }
