@@ -4155,7 +4155,7 @@ async fn ephemeral_v42_keeper_migration_crash_decommission_and_ratchet() {
     // Board 19119: seed a pre-ratchet legacy key for `inc3` (modeling a target that Prepared at
     // storage 9 before the live ratchet and joined the v42 keeper at HandOver after it) to verify
     // migrated retirement deletes BOTH the cached v42 keeper and any legacy key for `inc3`.
-    let legacy_inc3_key = layout::ephemeral_reference(parent_id, at, inc3, child_id);
+    let legacy_inc3_key = layout::ephemeral_reference(parent_id, origin_at, inc3, child_id);
     bucket_cell::bucket::create(&*bucket, &legacy_inc3_key, Vec::new()).await.unwrap();
     mgr.spawn(async move {
         calling(3, || async move {
