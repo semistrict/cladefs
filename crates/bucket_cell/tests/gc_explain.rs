@@ -2776,4 +2776,118 @@ mod handoff {
             assert!(!inner.0.keys().contains(&key));
         });
     }
+
+    // Review 1505 finding 6393: a single corrupt v42 keeper referenced by a decommissioned index
+    // entry must NOT halt bucket GC — valid dead keepers and other cells in the bucket must still
+    // be collected while the corrupt entry's index stays intact for retry.
+    #[test]
+    fn corrupt_v42_keeper_in_index_walk_does_not_halt_bucket_gc() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent1 = test_cell(1);
+            let parent2 = test_cell(2);
+            let child_bad = test_cell(4);
+            let child_good = test_cell(5);
+            let (_, origin1) = image(&inner, parent1, &[VERSION]).await;
+            let (writer2, origin2) = image(&inner, parent2, &[VERSION]).await;
+
+            // Seed a corrupt v42 keeper + decommissioned index on parent1.
+            let bad_keeper = layout::ephemeral_keeper(parent1, origin1.at, child_bad);
+            let bad_idx = layout::ephemeral_index(42, parent1, origin1.at, child_bad);
+            inner
+                .put(&bad_keeper, bytes::Bytes::from_static(b"{not valid json"), PutMode::Create)
+                .await
+                .unwrap();
+            inner.put(&bad_idx, bytes::Bytes::new(), PutMode::Create).await.unwrap();
+
+            // Seed a valid dead v42 keeper on parent2 and drop parent2's version.
+            lifecycle::refer_ephemeral(&*inner, origin2, 42, child_good).await.unwrap();
+            let good_keeper = layout::ephemeral_keeper(parent2, origin2.at, child_good);
+            let good_idx = layout::ephemeral_index(42, parent2, origin2.at, child_good);
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 42, 0).await.unwrap();
+            writer2.drop_versions(&BTreeSet::from([VERSION])).await.unwrap();
+
+            // Full bucket collect must still retire good_keeper/good_idx and reclaim parent2 even
+            // though bad_keeper is corrupt, while leaving bad_idx intact for retry.
+            let mut gc = Collector::new();
+            let _ = gc.collect(&*inner, 81).await;
+            assert!(!inner.0.keys().contains(&good_keeper), "valid dead keeper was not retired");
+            assert!(!inner.0.keys().contains(&good_idx), "valid dead index was not retired");
+            assert!(
+                inner.0.keys().contains(&bad_idx),
+                "corrupt keeper's index entry must stay intact for retry"
+            );
+            let p2_ckpts: Vec<_> = inner
+                .0
+                .keys()
+                .into_iter()
+                .filter(|k| {
+                    matches!(
+                        layout::kind(k),
+                        layout::Kind::Checkpoint { cell, segment, .. }
+                            if cell == parent2 && segment == origin2.at
+                    )
+                })
+                .collect();
+            assert!(
+                p2_ckpts.is_empty(),
+                "parent2 dropped checkpoint was blocked by corrupt keeper on parent1: {p2_ckpts:?}"
+            );
+        });
+    }
+
+    // Review 1505 finding 6397: a zombie decommissioned incarnation left in a v42 keeper with no
+    // index entry on a still-named origin must be CAS-retired by `collector::abandon` so the dead
+    // staged head is not leaked forever (while a concurrent live migration still causes CAS
+    // Precondition and preserves the staged head).
+    #[test]
+    fn abandon_cleans_zombie_v42_keeper_on_named_origin() {
+        block_on(async {
+            let sim = SimBucket::new().with_ratchet(Arc::new(formats::Ratchet::current()));
+            let inner = Arc::new(Direct(sim));
+            let parent = test_cell(1);
+            let child = test_cell(4);
+            // Keep VERSION named on `parent` throughout so parent's dropped-origin backstop never
+            // runs for `origin.at`.
+            let (_writer, origin) = image(&inner, parent, &[VERSION]).await;
+            lifecycle::refer_ephemeral(&*inner, origin, 10, child).await.unwrap();
+            let keys = lifecycle::PromoteKeys {
+                owner: 99,
+                kek: None,
+                deks: Vec::new(),
+                inherited: Vec::new(),
+            };
+            lifecycle::promote_ephemeral(
+                &*inner,
+                child,
+                bucket_cell::cell::Kind::Disk,
+                Some(origin),
+                10,
+                &keys,
+            )
+            .await
+            .unwrap();
+            // Simulate zombie incarnation 77 already tombstoned with NO index entry, sitting in
+            // `ephemeral/<child>` after promoting host 10 died and was decommissioned.
+            lifecycle::join_ephemeral_reference(&*inner, origin, 77, child).await.unwrap();
+            inner.delete(&layout::ephemeral_index(77, parent, origin.at, child)).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 10, 100).await.unwrap();
+            lifecycle::decommission(&*inner, &BTreeSet::from([0]), 77, 100).await.unwrap();
+
+            let keeper_key = layout::ephemeral_keeper(parent, origin.at, child);
+            assert!(inner.0.keys().contains(&keeper_key), "zombie keeper should still exist");
+
+            bucket_cell::collector::collect_cell(&*inner, child, 81).await.unwrap();
+            let head = bucket_cell::head::get(&*inner, child).await.unwrap();
+            assert!(
+                head.as_ref().is_none_or(|h| h.deleted()),
+                "abandon must CAS-retire zombie v42 keeper and abandon staged head: {head:?}"
+            );
+            assert!(
+                !inner.0.keys().contains(&keeper_key),
+                "abandon must delete terminal zombie v42 keeper {keeper_key}"
+            );
+        });
+    }
 }

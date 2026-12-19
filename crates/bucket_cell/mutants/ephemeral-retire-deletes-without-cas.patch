@@ -2,7 +2,7 @@
 # `dead` empties the incarnation set, issue unconditional `DELETE` directly without conditionally
 # transitioning to terminal `{}` via `PutMode::Update` first, allowing a concurrent `join` between
 # the `GET` and the `DELETE` to be silently erased.
-# Killer: handoff::concurrent_join_and_decommission_both_cas_orderings
+# Killer: handoff::crash_between_cas_retired_and_delete_and_late_tombstone_cleaned_up
 --- a/crates/bucket_cell/src/lifecycle.rs
 +++ b/crates/bucket_cell/src/lifecycle.rs
 @@ -446,6 +446,10 @@
@@ -13,6 +13,6 @@
 +            delete_keeper(ambiguous).await?;
 +            return Ok(KeeperRetired::Deleted);
 +        }
-         let storage = bucket.storage_for(parent).await?;
-         let (_, bytes) = next.encode_for_storage(storage)?;
-         match bucket::update(bucket, &key, bytes, &version).await? {
+         // `keeper` is already a decoded v42+ object (`next.format >= 42`), so re-encoding it does
+         // not need a cross-bucket `storage_for(parent)` metadata GET (review 1505 finding 6395).
+         let (_, bytes) = next.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)?;

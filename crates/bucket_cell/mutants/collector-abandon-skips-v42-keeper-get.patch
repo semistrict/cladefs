@@ -4,15 +4,48 @@
 # Killer: handoff::dead_staged_siblings_reclaim_on_small_pages
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -2467,13 +2467,7 @@
+@@ -2558,46 +2558,7 @@
          // a single hardened non-truncated delimiter page (`refs::list_origin_single_page`), failing
          // closed on truncation, incoherence, or unrecognized keys/sub-prefixes.
          if let Some(origin) = head.origin() {
 -            let keeper_key = layout::ephemeral_keeper(origin.parent, origin.at, cell);
 -            if let Some(object) = bucket::get(bucket, &keeper_key).await? {
 -                let keeper = layout::EphemeralKeeper::decode(&object.bytes)?;
--                if keeper.incarnations.iter().any(|&live_inc| live_inc != incarnation) {
--                    return Ok(());
+-                if !keeper.is_retired() {
+-                    // Check whether any remaining incarnation in `keeper` (other than the already-
+-                    // decommissioned `incarnation`) is still live. If ALL incarnations in `keeper`
+-                    // are decommissioned (including a zombie host whose late join landed after the
+-                    // index walk deleted its index entry on a still-named origin, review 1505
+-                    // finding 6397), attempt a single CAS conditioned on `object.meta.version` to
+-                    // transition `keeper` to terminal `{}` before deleting it. If a live migration
+-                    // joined after our GET (review 1468 finding 6300), `update` sees `Precondition`
+-                    // and we fail closed (`Ok(())`), preserving the staged head.
+-                    let mut all_dead = true;
+-                    for &other in &keeper.incarnations {
+-                        if other != incarnation
+-                            && !lifecycle::decommissioned(bucket, other, origin.parent).await?
+-                        {
+-                            all_dead = false;
+-                            break;
+-                        }
+-                    }
+-                    if !all_dead {
+-                        return Ok(());
+-                    }
+-                    if writes == Writes::Some {
+-                        if let Some(retired) = keeper.without(&keeper.incarnations)? {
+-                            let (_, bytes) =
+-                                retired.encode_for_storage(layout::STORAGE_EPHEMERAL_KEEPER)?;
+-                            match bucket::update(bucket, &keeper_key, bytes, &object.meta.version)
+-                                .await?
+-                            {
+-                                bucket::Updated::Updated(_) => {
+-                                    bucket::delete(bucket, &keeper_key).await?;
+-                                }
+-                                bucket::Updated::Changed => return Ok(()),
+-                            }
+-                        }
+-                    }
 -                }
 -            } else if head.format < layout::EPHEMERAL_KEEPER_MIN_FORMAT {
 +            {

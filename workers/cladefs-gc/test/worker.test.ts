@@ -318,12 +318,50 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(sweepRes.status).toBe(200);
 		const swept = (await sweepRes.json()) as {
 			retiredEphemeral: number;
-			decommissioned: string[];
+			hasDecommissioned: boolean;
+			decommissionedCount: number;
 		};
 		expect(swept.retiredEphemeral).toBe(1);
-		expect(swept.decommissioned).toEqual(["a"]);
+		expect(swept.hasDecommissioned).toBe(true);
+		expect(swept.decommissionedCount).toBe(1);
 		expect(await env.BUCKET.head(keeperKey)).toBeNull();
 		expect(await env.BUCKET.head(indexKey)).toBeNull();
+
+		// Queue pass with `hasDecommissioned: true` retires a late v42 keeper (no index entry)
+		// without re-walking `ephemeral/<B>/` or carrying the full tombstone list in the message.
+		await env.BUCKET.put(
+			keeperKey,
+			new TextEncoder().encode(JSON.stringify({ format: 42, swaps: 0, incarnations: [10] })),
+		);
+		let ackedLate = false;
+		await worker.queue(
+			{
+				queue: "cladefs-gc-cells",
+				messages: [
+					{
+						id: "msg-late",
+						timestamp: new Date(),
+						attempts: 1,
+						body: {
+							cell: "0/3",
+							sweepStartedMs: Date.now(),
+							leaseMs: 60_000,
+							shredded: [],
+							hasDecommissioned: true,
+						},
+						ack() {
+							ackedLate = true;
+						},
+						retry() {},
+					},
+				],
+				ackAll() {},
+				retryAll() {},
+			} as unknown as MessageBatch<CellMessage>,
+			env,
+		);
+		expect(ackedLate).toBe(true);
+		expect(await env.BUCKET.head(keeperKey)).toBeNull();
 
 		// Single-cell POST /cell/0/3 also reaches the index walk directly through collectCell.
 		await env.BUCKET.put(

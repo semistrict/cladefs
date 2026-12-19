@@ -4,8 +4,8 @@
 # Killer: handoff::abandon_promotion_preserves_migrating_ephemeral_child
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -2474,11 +2474,8 @@
-                     return Ok(());
+@@ -2595,11 +2595,8 @@
+                     }
                  }
              } else if head.format < layout::EPHEMERAL_KEEPER_MIN_FORMAT {
 -                let Some(objects) =
