@@ -51,11 +51,23 @@ const COALESCE_COMMITS: usize = 64;
 const COALESCE_BYTES: usize = 8 << 20;
 
 /// Backoff before retrying an already-acknowledged async batch after a transient `ENOSPC` while
-/// un-uploaded local segments are draining to object storage.
+/// un-uploaded local segments are draining to object storage or another writer frees disk space.
 const ENOSPC_RETRY_DELAY: Duration = Duration::from_millis(50);
 
+/// Maximum time an already-acknowledged async batch retries `ENOSPC` when no local uploads are
+/// pending before failing the image with `EIO` (so transient external disk-full windows recover
+/// while permanent disk-full never hangs `drain()` or wedges clients retrying `ENOSPC` forever).
+const MAX_ENOSPC_RETRY_WITHOUT_UPLOADS: Duration = Duration::from_secs(5);
+
+/// Maximum coalesced disjoint discard ranges queued between `BLOCK_DISCARD` and `BLOCK_COMMIT`.
+const MAX_PENDING_DISCARDS: usize = 4096;
+
+/// Maximum retries in `fault_map` if a concurrent flush advances `BlockDevice::tree_epoch()`.
+const MAX_FAULT_RETRIES: usize = 16;
+
 /// Buffer pool caps (sized up to 4 MiB so multi-MiB batch commits avoid per-txn `mmap`/`munmap`
-/// page faults, and shrunk to zero after [`IDLE_SHRINK_DELAY`] of inactivity).
+/// page faults, and shrunk to zero after [`IDLE_SHRINK_DELAY`] of inactivity). Every pooled and
+/// queued byte is also charged against the tenant's governed [`crate::in_flight::InFlight`] budget.
 const MAX_POOLED_BUF_BYTES: usize = 4 << 20;
 const MAX_POOLED_BUF_TOTAL: usize = 16 << 20;
 const MAX_POOLED_BUFS: usize = 64;
@@ -105,12 +117,109 @@ fn urge_upload(open_cell: &OpenCell) {
     }
 }
 
+/// A `Vec<u8>` whose allocated capacity is charged against the tenant's governed
+/// [`crate::in_flight::InFlight`] budget until dropped.
+struct BudgetedBuf {
+    buf: Vec<u8>,
+    charged: u64,
+    in_flight: Arc<crate::in_flight::InFlight>,
+}
+
+impl BudgetedBuf {
+    fn empty(in_flight: Arc<crate::in_flight::InFlight>) -> Self {
+        Self { buf: Vec::new(), charged: 0, in_flight }
+    }
+
+    fn try_alloc(in_flight: &Arc<crate::in_flight::InFlight>, min_cap: usize) -> Option<Self> {
+        let want = min_cap as u64;
+        if !in_flight.try_take(want) {
+            return None;
+        }
+        let mut buf = Vec::new();
+        buf.reserve_exact(min_cap);
+        let actual = buf.capacity() as u64;
+        if actual > want {
+            in_flight.add(actual - want);
+        }
+        Some(Self { buf, charged: actual, in_flight: Arc::clone(in_flight) })
+    }
+
+    async fn alloc_waiting(in_flight: &Arc<crate::in_flight::InFlight>, min_cap: usize) -> Self {
+        let want = min_cap as u64;
+        if want > 0 {
+            in_flight.take(want).await;
+        }
+        let mut buf = Vec::new();
+        buf.reserve_exact(min_cap);
+        let actual = buf.capacity() as u64;
+        if actual > want {
+            in_flight.add(actual - want);
+        }
+        Self { buf, charged: actual, in_flight: Arc::clone(in_flight) }
+    }
+
+    fn try_grow_to(&mut self, min_cap: usize) -> bool {
+        if self.buf.capacity() >= min_cap {
+            return true;
+        }
+        let need = (min_cap as u64).saturating_sub(self.charged);
+        if !self.in_flight.try_take(need) {
+            return false;
+        }
+        self.buf.reserve_exact(min_cap - self.buf.len());
+        let actual = self.buf.capacity() as u64;
+        let accounted = self.charged.saturating_add(need);
+        if actual > accounted {
+            self.in_flight.add(actual - accounted);
+        } else if accounted > actual {
+            self.in_flight.sub(accounted - actual);
+        }
+        self.charged = actual;
+        true
+    }
+}
+
+impl Drop for BudgetedBuf {
+    fn drop(&mut self) {
+        self.in_flight.sub(self.charged);
+    }
+}
+
+/// Inserts `range` into a sorted, coalesced discard list, refusing disjoint growth past
+/// [`MAX_PENDING_DISCARDS`] so a client cannot grow daemon memory without committing.
+fn add_discard_range(ranges: &mut Vec<Range<u64>>, range: Range<u64>) -> Result<(), Errno> {
+    if range.start >= range.end {
+        return Ok(());
+    }
+    let idx = ranges.partition_point(|r| r.end < range.start);
+    let mut merge_start = range.start;
+    let mut merge_end = range.end;
+    let mut end_idx = idx;
+    while end_idx < ranges.len() && ranges[end_idx].start <= merge_end {
+        merge_start = merge_start.min(ranges[end_idx].start);
+        merge_end = merge_end.max(ranges[end_idx].end);
+        end_idx += 1;
+    }
+    if end_idx == idx {
+        if ranges.len() >= MAX_PENDING_DISCARDS {
+            return Err(Errno::EAGAIN);
+        }
+        ranges.insert(idx, merge_start..merge_end);
+    } else {
+        ranges[idx] = merge_start..merge_end;
+        if end_idx > idx + 1 {
+            ranges.drain(idx + 1..end_idx);
+        }
+    }
+    Ok(())
+}
+
 struct QueuedCommit {
     seq: u64,
     enqueued_at: tokio::time::Instant,
     discards: Vec<Range<u64>>,
     runs: Vec<BlockRun>,
-    bytes: Vec<u8>,
+    bytes: BudgetedBuf,
     size: Option<u64>,
     flush: bool,
     sync_reply: Option<tokio::sync::oneshot::Sender<Result<(), Errno>>>,
@@ -129,7 +238,7 @@ struct QueueState {
     failed: Option<Errno>,
     has_staged: bool,
     pending_discards: Vec<Range<u64>>,
-    buf_pool: Vec<Vec<u8>>,
+    buf_pool: Vec<BudgetedBuf>,
     buf_pool_cap: usize,
 }
 
@@ -155,31 +264,41 @@ impl Default for QueueState {
 }
 
 impl QueueState {
-    fn take_buf(&mut self, min_cap: usize) -> Vec<u8> {
-        if let Some(mut buf) = self.buf_pool.pop() {
-            self.buf_pool_cap = self.buf_pool_cap.saturating_sub(buf.capacity());
-            buf.clear();
-            if buf.capacity() < min_cap {
-                buf.reserve(min_cap - buf.len());
+    fn try_take_buf(
+        &mut self,
+        in_flight: &Arc<crate::in_flight::InFlight>,
+        min_cap: usize,
+    ) -> Option<BudgetedBuf> {
+        if let Some(mut bbuf) = self.buf_pool.pop() {
+            let old_cap = bbuf.buf.capacity();
+            self.buf_pool_cap = self.buf_pool_cap.saturating_sub(old_cap);
+            bbuf.buf.clear();
+            if bbuf.try_grow_to(min_cap) {
+                return Some(bbuf);
             }
-            buf
+            // Budget exhausted before growing: return the pooled buffer unchanged and let the
+            // caller wait for governed budget room.
+            self.buf_pool_cap = self.buf_pool_cap.saturating_add(old_cap);
+            self.buf_pool.push(bbuf);
+            None
         } else {
-            Vec::with_capacity(min_cap)
+            BudgetedBuf::try_alloc(in_flight, min_cap)
         }
     }
 
-    fn recycle_buf(&mut self, mut buf: Vec<u8>) {
-        let cap = buf.capacity();
+    fn recycle_buf(&mut self, mut bbuf: BudgetedBuf) {
+        let cap = bbuf.buf.capacity();
         if cap == 0
             || cap > MAX_POOLED_BUF_BYTES
             || self.buf_pool.len() >= MAX_POOLED_BUFS
             || self.buf_pool_cap.saturating_add(cap) > MAX_POOLED_BUF_TOTAL
+            || bbuf.in_flight.held() >= bbuf.in_flight.budget()
         {
             return;
         }
-        buf.clear();
+        bbuf.buf.clear();
         self.buf_pool_cap = self.buf_pool_cap.saturating_add(cap);
-        self.buf_pool.push(buf);
+        self.buf_pool.push(bbuf);
     }
 
     fn has_room(&self, len: usize) -> bool {
@@ -200,14 +319,16 @@ impl QueueState {
 
 struct BlockQueue {
     state: Mutex<QueueState>,
+    in_flight: Arc<crate::in_flight::InFlight>,
     wake: tokio::sync::Notify,
     flushed: event_listener::Event,
 }
 
 impl BlockQueue {
-    fn new() -> Self {
+    fn new(in_flight: Arc<crate::in_flight::InFlight>) -> Self {
         Self {
             state: Mutex::new(QueueState::default()),
+            in_flight,
             wake: tokio::sync::Notify::new(),
             flushed: event_listener::Event::new(),
         }
@@ -221,7 +342,7 @@ impl BlockQueue {
 
 /// Target cell for DAX mapping operations during `BLOCK_FAULT` and dying-extent reclamation.
 pub(super) enum BlockTarget<'a> {
-    Live(&'a Arc<OpenCell>),
+    Live(&'a Arc<OpenCell>, &'a Arc<Peer>),
     ReadOnly(&'a Arc<cladefs_core::ReadOnlyCell>),
 }
 
@@ -271,6 +392,7 @@ impl BlockImage {
         daemon: &Daemon,
         open_cell: Arc<OpenCell>,
         peer: Arc<Peer>,
+        in_flight: Arc<crate::in_flight::InFlight>,
         read_only: bool,
     ) -> Result<(Arc<Self>, BlockAttached), Errno> {
         if let Some(kind) = open_cell.kind()
@@ -289,7 +411,7 @@ impl BlockImage {
         let (queue, flusher) = if read_only {
             (None, None)
         } else {
-            let queue = Arc::new(BlockQueue::new());
+            let queue = Arc::new(BlockQueue::new(in_flight));
             let q = Arc::clone(&queue);
             let b = Arc::clone(&blocks);
             let c = open_cell.clone();
@@ -337,14 +459,13 @@ impl BlockImage {
         if s.closing {
             return Err(Errno::EIO);
         }
-        s.pending_discards.push(offset..offset + len);
-        Ok(())
+        add_discard_range(&mut s.pending_discards, offset..offset + len)
     }
 
     /// Pure synchronous fast path for non-blocking `Ordered` commits (`!sync && !uploaded && !more`)
     /// called inline on the connection's receiver task without spawning a blocking-pool task.
     /// Returns `None` if the commit must fall through to the full async path (backpressure, tight
-    /// headroom, upload lag, or `Fsync::Wal` cell).
+    /// headroom, governor budget exhaustion, upload lag, or `Fsync::Wal` cell).
     pub(super) fn try_commit_fast(
         &self,
         open_cell: &Arc<OpenCell>,
@@ -374,19 +495,19 @@ impl BlockImage {
             if !s.has_room(bytes.len()) {
                 return None;
             }
+            let mut bbuf = s.try_take_buf(&queue.in_flight, bytes.len())?;
             let seq = s.next_seq;
             s.next_seq = seq.wrapping_add(1).max(1);
             s.enqueued_seq = seq;
             let discards = std::mem::take(&mut s.pending_discards);
-            let mut buf = s.take_buf(bytes.len());
-            bytes.copy_into(&mut buf);
-            s.queued_bytes = s.queued_bytes.saturating_add(buf.len());
+            bytes.copy_into(&mut bbuf.buf);
+            s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
             s.queue.push_back(QueuedCommit {
                 seq,
                 enqueued_at: tokio::time::Instant::now(),
                 discards,
                 runs: runs.to_vec(),
-                bytes: buf,
+                bytes: bbuf,
                 size,
                 flush: true,
                 sync_reply: None,
@@ -399,9 +520,9 @@ impl BlockImage {
     /// Commits dirty byte runs (`BLOCK_COMMIT`).
     ///
     /// Fast path: for eligible asynchronous `Ordered` commits (`!sync`, `!waits_for_wal`, within
-    /// upload lag, ample local headroom, queue has room), copies `bytes` into a pooled buffer,
-    /// enqueues it under a brief lock, wakes the flusher, and returns `Ok(())` with zero `.await`
-    /// points.
+    /// upload lag, ample local headroom, queue and governed `in_flight` budget have room), copies
+    /// `bytes` into a pooled budgeted buffer, enqueues it under a brief lock, wakes the flusher,
+    /// and returns `Ok(())` with zero `.await` points.
     pub(super) async fn commit(
         &self,
         open_cell: &Arc<OpenCell>,
@@ -433,21 +554,22 @@ impl BlockImage {
                 if s.closing {
                     return Err(Errno::EIO);
                 }
-                if s.has_room(bytes.len()) {
+                if s.has_room(bytes.len())
+                    && let Some(mut bbuf) = s.try_take_buf(&queue.in_flight, bytes.len())
+                {
                     let seq = s.next_seq;
                     s.next_seq = seq.wrapping_add(1).max(1);
                     s.enqueued_seq = seq;
                     let discards = std::mem::take(&mut s.pending_discards);
-                    let mut buf = s.take_buf(bytes.len());
-                    buf.resize(bytes.len(), 0);
-                    bytes.copy_to(&mut buf);
-                    s.queued_bytes = s.queued_bytes.saturating_add(buf.len());
+                    bbuf.buf.resize(bytes.len(), 0);
+                    bytes.copy_to(&mut bbuf.buf);
+                    s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
                     s.queue.push_back(QueuedCommit {
                         seq,
                         enqueued_at: tokio::time::Instant::now(),
                         discards,
                         runs: runs.to_vec(),
-                        bytes: buf,
+                        bytes: bbuf,
                         size,
                         flush: !more,
                         sync_reply: None,
@@ -466,7 +588,8 @@ impl BlockImage {
         // Backpressure or synchronous barrier path: if `!can_async` (e.g. `sync`, `waits_for_wal`,
         // `headroom_tight`, or `!within_lag`), wait for the commit to flush synchronously so exact
         // errors (`ENOSPC`) are returned directly without poisoning the image; if `can_async` hit
-        // queue-full backpressure, wait for room while marking urgent so the flusher drains ASAP.
+        // queue-full or governed-memory backpressure, wait for room while marking urgent so the
+        // flusher drains ASAP.
         struct UrgentGuard<'a>(&'a BlockQueue);
         impl Drop for UrgentGuard<'_> {
             fn drop(&mut self) {
@@ -482,10 +605,10 @@ impl BlockImage {
         queue.wake.notify_one();
 
         if can_async {
-            // Backpressure wait until room opens, then enqueue async.
+            let mut held_buf: Option<BudgetedBuf> = None;
             loop {
                 let listener = queue.flushed.listen();
-                let enqueued = {
+                let (enqueued, need_budget) = {
                     let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(err) = s.failed {
                         return Err(err);
@@ -494,27 +617,33 @@ impl BlockImage {
                         return Err(Errno::EIO);
                     }
                     if s.has_room(bytes.len()) {
-                        let seq = s.next_seq;
-                        s.next_seq = seq.wrapping_add(1).max(1);
-                        s.enqueued_seq = seq;
-                        let discards = std::mem::take(&mut s.pending_discards);
-                        let mut buf = s.take_buf(bytes.len());
-                        buf.resize(bytes.len(), 0);
-                        bytes.copy_to(&mut buf);
-                        s.queued_bytes = s.queued_bytes.saturating_add(buf.len());
-                        s.queue.push_back(QueuedCommit {
-                            seq,
-                            enqueued_at: tokio::time::Instant::now(),
-                            discards,
-                            runs: runs.to_vec(),
-                            bytes: buf,
-                            size,
-                            flush: !more,
-                            sync_reply: None,
-                        });
-                        true
+                        let bbuf = held_buf
+                            .take()
+                            .or_else(|| s.try_take_buf(&queue.in_flight, bytes.len()));
+                        if let Some(mut bbuf) = bbuf {
+                            let seq = s.next_seq;
+                            s.next_seq = seq.wrapping_add(1).max(1);
+                            s.enqueued_seq = seq;
+                            let discards = std::mem::take(&mut s.pending_discards);
+                            bbuf.buf.resize(bytes.len(), 0);
+                            bytes.copy_to(&mut bbuf.buf);
+                            s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
+                            s.queue.push_back(QueuedCommit {
+                                seq,
+                                enqueued_at: tokio::time::Instant::now(),
+                                discards,
+                                runs: runs.to_vec(),
+                                bytes: bbuf,
+                                size,
+                                flush: !more,
+                                sync_reply: None,
+                            });
+                            (true, false)
+                        } else {
+                            (false, true)
+                        }
                     } else {
-                        false
+                        (false, false)
                     }
                 };
                 if enqueued {
@@ -522,38 +651,59 @@ impl BlockImage {
                     return Ok(());
                 }
                 queue.wake.notify_one();
-                listener.await;
+                if need_budget {
+                    held_buf =
+                        Some(BudgetedBuf::alloc_waiting(&queue.in_flight, bytes.len()).await);
+                } else {
+                    listener.await;
+                }
             }
         }
 
-        // Synchronous path: enqueue with `sync_reply` and await completion.
+        // Synchronous path: reserve governed memory outside the queue lock if no pooled buffer is
+        // immediately available, then enqueue with `sync_reply` and await completion.
+        let mut prealloc: Option<BudgetedBuf> = None;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(err) = s.failed {
-                return Err(err);
+        let mut tx = Some(tx);
+        loop {
+            let enqueued = {
+                let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(err) = s.failed {
+                    return Err(err);
+                }
+                if s.closing {
+                    return Err(Errno::EIO);
+                }
+                let bbuf =
+                    prealloc.take().or_else(|| s.try_take_buf(&queue.in_flight, bytes.len()));
+                if let Some(mut bbuf) = bbuf {
+                    let seq = s.next_seq;
+                    s.next_seq = seq.wrapping_add(1).max(1);
+                    s.enqueued_seq = seq;
+                    let discards = std::mem::take(&mut s.pending_discards);
+                    bbuf.buf.resize(bytes.len(), 0);
+                    bytes.copy_to(&mut bbuf.buf);
+                    s.queued_bytes = s.queued_bytes.saturating_add(bbuf.buf.len());
+                    s.queue.push_back(QueuedCommit {
+                        seq,
+                        enqueued_at: tokio::time::Instant::now(),
+                        discards,
+                        runs: runs.to_vec(),
+                        bytes: bbuf,
+                        size,
+                        flush: !more,
+                        sync_reply: tx.take(),
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if enqueued {
+                break;
             }
-            if s.closing {
-                return Err(Errno::EIO);
-            }
-            let seq = s.next_seq;
-            s.next_seq = seq.wrapping_add(1).max(1);
-            s.enqueued_seq = seq;
-            let discards = std::mem::take(&mut s.pending_discards);
-            let mut buf = s.take_buf(bytes.len());
-            buf.resize(bytes.len(), 0);
-            bytes.copy_to(&mut buf);
-            s.queued_bytes = s.queued_bytes.saturating_add(buf.len());
-            s.queue.push_back(QueuedCommit {
-                seq,
-                enqueued_at: tokio::time::Instant::now(),
-                discards,
-                runs: runs.to_vec(),
-                bytes: buf,
-                size,
-                flush: !more,
-                sync_reply: Some(tx),
-            });
+            queue.wake.notify_one();
+            prealloc = Some(BudgetedBuf::alloc_waiting(&queue.in_flight, bytes.len()).await);
         }
         queue.wake.notify_one();
         rx.await.map_err(|_| Errno::EIO)??;
@@ -590,7 +740,7 @@ impl BlockImage {
                     enqueued_at: tokio::time::Instant::now(),
                     discards,
                     runs: Vec::new(),
-                    bytes: Vec::new(),
+                    bytes: BudgetedBuf::empty(Arc::clone(&queue.in_flight)),
                     size: None,
                     flush: true,
                     sync_reply: None,
@@ -651,59 +801,117 @@ impl BlockImage {
 
     /// Maps and warms `offset..offset + len` into the connection's `DaxWindow` (`BLOCK_FAULT`),
     /// returning a per-`map_unit` zero-page bitmask payload (`1` = hole/zeros, `0` = data).
+    ///
+    /// Verifies `BlockDevice::tree_epoch()` after mapping while still holding its `PinnedRuns`
+    /// lease; if a concurrent flush raced the lookup/map, keeps the prior pin alive across a retry
+    /// (replacing any newly-zeroed ranges as `MappingContents::Zeros` and waiting for client ack)
+    /// so `reclaim_deferred_dying` can never free an extent that is still mapped in `DaxWindow`.
     pub(super) async fn fault_map(
         &self,
         offset: u64,
         len: u64,
         target: BlockTarget<'_>,
     ) -> Result<Vec<u8>, Errno> {
-        if let Some(queue) = &self.queue
-            && queue.has_pending()
-        {
-            self.drain().await?;
-        }
         let unit = cladefs_core::dax::map_unit();
         let num_units = (len / unit) as usize;
-        let mut zero_mask = vec![0u8; num_units.div_ceil(8)];
-        let (runs, _epoch, _pin) =
-            self.blocks.runs_async_pinned(offset, len).await.map_err(|err| {
-                log::error!("cladefsd: BLOCK_FAULT runs({offset:#x}, {len}): {err:#}");
-                block_commit_errno(&err)
-            })?;
-        let mut ext_mappings = Vec::new();
-        for (range, contents) in runs {
-            let run_len = range.end.saturating_sub(range.start);
-            if run_len == 0 {
-                continue;
-            }
-            match contents {
-                Some(Contents::Extent { extent, offset: ext_off }) => {
-                    ext_mappings.push(WindowMapping {
-                        window_offset: range.start,
-                        len: run_len,
-                        contents: MappingContents::Extent { extent, offset: ext_off },
-                    });
+        let mut prev_pin: Option<block_device::PinnedRuns> = None;
+        for attempt in 0..MAX_FAULT_RETRIES {
+            let step: Result<Option<Vec<u8>>, Errno> = async {
+                if let Some(queue) = &self.queue
+                    && queue.has_pending()
+                {
+                    self.drain().await?;
                 }
-                None | Some(Contents::Zeros) => {
-                    let first = ((range.start - offset) / unit) as usize;
-                    let count = (run_len / unit) as usize;
-                    for idx in first..first + count {
-                        zero_mask[idx / 8] |= 1u8 << (idx % 8);
+                let mut zero_mask = vec![0u8; num_units.div_ceil(8)];
+                let (runs, epoch, pin) =
+                    self.blocks.runs_async_pinned(offset, len).await.map_err(|err| {
+                        log::error!("cladefsd: BLOCK_FAULT runs({offset:#x}, {len}): {err:#}");
+                        block_commit_errno(&err)
+                    })?;
+                let mut ext_mappings = Vec::new();
+                for (range, contents) in runs {
+                    let run_len = range.end.saturating_sub(range.start);
+                    if run_len == 0 {
+                        continue;
+                    }
+                    match contents {
+                        Some(Contents::Extent { extent, offset: ext_off }) => {
+                            ext_mappings.push(WindowMapping {
+                                window_offset: range.start,
+                                len: run_len,
+                                contents: MappingContents::Extent { extent, offset: ext_off },
+                            });
+                        }
+                        None | Some(Contents::Zeros) => {
+                            let first = ((range.start - offset) / unit) as usize;
+                            let count = (run_len / unit) as usize;
+                            for idx in first..first + count {
+                                zero_mask[idx / 8] |= 1u8 << (idx % 8);
+                            }
+                            // On a retry after a concurrent flush, explicitly replace any stale
+                            // extent mapped by an earlier attempt with `Zeros` before releasing
+                            // `prev_pin`.
+                            if attempt > 0 {
+                                ext_mappings.push(WindowMapping {
+                                    window_offset: range.start,
+                                    len: run_len,
+                                    contents: MappingContents::Zeros,
+                                });
+                            }
+                        }
+                    }
+                }
+                match target {
+                    BlockTarget::Live(open_cell, peer) => {
+                        if !ext_mappings.is_empty() {
+                            open_cell.map_many_warm_keeping_private(&ext_mappings).await?;
+                        }
+                        if prev_pin.is_some() {
+                            peer.acks.made_taking().await;
+                            prev_pin = None;
+                        }
+                        if self.blocks.tree_epoch() == epoch {
+                            drop(pin);
+                            return Ok(Some(zero_mask));
+                        }
+                        prev_pin = Some(pin);
+                        Ok(None)
+                    }
+                    BlockTarget::ReadOnly(ro) => {
+                        if !ext_mappings.is_empty() {
+                            ro.map_many_warm(&ext_mappings).await?;
+                        }
+                        drop(pin);
+                        Ok(Some(zero_mask))
                     }
                 }
             }
-        }
-        if !ext_mappings.is_empty() {
-            match target {
-                BlockTarget::Live(open_cell) => {
-                    open_cell.map_many_warm_keeping_private(&ext_mappings).await?;
-                }
-                BlockTarget::ReadOnly(ro) => {
-                    ro.map_many_warm(&ext_mappings).await?;
+            .await;
+            match step {
+                Ok(Some(zero_mask)) => return Ok(zero_mask),
+                Ok(None) => continue,
+                Err(errno) => {
+                    if prev_pin.is_some()
+                        && let BlockTarget::Live(open_cell, peer) = target
+                    {
+                        // Retry failed while holding a prior pin for potentially stale mappings:
+                        // revoke our range and wait for client ack before dropping `prev_pin`.
+                        let _ = open_cell.unmap(offset, len);
+                        peer.acks.made_taking().await;
+                    }
+                    drop(prev_pin);
+                    return Err(errno);
                 }
             }
         }
-        Ok(zero_mask)
+        if let BlockTarget::Live(open_cell, peer) = target {
+            // Exhausted retries under continuous concurrent flushes: revoke our mapped range and
+            // wait for client ack before releasing `prev_pin` so no stale extent stays mapped.
+            let _ = open_cell.unmap(offset, len);
+            peer.acks.made_taking().await;
+        }
+        drop(prev_pin);
+        Err(Errno::EAGAIN)
     }
 }
 
@@ -840,7 +1048,7 @@ async fn apply_and_flush_batch(
                 let mut at = 0usize;
                 for run in &entry.runs {
                     let len = run.len as usize;
-                    blocks.write(run.offset, &entry.bytes[at..at + len])?;
+                    blocks.write(run.offset, &entry.bytes.buf[at..at + len])?;
                     at += len;
                 }
                 if let Some(new_size) = entry.size {
@@ -884,7 +1092,7 @@ async fn apply_and_flush_batch(
             let mut at = 0usize;
             for run in &entry.runs {
                 let len = run.len as usize;
-                blocks.write_async(run.offset, &entry.bytes[at..at + len]).await?;
+                blocks.write_async(run.offset, &entry.bytes.buf[at..at + len]).await?;
                 at += len;
             }
             if let Some(new_size) = entry.size {
@@ -1055,20 +1263,20 @@ async fn run_flusher(
             let first_flush = first.flush;
             let had_staged = s.has_staged;
             let mut max_seq = first.seq;
-            batch_bytes = batch_bytes.saturating_add(first.bytes.len());
+            batch_bytes = batch_bytes.saturating_add(first.bytes.buf.len());
             batch.push(first);
             if !first_sync && first_flush {
                 while let Some(front) = s.queue.front() {
                     if front.sync_reply.is_some()
                         || !front.flush
                         || batch.len() >= COALESCE_COMMITS
-                        || batch_bytes.saturating_add(front.bytes.len()) > COALESCE_BYTES
+                        || batch_bytes.saturating_add(front.bytes.buf.len()) > COALESCE_BYTES
                     {
                         break;
                     }
                     let next = s.queue.pop_front().expect("front existed");
                     max_seq = next.seq;
-                    batch_bytes = batch_bytes.saturating_add(next.bytes.len());
+                    batch_bytes = batch_bytes.saturating_add(next.bytes.buf.len());
                     batch.push(next);
                 }
             }
@@ -1079,9 +1287,11 @@ async fn run_flusher(
         };
 
         // Run the batch (retrying transient `ENOSPC` for already-acknowledged async batches while
-        // uploads can release local space, unless prior `BLOCK_COMMIT_MORE` chunks are staged and
-        // cannot be replayed after `abort_staged`).
+        // uploads can release local space or within a short grace window for transient external
+        // disk pressure, unless prior `BLOCK_COMMIT_MORE` chunks are staged and cannot be replayed
+        // after `abort_staged`).
         let mut current_batch = batch;
+        let mut enospc_since: Option<tokio::time::Instant> = None;
         let outcome = loop {
             let (res, returned_batch) =
                 apply_and_flush_batch(Arc::clone(&blocks), current_batch, do_flush).await;
@@ -1099,16 +1309,28 @@ async fn run_flusher(
                 }
                 Err(err) => {
                     let errno = block_commit_errno(&err);
+                    let closing = queue.state.lock().unwrap_or_else(|e| e.into_inner()).closing;
                     if !is_sync
                         && !had_staged
+                        && !closing
                         && errno == Errno::ENOSPC
-                        && can_retry_enospc(&blocks, &open_cell)
+                        && !blocks.is_failed()
+                        && open_cell.halted().is_none()
                     {
-                        urge_upload(&open_cell);
-                        // Best-effort rollback before retrying transient ENOSPC once uploads drain.
-                        let _ = abort_staged_blocks(Arc::clone(&blocks)).await;
-                        tokio::time::sleep(ENOSPC_RETRY_DELAY).await;
-                        continue;
+                        let retryable = can_retry_enospc(&blocks, &open_cell)
+                            || enospc_since.get_or_insert_with(tokio::time::Instant::now).elapsed()
+                                < MAX_ENOSPC_RETRY_WITHOUT_UPLOADS;
+                        if retryable {
+                            urge_upload(&open_cell);
+                            // Best-effort rollback before retrying transient ENOSPC.
+                            let _ = abort_staged_blocks(Arc::clone(&blocks)).await;
+                            tokio::select! {
+                                biased;
+                                () = queue.wake.notified() => {}
+                                () = tokio::time::sleep(ENOSPC_RETRY_DELAY) => {}
+                            }
+                            continue;
+                        }
                     }
                     log::error!("cladefsd: block image flush failed ({errno:?}): {err:#}");
                     break Err(errno);
@@ -1142,6 +1364,10 @@ async fn run_flusher(
                     && !blocks.is_failed()
                     && open_cell.halted().is_none()
                     && abort_staged_blocks(Arc::clone(&blocks)).await;
+                // Never permanently poison `s.failed` with `ENOSPC`: clients treat `ENOSPC` as
+                // transient and keep retrying, whereas a dead flusher cannot recover without
+                // reconnecting, so report `EIO` once unrecoverable.
+                let fatal = if errno == Errno::ENOSPC { Errno::EIO } else { errno };
                 let mut dropped_waiters = Vec::new();
                 {
                     let mut s = queue.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1150,27 +1376,29 @@ async fn run_flusher(
                     if recoverable {
                         s.flushed_seq = max_seq;
                         s.has_staged = false;
+                        for entry in current_batch {
+                            s.recycle_buf(entry.bytes);
+                        }
                     } else {
-                        s.failed = Some(errno);
+                        s.failed = Some(fatal);
                         while let Some(mut entry) = s.queue.pop_front() {
                             if let Some(tx) = entry.sync_reply.take() {
                                 dropped_waiters.push(tx);
                             }
-                            s.recycle_buf(entry.bytes);
                         }
                         s.queued_bytes = 0;
-                    }
-                    for entry in current_batch {
-                        s.recycle_buf(entry.bytes);
+                        s.buf_pool.clear();
+                        s.buf_pool_cap = 0;
+                        drop(current_batch);
                     }
                 }
                 if let Some(tx) = sync_reply.take() {
                     // Caller may have dropped if connection disconnected.
-                    let _ = tx.send(Err(errno));
+                    let _ = tx.send(Err(if recoverable { errno } else { fatal }));
                 }
                 for tx in dropped_waiters {
                     // Waiters may have dropped if connection disconnected.
-                    let _ = tx.send(Err(errno));
+                    let _ = tx.send(Err(fatal));
                 }
                 queue.flushed.notify(usize::MAX);
                 if !recoverable {

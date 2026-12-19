@@ -803,26 +803,28 @@ impl DaemonBlockBacking {
     }
 
     fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
-        if len == 0 {
+        if self.read_only {
+            return Err(io::Error::from_raw_os_error(cladefs_core::Errno::EROFS.raw()));
+        }
+        if len == 0 || offset >= self.size {
             return Ok(());
         }
         let bs = self.block_size;
         let end = offset.saturating_add(len).min(self.size);
+        // Round inward to whole `bs`-aligned blocks (`BLOCK_DISCARD` requires whole-block alignment
+        // and non-zero length).
+        let aligned_start = offset.div_ceil(bs).saturating_mul(bs);
+        let aligned_end = (end / bs).saturating_mul(bs);
+        if aligned_end <= aligned_start {
+            return Ok(());
+        }
         let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        let first_blk = (offset / bs) * bs;
-        let keys: Vec<u64> = dirty.range(first_blk..end).map(|(&k, _)| k).collect();
+        let keys: Vec<u64> = dirty.range(aligned_start..aligned_end).map(|(&k, _)| k).collect();
         for blk_off in keys {
-            let blk_end = blk_off + bs;
-            if blk_off >= offset && blk_end <= end {
-                dirty.remove(&blk_off);
-            } else if let Some(blk) = dirty.get_mut(&blk_off) {
-                let z_start = (offset.max(blk_off) - blk_off) as usize;
-                let z_end = (end.min(blk_end) - blk_off) as usize;
-                blk[z_start..z_end].fill(0);
-            }
+            dirty.remove(&blk_off);
         }
         self.client
-            .block_discard(offset, end.saturating_sub(offset))
+            .block_discard(aligned_start, aligned_end - aligned_start)
             .map_err(|errno| io::Error::from_raw_os_error(errno.raw()))
     }
 }

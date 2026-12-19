@@ -445,7 +445,7 @@ impl Connection {
         }
         {
             let requests = self.requests.with(Mutex::lock);
-            if requests.running != 0 || !requests.waiting.is_empty() {
+            if requests.running != 0 || requests.deferred != 0 || !requests.waiting.is_empty() {
                 return false;
             }
         }
@@ -945,6 +945,7 @@ impl Connection {
                     &self.tenant.daemon,
                     open_cell.clone(),
                     self.peer.clone(),
+                    self.tenant.in_flight().clone(),
                     self.is_read_only(),
                 )
                 .await?;
@@ -980,7 +981,11 @@ impl Connection {
                         return Err(Errno::EINVAL);
                     }
                     *payload = image
-                        .fault_map(*offset, *len, block_image::BlockTarget::Live(open_cell))
+                        .fault_map(
+                            *offset,
+                            *len,
+                            block_image::BlockTarget::Live(open_cell, &self.peer),
+                        )
                         .await?;
                 }
                 Ok(())
