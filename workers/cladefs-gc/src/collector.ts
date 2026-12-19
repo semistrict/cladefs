@@ -17,6 +17,7 @@ import {
 	listCells,
 	liveCell,
 	readShreddedTenants,
+	retireDecommissionedEphemeral,
 } from "./wasm/gc_wasm.js";
 import wasmModule from "./wasm/gc_wasm_bg.wasm";
 
@@ -33,6 +34,7 @@ export interface CellMessage {
 	sweepStartedMs: number;
 	leaseMs: number;
 	shredded: string[];
+	decommissioned?: string[];
 }
 
 export interface CellEntry {
@@ -115,6 +117,13 @@ export interface SweepResult {
 	enqueued: number;
 	sweepStartedMs: number;
 	shreddedTenants: string[];
+	retiredEphemeral: number;
+	decommissioned: string[];
+}
+
+interface RetireEphemeralResult {
+	retired: number;
+	decommissioned: string[];
 }
 
 /** Enqueues one message per cell of the bucket, each collected by [`collectBatch`]. */
@@ -124,12 +133,14 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 	// The bucket's clock, as the passes' leases record when they ended (`Holding::since`).
 	const sweepStartedMs = bridge.now();
 	const leaseMs = parseLeaseMs(env);
-	const [cellsJson, shreddedJson] = await Promise.all([
+	const [cellsJson, shreddedJson, ephemeralJson] = await Promise.all([
 		listCells(bridge),
 		readShreddedTenants(bridge),
+		retireDecommissionedEphemeral(bridge),
 	]);
 	const cells = JSON.parse(cellsJson) as CellEntry[];
 	const shredded = JSON.parse(shreddedJson) as string[];
+	const ephemeral = JSON.parse(ephemeralJson) as RetireEphemeralResult;
 
 	// Cloudflare Queues sendBatch accepts up to 100 messages per call.
 	for (let i = 0; i < cells.length; i += 100) {
@@ -141,6 +152,7 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 					sweepStartedMs,
 					leaseMs,
 					shredded,
+					decommissioned: ephemeral.decommissioned,
 				},
 			})),
 		);
@@ -151,11 +163,19 @@ export async function sweep(env: CollectorEnv): Promise<SweepResult> {
 			event: "sweep_enqueued",
 			cells: cells.length,
 			shreddedTenants: shredded.length,
+			retiredEphemeral: ephemeral.retired,
+			decommissioned: ephemeral.decommissioned.length,
 			sweepStartedMs,
 		}),
 	);
 
-	return { enqueued: cells.length, sweepStartedMs, shreddedTenants: shredded };
+	return {
+		enqueued: cells.length,
+		sweepStartedMs,
+		shreddedTenants: shredded,
+		retiredEphemeral: ephemeral.retired,
+		decommissioned: ephemeral.decommissioned,
+	};
 }
 
 async function mapConcurrent<T, R>(
@@ -185,7 +205,7 @@ export async function collectBatch(
 	const bridge = await probedBridge(env.BUCKET);
 	for (const msg of batch.messages) {
 		const started = Date.now();
-		const { cell, sweepStartedMs, leaseMs, shredded } = msg.body;
+		const { cell, sweepStartedMs, leaseMs, shredded, decommissioned } = msg.body;
 		try {
 			const raw = await collectCell(
 				bridge,
@@ -194,6 +214,7 @@ export async function collectBatch(
 				sweepStartedMs,
 				JSON.stringify(shredded),
 				randomHolder(),
+				decommissioned !== undefined ? JSON.stringify(decommissioned) : undefined,
 			);
 			const result = JSON.parse(raw) as CollectResult;
 			console.log(
@@ -254,6 +275,7 @@ export async function handle(request: Request, env: CollectorEnv): Promise<Respo
 				undefined,
 				shreddedJson,
 				randomHolder(),
+				undefined,
 			);
 			return jsonResponse(JSON.parse(raw) as CollectResult);
 		}

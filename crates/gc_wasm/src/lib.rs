@@ -110,6 +110,33 @@ pub struct LiveCellResult {
     pub origin_at: Option<String>,
 }
 
+/// Outcome of [`retireDecommissionedEphemeral`]: dead ephemeral references retired from
+/// `ephemeral/<B>/<INC>/` and the bucket's decommissioned host incarnation set.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RetireEphemeralResult {
+    pub retired: usize,
+    pub decommissioned: Vec<String>,
+}
+
+/// Parses a JSON array of base32 incarnation IDs into a decommissioned-incarnation set.
+pub fn parse_decommissioned(json: &str) -> Result<BTreeSet<u64>, String> {
+    if json.trim().is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let names: Vec<String> = serde_json::from_str(json)
+        .map_err(|err| format!("invalid decommissioned JSON: {err}"))?;
+    let mut set = BTreeSet::new();
+    for name in names {
+        let inc = base32_id::parse(&name)
+            .ok_or_else(|| format!("invalid base32 incarnation id {name:?}"))?;
+        if inc != 0 {
+            set.insert(inc);
+        }
+    }
+    Ok(set)
+}
+
 /// Parses a `TENANT/CELL` base32 cell ID.
 pub fn parse_cell_id(text: &str) -> Result<CellId, String> {
     text.parse::<CellId>().map_err(|err| format!("invalid cell id {text:?}: {err}"))
@@ -476,6 +503,24 @@ mod wasm_api {
         to_json(&shredded)
     }
 
+    /// Walks `ephemeral/<B>/` once per sweep, retiring any remaining index entries for
+    /// decommissioned incarnations and returning JSON [`RetireEphemeralResult`] so the Worker can
+    /// pass the decommissioned incarnation set down to queued `collectCell` passes without
+    /// per-cell index listings.
+    #[wasm_bindgen(js_name = "retireDecommissionedEphemeral")]
+    pub async fn retire_decommissioned_ephemeral(bridge: R2Bridge) -> Result<String, JsValue> {
+        let bucket = JsBucket::new(bridge);
+        load_gc_gates(&bucket).await?;
+        let own = own_number(&bucket).await?.unwrap_or(identity::NAMED);
+        let walk =
+            bucket_cell::collector::retire_decommissioned_ephemeral_indexes(&bucket, own, None)
+                .await
+                .map_err(err_to_js)?;
+        let decommissioned =
+            walk.decommissioned.into_iter().map(|inc| Short(inc).to_string()).collect();
+        to_json(&RetireEphemeralResult { retired: walk.retired, decommissioned })
+    }
+
     /// Runs one GC pass over a single cell, returning JSON [`CollectResult`].
     #[wasm_bindgen(js_name = "collectCell")]
     pub async fn collect_cell(
@@ -485,9 +530,14 @@ mod wasm_api {
         sweep_since_ms: Option<f64>,
         shredded_json: &str,
         holder_str: &str,
+        decommissioned_json: Option<String>,
     ) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let shredded = Arc::new(parse_shredded(shredded_json).map_err(err_to_js)?);
+        let decommissioned = match decommissioned_json {
+            Some(json) => Some(Arc::new(parse_decommissioned(&json).map_err(err_to_js)?)),
+            None => None,
+        };
         let holder = parse_holder(holder_str).map_err(err_to_js)?;
         if !lease_ms.is_finite() || lease_ms < 0.0 {
             return Err(JsValue::from_str("leaseMs must be a finite non-negative number"));
@@ -509,8 +559,11 @@ mod wasm_api {
         }
         let holding = Holding { lease: lease_ms as u64, since };
         let shared = Arc::new(bucket_cell::gc_metrics::Shared::<SweepReport>::default());
-        let collector =
-            Collector::new().holding(holding).shredded(shredded).observer(Some(shared.clone()));
+        let collector = Collector::new()
+            .holding(holding)
+            .shredded(shredded)
+            .decommissioned(decommissioned)
+            .observer(Some(shared.clone()));
         let result = match collector.collect_cell(&bucket, cell, holder).await {
             Ok(report) => CollectResult {
                 cell: cell.to_string(),

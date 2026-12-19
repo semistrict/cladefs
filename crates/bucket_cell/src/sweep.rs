@@ -421,11 +421,47 @@ impl Sweep {
         };
         if let Some(cell) = named {
             let cells = futures::stream::iter([Ok(cell)]);
-            return self.over(bucket, copies, shredded, cells, &bounds, observe).await;
+            return self.over(bucket, copies, shredded, None, cells, &bounds, observe).await;
         }
         let listing = Counted::new(bucket.clone(), bounds.pacer.clone());
+        let own_number = match &copies {
+            Some((_, number)) => *number,
+            None => match crate::identity::get(&listing).await {
+                Ok(Some(id)) => id.number,
+                Ok(None) => crate::identity::NAMED,
+                Err(error) => {
+                    return Swept {
+                        stopped: Some(Stopped::Unidentified(error)),
+                        requests: listing.requests(),
+                        ..Swept::default()
+                    };
+                }
+            },
+        };
+        let (decommissioned, index_retired) = match crate::collector::retire_decommissioned_ephemeral_indexes(
+            &listing,
+            own_number,
+            bounds.budget.as_deref(),
+        )
+        .await
+        {
+            Ok(walk) => (Some(Arc::new(walk.decommissioned)), walk.retired),
+            Err(Error::Refused(refused)) => {
+                return Swept {
+                    stopped: Some(Stopped::Unlisted(refused)),
+                    requests: listing.requests(),
+                    ..Swept::default()
+                };
+            }
+            Err(error) => {
+                log::warn!("cladefs-gc: ephemeral index walk failed: {error}");
+                (None, 0)
+            }
+        };
         let cells = crate::cell::listed(&listing);
-        let mut swept = self.over(bucket, copies, shredded, cells, &bounds, observe).await;
+        let mut swept =
+            self.over(bucket, copies, shredded, decommissioned, cells, &bounds, observe).await;
+        swept.report.retired += index_retired;
         swept.requests += listing.requests();
         swept
     }
@@ -461,6 +497,7 @@ impl Sweep {
         bucket: &Arc<B>,
         copies: Option<(Arc<O>, u16)>,
         shredded: Arc<BTreeSet<u64>>,
+        decommissioned: Option<Arc<BTreeSet<u64>>>,
         cells: impl futures::Stream<Item = Result<CellId, Refused>>,
         bounds: &Bounds<'_>,
         mut observe: impl FnMut(&Ran),
@@ -501,11 +538,12 @@ impl Sweep {
             let (sweep, bucket) = (self.clone(), bucket.clone());
             let copies = copies.clone();
             let shredded = shredded.clone();
+            let decommissioned = decommissioned.clone();
             let observer = bounds.limits.observer.clone();
             let (budget, pacer) = (bounds.budget.clone(), bounds.pacer.clone());
             let pass = async move {
                 let bounded = (budget, pacer, observer);
-                sweep.pass(&bucket, copies, shredded, cell, since, bounded).await
+                sweep.pass(&bucket, copies, shredded, decommissioned, cell, since, bounded).await
             };
             match self.spawned {
                 false => pass.boxed(),
@@ -557,6 +595,7 @@ impl Sweep {
         bucket: &Arc<B>,
         copies: Option<(Arc<O>, u16)>,
         shredded: Arc<BTreeSet<u64>>,
+        decommissioned: Option<Arc<BTreeSet<u64>>>,
         cell: CellId,
         since: u64,
         (budget, pacer, observer): (
@@ -571,7 +610,11 @@ impl Sweep {
             && crate::layout::routed_to(&cell.prefix()).is_some_and(|of| of != number)
         {
             let started = Instant::now();
-            let collector = Collector::new().budget(budget).shredded(shredded).observer(observer);
+            let collector = Collector::new()
+                .budget(budget)
+                .shredded(shredded)
+                .decommissioned(decommissioned)
+                .observer(observer);
             // Its requests of its own bucket, counted and paced as those of this one.
             let own = Counted::new(own, pacer);
             let outcome = match self.mode {
@@ -585,8 +628,12 @@ impl Sweep {
             return Ran { cell, outcome, requests, took: started.elapsed() };
         }
         let holding = Holding { lease: self.lease, since: Some(since) };
-        let collector =
-            Collector::new().holding(holding).budget(budget).shredded(shredded).observer(observer);
+        let collector = Collector::new()
+            .holding(holding)
+            .budget(budget)
+            .shredded(shredded)
+            .decommissioned(decommissioned)
+            .observer(observer);
         let holder = bucket.random_u64();
         let started = Instant::now();
         let outcome = match self.mode {

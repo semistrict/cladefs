@@ -283,6 +283,81 @@ pub async fn collect_cell(
     Collector::new().collect_cell(bucket, cell, holder).await
 }
 
+/// Outcome of walking `ephemeral/<B>/` once per sweep (or single-cell pass) to retire dead
+/// ephemeral index entries and discover the bucket's decommissioned host incarnation tombstones.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EphemeralIndexWalk {
+    /// Number of dead ephemeral references retired from `ephemeral/<B>/<INC>/`.
+    pub retired: usize,
+    /// All host incarnations holding a `ephemeral/<B>/<INC>.decommissioned` tombstone in this
+    /// bucket.
+    pub decommissioned: BTreeSet<u64>,
+}
+
+/// Walks `ephemeral/<bucket_number>/` by delimiter (1 `list_delimited` call when the bucket has
+/// no remaining dead index prefixes), intersects `*.decommissioned` tombstones with `<INC>/`
+/// index prefixes, and retires every remaining dead reference via conditional CAS on its v42
+/// [`layout::EphemeralKeeper`] (when `storage >= STORAGE_EPHEMERAL_KEEPER`), deleting any legacy
+/// `ephemeral.<inc>.<child>` key and then its index entry.
+///
+/// Cost is proportional to dead index entries remaining under decommissioned incarnations and
+/// zero per-keeper GETs for live hosts or idle parents.
+pub async fn retire_decommissioned_ephemeral_indexes(
+    bucket: &impl Bucket,
+    bucket_number: u16,
+    budget: Option<&Budget>,
+) -> Result<EphemeralIndexWalk, Error> {
+    let hosts_prefix = layout::ephemeral_hosts(bucket_number);
+    let listed = bucket::list_delimited(bucket, &hosts_prefix).await?;
+    let mut tombstones = BTreeSet::new();
+    for meta in &listed.objects {
+        if let Some((of, inc)) = layout::decommissioned_of(&meta.key)
+            && of == bucket_number
+        {
+            tombstones.insert(inc);
+        }
+    }
+    if tombstones.is_empty() {
+        return Ok(EphemeralIndexWalk::default());
+    }
+    let mut indexed_incs = BTreeSet::new();
+    for prefix in &listed.prefixes {
+        if let Some(rest) = prefix.strip_prefix(&hosts_prefix)
+            && let Some(inc_str) = rest.strip_suffix('/')
+            && let Some(inc) = base32_id::parse_padded(inc_str)
+        {
+            indexed_incs.insert(inc);
+        }
+    }
+    let mut retired = 0usize;
+    for &inc in tombstones.intersection(&indexed_incs) {
+        let dead = BTreeSet::from([inc]);
+        let entries = bucket::list(bucket, &layout::ephemeral_indexes(bucket_number, inc)).await?;
+        for meta in entries {
+            let Some((of, parent, at, child)) = layout::ephemeral_indexed(&meta.key) else {
+                continue;
+            };
+            if of != inc {
+                continue;
+            }
+            if budget.is_some_and(|b| !b.take(1, 0)) {
+                return Ok(EphemeralIndexWalk { retired, decommissioned: tombstones });
+            }
+            if bucket.storage_for(parent).await? >= layout::STORAGE_EPHEMERAL_KEEPER {
+                lifecycle::retire_ephemeral_keeper_incarnations(
+                    bucket, parent, at, child, &dead, None, None,
+                )
+                .await?;
+            }
+            let legacy = layout::ephemeral_reference(parent, at, inc, child);
+            bucket::delete(bucket, &legacy).await?;
+            bucket::delete(bucket, &meta.key).await?;
+            retired += 1;
+        }
+    }
+    Ok(EphemeralIndexWalk { retired, decommissioned: tombstones })
+}
+
 pub struct Collector {
     /// cladefs: how its passes hold their cells (TASK-395.5).
     holding: Holding,
@@ -292,6 +367,10 @@ pub struct Collector {
     /// cladefs: tenants known to be shredded (from `events`), whose live cells are ended and whose
     /// read evidence and orphaned ephemeral references are reclaimed.
     shredded: Arc<BTreeSet<u64>>,
+    /// Decommissioned host incarnations discovered once by an enclosing sweep's index walk.
+    /// When `None` (single-cell `collect_cell`), `collect_cell` runs
+    /// [`retire_decommissioned_ephemeral_indexes`] directly so callers cannot forget it.
+    decommissioned: Option<Arc<BTreeSet<u64>>>,
     /// Optional streaming metrics observer notified once per completed cell pass (zero extra I/O).
     observer: Option<Arc<dyn Observer>>,
 }
@@ -302,6 +381,7 @@ impl Default for Collector {
             holding: Holding::default(),
             budget: None,
             shredded: Arc::new(BTreeSet::new()),
+            decommissioned: None,
             observer: None,
         }
     }
@@ -327,6 +407,13 @@ impl Collector {
     /// reclaiming their read evidence (board 2940) and orphaned ephemeral references.
     pub fn shredded(self, shredded: Arc<BTreeSet<u64>>) -> Self {
         Self { shredded, ..self }
+    }
+
+    /// Passes down the bucket's decommissioned host incarnation set discovered once by an
+    /// enclosing sweep's [`retire_decommissioned_ephemeral_indexes`] walk so per-cell passes do
+    /// not re-list `ephemeral/<B>/`.
+    pub fn decommissioned(self, decommissioned: Option<Arc<BTreeSet<u64>>>) -> Self {
+        Self { decommissioned, ..self }
     }
 
     /// Attaches an [`Observer`] notified once per completed cell pass with [`CellSample`] metadata
@@ -391,8 +478,36 @@ impl Collector {
             merged.extend(log.shredded_set());
             self.shredded = Arc::new(merged);
         }
-        let mut cells = std::pin::pin!(crate::cell::listed(bucket));
         let mut report = Report::default();
+        let prev_decommissioned = self.decommissioned.clone();
+        if self.decommissioned.is_none() {
+            let own_number = {
+                #[cfg(feature = "full")]
+                {
+                    match number {
+                        Some(n) => n,
+                        None => crate::identity::get(bucket)
+                            .await?
+                            .map_or(crate::identity::NAMED, |id| id.number),
+                    }
+                }
+                #[cfg(not(feature = "full"))]
+                {
+                    crate::identity::get(bucket)
+                        .await?
+                        .map_or(crate::identity::NAMED, |id| id.number)
+                }
+            };
+            let walk = retire_decommissioned_ephemeral_indexes(
+                bucket,
+                own_number,
+                self.budget.as_deref(),
+            )
+            .await?;
+            report.retired += walk.retired;
+            self.decommissioned = Some(Arc::new(walk.decommissioned));
+        }
+        let mut cells = std::pin::pin!(crate::cell::listed(bucket));
         let mut left = 0usize;
         let mut failed = None;
         while let Some(cell) = cells.next().await {
@@ -420,6 +535,7 @@ impl Collector {
                 Err(error) => drop(failed.get_or_insert(error)),
             }
         }
+        self.decommissioned = prev_decommissioned;
         failed.map_or(Ok((report, left)), Err)
     }
 
@@ -460,6 +576,7 @@ impl Collector {
         let listed = bucket::list(own, &cell.prefix()).await?;
         let refs_prefix = layout::references(cell);
         let (mut pinned, mut referring, mut ephemeral) = (false, Vec::new(), Vec::new());
+        let mut v42_ephemeral: Vec<(u64, CellId, &Meta)> = Vec::new();
         let mut stale_reader_pins: BTreeMap<String, Meta> = BTreeMap::new();
         // Stale pins grouped by version `at`, each carrying its key (v33 per-run or legacy
         // v31/v32) so the pass resumes the mirror once per version and then reaps the stale pins.
@@ -498,6 +615,9 @@ impl Collector {
                         }
                         Keeper::Ephemeral { incarnation, child, .. } => {
                             ephemeral.push((at, incarnation, child, meta));
+                        }
+                        Keeper::EphemeralKeeper { child, .. } => {
+                            v42_ephemeral.push((at, child, meta));
                         }
                         Keeper::ReaderPin { .. } => {
                             if !crate::reader_pin::stale(own, meta) {
@@ -555,6 +675,53 @@ impl Collector {
                     let idx_key = layout::ephemeral_index(incarnation, cell, at, child);
                     dead_ephemeral.push((meta.key.as_str(), idx_key));
                     dead_ephemeral_metas.push(meta);
+                } else {
+                    standing = true;
+                }
+            }
+        }
+        let mut dead_v42_ephemeral: Vec<DeadV42Keeper> = Vec::new();
+        if !v42_ephemeral.is_empty() {
+            let local_decomm;
+            let bucket_decomm: &BTreeSet<u64> = if !alive {
+                match &self.decommissioned {
+                    Some(known) => known,
+                    None => {
+                        local_decomm = bucket_decommissioned_tombstones(own, number).await?;
+                        &local_decomm
+                    }
+                }
+            } else {
+                local_decomm = BTreeSet::new();
+                &local_decomm
+            };
+            for &(at, child, meta) in &v42_ephemeral {
+                let shredded =
+                    child.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&child.tenant);
+                if shredded {
+                    dead_v42_ephemeral.push(DeadV42Keeper {
+                        key: meta.key.clone(),
+                        at,
+                        child,
+                        action: DeadV42Action::ShredDelete,
+                    });
+                } else if !alive && !bucket_decomm.is_empty() {
+                    if let Some(dead) =
+                        inspect_v42_keeper(own, &meta.key, at, child, bucket_decomm).await?
+                    {
+                        let stays_live = match &dead.action {
+                            DeadV42Action::Retire { keeper, .. } => {
+                                keeper.incarnations.iter().any(|inc| !bucket_decomm.contains(inc))
+                            }
+                            DeadV42Action::ShredDelete => false,
+                        };
+                        if stays_live {
+                            standing = true;
+                        }
+                        dead_v42_ephemeral.push(dead);
+                    } else {
+                        standing = true;
+                    }
                 } else {
                     standing = true;
                 }
@@ -640,6 +807,7 @@ impl Collector {
             true => (
                 gone.len()
                     + dead_ephemeral.len()
+                    + dead_v42_ephemeral.len()
                     + reapable_pins.len()
                     + holds.len()
                     + markers.len()
@@ -651,6 +819,7 @@ impl Collector {
             false => (
                 gone.len()
                     + dead_ephemeral.len()
+                    + dead_v42_ephemeral.len()
                     + reapable_pins.len()
                     + if prune_marks { marks.len() } else { 0 },
                 reapable_pin_bytes
@@ -675,6 +844,18 @@ impl Collector {
             bucket::delete_all(own, &ref_keys).await?;
             bucket::delete_all(own, &idx_keys).await?;
             report.retired += dead_ephemeral.len();
+        }
+        if !dead_v42_ephemeral.is_empty() {
+            let local_decomm;
+            let bucket_decomm: &BTreeSet<u64> = match &self.decommissioned {
+                Some(known) => known,
+                None => {
+                    local_decomm = bucket_decommissioned_tombstones(own, number).await?;
+                    &local_decomm
+                }
+            };
+            report.retired +=
+                retire_dead_v42_keepers(own, cell, &dead_v42_ephemeral, bucket_decomm).await?;
         }
         if !reapable_pins.is_empty() {
             let pin_keys: Vec<&str> = reapable_pins.iter().map(String::as_str).collect();
@@ -776,20 +957,43 @@ impl Collector {
         if Self::is_foreign_in_single_bucket(bucket, cell).await? {
             return Ok(Report { skipped: 1, ..Report::default() });
         }
+        // Single-cell entry points (`cladefs-gc --cell`, Worker `POST /cell/:t/:c`, direct
+        // `Collector::collect_cell`) have `self.decommissioned == None` and run the bucket's
+        // ephemeral index walk directly here so no caller can forget it. Enclosing sweeps pass
+        // `Some(decommissioned)` and pay 0 per-cell index listings.
+        let local_decommissioned;
+        let mut index_retired = 0usize;
+        let bucket_decommissioned: &BTreeSet<u64> = match &self.decommissioned {
+            Some(known) => known,
+            None => {
+                let walk = retire_decommissioned_ephemeral_indexes(
+                    bucket,
+                    layout::ephemeral_bucket(cell),
+                    self.budget.as_deref(),
+                )
+                .await?;
+                index_retired = walk.retired;
+                local_decommissioned = walk.decommissioned;
+                &local_decommissioned
+            }
+        };
         if cell.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&cell.tenant) {
             lifecycle::delete_existing(bucket, cell, holder, u64::MAX).await?;
         }
         let found = passed::found(bucket, cell).await?;
         let looked = match &found {
             Some(object) => match self.look(bucket, cell, holder, object).await? {
-                Looked::Unchanged(report) => return Ok(report),
+                Looked::Unchanged(mut report) => {
+                    report.retired += index_retired;
+                    return Ok(report);
+                }
                 Looked::Changed(listed, epoch, ephemeral) => Some((listed, epoch, ephemeral)),
                 Looked::Unrecorded => None,
             },
             None => None,
         };
         let Some(mut taken) = self.take(bucket, cell, holder, found).await? else {
-            return Ok(Report::default());
+            return Ok(Report { retired: index_retired, ..Report::default() });
         };
         // The look's listing is this pass's if its taking came next, no other between: as if it
         // listed once it took, the passes before it fenced alike, those deleting since their
@@ -801,14 +1005,19 @@ impl Collector {
             _ => (first_listing(bucket, cell).await?, EphemeralCheck::Unchecked),
         };
         let recorded = taken.passed.take();
-        let collected = self.collect_held(bucket, cell, &taken, recorded, listed, ephemeral).await;
+        let collected = self
+            .collect_held(bucket, cell, &taken, recorded, listed, ephemeral, bucket_decommissioned)
+            .await;
         let ended = match &collected {
             Ok((_, passed)) => PassEnd::Through(passed.clone()),
             // The pass's failure, its caller's below: its lease says it ended.
             Err(_) => PassEnd::Failed,
         };
         self.release(bucket, cell, &taken, ended).await?;
-        collected.map(|(report, _)| report)
+        collected.map(|(mut report, _)| {
+            report.retired += index_retired;
+            report
+        })
     }
 
     /// cladefs: a look at `cell`, whose collector lease is `found`, for a pass of `holder`, before
@@ -870,14 +1079,26 @@ impl Collector {
         let mut any_shredded = false;
         let mut check_incarnations = BTreeSet::new();
         for key in objects.keys() {
-            if let Kind::Ephemeral { parent, incarnation, child, .. } = layout::kind(key)
-                && parent == cell
-            {
-                if child.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&child.tenant) {
-                    any_shredded = true;
-                } else {
-                    check_incarnations.insert(incarnation);
+            match layout::kind(key) {
+                Kind::Ephemeral { parent, incarnation, child, .. } if parent == cell => {
+                    if child.tenant != layout::DEFAULT_TENANT
+                        && self.shredded.contains(&child.tenant)
+                    {
+                        any_shredded = true;
+                    } else {
+                        check_incarnations.insert(incarnation);
+                    }
                 }
+                // Option 2A: never GET v42 `EphemeralKeeper` bodies during `Looked::Unchanged`
+                // skip checks; check shredded tenant from the key alone.
+                Kind::EphemeralKeeper { parent, child, .. } if parent == cell => {
+                    if child.tenant != layout::DEFAULT_TENANT
+                        && self.shredded.contains(&child.tenant)
+                    {
+                        any_shredded = true;
+                    }
+                }
+                _ => {}
             }
         }
         let decommissioned = decommissioned_incarnations(bucket, cell, &check_incarnations).await?;
@@ -941,6 +1162,53 @@ impl Collector {
     /// ([`trim_evidence`]), and records nothing new. It retires no reference again: that pass's
     /// retirements were marked (TASK-395.14). An unchanged dead cell costs a pass its lease and its
     /// listing.
+    /// Option 2A v42 `EphemeralKeeper` retirement selection for a non-skipped pass over `cell`.
+    ///
+    /// **Bound:** `EphemeralKeeper` body `GET`s per pass are at most the number of v42 keepers
+    /// standing under dropped origins of `cell` (0 on skipped passes, 0 for origins still named
+    /// in `named_ats`, and 0 when `bucket_decommissioned` is empty). Shredded tenants are matched
+    /// from the key alone (0 `GET`s).
+    async fn select_dead_v42_keepers(
+        &self,
+        bucket: &impl Bucket,
+        cell: CellId,
+        objects: &BTreeMap<String, Meta>,
+        named_ats: Option<&BTreeSet<u64>>,
+        bucket_decommissioned: &BTreeSet<u64>,
+    ) -> Result<Vec<DeadV42Keeper>, Error> {
+        let mut dead = Vec::new();
+        for key in objects.keys() {
+            let Kind::EphemeralKeeper { parent, at, child } = layout::kind(key) else {
+                continue;
+            };
+            if parent != cell {
+                continue;
+            }
+            if child.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&child.tenant) {
+                dead.push(DeadV42Keeper {
+                    key: key.clone(),
+                    at,
+                    child,
+                    action: DeadV42Action::ShredDelete,
+                });
+                continue;
+            }
+            // Only read bodies for origins NOT named in `cell`'s live versions (dropped version,
+            // deleted parent, or lost origin) and only when the bucket holds >= 1 tombstone.
+            if bucket_decommissioned.is_empty()
+                || named_ats.is_some_and(|named| named.contains(&at))
+            {
+                continue;
+            }
+            if let Some(found) =
+                inspect_v42_keeper(bucket, key, at, child, bucket_decommissioned).await?
+            {
+                dead.push(found);
+            }
+        }
+        Ok(dead)
+    }
+
     async fn collect_held(
         &self,
         bucket: &impl Bucket,
@@ -949,6 +1217,7 @@ impl Collector {
         recorded: Option<Passed>,
         listed: Option<Listed>,
         ephemeral: EphemeralCheck,
+        bucket_decommissioned: &BTreeSet<u64>,
     ) -> Result<(Report, Option<Passed>), Error> {
         let prechecked = match ephemeral {
             EphemeralCheck::Retired(decommissioned) => Some(decommissioned),
@@ -1002,6 +1271,7 @@ impl Collector {
                             lost_at,
                             taken,
                             prechecked.as_ref(),
+                            bucket_decommissioned,
                         )
                         .await?
                 {
@@ -1040,6 +1310,21 @@ impl Collector {
         let doomed = pass.fates(bucket.now(), &self.shredded)?;
         let retired_ephemeral =
             self.retired_ephemeral(bucket, cell, &pass.objects, prechecked.as_ref()).await?;
+        let named_ats: BTreeSet<u64> = pass
+            .record
+            .as_ref()
+            .filter(|head| !head.deleted())
+            .map(|head| head.versions.iter().map(|v| v.at).collect())
+            .unwrap_or_default();
+        let retired_v42 = self
+            .select_dead_v42_keepers(
+                bucket,
+                cell,
+                &pass.objects,
+                Some(&named_ats),
+                bucket_decommissioned,
+            )
+            .await?;
         // A pass a later one took the lease from stops.
         if !self.holds(bucket, cell, taken).await? {
             return Ok((report, None));
@@ -1054,6 +1339,7 @@ impl Collector {
             + usize::from(head.is_some())
             + retired.len()
             + retired_ephemeral.len()
+            + retired_v42.len()
             + pass.recording.stale.len();
         let bytes = doomed.iter().copied().chain(head).map(|meta| meta.size).sum::<u64>();
         if !self.may_delete(objects, bytes) {
@@ -1095,7 +1381,16 @@ impl Collector {
             bucket::delete_all(bucket, &ref_keys).await?;
             bucket::delete_all(bucket, &idx_keys).await?;
         }
-        report.retired += marked.len() + unmarked.len() + stale.len() + retired_ephemeral.len();
+        let v42_retired_count = if !retired_v42.is_empty() {
+            retire_dead_v42_keepers(bucket, cell, &retired_v42, bucket_decommissioned).await?
+        } else {
+            0
+        };
+        report.retired += marked.len()
+            + unmarked.len()
+            + stale.len()
+            + retired_ephemeral.len()
+            + v42_retired_count;
         // cladefs: a dead cell nothing will need again goes whole, its retirements made: its head,
         // then its lease (TASK-455), the collector's own, which the report counts not, as it counts
         // not its taking. It records nothing: nothing is left to record it in.
@@ -1133,8 +1428,11 @@ impl Collector {
                 usage.remove(&meta.key, meta.size);
             }
         }
-        let listing =
-            if retired_ephemeral.is_empty() { pass.recorded_listing(&doomed) } else { None };
+        let listing = if retired_ephemeral.is_empty() && retired_v42.is_empty() {
+            pass.recorded_listing(&doomed)
+        } else {
+            None
+        };
         Ok((report, Some(Passed { listing, usage })))
     }
 
@@ -1149,6 +1447,7 @@ impl Collector {
         cell: CellId,
         lost_at: u64,
         prechecked: Option<&BTreeSet<u64>>,
+        bucket_decommissioned: &BTreeSet<u64>,
     ) -> Result<DeadKeepersAt, Error> {
         let listed = passed::list(bucket, cell).await?;
         let origin_prefix = layout::origin(cell, lost_at);
@@ -1195,10 +1494,13 @@ impl Collector {
             .into_iter()
             .map(|(ref_key, idx_key)| (ref_key.to_owned(), idx_key))
             .collect();
+        let retired_v42 = self
+            .select_dead_v42_keepers(bucket, cell, &objects_at, None, bucket_decommissioned)
+            .await?;
         let reapable_keys = confirm_stale_reader_pins(bucket, cell, &objects_at).await?;
         let reapable_pins: Vec<Meta> =
             reapable_keys.into_iter().filter_map(|key| objects_at.get(&key).cloned()).collect();
-        Ok(DeadKeepersAt { stale, retired_ephemeral, reapable_pins })
+        Ok(DeadKeepersAt { stale, retired_ephemeral, retired_v42, reapable_pins })
     }
 
     /// When a pass fails survey with [`Error::Lost`] specifically on a referred origin `(cell,
@@ -1216,9 +1518,15 @@ impl Collector {
         lost_at: u64,
         taken: &LeaseTaking,
         prechecked: Option<&BTreeSet<u64>>,
+        bucket_decommissioned: &BTreeSet<u64>,
     ) -> Result<Option<Report>, Error> {
-        let dead = self.select_dead_keepers_at(bucket, cell, lost_at, prechecked).await?;
-        let objects = dead.stale.len() + dead.retired_ephemeral.len() + dead.reapable_pins.len();
+        let dead = self
+            .select_dead_keepers_at(bucket, cell, lost_at, prechecked, bucket_decommissioned)
+            .await?;
+        let objects = dead.stale.len()
+            + dead.retired_ephemeral.len()
+            + dead.retired_v42.len()
+            + dead.reapable_pins.len();
         if objects == 0 {
             return Ok(None);
         }
@@ -1249,6 +1557,11 @@ impl Collector {
             bucket::delete_all(bucket, &ref_keys).await?;
             bucket::delete_all(bucket, &idx_keys).await?;
             report.retired += dead.retired_ephemeral.len();
+        }
+        if !dead.retired_v42.is_empty() {
+            report.retired +=
+                retire_dead_v42_keepers(bucket, cell, &dead.retired_v42, bucket_decommissioned)
+                    .await?;
         }
         Ok(Some(report))
     }
@@ -1351,12 +1664,27 @@ impl Collector {
                 Err(Error::Left(Left::Reread)) => return Ok(DryRun::default()),
                 Err(Error::Lost(lost)) => {
                     if let Some((epoch, lost_at)) = lost_referred_at {
-                        let dead = self.select_dead_keepers_at(bucket, cell, lost_at, None).await?;
+                        let local_decomm;
+                        let bucket_decomm: &BTreeSet<u64> = match &self.decommissioned {
+                            Some(known) => known,
+                            None => {
+                                local_decomm = bucket_decommissioned_tombstones(
+                                    bucket,
+                                    layout::ephemeral_bucket(cell),
+                                )
+                                .await?;
+                                &local_decomm
+                            }
+                        };
+                        let dead = self
+                            .select_dead_keepers_at(bucket, cell, lost_at, None, bucket_decomm)
+                            .await?;
                         if !dead.is_empty() {
                             let mut retired = dead.stale;
                             retired.extend(
                                 dead.retired_ephemeral.into_iter().map(|(ref_key, _)| ref_key),
                             );
+                            retired.extend(dead.retired_v42.into_iter().map(|k| k.key));
                             return Ok(DryRun {
                                 doomed: dead.reapable_pins,
                                 retired,
@@ -1385,6 +1713,39 @@ impl Collector {
                 .into_iter()
                 .map(|(ref_key, _)| ref_key.to_owned()),
         );
+        let has_v42 = pass.objects.keys().any(|k| {
+            matches!(layout::kind(k), Kind::EphemeralKeeper { parent, .. } if parent == cell)
+        });
+        if has_v42 {
+            let named_ats: BTreeSet<u64> = pass
+                .record
+                .as_ref()
+                .filter(|head| !head.deleted())
+                .map(|head| head.versions.iter().map(|v| v.at).collect())
+                .unwrap_or_default();
+            let local_decomm;
+            let bucket_decomm: &BTreeSet<u64> = match &self.decommissioned {
+                Some(known) => known,
+                None => {
+                    local_decomm =
+                        bucket_decommissioned_tombstones(bucket, layout::ephemeral_bucket(cell))
+                            .await?;
+                    &local_decomm
+                }
+            };
+            retired.extend(
+                self.select_dead_v42_keepers(
+                    bucket,
+                    cell,
+                    &pass.objects,
+                    Some(&named_ats),
+                    bucket_decomm,
+                )
+                .await?
+                .into_iter()
+                .map(|k| k.key),
+            );
+        }
         Ok(DryRun { doomed, retired, fenced: fenced(bucket, cell, epoch).await? })
     }
 
@@ -1454,15 +1815,127 @@ impl Collector {
     }
 }
 
+enum DeadV42Action {
+    /// Child's tenant is shredded: delete keeper directly without reading its body.
+    ShredDelete,
+    /// Dropped-origin body read observed terminal `{}` or >= 1 decommissioned incarnation.
+    Retire { keeper: layout::EphemeralKeeper, version: bucket::Version },
+}
+
+struct DeadV42Keeper {
+    key: String,
+    at: u64,
+    child: CellId,
+    action: DeadV42Action,
+}
+
+/// Lists all `ephemeral/<bucket_number>/<INC>.decommissioned` tombstones in `bucket` (1 delimited
+/// listing; read-only).
+async fn bucket_decommissioned_tombstones(
+    bucket: &impl Bucket,
+    bucket_number: u16,
+) -> Result<BTreeSet<u64>, bucket::Refused> {
+    let listed = bucket::list_delimited(bucket, &layout::ephemeral_hosts(bucket_number)).await?;
+    let mut tombstones = BTreeSet::new();
+    for meta in &listed.objects {
+        if let Some((of, inc)) = layout::decommissioned_of(&meta.key)
+            && of == bucket_number
+        {
+            tombstones.insert(inc);
+        }
+    }
+    Ok(tombstones)
+}
+
+/// Inspects one v42 `EphemeralKeeper` body on a dropped origin when `bucket_decommissioned` is
+/// non-empty, returning `Some(DeadV42Keeper)` if the keeper is already terminal `{}` or contains
+/// any incarnation in `bucket_decommissioned`.
+async fn inspect_v42_keeper(
+    bucket: &impl Bucket,
+    key: &str,
+    at: u64,
+    child: CellId,
+    bucket_decommissioned: &BTreeSet<u64>,
+) -> Result<Option<DeadV42Keeper>, Error> {
+    let Some(object) = bucket::get(bucket, key).await? else {
+        return Ok(None);
+    };
+    let keeper = layout::EphemeralKeeper::decode(&object.bytes)?;
+    if keeper.is_retired()
+        || keeper.incarnations.iter().any(|inc| bucket_decommissioned.contains(inc))
+    {
+        return Ok(Some(DeadV42Keeper {
+            key: key.to_owned(),
+            at,
+            child,
+            action: DeadV42Action::Retire { keeper, version: object.meta.version },
+        }));
+    }
+    Ok(None)
+}
+
+/// Applies the selected dead v42 `EphemeralKeeper` retirements (shredded direct delete, or CAS
+/// removal of `bucket_decommissioned` reusing the already-fetched `(keeper, version)` so no second
+/// `GET` is needed, followed by index cleanup for any dead incarnations observed).
+async fn retire_dead_v42_keepers(
+    bucket: &impl Bucket,
+    parent: CellId,
+    dead: &[DeadV42Keeper],
+    bucket_decommissioned: &BTreeSet<u64>,
+) -> Result<usize, Error> {
+    let mut retired = 0usize;
+    for entry in dead {
+        match &entry.action {
+            DeadV42Action::ShredDelete => {
+                bucket::delete(bucket, &entry.key).await?;
+                retired += 1;
+            }
+            DeadV42Action::Retire { keeper, version } => {
+                let dead_incs: Vec<u64> = keeper
+                    .incarnations
+                    .iter()
+                    .copied()
+                    .filter(|inc| bucket_decommissioned.contains(inc))
+                    .collect();
+                let outcome = lifecycle::retire_ephemeral_keeper_incarnations(
+                    bucket,
+                    parent,
+                    entry.at,
+                    entry.child,
+                    bucket_decommissioned,
+                    Some((keeper.clone(), version.clone())),
+                    None,
+                )
+                .await?;
+                if matches!(
+                    outcome,
+                    lifecycle::KeeperRetired::Updated | lifecycle::KeeperRetired::Deleted
+                ) {
+                    for inc in dead_incs {
+                        let idx = layout::ephemeral_index(inc, parent, entry.at, entry.child);
+                        bucket::delete(bucket, &idx).await?;
+                    }
+                    retired += 1;
+                }
+            }
+        }
+    }
+    Ok(retired)
+}
+
 struct DeadKeepersAt {
     stale: Vec<String>,
     retired_ephemeral: Vec<(String, String)>,
+    retired_v42: Vec<DeadV42Keeper>,
     reapable_pins: Vec<Meta>,
 }
 
 impl DeadKeepersAt {
     fn is_empty(&self) -> bool {
-        self.stale.is_empty() && self.retired_ephemeral.is_empty() && self.reapable_pins.is_empty()
+        self.stale.is_empty()
+            && self.retired_ephemeral.is_empty()
+            && self.retired_v42.is_empty()
+            && self.reapable_pins.is_empty()
     }
 }
 
@@ -1986,31 +2459,40 @@ async fn abandon(
         if !gone {
             return Ok(());
         }
-        // For a forked ephemeral cell, never flat-list `<parent>/refs/<at>/` across multiple pages
-        // to check whether another live incarnation holds `cell` (board 18894): a live migration
-        // across listing pages can hide both the new and old ephemeral references and wrongly
-        // abandon a live cell's staged head. Read `<parent>/refs/<at>/` via a single non-truncated
-        // delimiter page (`refs::list_origin_single_page`): if it fits in one atomic page, inspect
-        // direct objects to distinguish `cell`'s own staged clone reference from another live
-        // ephemeral incarnation; if truncated, fail closed and leave the staged head alone.
+        // For a forked ephemeral cell, check its v42 per-child keeper (`ephemeral/<child>`) via a
+        // single atomic GET first (independent of sibling count and requiring no atomic listing on
+        // any backend). On format >= 42 heads, `promote_ephemeral` and `transfer_promotion` ensure
+        // `ephemeral/<child>` exists before writing format 42, so `NotFound` proves no live
+        // incarnation holds `cell` with zero listings. On legacy heads (format < 42), fall back to
+        // a single hardened non-truncated delimiter page (`refs::list_origin_single_page`), failing
+        // closed on truncation, incoherence, or unrecognized keys/sub-prefixes.
         if let Some(origin) = head.origin() {
-            let Some(objects) =
-                crate::refs::list_origin_single_page(bucket, origin.parent, origin.at).await?
-            else {
-                return Ok(());
-            };
-            for meta in objects {
-                // Preserve `cell`'s staged head whenever ANY other incarnation still holds an
-                // ephemeral reference for `cell` — never consult `decommissioned(live_inc)` after
-                // the listing, because `live_inc` could have migrated `cell` to a newer live
-                // target and been decommissioned after the snapshot (review 1468 finding 6300).
-                // Truly dead ephemeral references are retired first by `decommission` or parent GC.
-                if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
-                    layout::kind(&meta.key)
-                    && (parent, at, child) == (origin.parent, origin.at, cell)
-                    && live_inc != incarnation
-                {
+            let keeper_key = layout::ephemeral_keeper(origin.parent, origin.at, cell);
+            if let Some(object) = bucket::get(bucket, &keeper_key).await? {
+                let keeper = layout::EphemeralKeeper::decode(&object.bytes)?;
+                if keeper.incarnations.iter().any(|&live_inc| live_inc != incarnation) {
                     return Ok(());
+                }
+            } else if head.format < layout::EPHEMERAL_KEEPER_MIN_FORMAT {
+                let Some(objects) =
+                    crate::refs::list_origin_single_page(bucket, origin.parent, origin.at).await?
+                else {
+                    return Ok(());
+                };
+                for meta in objects {
+                    // Preserve `cell`'s staged head whenever ANY other incarnation still holds an
+                    // ephemeral reference for `cell` — never consult `decommissioned(live_inc)`
+                    // after the listing, because `live_inc` could have migrated `cell` to a newer
+                    // live target and been decommissioned after the snapshot (review 1468 finding
+                    // 6300). Truly dead ephemeral references are retired first by `decommission`
+                    // or parent GC.
+                    if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
+                        layout::kind(&meta.key)
+                        && (parent, at, child) == (origin.parent, origin.at, cell)
+                        && live_inc != incarnation
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -2143,6 +2625,7 @@ fn has_stale_reader_pins(bucket: &impl Bucket, objects: &BTreeMap<String, Meta>)
         Role::Keeper(
             Keeper::Fork { .. }
             | Keeper::Ephemeral { .. }
+            | Keeper::EphemeralKeeper { .. }
             | Keeper::MirrorHold { .. }
             | Keeper::MirrorPin { .. },
         )
@@ -2177,6 +2660,7 @@ fn stale_reader_pins_by_at<'a>(
                 Keeper::ReaderPin { .. }
                 | Keeper::Fork { .. }
                 | Keeper::Ephemeral { .. }
+                | Keeper::EphemeralKeeper { .. }
                 | Keeper::MirrorHold { .. }
                 | Keeper::MirrorPin { .. },
             )
@@ -2222,6 +2706,7 @@ async fn confirm_stale_reader_pins(
                     Keeper::ReaderPin { .. }
                     | Keeper::Fork { .. }
                     | Keeper::Ephemeral { .. }
+                    | Keeper::EphemeralKeeper { .. }
                     | Keeper::MirrorHold { .. }
                     | Keeper::MirrorPin { .. },
                 )
@@ -2310,6 +2795,7 @@ async fn active_referenced(
                         Keeper::ReaderPin { .. }
                         | Keeper::Fork { .. }
                         | Keeper::Ephemeral { .. }
+                        | Keeper::EphemeralKeeper { .. }
                         | Keeper::MirrorHold { .. }
                         | Keeper::MirrorPin { .. },
                     )
@@ -3000,6 +3486,7 @@ impl Pass {
                 Role::Keeper(
                     Keeper::Fork { .. }
                     | Keeper::Ephemeral { .. }
+                    | Keeper::EphemeralKeeper { .. }
                     | Keeper::ReaderPin { .. }
                     | Keeper::MirrorHold { .. },
                 )
@@ -3083,6 +3570,7 @@ impl Pass {
                 Role::Keeper(
                     Keeper::Fork { .. }
                     | Keeper::Ephemeral { .. }
+                    | Keeper::EphemeralKeeper { .. }
                     | Keeper::MirrorHold { .. }
                     | Keeper::MirrorPin { .. },
                 ) => Fate::Stays,

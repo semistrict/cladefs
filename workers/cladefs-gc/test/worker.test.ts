@@ -288,6 +288,58 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(usage.objects).toBe(2); // note + gc/lease
 	});
 
+	it("retires decommissioned v42 ephemeral keepers during sweep and single-cell passes", async () => {
+		await env.BUCKET.put(
+			"metadata.json",
+			new TextEncoder().encode(
+				JSON.stringify({ format: 1, storage: 10, fxfs: 66, storage_versions: [10] }) + "\n",
+			),
+		);
+		const inc = "000000000000a"; // 10 in base32
+		const parentTenant = "0000000000000";
+		const parentCell = "0000000000003";
+		const childCell = "0000000000004";
+		const at = "0000000000001";
+		const keeperKey = `tenants/${parentTenant}/cells/${parentCell}/refs/${at}/ephemeral/${parentTenant}.${childCell}`;
+		const indexKey = `ephemeral/0000000000000/${inc}/${parentTenant}.${parentCell}.${at}.${parentTenant}.${childCell}`;
+		const tombstoneKey = `ephemeral/0000000000000/${inc}.decommissioned`;
+		await env.BUCKET.put(
+			keeperKey,
+			new TextEncoder().encode(JSON.stringify({ format: 42, swaps: 0, incarnations: [10] })),
+		);
+		await env.BUCKET.put(indexKey, new Uint8Array());
+		await env.BUCKET.put(tombstoneKey, new Uint8Array());
+
+		// POST /sweep runs retireDecommissionedEphemeral once and retires the dead keeper + index.
+		const sweepRes = await SELF.fetch("http://example.com/sweep", {
+			method: "POST",
+			headers: AUTH,
+		});
+		expect(sweepRes.status).toBe(200);
+		const swept = (await sweepRes.json()) as {
+			retiredEphemeral: number;
+			decommissioned: string[];
+		};
+		expect(swept.retiredEphemeral).toBe(1);
+		expect(swept.decommissioned).toEqual(["a"]);
+		expect(await env.BUCKET.head(keeperKey)).toBeNull();
+		expect(await env.BUCKET.head(indexKey)).toBeNull();
+
+		// Single-cell POST /cell/0/3 also reaches the index walk directly through collectCell.
+		await env.BUCKET.put(
+			keeperKey,
+			new TextEncoder().encode(JSON.stringify({ format: 42, swaps: 0, incarnations: [10] })),
+		);
+		await env.BUCKET.put(indexKey, new Uint8Array());
+		const cellRes = await SELF.fetch("http://example.com/cell/0/3", {
+			method: "POST",
+			headers: AUTH,
+		});
+		expect(cellRes.status).toBe(200);
+		expect(await env.BUCKET.head(keeperKey)).toBeNull();
+		expect(await env.BUCKET.head(indexKey)).toBeNull();
+	});
+
 	it("refuses buckets gated below storage 6 and pre-ratchet buckets", async () => {
 		// Storage-5 bucket (`metadata.json` with storage: 5).
 		await env.BUCKET.put(

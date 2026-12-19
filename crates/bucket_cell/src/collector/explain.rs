@@ -498,6 +498,37 @@ impl Collector {
                             reference.status = "retiring, host decommissioned or tenant shredded";
                         }
                     }
+                    Role::Keeper(Keeper::EphemeralKeeper { child, .. }) => {
+                        reference.kind = "ephemeral";
+                        reference.child = Some(visible(parent, child));
+                        let shredded = child.tenant != layout::DEFAULT_TENANT
+                            && self.shredded.contains(&child.tenant);
+                        if let Some(object) = bucket::get(bucket, &meta.key).await? {
+                            let keeper = layout::EphemeralKeeper::decode(&object.bytes)?;
+                            if child.tenant == parent.tenant && !keeper.incarnations.is_empty() {
+                                let names: Vec<String> = keeper
+                                    .incarnations
+                                    .iter()
+                                    .map(|&inc| base32_id::Short(inc).to_string())
+                                    .collect();
+                                reference.incarnation = Some(names.join(","));
+                            }
+                            let all_decomm = if keeper.is_retired() {
+                                true
+                            } else {
+                                let decomm =
+                                    super::decommissioned_incarnations(bucket, parent, &keeper.incarnations)
+                                        .await?;
+                                keeper.incarnations.iter().all(|inc| decomm.contains(inc))
+                            };
+                            if shredded || all_decomm {
+                                reference.status =
+                                    "retiring, host decommissioned or tenant shredded";
+                            }
+                        } else if shredded {
+                            reference.status = "retiring, host decommissioned or tenant shredded";
+                        }
+                    }
                     Role::Keeper(Keeper::MirrorHold { bucket, .. }) => {
                         reference.kind = "mirror_hold";
                         reference.mirror_bucket = Some(bucket);
@@ -561,6 +592,7 @@ async fn check_cut(
             Role::Keeper(
                 Keeper::Fork { .. }
                 | Keeper::Ephemeral { .. }
+                | Keeper::EphemeralKeeper { .. }
                 | Keeper::MirrorHold { .. }
                 | Keeper::MirrorPin { .. },
             )
