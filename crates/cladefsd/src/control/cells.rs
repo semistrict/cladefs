@@ -122,7 +122,7 @@ pub struct ServedMemory {
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     cancel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-    handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+    handle: Option<std::thread::JoinHandle<Result<(), crate::memory_backend::Error>>>,
 }
 
 impl Drop for ServedMemory {
@@ -171,7 +171,10 @@ impl ServedMemory {
     ))]
     pub fn join_result(&mut self) -> Result<(), String> {
         match self.handle.take() {
-            Some(handle) => handle.join().map_err(|_| "ServeMemory thread panicked".to_owned())?,
+            Some(handle) => handle
+                .join()
+                .map_err(|_| "ServeMemory thread panicked".to_owned())?
+                .map_err(|err| err.to_string()),
             None => Ok(()),
         }
     }

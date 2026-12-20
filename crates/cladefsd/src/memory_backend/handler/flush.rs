@@ -100,12 +100,20 @@ pub(super) enum CopyTask {
     },
 }
 
+/// Failure returned by [`commit_runs`], pairing the underlying storage/read error with whether
+/// `BlockDevice::abort_staged()` cleanly restored the last committed root.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(super) struct CommitRunsError {
+    pub(super) error: anyhow::Error,
+    pub(super) rollback_ok: bool,
+}
+
 #[cfg(target_os = "linux")]
 pub(super) enum CopyOutcome {
-    Snapshot(Result<(Vec<(u64, usize)>, Vec<u8>, u64), String>),
-    /// Synchronous `commit_runs` result; on error, the boolean reports whether
-    /// `BlockDevice::abort_staged()` cleanly restored the last committed root.
-    Sync(Result<DiskStats, (anyhow::Error, bool)>),
+    Snapshot(Result<(Vec<(u64, usize)>, Vec<u8>, u64), Error>),
+    /// Synchronous `commit_runs` result.
+    Sync(Result<DiskStats, CommitRunsError>),
 }
 
 /// Extracts the most specific POSIX errno from an `F_DISK` commit error chain so `ENOSPC` stays
@@ -424,8 +432,8 @@ impl<B> FlushShared<B> {
         }
     }
 
-    pub(super) fn subscribe_vq_bell(&self) -> Result<Arc<Bell>, String> {
-        let bell = Arc::new(Bell::new().map_err(|err| format!("a flush vq bell pipe: {err}"))?);
+    pub(super) fn subscribe_vq_bell(&self) -> Result<Arc<Bell>, Error> {
+        let bell = Arc::new(Bell::new().map_err(|err| Error::io("a flush vq bell pipe", err))?);
         let mut bells = self.vq_bells.lock().unwrap_or_else(PoisonError::into_inner);
         bells.retain(|w| w.strong_count() > 0);
         bells.push(Arc::downgrade(&bell));
@@ -478,10 +486,10 @@ impl<B> FlushShared<B> {
     /// Returns `Ok(true)` iff the flush worker is live (`!panicked && !closed`) and `disk_id` has
     /// no prior writeback or copy failure, so empty flushes cannot silently acknowledge an earlier
     /// failure.
-    pub(super) fn check_disk_ok(&self, disk_id: u64) -> Result<bool, String> {
+    pub(super) fn check_disk_ok(&self, disk_id: u64) -> Result<bool, Error> {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
-            return Err("disk commit worker closed or panicked".into());
+            return Err(Error::internal("disk commit worker closed or panicked"));
         }
         Ok(!s.failed_disks.contains(&disk_id) && !s.reject_new_enqueues.contains(&disk_id))
     }
@@ -489,10 +497,10 @@ impl<B> FlushShared<B> {
     /// Returns `Ok(Ok(Some(seq)))` if `disk_id` has an un-flushed commit up to `seq`,
     /// `Ok(Ok(None))` if all commits for `disk_id` are already flushed, `Ok(Err(()))` if
     /// `disk_id` failed, or `Err` if the flush worker closed/panicked.
-    pub(super) fn pending_seq(&self, disk_id: u64) -> Result<Result<Option<u64>, ()>, String> {
+    pub(super) fn pending_seq(&self, disk_id: u64) -> Result<Result<Option<u64>, ()>, Error> {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
-            return Err("disk commit worker closed or panicked".into());
+            return Err(Error::internal("disk commit worker closed or panicked"));
         }
         if s.failed_disks.contains(&disk_id) || s.reject_new_enqueues.contains(&disk_id) {
             return Ok(Err(()));
@@ -504,10 +512,10 @@ impl<B> FlushShared<B> {
 
     /// Returns the highest flushed sequence for `disk_id`, or `Ok(Err(()))` if `disk_id` failed,
     /// or `Err` if the flush worker panicked or closed.
-    pub(super) fn poll_flushed_seq(&self, disk_id: u64) -> Result<Result<u64, ()>, String> {
+    pub(super) fn poll_flushed_seq(&self, disk_id: u64) -> Result<Result<u64, ()>, Error> {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
-            return Err("disk commit worker closed or panicked".into());
+            return Err(Error::internal("disk commit worker closed or panicked"));
         }
         if s.failed_disks.contains(&disk_id) || s.reject_new_enqueues.contains(&disk_id) {
             return Ok(Err(()));
@@ -526,13 +534,13 @@ impl<B> FlushShared<B> {
         &self,
         commit: QueuedCommit<B>,
         urgent: bool,
-    ) -> Result<TryEnqueue<B>, String> {
+    ) -> Result<TryEnqueue<B>, Error> {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
             let mut pool_cap = s.buf_pool_cap;
             recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
             s.buf_pool_cap = pool_cap;
-            return Err("disk commit worker closed or panicked".into());
+            return Err(Error::internal("disk commit worker closed or panicked"));
         }
         if s.failed_disks.contains(&commit.disk_id)
             || s.reject_new_enqueues.contains(&commit.disk_id)
@@ -591,7 +599,7 @@ impl FlushShared<CellBlocks> {
         &self,
         commit: QueuedCommit<CellBlocks>,
         on_durable: impl FnOnce() + Send,
-    ) -> Result<TryInlineFlush, String> {
+    ) -> Result<TryInlineFlush, Error> {
         let disk_id = commit.disk_id;
         let len = commit.bytes.len();
         let seq = {
@@ -600,7 +608,7 @@ impl FlushShared<CellBlocks> {
                 let mut pool_cap = s.buf_pool_cap;
                 recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
                 s.buf_pool_cap = pool_cap;
-                return Err("disk commit worker closed or panicked".into());
+                return Err(Error::internal("disk commit worker closed or panicked"));
             }
             if s.failed_disks.contains(&disk_id) || s.reject_new_enqueues.contains(&disk_id) {
                 let mut pool_cap = s.buf_pool_cap;
@@ -752,7 +760,7 @@ impl FlushShared<CellBlocks> {
                     self.condvar.notify_all();
                 }
                 self.ring_all();
-                Err("disk commit worker panicked".into())
+                Err(Error::internal("disk commit worker panicked"))
             }
         }
     }
@@ -766,10 +774,10 @@ pub(super) fn wait_for_flush_with<B, P, W>(
     shared: &FlushShared<B>,
     mut pred: P,
     mut wait_bell: W,
-) -> Result<(), String>
+) -> Result<(), Error>
 where
     P: FnMut(&FlushState<B>) -> bool,
-    W: FnMut(&Bell) -> Result<(), String>,
+    W: FnMut(&Bell) -> Result<(), Error>,
 {
     shared.bell.answer();
     let mut _urgent: Option<UrgentFlushGuard<'_, B>> = None;
@@ -777,7 +785,7 @@ where
         {
             let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.panicked {
-                return Err("disk commit worker panicked".into());
+                return Err(Error::internal("disk commit worker panicked"));
             }
             if pred(&state) {
                 return Ok(());
@@ -1155,12 +1163,12 @@ pub(super) fn commit_runs(
     discards: &[Range<u64>],
     wp_ns: u64,
     cancel: &AtomicBool,
-) -> Result<DiskStats, (anyhow::Error, bool)> {
+) -> Result<DiskStats, CommitRunsError> {
     match commit_runs_inner(guest, buf, blocks, base, runs, discards, wp_ns, cancel) {
         Ok(stats) => Ok(stats),
-        Err(err) => {
+        Err(error) => {
             let rollback_ok = blocks.abort_staged().is_ok();
-            Err((err, rollback_ok))
+            Err(CommitRunsError { error, rollback_ok })
         }
     }
 }
@@ -1364,7 +1372,7 @@ pub(super) fn write_pages(
     offset: u64,
     bytes: &[u8],
     ps: u64,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let ps = ps as usize;
     let zero = |page: usize| is_all_zero(&bytes[page * ps..(page + 1) * ps]);
     let pages = bytes.len() / ps;
@@ -1378,7 +1386,8 @@ pub(super) fn write_pages(
         let (at, run) = (offset + (page * ps) as u64, &bytes[page * ps..end * ps]);
         let written =
             if zeros { blocks.discard(at, run.len() as u64) } else { blocks.write(at, run) };
-        written.map_err(|err| format!("writing its image at {at:#x}: {err:#}"))?;
+        written
+            .map_err(|err| Error::Storage(err.context(format!("writing its image at {at:#x}"))))?;
         page = end;
     }
     Ok(())

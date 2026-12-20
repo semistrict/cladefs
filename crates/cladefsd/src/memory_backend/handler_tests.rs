@@ -614,7 +614,7 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
     blocks.write(0, &[3; 4096]).unwrap();
     fail.store(true, Ordering::Relaxed);
     let cancel = AtomicBool::new(false);
-    let (error, rollback_ok) =
+    let CommitRunsError { error, rollback_ok } =
         commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[], 0, &cancel).err().unwrap();
     assert!(!rollback_ok);
     let metrics = disk_metrics::Diagnostics::default();
@@ -668,7 +668,7 @@ fn commit_runs_cancels_when_vm_gone() {
     let guest = ProcessMemory::of(&Peer::of(&socket).unwrap()).unwrap();
 
     cancel_on_read.store(true, Ordering::Release);
-    let (err, rollback_ok) =
+    let CommitRunsError { error: err, rollback_ok } =
         commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[0..(16 * 4096)], 0, &cancel)
             .err()
             .unwrap();
@@ -839,7 +839,7 @@ fn reclaim_requires_full_write_protection_and_unchanged_victim_generation() {
         (verify(&all, 24576, 9, &adjacent), "node_gen=9"),
         (verify(&all, 24576, 8, &Vec::from([20480..32768])), "lazy=true"),
     ] {
-        let message = outcome.unwrap_err();
+        let message = outcome.unwrap_err().to_string();
         assert!(message.contains("node=2") && message.contains(reason), "{message}");
     }
     assert_eq!(bucket_cell::buggify::violations().len(), 4);

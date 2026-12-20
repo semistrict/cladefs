@@ -287,7 +287,7 @@ pub(super) struct ActiveReclaimVerify {
     pub(super) pass: ReclaimPass,
     pub(super) started: Instant,
     pub(super) max_batches: usize,
-    pub(super) done_rx: Receiver<Result<ReclaimVerified, String>>,
+    pub(super) done_rx: Receiver<Result<ReclaimVerified, Error>>,
 }
 
 /// Request targeting the disk with an active [`ActiveReclaimVerify`] that conflicts with its
@@ -442,7 +442,7 @@ pub(super) struct DiskReclaimPool {
 
 #[cfg(target_os = "linux")]
 impl DiskReclaimPool {
-    pub(super) fn spawn_with<F>(count: usize, mut spawn: F) -> Result<Self, String>
+    pub(super) fn spawn_with<F>(count: usize, mut spawn: F) -> Result<Self, Error>
     where
         F: FnMut(
             usize,
@@ -505,7 +505,7 @@ impl DiskReclaimPool {
                         // Joining for teardown. A panicked worker has already stopped.
                         let _ = handle.join();
                     }
-                    return Err(format!("spawning shared disk reclaim pool worker {i}: {err}"));
+                    return Err(Error::io(format!("spawning shared disk reclaim pool worker {i}"), err));
                 }
             }
         }
@@ -514,7 +514,7 @@ impl DiskReclaimPool {
         Ok(Self { state })
     }
 
-    pub(super) fn global() -> Result<Arc<Self>, String> {
+    pub(super) fn global() -> Result<Arc<Self>, Error> {
         // The process shares worker threads across disks. Jobs carry their own disk state.
         static POOL: Mutex<Option<Arc<DiskReclaimPool>>> = Mutex::new(None);
         let mut guard = POOL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -583,11 +583,11 @@ impl ReclaimWorker {
         Self { bell: None, in_flight: Arc::new((Mutex::new(0), Condvar::new())) }
     }
 
-    pub(super) fn ensure_bell(&mut self) -> Result<Arc<Bell>, String> {
+    pub(super) fn ensure_bell(&mut self) -> Result<Arc<Bell>, Error> {
         match &self.bell {
             Some(bell) => Ok(bell.clone()),
             None => {
-                let created = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
+                let created = Arc::new(Bell::new().map_err(|err| Error::io("a pipe", err))?);
                 self.bell = Some(created.clone());
                 Ok(created)
             }
@@ -608,7 +608,7 @@ impl ReclaimWorker {
         chosen: Vec<(u64, u64, u64, u64)>,
         pending_discards: Vec<Range<u64>>,
         notify_bell: Arc<Bell>,
-    ) -> Receiver<Result<ReclaimVerified, String>> {
+    ) -> Receiver<Result<ReclaimVerified, Error>> {
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
         impl Drop for InFlightGuard {
@@ -669,7 +669,7 @@ impl ReclaimWorker {
         base: u64,
         chosen: Vec<(u64, u64, u64, u64)>,
         pending_discards: Vec<Range<u64>>,
-    ) -> Result<(Arc<Bell>, Receiver<Result<ReclaimVerified, String>>), String> {
+    ) -> Result<(Arc<Bell>, Receiver<Result<ReclaimVerified, Error>>), Error> {
         let bell = self.ensure_bell()?;
         bell.answer();
         let done_rx = self.submit_with_bell(
@@ -788,7 +788,7 @@ pub(super) fn read_runs_snapshot(
     base: u64,
     runs: &[Range<u64>],
     mut buf: Vec<u8>,
-) -> Result<(Vec<(u64, usize)>, Vec<u8>, u64), String> {
+) -> Result<(Vec<(u64, usize)>, Vec<u8>, u64), Error> {
     const MAX_IOV: usize = 64;
     let total_bytes: usize =
         runs.iter().map(|run| (run.end - run.start) as usize).fold(0usize, usize::saturating_add);
@@ -809,7 +809,7 @@ pub(super) fn read_runs_snapshot(
             let t = Instant::now();
             guest
                 .read_vectored(&remote[..remote_len], &mut buf[batch_start..off])
-                .map_err(|err| format!("reading its memory ({remote_len} runs): {err}"))?;
+                .map_err(|err| Error::io(format!("reading its memory ({remote_len} runs)"), err))?;
             read_ns += t.elapsed().as_nanos() as u64;
             remote_len = 0;
             batch_start = off;
@@ -819,7 +819,7 @@ pub(super) fn read_runs_snapshot(
         let t = Instant::now();
         guest
             .read_vectored(&remote[..remote_len], &mut buf[batch_start..off])
-            .map_err(|err| format!("reading its memory ({remote_len} runs): {err}"))?;
+            .map_err(|err| Error::io(format!("reading its memory ({remote_len} runs)"), err))?;
         read_ns += t.elapsed().as_nanos() as u64;
     }
     Ok((slices, buf, read_ns))
@@ -840,8 +840,8 @@ pub(super) fn verify_reclaim_candidates(
     pending_discards: &[Range<u64>],
     live_buf: &mut Vec<u8>,
     committed_buf: &mut Vec<u8>,
-) -> Result<ReclaimVerified, String> {
-    let pagemap = guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
+) -> Result<ReclaimVerified, Error> {
+    let pagemap = guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
     let mut clean = Vec::with_capacity(chosen.len());
     let mut modified = Vec::new();
     let mut node_modified = Vec::new();
@@ -860,7 +860,7 @@ pub(super) fn verify_reclaim_candidates(
         let span_va_start = base + span_start;
         let span_va_end = base + span_end;
         let priv_runs = pagemap.runs(span_va_start, span_va_end).map_err(|err| {
-            format!("scanning reclaim span {span_start:#x}..{span_end:#x}: {err}")
+            Error::io(format!("scanning reclaim span {span_start:#x}..{span_end:#x}"), err)
         })?;
         node_modified.clear();
         node_modified.resize(span.len(), false);
@@ -892,18 +892,18 @@ pub(super) fn verify_reclaim_candidates(
                 }
                 guest
                     .read(chunk_va, &mut live_buf[..len])
-                    .map_err(|err| format!("reading reclaim {chunk_va:#x}: {err}"))?;
+                    .map_err(|err| Error::io(format!("reading reclaim {chunk_va:#x}"), err))?;
                 let off = chunk_va - base;
-                let read = blocks
-                    .read_no_fill(off, &mut committed_buf[..len])
-                    .map_err(|err| format!("reading committed {off:#x}: {err:#}"))?;
+                let read = blocks.read_no_fill(off, &mut committed_buf[..len]).map_err(|err| {
+                    Error::Storage(err.context(format!("reading committed {off:#x}")))
+                })?;
                 // The batch is clipped to disk.size. EOF here is a failed
                 // verification, never evidence that the guest modified a node.
                 if read != len {
-                    return Err(format!(
+                    return Err(Error::internal(format!(
                         "short committed read node={} offset={off:#x} expected={len} read={read}",
                         span[node_idx].0
-                    ));
+                    )));
                 }
                 zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
                 let mut k = node_idx;
@@ -948,7 +948,7 @@ impl Vm {
         base: u64,
         chosen: Vec<(u64, u64, u64, u64)>,
         pending_discards: Vec<Range<u64>>,
-    ) -> Result<Option<Result<ReclaimVerified, String>>, String> {
+    ) -> Result<Option<Result<ReclaimVerified, Error>>, Error> {
         let guest = self.guest.clone();
         let (bell, done_rx) = self.reclaim_worker.submit(
             pool,
@@ -972,7 +972,7 @@ impl Vm {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                 Ok(Next::Also) => bell.answer(),
                 Ok(Next::Nothing) => {}
-                Err(err) => return Err(format!("its faults: {err}")),
+                Err(err) => return Err(Error::io("its faults", err)),
             }
         }
     }
@@ -1052,7 +1052,7 @@ impl Vm {
     pub(super) fn wait_for_reclaim_permit(
         &mut self,
         pool: &Arc<DiskReclaimPool>,
-    ) -> Result<DiskReclaimPermit, String> {
+    ) -> Result<DiskReclaimPermit, Error> {
         let bell = self.reclaim_worker.ensure_bell()?;
         bell.answer();
         let mut waiter = match pool.acquire_or_register_waiter(bell.clone()) {
@@ -1070,7 +1070,7 @@ impl Vm {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                 Ok(Next::Also) => bell.answer(),
                 Ok(Next::Nothing) => {}
-                Err(err) => return Err(format!("its faults: {err}")),
+                Err(err) => return Err(Error::io("its faults", err)),
             }
         }
     }
@@ -1090,7 +1090,7 @@ impl Vm {
         mut chosen: Vec<(u64, u64, u64, u64)>,
         pool: &Arc<DiskReclaimPool>,
         permit: DiskReclaimPermit,
-    ) -> Result<(u64, u64, bool), String> {
+    ) -> Result<(u64, u64, bool), Error> {
         chosen.sort_unstable_by_key(|&(node, _, _, _)| node);
         let (chosen, dropped) = self.fit_reclaim_budget(index, chosen);
         if !dropped.is_empty()
@@ -1130,13 +1130,13 @@ impl Vm {
         }
         for r in &protect_ranges {
             for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
-                self.uffd()
-                    .register_wp(base + uz.start, uz.end - uz.start)
-                    .map_err(|err| format!("registering reclaim {:#x}: {err}", base + uz.start))?;
+                self.uffd().register_wp(base + uz.start, uz.end - uz.start).map_err(|err| {
+                    Error::io(format!("registering reclaim {:#x}", base + uz.start), err)
+                })?;
             }
-            self.uffd()
-                .writeprotect(base + r.start, r.end - r.start, true)
-                .map_err(|err| format!("protecting reclaim {:#x}: {err}", base + r.start))?;
+            self.uffd().writeprotect(base + r.start, r.end - r.start, true).map_err(|err| {
+                Error::io(format!("protecting reclaim {:#x}", base + r.start), err)
+            })?;
         }
         self.reclaim_wp = Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
         let verify_result =
@@ -1219,7 +1219,7 @@ impl Vm {
             for r in &ranges {
                 self.uffd()
                     .wake(base + r.start, r.end - r.start)
-                    .map_err(|err| format!("waking reclaimed {:#x}: {err}", base + r.start))?;
+                    .map_err(|err| Error::io(format!("waking reclaimed {:#x}", base + r.start), err))?;
             }
         } else {
             for fault in deferred_wp.into_iter().rev() {
@@ -1232,7 +1232,7 @@ impl Vm {
     /// Eager synchronous reclaim used only when `disk.private_budget_pages == 0` (every clean
     /// private node reclaimed before `commit_disk_at` returns).
     #[cfg(target_os = "linux")]
-    pub(super) fn reclaim_disk_private_sync(&mut self, index: usize) -> Result<(), String> {
+    pub(super) fn reclaim_disk_private_sync(&mut self, index: usize) -> Result<(), Error> {
         let t0 = Instant::now();
         let ps = page_size();
         let (nb, disk_size, start_vq_gen) = {
@@ -1395,11 +1395,11 @@ impl Vm {
         index: usize,
         base: u64,
         wp: ReclaimWpState,
-        cause: String,
-    ) -> String {
+        cause: Error,
+    ) -> Error {
         match self.release_reclaim_wp_and_vq(index, base, wp) {
             Ok(()) => cause,
-            Err(cleanup) => format!("{cause}; {cleanup}"),
+            Err(cleanup) => Error::internal(format!("{cause}; {cleanup}")),
         }
     }
 
@@ -1412,7 +1412,7 @@ impl Vm {
         index: usize,
         base: u64,
         wp: ReclaimWpState,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let result = self.unprotect_reclaim(index, base, &wp.protect_ranges);
         self.clear_vq_reclaim_protected_and_add_lazy(index, &[]);
         for fault in wp.deferred_wp.into_iter().rev() {
@@ -1427,7 +1427,7 @@ impl Vm {
         index: usize,
         base: u64,
         ranges: &[Range<u64>],
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         // Attempt every release even if one fails. Continuing with WP left
         // armed could strand a vCPU indefinitely.
         let mut result = Ok(());
@@ -1439,12 +1439,12 @@ impl Vm {
                 .counters
                 .reclaim_errors
                 .fetch_add(1, Ordering::Relaxed);
-            let msg = format!(
-                "reclaim cleanup disk={:?} op={op} range={range:#x?} error={err}",
+            let context = format!(
+                "reclaim cleanup disk={:?} op={op} range={range:#x?}",
                 self.regions[index].disk().map(|d| d.id)
             );
-            log::error!("{msg}");
-            result = Err(msg);
+            log::error!("{context} error={err}");
+            result = Err(Error::io(context, err));
         };
         for r in ranges {
             if let Err(err) = self.uffd().writeprotect(base + r.start, r.end - r.start, false) {
@@ -1660,7 +1660,7 @@ impl Vm {
     /// control so a parked `CommitVqWorker` unblocks before `VqWorkerCtrl::Sync`/`Detach`;
     /// review 857 #5008, review 858 #5012).
     #[cfg(target_os = "linux")]
-    pub(super) fn drain_deferred_reclaim_ops(&mut self) -> Result<(), String> {
+    pub(super) fn drain_deferred_reclaim_ops(&mut self) -> Result<(), Error> {
         debug_assert!(self.active_reclaim.is_none());
         while let Some(op) = self.deferred_reclaim_ops.pop_front() {
             match op {
@@ -1719,7 +1719,7 @@ impl Vm {
     /// Non-blocking poll for a completed top-level asynchronous [`ActiveReclaimVerify`] job on
     /// `Vm::run`. Returns `Ok(true)` when a completed verification was harvested and applied.
     #[cfg(target_os = "linux")]
-    pub(super) fn poll_active_reclaim(&mut self) -> Result<bool, String> {
+    pub(super) fn poll_active_reclaim(&mut self) -> Result<bool, Error> {
         let result = {
             let Some(active) = self.active_reclaim.as_ref() else {
                 return Ok(false);
@@ -1741,10 +1741,10 @@ impl Vm {
     /// remap/unprotect, and drains any parked conflicting ops before a conflicting barrier
     /// operation proceeds (board 16661, board 16673, review 857 #5008).
     #[cfg(target_os = "linux")]
-    pub(super) fn settle_active_reclaim(&mut self) -> Result<(), String> {
+    pub(super) fn settle_active_reclaim(&mut self) -> Result<(), Error> {
         if let Some(active) = self.active_reclaim.take() {
             let bell = self.bell.clone();
-            let waited: Result<Option<Result<ReclaimVerified, String>>, String> = (|| loop {
+            let waited: Result<Option<Result<ReclaimVerified, Error>>, Error> = (|| loop {
                 while let Some(fault) = self.pending_faults.pop_front() {
                     self.fault_sync(fault)?;
                 }
@@ -1754,13 +1754,13 @@ impl Vm {
                     Err(TryRecvError::Empty) => {}
                 }
                 if self.peer.has_exited() {
-                    return Err("peer exited while settling active reclaim".into());
+                    return Err(Error::peer_gone("peer exited while settling active reclaim"));
                 }
                 match self.uffd().next(100, Some(bell.fd())) {
                     Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                     Ok(Next::Also) => bell.answer(),
                     Ok(Next::Nothing) => {}
-                    Err(err) => return Err(format!("its faults: {err}")),
+                    Err(err) => return Err(Error::io("its faults", err)),
                 }
             })();
             // Re-ring `self.bell` so any unrelated event that shared `self.bell` while we settled
@@ -1788,8 +1788,8 @@ impl Vm {
         &mut self,
         active: ActiveReclaimVerify,
         wp: ReclaimWpState,
-        verify_result: Option<Result<ReclaimVerified, String>>,
-    ) -> Result<(), String> {
+        verify_result: Option<Result<ReclaimVerified, Error>>,
+    ) -> Result<(), Error> {
         let ActiveReclaimVerify { index, disk_id, base, mut pass, started, max_batches, .. } =
             active;
         let ps = page_size();
@@ -1907,7 +1907,7 @@ impl Vm {
             for r in &ranges {
                 self.uffd()
                     .wake(base + r.start, r.end - r.start)
-                    .map_err(|err| format!("waking reclaimed {:#x}: {err}", base + r.start))?;
+                    .map_err(|err| Error::io(format!("waking reclaimed {:#x}", base + r.start), err))?;
             }
         } else {
             self.clear_vq_reclaim_protected_and_add_lazy(index, &[]);
@@ -1950,7 +1950,7 @@ impl Vm {
     /// `fp.reclaim_protected` (never pausing disjoint `F_COMMIT_VQ` commits on the same disk or
     /// blocking `Vm::run` for unrelated-disk commits; board 16619, board 16661, board 16673).
     #[cfg(target_os = "linux")]
-    pub(super) fn step_reclaim_disk_private(&mut self, index: usize) -> Result<bool, String> {
+    pub(super) fn step_reclaim_disk_private(&mut self, index: usize) -> Result<bool, Error> {
         if self.active_reclaim.is_some() || !self.deferred_reclaim_ops.is_empty() {
             return Ok(false);
         }
@@ -2351,12 +2351,12 @@ impl Vm {
         let base = self.regions[index].described.base_host_virt_addr;
         let mut armed = 0usize;
         for r in &protect_ranges {
-            let mut arm_err: Option<String> = None;
+            let mut arm_err: Option<Error> = None;
             for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
                 if let Err(err) = self
                     .uffd()
                     .register_wp(base + uz.start, uz.end - uz.start)
-                    .map_err(|err| format!("registering reclaim {:#x}: {err}", base + uz.start))
+                    .map_err(|err| Error::io(format!("registering reclaim {:#x}", base + uz.start), err))
                 {
                     arm_err = Some(err);
                     break;
@@ -2366,7 +2366,7 @@ impl Vm {
                 && let Err(err) = self
                     .uffd()
                     .writeprotect(base + r.start, r.end - r.start, true)
-                    .map_err(|err| format!("protecting reclaim {:#x}: {err}", base + r.start))
+                    .map_err(|err| Error::io(format!("protecting reclaim {:#x}", base + r.start), err))
             {
                 arm_err = Some(err);
             }
@@ -2374,7 +2374,7 @@ impl Vm {
                 let cleanup = self.unprotect_reclaim(index, base, &protect_ranges[..=armed]);
                 self.clear_vq_reclaim_protected_and_add_lazy(index, &[]);
                 if let Err(cleanup) = cleanup {
-                    return Err(format!("{err}; {cleanup}"));
+                    return Err(Error::internal(format!("{err}; {cleanup}")));
                 }
                 return Err(err);
             }
@@ -2408,7 +2408,7 @@ impl Vm {
     /// step even while `Vm::run` is continuously busy with faults, window requests, or prefault
     /// hints (board 16619, review 842 #4942).
     #[cfg(target_os = "linux")]
-    pub(super) fn maybe_step_reclaim_on_busy_turn(&mut self) -> Result<(), String> {
+    pub(super) fn maybe_step_reclaim_on_busy_turn(&mut self) -> Result<(), Error> {
         if self.active_reclaim.is_some() || !self.deferred_reclaim_ops.is_empty() {
             return Ok(());
         }

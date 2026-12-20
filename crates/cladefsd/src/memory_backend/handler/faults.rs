@@ -12,10 +12,10 @@ impl Vm {
     /// Polls `uffd` non-blockingly for one ready vCPU fault without draining the bell (review 318
     /// #1842).
     #[cfg(target_os = "linux")]
-    pub(super) fn poll_fault(&mut self) -> Result<bool, String> {
+    pub(super) fn poll_fault(&mut self) -> Result<bool, Error> {
         match &self.filling {
             Filling::Faults(uffd) => {
-                match uffd.next(0, None).map_err(|e| format!("its faults: {e}"))? {
+                match uffd.next(0, None).map_err(|e| Error::io("its faults", e))? {
                     Next::Fault(fault) => {
                         self.fault(fault)?;
                         Ok(true)
@@ -27,13 +27,13 @@ impl Vm {
         }
     }
 
-    pub(super) fn wait_timeout(&mut self, timeout_ms: i32) -> Result<bool, String> {
+    pub(super) fn wait_timeout(&mut self, timeout_ms: i32) -> Result<bool, Error> {
         match &self.filling {
             #[cfg(target_os = "linux")]
             Filling::Faults(uffd) => {
                 match uffd
                     .next(timeout_ms, Some(self.bell.fd()))
-                    .map_err(|e| format!("its faults: {e}"))?
+                    .map_err(|e| Error::io("its faults", e))?
                 {
                     Next::Fault(fault) => {
                         self.fault(fault)?;
@@ -47,10 +47,10 @@ impl Vm {
             // Nothing faults: what it waits for is the reader's.
             #[cfg(target_os = "linux")]
             Filling::Closed => {
-                self.bell.wait(timeout_ms).map_err(|err| format!("its bell: {err}"))?;
+                self.bell.wait(timeout_ms).map_err(|err| Error::io("its bell", err))?;
             }
             Filling::Eager => {
-                self.bell.wait(timeout_ms).map_err(|err| format!("its bell: {err}"))?;
+                self.bell.wait(timeout_ms).map_err(|err| Error::io("its bell", err))?;
             }
         }
         Ok(false)
@@ -82,7 +82,7 @@ impl Vm {
 
     /// Lists every node of its guest memory resolved, ahead of any touch, for a VM process with no
     /// userfaultfd, which nothing of its memory may be missing for (board 15017).
-    pub(super) fn list_resolved(&mut self) -> Result<(), String> {
+    pub(super) fn list_resolved(&mut self) -> Result<(), Error> {
         for index in 0..self.regions.len() {
             let described = &self.regions[index].described;
             if described.pmem_id.is_some() || described.size == 0 {
@@ -101,7 +101,7 @@ impl Vm {
     /// a file entry maps it, and the fault woken. A fault this reads may be one woken already: a
     /// second of a node, before its map, on a page the map installed, or zeros.
     #[cfg(target_os = "linux")]
-    pub(super) fn fault(&mut self, fault: Fault) -> Result<(), String> {
+    pub(super) fn fault(&mut self, fault: Fault) -> Result<(), Error> {
         if let Some(action) = self.check_reclaim_wp(&fault) {
             if let Some(force_wp) = action {
                 return self.fault_sync_wp(fault, force_wp);
@@ -117,7 +117,7 @@ impl Vm {
     /// never deadlock waiting on `cold_done_rx` and barrier waits never admit new asynchronous
     /// cold faults (review 380 #2292 & #2294, board 16661).
     #[cfg(target_os = "linux")]
-    pub(super) fn fault_sync(&mut self, fault: Fault) -> Result<(), String> {
+    pub(super) fn fault_sync(&mut self, fault: Fault) -> Result<(), Error> {
         if let Some(action) = self.check_reclaim_wp(&fault) {
             if let Some(force_wp) = action {
                 return self.fault_sync_wp(fault, force_wp);
@@ -131,7 +131,7 @@ impl Vm {
     /// Synchronous variant of [`Vm::fault`] that installs non-WP faults write-protected when
     /// `force_wp` is true, preserving a UFFD-WP freeze during `reclaim_disk_private` (board 15781).
     #[cfg(target_os = "linux")]
-    pub(super) fn fault_sync_wp(&mut self, fault: Fault, force_wp: bool) -> Result<(), String> {
+    pub(super) fn fault_sync_wp(&mut self, fault: Fault, force_wp: bool) -> Result<(), Error> {
         self.fault_inner(fault, false, Instant::now(), true, force_wp)?;
         Ok(())
     }
@@ -144,7 +144,7 @@ impl Vm {
         admitted_at: Instant,
         lookahead_observed: bool,
         force_wp: bool,
-    ) -> Result<FaultOutcome, String> {
+    ) -> Result<FaultOutcome, Error> {
         bucket_cell::buggify::maybe_yield_sync("mem::uffd_fault");
         let ps = page_size();
         let address = fault.address & !(ps - 1);
@@ -153,7 +153,7 @@ impl Vm {
                 let base = r.described.base_host_virt_addr;
                 (base..base + r.described.size as u64).contains(&address)
             })
-            .ok_or_else(|| format!("a fault at {address:#x}, in no region"))?;
+            .ok_or_else(|| Error::protocol(format!("a fault at {address:#x}, in no region")))?;
         let offset = address - self.regions[index].described.base_host_virt_addr;
         // A late-arriving stale fault on a detached window or unmapped `VmaKind::None` span
         // (unregistered from userfaultfd) has no VMA left to unprotect; wake any thread parked in
@@ -198,7 +198,7 @@ impl Vm {
                 // (`UFFD_MISSING`) rather than sleeping forever on `fault_wqh`.
                 self.uffd()
                     .wake(address, ps)
-                    .map_err(|err| format!("waking stale wp fault at {address:#x}: {err}"))?;
+                    .map_err(|err| Error::io(format!("waking stale wp fault at {address:#x}"), err))?;
                 return Ok(FaultOutcome::Resolved(Some(address..address + ps)));
             }
             // Invalidate the VQ fast path BEFORE unprotecting the newly WP-dirtied page so no
@@ -209,7 +209,7 @@ impl Vm {
             }
             self.uffd()
                 .writeprotect(address, ps, false)
-                .map_err(|err| format!("unprotecting {address:#x}: {err}"))?;
+                .map_err(|err| Error::io(format!("unprotecting {address:#x}"), err))?;
             return Ok(FaultOutcome::Resolved(None));
         }
         if !self.regions[index].is_window() && self.pull_ram(index, offset)? {
@@ -249,7 +249,7 @@ impl Vm {
             } else {
                 self.install_dontwake_wp(index, offset, ps, force_wp)?;
             }
-            self.uffd().wake(address, ps).map_err(|err| format!("waking a fault: {err}"))?;
+            self.uffd().wake(address, ps).map_err(|err| Error::io("waking a fault", err))?;
             return Ok(FaultOutcome::Resolved(Some(address..address + ps)));
         }
         let node = self.node_of(index, offset);
@@ -333,7 +333,7 @@ impl Vm {
             self.map_node(index, node)?
         };
         let (start, len) = (woken.start, woken.end - woken.start);
-        self.uffd().wake(start, len).map_err(|err| format!("waking faults: {err}"))?;
+        self.uffd().wake(start, len).map_err(|err| Error::io("waking faults", err))?;
         self.maybe_spawn_deferred_reclaim(index);
         Ok(FaultOutcome::Resolved(Some(woken)))
     }
@@ -348,12 +348,12 @@ impl Vm {
         not(target_os = "linux"),
         allow(unused_variables, reason = "eager parts are paged in before send_map")
     )]
-    pub(super) fn install(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
+    pub(super) fn install(&self, index: usize, offset: u64, len: u64) -> Result<(), Error> {
         match &self.filling {
             #[cfg(target_os = "linux")]
             Filling::Faults(uffd) => self.install_with(&**uffd, index, offset, len, false),
             #[cfg(target_os = "linux")]
-            Filling::Closed => Err("userfaultfd closed (VM gone)".into()),
+            Filling::Closed => Err(Error::peer_gone("userfaultfd closed (VM gone)")),
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }
@@ -371,7 +371,7 @@ impl Vm {
         index: usize,
         offset: u64,
         len: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         self.install_dontwake_wp(index, offset, len, false)
     }
 
@@ -385,12 +385,12 @@ impl Vm {
         offset: u64,
         len: u64,
         wp: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         match &self.filling {
             #[cfg(target_os = "linux")]
             Filling::Faults(uffd) => self.install_with_wp(&**uffd, index, offset, len, true, wp),
             #[cfg(target_os = "linux")]
-            Filling::Closed => Err("userfaultfd closed (VM gone)".into()),
+            Filling::Closed => Err(Error::peer_gone("userfaultfd closed (VM gone)")),
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }
@@ -416,7 +416,7 @@ impl Vm {
         offset: u64,
         len: u64,
         wp: bool,
-    ) -> Result<Option<(u64, u64)>, String> {
+    ) -> Result<Option<(u64, u64)>, Error> {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
@@ -435,7 +435,7 @@ impl Vm {
         index: usize,
         offset: u64,
         force_wp: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let ps = page_size();
         let base = self.regions[index].described.base_host_virt_addr;
         let address = base + offset;
@@ -452,14 +452,14 @@ impl Vm {
         self.check_image_healthy(index, &format!("reading backing page at {offset:#x}"))?;
         let (blocks, from) = self.image_of(index);
         let mut page = vec![0u8; ps as usize];
-        let read = blocks
-            .read(from + offset, &mut page)
-            .map_err(|err| format!("reading backing page at {:#x}: {err:#}", from + offset))?;
+        let read = blocks.read(from + offset, &mut page).map_err(|err| {
+            Error::Storage(err.context(format!("reading backing page at {:#x}", from + offset)))
+        })?;
         if read != ps as usize {
-            return Err(format!(
+            return Err(Error::internal(format!(
                 "short read ({read} of {ps}) for backing page at {:#x}",
                 from + offset
-            ));
+            )));
         }
         if let Some(disk) = self.regions[index].disk() {
             zero_discarded_bytes(from + offset, &mut page, &disk.pending_discards);
@@ -470,7 +470,7 @@ impl Vm {
             Ok(()) => {}
             Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
             Err(err) => {
-                return Err(format!("installing backing page at {address:#x}: {err}"));
+                return Err(Error::io(format!("installing backing page at {address:#x}"), err));
             }
         }
         self.check_image_healthy(index, &format!("installing backing page at {offset:#x}"))?;
@@ -488,7 +488,7 @@ impl Vm {
         index: usize,
         offset: u64,
         len: u64,
-    ) -> Result<Option<(u64, u64)>, String> {
+    ) -> Result<Option<(u64, u64)>, Error> {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
@@ -507,7 +507,7 @@ impl Vm {
         offset: u64,
         len: u64,
         dontwake: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         self.install_with_wp(uffd, index, offset, len, dontwake, false)
     }
 
@@ -520,7 +520,7 @@ impl Vm {
         len: u64,
         dontwake: bool,
         wp: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let missing = self.install_inner(uffd, index, offset, len, true, dontwake, wp, false)?;
         debug_assert!(missing.is_none());
         Ok(())
@@ -538,7 +538,7 @@ impl Vm {
         dontwake: bool,
         wp: bool,
         allow_stale_fallback: bool,
-    ) -> Result<Option<(u64, u64)>, String> {
+    ) -> Result<Option<(u64, u64)>, Error> {
         let ps = page_size();
         let region = &self.regions[index];
         let base = region.described.base_host_virt_addr;
@@ -559,13 +559,13 @@ impl Vm {
                 && (ranges_overlap(&disk.lazy_ranges, at..end)
                     || !region.layout.unregistered_zeros_in(at..end).is_empty())
             {
-                return Err(disk.monitor.conflict(
+                return Err(Error::conflict(disk.monitor.conflict(
                     disk.id,
                     format!(
                         "install over lazy/zero mapping offset={at:#x} end={end:#x} wp={wp} gen={}",
                         disk.lru_gen
                     ),
-                ));
+                )));
             }
             let pages_left = (end - at) / ps;
             let page = piece.page + (at - piece_offset) / ps;
@@ -647,7 +647,9 @@ impl Vm {
                 });
                 match installed {
                     Some(Ok(bytes)) => break bytes,
-                    Some(Err(err)) => return Err(format!("installing {:#x}: {err}", base + at)),
+                    Some(Err(err)) => {
+                        return Err(Error::io(format!("installing {:#x}", base + at), err));
+                    }
                     // Not yet present or evicted before the look: return remaining range when
                     // non-blocking (review 380 finding 2298), or page in synchronously on barrier
                     // / prefault paths.
@@ -665,7 +667,7 @@ impl Vm {
                             Err(Errno::ENOENT) if allow_stale_fallback => {
                                 return Ok(Some((at, (offset + len) - at)));
                             }
-                            Err(errno) => return Err(format!("paging in: {errno:?}")),
+                            Err(errno) => return Err(Error::cell("paging in", errno)),
                         }
                     }
                 }

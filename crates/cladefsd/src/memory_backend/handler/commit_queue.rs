@@ -166,6 +166,16 @@ pub(super) enum VqDetachError {
     Broken(String),
 }
 
+#[cfg(target_os = "linux")]
+impl From<VqDetachError> for Error {
+    fn from(err: VqDetachError) -> Self {
+        match err {
+            VqDetachError::PeerExited => Error::peer_gone("peer process exited"),
+            VqDetachError::Broken(msg) => Error::internal(msg),
+        }
+    }
+}
+
 /// Outcome of [`Vm::revoke_commit_queue`] (board 15816).
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,14 +195,14 @@ pub(super) enum VqWorkerCtrl {
     /// entries). When `wait_durable` is `true`, also waits for all pending Fast WAL durability
     /// completions; `false` is used by background reclaim so a slow Fast WAL flush on a disjoint
     /// range cannot stall or time out the VM backend (review 852 #4992).
-    Barrier { wait_durable: bool, reply: mpsc::SyncSender<Result<(), String>> },
+    Barrier { wait_durable: bool, reply: mpsc::SyncSender<Result<(), Error>> },
     /// Drain any in-flight `pending_slow` request, the full available ring, and all pending Fast
     /// WAL durability completions without clearing `dirty_resp_pages`/`dirty_all` (used by
     /// `VerifyDiskDax` so live-migration dirty tracking stays intact).
-    Drain { reply: mpsc::SyncSender<Result<(), String>> },
+    Drain { reply: mpsc::SyncSender<Result<(), Error>> },
     /// Drain all currently available ring entries and report
     /// `(next_avail, next_used, dirty_pages, dirty_all)` without exiting.
-    Sync { reply: mpsc::SyncSender<Result<(u16, u16, Vec<u64>, bool), String>> },
+    Sync { reply: mpsc::SyncSender<Result<(u16, u16, Vec<u64>, bool), Error>> },
     /// Drain all currently available ring entries, report
     /// `(next_avail, next_used, dirty_pages, dirty_all)`, and exit the worker thread.
     Detach { reply: mpsc::SyncSender<Result<(u16, u16, Vec<u64>, bool), VqDetachError>> },
@@ -296,7 +306,7 @@ impl Vm {
     pub(super) fn build_vq_disk_state(
         &mut self,
         region_index: usize,
-    ) -> Result<Option<VqDiskState>, String> {
+    ) -> Result<Option<VqDiskState>, Error> {
         let flush = if self.regions[region_index].disk().is_some() {
             self.ensure_committer()?;
             self.committer.as_ref().map(CommitWorker::flush_shared)
@@ -329,7 +339,7 @@ impl Vm {
         &mut self,
         region_index: usize,
         unpause: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let Some(q_idx) = self.commit_queues.iter().position(|q| q.region_index == region_index)
         else {
             return Ok(());
@@ -364,9 +374,9 @@ impl Vm {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn refresh_vq_fast_path(&mut self, region_index: usize) -> Result<(), String> {
+    pub(super) fn refresh_vq_fast_path(&mut self, region_index: usize) -> Result<(), Error> {
         self.update_vq_fast_path(region_index, false)
-            .map_err(|err| format!("refreshing VQ fast path for region {region_index}: {err}"))
+            .map_err(|err| err.with_context(format!("refreshing VQ fast path for region {region_index}")))
     }
 
     /// Pauses the fast path on `region_index`'s commit queue (if attached) and waits for any
@@ -374,7 +384,7 @@ impl Vm {
     /// safely execute a full barrier operation (`ResizeDisk`, `Discard`, `vsock commit_disk`, or
     /// `Persist`).
     #[cfg(target_os = "linux")]
-    pub(super) fn pause_commit_queue(&mut self, region_index: usize) -> Result<(), String> {
+    pub(super) fn pause_commit_queue(&mut self, region_index: usize) -> Result<(), Error> {
         let Some(q_idx) = self.commit_queues.iter().position(|q| q.region_index == region_index)
         else {
             return Ok(());
@@ -416,7 +426,7 @@ impl Vm {
         &mut self,
         region_index: usize,
         protect_ranges: Vec<Range<u64>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let Some(q_idx) = self.commit_queues.iter().position(|q| q.region_index == region_index)
         else {
             return Ok(());
@@ -497,9 +507,9 @@ impl Vm {
     /// Atomically refreshes the fast-path snapshot and resumes `region_index`'s commit queue after
     /// a barrier operation.
     #[cfg(target_os = "linux")]
-    pub(super) fn resume_commit_queue(&mut self, region_index: usize) -> Result<(), String> {
+    pub(super) fn resume_commit_queue(&mut self, region_index: usize) -> Result<(), Error> {
         self.update_vq_fast_path(region_index, true)
-            .map_err(|err| format!("resuming VQ fast path for region {region_index}: {err}"))
+            .map_err(|err| err.with_context(format!("resuming VQ fast path for region {region_index}")))
     }
 
     /// Stops and joins a `CommitQueueHandle` for an already-exited peer while draining any
@@ -612,14 +622,14 @@ impl Vm {
                             Ok(())
                         }
                         Ok(Next::Nothing) => Ok(()),
-                        Err(err) => Err(format!("polling faults: {err}")),
+                        Err(err) => Err(Error::io("polling faults", err)),
                     },
                     Filling::Closed | Filling::Eager => {
-                        handle.reply_bell.wait(5).map_err(|err| err.to_string())
+                        handle.reply_bell.wait(5).map_err(|err| Error::io("commit queue reply bell", err))
                     }
                 };
                 if let Err(err) = served {
-                    reply = Some(Err(VqDetachError::Broken(err)));
+                    reply = Some(Err(VqDetachError::Broken(err.to_string())));
                     break;
                 }
             }
@@ -783,7 +793,7 @@ impl Vm {
         reply_bell: &Arc<Bell>,
         deadline: Instant,
         serve_slow: bool,
-    ) -> Result<T, String> {
+    ) -> Result<T, Error> {
         loop {
             self.drain_ready_cold_faults()?;
             while let Some(fault) = self.pending_faults.pop_front() {
@@ -801,22 +811,22 @@ impl Vm {
             match reply_rx.try_recv() {
                 Ok(val) => return Ok(val),
                 Err(TryRecvError::Disconnected) => {
-                    return Err("commit virtqueue worker exited unexpectedly".into());
+                    return Err(Error::internal("commit virtqueue worker exited unexpectedly"));
                 }
                 Err(TryRecvError::Empty) => {}
             }
             if crate::drain::draining(self.tenant.daemon()) {
-                return Err("the daemon drains".into());
+                return Err(Error::cancelled("the daemon drains"));
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                return Err("commit virtqueue control operation timed out".into());
+                return Err(Error::timeout("commit virtqueue control operation timed out"));
             };
             let wait_ms = (left.as_millis().min(50) as i32).max(1);
             match &self.filling {
                 Filling::Faults(uffd) => {
                     match uffd
                         .next(wait_ms, Some(reply_bell.fd()))
-                        .map_err(|e| format!("its faults while waiting on commit queue: {e}"))?
+                        .map_err(|e| Error::io("its faults while waiting on commit queue", e))?
                     {
                         Next::Fault(fault) => self.fault_sync(fault)?,
                         Next::Also => reply_bell.answer(),
@@ -826,7 +836,7 @@ impl Vm {
                 Filling::Closed | Filling::Eager => {
                     reply_bell
                         .wait(wait_ms)
-                        .map_err(|err| format!("commit queue reply bell: {err}"))?;
+                        .map_err(|err| Error::io("commit queue reply bell", err))?;
                 }
             }
         }
@@ -834,7 +844,7 @@ impl Vm {
 
     /// Serves one slow-path `F_COMMIT_VQ` commit forwarded from a `CommitVqWorker` on `Vm`.
     #[cfg(target_os = "linux")]
-    pub(super) fn serve_vq_slow_commit(&mut self, req: VqSlowCommit) -> Result<(), String> {
+    pub(super) fn serve_vq_slow_commit(&mut self, req: VqSlowCommit) -> Result<(), Error> {
         let VqSlowCommit { region_index, expected_disk_id, runs, answer, reply_bell } = req;
         let result = match self.regions.get_mut(region_index).and_then(|r| r.disk_mut()) {
             None => Ok(Err(Errno::EINVAL)),
@@ -873,18 +883,18 @@ impl Vm {
     }
 
     /// Sends a commit-queue control reply with a bounded `ANSWER` write deadline.
-    pub(super) fn send_commit_queue_reply(&self, reply: &ToVmm) -> Result<(), String> {
+    pub(super) fn send_commit_queue_reply(&self, reply: &ToVmm) -> Result<(), Error> {
         let deadline = Instant::now() + ANSWER;
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         send_within(&writer, reply, &[], deadline, ANSWER, self.tenant.daemon())
-            .map_err(|err| format!("sending commit queue reply: {err}"))
+            .map_err(|err| err.with_context("sending commit queue reply"))
     }
 
     /// Handles a VMM control message for a direct `F_DISK` commit virtqueue (`F_COMMIT_VQ`).
     pub(super) fn handle_commit_queue_control(
         &mut self,
         ctrl: CommitQueueControl,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         #[cfg(not(target_os = "linux"))]
         {
             let reply = match ctrl {
@@ -924,7 +934,7 @@ impl Vm {
                     kick_fd, call_fd,
                 ) {
                     Ok(()) => ToVmm::CommitQueueAttached { id },
-                    Err(error) => ToVmm::CommitQueueRefused { id, error },
+                    Err(error) => ToVmm::CommitQueueRefused { id, error: error.to_string() },
                 },
                 CommitQueueControl::Sync { id, device } => {
                     match self.sync_commit_queue_inner(&device)? {
@@ -937,7 +947,7 @@ impl Vm {
                                 dirty_all,
                             }
                         }
-                        Err(error) => ToVmm::CommitQueueRefused { id, error },
+                        Err(error) => ToVmm::CommitQueueRefused { id, error: error.to_string() },
                     }
                 }
                 CommitQueueControl::Detach { id, device } => {
@@ -951,7 +961,7 @@ impl Vm {
                                 dirty_all,
                             }
                         }
-                        Err(error) => ToVmm::CommitQueueRefused { id, error },
+                        Err(error) => ToVmm::CommitQueueRefused { id, error: error.to_string() },
                     }
                 }
             };
@@ -963,9 +973,11 @@ impl Vm {
     pub(super) fn sync_commit_queue_inner(
         &mut self,
         device: &str,
-    ) -> Result<Result<(u16, u16, Vec<u64>, bool), String>, String> {
+    ) -> Result<Result<(u16, u16, Vec<u64>, bool), Error>, Error> {
         if self.failed_commit_queues.contains(device) {
-            return Ok(Err(format!("commit queue for {device:?} previously failed")));
+            return Ok(Err(Error::internal(format!(
+                "commit queue for {device:?} previously failed"
+            ))));
         }
         let Some(q_idx) = self.commit_queues.iter().position(|q| q.device == device) else {
             if let Some((na, nu, dirty, all)) = self.revoked_commit_queues.get_mut(device) {
@@ -973,13 +985,15 @@ impl Vm {
                 let was_all = std::mem::take(all);
                 return Ok(Ok((*na, *nu, pages, was_all)));
             }
-            return Ok(Err(format!("no commit queue attached for {device:?}")));
+            return Ok(Err(Error::protocol(format!("no commit queue attached for {device:?}"))));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let reply_bell = self.commit_queues[q_idx].reply_bell.clone();
         if self.commit_queues[q_idx].ctrl_tx.send(VqWorkerCtrl::Sync { reply: reply_tx }).is_err() {
             self.failed_commit_queues.insert(device.to_owned());
-            return Ok(Err(format!("commit queue for {device:?} is no longer running")));
+            return Ok(Err(Error::internal(format!(
+                "commit queue for {device:?} is no longer running"
+            ))));
         }
         self.commit_queues[q_idx].ctrl_bell.ring();
         let deadline = Instant::now() + ANSWER;
@@ -994,15 +1008,17 @@ impl Vm {
     pub(super) fn detach_commit_queue_inner(
         &mut self,
         device: &str,
-    ) -> Result<Result<(u16, u16, Vec<u64>, bool), String>, String> {
+    ) -> Result<Result<(u16, u16, Vec<u64>, bool), Error>, Error> {
         if self.failed_commit_queues.contains(device) {
-            return Ok(Err(format!("commit queue for {device:?} previously failed")));
+            return Ok(Err(Error::internal(format!(
+                "commit queue for {device:?} previously failed"
+            ))));
         }
         let Some(q_idx) = self.commit_queues.iter().position(|q| q.device == device) else {
             if let Some((na, nu, dirty, all)) = self.revoked_commit_queues.remove(device) {
                 return Ok(Ok((na, nu, dirty.into_iter().collect(), all)));
             }
-            return Ok(Err(format!("no commit queue attached for {device:?}")));
+            return Ok(Err(Error::protocol(format!("no commit queue attached for {device:?}"))));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let reply_bell = self.commit_queues[q_idx].reply_bell.clone();
@@ -1011,7 +1027,9 @@ impl Vm {
             self.failed_commit_queues.insert(device.to_owned());
             // Remove the entry. Its old value is no longer needed.
             let _ = self.commit_queues.remove(q_idx);
-            return Ok(Err(format!("commit queue for {device:?} exited before detach")));
+            return Ok(Err(Error::internal(format!(
+                "commit queue for {device:?} exited before detach"
+            ))));
         }
         self.commit_queues[q_idx].ctrl_bell.ring();
         let deadline = Instant::now() + ANSWER;
@@ -1027,11 +1045,7 @@ impl Vm {
                 self.failed_commit_queues.insert(device.to_owned());
                 handle.stopped = true;
                 drop(handle);
-                let msg = match err {
-                    VqDetachError::PeerExited => "peer process exited".to_owned(),
-                    VqDetachError::Broken(msg) => msg,
-                };
-                Ok(Err(msg))
+                Ok(Err(Error::from(err)))
             }
             Err(err) => {
                 self.failed_commit_queues.insert(device.to_owned());
@@ -1058,41 +1072,47 @@ impl Vm {
         next_used: u16,
         kick_fd: File,
         call_fd: File,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         const MAX_VQ_SIZE: u16 = 1024;
         if self.vq_broken.load(Ordering::Acquire) {
-            return Err("memory backend commit virtqueue is broken".into());
+            return Err(Error::internal("memory backend commit virtqueue is broken"));
         }
         if !self.guest.writable() {
-            return Err("peer /proc/<pid>/mem unavailable for direct commit virtqueue".into());
+            return Err(Error::internal(
+                "peer /proc/<pid>/mem unavailable for direct commit virtqueue",
+            ));
         }
         if size == 0 || !size.is_power_of_two() || size > MAX_VQ_SIZE {
-            return Err(format!("invalid commit queue size {size}"));
+            return Err(Error::protocol(format!("invalid commit queue size {size}")));
         }
         if !desc_table.is_multiple_of(16)
             || !avail_ring.is_multiple_of(2)
             || !used_ring.is_multiple_of(4)
         {
-            return Err(format!(
+            return Err(Error::protocol(format!(
                 "unaligned commit queue rings (desc={desc_table:#x}, avail={avail_ring:#x}, \
                  used={used_ring:#x})"
-            ));
+            )));
         }
         let desc_bytes = u64::from(size) * 16;
         let avail_bytes = 4 + u64::from(size) * 2;
         let used_bytes = 4 + u64::from(size) * 8;
         let ram_spans = self.ram_spans();
         let desc_hva = translate_ram_gpa(&ram_spans, desc_table, desc_bytes).ok_or_else(|| {
-            format!("commit queue desc_table {desc_table:#x}+{desc_bytes:#x} outside guest RAM")
+            Error::protocol(format!(
+                "commit queue desc_table {desc_table:#x}+{desc_bytes:#x} outside guest RAM"
+            ))
         })?;
         let avail_hva =
             translate_ram_gpa(&ram_spans, avail_ring, avail_bytes).ok_or_else(|| {
-                format!(
+                Error::protocol(format!(
                     "commit queue avail_ring {avail_ring:#x}+{avail_bytes:#x} outside guest RAM"
-                )
+                ))
             })?;
         let used_hva = translate_ram_gpa(&ram_spans, used_ring, used_bytes).ok_or_else(|| {
-            format!("commit queue used_ring {used_ring:#x}+{used_bytes:#x} outside guest RAM")
+            Error::protocol(format!(
+                "commit queue used_ring {used_ring:#x}+{used_bytes:#x} outside guest RAM"
+            ))
         })?;
         // Reject overlapping desc/avail/used ring structures.
         let mut ring_ranges = [
@@ -1102,10 +1122,10 @@ impl Vm {
         ];
         ring_ranges.sort_unstable();
         if ring_ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err("commit queue desc/avail/used rings overlap".into());
+            return Err(Error::protocol("commit queue desc/avail/used rings overlap"));
         }
         let Some(region_index) = self.window_of(&device) else {
-            return Err(format!("commit queue device {device:?} has no pmem region"));
+            return Err(Error::protocol(format!("commit queue device {device:?} has no pmem region")));
         };
         validate_and_prepare_eventfd(&kick_fd, "kick_fd")?;
         validate_and_prepare_eventfd(&call_fd, "call_fd")?;
@@ -1114,7 +1134,9 @@ impl Vm {
         match self.revoke_commit_queue(region_index) {
             RevokeOutcome::Clean => {
                 if self.vq_broken.load(Ordering::Acquire) {
-                    return Err(format!("replacing prior commit queue for {device:?} failed"));
+                    return Err(Error::internal(format!(
+                        "replacing prior commit queue for {device:?} failed"
+                    )));
                 }
             }
             RevokeOutcome::PeerExited => {
@@ -1122,7 +1144,9 @@ impl Vm {
                 return Ok(());
             }
             RevokeOutcome::Failed => {
-                return Err(format!("replacing prior commit queue for {device:?} failed"));
+                return Err(Error::internal(format!(
+                    "replacing prior commit queue for {device:?} failed"
+                )));
             }
         }
 
@@ -1133,11 +1157,11 @@ impl Vm {
         let initial_state = self.build_vq_disk_state(region_index)?;
 
         let (peer, guest) = (self.peer.clone(), self.guest.clone());
-        let ctrl_bell = Arc::new(Bell::new().map_err(|err| format!("VQ ctrl bell: {err}"))?);
-        let reply_bell = Arc::new(Bell::new().map_err(|err| format!("VQ reply bell: {err}"))?);
+        let ctrl_bell = Arc::new(Bell::new().map_err(|err| Error::io("VQ ctrl bell", err))?);
+        let reply_bell = Arc::new(Bell::new().map_err(|err| Error::io("VQ reply bell", err))?);
         let slow_reply_bell =
-            Arc::new(Bell::new().map_err(|err| format!("VQ slow reply bell: {err}"))?);
-        let lag_bell = Arc::new(Bell::new().map_err(|err| format!("VQ lag bell: {err}"))?);
+            Arc::new(Bell::new().map_err(|err| Error::io("VQ slow reply bell", err))?);
+        let lag_bell = Arc::new(Bell::new().map_err(|err| Error::io("VQ lag bell", err))?);
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
         let bound_disk_id = initial_state.as_ref().map(|s| s.disk_id);
         let mut initial_reclaim_protected = self
@@ -1198,7 +1222,7 @@ impl Vm {
         let thread = std::thread::Builder::new()
             .name(format!("cladefsd commit-vq {device}"))
             .spawn(move || run_commit_vq_worker(worker_cfg))
-            .map_err(|err| format!("spawning commit-vq worker: {err}"))?;
+            .map_err(|err| Error::io("spawning commit-vq worker", err))?;
         self.failed_commit_queues.remove(&device);
         self.revoked_commit_queues.remove(&device);
         self.commit_queues.push(CommitQueueHandle {
