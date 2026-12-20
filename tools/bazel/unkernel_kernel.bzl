@@ -1024,10 +1024,12 @@ def _unkernel_fused_w2c_impl(ctx):
         host_cflags += san
         link_flags += ["-fsanitize=address,undefined"]
     elif ctx.attr.sanitizer == "tsan":
-        # Instrument gpl/host and the wasm2c runtime, not uk*.c: Linux's READ_ONCE/WRITE_ONCE
-        # compile to non-atomic Wasm loads/stores under WASM_RT_FAST_SHARED_MEM=1, which TSan
-        # would report as thousands of benign kernel RCU/scheduler races.
+        # Instrument gpl/host and the wasm2c runtime, not uk*.c's plain loads/stores (Linux's
+        # READ_ONCE/WRITE_ONCE compile to non-atomic Wasm loads/stores under
+        # WASM_RT_FAST_SHARED_MEM=1). Pass -DWASM_RT_TSAN=1 to uk*.c so Wasm atomics and fences
+        # still flow through TSan's __tsan_atomic* runtime and establish happens-before edges.
         san = ["-fsanitize=thread"]
+        module_cflags += ["-DWASM_RT_TSAN=1"]
         rt_cflags += san
         host_cflags += san
         link_flags += san
@@ -1080,6 +1082,23 @@ flags=({module_cflags} -Irt "-I$root/{wabt}/third_party/simde" -I.)
 # wasm2c's output: what it leaves unused is no warning of ours.
 extra=(-Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-parentheses-equality)
 compile_all uk*.c
+if [[ "{tsan_check}" == "1" ]]; then
+    # Verify the TSan boundary for uninstrumented uk*.c:
+    # 1. Wasm atomics and fences flow through __tsan_atomic* so TSan observes Linux's locks.
+    # 2. Wasm bulk memory ops do not call libc memcpy/memmove (which hit TSan interceptors
+    #    despite scalar plain loads/stores in uk*.c being uninstrumented).
+    syms="$("$tc/bin/llvm-nm" -u uk*.c.o)"
+    for req in __tsan_atomic32_compare_exchange_strong __tsan_atomic_thread_fence; do
+        grep -qE "[[:space:]]U[[:space:]]${{req}}$" <<< "$syms" || {{
+            echo "unkernel-tsan: uk*.c.o missing required TSan atomic symbol: $req" >&2
+            exit 1
+        }}
+    done
+    if grep -qE "[[:space:]]U[[:space:]](memcpy|memmove)$" <<< "$syms"; then
+        echo "unkernel-tsan: uk*.c.o unexpectedly references TSan-intercepted memcpy/memmove" >&2
+        exit 1
+    fi
+fi
 flags=({rt_cflags} -Irt "-I$root/{wabt}/third_party/simde" -I.)
 extra=()
 compile_all rt/wasm-rt-impl.c rt/wasm-rt-mem-impl.c rt/wasm-rt-exceptions-impl.c
@@ -1099,6 +1118,7 @@ cp rt/*.h "$out/rt/"
         # (and a PGO training build, whose profile a shipped one reads) doesn't.
         debug_names = "--no-debug-names" if ctx.attr.release else "",
         function_names = ctx.file._function_names.path,
+        tsan_check = "1" if ctx.attr.sanitizer == "tsan" else "0",
     )
     ctx.actions.run_shell(
         inputs = ctx.files.llvm_toolchain + ctx.files.profile + [
