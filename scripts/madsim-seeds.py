@@ -376,7 +376,7 @@ def refused(args):
         if arg == "--no-fail-fast":
             continue
         return (arg, "unrecognized option (madsim-seeds.py accepts --jobs, --timeout, "
-                     "--search-timeout, --shard, --no-searches, --no-fail-fast)")
+                     "--search-timeout, --shard, --no-searches, --searches-only, --no-fail-fast)")
     return None
 
 
@@ -431,6 +431,8 @@ def main(argv):
     parser.add_argument("--count", type=int, required=True)
     parser.add_argument("--no-searches", action="store_true",
                         help="skip the `*_needs_*` rule searches")
+    parser.add_argument("--searches-only", action="store_true",
+                        help="run only the `*_needs_*` rule searches (no seeds or cold_base)")
     parser.add_argument("--shard", help="run only shard K/N of the phases (1-indexed)")
     parser.add_argument("--config", help="Bazel --config override (default: madsim)")
     parser.add_argument("-j", "--jobs", type=int,
@@ -449,33 +451,39 @@ def main(argv):
             shard = parse_shard(options.shard)
         except ValueError as err:
             sys.exit(f"madsim: {err}")
+    if options.searches_only and (options.no_searches or shard is not None):
+        sys.exit("madsim: --searches-only cannot be combined with --no-searches or --shard")
     if (rejected := refused(args)) is not None:
         arg, reason = rejected
         sys.exit(f"madsim: {arg}: {reason}")
 
     listed = known(KNOWN.read_text())
-    # Deduplicate regression seeds against `first..first+count` so seeds listed in madsim-seeds
-    # don't run twice when the fresh range covers them.
-    seen = set()
-    seeds = []
-    for seed in regression_seeds(REGRESSIONS.read_text()):
-        if seed not in seen:
-            seen.add(seed)
-            seeds.append(seed)
-    seeds += [seed for seed in range(options.first, options.first + options.count) if seed not in seen]
-    checked = seeds.index(options.first) if options.count > 0 and options.first in seeds else None
-
-    cold_seed = options.first if options.count > 0 else (seeds[0] if seeds else 1)
-    phases = [(seed, at == checked, SIMULATED) for at, seed in enumerate(seeds)]
-    phases.append((cold_seed, False, COLD_BASE))
-    if not options.no_searches:
-        phases.append((None, False, SEARCHES))
-    if shard is not None:
-        index, total = shard
-        phases = phases[index - 1::total]
-        ran_seeds = [seed for seed, _, sel in phases if sel == SIMULATED]
+    if options.searches_only:
+        phases = [(None, False, SEARCHES)]
+        ran_seeds = []
     else:
-        ran_seeds = seeds
+        # Deduplicate regression seeds against `first..first+count` so seeds listed in madsim-seeds
+        # don't run twice when the fresh range covers them.
+        seen = set()
+        seeds = []
+        for seed in regression_seeds(REGRESSIONS.read_text()):
+            if seed not in seen:
+                seen.add(seed)
+                seeds.append(seed)
+        seeds += [seed for seed in range(options.first, options.first + options.count) if seed not in seen]
+        checked = seeds.index(options.first) if options.count > 0 and options.first in seeds else None
+
+        cold_seed = options.first if options.count > 0 else (seeds[0] if seeds else 1)
+        phases = [(seed, at == checked, SIMULATED) for at, seed in enumerate(seeds)]
+        phases.append((cold_seed, False, COLD_BASE))
+        if not options.no_searches:
+            phases.append((None, False, SEARCHES))
+        if shard is not None:
+            index, total = shard
+            phases = phases[index - 1::total]
+            ran_seeds = [seed for seed, _, sel in phases if sel == SIMULATED]
+        else:
+            ran_seeds = seeds
 
     config = options.config or default_bazel_config()
     build_only = os.environ.get("CLADEFS_MADSIM_BUILD_ONLY")

@@ -377,6 +377,22 @@ class RunTest(unittest.TestCase):
         self.assertEqual([key[0] for key, _ in phases], ["71", "1", "2", "3", "1"])
         self.assertEqual(phases[-1][1], {"cold_base::cold_base_hydration"})
 
+    def test_searches_only_runs_only_rule_searches(self):
+        status, said, calls, _ = self.run_seeds({}, "--searches-only")
+        self.assertEqual(status, 0, said)
+        phases = self.phase_sequence(calls)
+        self.assertEqual([key for key, _ in phases], [("searches", False)])
+        self.assertEqual(phases[0][1],
+                         {"workloads::zombies::takes_needs_x", "workloads::zombies::takes_needs_y"})
+        self.assertIn("madsim: 0 seeds, 0 new failures, 0 known", said)
+
+    def test_searches_only_refuses_no_searches_or_shard(self):
+        (self.dir / "runs.json").write_text("{}")
+        for extra in (["--no-searches"], ["--shard", "1/2"]):
+            with self.assertRaises(SystemExit) as refused:
+                seeds.main(["--first", "1", "--count", "1", "--searches-only", *extra])
+            self.assertIn("--searches-only cannot be combined", str(refused.exception.code), extra)
+
     def test_shard_splits_phases_disjointly_and_completely(self):
         s1, said1, calls1, _ = self.run_seeds({}, "--no-searches", "--shard", "1/2")
         (self.dir / "calls").unlink()

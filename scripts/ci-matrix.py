@@ -6,13 +6,29 @@
 
 All Linux and macOS Rust, Go, guest-test, Firecracker, madsim, shuttle/loom, sim, clippy, soak,
 object-stores, guide, Cloudflare Worker (`workers/cladefs-gc`), and musl-release CI jobs build and
-test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on macOS). Only
-`deny`, `firecracker-lock`, and `firecracker-series` stay outside Bazel.
+test via Bazel (`./.github/actions/bazel` with `lld` on Linux and Apple ld on macOS). Only the
+folded `checks` job (`firecracker-lock`, `deny`, `ops-examples`, `formats` proto compat) and
+`firecracker-series` stay outside Bazel.
 
-On full runs, `push` (main), `workflow_dispatch` and `schedule` (nightly), every Linux part (full
-workspace, unified clippy, sim, 200-seed madsim + rule searches, shuttle, scripts with
+Jobs are balanced around ~12-15m each so neither PRs nor main pushes wait on a single long pole:
+- `madsim` reuses `nightly.yml`'s build-once + prebuilt shard pattern (`madsim-build` with
+  `CLADEFS_MADSIM_BUILD_ONLY`, then parallel `madsim` shards with `CLADEFS_MADSIM_PREBUILT` and
+  `CLADEFS_MADSIM_SHARD`): 3 seed shards (200 fresh + regression seeds + `cold_base`) + 1 dedicated
+  `searches` shard on full runs; 2 seed shards (regression seeds + 20 fresh + `cold_base`, no rule
+  searches) on PRs.
+- `fuzz` splits `--config=fuzz` (`//:fuzz_tests`) and `--config=madsim-fuzz` (`//:madsim_fuzz_tests`)
+  into two parallel jobs (`fuzz`, `fuzz-madsim`) with separate Bazel disk caches so the two configs
+  compile in parallel instead of sequentially evicting each other's cache.
+- `workspace` (full) and `unit` (PR) pass `--build_tests_only` and share the `workspace` Bazel disk
+  cache key so PR runs keep main's disk cache warm in GitHub's LRU.
+- Tiny 0-2m non-Bazel auxiliary checks (`firecracker-lock`, `deny`, `ops-examples`, `formats` proto
+  compat) are folded into one conditional `checks` job with step-level path gates, sharing a single
+  runner startup, submodule checkout, and Firecracker rustup install.
+
+On full runs (`push` to `main`, `workflow_dispatch`, `schedule`), every Linux part (full workspace,
+unified clippy, sim, sharded 200-seed madsim + rule searches, split fuzz, shuttle, scripts with
 Coccinelle, guest, go, firecracker, worker), full macOS suite (workspace + guest), object-stores,
-soak, and musl-release run in full.
+soak, musl-release, and `checks` run in full.
 
 On `pull_request`, PR feedback stays fast and avoids runner queue starvation across all PR checks:
 - `macos` is skipped on PRs by default. With --macos-compile, Rust PRs compile only
@@ -24,17 +40,14 @@ On `pull_request`, PR feedback stays fast and avoids runner queue starvation acr
 - `musl-release`, `test (sim)` (frozen legacy simulator), and `object-stores` are skipped on PRs
   and run on `push: main` / nightly. `soak` runs on PRs only when they touch what it checks (the
   `soak` path group, board 17466), and always on `push: main` (`hunt.yml` runs it 30m/night).
-- Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE excluded), one unified Bazel
-  `clippy` job (`.rmeta`-only rustfmt + core + shuttle/loom + strict libmachine + madsim), one
-  Bazel `madsim` job (all regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`,
-  `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant firecracker-lock,
-  Coccinelle on guest, rule or installer changes). Keeping each suite on a single warm Bazel server
-  avoids duplicating 5-7m of workspace compilation and cache churn across tiny shards while
-  preserving 100% of test coverage.
-- Top-level auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
-  `firecracker-series`) are path-filtered via `changes` outputs rather than running on every PR,
-  and lightweight git-only checks (`test-weakening`, `format-freeze`, `firecracker-forward`) run
-  directly inside `changes`.
+- Rust PRs run a dedicated RPC latency job, one warm Bazel `unit` job (remaining tests, FUSE
+  excluded, `--build_tests_only`), one unified Bazel `clippy` job (`.rmeta`-only rustfmt + core +
+  shuttle/loom + strict libmachine + madsim), `madsim-build` -> 2 prebuilt `madsim` shards, split
+  `fuzz` + `fuzz-madsim`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no redundant
+  firecracker-lock, Coccinelle on guest, rule or installer changes).
+- Auxiliary checks (`checks` steps and `firecracker-series`) are path-filtered via `changes` outputs
+  rather than running on every PR, and lightweight git-only checks (`test-weakening`,
+  `format-freeze`, `firecracker-forward`) run directly inside `changes`.
 - `guest`, `go`, `firecracker`, `worker`, `shuttle`, `madsim`, `clippy`, and `unit` are
   path-filtered on PRs, ignoring Markdown docs and hand-mutants under `crates/`, and routing
   subsystem-specific `tools/bazel/*` files (such as `guest_kernel.bzl` or `wasm.bzl`) only to
@@ -177,13 +190,20 @@ def linux_entry(name, parts, **overrides):
         "unit_targets": "",
         "workspace_targets": "",
         "clippy_part": "",
-        "madsim_seeds": 20,
-        "madsim_searches": 0,
-        "madsim_shard": "",
+        "fuzz_part": "",
         "fuzz_secs": "",
     }
     entry.update(overrides)
     return entry
+
+
+def madsim_entry(name, *, madsim_seeds, madsim_searches, madsim_shard=""):
+    return {
+        "name": name,
+        "madsim_seeds": madsim_seeds,
+        "madsim_searches": madsim_searches,
+        "madsim_shard": madsim_shard,
+    }
 
 
 # Runs of the whole tree as it is, with no commits to compare: by hand and nightly.
@@ -203,6 +223,7 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
                 "workspace",
                 "workspace",
                 packages=TEST_RUNTIME_PACKAGES,
+                cache_key="workspace",
                 workspace_targets=SUITE_TARGETS,
                 free_disk=True,
             ))
@@ -211,7 +232,9 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
                 "unit",
                 "unit",
                 packages=TEST_RUNTIME_PACKAGES,
-                cache_key="unit",
+                # Share workspace's Bazel disk cache key: both use identical fastbuild flags, so
+                # PR unit runs keep main's workspace cache hot in GitHub's 10 GiB LRU.
+                cache_key="workspace",
                 free_disk=True,
                 skip_fuse=True,
                 unit_targets=SUITE_TARGETS,
@@ -231,31 +254,50 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             cache_key="clippy",
             clippy_part="all",
         ))
+        fuzz_secs = "5" if full else "2"
         linux.append(linux_entry(
             "fuzz",
             "fuzz",
             cache_key="fuzz",
-            fuzz_secs="5" if full else "2",
+            fuzz_part="workspace",
+            fuzz_secs=fuzz_secs,
+        ))
+        linux.append(linux_entry(
+            "fuzz-madsim",
+            "fuzz",
+            cache_key="fuzz-madsim",
+            fuzz_part="madsim",
+            fuzz_secs=fuzz_secs,
         ))
 
     if full:
         linux.append(linux_entry("sim", "sim"))
 
+    madsim = []
     if want("madsim"):
         if full:
-            linux.append(linux_entry(
-                "madsim",
-                "madsim",
-                madsim_seeds=200,
-                madsim_searches=1,
+            for index in range(1, 4):
+                shard = f"{index}/3"
+                madsim.append(madsim_entry(
+                    shard,
+                    madsim_seeds=200,
+                    madsim_searches="0",
+                    madsim_shard=shard,
+                ))
+            madsim.append(madsim_entry(
+                "searches",
+                madsim_seeds="",
+                madsim_searches="only",
             ))
         else:
-            linux.append(linux_entry(
-                "madsim",
-                "madsim",
-                madsim_seeds=20,
-                madsim_searches=0,
-            ))
+            for index in range(1, 3):
+                shard = f"{index}/2"
+                madsim.append(madsim_entry(
+                    shard,
+                    madsim_seeds=20,
+                    madsim_searches="0",
+                    madsim_shard=shard,
+                ))
 
     if want("shuttle"):
         linux.append(linux_entry("shuttle", "shuttle"))
@@ -315,10 +357,13 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             "cache_key": "macos-compile",
         })
 
+    run_firecracker_lock = want("firecracker_lock")
+    run_deny = want("deny")
     run_proto_compat = (
         event == "push"
         or (event == "pull_request" and matches_any(files, "proto_compat"))
     )
+    run_ops_examples = want("ops_examples")
     run_firecracker_series = (
         event in WHOLE_TREE_EVENTS
         or firecracker_moved
@@ -327,14 +372,16 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
 
     return {
         "linux": linux,
+        "madsim": madsim,
         "macos": macos,
         "run_object_stores": full,
         "run_soak": want("soak"),
         "run_musl_release": full,
-        "run_firecracker_lock": want("firecracker_lock"),
-        "run_deny": want("deny"),
+        "has_checks": run_firecracker_lock or run_deny or run_proto_compat or run_ops_examples,
+        "run_firecracker_lock": run_firecracker_lock,
+        "run_deny": run_deny,
         "run_proto_compat": run_proto_compat,
-        "run_ops_examples": want("ops_examples"),
+        "run_ops_examples": run_ops_examples,
         "run_firecracker_series": run_firecracker_series,
     }
 
@@ -364,7 +411,7 @@ def main(argv=None):
     # shares unit/workspace's parts but builds only one target.
     linux, heavy = [], []
     for entry in result["linux"]:
-        if entry["name"] in {"unit", "workspace", "clippy", "madsim"}:
+        if entry["name"] in {"unit", "workspace", "clippy"}:
             heavy.append(entry)
         else:
             linux.append(entry)
@@ -373,11 +420,14 @@ def main(argv=None):
         "has_linux": "true" if linux else "false",
         "linux_heavy": json.dumps(heavy, separators=(",", ":")),
         "has_linux_heavy": "true" if heavy else "false",
+        "madsim": json.dumps(result["madsim"], separators=(",", ":")),
+        "has_madsim": "true" if result["madsim"] else "false",
         "macos": json.dumps(result["macos"], separators=(",", ":")),
         "has_macos": "true" if result["macos"] else "false",
         "run_object_stores": "true" if result["run_object_stores"] else "false",
         "run_soak": "true" if result["run_soak"] else "false",
         "run_musl_release": "true" if result["run_musl_release"] else "false",
+        "has_checks": "true" if result["has_checks"] else "false",
         "run_firecracker_lock": "true" if result["run_firecracker_lock"] else "false",
         "run_deny": "true" if result["run_deny"] else "false",
         "run_proto_compat": "true" if result["run_proto_compat"] else "false",

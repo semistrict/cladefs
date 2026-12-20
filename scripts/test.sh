@@ -151,7 +151,7 @@ if part workspace; then
     if [[ -n ${CLADEFS_WORKSPACE_TARGETS:-} ]]; then
         read -ra workspace_targets <<< "$CLADEFS_WORKSPACE_TARGETS"
     fi
-    (cd "$root" && bazel test --keep_going --test_tag_filters=-madsim,-shuttle,-loom,-sim,-hvf -- "${workspace_targets[@]}")
+    (cd "$root" && bazel test --keep_going --build_tests_only --test_tag_filters=-madsim,-shuttle,-loom,-sim,-hvf -- "${workspace_targets[@]}")
 fi
 if part unit; then
     source "$root/scripts/lib/bazel-test.sh"
@@ -161,7 +161,7 @@ if part unit; then
         read -ra unit_targets <<< "$CLADEFS_UNIT_TARGETS"
     fi
     tag_filters="-madsim,-shuttle,-loom,-sim,-slow,-hvf"
-    unit_bazel_args=(--test_env=CLADEFS_UNIT_PROFILE=1)
+    unit_bazel_args=(--build_tests_only --test_env=CLADEFS_UNIT_PROFILE=1)
     if [[ ${CLADEFS_SKIP_FUSE:-0} == 1 ]]; then
         tag_filters+=",-fuse"
         unit_bazel_args+=(--test_env=CLADEFS_SKIP_FUSE=1)
@@ -172,7 +172,7 @@ if part unit; then
         if [[ ${HOTBED_CI:-} == true ]]; then
             # Keep rustc and linking out of the per-case deadline, including
             # on cold workers. Build only the tests this job will run.
-            bazel build --keep_going --build_tests_only "${unit_bazel_args[@]}" "${selection[@]}"
+            bazel build --keep_going "${unit_bazel_args[@]}" "${selection[@]}"
             unit_bazel_args+=(--config=hotbed-unit)
         fi
         bazel test --keep_going "${unit_bazel_args[@]}" "${selection[@]}"
@@ -185,6 +185,11 @@ if part sim; then
 fi
 # Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog on stable rustc).
 if part fuzz; then
+    fuzz_part=${CLADEFS_FUZZ_PART:-all}
+    case "$fuzz_part" in
+        all|workspace|madsim) ;;
+        *) echo "scripts/test.sh: unknown CLADEFS_FUZZ_PART=$fuzz_part (expected all, workspace, or madsim)" >&2; exit 2 ;;
+    esac
     source "$root/scripts/lib/bazel-test.sh"
     bazel_check_test_args "scripts/test.sh (fuzz)" "$@"
     fuzz_env_args=()
@@ -195,10 +200,14 @@ if part fuzz; then
     done
     (
         cd "$root"
-        bazel test --keep_going --config=fuzz \
-            ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:fuzz_tests
-        bazel test --keep_going --config=madsim-fuzz \
-            ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:madsim_fuzz_tests
+        if [[ $fuzz_part == all || $fuzz_part == workspace ]]; then
+            bazel test --keep_going --config=fuzz \
+                ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:fuzz_tests
+        fi
+        if [[ $fuzz_part == all || $fuzz_part == madsim ]]; then
+            bazel test --keep_going --config=madsim-fuzz \
+                ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:madsim_fuzz_tests
+        fi
     )
 fi
 # The Cloudflare Worker collector (workers/cladefs-gc, board 14524): gc_wasm built for wasm32 via
@@ -228,9 +237,12 @@ if part madsim; then
     # once (skipped when CLADEFS_MADSIM_SEARCHES=0, e.g. on PRs), its failure held to the same list
     # (board 16476). On macOS as on Linux.
     madsim_flags=()
-    if [[ ${CLADEFS_MADSIM_SEARCHES:-1} == 0 ]]; then
-        madsim_flags+=(--no-searches)
-    fi
+    case "${CLADEFS_MADSIM_SEARCHES:-1}" in
+        0) madsim_flags+=(--no-searches) ;;
+        1) ;;
+        only) madsim_flags+=(--searches-only) ;;
+        *) echo "scripts/test.sh: unknown CLADEFS_MADSIM_SEARCHES=${CLADEFS_MADSIM_SEARCHES} (expected 0, 1, or only)" >&2; exit 2 ;;
+    esac
     if [[ -n ${CLADEFS_MADSIM_SHARD:-} ]]; then
         madsim_flags+=(--shard "$CLADEFS_MADSIM_SHARD")
     fi

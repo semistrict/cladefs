@@ -7,24 +7,31 @@
 # push to main (sandboxes.yml), the nightly's guest suites (nightly.yml); elsewhere on a Linux host
 # with KVM (scripts/test-e2e.sh).
 #
-# Pull requests run a fast, path-filtered matrix (scripts/ci-matrix.py) designed for low queue
-# pressure and <5m wall-clock:
+# Pull requests and main runs use a balanced, path-filtered matrix (scripts/ci-matrix.py) so every
+# job finishes in roughly the same window (~12-15m) without waiting on one long pole:
 # - `changes` computes the matrix and checks the source inventory and commit history in a single checkout.
-# - Heavy auxiliary jobs (`firecracker-lock`, `deny`, `formats` proto compat, `ops-examples`,
-#   `firecracker-series`) are path-gated via `changes` outputs and never block `test` on the
-#   critical path.
-# - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded), one unified Bazel
-#   `clippy` job (rustfmt + core + shuttle/loom + strict libmachine + madsim), one Bazel `madsim`
-#   job (regression seeds + 20 fresh + `cold_base`, no rule searches), `fuzz`, `shuttle`, and fast
-#   `scripts` (only unkernel, no rustup, no redundant firecracker-lock, Coccinelle only when
-#   guest/cocci changed), plus path-filtered `guest`/`go`/`firecracker`/`worker`. macOS is skipped
-#   on PRs.
-# - Heavy/post-merge checks (full workspace, soak, musl-release, frozen sim, object-stores,
-#   full macos workspace/guest, full 200-seed madsim + rule searches) run on full runs: push to
-#   main, workflow_dispatch and nightly (`schedule`), which run every job here but `formats`'
-#   proto compat, a push's alone (it compares its commits); the soak also on PRs touching what it
-#   checks (`soak` in ci-matrix.py, board 17466); macos (madsim/shuttle) and 2,000-seed madsim
-#   soak run in nightly.yml; 30m soak runs in hunt.yml.
+# - Tiny non-Bazel auxiliary checks (`firecracker-lock`, `deny`, `ops-examples`, `formats` proto
+#   compat) are folded into one path-gated `checks` job (sharing one runner startup, submodule
+#   checkout, and Firecracker rustup install), while `firecracker-series` stays its own path-gated
+#   job; neither blocks `test` on the critical path.
+# - `madsim` reuses nightly.yml's build-once + prebuilt shard pattern (`madsim-build` builds the
+#   five madsim test binaries once and uploads `madsim-binaries`; `madsim` downloads them without
+#   Bazel): 3 seed shards (200 fresh + regression seeds + `cold_base`) + 1 `searches` shard on full
+#   runs, and 2 seed shards (regression seeds + 20 fresh + `cold_base`, no rule searches) on PRs.
+# - `fuzz` splits `--config=fuzz` (`//:fuzz_tests`) and `--config=madsim-fuzz`
+#   (`//:madsim_fuzz_tests`) into parallel `fuzz` and `fuzz-madsim` jobs with separate disk caches.
+# - Rust PRs run a dedicated RPC latency job, one warm `unit` job (remaining tests, FUSE excluded,
+#   `--build_tests_only`, sharing `workspace`'s disk cache), one unified Bazel `clippy` job
+#   (rustfmt + core + shuttle/loom + strict libmachine + madsim), `madsim-build` -> 2 `madsim`
+#   shards, `fuzz` + `fuzz-madsim`, `shuttle`, and fast `scripts` (only unkernel, no rustup, no
+#   redundant firecracker-lock, Coccinelle only when guest/cocci changed), plus path-filtered
+#   `guest`/`go`/`firecracker`/`worker`. macOS is skipped on PRs.
+# - Heavy/post-merge checks (full workspace with `--build_tests_only`, soak, musl-release, frozen
+#   sim, object-stores, full macos workspace/guest, full 200-seed sharded madsim + rule searches)
+#   run on full runs: push to main, workflow_dispatch and nightly (`schedule`), which run every job
+#   here but `formats`' proto compat, a push's alone (it compares its commits); the soak also on PRs
+#   touching what it checks (`soak` in ci-matrix.py, board 17466); macos (madsim/shuttle) and
+#   2,000-seed madsim soak run in nightly.yml; 30m soak runs in hunt.yml.
 name: CI
 
 # Nightly, every check a pull request's and a push's run, in full, on main as it is (the user,
@@ -71,11 +78,14 @@ jobs:
       has_linux: ${{ steps.matrix.outputs.has_linux }}
       linux_heavy: ${{ steps.matrix.outputs.linux_heavy }}
       has_linux_heavy: ${{ steps.matrix.outputs.has_linux_heavy }}
+      madsim: ${{ steps.matrix.outputs.madsim }}
+      has_madsim: ${{ steps.matrix.outputs.has_madsim }}
       macos: ${{ steps.matrix.outputs.macos }}
       has_macos: ${{ steps.matrix.outputs.has_macos }}
       run_object_stores: ${{ steps.matrix.outputs.run_object_stores }}
       run_soak: ${{ steps.matrix.outputs.run_soak }}
       run_musl_release: ${{ steps.matrix.outputs.run_musl_release }}
+      has_checks: ${{ steps.matrix.outputs.has_checks }}
       run_firecracker_lock: ${{ steps.matrix.outputs.run_firecracker_lock }}
       run_deny: ${{ steps.matrix.outputs.run_deny }}
       run_proto_compat: ${{ steps.matrix.outputs.run_proto_compat }}
@@ -145,22 +155,84 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/firecracker-forward.sh "$BEFORE" "$GITHUB_SHA"
 
-  # board 10216: fast check that vendor/firecracker.lock matches Cargo resolution whenever Cargo
-  # manifests, locks, or vendor/firecracker change (runs in parallel with test so it never stalls
-  # unrelated PR suites).
-  firecracker-lock:
+  # Fast non-Bazel auxiliary checks folded onto one runner so main pushes and Cargo/proto PRs avoid
+  # spinning up four separate 0-2m runners, sharing a single submodule checkout and Firecracker
+  # rustup install:
+  # - ops-examples (board 8609): reference alerting rules via promtool (scripts/check-alerts.sh).
+  # - firecracker-lock (board 10216): vendor/firecracker.lock matches Cargo resolution.
+  # - deny (board 8605): licences, bans and sources of every lock (advisories run in nightly.yml).
+  # - formats (doc-28, board 10056): control/mount/peer/machined proto APIs only grow (go/compat.sh).
+  checks:
     needs: [changes]
-    if: needs.changes.outputs.run_firecracker_lock == 'true'
+    if: needs.changes.outputs.has_checks == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
+    env:
+      BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+      AFTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: true
-      - name: Rust, as vendor/firecracker/rust-toolchain.toml pins it
-        run: (cd vendor/firecracker && rustup toolchain install)
+          fetch-depth: ${{ needs.changes.outputs.run_proto_compat == 'true' && 0 || 1 }}
+          submodules: ${{ needs.changes.outputs.run_firecracker_lock == 'true' || needs.changes.outputs.run_deny == 'true' }}
+      - name: The alerting rules, by promtool
+        if: needs.changes.outputs.run_ops_examples == 'true'
+        run: scripts/check-alerts.sh
+      # Each audited workspace's Rust, as its rust-toolchain.toml pins it, as its builds have it.
+      - name: Rust, as each workspace's rust-toolchain.toml pins it
+        if: needs.changes.outputs.run_firecracker_lock == 'true' || needs.changes.outputs.run_deny == 'true'
+        env:
+          RUN_DENY: ${{ needs.changes.outputs.run_deny }}
+        run: |
+          if [[ $RUN_DENY == true ]]; then
+            rustup toolchain install
+          fi
+          (cd vendor/firecracker && rustup toolchain install)
       - name: vendor/firecracker.lock matches Cargo resolution
+        if: needs.changes.outputs.run_firecracker_lock == 'true'
         run: scripts/firecracker-cargo.sh --check
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        if: needs.changes.outputs.run_deny == 'true'
+        with:
+          tool: cargo-deny@0.22.0
+      - name: Licences, bans and sources of every lock
+        if: needs.changes.outputs.run_deny == 'true'
+        run: scripts/audit.sh policy
+      # A new branch's push has no before: what it brings beyond main.
+      - name: What the push brings
+        if: needs.changes.outputs.run_proto_compat == 'true'
+        run: |
+          if [[ $BEFORE == 0000000000000000000000000000000000000000 ]]; then
+            echo "BEFORE=$(git merge-base origin/main "$AFTER")" >> "$GITHUB_ENV"
+          fi
+      # buf's, which go/buf.sh runs in Go. Cache Go modules explicitly via actions/cache so both
+      # GitHub Actions and Hotbed CI hit the cache without @actions/cache service warnings.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: needs.changes.outputs.run_proto_compat == 'true'
+        with:
+          go-version: stable
+          cache: false
+      - name: Cache Go modules and build cache
+        if: needs.changes.outputs.run_proto_compat == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/cladefs-go/mod
+            ~/.cache/cladefs-go/build
+          key: go-buf-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/buf.sh', 'go/go.sum') }}
+          restore-keys: |
+            go-buf-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Configure Go cache paths
+        if: needs.changes.outputs.run_proto_compat == 'true'
+        run: |
+          mkdir -p "$HOME/.cache/cladefs-go/mod" "$HOME/.cache/cladefs-go/build"
+          echo "GOMODCACHE=$HOME/.cache/cladefs-go/mod" >> "$GITHUB_ENV"
+          echo "GOCACHE=$HOME/.cache/cladefs-go/build" >> "$GITHUB_ENV"
+      # The control and mount APIs only grow: a VM manager is upgraded apart from its daemons
+      # (go/compat.sh, board 10056).
+      - name: The daemon's APIs break no caller of the last build's
+        if: needs.changes.outputs.run_proto_compat == 'true'
+        run: go/compat.sh "$BEFORE"
 
   test:
     name: test (${{ matrix.name }})
@@ -178,6 +250,7 @@ jobs:
       CLADEFS_WORKSPACE_TARGETS: ${{ matrix.workspace_targets }}
       CLADEFS_SKIP_FUSE: ${{ matrix.skip_fuse && '1' || '0' }}
       CLADEFS_GUEST_SUDO: ${{ matrix.parts == 'guest' && '1' || '0' }}
+      CLADEFS_FUZZ_PART: ${{ matrix.fuzz_part }}
       CLADEFS_FUZZ_SECS: ${{ matrix.fuzz_secs }}
       CLADEFS_SKIP_COCCI: ${{ matrix.skip_cocci && '1' || '0' }}
       CLADEFS_SKIP_FIRECRACKER_LOCK: ${{ matrix.skip_firecracker_lock && '1' || '0' }}
@@ -253,9 +326,6 @@ jobs:
       CLADEFS_UNIT_TARGETS: ${{ matrix.unit_targets }}
       CLADEFS_WORKSPACE_TARGETS: ${{ matrix.workspace_targets }}
       CLADEFS_SKIP_FUSE: ${{ matrix.skip_fuse && '1' || '0' }}
-      CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
-      CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
-      CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The root disk's room, which older runner images took as much as 102 of 145 GB of: the
@@ -297,6 +367,63 @@ jobs:
         env:
           EXTRA_ARGS: ${{ matrix.extra_args }}
         run: scripts/ci-linux-test.sh
+
+  # Build the simulated crates' madsim binaries once for all madsim shards, reusing nightly.yml's
+  # CLADEFS_MADSIM_BUILD_ONLY / CLADEFS_MADSIM_PREBUILT pattern (board 17468) so shards never
+  # duplicate ~13-16m of opt-level=3 madsim compilation.
+  madsim-build:
+    needs: [changes]
+    if: needs.changes.outputs.has_madsim == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      HOTBED_VM_MEMORY: 8G
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Bazel
+        uses: ./.github/actions/bazel
+        with:
+          cache-key: madsim
+      - name: Build the madsim binaries
+        run: |
+          CLADEFS_MADSIM_BUILD_ONLY="$HOME/madsim" CLADEFS_TEST_PARTS=madsim scripts/test.sh
+          tar -C ~/madsim -cf ~/madsim.tar .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: madsim-binaries
+          path: ~/madsim.tar
+          retention-days: 1
+
+  # Sharded deterministic full-stack simulation over the prebuilt madsim binaries:
+  # - Full runs (push to main, workflow_dispatch, nightly): 3 seed shards (200 fresh + regression
+  #   seeds + cold_base) plus a dedicated rule-searches shard.
+  # - PR runs: 2 seed shards (regression seeds + 20 fresh + cold_base, no rule searches).
+  madsim:
+    name: madsim (${{ matrix.name }})
+    needs: [changes, madsim-build]
+    if: needs.changes.outputs.has_madsim == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.changes.outputs.madsim) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: madsim-binaries
+      - name: Unpack the madsim binaries
+        run: |
+          mkdir -p ~/madsim
+          tar -C ~/madsim -xf madsim.tar
+          rm madsim.tar
+      - name: scripts/test.sh
+        env:
+          CLADEFS_MADSIM_SEEDS: ${{ matrix.madsim_seeds }}
+          CLADEFS_MADSIM_SEARCHES: ${{ matrix.madsim_searches }}
+          CLADEFS_MADSIM_SHARD: ${{ matrix.madsim_shard }}
+        run: CLADEFS_MADSIM_PREBUILT="$HOME/madsim" CLADEFS_TEST_PARTS=madsim scripts/test.sh --no-fail-fast
 
   # Pending cost approval (board 17473), leave --macos-compile off the PR
   # matrix command. When enabled, reuse this job on GitHub (excluded on Hotbed).
@@ -412,88 +539,6 @@ jobs:
           bazel_run_filtered_tests --config=sim --ignored-only --nocapture \
             '^tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound$' \
             //crates/cladefsd:cladefsd_test_bin
-
-  # board 8605: the dependencies' licences, bans and sources, as deny.toml allows them, of every lock
-  # (scripts/audit.sh policy), gated on Cargo/lock/deny changes on PRs and always on full runs.
-  # Advisories run in nightly.yml so one published overnight fails no unrelated push.
-  deny:
-    needs: [changes]
-    if: needs.changes.outputs.run_deny == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      # With vendor/firecracker, whose lock is audited too, and a path dependency of the workspace's.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-      # Each audited workspace's Rust, as its rust-toolchain.toml pins it, as its builds have it.
-      - name: Rust, as each workspace's rust-toolchain.toml pins it
-        run: |
-          rustup toolchain install
-          (cd vendor/firecracker && rustup toolchain install)
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: cargo-deny@0.22.0
-      - name: Licences, bans and sources of every lock
-        run: scripts/audit.sh policy
-
-  # board 8609: the reference alerting rules (docs/examples/cladefsd-alerts.yml) load in Prometheus,
-  # and fire as their tests say, by promtool (scripts/check-alerts.sh).
-  ops-examples:
-    needs: [changes]
-    if: needs.changes.outputs.run_ops_examples == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: The alerting rules, by promtool
-        run: scripts/check-alerts.sh
-
-  # Frozen proto APIs (doc-28, board 10056): the control, mount, peer, and machined APIs only grow.
-  # `scripts/format-freeze.py` runs unconditionally inside `changes`; this job runs `go/compat.sh`
-  # whenever .proto/buf inputs change on PRs and on every push to main.
-  formats:
-    needs: [changes]
-    if: needs.changes.outputs.run_proto_compat == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      BEFORE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-      AFTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      # A new branch's push has no before: what it brings beyond main.
-      - name: What the push brings
-        run: |
-          if [[ $BEFORE == 0000000000000000000000000000000000000000 ]]; then
-            echo "BEFORE=$(git merge-base origin/main "$AFTER")" >> "$GITHUB_ENV"
-          fi
-      # buf's, which go/buf.sh runs in Go. Cache Go modules explicitly via actions/cache so both
-      # GitHub Actions and Hotbed CI hit the cache without @actions/cache service warnings.
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-          cache: false
-      - name: Cache Go modules and build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cache/cladefs-go/mod
-            ~/.cache/cladefs-go/build
-          key: go-buf-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/buf.sh', 'go/go.sum') }}
-          restore-keys: |
-            go-buf-v1-${{ runner.os }}-${{ runner.arch }}-
-      - name: Configure Go cache paths
-        run: |
-          mkdir -p "$HOME/.cache/cladefs-go/mod" "$HOME/.cache/cladefs-go/build"
-          echo "GOMODCACHE=$HOME/.cache/cladefs-go/mod" >> "$GITHUB_ENV"
-          echo "GOCACHE=$HOME/.cache/cladefs-go/build" >> "$GITHUB_ENV"
-      # The control and mount APIs only grow: a VM manager is upgraded apart from its daemons
-      # (go/compat.sh, board 10056).
-      - name: The daemon's APIs break no caller of the last build's
-        run: go/compat.sh "$BEFORE"
 
   # The Firecracker series' tip builds both ways, as it promises those who take it onto forks of
   # their own (TASK-269): without its cladefs feature outside this checkout, with it as cladefs

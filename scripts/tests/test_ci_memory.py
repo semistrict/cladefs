@@ -18,8 +18,8 @@ class MatrixMemory(unittest.TestCase):
         text = CI.read_text()
         changes = workflow_job(text, "changes")
         for event, path, heavy in [
-            ("pull_request", "crates/cladefs/src/lib.rs", {"unit", "clippy", "madsim"}),
-            ("push", "", {"workspace", "clippy", "madsim"}),
+            ("pull_request", "crates/cladefs/src/lib.rs", {"unit", "clippy"}),
+            ("push", "", {"workspace", "clippy"}),
             ("pull_request", "guest/linux/config", set()),
             ("pull_request", "README.md", set()),
         ]:
@@ -40,6 +40,15 @@ class MatrixMemory(unittest.TestCase):
                 self.assertIn(f"include: ${{{{ fromJson(needs.changes.outputs.{key}) }}}}", body)
                 self.assertEqual(re.findall(r"^      HOTBED_VM_MEMORY: (.+)$", body, re.M),
                                  ["8G"] if key == "linux_heavy" else [])
+        # madsim builds once in an 8G runner; prebuilt madsim shards need no 8G compile budget.
+        self.assertEqual(
+            re.findall(r"^      HOTBED_VM_MEMORY: (.+)$", workflow_job(text, "madsim-build"), re.M),
+            ["8G"],
+        )
+        self.assertEqual(
+            re.findall(r"^      HOTBED_VM_MEMORY: (.+)$", workflow_job(text, "madsim"), re.M),
+            [],
+        )
 
 
 if __name__ == "__main__":
