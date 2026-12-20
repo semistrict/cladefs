@@ -316,7 +316,7 @@ impl VersionReader {
     pub fn retire(&self) {
         // Every open view shares the snapshot (and its pin status) but has its own DAX halt state.
         self.snapshot.halt_pin_lost();
-        self.halt.halt(|| "version reader pin lost".to_owned());
+        self.halt.halt_with(Errno::ESTALE, || "version reader pin lost".to_owned());
     }
 
     pub(crate) fn source(&self) -> &local_cell::upload::VersionSource {
