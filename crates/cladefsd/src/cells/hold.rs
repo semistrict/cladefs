@@ -92,10 +92,6 @@ pub(crate) async fn hold_cell_alone_within(
     Ok(hold)
 }
 
-pub(super) async fn hold_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<AloneHold, Errno> {
-    hold_alone_within(daemon, path, CLOSING_WAIT).await
-}
-
 /// Holds `path` exclusively for a control operation (`DeleteCell`, `DropCell`, `PlaceCell`,
 /// `MakePublic`), waiting up to `wait` for a going connection's close or another daemon operation
 /// to finish (and for any lingering `Open::Closing` directory claim to release) while still
@@ -218,11 +214,6 @@ impl Here {
         Self { daemon: Arc::clone(daemon), held: Some(Arc::new(HeldCell::new(open_cell, hold))) }
     }
 
-    /// cladefs: `kept`, a cell kept open for forks ([`keep`]).
-    pub(super) fn kept(daemon: &Arc<Daemon>, kept: Arc<HeldCell>) -> Self {
-        Self { daemon: Arc::clone(daemon), held: Some(kept) }
-    }
-
     pub(super) fn held(&self) -> &Arc<HeldCell> {
         self.held.as_ref().expect("an open cell")
     }
@@ -307,6 +298,7 @@ impl Here {
 /// kept cell's opening, attaching and closing, a second or more with object storage a region away,
 /// is paid once for them, rather than by each in turn, the last of them waiting for all those
 /// before it.
+#[cfg(not(madsim))]
 pub(super) const LINGER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Identifies when a parked [`Kept`] `OpenCell` (freshly taken by `CreateCell(cell != 0)` or
@@ -388,6 +380,7 @@ pub(super) fn kept(daemon: &Daemon, key: &Path) -> Option<Arc<HeldCell>> {
 }
 
 /// Last use of this particular open cell at the path.
+#[cfg(not(madsim))]
 pub(super) fn forked(
     daemon: &Daemon,
     key: &Path,
@@ -395,11 +388,6 @@ pub(super) fn forked(
 ) -> Option<std::time::Instant> {
     let is_open = |kept: &mut Kept| std::ptr::eq(Arc::as_ptr(&kept.held), open.as_ptr());
     daemon.table.kept(key, |kept| is_open(kept).then_some(kept.forked)).flatten()
-}
-
-/// Park a live cell for subsequent forks.
-pub(super) fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell) -> Arc<HeldCell> {
-    keep_inner(daemon, hold, open_cell, None, false, None)
 }
 
 #[cfg(not(madsim))]
@@ -454,6 +442,7 @@ pub(super) fn keep_draining(
     }
 }
 
+#[cfg(not(madsim))]
 pub(super) fn keep_inner(
     daemon: &Arc<Daemon>,
     hold: &Hold,
@@ -625,6 +614,7 @@ pub(crate) async fn close_all_kept(daemon: &Arc<Daemon>) {
 /// cladefs: closes `kept`, kept open at `key`, once none has forked it for [`LINGER`], under the
 /// daemon's hold of its path, so that no fork opens it anew as it closes; unless something closed
 /// it before, as a connection's opening it does, which this then leaves to it.
+#[cfg(not(madsim))]
 pub(super) async fn let_go_when_idle(daemon: Weak<Daemon>, key: PathBuf, kept: Weak<HeldCell>) {
     loop {
         let Some(daemon) = daemon.upgrade() else { return };
@@ -645,17 +635,8 @@ pub(super) async fn let_go_when_idle(daemon: Weak<Daemon>, key: PathBuf, kept: W
     }
 }
 
-/// Close only the handle whose fork failed.
-pub(super) async fn let_go_failed(daemon: &Daemon, key: &Path, kept: Weak<HeldCell>) {
-    if forked(daemon, key, &kept).is_none() {
-        return;
-    }
-    let Ok(hold) = hold_to_fork(daemon, key).await else { return };
-    let _cleanup = daemon.cleanup_work.track();
-    close_kept(daemon, take_matching(&hold, &kept, |_| true)).await;
-}
-
 /// Match the handle and test idleness under the table lock.
+#[cfg(not(madsim))]
 pub(super) fn take_matching(
     hold: &Hold,
     open: &Weak<HeldCell>,
