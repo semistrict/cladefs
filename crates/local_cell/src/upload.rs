@@ -3259,7 +3259,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 Err(err) => {
                     let pin_lost = hold.is_lost();
                     let denied = matches!(err, Failure::Bucket(bucket_cell::Error::Kms(_)));
-                    if pin_lost && !denied {
+                    if pin_lost && !denied && attempt + 1 < MAX_PIN_RETRIES {
                         drop(hold);
                         let old = self
                             .version_hold

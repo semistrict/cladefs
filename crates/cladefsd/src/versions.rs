@@ -87,8 +87,9 @@ impl Versions {
     }
 
     /// Runs a one-shot operation against a live [`VersionReader`], transparently reopening with a
-    /// fresh [`ReaderPin`] if a shared/cached reader halts (`ESTALE`) before the operation runs
-    /// (board 19209).
+    /// fresh [`ReaderPin`] if a shared/cached reader halts (`ESTALE`) before mutating state
+    /// (board 19209). Retries only on `ESTALE` (never `EIO`) so fork operations that fail after
+    /// writing to the bucket are not re-executed with side effects.
     pub(super) async fn with_live<T, F, Fut>(
         &self,
         daemon: &Arc<Daemon>,
@@ -106,7 +107,7 @@ impl Versions {
             match op(reader).await {
                 Ok(val) => return Ok(val),
                 Err(err)
-                    if matches!(err.errno, Errno::ESTALE | Errno::EIO)
+                    if err.errno == Errno::ESTALE
                         && check.halted() == Some(Errno::ESTALE)
                         && attempt + 1 < MAX_OPEN_RETRIES =>
                 {
@@ -221,6 +222,7 @@ impl Versions {
                     // pin and succeeds (board 19209).
                     if err.errno() != Some(Errno::EACCES)
                         && (err.errno() == Some(Errno::ESTALE) || pin_lost)
+                        && attempt + 1 < MAX_OPEN_RETRIES
                     {
                         continue;
                     }
