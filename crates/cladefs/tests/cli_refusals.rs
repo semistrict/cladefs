@@ -102,44 +102,47 @@ fn cladefs_gofer_keeps_handed_binary_fds() {
     let file = std::fs::File::open(guest).unwrap();
     let fd = file.as_raw_fd();
     let fd_path = format!("/proc/self/fd/{fd}");
-    let listen = dir.join("gofer.sock");
     let vm_sock = dir.join("vm.sock");
 
-    // Passing `--kernel` as `/proc/self/fd/N` (as an unprivileged launcher does when handing open
-    // binaries over ExtraFiles) must survive `close_inherited`: the gofer must execute the handed
-    // ELF binary (`cladefs-guest`, which rejects `--mem` with its usage line) rather than
-    // reporting the descriptor missing.
-    let mut cmd = Command::new(gofer);
-    cmd.args([
-        "--vm-socket",
-        vm_sock.to_str().unwrap(),
-        "--cell",
-        "0/1",
-        "--kernel",
-        &fd_path,
-        "--listen",
-        listen.to_str().unwrap(),
-    ]);
-    // SAFETY: clears FD_CLOEXEC on `fd` in the forked child before exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if fcntl(fd, F_SETFD, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    // Passing `--kernel` as `/proc/self/fd/N` or `/dev/fd/N` (as an unprivileged launcher does
+    // when handing open binaries over ExtraFiles) must survive `close_inherited`: the gofer must
+    // execute the handed ELF binary (`cladefs-guest`, which rejects `--mem` with its usage line)
+    // rather than reporting the descriptor missing.
+    for (i, prefix) in ["/proc/self/fd", "/dev/fd"].into_iter().enumerate() {
+        let fd_path = format!("{prefix}/{fd}");
+        let listen = dir.join(format!("gofer-{i}.sock"));
+        let mut cmd = Command::new(gofer);
+        cmd.args([
+            "--vm-socket",
+            vm_sock.to_str().unwrap(),
+            "--cell",
+            "0/1",
+            "--kernel",
+            &fd_path,
+            "--listen",
+            listen.to_str().unwrap(),
+        ]);
+        // SAFETY: clears FD_CLOEXEC on `fd` in the forked child before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if fcntl(fd, F_SETFD, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{prefix}: {stderr}");
+        assert!(
+            !stderr.contains("binary not found") && !stderr.contains("No such file or directory"),
+            "{prefix}: gofer closed handed binary fd before spawning it: {stderr}"
+        );
+        assert!(
+            stderr.contains("usage: cladefs-guest"),
+            "{prefix}: expected handed ELF binary to execute, got: {stderr}"
+        );
     }
-    let output = cmd.output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        !stderr.contains("binary not found") && !stderr.contains("No such file or directory"),
-        "gofer closed handed binary fd before spawning it: {stderr}"
-    );
-    assert!(
-        stderr.contains("usage: cladefs-guest"),
-        "expected handed ELF binary to execute, got: {stderr}"
-    );
 
     // `--io-fd` cannot collide with a `/proc/self/fd/N` binary argument.
     let fd_str = fd.to_string();

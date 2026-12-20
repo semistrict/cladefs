@@ -135,7 +135,8 @@ fn main() {
     // explicitly handed for `--kernel` via `/proc/self/fd/N` or `/dev/fd/N` (board 17799). That
     // binary descriptor is closed right after spawning the helper, before confining the gofer.
     let mut handed: Vec<i32> = io_fd.into_iter().collect();
-    let kernel_fd = kernel.as_deref().and_then(inherited_path_fd);
+    let kernel_fd =
+        if root.is_some() { None } else { kernel.as_deref().and_then(inherited_path_fd) };
     if let Some(fd) = kernel_fd {
         if Some(fd) == io_fd {
             usage(&format!(
