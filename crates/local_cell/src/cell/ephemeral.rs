@@ -477,8 +477,8 @@ impl LocalCheckpoint {
         dir: &D,
         encrypting: impl bucket_cell::layout::KeyArg,
     ) -> Result<u64, Error> {
-        let bucket_format = super::bucket_layout_format(dir.host(), None);
-        let dir_format = crate::layout::format_for_dir(dir);
+        let bucket_format = super::bucket_layout_format(dir.host(), None)?;
+        let dir_format = crate::layout::format_for_dir(dir)?;
         let encoded = self.try_encode_as(encrypting, bucket_format, dir_format)?;
         let len = encoded.len() as u64;
         dir.replace(LOCAL_CHECKPOINT, &encoded)
@@ -1384,12 +1384,20 @@ impl<D: Dir> LocalCell<D> {
         encrypting: impl bucket_cell::layout::KeyArg,
         extra: impl FnOnce(&mut crate::Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (None, true, None), |making| {
-            extra(making)?;
-            let dir = making.dir();
-            checkpoint.write(dir, encrypting)?;
-            StartFile::read(dir)?.0.write(dir, checkpoint.last_commit)
-        })
+        let unmade_marker = bucket.map(|_| crate::host::UNMADE_OWNED_MARKER);
+        Self::make_described(
+            dir,
+            description,
+            bucket,
+            kind,
+            (None, true, unmade_marker),
+            |making| {
+                extra(making)?;
+                let dir = making.dir();
+                checkpoint.write(dir, encrypting)?;
+                StartFile::read(dir)?.0.write(dir, checkpoint.last_commit)
+            },
+        )
     }
 
     /// cladefs: whether its cell is ephemeral (doc-25, TASK-698.2).

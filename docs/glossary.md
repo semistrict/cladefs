@@ -260,10 +260,10 @@ _Avoid_: replica, cache, sync
 Making a bucket never formatted the root of buckets of its own, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial format gates.
 
 **Format gate** / **Ratchet**:
-The monotonic `storage` number in a bucket's `metadata.json` (`formats::Gates`, `formats::Ratchet`, doc-28; its `formats` object before board 17383). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. A host configured with `[bucket] ratchet = "latest"` advances it to its build's latest at every boot instead. The retired `fxfs` field stays at 66 for compatibility.
+The monotonic `storage` number in a bucket's `metadata.json` (`formats::Gates`, `formats::Ratchet`, doc-28; its `formats` object before board 17383). Every build reads `OLDEST_STORAGE..=CURRENT_STORAGE` and writes only `CURRENT_STORAGE - 1` (`OLDEST_WRITABLE_STORAGE`) and `CURRENT_STORAGE`, refusing hard to write to any bucket ratcheted lower (board 18791). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. A host configured with `[bucket] ratchet = "latest"` advances it to its build's latest at every boot instead (ratcheting before checking the write floor). The retired `fxfs` field stays at 66 for compatibility.
 
 **Bucket metadata** (`metadata.json`):
-A bucket's JSON root object (`bucket_cell::metadata`, board 17383): its format gates and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump.
+A bucket's JSON root object (`bucket_cell::metadata`, board 17383): its format gates and `storage_versions`, every storage version it may hold objects of. Every build checks `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` when opening a bucket for cells (readers and writers alike) and refuses hard if any version is unreadable; `cladefsctl formats`, `cladefsctl buckets`, and `cladefsctl ratchet` keep working. Readers keep fields they don't know, so a field is added with no version bump.
 
 **Adding** (a bucket):
 Giving a bucket never formatted the next number, by a conditional write of the root bucket's registry, then copying the registry to every bucket (`cladefsctl add-bucket`).
@@ -292,7 +292,7 @@ _Avoid_: file set (retired 2026-11-21, board 5790), volume
 A read-only state of a bucket-backed cell, made by its writer with a local commit. Other hosts can fork it once it has been uploaded. Only the writer can make or drop versions.
 _Avoid_: checkpoint (recovery's)
 
-**Version reader** ([board 17046](docs/design/version-readers.md)):
+**Version reader** ([board 17046](design/version-readers.md)):
 An authorized handle to one named version (`VersionReader`, `cladefsd::versions`). Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open holds an expiring storage-v8 **reader pin** (`ReaderPin` + `PinKeeper`, `ENOTSUP` below storage v8) and rechecks the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The pin refreshes in the background within its local monotonic lease (`PIN_LIVE`), lasts through outstanding reads, mapping teardown and handoff to a provisional local fork's hold, deletes on last drop, and is reaped automatically by `cladefs-gc` after `PIN_STALE` (10 min) on crash or outage. Cached metadata alone grants no access and keeps no objects alive.
 _Avoid_: reader incarnation (retired: version readers now use expiring reader pins)
 
@@ -379,7 +379,7 @@ all cells attached to that WAL volume to recover from their uploaded state. The 
 must fence the old writer and volume first.
 
 **WAL volume**:
-A managed disk explicitly configured as durable (`local_cell::wal_volume::WalVolume`) carrying an exclusive `volume.lock` and persistent RFC 9562 UUIDv7 in `volume.sb` (auto-upgraded on startup from a legacy `<disk>/wal/wal.sb` superblock) whose **cell directories** hold un-uploaded `Fsync::Wal` commits until acknowledged in the bucket (boards 17271, 17308). Setting `[disk].shared_volume_dir` shares one WAL volume identity across disks. Legacy frozen `local wal` v1 (`local_cell::posix_wal`) is read-only for backward compatibility. See [WAL volumes](docs/operating.md#posix-wal).
+A managed disk explicitly configured as durable (`local_cell::wal_volume::WalVolume`) carrying an exclusive `volume.lock` and persistent RFC 9562 UUIDv7 in `volume.sb` (auto-upgraded on startup from a legacy `<disk>/wal/wal.sb` superblock) whose **cell directories** hold un-uploaded `Fsync::Wal` commits until acknowledged in the bucket (boards 17271, 17308). Setting `[disk].shared_volume_dir` shares one WAL volume identity across disks. Legacy frozen `local wal` v1 (`local_cell::posix_wal`) is read-only for backward compatibility. See [WAL volumes](operating.md#posix-wal).
 _Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), durable volume, local log (a cell directory's per-cell commit log)
 
 **Taking record**:
@@ -607,11 +607,11 @@ lets them answer, and checks that every path works again with no restart (`fault
 _Avoid_: window alone, which is a **DAX window**
 
 **Nightly**:
-In historical measurements, the test host's A/B of main against the night before. The current **nightly suite** selects guest cases tagged `nightly` in [the registry](guest/tests/test_cases/src/lib.rs).
+In historical measurements, the test host's A/B of main against the night before. The current **nightly suite** selects guest cases tagged `nightly` in [the registry](../guest/tests/test_cases/src/lib.rs).
 
 **Perf nightly**:
 The bench host's measurement of main's DAX paths each night, on CI's nightly build, compared with
-the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](profiles/NIGHTLY.md),
+the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](../profiles/NIGHTLY.md),
 `scripts/perf_nightly.py`, hotbed schedule `perf-nightly`). Its records are **nights** in R2, not
 the repository.
 _Avoid_: nightly alone
@@ -625,7 +625,7 @@ One of several records of one build measured back to back, from whose spread **g
 _Avoid_: round, which is an A/B's
 
 **Cells per host** (a cell a host holds):
-The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets. For current density cases, see [measurements](docs/testing.md#measurements).
+The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets. For current density cases, see [measurements](testing.md#measurements).
 
 **Hunt**:
 The nightly CI workflow hunting bugs with seeds and faults the push CI doesn't reach.
