@@ -418,7 +418,10 @@ impl<D: Dir> LocalCell<D> {
                                     let own = queued.own_locations(self.cell, self.paths);
                                     let segment =
                                         SegmentId { cell: self.cell.id, number: queued.number };
-                                    let at = (key.as_str(), !queued.restamped && !*reencoded);
+                                    let was_reencoded = reencoded.as_ref().is_some_and(|flag| {
+                                        flag.load(std::sync::atomic::Ordering::Acquire)
+                                    });
+                                    let at = (key.as_str(), !queued.restamped && !was_reencoded);
                                     leaving.extend(state.acknowledge(
                                         segment,
                                         at,

@@ -869,6 +869,14 @@ async fn sector_in_place_compressible_single_segment_repacks_compressed_on_uploa
         "compressible 256 KiB segment must upload compressed (< 64 KiB), got {} bytes",
         comp_obj.len()
     );
+    // Verify the re-encoded bucket object preserved and re-authenticated the restamped epoch-2
+    // footer from `closed.bytes()` (host2 took epoch 2 after host1's epoch-1 local framing).
+    let comp_raw_footer = extent_frame::footer(&comp_obj, &reopened.keys().of(cell.id)).unwrap();
+    let comp_footer = crate::segments::segment_footer(comp_raw_footer).unwrap().unwrap();
+    assert_eq!(
+        comp_footer.epoch, 2,
+        "re-encoded Encrypted segment must keep restamped epoch-2 footer, got {comp_footer:?}"
+    );
     assert_eq!(fetched(&world, &host2.memory, ext_comp, &comp_loc).await.unwrap(), comp_data);
 
     let noise_loc = location(&reopened, ext_noise);
