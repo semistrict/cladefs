@@ -25,7 +25,6 @@ pub fn default_upload_memory_for(host_memory: u64) -> u64 {
     (host_memory / 32).clamp(UPLOAD_BYTES, MAX_DEFAULT_UPLOAD_BYTES)
 }
 
-
 /// What a host gives its cells' uploaders: the runtime they run on, sized by the host, not by
 /// how many cells it serves, as each waits on object storage mostly, and does its disk work in
 /// `block_in_place`, which leaves the runtime's threads to the others (TASK-34); and the budget of
@@ -225,4 +224,3 @@ impl<T> Retried<T> {
         Ok(self.made.get_or_init(|| made))
     }
 }
-

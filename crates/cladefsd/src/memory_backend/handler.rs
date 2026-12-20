@@ -2131,6 +2131,7 @@ impl Vm {
             // until verification completes (review 857 #5008).
             if let Some(request) =
                 self.window_dispatch.pending_windows.pop_front().or_else(|| {
+                    // Empty or disconnected channel means no pending window request.
                     self.window_dispatch.windows.as_ref().and_then(|w| w.try_recv().ok())
                 })
             {

@@ -11,7 +11,6 @@ use super::*;
 /// die. Avoids re-reading recently written extents' owner blocks from the cell on every commit.
 pub(super) const MAX_CACHED_OWNERS: usize = 131_072;
 
-
 /// The owners of `blocks` blocks of `extent`, which follow them (`format`).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(super) async fn read_owners(
@@ -48,7 +47,6 @@ pub(super) async fn read_all_owners(
     }
     Ok(owners)
 }
-
 
 #[derive(Default)]
 pub(super) struct OwnerCache {
@@ -142,7 +140,6 @@ impl OwnerCache {
         Ok(())
     }
 }
-
 
 pub(super) const SURVIVOR_LOOKUP_BATCH: usize = 512;
 
@@ -243,7 +240,6 @@ pub(super) async fn read_rewrites(
     Ok(())
 }
 
-
 impl Pages {
     /// The extents the contents hold as of the last commit: every one its tree names, read whole,
     /// none of it kept.
@@ -259,7 +255,6 @@ impl Pages {
         .await?;
         Ok(extents)
     }
-
 
     pub(super) async fn compact_sparse(
         &mut self,
@@ -337,7 +332,6 @@ impl Pages {
         }
         Ok(forced)
     }
-
 
     pub(super) async fn scan_liveness(
         &mut self,
@@ -600,5 +594,4 @@ impl Pages {
         }
         Ok(())
     }
-
 }

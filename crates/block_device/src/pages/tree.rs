@@ -12,7 +12,6 @@ use super::*;
 /// 64 GiB memory cell.
 pub(crate) const MAX_CACHED_NODES: usize = 4096;
 
-
 /// Maximum pooled recycled node blocks kept on [`Tree`] to avoid per-flush heap alloc/free.
 pub(super) const MAX_NODE_POOL: usize = 128;
 
@@ -77,7 +76,6 @@ impl Node {
     }
 }
 
-
 /// A tree node's place: its level, and its index at that level.
 pub(super) type Place = (u32, u64);
 
@@ -95,7 +93,6 @@ pub(super) fn level_counts(chunks: u64, fanout: u64) -> Vec<u64> {
     }
     counts
 }
-
 
 /// A committed tree's shape and the nodes of it read: what lookups in it need. See the module
 /// docs.
@@ -184,7 +181,11 @@ impl Tree {
         }
     }
 
-    pub(super) fn decode(mut block: Box<[u8]>, (level, index): Place, count: usize) -> Result<Node, Error> {
+    pub(super) fn decode(
+        mut block: Box<[u8]>,
+        (level, index): Place,
+        count: usize,
+    ) -> Result<Node, Error> {
         let live = format::validate_node_block(&mut block, level, index, count)?;
         Ok(Node { block, live })
     }
@@ -542,10 +543,13 @@ impl Tree {
     }
 }
 
-
 /// Computes contiguous committed runs for `chunks` from a tree whose needed nodes are already
 /// loaded, overlaid by any committed delta-journal entries.
-pub(super) fn runs_from_tree(tree: &Tree, journal: &BTreeMap<u64, Ref>, chunks: Range<u64>) -> Extents {
+pub(super) fn runs_from_tree(
+    tree: &Tree,
+    journal: &BTreeMap<u64, Ref>,
+    chunks: Range<u64>,
+) -> Extents {
     let committed = tree.counts[0];
     let block_size = tree.block_size as u64;
     let contents = |index: u64| {
@@ -994,5 +998,4 @@ impl TreeSnapshot {
 
         Ok((self.into_loaded(), loaded_count))
     }
-
 }

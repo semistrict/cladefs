@@ -98,8 +98,9 @@ impl Control {
     ) -> Result<Response<ServeNfsResponse>, Status> {
         let ServeNfsRequest { tenant, cell, version, read_only, listen_addr } =
             request.into_inner();
-        let exported =
-            self.serve_export(tenant, cell, version, Protocol::Nfs4, read_only, listen_addr).await?;
+        let exported = self
+            .serve_export(tenant, cell, version, Protocol::Nfs4, read_only, listen_addr)
+            .await?;
         Ok(Response::new(ServeNfsResponse {
             address: exported.address,
             read_only: exported.read_only,

@@ -28,7 +28,8 @@ pub(super) const USERFAULTFD_IOC_NEW: u64 = ioc(IOC_NONE, 0x00, 0);
 pub(super) const UFFDIO_API: u64 = ioc(IOC_READ_WRITE, 0x3f, size_of::<UffdioApi>());
 pub(super) const UFFDIO_REGISTER: u64 = ioc(IOC_READ_WRITE, 0x00, size_of::<UffdioRegister>());
 pub(super) const UFFDIO_WAKE: u64 = ioc(IOC_READ, 0x02, size_of::<UffdioRange>());
-pub(super) const UFFDIO_WRITEPROTECT: u64 = ioc(IOC_READ_WRITE, 0x06, size_of::<UffdioWriteprotect>());
+pub(super) const UFFDIO_WRITEPROTECT: u64 =
+    ioc(IOC_READ_WRITE, 0x06, size_of::<UffdioWriteprotect>());
 
 #[repr(C)]
 pub(super) struct UffdioApi {
@@ -72,7 +73,6 @@ pub(super) struct UffdMsg {
 
 const _: () = assert!(size_of::<UffdMsg>() == 32);
 
-
 /// A new event file descriptor, which does not block reads.
 pub(super) fn event_fd() -> Result<File, Error> {
     // SAFETY: Creates an event file descriptor, which is owned below.
@@ -106,7 +106,6 @@ impl Wake for EventFdWaker {
         let _ = (&self.0).write(&1u64.to_ne_bytes());
     }
 }
-
 
 /// The device userfaultfds are made through, whose permissions grant handling faults taken in the
 /// kernel, where the system call needs the `vm.unprivileged_userfaultfd` sysctl or CAP_SYS_PTRACE
@@ -190,4 +189,3 @@ pub(super) fn ioctl<T>(uffd: &OwnedFd, request: u64, arg: &mut T) -> std::io::Re
     }
     Ok(())
 }
-

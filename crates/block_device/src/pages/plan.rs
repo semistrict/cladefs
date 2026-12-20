@@ -64,7 +64,6 @@ impl PlanScratch {
     }
 }
 
-
 pub(super) enum RewrittenEntry {
     JournalCache,
     Recent,
@@ -114,7 +113,6 @@ pub(super) struct Rebuilt {
     pub(super) nodes: Vec<(Place, Option<Node>)>,
     pub(super) top: Option<Ref>,
 }
-
 
 impl Pages {
     /// A plan writing no new extents that commits the current tree root as-is: used by
@@ -225,7 +223,6 @@ impl Pages {
         self.scratch = scratch;
         res
     }
-
 
     pub(super) fn written_chunks(
         &self,
@@ -352,7 +349,6 @@ impl Pages {
         self.tree.load_cancellable(device, scratch.parents.iter().copied(), cancel).await?;
         Ok(())
     }
-
 
     pub(super) async fn classify(
         &self,
@@ -811,7 +807,6 @@ impl Pages {
     }
 }
 
-
 impl TreeSnapshot {
     /// Resolves logical block ranges (`chunk_ranges`, in boot order) to their current backing
     /// `(ExtentId, byte_offset, byte_len)` runs without holding `BlockDevice::inner`, loading any
@@ -947,7 +942,6 @@ impl TreeSnapshot {
         Ok((resolved, self.into_loaded()))
     }
 }
-
 
 /// A commit of the contents, planned ([`Pages::plan`]).
 pub(crate) struct Plan {

@@ -42,7 +42,6 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-
 mod journal;
 mod owners;
 mod plan;
@@ -78,7 +77,6 @@ const TRANSFER_PIECE: usize = 1 << 20;
 /// rather than one a commit, each chunk once however often changed; and the most of what they
 /// wrote the device keeps meanwhile, to read from memory: 4 MiB at most (TASK-552).
 pub(crate) const REMAP_BATCH: u64 = 1024;
-
 
 /// Reads `len` bytes of `extent` at `offset`.
 async fn read_bytes(
@@ -125,7 +123,6 @@ async fn read_block_no_fill(
     out.copy_from_slice(buffer.as_slice());
     Ok(())
 }
-
 
 /// A block device's contents. See the module docs.
 pub(crate) struct Pages {
@@ -195,7 +192,6 @@ pub(crate) struct Pages {
     unverified_journal: BTreeSet<ExtentId>,
 }
 
-
 /// The region of the window the contents are mapped into.
 struct Region {
     base: usize,
@@ -241,7 +237,6 @@ fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
     }
     out
 }
-
 
 impl Pages {
     /// Contents of no bytes, never committed.
@@ -608,8 +603,6 @@ impl Pages {
         &self.dirty_buf
     }
 
-
-
     /// Sets the cached radix-tree node cap and immediately evicts excess nodes and pooled buffers
     /// (board 11677).
     pub fn set_max_nodes(&mut self, max_nodes: usize) {
@@ -620,7 +613,6 @@ impl Pages {
         self.tree.trim();
         self.tree.nodes.shrink_to(max_nodes);
     }
-
 
     /// Where chunk `index` is as of the last commit, as the contents read now, its node read: a
     /// hole once cut. Checks the delta-journal overlay before the committed radix tree.
@@ -1383,5 +1375,4 @@ impl Pages {
         self.size = size;
         Ok(())
     }
-
 }

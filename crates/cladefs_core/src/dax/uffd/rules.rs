@@ -186,7 +186,6 @@ pub fn guest_access_failed() {
     }
 }
 
-
 /// The rules of the order in which the second stage changes its memory, each of which its Shuttle
 /// tests show to be needed by turning it off (TASK-44.3).
 #[derive(Clone, Copy, Debug)]
@@ -271,11 +270,11 @@ pub(super) fn rules() -> Rules {
     *RULES.lock().unwrap()
 }
 
-
 /// cladefs: the second stages serving faults ([`UffdSecondStage::serve`]), which a vCPU whose
 /// access keeps failing tells of ([`describe_windows`]).
 // Outside the simulation: userfaultfd serves VMs, which no simulated host runs.
-pub(super) static SERVING: std::sync::Mutex<Vec<Weak<UffdSecondStage>>> = std::sync::Mutex::new(Vec::new());
+pub(super) static SERVING: std::sync::Mutex<Vec<Weak<UffdSecondStage>>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// cladefs: what the DAX windows' second stages serving faults hold and are doing, for a vCPU whose
 /// access keeps failing, `KVM_RUN` with `EFAULT`, which says no more, to tell of: of each, what it
@@ -305,10 +304,8 @@ pub fn describe_windows(addr: Option<usize>) -> String {
     said.join("; and ")
 }
 
-
 /// cladefs: a fault thread polls `lift` no more ([`LIFTS`]).
 pub(super) fn forget_lift(lift: &Arc<Lift>) {
     let mut lifts = LIFTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     lifts.retain(|registered| !Arc::ptr_eq(registered, lift));
 }
-

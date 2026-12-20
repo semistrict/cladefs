@@ -31,16 +31,16 @@ use tonic::{Request, Response, Status};
 pub use cells::ServedMemory;
 pub use status::{ERRNO, errno, failed};
 pub(crate) use status::{saying, status};
-pub use transport::{channel, client, connect};
 #[cfg(not(madsim))]
 pub(crate) use transport::routes;
+#[cfg(madsim)]
+pub(super) use transport::serve_control_on;
+pub(super) use transport::{Drained, Refusal};
+pub use transport::{channel, client, connect};
 #[cfg(not(madsim))]
 pub use transport::{serve_control, unix_channel};
 #[cfg(not(madsim))]
 pub(super) use transport::{serve_control_async, serve_control_on};
-#[cfg(madsim)]
-pub(super) use transport::serve_control_on;
-pub(super) use transport::{Drained, Refusal};
 
 /// The API's messages and services, generated from its .proto.
 #[allow(missing_docs)]
@@ -71,9 +71,7 @@ impl Control {
     #[cfg(all(target_os = "linux", not(madsim)))]
     pub(super) async fn memory_key(&self, tenant: u64, cell: u64) -> Result<PathBuf, Status> {
         let (_, path) = self.resolve_cell(tenant, cell).await?;
-        daemon_cells::blocking(move || Ok(daemon_cells::cell_dir_key(&path)))
-            .await
-            .map_err(status)
+        daemon_cells::blocking(move || Ok(daemon_cells::cell_dir_key(&path))).await.map_err(status)
     }
 
     /// Formats `errno` as a gRPC `Status`, preserving the missing bucket number when `ENOENT` came
@@ -109,8 +107,7 @@ impl Control {
         crate::migration::handover::finish_pending_install(&self.daemon, id)
             .await
             .map_err(status)?;
-        let path =
-            daemon_cells::managed_cell_dir(self.disk_pool()?, id).await.map_err(status)?;
+        let path = daemon_cells::managed_cell_dir(self.disk_pool()?, id).await.map_err(status)?;
         Ok((id, path))
     }
 

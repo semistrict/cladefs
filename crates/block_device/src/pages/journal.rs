@@ -175,7 +175,6 @@ pub(super) fn overlay_populated(
     out
 }
 
-
 impl Pages {
     /// Verifies that no extent in `self.unverified_journal` is referenced anywhere in the
     /// committed radix tree (`self.tree`), using bounded batched reads on a temporary `Tree` so
@@ -203,7 +202,6 @@ impl Pages {
         }
         Ok(())
     }
-
 
     /// Attempts to plan a small, in-place commit as a single delta-journal extent without touching
     /// the radix tree (block device format v3, storage ratchet >= 4).
@@ -452,7 +450,6 @@ impl Pages {
         }
     }
 
-
     pub(super) async fn fold_journal(
         &self,
         device: &dyn Device,
@@ -557,7 +554,6 @@ impl Pages {
         }
         Ok(JournalFold { promoted_extents, promoted_owners, promoted_chunks, rewritten })
     }
-
 }
 
 /// A small in-place commit planned as a single delta-journal extent ([`Pages::plan_journal`]),
@@ -676,4 +672,3 @@ impl JournalPlan {
         Ok(())
     }
 }
-

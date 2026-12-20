@@ -181,10 +181,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let writer = writer.clone();
                 let cell = self.cell().clone();
                 let cold_acked = self.progress().head_acknowledged;
-                slots.wal_detach_work = Some(
-                    async move { Self::detach_volume(&volume_head, &writer, cold_acked, cell).await }
+                slots.wal_detach_work =
+                    Some(
+                        async move {
+                            Self::detach_volume(&volume_head, &writer, cold_acked, cell).await
+                        }
                         .boxed(),
-                );
+                    );
             } else if let Some(idle) = detach_idle
                 && slots.wal_detach_wait.is_none()
             {

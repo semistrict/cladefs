@@ -44,7 +44,6 @@
 //! writer's segment landed late where its next went, took the cell again, TASK-204: no segment
 //! lands where another's goes now, each at a key of its writer's epoch; doc-7, The head.)
 
-
 use crate::takings::Kept;
 use crate::{Dir, DirHold, HeldParts, LocalCell, Opening, Recovering, relocations};
 use bucket_cell::cache::Cache;
@@ -86,7 +85,6 @@ macro_rules! failing {
     }};
 }
 
-
 #[cfg(test)]
 mod encrypted;
 mod open;
@@ -110,13 +108,13 @@ pub use open::{
 #[cfg(test)]
 pub(crate) use open::{golden_keys, keys_fingerprint, keys_said};
 pub(crate) use runtime::BucketRuntime;
-#[cfg(not(madsim))]
-pub use runtime::{bucket_runtime, wait_on};
 pub use runtime::{
     MAX_DEFAULT_UPLOAD_BYTES, Runtime, UPLOAD_BYTES, block_on, block_on_host, bucket_runtime_on,
     bucket_runtime_threads, bucket_runtime_threads_for, bucket_runtime_threads_on,
     default_upload_memory_for, uploaders_on, wait_on_host,
 };
+#[cfg(not(madsim))]
+pub use runtime::{bucket_runtime, wait_on};
 pub use version::{VersionHold, VersionSource};
 
 /// How many of a cell's segments upload at once. Compressed segments average ~7.5 MiB on build
@@ -185,7 +183,6 @@ fn logged(mirrored: Result<Option<Mirrored>, bucket_cell::Error>, parent: CellId
         Err(err) => log::warn!("cladefs: mirroring {parent}'s version at {at:x}: {err}"),
     }
 }
-
 
 /// Deletes `cell` in `bucket` (`bucket_cell::lifecycle::delete`), as the placement whose fencing
 /// token is `token`: its writer stops at its next acknowledgement, no writer takes it again, and
@@ -406,8 +403,6 @@ impl Default for Options {
         }
     }
 }
-
-
 
 /// cladefs: what says an uploader stopped (TASK-685.3): awaited by [`Uploader::close`], and by its
 /// drop, polled once, then waited for on the dropping thread if it must be (board 2946). The drop
@@ -647,8 +642,6 @@ pub(crate) type Spawn = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
 
 // sync host_fs: synchronous Dir and Body callers use this adapter to yield the runtime worker.
 pub use host_fs::blocking;
-
-
 
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
 /// uploaded, and of them those past the lag bound, which a stall over the bound waits on alone,
@@ -1633,8 +1626,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         })
     }
 
-
-
     /// cladefs: holds `ring`, the cell's keys, among the host's, which its fetchers read under,
     /// from now on.
     fn hold_ring(&self, ring: &Arc<Ring>) {
@@ -2319,8 +2310,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // the uploader isn't stopping (doc-27, board 10918, board 18874).
         let take_leftovers = self.options.inline_cleanup && state.take_leftovers_wanted;
         let do_relocate = state.relocate_wanted && self.options.relocate;
-        let do_cleanup =
-            self.options.inline_cleanup && (state.cleanup_wanted || take_leftovers);
+        let do_cleanup = self.options.inline_cleanup && (state.cleanup_wanted || take_leftovers);
         if (do_relocate || do_cleanup) && state.relocating.is_none() && !stop {
             state.relocate_wanted = false;
             if do_cleanup {
@@ -2329,8 +2319,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if take_leftovers {
                 state.take_leftovers_wanted = false;
             }
-            let pressed = crate::dir::Dir::disk(self.cell().dir())
-                .is_some_and(|disk| disk.under_pressure());
+            let pressed =
+                crate::dir::Dir::disk(self.cell().dir()).is_some_and(|disk| disk.under_pressure());
             let run_relocate = do_relocate && !pressed;
             if run_relocate || do_cleanup {
                 let allowance = if run_relocate { state.credit.take() } else { 0 };
@@ -2436,8 +2426,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if !stop {
                     self.punch_logged(writer).await;
                 }
-                if (self.options.upload_closed || was_waiting)
-                    && state.gather_retry_wait.is_none()
+                if (self.options.upload_closed || was_waiting) && state.gather_retry_wait.is_none()
                 {
                     state.more = true;
                 }
@@ -2496,8 +2485,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                             Ok((count, AckOutcome::RetryLater)) => {
                                 state.slots.acknowledged_segments += count as u64;
-                                state.ack_retry_wait =
-                                    Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                                state.ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
                                 Ok(())
                             }
                             Err(err) => Err(err),
@@ -2574,8 +2562,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
         }
     }
-
-
 
     async fn punch_logged(&self, writer: &Writer<B>) {
         if let Err(err) = self.cell().punch_dead_local_segments().await {

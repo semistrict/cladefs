@@ -187,7 +187,6 @@ impl Syscalls {
     }
 }
 
-
 /// Physical memory, by arena (TASK-43), which a window's pages are mapped from.
 pub enum Memories {
     /// This process's, every arena's, as tests have it.
@@ -214,4 +213,3 @@ impl Memories {
         Some((fd, flags >= 0 && flags & libc::O_ACCMODE == libc::O_RDONLY))
     }
 }
-

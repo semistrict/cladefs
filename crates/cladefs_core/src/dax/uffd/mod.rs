@@ -133,7 +133,6 @@ use shuttle::sync::Mutex;
 #[cfg(not(feature = "shuttle"))]
 use std::sync::Mutex;
 
-
 mod ioctl;
 mod pages;
 mod rules;
@@ -211,7 +210,6 @@ pub struct PrivateMemory {
     /// is refused, and its VM stops.
     most: u64,
 }
-
 
 impl UffdSecondStage {
     /// Takes over the `size` bytes of host memory at `base`, replacing them with memory whose
@@ -2606,7 +2604,6 @@ impl<H: HostMemory> Drop for UffdSecondStage<H> {
     }
 }
 
-
 /// The thread serving a second stage's faults, which stops when this is dropped.
 pub struct FaultThread {
     stop: Arc<File>,
@@ -2624,7 +2621,6 @@ impl Drop for FaultThread {
         }
     }
 }
-
 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;

@@ -407,7 +407,11 @@ impl Pages {
     /// as far as the run the page after it was in reaches, if it follows on still. A run taken out
     /// keeps when it was used last, as do runs it splits into, the latest of their pages' perhaps
     /// earlier: those left out first are left out later, never sooner (board 8495).
-    pub(super) fn update(&mut self, range: std::ops::Range<usize>, change: impl FnOnce(&mut [PageChanges])) {
+    pub(super) fn update(
+        &mut self,
+        range: std::ops::Range<usize>,
+        change: impl FnOnce(&mut [PageChanges]),
+    ) {
         let (first, end) = (range.start, range.end);
         if first == end {
             return change(&mut self.pages[range]);
@@ -652,10 +656,8 @@ pub(super) enum Reinstalled {
     Miss,
 }
 
-
 /// How many mappings the host lets a test's process make, which a test, with /proc, reads.
 #[cfg(test)]
 pub fn host_max_map_count() -> Option<u64> {
     crate::pages::max_map_count().expect("the host's vm.max_map_count")
 }
-
