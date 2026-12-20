@@ -45,7 +45,7 @@
 # (docs/operating.md).
 #
 # cladefs: on an arm64 Mac (board 14336), the guests boot on libmachine's Firecracker-compatible VMM
-# on Hypervisor.framework (crates/libmachine-firecracker, which this builds, unless
+# on Hypervisor.framework (crates/libmachine_firecracker, which this builds, unless
 # CLADEFS_FIRECRACKER names a VMM), one level of guest, served by cladefsd, natively; the guest
 # agent cross-built for aarch64-unknown-linux-musl hermetically via Bazel (--config=musl-aarch64);
 # the arm64 guest kernel CLADEFS_GUEST_KERNEL's, else target/arm64-guest/Image
@@ -259,8 +259,8 @@ if [[ $os == Darwin ]]; then
     CLADEFS_GC_BIN=$(bazel_output --config=release //crates/bucket_cell:cladefs-gc)
     export CLADEFSCTL_BIN CLADEFS_GC_BIN
     if [[ -z ${CLADEFS_FIRECRACKER:-} ]]; then
-        (cd "$root" && bazel build //crates/libmachine-firecracker:libmachine-firecracker)
-        CLADEFS_FIRECRACKER=$(bazel_output //crates/libmachine-firecracker:libmachine-firecracker)
+        (cd "$root" && bazel build //crates/libmachine_firecracker:libmachine-firecracker)
+        CLADEFS_FIRECRACKER=$(bazel_output //crates/libmachine_firecracker:libmachine-firecracker)
         export CLADEFS_FIRECRACKER
     fi
     # mkfs.ext4, for the cases' root filesystems and images.

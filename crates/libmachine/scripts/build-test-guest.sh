@@ -4,7 +4,7 @@
 # found in the LICENSE file.
 
 # Builds the test initramfs the integration tests boot: guest/init.c, libmachine's guest agent
-# (crates/libmachine-agent, static for musl) at /sbin/libmachine-agent, and a static busybox with
+# (crates/libmachine_agent, static for musl) at /sbin/libmachine-agent, and a static busybox with
 # all its applets in /bin for the commands the tests run. /etc/resolv.conf links to /proc/net/pnp,
 # where the kernel writes the DNS server of its ip= setting. The guest's kernel is cladefs's
 # (scripts/build-guest-kernel.sh arm64), which crates/libmachine/scripts/arm64-guest.sh builds
@@ -41,8 +41,8 @@ kernel_release_check "$src"
 # The initramfs: a static init, the agent (built hermetically via Bazel musl-aarch64) and busybox,
 # packed by the kernel's own gen_init_cpio so that /dev/console needs no root to create.
 musl-gcc -static -Os -Wall -Werror -o "$out/init" "$crate/guest/init.c"
-(cd "$root" && bazel build --config=musl-aarch64 //crates/libmachine-agent:libmachine-agent)
-agent_bin=$(cd "$root" && bazel cquery --config=musl-aarch64 --output=files //crates/libmachine-agent:libmachine-agent 2>/dev/null | head -n 1)
+(cd "$root" && bazel build --config=musl-aarch64 //crates/libmachine_agent:libmachine-agent)
+agent_bin=$(cd "$root" && bazel cquery --config=musl-aarch64 --output=files //crates/libmachine_agent:libmachine-agent 2>/dev/null | head -n 1)
 [[ -n $agent_bin ]] || { echo "build-test-guest.sh: bazel cquery returned no output for libmachine-agent" >&2; exit 1; }
 [[ $agent_bin == /* ]] || agent_bin="$root/$agent_bin"
 cp -f "$agent_bin" "$out/libmachine-agent"
