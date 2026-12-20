@@ -22,17 +22,20 @@ Two gaps broke that boundary:
    CPUs (e.g. mas_wr_store_entry vs _copy_to_iter).
 
 When WASM_RT_TSAN=1 is defined for uk*.c:
-- Route all Wasm shared-memory atomics, fences, and DAX quiesce atomics
-  through <sanitizer/tsan_interface_atomic.h> so TSan sees every guest/kernel
-  synchronization edge.
+- Route all Wasm shared-memory atomic loads, stores, RMWs, exchanges, CAS,
+  and DAX quiesce atomics through <sanitizer/tsan_interface_atomic.h> so TSan
+  observes Linux spinlock, mutex, allocator, and RCU node lock edges (and
+  route atomic_fence() through __tsan_atomic_thread_fence for completeness,
+  noting compiler-rt's TSan fence does not model standalone fence-only
+  happens-before).
 - Implement Wasm bulk memory fill/copy/init via volatile word/byte loops so
   plain bulk accesses match plain scalar accesses without invoking TSan's libc
-  interceptors.
+  interceptors (keeping non-TSan load_data on wasm_rt_memcpy).
 
 diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declarations.c
 --- a/src/template/wasm2c.declarations.c
 +++ b/src/template/wasm2c.declarations.c
-@@ -130,6 +130,115 @@
+@@ -130,6 +130,131 @@
        TRAP(OOB);                                 \
    } while (0);
  
@@ -93,6 +96,21 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
 +  }
 +}
 +
++static inline void wasm_rt_bulk_memcpy(void* dst, const void* src, size_t n) {
++  volatile uint8_t* d = (volatile uint8_t*)dst;
++  const volatile uint8_t* s = (const volatile uint8_t*)src;
++  while (n >= 8) {
++    *(volatile wasm_rt_unaligned_u64*)d =
++        *(const volatile wasm_rt_unaligned_u64*)s;
++    d += 8;
++    s += 8;
++    n -= 8;
++  }
++  while (n--) {
++    *d++ = *s++;
++  }
++}
++
 +static inline void wasm_rt_bulk_memmove(void* dst, const void* src, size_t n) {
 +  uintptr_t da = (uintptr_t)dst;
 +  uintptr_t sa = (uintptr_t)src;
@@ -142,13 +160,14 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
 +#define WASM_RT_DAX_FETCH_ADD_U32_ACQ_REL(p, v) \
 +  __atomic_fetch_add((p), (v), __ATOMIC_ACQ_REL)
 +#define wasm_rt_bulk_memset(dst, val, n) memset((dst), (val), (n))
++#define wasm_rt_bulk_memcpy(dst, src, n) wasm_rt_memcpy((dst), (src), (n))
 +#define wasm_rt_bulk_memmove(dst, src, n) memmove((dst), (src), (n))
 +#endif
 +
  #ifdef WASM_RT_DAX
  /*
   * An access past the RAM's end: in the DAX window, fault its pages in (and
-@@ -179,10 +288,10 @@
+@@ -179,10 +304,10 @@
    if (UNLIKELY(slot >= WASM_RT_DAX_MAX_SLOTS))
      slot = 0;
    for (;;) {
@@ -162,7 +181,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
      if (q->wait_unfrozen)
        q->wait_unfrozen(q->wait_ctx);
    }
-@@ -194,7 +303,7 @@
+@@ -194,7 +319,7 @@
    uint32_t slot = wasm_rt_dax_slot;
    if (UNLIKELY(slot >= WASM_RT_DAX_MAX_SLOTS))
      slot = 0;
@@ -171,7 +190,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
  }
  
  static inline void wasm_rt_dax_guard_cleanup(wasm_rt_dax_quiesce_t** qp) {
-@@ -235,7 +344,7 @@
+@@ -235,7 +360,7 @@
    uint64_t first_pfn = dax_off >> 12;
    uint64_t last_pfn = (dax_off + len - 1) >> 12;
    for (uint64_t pfn = first_pfn; pfn <= last_pfn; pfn++) {
@@ -180,7 +199,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
      if (UNLIKELY(st == 0)) {
        uint64_t foff = pfn << 12;
        uint64_t rem = (dax_off + len) - foff;
-@@ -246,11 +355,10 @@
+@@ -246,11 +371,10 @@
      if (is_write && st == 1) {
        if (v->dax_fast_wp_dirty_list) {
          uint8_t expected = 1;
@@ -195,7 +214,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
            if (idx < v->dax_dirty_cap)
              v->dax_dirty_list[idx] = (uint32_t)pfn;
          } else if (UNLIKELY(expected != 2)) {
-@@ -280,7 +388,7 @@
+@@ -280,7 +404,7 @@
      TRAP(OOB);
    v->dax_fault_cb(v->dax_fault_ctx, foff, fsz, is_write);
    uint8_t st =
@@ -204,16 +223,16 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
    if (UNLIKELY(st == 0 || (is_write && !v->dax_fast_wp_dirty_list && st != 2))) {
      if (++(*stale_retries) > 64u)
        TRAP(OOB);
-@@ -598,7 +706,7 @@
+@@ -598,7 +722,7 @@
    if (!n) {
      return;
    }
 -  wasm_rt_memcpy(dest, src, n);
-+  wasm_rt_bulk_memmove(dest, src, n);
++  wasm_rt_bulk_memcpy(dest, src, n);
  }
  
  #ifdef WASM_RT_DAX
-@@ -1238,15 +1346,15 @@
+@@ -1238,15 +1362,15 @@
  static inline void memory_fill(wasm_rt_memory_t* mem, u64 d, u32 val, u64 n) {
  #ifdef WASM_RT_DAX
    if (LIKELY(n <= mem->size && d <= mem->size - n)) {
@@ -232,7 +251,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
  #endif
  }
  
-@@ -1258,17 +1366,17 @@
+@@ -1258,17 +1382,17 @@
  #ifdef WASM_RT_DAX
    if (LIKELY(n <= dest->size && dest_addr <= dest->size - n &&
               n <= src->size && src_addr <= src->size - n)) {
@@ -253,7 +272,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
  #endif
  }
  
-@@ -1290,15 +1398,15 @@
+@@ -1290,15 +1414,15 @@
                                        u64 n) {
  #ifdef WASM_RT_DAX
    if (LIKELY(n <= mem->size && d <= mem->size - n)) {
@@ -272,7 +291,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
  #endif
  }
  
-@@ -1310,19 +1418,19 @@
+@@ -1310,19 +1434,19 @@
  #ifdef WASM_RT_DAX
    if (LIKELY(n <= dest->size && dest_addr <= dest->size - n &&
               n <= src->size && src_addr <= src->size - n)) {
@@ -295,7 +314,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
            (const void*)(uintptr_t)&src->data[src_addr], n);
  #endif
  }
-@@ -1335,17 +1443,17 @@
+@@ -1335,17 +1459,17 @@
  #ifdef WASM_RT_DAX
    if (LIKELY(n <= dest->size && dest_addr <= dest->size - n &&
               n <= src->size && src_addr <= src->size - n)) {
@@ -316,7 +335,7 @@ diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declaratio
  #endif
  }
  
-@@ -1358,19 +1466,19 @@
+@@ -1358,19 +1482,19 @@
  #ifdef WASM_RT_DAX
    if (LIKELY(n <= dest->size && dest_addr <= dest->size - n &&
               n <= src->size && src_addr <= src->size - n)) {

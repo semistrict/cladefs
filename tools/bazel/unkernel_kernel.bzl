@@ -1026,10 +1026,16 @@ def _unkernel_fused_w2c_impl(ctx):
     elif ctx.attr.sanitizer == "tsan":
         # Instrument gpl/host and the wasm2c runtime, not uk*.c's plain loads/stores (Linux's
         # READ_ONCE/WRITE_ONCE compile to non-atomic Wasm loads/stores under
-        # WASM_RT_FAST_SHARED_MEM=1). Pass -DWASM_RT_TSAN=1 to uk*.c so Wasm atomics and fences
-        # still flow through TSan's __tsan_atomic* runtime and establish happens-before edges.
+        # WASM_RT_FAST_SHARED_MEM=1). Pass -DWASM_RT_TSAN=1 to uk*.c so Wasm/DAX atomic loads,
+        # stores, RMWs, and CAS flow through TSan's __tsan_atomic* ABI (establishing happens-before
+        # edges across Linux spinlocks, mutexes, allocator locks, and RCU node locks; note that
+        # compiler-rt's __tsan_atomic_thread_fence does not model standalone fence-only handoffs)
+        # while bulk memory ops avoid TSan's libc interceptors. Override -ftrivial-auto-var-init
+        # on uk*.c (wasm2c already zero-initializes every Wasm local) so Clang does not emit libc
+        # memset calls for wasm_rt_jmp_buf stack locals and we can forbid all libc mem* calls in
+        # uk*.c.o below.
         san = ["-fsanitize=thread"]
-        module_cflags += ["-DWASM_RT_TSAN=1"]
+        module_cflags += ["-DWASM_RT_TSAN=1", "-ftrivial-auto-var-init=uninitialized"]
         rt_cflags += san
         host_cflags += san
         link_flags += san
@@ -1084,9 +1090,11 @@ extra=(-Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -W
 compile_all uk*.c
 if [[ "{tsan_check}" == "1" ]]; then
     # Verify the TSan boundary for uninstrumented uk*.c:
-    # 1. Wasm atomics and fences flow through __tsan_atomic* so TSan observes Linux's locks.
-    # 2. Wasm bulk memory ops do not call libc memcpy/memmove (which hit TSan interceptors
-    #    despite scalar plain loads/stores in uk*.c being uninstrumented).
+    # 1. Wasm atomic RMWs flow through __tsan_atomic* so TSan observes Linux's locks, and Wasm
+    #    fences are routed through __tsan_atomic_thread_fence (routing check; compiler-rt's TSan
+    #    fence itself does not establish standalone fence-only happens-before).
+    # 2. No Wasm bulk memory op or Clang loop-idiom pass emits libc memcpy/memmove/memset/bzero
+    #    calls in uk*.c.o (which would hit TSan's global libc interceptors).
     syms="$("$tc/bin/llvm-nm" -u uk*.c.o)"
     for req in __tsan_atomic32_compare_exchange_strong __tsan_atomic_thread_fence; do
         grep -qE "[[:space:]]U[[:space:]]${{req}}$" <<< "$syms" || {{
@@ -1094,8 +1102,8 @@ if [[ "{tsan_check}" == "1" ]]; then
             exit 1
         }}
     done
-    if grep -qE "[[:space:]]U[[:space:]](memcpy|memmove)$" <<< "$syms"; then
-        echo "unkernel-tsan: uk*.c.o unexpectedly references TSan-intercepted memcpy/memmove" >&2
+    if grep -qE "[[:space:]]U[[:space:]](memcpy|memmove|memset|bzero)$" <<< "$syms"; then
+        echo "unkernel-tsan: uk*.c.o unexpectedly references TSan-intercepted memcpy/memmove/memset/bzero" >&2
         exit 1
     fi
 fi

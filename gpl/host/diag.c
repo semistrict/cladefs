@@ -30,22 +30,6 @@
 #define UK_NO_SANITIZE
 #endif
 
-#if defined(__SANITIZE_THREAD__)
-#define UK_TSAN 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define UK_TSAN 1
-#endif
-#endif
-
-#ifdef UK_TSAN
-/*
- * All Wasm atomics and fences in uk*.c flow through TSan's __tsan_atomic* ABI (WASM_RT_TSAN=1),
- * so TSan observes Linux's spinlocks, mutexes, allocator locks, and RCU node locks directly
- * without blanket suppressions.
- */
-#endif
-
 static _Atomic bool diag_sigusr2_installed = false;
 
 static void stderr_write_all(const char *buf, size_t len) {
